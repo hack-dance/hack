@@ -292,6 +292,10 @@ pub struct StackServiceState {
     pub overlay_mount_us: u64,
     pub start_us: u64,
     pub health_checked: bool,
+    /// True for `wait_for_exit` init/migration services that exited with code 0
+    /// during bootstrap or restart and have no live process to freeze or thaw.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub completed_init: bool,
 }
 
 /// Persisted runtime state stored atomically at `<state_dir>/stack-state.json`.
@@ -1784,6 +1788,7 @@ fn bootstrap_stack_session_until(
                     overlay_mount_us: started.overlay_mount_us,
                     start_us: started.start_us,
                     health_checked: false,
+                    completed_init: false,
                 },
             ));
         }
@@ -1792,6 +1797,7 @@ fn bootstrap_stack_session_until(
             let svc = &manifest.services[idx];
             service_state.health_checked =
                 verify_service_readiness(session, svc, forwards, deadline, interrupted)?;
+            service_state.completed_init = svc.wait_for_exit;
             started_services.push(service_state);
         }
     }
@@ -2502,13 +2508,30 @@ fn toggle_stack_services(
         });
     }
 
+    let completed_init_ids: std::collections::HashSet<&str> = state
+        .services
+        .iter()
+        .filter(|svc| svc.completed_init)
+        .map(|svc| svc.id.as_str())
+        .collect();
     let targets: Vec<String> = match &options.service {
         Some(svc) => vec![svc.clone()],
         None => {
             if freeze {
-                state.service_order.iter().rev().cloned().collect()
+                state
+                    .service_order
+                    .iter()
+                    .rev()
+                    .filter(|id| !completed_init_ids.contains(id.as_str()))
+                    .cloned()
+                    .collect()
             } else {
-                state.service_order.clone()
+                state
+                    .service_order
+                    .iter()
+                    .filter(|id| !completed_init_ids.contains(id.as_str()))
+                    .cloned()
+                    .collect()
             }
         }
     };
@@ -2746,6 +2769,7 @@ fn restart_stack_session_until(
                     overlay_mount_us: started.overlay_mount_us,
                     start_us: started.start_us,
                     health_checked: false,
+                    completed_init: false,
                 },
             ));
         }
@@ -2753,6 +2777,7 @@ fn restart_stack_session_until(
             let svc = &manifest.services[idx];
             service_state.health_checked =
                 verify_service_readiness(session, svc, forwards, deadline, interrupted)?;
+            service_state.completed_init = svc.wait_for_exit;
             restarted.push(service_state);
         }
     }
@@ -4713,6 +4738,7 @@ mod tests {
                     overlay_mount_us: 1,
                     start_us: 1,
                     health_checked: false,
+                    completed_init: false,
                 },
                 StackServiceState {
                     id: "api".to_owned(),
@@ -4721,6 +4747,7 @@ mod tests {
                     overlay_mount_us: 1,
                     start_us: 1,
                     health_checked: false,
+                    completed_init: false,
                 },
             ],
             forwards: Vec::new(),
@@ -4769,6 +4796,267 @@ mod tests {
         assert_eq!(persisted.services[0].pid, 500);
 
         // Shut down mock agent and clean up.
+        let stream = connect_ready_agent(&agent_sock, Duration::from_secs(2)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        let _ = worker.kill();
+        let _ = worker.wait();
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn stack_freeze_and_thaw_skip_completed_init_services() {
+        struct InitFreezeContainers {
+            toggled: Mutex<Vec<String>>,
+            next_pid: AtomicU64,
+        }
+        impl ContainerOps for InitFreezeContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                let pid = (self.next_pid.fetch_add(1, Ordering::SeqCst) as u32) + 700;
+                Ok(ContainerStartOutcome {
+                    pid,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn exec_container(
+                &self,
+                _input: &ContainerExecInput,
+            ) -> io::Result<ContainerExecOutcome> {
+                Ok(ContainerExecOutcome {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exec_us: 5,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                Ok(vec![
+                    ContainerSummary {
+                        id: "db".to_owned(),
+                        pid: 700,
+                        state: "running".to_owned(),
+                        exit_code: 0,
+                        memory_current_bytes: 0,
+                    },
+                    ContainerSummary {
+                        id: "migrate".to_owned(),
+                        pid: 701,
+                        state: "exited".to_owned(),
+                        exit_code: 0,
+                        memory_current_bytes: 0,
+                    },
+                    ContainerSummary {
+                        id: "web".to_owned(),
+                        pid: 702,
+                        state: "running".to_owned(),
+                        exit_code: 0,
+                        memory_current_bytes: 0,
+                    },
+                ])
+            }
+            fn freeze_container(&self, id: &str) -> io::Result<ContainerFreezeOutcome> {
+                if id == "migrate" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cannot freeze exited container",
+                    ));
+                }
+                self.toggled.lock().unwrap().push(format!("freeze:{id}"));
+                Ok(ContainerFreezeOutcome {
+                    frozen: true,
+                    elapsed_us: 5,
+                })
+            }
+            fn thaw_container(&self, id: &str) -> io::Result<ContainerFreezeOutcome> {
+                if id == "migrate" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cannot thaw exited container",
+                    ));
+                }
+                self.toggled.lock().unwrap().push(format!("thaw:{id}"));
+                Ok(ContainerFreezeOutcome {
+                    frozen: false,
+                    elapsed_us: 5,
+                })
+            }
+            fn stop_container(
+                &self,
+                _id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+        }
+
+        let state_dir = short_temp_dir("hvm-init-frz");
+        let agent_sock = state_dir.join("agent.sock");
+        let containers = Arc::new(InitFreezeContainers {
+            toggled: Mutex::new(Vec::new()),
+            next_pid: AtomicU64::new(0),
+        });
+        let containers_srv = Arc::clone(&containers);
+        let dir_srv = state_dir.clone();
+        let listener = UnixListener::bind(&agent_sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000961".to_owned(),
+                    "00000000-0000-4000-8000-000000000962".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(containers_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let mut worker = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let worker_pid = worker.id();
+        let worker_tok = process_start_token(worker_pid).unwrap();
+
+        let manifest = StackManifest {
+            name: "init-freeze-stack".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: None,
+            agent: None,
+            owner_token: None,
+            disks: Vec::new(),
+            shares: Vec::new(),
+            services: vec![
+                StackServiceSpec {
+                    id: "db".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/db".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: Vec::new(),
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                },
+                StackServiceSpec {
+                    id: "migrate".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/migrate".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: vec!["db".to_owned()],
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: true,
+                },
+                StackServiceSpec {
+                    id: "web".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/web".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: vec!["migrate".to_owned()],
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                },
+            ],
+        };
+
+        let boot_stream = connect_ready_agent(&agent_sock, Duration::from_secs(2)).unwrap();
+        let mut boot_session = Session::ready(&boot_stream, Duration::from_secs(2)).unwrap();
+        let bootstrap =
+            bootstrap_stack_session(&mut boot_session, &manifest, &[], Duration::from_secs(5))
+                .expect("bootstrap with init service must succeed");
+        drop(boot_session);
+        drop(boot_stream);
+
+        assert_eq!(bootstrap.service_order, vec!["db", "migrate", "web"]);
+        assert!(!bootstrap.services[0].completed_init);
+        assert!(bootstrap.services[1].completed_init);
+        assert!(!bootstrap.services[2].completed_init);
+
+        let digest = write_admitted_manifest(&state_dir, &manifest).unwrap();
+        let state = StackState {
+            schema_version: 1,
+            name: manifest.name.clone(),
+            worker_pid,
+            worker_start_token: worker_tok,
+            proxy_pid: None,
+            proxy_start_token: None,
+            boot_uuid: "00000000-0000-4000-8000-000000000961".to_owned(),
+            incarnation_uuid: "00000000-0000-4000-8000-000000000962".to_owned(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock: state_dir.join("control.sock"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            service_order: bootstrap.service_order,
+            services: bootstrap.services,
+            forwards: Vec::new(),
+            provisional: false,
+            admitted_manifest_sha256: Some(digest),
+        };
+        write_atomic_json_file(&state_dir.join("stack-state.json"), &state, 0o600).unwrap();
+
+        let freeze_report = stack_freeze(&StackServiceToggleOptions {
+            state_dir: state_dir.clone(),
+            service: None,
+        })
+        .expect("stack-wide freeze must skip completed init service");
+        assert_eq!(
+            freeze_report
+                .services
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["web", "db"]
+        );
+
+        let thaw_report = stack_thaw(&StackServiceToggleOptions {
+            state_dir: state_dir.clone(),
+            service: None,
+        })
+        .expect("stack-wide thaw must skip completed init service");
+        assert_eq!(
+            thaw_report
+                .services
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["db", "web"]
+        );
+
+        assert_eq!(
+            containers.toggled.lock().unwrap().as_slice(),
+            &["freeze:web", "freeze:db", "thaw:db", "thaw:web"]
+        );
+
         let stream = connect_ready_agent(&agent_sock, Duration::from_secs(2)).unwrap();
         let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
         let _ = session.shutdown(false);

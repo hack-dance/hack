@@ -6,7 +6,8 @@
 //! never auto-starting a VM on connect failure.
 
 use super::agent::{
-    GUEST_EXEC_TIMED_OUT, GUEST_IDENTITY_REFUSED, GUEST_PATH, SettledExec, connect_until,
+    GUEST_EXEC_TIMED_OUT, GUEST_IDENTITY_REFUSED, GUEST_PATH, ReclaimMode, SettledExec,
+    connect_until,
 };
 use crate::CandidateError;
 use hack_vm_protocol::client::{GuestClient, MemoryStats, Session};
@@ -684,7 +685,7 @@ pub(super) fn reclaim_settled_until(
     path: &Path,
     owner: &str,
     boot: &str,
-    mode: super::agent::ReclaimMode,
+    mode: ReclaimMode,
     fallback_script: &str,
     deadline: Instant,
 ) -> SettledExec {
@@ -1623,7 +1624,7 @@ mod tests {
                 &missing,
                 "owner-tok",
                 TEST_BOOT,
-                super::agent::ReclaimMode::FULL_SYNC,
+                ReclaimMode::FULL_SYNC,
                 "true",
                 Instant::now() + Duration::from_secs(2),
             ),
@@ -1657,7 +1658,7 @@ mod tests {
                 &sock_ok,
                 "owner-tok",
                 TEST_BOOT,
-                super::agent::ReclaimMode::PAGE_CACHE_NO_SYNC,
+                ReclaimMode::PAGE_CACHE_NO_SYNC,
                 "false",
                 Instant::now() + Duration::from_secs(5),
             ),
@@ -1676,7 +1677,7 @@ mod tests {
                 &sock_boot,
                 "owner-tok",
                 "99999999-9999-9999-9999-999999999999",
-                super::agent::ReclaimMode::FULL_SYNC,
+                ReclaimMode::FULL_SYNC,
                 "false",
                 Instant::now() + Duration::from_secs(5),
             ),
@@ -1698,7 +1699,7 @@ mod tests {
                 &sock_owner,
                 "wrong-owner",
                 TEST_BOOT,
-                super::agent::ReclaimMode::FULL_SYNC,
+                ReclaimMode::FULL_SYNC,
                 "false",
                 Instant::now() + Duration::from_secs(5),
             ),
@@ -1720,7 +1721,7 @@ mod tests {
                 &sock_fail,
                 "owner-tok",
                 TEST_BOOT,
-                super::agent::ReclaimMode::FULL_SYNC,
+                ReclaimMode::FULL_SYNC,
                 "false",
                 Instant::now() + Duration::from_secs(5),
             ),
@@ -1742,7 +1743,7 @@ mod tests {
                 &sock_drop,
                 "owner-tok",
                 TEST_BOOT,
-                super::agent::ReclaimMode::FULL_SYNC,
+                ReclaimMode::FULL_SYNC,
                 "false",
                 Instant::now() + Duration::from_secs(5),
             ),

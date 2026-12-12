@@ -3767,7 +3767,9 @@ async function extendNativeProjectGraph({
         "--json",
       ],
       privateInput: delivery.payload,
-      timeoutMs: budgetSeconds * 1000 + 15_000,
+      // An in-place restart's stop has its own allowance in the owner
+      // (`STOP_ALLOWANCE`, 45 s), as a full restart's stop has its own budget.
+      timeoutMs: budgetSeconds * 1000 + 15_000 + (inPlace ? 45_000 : 0),
       signal,
       appendCancellation: { waitMs: appendRollback.waitMs, forceSignal },
     });

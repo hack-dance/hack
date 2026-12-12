@@ -284,3 +284,31 @@ test("a stop before hand-off aborts the attempt; after it, it is only recorded",
     expect(process.listenerCount("SIGTERM")).toBe(0);
   });
 });
+
+test("a stop request during the lock's release still forbids the fallback", async () => {
+  const controller = new AbortController();
+  const result = await tryNativeInPlaceRestart({
+    scope,
+    start: () => Promise.reject(new NativeInPlaceRestartIneligibleError()),
+    dependencies: {
+      signals: () => ({
+        signal: controller.signal,
+        interruptedExit: () => 130,
+        handOff: () => undefined,
+        stopRequested: () => controller.signal.aborted,
+        dispose: () => undefined,
+      }),
+      lock: async (_scope, action) => {
+        try {
+          return await action(async () => undefined);
+        } finally {
+          // The request arrives while the lock directory is being removed.
+          controller.abort();
+        }
+      },
+      load: async () => run,
+      pending: async () => null,
+    },
+  });
+  expect(result).toBe(130);
+});

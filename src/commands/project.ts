@@ -128,7 +128,10 @@ import {
   resolveNativeProfileSelectionForProject,
   selectNativeProfiles,
 } from "../backends/native-profile-selection.ts";
-import { nativeBuildsEnabled } from "../backends/native-project-builds.ts";
+import {
+  nativeBuildsEnabled,
+  nativeRebuildRequested,
+} from "../backends/native-project-builds.ts";
 import {
   nativeDownEnvironment,
   nativeProjectDown,
@@ -8568,6 +8571,8 @@ async function restartNativeImageProject({
   if (
     !recovery &&
     args.options.wait !== true &&
+    // A forced rebuild would run before a refusal and again in the fallback.
+    !nativeRebuildRequested() &&
     nativeInPlaceRestartRequested() &&
     isNativeDetachedOwnerProcess() &&
     nativeInPlaceRestartLifecycleEligible(cfg.lifecycle)

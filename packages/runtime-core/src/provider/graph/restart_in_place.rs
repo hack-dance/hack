@@ -27,6 +27,12 @@ use zeroize::Zeroizing;
 /// Code of a refusal made before any effect. Only this code permits fallback.
 pub(super) const REFUSED: &str = "graph_restart_in_place_refused";
 
+/// The stop's own budget, beyond the start timeout, as a full restart's stop
+/// has its own: up to the 30 s grace shutdown admits, plus overhead. The
+/// resume then gets the whole start timeout from the end of the stop.
+pub(in crate::provider::graph) const STOP_ALLOWANCE: std::time::Duration =
+    std::time::Duration::from_secs(45);
+
 type HmacSha256 = Hmac<Sha256>;
 const DOMAIN: &[u8] = b"hack restart-in-place managed input v1\0";
 

@@ -684,13 +684,11 @@ pub(super) fn reclaim_settled_until(
     path: &Path,
     owner: &str,
     boot: &str,
-    sync_first: bool,
-    drop_caches: u8,
-    compact: bool,
+    mode: super::agent::ReclaimMode,
     fallback_script: &str,
     deadline: Instant,
 ) -> SettledExec {
-    if drop_caches > 3 || owner.is_empty() || boot.is_empty() {
+    if mode.drop_caches > 3 || owner.is_empty() || boot.is_empty() {
         return SettledExec::NotSent;
     }
     let Ok(stream) = connect_until(path, deadline) else {
@@ -730,9 +728,9 @@ pub(super) fn reclaim_settled_until(
     let _ = stream.set_read_timeout(Some(rem));
     let _ = stream.set_write_timeout(Some(rem));
     match session.execute(&Request::MemoryReclaim {
-        sync_first,
-        drop_caches,
-        compact,
+        sync_first: mode.sync_first,
+        drop_caches: mode.drop_caches,
+        compact: mode.compact,
     }) {
         Ok(Response::MemoryReclaimed { .. }) => {
             SettledExec::CompletedOk("memory-return-reclaimed-v1\n".to_owned())
@@ -1625,9 +1623,7 @@ mod tests {
                 &missing,
                 "owner-tok",
                 TEST_BOOT,
-                true,
-                3,
-                true,
+                super::agent::ReclaimMode::FULL_SYNC,
                 "true",
                 Instant::now() + Duration::from_secs(2),
             ),
@@ -1661,9 +1657,7 @@ mod tests {
                 &sock_ok,
                 "owner-tok",
                 TEST_BOOT,
-                false,
-                1,
-                true,
+                super::agent::ReclaimMode::PAGE_CACHE_NO_SYNC,
                 "false",
                 Instant::now() + Duration::from_secs(5),
             ),
@@ -1682,9 +1676,7 @@ mod tests {
                 &sock_boot,
                 "owner-tok",
                 "99999999-9999-9999-9999-999999999999",
-                true,
-                3,
-                true,
+                super::agent::ReclaimMode::FULL_SYNC,
                 "false",
                 Instant::now() + Duration::from_secs(5),
             ),
@@ -1706,9 +1698,7 @@ mod tests {
                 &sock_owner,
                 "wrong-owner",
                 TEST_BOOT,
-                true,
-                3,
-                true,
+                super::agent::ReclaimMode::FULL_SYNC,
                 "false",
                 Instant::now() + Duration::from_secs(5),
             ),
@@ -1730,9 +1720,7 @@ mod tests {
                 &sock_fail,
                 "owner-tok",
                 TEST_BOOT,
-                true,
-                3,
-                true,
+                super::agent::ReclaimMode::FULL_SYNC,
                 "false",
                 Instant::now() + Duration::from_secs(5),
             ),
@@ -1754,9 +1742,7 @@ mod tests {
                 &sock_drop,
                 "owner-tok",
                 TEST_BOOT,
-                true,
-                3,
-                true,
+                super::agent::ReclaimMode::FULL_SYNC,
                 "false",
                 Instant::now() + Duration::from_secs(5),
             ),

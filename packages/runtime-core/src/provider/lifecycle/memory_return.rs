@@ -852,7 +852,14 @@ pub(in crate::provider) fn reclaim_after_cold_phase_if_idle(
             let (Some(token), Some(boot)) = (args.first().copied(), args.get(1).copied()) else {
                 return agent::SettledExec::NotSent;
             };
-            agent::reclaim_settled_until(&path, token, boot, false, 1, true, script, deadline)
+            agent::reclaim_settled_until(
+                &path,
+                token,
+                boot,
+                agent::ReclaimMode::PAGE_CACHE_NO_SYNC,
+                script,
+                deadline,
+            )
         },
     )
 }
@@ -1056,21 +1063,12 @@ pub fn run_memory_return_worker(candidate: &Candidate) {
                     else {
                         return agent::SettledExec::NotSent;
                     };
-                    let (sync_first, drop_caches) = if script == PAGE_CACHE_RECLAIM_SCRIPT {
-                        (false, 1)
+                    let mode = if script == PAGE_CACHE_RECLAIM_SCRIPT {
+                        agent::ReclaimMode::PAGE_CACHE_NO_SYNC
                     } else {
-                        (true, 3)
+                        agent::ReclaimMode::FULL_SYNC
                     };
-                    agent::reclaim_settled_until(
-                        &path,
-                        token,
-                        boot,
-                        sync_first,
-                        drop_caches,
-                        true,
-                        script,
-                        deadline,
-                    )
+                    agent::reclaim_settled_until(&path, token, boot, mode, script, deadline)
                 },
             ) {
                 ReclaimOutcome::WaitUntil(due_ms) => {

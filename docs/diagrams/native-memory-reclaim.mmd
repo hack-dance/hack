@@ -1,5 +1,5 @@
 ---
-title: MemoryReclaim · bounded cold-phase and opt-in post-start guest memory return
+title: MemoryReclaim · guest return
 ---
 stateDiagram-v2
     direction TB
@@ -9,49 +9,53 @@ stateDiagram-v2
 
     state "pool running · idle" as idle
     state "cold-phase dispatched" as cold_disp
-    state "sole ready · post-start scheduled" as ps_sched
+    state "post-start scheduled" as ps_sched
     state "post-start dispatched" as ps_disp
-    state "settled · active or idle" as settled
-    state "same-boot uncertain fence" as uncertain
-    state "pool stopped · boot ended" as stopped
+    state "settled" as settled
+    state "uncertain fence" as uncertain
+    state "pool stopped" as stopped
 
     [*] --> idle : boot = 1
-    idle --> cold_disp : ColdPhaseDispatch [IdlePool, ~SameBootDispatched]
-    cold_disp --> settled : ReclaimGuestFinish + ReclaimAck
-    cold_disp --> uncertain : timeout / disconnect [inFlight -> FALSE, fence = dispatched]
-    idle --> ps_sched : StartA [opt-in, 0->1 sole ready]
-    ps_sched --> ps_disp : PostStartDispatch [SoleReadyA, ~guestPsiHigh, postCount = 0]
-    ps_sched --> settled : PostStartCancelSkipped [~SoleReadyA \/ guestPsiHigh]
-    ps_disp --> settled : ReclaimGuestFinish + ReclaimAck [one-shot]
-    ps_disp --> uncertain : timeout / disconnect [inFlight -> FALSE, fence = dispatched]
-    uncertain --> stopped : PoolStop [clear_after_boot_ended]
-    stopped --> idle : PoolRestart [boot = 2]
+    idle --> cold_disp : ColdPhaseDispatch
+    cold_disp --> settled : ReclaimAck
+    cold_disp --> uncertain : timeout / disconnect
+    idle --> ps_sched : StartA [opt-in]
+    ps_sched --> ps_disp : PostStartDispatch
+    ps_sched --> settled : PostStartCancelSkipped
+    ps_disp --> settled : ReclaimAck [one-shot]
+    ps_disp --> uncertain : timeout / disconnect
+    uncertain --> stopped : PoolStop
+    stopped --> idle : PoolRestart [boot 2]
 
     note right of cold_disp
-        Default ON after cold import or uncached build.
-        Requires 0 live runs, 0 exec sessions,
-        0 active builds; durable dispatched fence
-        before no-sync drop_caches=1 + compact=1 (8s).
+        Default ON after cold
+        import or build.
+        Requires IdlePool and
+        no same-boot fence.
+        No-sync drop_caches=1
+        + compact=1 (8 s).
         INV ColdPhaseRequiresIdle,
         NoCrossProjectReclaim.
     end note
     note right of ps_sched
-        Opt-in experiment only
-        (HACK_NATIVE_POST_START_RECLAIM=1).
-        20s delay, 128 MiB cache floor,
-        no-sync drop_caches=1 + compact=1.
-        Lingering request after StopA or StartB
-        is dropped at effect boundary (or cancelled
-        by allow_writes admission in code).
-        INV PostStartRespectsHeadroomAndState,
-        PostStartAtMostOnce.
+        Opt-in experiment:
+        0->1 sole ready run,
+        20 s, 128 MiB floor,
+        PSI = 0, no-sync
+        drop_caches=1.
+        StopA / StartB drops
+        at effect boundary.
+        INV PostStartAtMostOnce,
+        headroom & state guard.
     end note
     note left of uncertain
-        Same-boot work admission refuses
-        with memory_return_uncertain.
-        Cleanup connections stay allowed;
-        ending the VM boot clears fence.
-        INV DispatchedFenceBlocksSameBoot.
+        Same-boot admission
+        refuses with
+        memory_return_uncertain.
+        Cleanup stays allowed;
+        PoolStop clears fence.
+        INV
+        DispatchedFenceBlocksSameBoot.
     end note
 
     class idle ok

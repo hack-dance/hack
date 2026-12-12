@@ -2063,7 +2063,12 @@ async function runShapeBenchmark(spec: ShapeSpec) {
       engine: "compose",
       port: spec.composePort,
       runUp: () =>
-        dc(spec.hasBuild ? ["up", "-d", "--build"] : ["up", "-d"], 600),
+        dc(
+          spec.hasBuild && composeMode === "docker-compose"
+            ? ["up", "-d", "--build"]
+            : ["up", "-d"],
+          600
+        ),
       samples,
     });
     const activeMarkerCompose = await writeMarker(spec.composePort);

@@ -61,7 +61,7 @@ async function run(opts: {
       realTimings ? "window_seconds=10" : "window_seconds=0",
     ],
     ["max_windows=60", `max_windows=${opts.maxWindows ?? 3}`],
-    ["quiet_windows=7", "quiet_windows=2"],
+    ["quiet_windows=3", "quiet_windows=2"],
     ["quiet_ticks=$((window_seconds * 15))", `quiet_ticks=${opts.quietTicks}`],
     [
       "idle_watch_seconds=60",

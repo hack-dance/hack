@@ -181,7 +181,8 @@ mod service_logs;
 pub use log_follow::{LogFollowOptions, follow_logs};
 mod shutdown;
 pub use service_logs::{
-    ServiceLogOptions, ServiceLogResult, ServiceSelection, service_logs, service_selection,
+    ServiceLogOptions, ServiceLogResult, ServiceSelection, current_service_logs, service_logs,
+    service_selection,
 };
 pub use shutdown::{
     inspect_rebase as inspect_shutdown_rebase, recover_rebase as recover_shutdown_rebase,

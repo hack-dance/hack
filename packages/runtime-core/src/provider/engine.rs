@@ -1767,6 +1767,34 @@ mod tests {
     }
 
     #[test]
+    fn finite_logs_with_escaped_text_fit_the_runtime_control_frame() {
+        // A snapshot includes the ordered lines and a second copy split by stream.
+        // Escaped control characters expand up to sixfold in the JSON reply.
+        for byte in [0, b'"', b'\\', b'x'] {
+            let payload = vec![byte; 64 * 1024];
+            let mut frame = vec![2, 0, 0, 0];
+            frame.extend((payload.len() as u32).to_be_bytes());
+            frame.extend(payload);
+            let tail = decode_log_lines(&frame).unwrap();
+            assert!(tail.truncated);
+            let (stdout, stderr) = tail.split();
+            let result = crate::provider::graph::ServiceLogResult {
+                container: "a".repeat(64),
+                stdout,
+                stderr,
+                lines: tail.lines,
+                truncated: tail.truncated,
+            };
+            let response = serde_json::json!({
+                "v": 1, "id": "x".repeat(64), "ok": true,
+                "result": { "ok": true, "value": result }
+            });
+            let length = serde_json::to_vec(&response).unwrap().len();
+            assert!(length <= crate::service::CONTROL_FRAME_LIMIT, "{length}");
+        }
+    }
+
+    #[test]
     fn log_tails_interleave_by_engine_order_and_keep_whole_newest_lines() {
         let frame = |stream: u8, payload: &[u8]| {
             let mut bytes = vec![stream, 0, 0, 0];

@@ -5,7 +5,7 @@
 //! and read-only/pure runtime, graph, and project queries (`runtime.status`,
 //! `runtime.admit_images`, `runtime.setup_inspect`, `runtime.check_project_share`,
 //! `runtime.managed_hostname_authority`, `graph.status`, `graph.observe`,
-//! `graph.owner_status`, `graph.inspect`, `graph.foreground_owner`,
+//! `graph.owner_status`, `graph.inspect`, `graph.foreground_owner`, `graph.logs`,
 //! `project.plan`, `project.source_size`).
 //!
 //! Ownership: the process holding both exclusive `flock`s, on the private
@@ -108,6 +108,7 @@ const OPS: &[&str] = &[
     "graph.restore_selection",
     "graph.refresh_dependencies",
     "graph.run_selection",
+    "graph.logs",
     "graph.exec",
     "graph.source_compatibility",
     "graph.sleep",
@@ -140,6 +141,7 @@ const OPS: &[&str] = &[
     "graph.restore_selection",
     "graph.refresh_dependencies",
     "graph.run_selection",
+    "graph.logs",
     "graph.exec",
     "graph.source_compatibility",
     "graph.sleep",
@@ -1553,6 +1555,7 @@ fn answer(
             graph_refresh_dependencies_rpc(shared, &request.args, stream)
         }
         "graph.run_selection" => graph_run_selection_rpc(shared, &request.args),
+        "graph.logs" => graph_logs_rpc(shared, raw_body, &request.args),
         "graph.exec" => graph_exec_rpc(shared, raw_body, &request.args, stream),
         "graph.source_compatibility" => graph_source_compatibility_rpc(shared, &request.args),
         "graph.sleep" => {
@@ -2613,6 +2616,41 @@ fn graph_run_selection_rpc(shared: &Shared, args: &Value) -> Result<Value, Refus
 #[derive(Deserialize)]
 struct TypedArgsEnvelope<T> {
     args: T,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphLogsArgs {
+    run_id: String,
+    service: String,
+    tail: u16,
+}
+
+/// Finite tails keep the same bounded, ownership-checked read as the command
+/// line. The caller receives both streams and ordered lines within the control
+/// frame. No output or selection is retained on the session.
+fn graph_logs_rpc(shared: &Shared, raw_body: &[u8], args: &Value) -> Result<Value, Refusal> {
+    const BAD_ARGS: Refusal = (
+        "E_BAD_REQUEST",
+        "graph.logs requires run_id, service and tail (1 to 1000).",
+    );
+    if !args.is_object() {
+        return Err(BAD_ARGS);
+    }
+    // Decode the original bytes so duplicate selectors cannot collapse to one.
+    let parsed = serde_json::from_slice::<TypedArgsEnvelope<GraphLogsArgs>>(raw_body)
+        .map_err(|_| BAD_ARGS)?
+        .args;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    if !is_valid_service_name(&parsed.service) || !(1..=1000).contains(&parsed.tail) {
+        return Err(BAD_ARGS);
+    }
+    encode_result(crate::provider::graph::current_service_logs(
+        require_candidate(shared)?,
+        run_id,
+        &parsed.service,
+        parsed.tail,
+    ))
 }
 
 #[derive(Deserialize)]

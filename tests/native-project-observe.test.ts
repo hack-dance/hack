@@ -714,6 +714,45 @@ test("logs without a service read every service with a container, in name order"
   expect(calls[1]?.slice(6)).toEqual(["--tail", "30", "--json"]);
 });
 
+test("finite log batches overlap, join a failure and stop before the next service", async () => {
+  const opts = await fixture();
+  const calls: string[] = [];
+  const graph = multiSnapshot();
+  const readable = {
+    ...graph,
+    receipt: {
+      ...graph.receipt,
+      resources: {
+        ...graph.receipt.resources,
+        "container:worker": {
+          ...graph.receipt.resources["container:worker"],
+          id: "2".repeat(64),
+          phase: "started",
+        },
+      },
+    },
+  };
+  const invoke = async (request: { args: readonly string[] }) => {
+    if (request.args[1] !== "logs") {
+      return readable;
+    }
+    const service = request.args[5] ?? "";
+    calls.push(service);
+    if (service === "api") {
+      await Promise.resolve();
+      expect(calls).toEqual(["api", "web"]);
+      throw new Error("first read refused");
+    }
+    await Bun.sleep(5);
+    calls.push(`${service} settled`);
+    throw new Error("second read refused");
+  };
+  await expect(
+    nativeProjectAllLogs({ ...opts, invoke, tail: 20 })
+  ).rejects.toThrow("first read refused");
+  expect(calls).toEqual(["api", "web", "web settled"]);
+});
+
 test("logs without a service refuse when a container changed while reading", async () => {
   const opts = await fixture();
   let inspects = 0;

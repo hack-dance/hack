@@ -1996,6 +1996,7 @@ type NativeServiceOp =
   | "graph.restore_selection"
   | "graph.refresh_dependencies"
   | "graph.run_selection"
+  | "graph.logs"
   | "graph.exec"
   | "graph.source_compatibility"
   | "graph.sleep"
@@ -2431,24 +2432,46 @@ function selectGraphWakeServiceRequest(
   };
 }
 
-function selectGraphRunSelectionServiceRequest(
-  args: readonly string[]
+/** Select a finite tail or run selection. Followers stream directly. */
+function selectGraphSnapshotServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
 ): NativeServiceRpcRequest | undefined {
   const runId = args[3];
   const service = args[5];
   if (
-    args.length !== 7 ||
+    reportLeaseWait ||
     args[2] !== "--run-id" ||
     !NATIVE_RUN.test(runId ?? "") ||
     args[4] !== "--service" ||
-    !NATIVE_SERVICE.test(service ?? "") ||
-    args[6] !== "--json"
+    !NATIVE_SERVICE.test(service ?? "")
+  ) {
+    return undefined;
+  }
+  if (args[1] === "run-selection") {
+    if (args.length !== 7 || args[6] !== "--json") {
+      return undefined;
+    }
+    return {
+      op: "graph.run_selection",
+      args: { run_id: runId, service },
+      unwrapSingle: false,
+    };
+  }
+  const tail = args[7] ?? "";
+  if (
+    args[1] !== "logs" ||
+    args.length !== 9 ||
+    args[6] !== "--tail" ||
+    !NATIVE_TAIL.test(tail) ||
+    Number(tail) > 1000 ||
+    args[8] !== "--json"
   ) {
     return undefined;
   }
   return {
-    op: "graph.run_selection",
-    args: { run_id: runId, service },
+    op: "graph.logs",
+    args: { run_id: runId, service, tail: Number(tail) },
     unwrapSingle: false,
   };
 }
@@ -2616,10 +2639,8 @@ function selectGraphServiceRequest(
   if (args[1] === "exec") {
     return selectGraphExecServiceRequest(args, reportLeaseWait);
   }
-  if (args[1] === "run-selection") {
-    return reportLeaseWait
-      ? undefined
-      : selectGraphRunSelectionServiceRequest(args);
+  if (args[1] === "logs" || args[1] === "run-selection") {
+    return selectGraphSnapshotServiceRequest(args, reportLeaseWait);
   }
   const runId = args[3];
   if (
@@ -3832,6 +3853,8 @@ function isUncertainOnPostWriteDisconnect(op: NativeServiceOp): boolean {
   return (
     op === "runtime.up_warm" ||
     op === "image.ensure_warm" ||
+    // A second selection after a lost snapshot could read a replacement.
+    op === "graph.logs" ||
     op === "graph.exec" ||
     op === "graph.refresh_dependencies" ||
     isGraphMutationServiceOp(op)

@@ -381,6 +381,16 @@ foreground `up`, owner-mediated `down` and `down --recover`, saved-run `ps`,
 single-service `logs --follow`, finite `logs --no-follow` and noninteractive `exec`; installed live provider
 acceptance remains the gate.
 
+Finite `graph logs` reads can reuse the selected build's runtime service when
+it advertises `graph.logs`. Each request opens one observer and checks the
+container ID, start time, guest boot and graph generation around the read.
+A pending journal or dependency rebind refuses the snapshot. For multiple
+services the CLI joins up to two reads at a time and prints in name order
+after checking the final selection. The service keeps no snapshot between
+requests. The one-shot command uses the same reader when the service lacks
+this operation. If a reply is lost after dispatch, the client reports the
+uncertain read so a second selection cannot silently return another container's logs.
+
 Live logs use a separate `graph logs-follow` reader over the existing Engine relay.
 It pins the admitted container and start generation through `ObservedGuest`, without
 a mutation lease or the serial foreground control loop. A stdin lifetime pipe ends

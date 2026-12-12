@@ -3856,15 +3856,22 @@ function encodeServiceFrame(
   payload: Record<string, unknown>
 ): Uint8Array | undefined {
   const body = new TextEncoder().encode(JSON.stringify(payload));
+  const wipe = "private" in payload;
   if (
     body.byteLength === 0 ||
     body.byteLength > NATIVE_SERVICE_CONTROL_FRAME_LIMIT
   ) {
+    if (wipe) {
+      body.fill(0);
+    }
     return undefined;
   }
   const frame = new Uint8Array(4 + body.byteLength);
   new DataView(frame.buffer).setUint32(0, body.byteLength, false);
   frame.set(body, 4);
+  if (wipe) {
+    body.fill(0);
+  }
   return frame;
 }
 

@@ -164,17 +164,11 @@ fn inspect_with_owner_inner(
     let snapshot = snapshot_result?;
     let needs_owner =
         snapshot.receipt.relay_startup.is_some() && cross_checks_owner(&snapshot.receipt.phase);
-    let owner_status = if needs_owner {
-        Some(match probed_owner {
-            Some(outcome) => outcome,
-            None => match owner_probe() {
-                Ok(value) => OwnerStatusOutcome::Value { value },
-                Err(_) => OwnerStatusOutcome::Error,
-            },
-        })
-    } else {
-        None
-    };
+    // Only return an owner probe that ran concurrently with `inspect_snapshot`.
+    // If the graph transitioned into ready/sleeping after the pre-check, omit
+    // `owner_status` so the CLI falls back to its own bounded `graph owner-status`
+    // request rather than stacking another 15 s read inside `graph status`.
+    let owner_status = if needs_owner { probed_owner } else { None };
     Ok(StatusWithOwner {
         snapshot,
         owner_status,

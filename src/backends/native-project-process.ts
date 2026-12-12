@@ -479,10 +479,7 @@ async function serveGraphProcess(
       environment[key] = value;
     }
   }
-  const postStartReclaimEnv = nativePostStartReclaimEnvironment(opts.command);
-  if (postStartReclaimEnv) {
-    Object.assign(environment, postStartReclaimEnv);
-  }
+  Object.assign(environment, nativePostStartReclaimEnvironment(opts.command));
   const child = startupTimingSpawn(
     [
       opts.runtime.binary,

@@ -2799,15 +2799,23 @@ fn graph_exec_private_rpc(
         )
     })?;
     let (run_id, seconds) = validate_graph_exec_args(&envelope.args)?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(envelope.private.environment_stdin_base64.as_bytes())
-        .map(Zeroizing::new)
-        .map_err(|_| {
-            (
-                "E_BAD_REQUEST",
-                "graph.exec_private requires valid base64 private environment input.",
-            )
-        })?;
+    let mut decoded = Zeroizing::new(Vec::with_capacity(
+        (envelope.private.environment_stdin_base64.len() / 4)
+            .saturating_mul(3)
+            .saturating_add(3),
+    ));
+    if base64::engine::general_purpose::STANDARD
+        .decode_vec(
+            envelope.private.environment_stdin_base64.as_bytes(),
+            &mut decoded,
+        )
+        .is_err()
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec_private requires valid base64 private environment input.",
+        ));
+    }
     let candidate = require_candidate(shared)?;
     let managed = match crate::provider::managed_environment::receive_service_exec_bytes(
         &decoded,

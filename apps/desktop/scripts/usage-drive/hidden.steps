@@ -1,8 +1,9 @@
 # Hidden-window suppression drive (HACK-3538, see run-hidden.sh):
 # Runs with `--hidden`. Per-service `usage --by-service` and `ps` reads must
 # stay suppressed on base, branch, and switched-away tabs while the window is
-# hidden, whereas legitimate machine-wide stats sampling (`usage --details`)
-# continues in the background for running Compose services.
+# hidden (enforced on the CLI call log in run-hidden.sh, alongside the UI
+# absence checks below), whereas legitimate machine-wide stats sampling
+# (`usage --details`) continues in the background for running Compose services.
 select demo
 tab services
 wait 6500

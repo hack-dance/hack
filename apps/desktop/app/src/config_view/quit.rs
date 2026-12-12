@@ -878,7 +878,7 @@ mod tests {
                         cx,
                     )
                     .expect("patch draft");
-                    assert_eq!(a.draft_label(&file), "storefront");
+                    assert_eq!(a.draft_label(&file).as_ref(), "storefront");
                     assert_eq!(a.dirty_drafts(), [file.clone()]);
                 });
             });

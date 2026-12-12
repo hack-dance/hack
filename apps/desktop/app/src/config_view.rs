@@ -3144,8 +3144,9 @@ impl HackApp {
                 pane.recheck = Some(false);
             }
         }
-        // Record the project/checkout owner so Quit › Save all can show and
-        // save a draft created from Env › Declared by before Config opened.
+        // Record the project/checkout owner when Config hasn't opened this
+        // file yet (keep any existing Config owner intact), so Quit › Save all
+        // can show and save a draft created from Env › Declared by.
         if !self.draft_owners.contains_key(file)
             && let Some((root, native)) = self.selected_root()
             && hack_desktop_core::env_usage::config_file(&root) == file

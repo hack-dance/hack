@@ -311,7 +311,7 @@ struct MenuPopoverView: View {
         }
 
         let listContent = VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(sections.enumerated()), id: \.offset) { index, section in
+            ForEach(Array(sections.enumerated()), id: \.element.kind) { index, section in
                 if section.collapsible {
                     stoppedDisclosure(section.projects, title: section.title)
                         .padding(.top, index == 0 ? 0 : 2)
@@ -596,6 +596,11 @@ private struct ProjectRowView: View {
             .accessibilityLabel("\(project.name), \(project.state.accessibilityLabel), \(project.subtitle)")
             .accessibilityHint(actions.openHelp ?? "")
             .accessibilityAddTraits(actions.canOpen ? .isButton : [])
+            .accessibilityAction {
+                if actions.canOpen {
+                    onOpen()
+                }
+            }
 
             Spacer(minLength: 6)
 

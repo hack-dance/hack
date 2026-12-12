@@ -96,7 +96,7 @@ public struct StatusItemPresentation: Sendable, Equatable {
     }
 }
 
-public enum MenuSectionKind: Sendable, Equatable {
+public enum MenuSectionKind: Sendable, Equatable, Hashable {
     case running
     case transitioning
     case attention

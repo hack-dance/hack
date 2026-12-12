@@ -53,7 +53,7 @@ case "\$1" in
         echo '{"runtime_ok":true,"containers":[{"containerId":"demo-api-0001","project":"demo","service":"api","startedAt":"2026-01-01T00:00:00Z","cpuPercent":3.2,"memUsedBytes":222298112}]}'
         ;;
       *" --by-service "*)
-        echo '{"ok":true,"data":{"schema":"hack.usage.by-service.v1","project":"demo","backend":"compose","services":[]}}'
+        echo '{"ok":true,"data":{"schema":"hack.usage.by-service.v1","project":"demo","backend":"compose","services":[{"composeProject":"demo","service":"api","containers":1,"cpuPercent":3.2,"memUsedBytes":222298112,"memLimitBytes":2147483648}]}}'
         ;;
       *)
         echo '{"ok":false,"error":{"code":"E_FAKE","message":"unexpected usage args"}}'

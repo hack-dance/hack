@@ -6,8 +6,9 @@
 #    branch-scoped `ps --branch preview` emulated marker, and branch total.
 # 3. Missing-sample negative control ("partial"): missing service values show
 #    unknown dashes ("— —") and suppress the instance total (never 0 or partial).
-# 4. Switched-away suppression: leaving Services for Env clears shown usage and
-#    stops further per-service reads past the 5 s refresh interval.
+# 4. Switched-away suppression: leaving Services for Env clears shown usage
+#    (checked here) and stops further per-service/ps reads past the 5 s refresh
+#    interval while machine stats continue (verified in run.sh's call log).
 select demo
 tab services
 expect-usage api 3.2% 212 MiB 30
@@ -26,7 +27,7 @@ select partial
 tab services
 expect-usage api 2.0% 128 MiB 30
 expect-usage db — — 30
-expect-no-usage CPU
+expect-no-usage CPU 6
 tab env
 wait 6500
 expect-no-usage api

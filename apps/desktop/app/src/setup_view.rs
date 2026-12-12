@@ -165,7 +165,8 @@ impl HackApp {
         let scope = self.setup_flow.checking_scope.take().unwrap_or_default();
         self.setup.finish_scoped(generation, report, scope);
         let needed = self.setup.report.needed();
-        if !self.quit.is_active() && std::mem::take(&mut self.setup_on_launch) && needed {
+        let on_launch = std::mem::take(&mut self.setup_on_launch);
+        if on_launch && needed && !self.quit.is_active() {
             self.pane = Pane::Setup;
         }
         if !self.quit.is_active()
@@ -1270,6 +1271,10 @@ mod gate_tests {
                     a.pane,
                     Pane::Project,
                     "setup_on_launch must not steal focus from the quit prompt"
+                );
+                assert!(
+                    !a.setup_on_launch,
+                    "launch flag is consumed so cancelling quit does not jump to Setup later"
                 );
                 let g2 = a.setup.begin();
                 a.setup_checked(g2, missing_cli, cx);

@@ -131,13 +131,16 @@ STANDIN
     || { echo "pass $n: legitimate machine stats sample did not run"; ok=0; }
   grep -qx "doctor --help" "$T/calls" \
     || { echo "pass $n: expected doctor --help capability probe"; ok=0; }
-  grep -q '^env list --json' "$T/calls" \
+  grep -q "^env list --json.*--path $T/partial" "$T/calls" \
     || { echo "pass $n: switched-away env tab did not open"; ok=0; }
   # Switched-away suppression: no per-service usage or ps read after switching
-  # from Services to Env (`env list --json ...`).
-  after_env=$(awk 'seen && (/^usage --json --by-service / || /^ps --json /) { print } /^env list --json/ { seen = 1 }' "$T/calls")
+  # from partial's Services tab to Env (`env list --json ... --path $T/partial`),
+  # while legitimate machine-wide stats sampling continues during the 6.5 s wait.
+  after_env=$(awk -v marker="$T/partial" 'seen && (/^usage --json --by-service / || /^ps --json /) { print } /^env list --json/ && index($0, marker) { seen = 1 }' "$T/calls")
   [ -z "$after_env" ] \
     || { echo "pass $n: per-service usage/ps ran while switched away: $after_env"; ok=0; }
+  awk -v marker="$T/partial" 'seen && /^usage --json --details --no-host$/ { found = 1 } /^env list --json/ && index($0, marker) { seen = 1 } END { exit !found }' "$T/calls" \
+    || { echo "pass $n: legitimate machine stats sample did not continue while switched away"; ok=0; }
   # Read-only allowlist: per-service usage, legitimate machine stats, ps,
   # startup reads (version, daemon status, doctor --help/json), env list, logs.
   bad=$(grep -v \

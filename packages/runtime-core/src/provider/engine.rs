@@ -80,12 +80,18 @@ pub(in crate::provider) fn valid_timestamp(text: &str) -> bool {
     })
 }
 const ENGINE_CACHE_CAPACITY: usize = 8;
-/// Disable HTTP keep-alive socket reuse across cached requests: `Client` uses
-/// `retry::never()` so a half-closed UDS connection dropped by `dockerd` or
-/// the VM relay would fail the next request instead of reconnecting. Caching
-/// `Client` still reuses its Tokio runtime and skips `GET /version` via
-/// cached `EngineInfo`, while dialing a fresh local AF_UNIX socket costs ~30 µs.
+/// Keep mutating HTTP requests (`POST`/`PUT`/`DELETE` or requests with a body)
+/// off the idle connection pool: `Client` uses `retry::never()` so a half-closed
+/// UDS connection dropped by `dockerd` or the VM relay can never fail a mutation
+/// as uncertain. Read-only `GET` requests use a separate bounded keep-alive pool
+/// (`ENGINE_READ_POOL_MAX_IDLE_PER_HOST`) so high-frequency inspections reuse
+/// warm host->vsock->guest->dockerd connections instead of dialing a fresh vsock
+/// bridge per call. Hyper's pool evicts idle sockets that have received EOF
+/// before checkout; any transport error after dispatch still fails closed and
+/// evicts the cache entry without replaying.
 const ENGINE_POOL_MAX_IDLE_PER_HOST: usize = 0;
+const ENGINE_READ_POOL_MAX_IDLE_PER_HOST: usize = 4;
+const ENGINE_READ_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct EngineCacheKey {
@@ -118,6 +124,7 @@ impl EngineCacheKey {
 
 struct CachedEngine {
     client: Client,
+    read_client: Client,
     info: Option<EngineInfo>,
     last_used: u64,
 }
@@ -134,17 +141,17 @@ impl EngineCache {
         self.clock
     }
 
-    fn get_or_insert_client(
+    fn get_or_insert_clients(
         &mut self,
         key: &EngineCacheKey,
-        build: impl FnOnce() -> Result<Client, CandidateError>,
-    ) -> Result<Client, CandidateError> {
+        build: impl FnOnce() -> Result<(Client, Client), CandidateError>,
+    ) -> Result<(Client, Client), CandidateError> {
         let tick = self.next_tick();
         if let Some(entry) = self.entries.get_mut(key) {
             entry.last_used = tick;
-            return Ok(entry.client.clone());
+            return Ok((entry.client.clone(), entry.read_client.clone()));
         }
-        let client = build()?;
+        let (client, read_client) = build()?;
         if self.entries.len() >= ENGINE_CACHE_CAPACITY
             && let Some(oldest) = self
                 .entries
@@ -158,11 +165,12 @@ impl EngineCache {
             key.clone(),
             CachedEngine {
                 client: client.clone(),
+                read_client: read_client.clone(),
                 info: None,
                 last_used: tick,
             },
         );
-        Ok(client)
+        Ok((client, read_client))
     }
 
     fn get_info(&mut self, key: &EngineCacheKey) -> Option<EngineInfo> {
@@ -224,21 +232,31 @@ fn evict_engine_cache(key: Option<&EngineCacheKey>) {
     }
 }
 
-fn build_uds_client(socket: &Path, timeout: Duration) -> Result<Client, CandidateError> {
-    Client::builder()
+fn build_uds_client(
+    socket: &Path,
+    timeout: Duration,
+    max_idle_per_host: usize,
+    idle_timeout: Option<Duration>,
+) -> Result<Client, CandidateError> {
+    let mut builder = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .unix_socket(socket.to_owned())
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(3))
-        .pool_max_idle_per_host(ENGINE_POOL_MAX_IDLE_PER_HOST)
+        .pool_max_idle_per_host(max_idle_per_host);
+    if let Some(idle) = idle_timeout {
+        builder = builder.pool_idle_timeout(idle);
+    }
+    builder
         .build()
         .map_err(|_| failure("Cannot initialize the private engine transport."))
 }
 
 struct Transport {
     client: Client,
+    read_client: Option<Client>,
     timeout: Duration,
     admission_deadline: Option<Instant>,
     observation_deadline: Option<Instant>,
@@ -247,9 +265,10 @@ struct Transport {
 
 impl Transport {
     fn new(socket: &Path, timeout: Duration) -> Result<Self, CandidateError> {
-        let client = build_uds_client(socket, timeout)?;
+        let client = build_uds_client(socket, timeout, ENGINE_POOL_MAX_IDLE_PER_HOST, None)?;
         Ok(Self {
             client,
+            read_client: None,
             timeout,
             admission_deadline: None,
             observation_deadline: None,
@@ -258,12 +277,23 @@ impl Transport {
     }
 
     fn cached(key: EngineCacheKey, timeout: Duration) -> Result<Self, CandidateError> {
-        let client = engine_cache()
+        let (client, read_client) = engine_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_client(&key, || build_uds_client(&key.socket, timeout))?;
+            .get_or_insert_clients(&key, || {
+                let mutation =
+                    build_uds_client(&key.socket, timeout, ENGINE_POOL_MAX_IDLE_PER_HOST, None)?;
+                let read = build_uds_client(
+                    &key.socket,
+                    timeout,
+                    ENGINE_READ_POOL_MAX_IDLE_PER_HOST,
+                    Some(ENGINE_READ_POOL_IDLE_TIMEOUT),
+                )?;
+                Ok((mutation, read))
+            })?;
         Ok(Self {
             client,
+            read_client: Some(read_client),
             timeout,
             admission_deadline: None,
             observation_deadline: None,
@@ -331,12 +361,38 @@ impl Transport {
             .map_err(|(error, _)| error)
     }
 
+    /// Dispatch a request reusing this transport's cached client(s) while using
+    /// the caller's exact `deadline` (without clamping to `self.timeout`), for
+    /// operations like `service_exec` and `service_one_off` that carry their own
+    /// explicit command timeout budget.
+    fn request_bytes_with_explicit_deadline(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, CandidateError> {
+        self.request_bytes_inner(method, path, body, Some(deadline), true)
+            .map_err(|(error, _)| error)
+    }
+
     fn request_bytes_until_classified(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
         deadline: Option<Instant>,
+    ) -> Result<Vec<u8>, (CandidateError, bool)> {
+        self.request_bytes_inner(method, path, body, deadline, false)
+    }
+
+    fn request_bytes_inner(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        deadline: Option<Instant>,
+        explicit_deadline_only: bool,
     ) -> Result<Vec<u8>, (CandidateError, bool)> {
         if !path.starts_with('/')
             || path.starts_with("//")
@@ -369,14 +425,24 @@ impl Transport {
             Duration::from_millis(35),
             Duration::from_millis(75),
         ];
+        // Idempotent read-only GET requests reuse warm keep-alive connections via
+        // `read_client` (hyper's pool automatically drops idle sockets that have
+        // received EOF before checkout). Mutations never use `read_client` and
+        // never pool idle sockets.
+        let use_read_pool = method == Method::GET && body.is_none() && self.read_client.is_some();
         let mut attempt = 0usize;
         let response = loop {
             // This runs after guest/admission verification and encoding, immediately
             // before dispatch. A connection wait cannot extend the original budget.
             // Cleanup observations and deletion remain possible after expiry; owned
             // stop has its separate cleanup-only batch transport and deadline.
+            let default_timeout = if explicit_deadline_only {
+                Duration::MAX
+            } else {
+                self.timeout
+            };
             let timeout = request_timeout(
-                self.timeout,
+                default_timeout,
                 requires_admission
                     .then_some(self.admission_deadline)
                     .flatten(),
@@ -386,8 +452,12 @@ impl Transport {
                 },
             )
             .map_err(|error| (error, true))?;
-            let mut request = self
-                .client
+            let active_client = if use_read_pool {
+                self.read_client.as_ref().expect("checked read_client")
+            } else {
+                &self.client
+            };
+            let mut request = active_client
                 .request(method.clone(), format!("http://hack-local{path}"))
                 .timeout(timeout);
             if let Some(encoded) = &encoded {
@@ -2215,6 +2285,114 @@ mod tests {
         server.join().unwrap();
         let _ = std::fs::remove_file(&transient_path);
         let _ = std::fs::remove_file(&replacement_path);
+    }
+
+    #[test]
+    fn cached_read_pool_reuses_get_connections_evicts_closed_idle_and_isolates_mutations() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let suffix = format!("{}-{}", std::process::id(), crate::node::now());
+        let sock_path = std::env::temp_dir().join(format!("hc-keepalive-{suffix}.sock"));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_for_thread = Arc::clone(&accepts);
+        let conn1_closed = Arc::new(AtomicBool::new(false));
+        let conn1_closed_for_thread = Arc::clone(&conn1_closed);
+
+        // Connection 1: serves 3 keep-alive GET requests then closes after the 3rd reply.
+        // Connection 2: serves 1 GET request after hyper's pool discards closed conn 1.
+        // Connection 3: receives 1 POST request and closes without replying -> must fail closed, zero retry.
+        let server = std::thread::spawn(move || {
+            let write_ok = |socket: &mut std::os::unix::net::UnixStream, close: bool| {
+                let body = "OK";
+                let conn = if close { "close" } else { "keep-alive" };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).unwrap();
+            };
+
+            // Conn 1: serve 3 GETs over one keep-alive connection, then drop cleanly.
+            let (mut s1, _) = listener.accept().unwrap();
+            accepts_for_thread.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 4096];
+            for _ in 0..3 {
+                let n = s1.read(&mut buf).unwrap();
+                assert!(n > 0);
+                write_ok(&mut s1, false);
+            }
+            drop(s1);
+            conn1_closed_for_thread.store(true, Ordering::SeqCst);
+
+            // Conn 2: fresh GET after conn 1 EOF was observed by hyper's pool.
+            let (mut s2, _) = listener.accept().unwrap();
+            accepts_for_thread.fetch_add(1, Ordering::SeqCst);
+            let n = s2.read(&mut buf).unwrap();
+            assert!(n > 0);
+            write_ok(&mut s2, true);
+            drop(s2);
+
+            // Conn 3: POST request -> read request and drop without replying.
+            let (mut s3, _) = listener.accept().unwrap();
+            accepts_for_thread.fetch_add(1, Ordering::SeqCst);
+            let n = s3.read(&mut buf).unwrap();
+            assert!(n > 0);
+            drop(s3);
+        });
+
+        let key = EngineCacheKey::for_socket(sock_path.clone(), "boot-ka".into(), "inc-ka".into())
+            .expect("keepalive socket key");
+        let transport = Transport::cached(key.clone(), Duration::from_secs(2)).unwrap();
+
+        // 3 sequential GETs reuse 1 connection.
+        for _ in 0..3 {
+            let bytes = transport
+                .request_bytes(Method::GET, "/_ping", None)
+                .unwrap();
+            assert_eq!(bytes, b"OK");
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Wait until the server thread has closed conn 1, then poll until hyper's
+        // background task observes EOF and opens fresh conn 2 without a fixed sleep.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !conn1_closed.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        assert!(conn1_closed.load(Ordering::SeqCst));
+        let mut bytes = None;
+        while Instant::now() < wait_deadline {
+            match transport.request_bytes(Method::GET, "/_ping", None) {
+                Ok(reply) => {
+                    bytes = Some(reply);
+                    break;
+                }
+                Err(_) if accepts.load(Ordering::SeqCst) == 1 => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("unexpected 4th GET error: {err:?}"),
+            }
+        }
+        assert_eq!(bytes.expect("4th GET must succeed on conn 2"), b"OK");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        // Mutation (POST) uses fresh non-pooled conn 3 and must fail closed without retrying.
+        let (err, pre_send) = transport
+            .request_bytes_until_classified(Method::POST, "/v1.53/images/prune", None, None)
+            .expect_err("dropped POST must fail closed as uncertain");
+        assert!(!pre_send);
+        assert_eq!(err.code, "engine_protocol");
+        assert_eq!(accepts.load(Ordering::SeqCst), 3);
+
+        evict_engine_cache(Some(&key));
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }
 

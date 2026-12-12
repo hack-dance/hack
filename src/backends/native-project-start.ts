@@ -4112,6 +4112,29 @@ async function startNativeProjectAttempt(
       }
     }
   }
+  const artifact = join(dirname(opts.runtime.binary), "hack-relay-guest");
+  const hashRelayArtifact = async (): Promise<string> => {
+    const artifactFile = Bun.file(artifact);
+    if (
+      !(await artifactFile.exists()) ||
+      artifactFile.size > 16 * 1024 * 1024 ||
+      artifactFile.size === 0
+    ) {
+      throw new ClosedCliError(
+        "Native foreground up requires the bundled hack-relay-guest artifact."
+      );
+    }
+    return createHash("sha256")
+      .update(new Uint8Array(await artifactFile.arrayBuffer()))
+      .digest("hex");
+  };
+  // Start hashing the read-only local relay artifact once static review has
+  // admitted the graph; keep source preflight strictly after static review
+  // because `addNativeProjectShare` can stop an idle pool when extending shares.
+  const artifactHashPromise = hashRelayArtifact().then(
+    (value) => ({ status: "fulfilled" as const, value }),
+    (reason: unknown) => ({ status: "rejected" as const, reason })
+  );
   const initialized = await preflightNativeProjectSource({
     bridgeDemand:
       activeBridges > 0
@@ -4139,32 +4162,19 @@ async function startNativeProjectAttempt(
       check: deps.sourceSize,
     }),
   ]);
-  const artifact = join(dirname(opts.runtime.binary), "hack-relay-guest");
-  const hashRelayArtifact = async (): Promise<string> => {
-    const artifactFile = Bun.file(artifact);
-    if (
-      !(await artifactFile.exists()) ||
-      artifactFile.size > 16 * 1024 * 1024 ||
-      artifactFile.size === 0
-    ) {
-      throw new ClosedCliError(
-        "Native foreground up requires the bundled hack-relay-guest artifact."
-      );
-    }
-    return createHash("sha256")
-      .update(new Uint8Array(await artifactFile.arrayBuffer()))
-      .digest("hex");
-  };
   // Refuse malformed or unacquirable references before hooks, VM or provider start.
-  const [imagesResult, artifactHashResult] = await Promise.allSettled([
+  const [imagesResult, artifactHashResult] = await Promise.all([
     admitNativeProjectImages({
       runtime: opts.runtime,
       projectRoot: opts.scope.projectRoot,
       specs,
       signal: opts.signal,
       invoke: deps.invoke,
-    }),
-    hashRelayArtifact(),
+    }).then(
+      (value) => ({ status: "fulfilled" as const, value }),
+      (reason: unknown) => ({ status: "rejected" as const, reason })
+    ),
+    artifactHashPromise,
   ]);
   if (imagesResult.status === "rejected") {
     throw imagesResult.reason;

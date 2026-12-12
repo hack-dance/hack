@@ -927,20 +927,31 @@ pub fn request(
     run: &str,
     remove_data: Option<bool>,
 ) -> Result<Value, CandidateError> {
-    request_with_append_guard(candidate, run, remove_data, false)
+    request_with_append_guard_timeout(candidate, run, remove_data, false, Duration::from_secs(570))
+}
+
+/// Bounded read-only owner status query for `graph.status_with_owner`, matching
+/// the CLI's 15 s owner-status bound instead of the 570 s cleanup bound.
+pub(super) fn request_status_bounded(
+    candidate: &Candidate,
+    run: &str,
+    read_timeout: Duration,
+) -> Result<Value, CandidateError> {
+    request_with_append_guard_timeout(candidate, run, None, false, read_timeout)
 }
 
 /// Hold a retaining stop only while the live owner is appending services.
 /// The frontend can then perform its independently fenced data-only removal.
 pub fn cancel_append_request(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
-    request_with_append_guard(candidate, run, Some(false), true)
+    request_with_append_guard_timeout(candidate, run, Some(false), true, Duration::from_secs(570))
 }
 
-fn request_with_append_guard(
+fn request_with_append_guard_timeout(
     candidate: &Candidate,
     run: &str,
     remove_data: Option<bool>,
     cancel_append: bool,
+    read_timeout: Duration,
 ) -> Result<Value, CandidateError> {
     let pin = transport::Pin::load(candidate, run)?;
     // A cleanup diagnostic may name only services in this pinned run's receipt.
@@ -961,7 +972,7 @@ fn request_with_append_guard(
         },
         Duration::from_secs(5),
     )?;
-    let response: Value = transport::read(&mut stream, Duration::from_secs(570), 256 * 1024)?;
+    let response: Value = transport::read(&mut stream, read_timeout, 256 * 1024)?;
     let current = response
         .get("stop_failures")
         .and_then(|_| admitted_services(candidate, run));

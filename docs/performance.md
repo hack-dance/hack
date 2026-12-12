@@ -60,6 +60,16 @@ Use `--bundle` to select a CLI and executor together, or set `--hack` and
 `--native-tool` separately. The harness passes the resolved executor to the CLI
 through `HACK_NATIVE_BINARY` and uses it directly for runtime status and teardown.
 
+Each shape starts with a fresh native home. The harness runs `native setup` in
+that home before timing the first start. For offline setup pass
+`--engine-archive <file> --network-tools-directory <directory>`. The older
+`--docker-archive` spelling is an alias for `--engine-archive`. Include
+`--builder <file>` for `multi-service` or `all` because the API builds an image.
+To consent to pinned downloads instead, pass `--accept-downloads` alone.
+The dry run prints the planned setup arguments without requiring these inputs.
+Setup failure stops the run before either engine starts and leaves an
+inconclusive result.
+
 On interruption it stops starting work, awaits in-flight commands, and attempts
 every registered teardown before deleting owned state and releasing the exact
 lock it created. Failed teardown, uncertain process inspection, or an endpoint

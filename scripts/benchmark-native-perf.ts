@@ -39,7 +39,7 @@ import {
   summarizeNumbers,
 } from "./lib/native-perf-bench.ts";
 /**
- * Repeatable matched benchmark comparing Hack Native (`hack-vmm` / `smolvm`)
+ * Repeatable matched benchmark comparing Hack Native (`hack-vmm`)
  * against Docker Compose (OrbStack) across two project shapes:
  *
  *   1. `web-postgres`  — `examples/configs/web-postgres` (2 services + deps initializer)
@@ -65,9 +65,10 @@ import {
  *     --out /path/to/out-dir \
  *     [--shape web-postgres|multi-service|all] \
  *     [--pairs 5] [--max-load 30] [--idle-seconds 60] [--settle-seconds 60] \
- *     [--vmm auto|hack-vmm|smolvm] [--compose-mode docker-compose|hack-compose] \
+ *     [--vmm auto|hack-vmm] [--compose-mode docker-compose|hack-compose] \
  *     [--lock-file ~/.local/state/hack-design/locks/native-bench.lock] \
- *     [--smolvm-archive /path/to/smolvm.tar.gz] [--docker-archive /path/to/docker.tgz] \
+ *     --engine-archive /path/to/docker.tgz --network-tools-directory /path/to/packages \
+ *     --builder /path/to/buildx \
  *     [--work-root /short/existing/parent] [--keep-homes] [--no-lock] [--skip-sleep]
  */
 import {
@@ -138,7 +139,8 @@ const { values } = parseArgs({
     "lock-file": { type: "string", default: DEFAULT_LOCK_FILE },
     "no-lock": { type: "boolean", default: false },
     "allow-existing-vm": { type: "boolean", default: false },
-    "smolvm-archive": { type: "string" },
+    "accept-downloads": { type: "boolean" },
+    "engine-archive": { type: "string" },
     "docker-archive": { type: "string" },
     "network-tools-directory": { type: "string" },
     builder: { type: "string" },
@@ -184,8 +186,8 @@ const selectedShapes: readonly ShapeId[] =
   shapeArg === "all" ? ["web-postgres", "multi-service"] : [shapeArg];
 
 const vmmArg = values.vmm ?? "auto";
-if (vmmArg !== "auto" && vmmArg !== "hack-vmm" && vmmArg !== "smolvm") {
-  fail("--vmm must be auto, hack-vmm, or smolvm");
+if (vmmArg !== "auto" && vmmArg !== "hack-vmm") {
+  fail("--vmm must be auto or hack-vmm");
 }
 
 const composeMode = values["compose-mode"] ?? "docker-compose";
@@ -1675,33 +1677,59 @@ async function runAlternatingPairs(opts: {
   };
 }
 
-async function runNativeSetupIfRequested(
+function nativeSetupInputs(): string[] {
+  const engine = values["engine-archive"] ?? values["docker-archive"];
+  const network = values["network-tools-directory"];
+  const builder = values.builder;
+  const offline = [engine, network, builder].some((arg) => arg !== undefined);
+  if (values["accept-downloads"]) {
+    if (offline) {
+      fail("--accept-downloads cannot be combined with offline setup inputs");
+    }
+    return ["--accept-downloads"];
+  }
+  if (dryRun && !offline) {
+    return [];
+  }
+  if (
+    values["engine-archive"] !== undefined &&
+    values["docker-archive"] !== undefined
+  ) {
+    fail("pass only one of --engine-archive and --docker-archive");
+  }
+  if (!(engine && network)) {
+    fail(
+      "native setup requires --engine-archive and --network-tools-directory together, or --accept-downloads"
+    );
+  }
+  if (
+    !builder &&
+    (builder !== undefined ||
+      selectedShapes.some((id) => ALL_SHAPES[id].hasBuild))
+  ) {
+    fail("offline setup needs a valid --builder for shapes that build images");
+  }
+  return [
+    "--engine-archive",
+    resolve(engine),
+    "--network-tools-directory",
+    resolve(network),
+    ...(builder ? ["--builder", resolve(builder)] : []),
+  ];
+}
+
+const setupInputs = nativeSetupInputs();
+
+async function runNativeSetup(
   spec: ShapeSpec,
   hk: ShapeRunners["hk"]
 ): Promise<void> {
-  if (
-    !(
-      values["smolvm-archive"] &&
-      values["docker-archive"] &&
-      values["network-tools-directory"]
-    )
-  ) {
-    return;
-  }
-  const setupArgs = [
-    "native",
-    "setup",
-    "--archive",
-    resolve(values["smolvm-archive"]),
-    "--engine-archive",
-    resolve(values["docker-archive"]),
-    "--network-tools-directory",
-    resolve(values["network-tools-directory"]),
-    ...(values.builder ? ["--builder", resolve(values.builder)] : []),
-    "--json",
-  ];
-  log(`${spec.id}: running offline native setup`);
-  const setupRes = await hk(setupArgs, undefined, 600);
+  log(`${spec.id}: preparing isolated native home`);
+  const setupRes = await hk(
+    ["native", "setup", ...setupInputs, "--json"],
+    undefined,
+    600
+  );
   if (setupRes.exitCode !== 0) {
     throw new Error(
       `native setup failed (rc=${setupRes.exitCode}): ${(setupRes.stderr || setupRes.stdout).slice(-500)}`
@@ -1837,6 +1865,8 @@ async function runShapeBenchmark(spec: ShapeSpec) {
     dc,
   };
 
+  // Setup only stages files. No engine has started and no down is valid yet.
+  await runNativeSetup(spec, hk);
   const configImagesResult = await runCmd({
     argv: ["docker", "compose", ...composeFiles, "config", "--images"],
     cwd: composeProject,
@@ -1891,7 +1921,6 @@ async function runShapeBenchmark(spec: ShapeSpec) {
   teardowns.push(cleanupShape);
 
   try {
-    await runNativeSetupIfRequested(spec, hk);
     await runFirstStartArm({
       spec,
       engine: "native",
@@ -2045,6 +2074,7 @@ async function main(): Promise<void> {
       idleSeconds,
       settleSeconds,
       vmm: vmmArg,
+      nativeSetup: setupInputs,
       composeMode,
       dockerContext,
       lockFile: noLock ? null : lockFile,

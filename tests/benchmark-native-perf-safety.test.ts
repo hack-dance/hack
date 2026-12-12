@@ -27,6 +27,7 @@ import {
   verifiedResponder,
   verifiedSleep,
 } from "../scripts/lib/native-perf-probes.ts";
+import { nativeSetupInspection } from "./helpers/native-setup-inspection.ts";
 
 describe("benchmark ownership and evidence", () => {
   test("paired comparisons use only the intersection of qualified round ids", () => {
@@ -330,7 +331,56 @@ describe("benchmark ownership and evidence", () => {
   });
 });
 
-for (const scenario of ["failure", "teardown-failure", "signal"] as const) {
+test("setup validation runs before creating output or launching commands", () => {
+  const parent = mkdtempSync(
+    join(process.platform === "darwin" ? "/private/tmp" : "/tmp", "bp-")
+  );
+  try {
+    const offline = [
+      "--engine-archive",
+      "engine",
+      "--network-tools-directory",
+      "net",
+    ];
+    for (const args of [
+      [],
+      ["--engine-archive", "engine"],
+      ["--network-tools-directory", "net"],
+      ["--builder", "builder"],
+      [...offline, "--accept-downloads"],
+      [...offline, "--docker-archive", "other"],
+      [...offline, "--shape", "multi-service"],
+      [...offline, "--shape", "all"],
+      ["--accept-downloads", "--builder", "builder"],
+    ]) {
+      const result = Bun.spawnSync([
+        process.execPath,
+        resolve(import.meta.dir, "../scripts/benchmark-native-perf.ts"),
+        "--out",
+        join(parent, "out"),
+        "--work-root",
+        parent,
+        "--lock-file",
+        join(parent, "lock"),
+        ...args,
+      ]);
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr.toString()).toMatch(
+        /--(accept-downloads|engine-archive|builder)/
+      );
+      expect(readdirSync(parent)).toEqual([]);
+    }
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of [
+  "setup-failure",
+  "failure",
+  "teardown-failure",
+  "signal",
+] as const) {
   test(`real harness with fake engines: ${scenario}, sentinel preservation and lock ordering`, async () => {
     const parent = mkdtempSync(
       join(process.platform === "darwin" ? "/private/tmp" : "/tmp", "bp-")
@@ -354,6 +404,16 @@ for (const scenario of ["failure", "teardown-failure", "signal"] as const) {
         executor,
         `#!${process.execPath}
 import { appendFileSync, existsSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("setup")) {
+  if (args.includes("inspect")) {
+    console.log(${JSON.stringify(JSON.stringify(nativeSetupInspection("not_set_up")))});
+  } else {
+    appendFileSync(${JSON.stringify(events)}, "executor " + JSON.stringify(args) + "\\n");
+    console.log('{"status":"installed","files":[]}');
+  }
+  process.exit(0);
+}
 if (process.argv.includes("down")) {
   appendFileSync(${JSON.stringify(events)}, "executor down lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
 }
@@ -369,6 +429,16 @@ const args = process.argv.slice(2);
 const record = (s) => appendFileSync(${JSON.stringify(events)}, s + " lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
 if (process.env.HACK_RUNTIME_BACKEND === "native") {
   record("cli " + args[0] + " selected=" + (process.env.HACK_NATIVE_BINARY === ${JSON.stringify(executor)}));
+  const root = process.cwd().slice(0, -2);
+  record("isolated=" + (root.startsWith(${JSON.stringify(join(parent, "hnp-"))}) && process.env.HACK_NATIVE_HOME === root + "/n" && process.env.HOME === root + "/u"));
+}
+if (args[0] === "native" && args[1] === "setup") {
+  record(args.join(" "));
+  if (${scenario === "setup-failure"}) process.exit(7);
+  // Exercise the real setup parser and forwarding contract without a VM.
+  record("home " + process.env.HACK_NATIVE_HOME);
+  const cli = Bun.spawnSync([process.execPath, ${JSON.stringify(resolve(import.meta.dir, "../index.ts"))}, ...args], { stdout: "inherit", stderr: "inherit" });
+  process.exit(cli.exitCode);
 }
 if (args.includes("up")) {
   record("up");
@@ -406,6 +476,19 @@ if (args.includes("inspect")) process.exit(1);
       if (base === 0) {
         throw new Error("unable to allocate isolated fixture ports");
       }
+      const engine = join(parent, "engine archive");
+      const network = join(parent, "network");
+      const builder = join(parent, "buildx");
+      const setup =
+        scenario === "signal"
+          ? ["--accept-downloads"]
+          : [
+              scenario === "failure" ? "--docker-archive" : "--engine-archive",
+              engine,
+              "--network-tools-directory",
+              network,
+              ...(scenario === "failure" ? [] : ["--builder", builder]),
+            ];
       const child = Bun.spawn(
         [
           process.execPath,
@@ -421,8 +504,9 @@ if (args.includes("inspect")) process.exit(1);
           "--lock-file",
           lock,
           "--allow-existing-vm",
+          ...setup,
           "--shape",
-          "web-postgres",
+          scenario === "setup-failure" ? "multi-service" : "web-postgres",
           "--compose-mode",
           "hack-compose",
           "--port-base",
@@ -445,11 +529,40 @@ if (args.includes("inspect")) process.exit(1);
       expect(exitCode).not.toBe(0);
       expect(stderr).not.toContain("command not found");
       const log = readFileSync(events, "utf8");
-      expect(log).toContain("cli up selected=true lock=true");
-      expect(log).toContain("cli down selected=true lock=true");
-      expect(log).toContain("executor down lock=true");
+      const expected = setup.map((arg) =>
+        arg === "--docker-archive" ? "--engine-archive" : arg
+      );
+      const setupEvent = `native setup ${expected.join(" ")} --json lock=true`;
+      expect(log).toContain("cli native selected=true lock=true");
+      expect(log.split(setupEvent)).toHaveLength(2);
+      expect(log).not.toContain("isolated=false");
+      if (scenario === "setup-failure") {
+        expect(stderr).toContain("native setup failed (rc=7)");
+        expect(log).not.toContain("cli up");
+        expect(log).not.toContain("down lock=");
+      } else {
+        const home = log.match(/^home (.+) lock=true$/m)?.[1];
+        if (!home) {
+          throw new Error("setup did not record its isolated native home");
+        }
+        const forwarded = JSON.parse(
+          log.match(/^executor (\[.+\])$/m)?.[1] ?? "[]"
+        ) as string[];
+        expect(forwarded).toEqual([
+          "--candidate-root",
+          home,
+          "runtime",
+          "setup",
+          "--no-interactive",
+          "--json",
+          ...expected,
+        ]);
+        expect(log).toContain("cli up selected=true lock=true");
+        expect(log.indexOf(setupEvent)).toBeLessThan(log.indexOf("cli up"));
+        expect(log).toContain("cli down selected=true lock=true");
+        expect(log).toContain("executor down lock=true");
+      }
       expect(log).not.toContain("selected=false");
-      expect(log).toContain("down lock=true");
       expect(log).not.toContain("image rm");
       expect(log).not.toContain("--rmi");
       if (scenario === "signal") {

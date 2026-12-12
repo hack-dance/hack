@@ -48,6 +48,71 @@ executable build and engine load.
 
 ## Runtime footprint benchmark
 
+### Matched native and Compose harness
+
+`scripts/benchmark-native-perf.ts --dry-run` prints its plan without creating
+runtime state. A real run needs a dedicated native slot. `--work-root` names an
+existing short **parent** directory: the harness exclusively creates a new
+`hnp-*` child and never reuses the parent's existing project or home directories.
+The default parent is the system temporary directory, canonicalized for sockets.
+
+Use `--bundle` to select a CLI and executor together, or set `--hack` and
+`--native-tool` separately. The harness passes the resolved executor to the CLI
+through `HACK_NATIVE_BINARY` and uses it directly for runtime status and teardown.
+
+Each shape starts with a fresh native home. The harness runs `native setup` in
+that home before timing the first start. For offline setup pass
+`--engine-archive <file> --network-tools-directory <directory>`. The older
+`--docker-archive` spelling is an alias for `--engine-archive`. Include
+`--builder <file>` for `multi-service` or `all` because the API builds an image.
+To consent to pinned downloads instead, pass `--accept-downloads` alone.
+The dry run prints the planned setup arguments without requiring these inputs.
+Setup failure stops the run before either engine starts and leaves an
+inconclusive result.
+
+Give each run a fresh output directory. The default run measures uninstrumented
+commands. Use a separate diagnostic run with `--capture-timings` for first start,
+warm start, status and shutdown. On a CLI with restart timing support,
+`--restart-timings` adds restart to that set. Each requested trace must contain a
+successful CLI total. Diagnostic runs omit speed ratios. First starts are also
+unscored because Compose may already have images in its shared cache.
+
+On interruption it stops starting work, awaits in-flight commands, and attempts
+every registered teardown before deleting owned state and releasing the exact
+lock it created. Failed teardown, uncertain process inspection, or an endpoint
+that still accepts TCP connections retains state and the lock for manual recovery.
+Inspect the retained run and finish its teardown before removing its lock. Shared
+Docker image tags and build caches are retained, even after an inspect failure.
+`--keep-homes` retains successfully stopped state as well.
+
+Readiness requires HTTP 200 from the identity installed in the isolated fixture.
+Both shapes write and read back a unique Postgres value, then check it outside
+the timed interval after warm start, restart, wake and stopped-pool startup.
+Both engines poll during restart so the first response from a new application
+boot can be timed before the command returns. A failed command or missing
+pre-restart boot leaves readiness inconclusive. Sleep records command return.
+Wake keeps the publisher open and requires the
+same application boot observed before sleep and independent `ps --json` readback
+of the same run and containers changing from running to paused. Without that
+transition, the wake result stays inconclusive. `--port-base` selects four consecutive
+loopback ports (default 18441). Missing marker readback, old responders, timeouts and load-gate failures
+cannot qualify a successful readiness sample. Flagged samples are never used as
+a fallback. Paired comparisons use the intersection of qualified pair IDs on both
+engines; unmatched observations remain raw diagnostics. All launch modes read the
+benchmark port, environment and network settings from the copied base Compose file.
+The harness writes each timed sample to `samples.jsonl` before reporting an error.
+A command failure, missing proof or load violation makes the run exit nonzero.
+Inspect `inconclusive.json` and the saved samples before retrying in a fresh directory.
+The `hack-native-perf-matched/1` result retains raw samples, per-pair ratios
+and distribution summaries. The table divides the two arm medians.
+
+CLI CPU, VM CPU and physical footprint have different scopes. The loop CPU
+window includes both arms and idle time. Short-lived helpers may escape the
+snapshots. Each window reports the largest footprint observed during that
+window and keeps process lifetime peaks separately. Compose VM totals include
+unrelated workloads. Its logical image sizes cannot be compared with allocated
+native home bytes. These observations cannot establish a resource ratio.
+
 `scripts/benchmark-runtime-footprint.ts` runs one project on one backend and records
 what a developer waits for and what the runtime holds while idle. Run it once per
 backend with the same CLI build, alternating backends, and compare the result files.

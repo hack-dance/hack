@@ -163,6 +163,7 @@
   ],
   "macos_stated": {},
   "linux_stated": {
+    "tests/benchmark-native-perf-safety.test.ts": "The platform check only selects a short temporary directory. Fake engines exercise the same ownership, teardown and readiness checks on Linux and macOS (HACK-3516).",
     "tests/config-editor-cli.test.ts": "Edits config files through the CLI with no platform branch; `keychain` appears only as a stored source value. Its canonical-path cases keep a symlinked temp folder in the symlinked TMPDIR step of Linux shard 8 (HACK-3043).",
     "tests/native-compose-adoption-edited-candidate.test.ts": "Runs `config adopt` against a fake engine and a fake config compiler through the shared adoption-generation fixture, which resolves its temp root before use; no platform branch and no platform-gated case (HACK-3043).",
     "tests/native-compose-adoption-generation-internal-override.test.ts": "Runs `config adopt` against a fake engine and a fake config compiler through the shared adoption-generation fixture, which resolves its temp root before use; no platform branch and no platform-gated case (HACK-3043).",

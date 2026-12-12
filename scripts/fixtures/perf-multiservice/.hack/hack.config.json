@@ -1,0 +1,5 @@
+{
+  "$schema": "https://schemas.hack.local/hack.config.schema.json",
+  "name": "perf-multiservice",
+  "dev_host": "perf-multiservice.hack.local"
+}

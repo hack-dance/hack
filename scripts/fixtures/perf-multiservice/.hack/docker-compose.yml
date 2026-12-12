@@ -1,0 +1,114 @@
+name: perf-multiservice
+services:
+  db:
+    image: postgres:17.6-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "app"]
+      start_period: 30s
+      start_interval: 250ms
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  cache:
+    image: redis:8.2-alpine
+    volumes:
+      - cache-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      start_period: 30s
+      start_interval: 250ms
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  migrate:
+    image: oven/bun:1.4.4-slim
+    working_dir: /app/migrate
+    command: ["bun", "run", "migrate.ts"]
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+    volumes:
+      - ..:/app:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    build:
+      context: ../api
+      dockerfile: Dockerfile
+    init: true
+    stop_grace_period: 2s
+    environment:
+      PORT: "3001"
+      DATABASE_URL: postgres://app:app@db:5432/app
+      REDIS_HOST: cache
+      REDIS_PORT: "6379"
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:3001/health'); process.exit(r.ok ? 0 : 1);"]
+      start_period: 30s
+      start_interval: 250ms
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  worker:
+    image: oven/bun:1.4.4-slim
+    working_dir: /app/worker
+    init: true
+    stop_grace_period: 2s
+    command: ["bun", "run", "worker.ts"]
+    environment:
+      REDIS_HOST: cache
+      REDIS_PORT: "6379"
+    volumes:
+      - ..:/app:ro
+    depends_on:
+      cache:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    image: oven/bun:1.4.4-slim
+    working_dir: /app/web
+    init: true
+    stop_grace_period: 2s
+    command: ["bun", "run", "server.ts"]
+    environment:
+      PORT: "3000"
+      API_URL: http://api:3001
+    volumes:
+      - ..:/app:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    labels:
+      caddy: perf-multiservice.hack.local
+      caddy.reverse_proxy: "{{upstreams 3000}}"
+      caddy.tls: internal
+    networks:
+      - hack-dev
+      - default
+
+volumes:
+  db-data: {}
+  cache-data: {}
+
+networks:
+  hack-dev:
+    external: true

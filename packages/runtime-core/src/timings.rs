@@ -30,6 +30,7 @@ steps! {
     ContainerReady => "container.ready", ContainerPublish => "container.publish", SpecDigest => "spec.digest",
     GraphOwnerInput => "graph.owner.input", GraphOwnerConfigure => "graph.owner.configure",
     GraphOwnerStartup => "graph.owner.startup", GraphReadyCommit => "graph.ready.commit",
+    GraphSourcePrepare => "graph.source.prepare", GraphCreateResources => "graph.create.resources",
     GraphPublishSeed => "graph.publish.seed", GraphPublishReserve => "graph.publish.reserve",
     GraphPublishRelays => "graph.publish.relays", GraphPublishAwait => "graph.publish.await",
     ContainersStarted => "containers.started", ServicesReady => "services.ready",

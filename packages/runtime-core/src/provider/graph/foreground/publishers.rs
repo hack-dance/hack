@@ -3,7 +3,7 @@
 use super::super::owner_loop::PublisherReadiness;
 use super::{Candidate, CandidateError, Receipt, signals};
 use crate::provider::{graph, publication};
-use crate::timings::{self, Step};
+use crate::timings::{self, Attrs, Code, Outcome, Step};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -94,128 +94,154 @@ impl EarlyPublications {
         if resource.routing.is_some() != self.slots.contains_key(service) {
             return Err(refused());
         }
-        let candidate = engine.guest().candidate();
-        let run = &receipt.run;
-        let check = || {
-            cancel()?;
-            if signals::startup_pending() || Instant::now() >= self.deadline {
-                Err(refused())
-            } else {
-                Ok(())
-            }
-        };
-        check()?;
-        self.publishers.owner.clone_from(&receipt.owner);
-        let selected = match graph::bridges::admit_ready_service(
-            engine,
-            run,
-            service,
-            container_id,
-            self.slots.get(service).copied(),
-        ) {
-            Ok(selected) => selected,
-            Err(error) if error.code == "bridge_endpoint_pending" => {
-                self.deferred
-                    .insert(service.to_owned(), container_id.to_owned());
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
-        for (slot, assignment) in selected {
-            let port = assignment.loopback_port.map(|binding| binding.host_port);
-            let hostnames = if port.is_none() {
-                resource
-                    .routing
-                    .as_ref()
-                    .ok_or_else(refused)?
-                    .hostnames
-                    .clone()
-            } else {
-                Vec::new()
+        timings::measure_candidate(Step::ContainerPublish, None, |_| {
+            let candidate = engine.guest().candidate();
+            let run = &receipt.run;
+            let check = || {
+                cancel()?;
+                if signals::startup_pending() || Instant::now() >= self.deadline {
+                    Err(refused())
+                } else {
+                    Ok(())
+                }
             };
-            let upstream = || {
-                graph::bridges::publication_upstream(
+            check()?;
+            self.publishers.owner.clone_from(&receipt.owner);
+            let relay_span = timings::start(Step::GraphPublishRelays, None);
+            let selected = match graph::bridges::admit_ready_service(
+                engine,
+                run,
+                service,
+                container_id,
+                self.slots.get(service).copied(),
+            ) {
+                Ok(selected) => {
+                    if let Some(span) = relay_span {
+                        span.finish(Outcome::Ok, false, None, Attrs::default());
+                    }
+                    selected
+                }
+                Err(error) if error.code == "bridge_endpoint_pending" => {
+                    if let Some(span) = relay_span {
+                        span.finish(
+                            Outcome::Skipped,
+                            false,
+                            Code::from_error(&error),
+                            Attrs::default(),
+                        );
+                    }
+                    self.deferred
+                        .insert(service.to_owned(), container_id.to_owned());
+                    return Ok(());
+                }
+                Err(error) => {
+                    if let Some(span) = relay_span {
+                        span.finish(
+                            Outcome::Error,
+                            false,
+                            Code::from_error(&error),
+                            Attrs::default(),
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            for (slot, assignment) in selected {
+                let port = assignment.loopback_port.map(|binding| binding.host_port);
+                let hostnames = if port.is_none() {
+                    resource
+                        .routing
+                        .as_ref()
+                        .ok_or_else(refused)?
+                        .hostnames
+                        .clone()
+                } else {
+                    Vec::new()
+                };
+                let upstream = || {
+                    graph::bridges::publication_upstream(
+                        engine,
+                        run,
+                        slot,
+                        &assignment.reservation,
+                        port,
+                        &hostnames,
+                        Some((service, container_id)),
+                    )
+                };
+                let endpoint = graph::bridges::prepare_publication_upstream(
                     engine,
-                    run,
+                    resource,
                     slot,
-                    &assignment.reservation,
+                    &assignment,
                     port,
                     &hostnames,
-                    Some((service, container_id)),
-                )
-            };
-            let endpoint = graph::bridges::prepare_publication_upstream(
-                engine,
-                resource,
-                slot,
-                &assignment,
-                port,
-                &hostnames,
-            )?;
-            let child = publication::launch_child(
-                candidate,
-                &publication::Launch {
-                    owner: &receipt.owner,
-                    run,
-                    reservation: &assignment.reservation,
-                    slot,
+                )?;
+                let child = publication::launch_child(
+                    candidate,
+                    &publication::Launch {
+                        owner: &receipt.owner,
+                        run,
+                        reservation: &assignment.reservation,
+                        slot,
+                        port,
+                        hostnames: &hostnames,
+                        upstream: &endpoint,
+                    },
+                    || {
+                        check()?;
+                        if upstream()? != endpoint {
+                            return Err(refused());
+                        }
+                        check()
+                    },
+                )?;
+                self.publishers.children.push(Owned {
+                    child,
+                    run: run.clone(),
+                    reservation: assignment.reservation,
+                    service: service.to_owned(),
+                    hostnames,
                     port,
-                    hostnames: &hostnames,
-                    upstream: &endpoint,
-                },
-                || {
-                    check()?;
-                    if upstream()? != endpoint {
-                        return Err(refused());
+                    target: assignment.loopback_port.map(|binding| binding.target),
+                    exited: None,
+                    exit_proof: None,
+                    exit_pending: false,
+                });
+                let owned = self.publishers.children.last_mut().ok_or_else(refused)?;
+                let observed = timings::measure_candidate(Step::GraphPublishAwait, None, |_| {
+                    let wait_started = Instant::now();
+                    loop {
+                        check()?;
+                        if publication::child_exit_pending(&owned.child)? {
+                            return Err(refused());
+                        }
+                        if published(candidate, owned).is_ok() {
+                            #[cfg(debug_assertions)]
+                            graph::publisher_recovery_fault(candidate, run, "publisher-bound")?;
+                            return Ok(());
+                        }
+                        std::thread::sleep(published_poll_delay(wait_started));
                     }
-                    check()
-                },
-            )?;
-            self.publishers.children.push(Owned {
-                child,
-                run: run.clone(),
-                reservation: assignment.reservation,
-                service: service.to_owned(),
-                hostnames,
-                port,
-                target: assignment.loopback_port.map(|binding| binding.target),
-                exited: None,
-                exit_proof: None,
-                exit_pending: false,
-            });
-            let owned = self.publishers.children.last_mut().ok_or_else(refused)?;
-            let observed = (|| {
-                let wait_started = Instant::now();
-                loop {
-                    check()?;
-                    if publication::child_exit_pending(&owned.child)? {
-                        return Err(refused());
+                });
+                if let Err(error) = observed {
+                    // The direct child is unreaped, so its PID cannot be reused.
+                    // Stop before returning to graph cleanup: an authorized
+                    // child might otherwise bind after cleanup observes no socket.
+                    if !publication::child_exit_pending(&owned.child)? {
+                        owned.child.kill().map_err(|_| refused())?;
                     }
-                    if published(candidate, owned).is_ok() {
-                        #[cfg(debug_assertions)]
-                        graph::publisher_recovery_fault(candidate, run, "publisher-bound")?;
-                        return Ok(());
-                    }
-                    std::thread::sleep(published_poll_delay(wait_started));
+                    owned.exited = Some(owned.child.wait().map_err(|_| refused())?);
+                    return Err(error);
                 }
-            })();
-            if let Err(error) = observed {
-                // The direct child is unreaped, so its PID cannot be reused.
-                // Stop before returning to graph cleanup: an authorized
-                // child might otherwise bind after cleanup observes no socket.
-                if !publication::child_exit_pending(&owned.child)? {
-                    owned.child.kill().map_err(|_| refused())?;
+                if port.is_none() && resource.restart_policy.is_some() {
+                    self.publishers
+                        .probe_generations
+                        .insert(service.to_owned(), assignment.generation);
                 }
-                owned.exited = Some(owned.child.wait().map_err(|_| refused())?);
-                return Err(error);
             }
-            if port.is_none() && resource.restart_policy.is_some() {
-                self.publishers
-                    .probe_generations
-                    .insert(service.to_owned(), assignment.generation);
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(in crate::provider::graph) fn settle(

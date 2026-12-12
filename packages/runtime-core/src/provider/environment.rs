@@ -322,7 +322,24 @@ impl PendingEnvironment {
         guest: &OwnedGuest<'_>,
         graph: Option<super::environment_recovery::GraphBinding>,
     ) -> Result<EnvironmentLease, CandidateError> {
-        self.stage_binding(guest, Binding::Compose(graph))
+        self.stage_binding(guest, Binding::Compose(graph), false)
+    }
+    /// Stage a bound managed environment when the caller already ran `preflight_capacity`
+    /// under this same exclusive `OwnedGuest` lease, and verify the staged tmpfs/files
+    /// inside the same guest command before returning `(lease, verified_path)`.
+    /// The selected `service` must match this pending environment before exposing its path.
+    pub(super) fn stage_bound_verified(
+        self,
+        guest: &OwnedGuest<'_>,
+        service: &str,
+        graph: Option<super::environment_recovery::GraphBinding>,
+    ) -> Result<(EnvironmentLease, String), CandidateError> {
+        if service != self.service {
+            return Err(error("environment_service"));
+        }
+        let lease = self.stage_binding(guest, Binding::Compose(graph), true)?;
+        let path = format!("/run/{}/values.json", lease.slot);
+        Ok((lease, path))
     }
     #[cfg(feature = "native-config-plan")]
     pub(super) fn stage_native(
@@ -330,16 +347,23 @@ impl PendingEnvironment {
         guest: &OwnedGuest<'_>,
         binding: super::native_environment::Binding,
     ) -> Result<EnvironmentLease, CandidateError> {
-        self.stage_binding(guest, Binding::Native(binding))
+        self.stage_binding(guest, Binding::Native(binding), false)
     }
     fn stage_binding(
         self,
         guest: &OwnedGuest<'_>,
         binding: Binding,
+        preflighted_and_verify: bool,
     ) -> Result<EnvironmentLease, CandidateError> {
         guest.require_allocation()?;
         remaining(self.deadline)?;
-        preflight_capacity(guest, 1)?;
+        if preflighted_and_verify {
+            // Guest-side capacity was already checked under this exclusive lease and is
+            // re-checked atomically inside `STAGE`; still enforce the host record cap.
+            super::environment_recovery::preflight_records(guest.candidate(), 1)?;
+        } else {
+            preflight_capacity(guest, 1)?;
+        }
         remaining(self.deadline)?;
         let candidate = guest.candidate();
         let mut random = [0u8; 16];
@@ -389,25 +413,50 @@ impl PendingEnvironment {
         #[cfg(not(feature = "native-config-plan"))]
         super::environment_recovery::record(candidate, &lease)?;
         let seconds = remaining(lease.deadline)?;
-        let result = guest.execute(
-            &format!("{CAPACITY_FUNCTION}\n{FILES_FUNCTION}\n{STAGE}"),
-            &[
-                &lease.slot,
-                &lease.service,
-                &seconds.to_string(),
-                &lease.uid.to_string(),
-                &lease.gid.to_string(),
-                &MAX_CONCURRENT_ALLOCATIONS.to_string(),
-                &ALLOCATION_BYTES.to_string(),
-                &MAX_ENVIRONMENT_PAYLOAD.to_string(),
-                &layout,
-            ],
-            Some(&input),
-        );
-        if !result
-            .as_ref()
-            .is_ok_and(|value| value == "environment-staged-v1\n")
-        {
+        let (expected_output, result) = if preflighted_and_verify {
+            let names = lease
+                .files
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let result = guest.execute(
+                &format!("{CAPACITY_FUNCTION}\n{FILES_FUNCTION}\n{STAGE_AND_VERIFY}"),
+                &[
+                    &lease.slot,
+                    &lease.service,
+                    &seconds.to_string(),
+                    &lease.uid.to_string(),
+                    &lease.gid.to_string(),
+                    &MAX_CONCURRENT_ALLOCATIONS.to_string(),
+                    &ALLOCATION_BYTES.to_string(),
+                    &MAX_ENVIRONMENT_PAYLOAD.to_string(),
+                    &layout,
+                    &names,
+                    &MAX_ENVIRONMENT_FILE_BYTES.to_string(),
+                ],
+                Some(&input),
+            );
+            ("environment-staged-verified-v1\n", result)
+        } else {
+            let result = guest.execute(
+                &format!("{CAPACITY_FUNCTION}\n{FILES_FUNCTION}\n{STAGE}"),
+                &[
+                    &lease.slot,
+                    &lease.service,
+                    &seconds.to_string(),
+                    &lease.uid.to_string(),
+                    &lease.gid.to_string(),
+                    &MAX_CONCURRENT_ALLOCATIONS.to_string(),
+                    &ALLOCATION_BYTES.to_string(),
+                    &MAX_ENVIRONMENT_PAYLOAD.to_string(),
+                    &layout,
+                ],
+                Some(&input),
+            );
+            ("environment-staged-v1\n", result)
+        };
+        if !result.as_ref().is_ok_and(|value| value == expected_output) {
             // Identity-checked removal also handles a partially written payload. Never expose output.
             let _ = lease.remove_with_guest(guest);
             return Err(CandidateError::new(
@@ -485,6 +534,10 @@ impl EnvironmentLease {
         remaining(self.deadline)?;
         let guest = self.guest(candidate, false)?;
         self.verified_path_with_guest(&guest, &self.service)
+    }
+    /// Recheck that this lease's host deadline has not expired.
+    pub(super) fn check_deadline(&self) -> Result<(), CandidateError> {
+        remaining(self.deadline).map(|_| ())
     }
     /// The service selected by the caller must match; a path alone is not delivery authority.
     pub(super) fn verified_path_with_guest(
@@ -650,6 +703,66 @@ chmod 400 "$root/service" "$root/expires" "$root/values.json"
 chown "$4:$5" "$root/expires" "$root/values.json"
 ) >/dev/null 2>&1
 printf 'environment-staged-v1\n'
+"#;
+const STAGE_AND_VERIFY: &str = r#"
+(
+set -eu
+ulimit -c 0
+umask 077
+awk '/^SwapTotal:/ { found=1; if ($2 != 0) bad=1 } END { exit (!found || bad) }' /proc/meminfo
+capacity_check "/run/${1%-*}" 1 "$6"
+root="/run/$1"
+test ! -e "$root"
+test ! -L "$root"
+mkdir "$root"
+mount -t tmpfs -o "size=$7,mode=0700,nosuid,nodev,noexec" "$1" "$root"
+test "$(findmnt -n -o FSTYPE --mountpoint "$root")" = tmpfs
+test "$(findmnt -n -o SOURCE --mountpoint "$root")" = "$1"
+printf '%s' "$2" > "$root/service"
+now=$(cut -d. -f1 /proc/uptime)
+printf '%s' "$((now + $3))" > "$root/expires"
+if test -z "$9"; then
+ cat > "$root/values.json"
+else
+ stage_files "$root" "$4:$5" "$9"
+fi
+test "$(stat -c %s "$root/values.json")" -le "$8"
+chmod 400 "$root/service" "$root/expires" "$root/values.json"
+chown "$4:$5" "$root/expires" "$root/values.json"
+test ! -L "$root"
+test "$(stat -c %u:%g:%a "$root")" = 0:0:700
+for name in service expires values.json; do
+ test ! -L "$root/$name"
+ test -f "$root/$name"
+ if test "$name" = service; then
+  test "$(stat -c %u:%g:%a:%h "$root/$name")" = 0:0:400:1
+ else
+  test "$(stat -c %u:%g:%a:%h "$root/$name")" = "$4:$5:400:1"
+ fi
+done
+test "$(cat "$root/service")" = "$2"
+test "$(cut -d. -f1 /proc/uptime)" -lt "$(cat "$root/expires")"
+test "$(stat -c %s "$root/values.json")" -le "$8"
+if test -n "${10}"; then
+ test ! -L "$root/files"
+ test -d "$root/files"
+ test "$(stat -c %u:%g:%a "$root/files")" = 0:0:700
+ set -f
+ count=0
+ for name in ${10}; do
+  count=$((count + 1))
+  test ! -L "$root/files/$name"
+  test -f "$root/files/$name"
+  test "$(stat -c %u:%g:%a:%h "$root/files/$name")" = "$4:$5:400:1"
+  test "$(stat -c %s "$root/files/$name")" -le "${11}"
+ done
+ test "$(ls -A "$root/files" | wc -l)" -eq "$count"
+else
+ test ! -e "$root/files"
+ test ! -L "$root/files"
+fi
+) >/dev/null 2>&1
+printf 'environment-staged-verified-v1\n'
 "#;
 const VERIFY: &str = r#"
 (
@@ -1433,5 +1546,48 @@ mod tests {
         .unwrap();
         assert!(!record.contains("synthetic-recovery-only"));
         assert!(!record.contains("TOKEN"));
+    }
+
+    #[test]
+    fn stage_and_verify_script_fits_direct_argv_and_matches_verify_checks() {
+        // `OwnedGuest::execute_mode` prepends a 177-byte boot/owner/ext4 fence to every
+        // script before handing it to `agent_v2`; reserve 180 bytes so the full executed
+        // payload stays inside `agent_v2`'s 4096-byte direct-argv fast path.
+        const BOOT_FENCE_RESERVE: usize = 180;
+        let script = format!("{CAPACITY_FUNCTION}\n{FILES_FUNCTION}\n{STAGE_AND_VERIFY}");
+        assert!(
+            script.len() + BOOT_FENCE_RESERVE <= 4096,
+            "combined STAGE_AND_VERIFY script ({} B) + {BOOT_FENCE_RESERVE} B boot fence must fit agent_v2 4096-byte direct-argv fast path",
+            script.len()
+        );
+        let syntax = std::process::Command::new("/bin/sh")
+            .args(["-n", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            syntax.status.success(),
+            "STAGE_AND_VERIFY shell syntax error: {}",
+            String::from_utf8_lossy(&syntax.stderr)
+        );
+        for required in [
+            "capacity_check",
+            "findmnt -n -o FSTYPE --mountpoint \"$root\"",
+            "findmnt -n -o SOURCE --mountpoint \"$root\"",
+            "stat -c %u:%g:%a \"$root\"",
+            "0:0:700",
+            "0:0:400:1",
+            "\"$4:$5:400:1\"",
+            "test \"$(cat \"$root/service\")\" = \"$2\"",
+            "test \"$(cut -d. -f1 /proc/uptime)\" -lt \"$(cat \"$root/expires\")\"",
+            "test \"$(stat -c %s \"$root/values.json\")\" -le \"$8\"",
+            "if test -n \"${10}\"; then",
+            "test \"$(ls -A \"$root/files\" | wc -l)\" -eq \"$count\"",
+            "printf 'environment-staged-verified-v1\\n'",
+        ] {
+            assert!(
+                STAGE_AND_VERIFY.contains(required),
+                "STAGE_AND_VERIFY missing required check: {required}"
+            );
+        }
     }
 }

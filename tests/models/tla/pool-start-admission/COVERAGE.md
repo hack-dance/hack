@@ -543,6 +543,14 @@ requires the same digest after it, so the digest the recheck compares describes
 the tree on both sides of the hash. The boot's tree witness
 (`tree_witness::record_boot`) records the proofs the recheck left.
 
+The model treats a changed tree or root as an input. It does not model directory
+timestamps or the metadata cache. `tree_witness::validate_cached_tree` compares
+live names and stats before reusing a digest. The regression
+`matching_directory_stats_cannot_hide_new_names_or_an_unsafe_marker` holds the
+directory stats equal while adding a hidden file or a symlink at the marker name.
+`a_new_unsafe_marker_invalidates_both_rootfs_comparisons` exercises the earlier
+proof and the comparison at use under the same qualification as `RecheckRoot`.
+
 The model keeps one bit for both trees, `treeOk`: the content is what the record
 names. `TreesStillProven` is the recheck's outcome on that bit. A change that
 keeps the bytes is not modelled; in the code it costs one content proof and

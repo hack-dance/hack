@@ -1803,6 +1803,9 @@ Preparation keeps each archive it extracted (`providers/vmm-installing/release.t
 and `providers/docker-installing/release.tgz`). If something outside Hack changes a
 prepared tree, for example a cleanup or backup tool that prunes empty directories,
 every start refuses with `artifact_digest_mismatch` and the message names the repair.
+Hack checks directory listings even when it can reuse a cached digest. An added
+file, including a hidden file, can change the tree without changing its directory's
+timestamps.
 A stopped runtime's `runtime status` and `runtime down` still work, because they run
 nothing from the tree, so an installer quiescence check is not blocked. To repair the
 tree, stop the runtime and run:

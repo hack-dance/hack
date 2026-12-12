@@ -28,6 +28,7 @@ import {
   verifiedSleep,
 } from "../scripts/lib/native-perf-probes.ts";
 import { nativeSetupInspection } from "./helpers/native-setup-inspection.ts";
+import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 describe("benchmark ownership and evidence", () => {
   test("paired comparisons use only the intersection of qualified round ids", () => {
@@ -332,10 +333,13 @@ describe("benchmark ownership and evidence", () => {
 });
 
 test("setup validation runs before creating output or launching commands", () => {
-  const parent = mkdtempSync(
+  const root = mkdtempSync(
     join(process.platform === "darwin" ? "/private/tmp" : "/tmp", "bp-")
   );
   try {
+    const env = privateCliEnv({ root });
+    const parent = join(root, "work");
+    mkdirSync(parent);
     const offline = [
       "--engine-archive",
       "engine",
@@ -365,7 +369,7 @@ test("setup validation runs before creating output or launching commands", () =>
           join(parent, "lock"),
           ...args,
         ],
-        { timeout: 5000 }
+        { env, timeout: 5000 }
       );
       expect(result.exitCode).toBe(2);
       expect(result.stderr.toString()).toMatch(
@@ -374,7 +378,7 @@ test("setup validation runs before creating output or launching commands", () =>
       expect(readdirSync(parent)).toEqual([]);
     }
   } finally {
-    rmSync(parent, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -402,6 +406,10 @@ for (const scenario of [
       }
       const bin = join(parent, "bin");
       mkdirSync(bin);
+      const env = privateCliEnv({
+        root: parent,
+        env: { PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin` },
+      });
       const executor = join(parent, "selected-native");
       writeFileSync(
         executor,
@@ -459,6 +467,9 @@ if (args.includes("--version")) console.log("fake");
         `#!${process.execPath}
 import { appendFileSync, existsSync } from "node:fs";
 const args = process.argv.slice(2);
+if (process.env.HOME !== ${JSON.stringify(env.HOME)} || process.env.DOCKER_CONFIG !== ${JSON.stringify(env.DOCKER_CONFIG)}) {
+  throw new Error("docker escaped the private benchmark fixture");
+}
 appendFileSync(${JSON.stringify(events)}, "docker " + args.join(" ") + " lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
 if (args.includes("--images")) console.log("shared:tag");
 if (args.includes("inspect")) process.exit(1);
@@ -518,7 +529,7 @@ if (args.includes("inspect")) process.exit(1);
           "100000",
         ],
         {
-          env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+          env,
           stdout: "pipe",
           stderr: "pipe",
           timeout: 15_000,
@@ -532,6 +543,7 @@ if (args.includes("inspect")) process.exit(1);
       expect(exitCode).not.toBe(0);
       expect(stderr).not.toContain("command not found");
       const log = readFileSync(events, "utf8");
+      expect(log).toContain("docker version ");
       const expected = setup.map((arg) =>
         arg === "--docker-archive" ? "--engine-archive" : arg
       );

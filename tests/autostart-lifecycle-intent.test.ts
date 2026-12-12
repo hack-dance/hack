@@ -1,4 +1,10 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  setDefaultTimeout,
+  test,
+} from "bun:test";
 import { createHash } from "node:crypto";
 import {
   chmod,
@@ -39,6 +45,14 @@ import {
 } from "./helpers/owned-fixture.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { sourceCliTranspilerCache } from "./helpers/source-cli-transpiler-cache.ts";
+
+/**
+ * Most tests here launch the source CLI as a subprocess. The Intel macOS runner runs them two to
+ * five times slower than Linux, so Bun's five-second default is too tight even for one-launch cases.
+ * Tests with more launches or hooks keep their own explicit budgets.
+ */
+const SOURCE_CLI_TEST_TIMEOUT_MS = 20_000;
+setDefaultTimeout(SOURCE_CLI_TEST_TIMEOUT_MS);
 
 const transpilerCache = sourceCliTranspilerCache();
 let root = "";
@@ -4081,7 +4095,7 @@ test("manual Start and Down both require a safe copy lock, including legacy regi
     expect(down.exitCode).toBe(1);
     expect(down.stdout + down.stderr).toContain("lock directory is unsafe");
   }
-});
+}, 40_000);
 
 test("up --always cannot launder a redirected unsafe named registration before opt-in", async () => {
   const { path, before } = await legacyWritableRegistry(true);

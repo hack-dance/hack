@@ -4065,7 +4065,17 @@ pub fn inspect_with_startup_wait(
 #[cfg(target_os = "macos")]
 pub fn observe(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
     let observer = super::engine::Observer::connect(candidate)?;
-    let (receipt, _) = load_at(directory(candidate, run)?, run, observer.incarnation())?;
+    let root = directory(candidate, run)?;
+    // Every receipt write replaces `state.json` (pending file and rename), so its
+    // identity changes with any write that overlaps the container reads.
+    let journal_identity = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(root.join("state.json"))
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec()))
+    };
+    let before = journal_identity();
+    let (receipt, _) = load_at(root.clone(), run, observer.incarnation())?;
     let containers: Vec<&Resource> = receipt
         .resources
         .values()
@@ -4111,7 +4121,11 @@ pub fn observe(candidate: &Candidate, run: &str) -> Result<Value, CandidateError
             services.insert(resource.key.clone(), outcome?);
         }
     }
-    Ok(json!({"run":receipt.run,"phase":receipt.phase,"services":services}))
+    // Not settled: a targeted start or in-place restart is journaled, or the
+    // receipt changed during the reads. Its stopped services are transitional,
+    // and exit observers must not draw a verdict from this observation.
+    let settled = receipt.extending.is_empty() && before.is_some() && journal_identity() == before;
+    Ok(json!({"run":receipt.run,"phase":receipt.phase,"services":services,"settled":settled}))
 }
 
 /// One lock-free service state. A pending engine restart is reported as

@@ -169,6 +169,7 @@ import {
 import {
   nativeRestartSelection,
   preflightNativeRestart,
+  requireNativeRestartNetwork,
 } from "../backends/native-project-restart-preflight.ts";
 import {
   type NativeProjectRunScope,
@@ -8574,15 +8575,29 @@ async function restartNativeImageProject({
         nativeProfileOption(args.options.profile) === undefined
           ? undefined
           : startup.profiles,
-      start: ({ run, onDispatch }) =>
-        startNativeProject({
+      start: async ({ run, signal, onDispatch, onApplied }) => {
+        // The full restart's network admission, before anything is sent; a
+        // refusal falls back and the full restart reports it.
+        requireNativeRestartNetwork(
+          await invokeNativeRuntime({
+            runtime: native,
+            cwd: startup.scope.projectRoot,
+            args: ["runtime", "status", "--json"],
+            signal,
+          }),
+          startup.allowedHosts
+        );
+        return await startNativeProject({
           ...startup,
           ...nativeRestartSelection({ run }),
+          signal,
           inPlaceRestart: run,
           onInPlaceDispatch: onDispatch,
+          onInPlaceApplied: onApplied,
           // The running frontend keeps its own env record for this run.
           onEnvironmentReady: undefined,
-        }),
+        });
+      },
     });
     if (inPlace !== undefined) {
       return inPlace;

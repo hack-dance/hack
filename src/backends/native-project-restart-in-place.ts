@@ -1,5 +1,6 @@
-import { timedPhase } from "../lib/command-timings.ts";
+import { beginUpTiming } from "../lib/command-timings.ts";
 import { isRecord } from "../lib/guards.ts";
+import { nativeRestartStopSignals } from "./native-project-restart.ts";
 import { nativeRestartSelection } from "./native-project-restart-preflight.ts";
 import {
   loadNativeProjectRun,
@@ -61,64 +62,95 @@ export function nativeInPlaceRestartLifecycleEligible(
 }
 
 const DEFAULTS = {
+  signals: nativeRestartStopSignals,
   lock: withNativeRestartLock,
   load: loadNativeProjectRun,
   pending: loadNativeRestartIntent,
 };
 
+/**
+ * Stop handling is installed before the restart lock is taken: the lock is a
+ * directory, so a default-terminated process would leave it held. A stop
+ * request before dispatch ends the attempt with its interrupted exit and
+ * never falls back; after dispatch the start's own handling owns it.
+ */
 export async function tryNativeInPlaceRestart(opts: {
   readonly scope: NativeProjectRunScope;
   readonly envName?: string | null;
   readonly profiles?: readonly string[];
-  /** Start with `inPlaceRestart: run`; call `onDispatch` just before sending. */
+  /**
+   * Start with `inPlaceRestart: run` and `signal`; call `onDispatch` just
+   * before sending and `onApplied` once the owner confirmed the restart.
+   */
   readonly start: (selected: {
     readonly run: NativeProjectRun;
+    readonly signal: AbortSignal;
     readonly onDispatch: () => void;
+    readonly onApplied: () => void;
   }) => Promise<number>;
   readonly dependencies?: Partial<typeof DEFAULTS>;
 }): Promise<number | undefined> {
   const deps = { ...DEFAULTS, ...opts.dependencies };
-  return await deps.lock(opts.scope, async () => {
-    // A pending restart is resumed by the full path, as before.
-    if (await deps.pending(opts.scope)) {
-      return undefined;
-    }
-    const run = await deps.load(opts.scope);
-    if (!run || run.detached !== true) {
-      return undefined;
-    }
-    try {
-      nativeRestartSelection({
-        run,
-        envName: opts.envName,
-        profiles: opts.profiles,
-      });
-    } catch {
-      // The full restart reports a changed selection itself.
-      return undefined;
-    }
-    let dispatched = false;
-    try {
-      return await timedPhase("cli.restart.inplace", () =>
-        opts.start({
+  const stop = deps.signals();
+  try {
+    return await deps.lock(opts.scope, async () => {
+      if (stop.signal.aborted) {
+        return stop.interruptedExit();
+      }
+      // A pending restart is resumed by the full path, as before.
+      if (await deps.pending(opts.scope)) {
+        return undefined;
+      }
+      const run = await deps.load(opts.scope);
+      if (!run || run.detached !== true) {
+        return undefined;
+      }
+      try {
+        nativeRestartSelection({
           run,
+          envName: opts.envName,
+          profiles: opts.profiles,
+        });
+      } catch {
+        // The full restart reports a changed selection itself.
+        return undefined;
+      }
+      let dispatched = false;
+      // Ended at the owner's confirmation, before ready closes a detached
+      // owner's timing relay: present only when the restart applied in place.
+      const endTiming = beginUpTiming("cli.restart.inplace");
+      try {
+        return await opts.start({
+          run,
+          signal: stop.signal,
           onDispatch: () => {
             dispatched = true;
           },
-        })
-      );
-    } catch (error) {
-      if (error instanceof NativeInPlaceRestartIneligibleError) {
-        return undefined;
+          onApplied: () => endTiming?.(),
+        });
+      } catch (error) {
+        const stopRequested =
+          stop.signal.aborted ||
+          error instanceof NativeStartupCanceledError ||
+          (error instanceof NativeRuntimeRequestError &&
+            error.stopSignal !== undefined);
+        if (stopRequested) {
+          if (!dispatched && stop.signal.aborted) {
+            // Nothing was sent: the graph is unchanged and still running.
+            return stop.interruptedExit();
+          }
+          throw error;
+        }
+        if (error instanceof NativeInPlaceRestartIneligibleError) {
+          return undefined;
+        }
+        if (!dispatched) {
+          return undefined;
+        }
+        throw error;
       }
-      const stopRequested =
-        error instanceof NativeStartupCanceledError ||
-        (error instanceof NativeRuntimeRequestError &&
-          error.stopSignal !== undefined);
-      if (!(dispatched || stopRequested)) {
-        return undefined;
-      }
-      throw error;
-    }
-  });
+    });
+  } finally {
+    stop.dispose();
+  }
 }

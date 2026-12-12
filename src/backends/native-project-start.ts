@@ -2449,7 +2449,11 @@ async function selectNativeInPlaceRestart(opts: {
       wakeSleeping: undefined,
     };
   } catch (error) {
-    if (opts.signal?.aborted) {
+    if (
+      opts.signal?.aborted ||
+      (error instanceof NativeRuntimeRequestError &&
+        error.stopSignal !== undefined)
+    ) {
       throw error;
     }
     throw new NativeInPlaceRestartIneligibleError();
@@ -3176,6 +3180,8 @@ type NativeProjectStartOptions = {
    * fall back to a full restart.
    */
   readonly onInPlaceDispatch?: () => void;
+  /** The owner confirmed an in-place restart, before ready is reported. */
+  readonly onInPlaceApplied?: () => void;
   /**
    * Build images a restart preflight verified before it stopped the old graph:
    * those services are pinned as they are and never built again (HACK-2533).
@@ -3787,6 +3793,9 @@ async function extendNativeProjectGraph({
     ) {
       throw unconfirmed("the targeted start result");
     }
+    if (inPlace) {
+      opts.onInPlaceApplied?.();
+    }
     const readiness = response.receipt.readiness;
     const started = nativeExtensionServiceSet(response.started, services);
     const changed = nativeExtensionServiceSet(response.changed, services);
@@ -4100,7 +4109,9 @@ async function startNativeProjectAttempt(
     envName: selection.envName,
     profiles,
     targets: opts.targets,
-    existingImages: extension?.images,
+    // An in-place restart admits the whole, unprojected input that a fresh
+    // replacement start would deliver; the owner compares it with its own.
+    existingImages: opts.inPlaceRestart ? undefined : extension?.images,
     env: process.env,
   });
   // A down hook of an earlier generation with unknown completion blocks this
@@ -4551,15 +4562,19 @@ async function startNativeProjectAttempt(
       dependencies: hostDependencies,
       services: specs,
     });
-    const retainedImages = await deps.retainedImages({
-      runtime: opts.runtime,
-      projectRoot: opts.scope.projectRoot,
-      originalSha256: input.originalSha256,
-      amd64Emulation: input.amd64Emulation,
-      restore,
-      invoke: deps.invoke,
-      observed: resumed,
-    });
+    // Like a restore, an in-place restart pins the images its live run uses.
+    const retainedImages =
+      opts.inPlaceRestart && extension
+        ? extension.images
+        : await deps.retainedImages({
+            runtime: opts.runtime,
+            projectRoot: opts.scope.projectRoot,
+            originalSha256: input.originalSha256,
+            amd64Emulation: input.amd64Emulation,
+            restore,
+            invoke: deps.invoke,
+            observed: resumed,
+          });
     resolveTiming?.();
     progress({ phase: "images" });
     // A restore asks the runtime too: its image is reused only under an unchanged

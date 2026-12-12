@@ -57,14 +57,13 @@ fn fake_engine(
         (Method::POST, path) if path.starts_with(&stop_web) => {
             effects.borrow_mut().push("stop".into());
             assert_eq!(web.borrow()["State"]["Running"], true);
-            web.borrow_mut()["State"] =
-                json!({"Status": "exited", "Running": false, "Pid": 0, "ExitCode": 0});
+            web.borrow_mut()["State"] = state("exited", false, 0, 143);
             Ok(Value::Null)
         }
         (Method::POST, path) if path == start_web => {
             effects.borrow_mut().push("start".into());
             assert_eq!(web.borrow()["State"]["Status"], "exited");
-            web.borrow_mut()["State"] = json!({"Status": "running", "Running": true, "Pid": 9});
+            web.borrow_mut()["State"] = state("running", true, 9, 0);
             Ok(Value::Null)
         }
         (method, path) => {
@@ -72,6 +71,14 @@ fn fake_engine(
             panic!("unexpected fixture Engine request {method} {path}")
         }
     }
+}
+
+/// A complete engine state, as shutdown validation requires it.
+fn state(status: &str, running: bool, pid: u64, exit: u64) -> Value {
+    json!({
+        "Status": status, "Running": running, "Paused": false, "Restarting": false,
+        "Dead": false, "OOMKilled": false, "Pid": pid, "ExitCode": exit
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -279,12 +286,14 @@ fn restart_case(case: Case) {
             let web = &receipt.resources["container:web"];
             *web_inspection.borrow_mut() = json!({
                 "Id": web_id, "Name": web.name, "Image": image,
-                "Config": {"Labels": graph::expected_labels(&receipt, web)},
+                "Config": {"Labels": graph::expected_labels(&receipt, web), "StopTimeout": 2},
                 "HostConfig": prepared.configs["web"]["HostConfig"],
                 "State": if case == Case::Paused {
-                    json!({"Status": "paused", "Running": true, "Paused": true, "Pid": 7})
+                    let mut paused = state("paused", true, 7, 0);
+                    paused["Paused"] = json!(true);
+                    paused
                 } else {
-                    json!({"Status": "running", "Running": true, "Pid": 7})
+                    state("running", true, 7, 0)
                 }
             });
             receipt.source = Some(source.binding);

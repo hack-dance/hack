@@ -22,8 +22,10 @@ stateDiagram-v2
   end note
   note right of stopping
     INV StoppedWindowJournaled
+    INV NoVerdictMidRequest
     Journal before the stop.
     Containers kept, not removed.
+    Exit monitor skips unsettled.
   end note
   note right of rollingback
     Reply failed, never refused.

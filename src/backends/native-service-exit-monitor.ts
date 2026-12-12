@@ -26,7 +26,11 @@ function observed(value: unknown, run: string): ServiceStates | undefined {
   if (
     !(isRecord(value) && value.run === run && isRecord(value.services)) ||
     // A run that returned at started is watched from then on, as a ready one.
-    (value.phase !== "ready-observed" && value.phase !== "started-observed")
+    (value.phase !== "ready-observed" && value.phase !== "started-observed") ||
+    // A journaled targeted start or in-place restart, or a receipt written
+    // during the reads: its stopped services are transitional (HACK-3478).
+    // Older runtimes omit the field.
+    value.settled === false
   ) {
     return;
   }

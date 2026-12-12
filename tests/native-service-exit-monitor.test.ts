@@ -256,3 +256,62 @@ test("backs off progressively while services are steady and resets immediately o
     2000, // before poll 11 (reset on restarting -> running transition)
   ]);
 });
+
+test("HACK-3478: an unsettled observation (in-place restart window) is neither an exit nor all-stopped", async () => {
+  const running = observed({
+    db: { state: "running" },
+    web: { state: "running" },
+  });
+  const stoppedForRestart = {
+    ...observed({
+      db: { state: "exited", code: 0 },
+      web: { state: "exited", code: 143 },
+    }),
+    settled: false,
+  };
+  const { invoke } = replies([
+    { ...running, settled: true },
+    stoppedForRestart,
+    stoppedForRestart,
+    { ...running, settled: true },
+  ]);
+  const exits: NativeServiceExit[] = [];
+  let stopped = 0;
+  const controller = new AbortController();
+  let polls = 0;
+  await monitorNativeServiceExits({
+    runtime,
+    projectRoot: "/fixture",
+    run,
+    signal: controller.signal,
+    intervalMs: 1,
+    invoke: async (request) => {
+      polls += 1;
+      if (polls >= 6) {
+        controller.abort();
+      }
+      return await invoke(request);
+    },
+    onExit: (exit) => exits.push(exit),
+    onAllStopped: () => stopped++,
+  });
+  expect(exits).toEqual([]);
+  expect(stopped).toBe(0);
+  // The same stopped services, settled, are still a verdict (control).
+  const settled = replies([
+    { ...running, settled: true },
+    { ...stoppedForRestart, settled: true },
+  ]);
+  let verdicts = 0;
+  await monitorNativeServiceExits({
+    runtime,
+    projectRoot: "/fixture",
+    run,
+    signal: new AbortController().signal,
+    intervalMs: 1,
+    invoke: settled.invoke,
+    onExit: () => undefined,
+    onAllStopped: () => verdicts++,
+  });
+  expect(verdicts).toBe(1);
+});

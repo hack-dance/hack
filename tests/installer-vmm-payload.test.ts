@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { checkVmmEvidence } from "../scripts/check-installed-prerelease-vmm.ts";
 import {
   extractArchive,
   verifySignatures,
@@ -44,6 +45,94 @@ const VMM_EXECUTABLES = new Set([
 
 const REVISION = "a".repeat(40);
 const NOOP_HOOKS = { signatures: () => {}, quiescence: () => {} };
+
+function releaseEvidence(
+  receipt = jsonBytes({ id: "submission", status: "Accepted" }),
+  replaceSigning?: (raw: Buffer) => Buffer
+) {
+  const cli = [
+    "hack-cli",
+    "hack-native",
+    "hack-config-compiler",
+    "hack-lifecycle-supervisor",
+  ];
+  const installed = Object.fromEntries(
+    [...cli, ...VMM_FILES].map((name) => [name, hash(Buffer.from(name))])
+  );
+  const native = VMM_FILES.map(
+    (name) => `${installed[name]}  assets/native/${name}`
+  );
+  const signed = [
+    ...cli.map((name) => `${installed[name]}  ${name}`),
+    ...native.filter((line) =>
+      /\/(hack-vmm|hack-image-store|.*\.dylib)$/.test(line)
+    ),
+  ];
+  const raw = Buffer.from(`${signed.join("\n")}\n`);
+  const signingChecksums = replaceSigning?.(raw) ?? raw;
+  const nativeChecksums = Buffer.from(
+    [
+      ...native,
+      `${hash(receipt)}  notarization.json`,
+      `${hash(signingChecksums)}  notarized-binaries.sha256`,
+      "",
+    ].join("\n")
+  );
+  return { installed, nativeChecksums, signingChecksums, receipt };
+}
+
+describe("installed VMM release evidence", () => {
+  test("requires the complete VMM group even for a valid legacy install", () => {
+    const proof = releaseEvidence();
+    expect(() => checkVmmEvidence(proof)).not.toThrow();
+    const legacy = Object.fromEntries(
+      Object.entries(proof.installed).filter(
+        ([name]) => !VMM_FILES.some((member) => member === name)
+      )
+    );
+    expect(() => checkVmmEvidence({ ...proof, installed: legacy })).toThrow(
+      "Missing installed VMM payload: hack-vmm"
+    );
+  });
+
+  test("rejects mismatches in signed helpers, guest data or native libraries", () => {
+    const proof = releaseEvidence();
+    for (const name of Object.keys(proof.installed)) {
+      const installed = { ...proof.installed, [name]: "f".repeat(64) };
+      expect(() => checkVmmEvidence({ ...proof, installed })).toThrow(
+        `Installed bytes differ from release evidence: ${name}`
+      );
+    }
+  });
+
+  test("binds the signing manifest and notarization record to the artifact", () => {
+    const proof = releaseEvidence();
+    for (const key of ["signingChecksums", "receipt"]) {
+      expect(() =>
+        checkVmmEvidence({ ...proof, [key]: Buffer.from("edited") })
+      ).toThrow("Notarization evidence differs");
+    }
+    const duplicate = releaseEvidence(undefined, (raw) =>
+      Buffer.concat([raw, raw])
+    );
+    expect(() => checkVmmEvidence(duplicate)).toThrow("duplicate");
+    const wrong = releaseEvidence(undefined, (raw) =>
+      Buffer.from(raw.toString().replace(/^[a-f0-9]{64}/, "0".repeat(64)))
+    );
+    expect(() => checkVmmEvidence(wrong)).toThrow("hack-cli");
+  });
+
+  test("refuses non-accepted or ambiguous receipts even with matching checksums", () => {
+    for (const receipt of [
+      jsonBytes({ id: "submission", status: "Rejected" }),
+      jsonBytes({ id: " ", status: "Accepted" }),
+      Buffer.from('{"id":"x","status":"Rejected","status":"Accepted"}'),
+      Buffer.from("{"),
+    ]) {
+      expect(() => checkVmmEvidence(releaseEvidence(receipt))).toThrow();
+    }
+  });
+});
 
 const roots: string[] = [];
 afterEach(() => {

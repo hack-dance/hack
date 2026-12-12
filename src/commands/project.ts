@@ -169,6 +169,7 @@ import {
 import {
   nativeRestartSelection,
   preflightNativeRestart,
+  requireNativeRestartAdmission,
   requireNativeRestartNetwork,
 } from "../backends/native-project-restart-preflight.ts";
 import {
@@ -8562,8 +8563,11 @@ async function restartNativeImageProject({
   };
   // Experimental, opt-in (HACK-3478): restart a detached run in place through
   // its live owner. `undefined` means nothing changed: run the full restart.
+  // `--wait` keeps the full restart: its readiness verifies HTTPS routes and
+  // published ports through the replacement frontend's own lease.
   if (
     !recovery &&
+    args.options.wait !== true &&
     nativeInPlaceRestartRequested() &&
     isNativeDetachedOwnerProcess() &&
     nativeInPlaceRestartLifecycleEligible(cfg.lifecycle)
@@ -8575,22 +8579,32 @@ async function restartNativeImageProject({
         nativeProfileOption(args.options.profile) === undefined
           ? undefined
           : startup.profiles,
-      start: async ({ run, signal, onDispatch, onApplied }) => {
-        // The full restart's network admission, before anything is sent; a
-        // refusal falls back and the full restart reports it.
-        requireNativeRestartNetwork(
-          await invokeNativeRuntime({
+      start: async ({ run, signal, onDispatch, onApplied, onHandOff }) => {
+        // The full restart's network and runtime admission, before anything
+        // is sent; a refusal falls back and the full restart reports it.
+        const [status, probe] = await Promise.all([
+          invokeNativeRuntime({
             runtime: native,
             cwd: startup.scope.projectRoot,
             args: ["runtime", "status", "--json"],
             signal,
           }),
-          startup.allowedHosts
-        );
+          invokeNativeRuntime({
+            runtime: native,
+            cwd: startup.scope.projectRoot,
+            args: ["runtime", "probe", "--profile", "development", "--json"],
+            signal,
+          }),
+        ]);
+        requireNativeRestartNetwork(status, startup.allowedHosts);
+        requireNativeRestartAdmission(probe);
         return await startNativeProject({
           ...startup,
           ...nativeRestartSelection({ run }),
           signal,
+          // The start's own stop handling owns later requests (as a full
+          // restart's start does), so one signal is never delivered twice.
+          onStopSignals: onHandOff,
           inPlaceRestart: run,
           onInPlaceDispatch: onDispatch,
           onInPlaceApplied: onApplied,

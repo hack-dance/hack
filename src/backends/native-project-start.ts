@@ -4132,7 +4132,10 @@ async function startNativeProjectAttempt(
   const environmentMarkers = requireRetainedEnvironment({
     retainedSelection:
       retained && !opts.restore ? selection.envName : undefined,
-    restore,
+    // An in-place restart checks its live run's recorded env files exactly as
+    // the full restart's replacement checks the run it restores; a change
+    // refuses here, before dispatch, so the full restart reports it.
+    restore: restore ?? opts.inPlaceRestart,
     input,
     scope: opts.scope,
   });

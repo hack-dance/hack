@@ -712,8 +712,7 @@ pub(super) fn reclaim_settled_until(
     let Ok(rem) = remaining_until(deadline, "Guest reclaim owner-verify deadline exceeded.") else {
         return SettledExec::NotSent;
     };
-    let _ = stream.set_read_timeout(Some(rem));
-    let _ = stream.set_write_timeout(Some(rem));
+    session.set_timeout(rem);
     match session.execute(&Request::VerifyOwner {
         expected_token: owner.to_owned(),
     }) {
@@ -726,8 +725,7 @@ pub(super) fn reclaim_settled_until(
     let Ok(rem) = remaining_until(deadline, "Guest reclaim dispatch deadline exceeded.") else {
         return SettledExec::NotSent;
     };
-    let _ = stream.set_read_timeout(Some(rem));
-    let _ = stream.set_write_timeout(Some(rem));
+    session.set_timeout(rem);
     match session.execute(&Request::MemoryReclaim {
         sync_first: mode.sync_first,
         drop_caches: mode.drop_caches,
@@ -763,8 +761,7 @@ pub(super) fn verified_memory_stats_until(
         return None;
     }
     let rem = remaining_until(deadline, "Guest memory stats verify deadline exceeded.").ok()?;
-    let _ = stream.set_read_timeout(Some(rem));
-    let _ = stream.set_write_timeout(Some(rem));
+    session.set_timeout(rem);
     match session.execute(&Request::VerifyOwner {
         expected_token: owner.to_owned(),
     }) {
@@ -772,8 +769,7 @@ pub(super) fn verified_memory_stats_until(
         _ => return None,
     }
     let rem = remaining_until(deadline, "Guest memory stats read deadline exceeded.").ok()?;
-    let _ = stream.set_read_timeout(Some(rem));
-    let _ = stream.set_write_timeout(Some(rem));
+    session.set_timeout(rem);
     let stats = session.memory_stats().ok()?;
     (Instant::now() < deadline).then_some(stats)
 }

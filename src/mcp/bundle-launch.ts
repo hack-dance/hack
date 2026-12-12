@@ -3,7 +3,6 @@ import { access, lstat, mkdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { resolveGlobalHackDir } from "../lib/config-paths.ts";
 import { isRecord } from "../lib/guards.ts";
-import { verifyMcpBundle } from "./bundle.ts";
 
 export type McpLaunch = {
   readonly command: string;
@@ -22,6 +21,7 @@ export async function prepareMcpBundleLaunch(opts: {
   readonly selection: McpBundleSelection;
   readonly createRuntime: boolean;
 }): Promise<McpLaunch> {
+  const { verifyMcpBundle } = await import("./bundle.ts");
   const bundle = await verifyMcpBundle({ directory: opts.selection.directory });
   const cli = await realpath(resolve(opts.selection.cli));
   if (!(await lstat(cli)).isFile()) {

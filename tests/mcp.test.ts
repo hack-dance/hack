@@ -106,7 +106,19 @@ testIntegration(
   }
 );
 
-async function startMcpClient(): Promise<Client> {
+testIntegration(
+  "mcp serve also initializes through the full CLI parser",
+  { timeout: 20_000 },
+  async () => {
+    const mcp = await startMcpClient(["--no-interactive"]);
+    const { tools } = await mcp.listTools();
+    expect(tools.map((tool) => tool.name)).toContain("hack.project.status");
+  }
+);
+
+async function startMcpClient(
+  globalArgs: readonly string[] = []
+): Promise<Client> {
   tempDir = await mkdtemp(join(tmpdir(), "hack-mcp-"));
   const homeDir = join(tempDir, "home");
   await mkdir(homeDir, { recursive: true });
@@ -119,7 +131,7 @@ async function startMcpClient(): Promise<Client> {
 
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ["index.ts", "mcp", "serve"],
+    args: ["index.ts", ...globalArgs, "mcp", "serve"],
     cwd: repoRoot,
     env: privateCliEnv({
       root: tempDir,

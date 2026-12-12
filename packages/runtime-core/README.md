@@ -1824,12 +1824,16 @@ opt-in experiment:
   debounced `drop_caches=3` + `compact=1` release, cancelled by any new work
   admission (`StartHold` / `OwnedGuest::connect_mode(..., true)`).
 - **Quiescent cold-phase release (default ON)**: immediately after a cold image
-  import (`image_load.rs` / `image_ensure.rs`) or an uncached BuildKit build
-  (`image_build.rs`) drops its image/build fence, `reclaim_after_cold_phase_if_idle`
-  takes a non-blocking `operation.lock`, verifies zero live runs, zero pending
-  recoveries, zero open exec sessions, and zero active builds, persists a
-  durable `phase = "dispatched"` fence, and releases cold import/build pages
-  (`drop_caches=3` + `compact=1`). Warm cache hits skip this path completely.
+  import (`image_load.rs` / `image_ensure.rs`) or a non-reused BuildKit build
+  (`image_build.rs`, when not canceled) drops its image/build fence,
+  `reclaim_after_cold_phase_if_idle` takes a non-blocking `operation.lock`,
+  verifies zero live runs, zero pending recoveries, zero open exec sessions,
+  and zero active builds, persists a durable `phase = "dispatched"` fence, and
+  releases already-clean cold import/build page cache without `sync(2)`
+  (`sync_first = false`, `drop_caches = 1`, `compact = true`, 8-second budget)
+  so dentry/inode slab caches remain warm for the imminent container start and
+  dirty-page flushes cannot stall admission. Already-present image imports and
+  build receipt reuse skip this path completely.
 - **Opt-in single-project post-start experiment (`HACK_NATIVE_POST_START_RECLAIM=1`,
   default OFF)**: when a work-admitting `OwnedGuest` transitions a pool from
   zero live runs to exactly one `ready-observed` run, `OwnedGuest::drop`
@@ -1838,16 +1842,19 @@ opt-in experiment:
   active builds, and read-only verified `MemoryStats` requiring zero guest
   memory PSI (`psi_some_avg10_x100 == 0` and `psi_full_avg10_x100 == 0`) and at
   least 128 MiB of reclaimable page cache (`cached + buffers`), then releases
-  clean unmapped page cache only (`drop_caches=1` + `compact=1`) while keeping
-  dentry/inode slab caches, mapped binaries, and anonymous memory intact.
+  clean unmapped page cache only without `sync(2)` (`sync_first = false`,
+  `drop_caches = 1`, `compact = true`) while keeping dentry/inode slab caches,
+  mapped binaries, and anonymous memory intact. Note: on guest kernels without
+  `/proc/pressure/memory`, `hack-vm-agent` reports `(0, 0)` for PSI.
 
 Only standalone, unlabeled `hack-vmm` machines can opt in to the unleased monitor.
 It is off by default. `SMOLVM_IDLE_RECLAIM` is measured in whole minutes (`2` is
 120 seconds); `HACK_VMM_IDLE_RECLAIM_SECS` overrides it in seconds. A zero
 threshold or `SMOLVM_BALLOON_RECLAIM=0` disables the monitor. Even on standalone
 unlabeled VMs, the monitor skips reclaim when guest `/proc/pressure/memory`
-reports non-zero memory pressure. It can still drop caches and compact memory
-during quiet workloads, so use it only in isolated experiments.
+reports non-zero memory pressure (guests without PSI report `(0, 0)`). It can
+still drop caches and compact memory during quiet workloads, so use it only in
+isolated experiments.
 
 A fresh boot also starts one best-effort job in the guest
 ([`guest-memory-return.sh`](src/provider/guest-memory-return.sh)), in the agent's
@@ -1858,8 +1865,9 @@ host. And it compacts guest memory (without dropping caches) after the guest has
 quiet for three 10-second windows in a row (30 s, each under 15% of one CPU busy), giving
 up on a busy cycle after 10 minutes, then sleeps in 60-second idle-watch intervals and
 re-arms compaction after later activity settles back into quiet windows. The 30 s wait
-still clears both the 15-second post-down cache-drop debounce and the 20-second opt-in
-post-start settle window, so compaction follows them promptly.
+is nominally longer than both the 15-second post-down cache-drop debounce and the
+20-second opt-in post-start settle window (the guest quiet clock and host timers run
+independently), returning freed fragments promptly once activity settles.
 Neither setting returns memory alone on this runtime; together they do. Boot does
 not wait for the job and ignores its result: a guest kernel without either setting, a
 refused write or a guest that never goes quiet is recorded and nothing fails. It runs at

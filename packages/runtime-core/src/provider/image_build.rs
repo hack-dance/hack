@@ -2366,7 +2366,7 @@ pub fn build_image(candidate: &Candidate, request: &Path) -> Result<BuildOutcome
     drop(observer);
     drop(_waited_fence);
     drop(acquisition_fence);
-    if !outcome.reused {
+    if !outcome.reused && !canceled() {
         let _ = super::lifecycle::reclaim_after_cold_phase_if_idle(candidate);
     }
     Ok(outcome)

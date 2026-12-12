@@ -79,6 +79,9 @@ const POST_START_MIN_CACHE_KIB: u64 = 128 * 1024;
 /// Hard budget for the guest reclaim exec while holding the host provider lease.
 const RECLAIM_EXEC_BUDGET: Duration = Duration::from_secs(3);
 
+/// Bounded budget for synchronous cold-phase clean page-cache release (no `sync(2)`).
+const COLD_PHASE_EXEC_BUDGET: Duration = Duration::from_secs(8);
+
 /// Bounded budget for read-only guest `MemoryStats` telemetry before post-start dispatch.
 const STATS_PROBE_BUDGET: Duration = Duration::from_secs(1);
 
@@ -121,9 +124,10 @@ test "$applied" -eq 1 || exit 4
 printf 'memory-return-reclaimed-v1\n'
 "#;
 
-/// Page-cache-only guest reclaim fallback script (`drop_caches = 1` + `compact_memory = 1`),
-/// preserving dentry/inode slabs (`SReclaimable`), mapped executables/libs, `Shmem`, and
-/// anonymous heaps for the opt-in single-project post-start experiment.
+/// Page-cache-only, no-`sync` guest reclaim fallback script (`drop_caches = 1` +
+/// `compact_memory = 1`), preserving dentry/inode slabs (`SReclaimable`), mapped
+/// executables/libs, `Shmem`, and anonymous heaps while avoiding multi-second `sync(2)`
+/// stalls right after cold image/build writes or during a live single-project run.
 pub(super) const PAGE_CACHE_RECLAIM_SCRIPT: &str = r#"
 set -eu
 owner_file=/storage/.hack-local-owner
@@ -132,8 +136,6 @@ drop_caches_file=/proc/sys/vm/drop_caches
 compact_file=/proc/sys/vm/compact_memory
 test -r "$owner_file" && test "$(cat "$owner_file" 2>/dev/null)" = "${1-}" || exit 86
 test -r "$boot_file" && test "$(cat "$boot_file" 2>/dev/null)" = "${2-}" || exit 86
-command -v sync >/dev/null 2>&1 || exit 2
-sync || exit 2
 applied=0
 if test -w "$drop_caches_file"; then
   printf '1\n' > "$drop_caches_file"
@@ -812,11 +814,11 @@ pub(super) fn execute_cold_phase_reclaim_if_idle(
     if write_request(&provider_root, &dispatched).is_err() {
         return ReclaimOutcome::ReclaimUncertain;
     }
-    let deadline = Instant::now() + RECLAIM_EXEC_BUDGET;
+    let deadline = Instant::now() + COLD_PHASE_EXEC_BUDGET;
     let result = run_guest(
         candidate,
         &owner,
-        RECLAIM_SCRIPT,
+        PAGE_CACHE_RECLAIM_SCRIPT,
         &[&owner.token, &dispatched.guest_boot_id],
         deadline,
     );
@@ -824,6 +826,10 @@ pub(super) fn execute_cold_phase_reclaim_if_idle(
 }
 
 /// Production entry point for bounded, quiescent post-import and post-build cold-page release.
+///
+/// Uses `sync_first = false` and `drop_caches = 1` + `compact = true` so already-clean cold
+/// import/build page cache is released in-memory without blocking on a multi-second `sync(2)`
+/// flush or evicting dentry/inode slab caches needed by the imminent container start.
 ///
 /// Best-effort on skips/busy leases; leaves a durable `dispatched` fence on uncertain outcomes
 /// so subsequent admission on the same boot fails closed (`memory_return_uncertain`).
@@ -846,7 +852,7 @@ pub(in crate::provider) fn reclaim_after_cold_phase_if_idle(
             let (Some(token), Some(boot)) = (args.first().copied(), args.get(1).copied()) else {
                 return agent::SettledExec::NotSent;
             };
-            agent::reclaim_settled_until(&path, token, boot, 3, true, script, deadline)
+            agent::reclaim_settled_until(&path, token, boot, false, 1, true, script, deadline)
         },
     )
 }
@@ -862,6 +868,7 @@ pub(in crate::provider) fn reclaim_after_cold_phase_if_idle(
 /// that fence on an affirmative [`RECLAIM_CONFIRMED_MARKER`] reply, a proven terminal failure
 /// (`status == "completed"` with a normal non-zero exit code), or a proven pre-send failure.
 /// Unproven outcomes keep `phase = "dispatched"` until the VM boot ends.
+#[cfg(test)]
 pub(super) fn execute_reclaim_if_idle(
     candidate: &Candidate,
     now_ms: u64,
@@ -1049,15 +1056,16 @@ pub fn run_memory_return_worker(candidate: &Candidate) {
                     else {
                         return agent::SettledExec::NotSent;
                     };
-                    let drop_caches = if script == PAGE_CACHE_RECLAIM_SCRIPT {
-                        1
+                    let (sync_first, drop_caches) = if script == PAGE_CACHE_RECLAIM_SCRIPT {
+                        (false, 1)
                     } else {
-                        3
+                        (true, 3)
                     };
                     agent::reclaim_settled_until(
                         &path,
                         token,
                         boot,
+                        sync_first,
                         drop_caches,
                         true,
                         script,
@@ -2215,7 +2223,7 @@ mod tests {
             |_| Ok(running.clone()),
             |_, _| Ok(()),
             |_, _, script, args, _| {
-                assert_eq!(script, RECLAIM_SCRIPT);
+                assert_eq!(script, PAGE_CACHE_RECLAIM_SCRIPT);
                 assert_eq!(args, ["tok-c", "boot-c"]);
                 if let RecordState::Valid(rec) = load_record(&provider_root) {
                     *saw_dispatched_before_rpc.borrow_mut() =

@@ -22,17 +22,16 @@ stateDiagram-v2
     idle --> ps_sched : StartA [opt-in, 0->1 sole ready]
     ps_sched --> ps_disp : PostStartDispatch [SoleReadyA, ~guestPsiHigh, postCount = 0]
     ps_sched --> settled : PostStartCancelSkipped [~SoleReadyA \/ guestPsiHigh]
-    ps_sched --> settled : StopA / StartB [cancel_scheduled]
     ps_disp --> settled : ReclaimGuestFinish + ReclaimAck [one-shot]
     ps_disp --> uncertain : timeout / disconnect [inFlight -> FALSE, fence = dispatched]
     uncertain --> stopped : PoolStop [clear_after_boot_ended]
     stopped --> idle : PoolRestart [boot = 2]
 
     note right of cold_disp
-        Default ON after image import or build.
+        Default ON after cold import or uncached build.
         Requires 0 live runs, 0 exec sessions,
-        0 active builds; durable dispatched
-        fence before drop_caches=3 + compact=1.
+        0 active builds; durable dispatched fence
+        before no-sync drop_caches=1 + compact=1 (8s).
         INV ColdPhaseRequiresIdle,
         NoCrossProjectReclaim.
     end note
@@ -40,7 +39,10 @@ stateDiagram-v2
         Opt-in experiment only
         (HACK_NATIVE_POST_START_RECLAIM=1).
         20s delay, 128 MiB cache floor,
-        drop_caches=1 + compact=1.
+        no-sync drop_caches=1 + compact=1.
+        Lingering request after StopA or StartB
+        is dropped at effect boundary (or cancelled
+        by allow_writes admission in code).
         INV PostStartRespectsHeadroomAndState,
         PostStartAtMostOnce.
     end note

@@ -27,7 +27,7 @@
 \*
 \* Safety violation trackers:
 \*   unsafeCrossProject - reclaim ran while peer Project B was live.
-\*   unsafeColdOverLive - cold-phase `drop_caches=3` reclaim ran over any live run,
+\*   unsafeColdOverLive - cold-phase reclaim ran over any live run,
 \*                        open exec session, active build, or unsettled same-boot fence.
 \*   unsafePostStart    - post-start `drop_caches=1` reclaim ran while Project A was not
 \*                        `ready`, while `guestPsiHigh` was TRUE, or while exec/build was active.
@@ -181,17 +181,16 @@ SleepA ==
                    fence, fenceBoot, inFlight, coldCount, postCount, postArmed,
                    recoveredUncertain, Flags>>
 
-\* Project A stops (`hack down`).
+\* Project A stops (`hack down` uses a cleanup connection with `enforce_budget = false`,
+\* which preserves any lingering `scheduled-poststart` request until `PostStartCancelSkipped`
+\* drops it at the effect boundary or a post-down schedule overwrites it).
 StopA ==
     /\ pool = "running" /\ runA \in {"ready", "sleeping"} /\ ~inFlight
     /\ runA' = "none"
     /\ postCount' = 0
     /\ postArmed' = FALSE
-    /\ IF fence = "scheduled-poststart"
-       THEN fence' = "none" /\ fenceBoot' = 0
-       ELSE UNCHANGED <<fence, fenceBoot>>
     /\ UNCHANGED <<boot, pool, runB, execOpen, buildActive, guestPsiHigh,
-                   inFlight, coldCount, recoveredUncertain, Flags>>
+                   fence, fenceBoot, inFlight, coldCount, recoveredUncertain, Flags>>
 
 \* Peer Project B starts on the shared pool. With `StartHold` / `on_connect`, admitting B
 \* cancels a scheduled post-start reclaim only if CheckSoleForPostStart models the full fence;

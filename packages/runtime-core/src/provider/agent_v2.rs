@@ -684,6 +684,7 @@ pub(super) fn reclaim_settled_until(
     path: &Path,
     owner: &str,
     boot: &str,
+    sync_first: bool,
     drop_caches: u8,
     compact: bool,
     fallback_script: &str,
@@ -729,16 +730,12 @@ pub(super) fn reclaim_settled_until(
     let _ = stream.set_read_timeout(Some(rem));
     let _ = stream.set_write_timeout(Some(rem));
     match session.execute(&Request::MemoryReclaim {
-        sync_first: true,
+        sync_first,
         drop_caches,
         compact,
     }) {
         Ok(Response::MemoryReclaimed { .. }) => {
-            if Instant::now() >= deadline {
-                SettledExec::Uncertain
-            } else {
-                SettledExec::CompletedOk("memory-return-reclaimed-v1\n".to_owned())
-            }
+            SettledExec::CompletedOk("memory-return-reclaimed-v1\n".to_owned())
         }
         Ok(Response::Invalid {}) => SettledExec::NotSent,
         Ok(Response::Unknown {}) => SettledExec::CompletedFailed(4),
@@ -1628,6 +1625,7 @@ mod tests {
                 &missing,
                 "owner-tok",
                 TEST_BOOT,
+                true,
                 3,
                 true,
                 "true",
@@ -1636,7 +1634,7 @@ mod tests {
             SettledExec::NotSent
         );
 
-        // 1. Happy path: VerifyOwner + MemoryReclaim(drop_caches=1, compact=true) -> CompletedOk.
+        // 1. Happy path: VerifyOwner + MemoryReclaim(sync_first=false, drop_caches=1, compact=true) -> CompletedOk.
         let saw_reclaim = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let saw_reclaim_srv = std::sync::Arc::clone(&saw_reclaim);
         let (sock_ok, srv_ok) = spawn_v2_mock(MAX_FRAME, move |req| match req {
@@ -1646,7 +1644,7 @@ mod tests {
                 })
             }
             Request::MemoryReclaim {
-                sync_first: true,
+                sync_first: false,
                 drop_caches,
                 compact: true,
             } => {
@@ -1663,6 +1661,7 @@ mod tests {
                 &sock_ok,
                 "owner-tok",
                 TEST_BOOT,
+                false,
                 1,
                 true,
                 "false",
@@ -1683,6 +1682,7 @@ mod tests {
                 &sock_boot,
                 "owner-tok",
                 "99999999-9999-9999-9999-999999999999",
+                true,
                 3,
                 true,
                 "false",
@@ -1706,6 +1706,7 @@ mod tests {
                 &sock_owner,
                 "wrong-owner",
                 TEST_BOOT,
+                true,
                 3,
                 true,
                 "false",
@@ -1729,6 +1730,7 @@ mod tests {
                 &sock_fail,
                 "owner-tok",
                 TEST_BOOT,
+                true,
                 3,
                 true,
                 "false",
@@ -1752,6 +1754,7 @@ mod tests {
                 &sock_drop,
                 "owner-tok",
                 TEST_BOOT,
+                true,
                 3,
                 true,
                 "false",

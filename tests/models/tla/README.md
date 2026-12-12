@@ -2818,11 +2818,12 @@ The finite model explores 8,164 states with six safety controls and two positive
 return protocol in `packages/runtime-core/src/provider/lifecycle/memory_return.rs`,
 `pool_users.rs`, `lifecycle.rs`, `image_load.rs`, `image_ensure.rs`,
 `image_build.rs`, and `agent_v2.rs`. Default-ON cold-phase release runs only
-after a cold image upload or uncached build releases its fence while the pool is
-strictly idle (zero live runs, zero open exec sessions, zero active builds) and
-persists a durable boot-bound `dispatched` fence before `drop_caches=3` +
-`compact=1`. The opt-in post-start experiment (`HACK_NATIVE_POST_START_RECLAIM=1`,
-default OFF) schedules one delayed clean page-cache release (`drop_caches=1` +
+after a cold image upload or non-reused, uncanceled build releases its fence
+while the pool is strictly idle (zero live runs, zero open exec sessions, zero
+active builds) and persists a durable boot-bound `dispatched` fence before
+no-`sync` `drop_caches=1` + `compact=1` (8 s budget). The opt-in post-start
+experiment (`HACK_NATIVE_POST_START_RECLAIM=1`, default OFF) schedules one
+delayed clean page-cache release (`sync_first=false`, `drop_caches=1`,
 `compact=1`) on a `0 -> 1` live-run transition and re-checks `sole_ready_run`,
 no active builds, and zero guest memory PSI before dispatch. Same-boot work
 admission refuses with `memory_return_uncertain` while `dispatched` remains
@@ -2832,7 +2833,7 @@ unsettled; ending the VM boot clears the fence.
 [SVG](../../../docs/diagrams/native-memory-reclaim.svg) ·
 [Source](../../../docs/diagrams/native-memory-reclaim.mmd)
 
-The positive configuration explores 1,036 states and checks `TypeOK`,
+The positive configuration explores 1,132 states and checks `TypeOK`,
 `NoCrossProjectReclaim`, `ColdPhaseRequiresIdle`,
 `PostStartRespectsHeadroomAndState`, `DispatchedFenceBlocksSameBoot`, and
 `PostStartAtMostOnce`. Five negative controls (`negative`,

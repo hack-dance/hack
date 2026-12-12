@@ -10,9 +10,9 @@
 #    stopping containers) free memory is fragmented. Compaction, once the guest has gone
 #    quiet, merges it into blocks that can be reported. Each active cycle waits for three
 #    quiet 10-second windows in a row (30 s) and gives up on that cycle after 10 minutes.
-#    The wait is longer than both the 15 s post-down cache-drop debounce and the 20 s
-#    opt-in post-start settle window (`memory_return.rs`): compacting before those trims
-#    leaves the cache's memory to be freed afterwards, fragmented again.
+#    The wait is nominally longer than both the 15 s post-down cache-drop debounce and the
+#    20 s opt-in post-start settle window (`memory_return.rs`); the guest quiet clock and
+#    host timers run independently, and compacting after those trims avoids refragmentation.
 # 3. After a cycle finishes, the script sleeps in 60 s idle-watch intervals (~0% idle CPU)
 #    and re-arms compaction after new guest activity settles back into quiet windows, so
 #    memory allocated after boot is also returned to the host.

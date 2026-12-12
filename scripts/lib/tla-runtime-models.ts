@@ -6275,7 +6275,7 @@ const contracts: readonly ModelContract[] = [
   {
     name: "native-memory-reclaim",
     module: "MemoryReclaim",
-    states: 1036,
+    states: 1132,
     invariant: "ColdPhaseRequiresIdle",
     negativeWorkers: 1,
     fields: [

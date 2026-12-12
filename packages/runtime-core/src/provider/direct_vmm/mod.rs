@@ -139,6 +139,8 @@ impl DirectVmmRuntime {
             )
         })?;
         write_atomic(&manifest_path, &json_bytes)?;
+        // Clean up legacy world-readable `stack-manifest.json` written by earlier versions.
+        let _ = std::fs::remove_file(state_dir.join("stack-manifest.json"));
 
         let mut args = vec![
             "stack".to_owned(),
@@ -336,10 +338,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CandidateError> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)

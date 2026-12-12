@@ -1908,10 +1908,10 @@ fn write_admitted_manifest(state_dir: &Path, manifest: &StackManifest) -> Result
         ".{ADMITTED_MANIFEST_FILE}.tmp.{}",
         std::process::id()
     ));
+    let _ = fs::remove_file(&tmp);
     let mut file = fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)
@@ -2065,9 +2065,6 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
 
     let vm_config_path = options.state_dir.join("vm-config.json");
     write_atomic_json_file(&vm_config_path, &vm_cfg, 0o600)?;
-    // Persist the admitted manifest under a dedicated lock-owned filename and record its
-    // SHA-256 in stack-state.json so `stack restart` never loads an unadmitted request manifest.
-    let admitted_manifest_sha256 = write_admitted_manifest(&options.state_dir, &manifest)?;
 
     let exe = env::current_exe().map_err(|source| VmmError::Io {
         context: "resolving current hack-vmm executable",
@@ -2106,6 +2103,10 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
     let mut proxy_guard_opt: Option<DetachedStartupGuard> = None;
 
     let startup = (|| -> Result<StackUpReport, VmmError> {
+        // Persist the admitted manifest inside the rollback-covered closure under `.stack.lock`
+        // and record its SHA-256 in stack-state.json so `stack restart` never loads an
+        // unadmitted request manifest and any startup failure cleans it up.
+        let admitted_manifest_sha256 = write_admitted_manifest(&options.state_dir, &manifest)?;
         // Persist recoverable worker ownership immediately after spawning so even an
         // untrappable crash (e.g. SIGKILL) during startup leaves `stack-state.json`
         // populated for subsequent `stack ps`/`stack down` cleanup.
@@ -2650,7 +2651,12 @@ fn restart_stack_session_until(
                 ));
             }
             let id = &manifest.services[idx].id;
-            stop_if_present(session, id)?;
+            if let Err(err) = stop_if_present(session, id) {
+                if !stopped_ids.is_empty() {
+                    let _ = on_stopped(&stopped_ids);
+                }
+                return Err(err);
+            }
             stopped_ids.push(id.clone());
         }
     }

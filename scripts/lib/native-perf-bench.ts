@@ -23,6 +23,7 @@ export type NumericSummary = {
 };
 
 export type CommandSample = {
+  readonly shape?: ShapeId;
   readonly pair: number;
   readonly engine: BenchEngine;
   readonly command: string;
@@ -37,6 +38,54 @@ export type CommandSample = {
   readonly flagged: boolean;
   readonly detail?: string;
 };
+
+/** Only fixed diagnostics can reach the report. CLI output can include credentials. */
+export function commandFailure(result: {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}): string {
+  const output = `${result.stdout}\n${result.stderr}`;
+  const reason = [
+    [/timed? out|timeout|deadline/i, "timeout"],
+    [/permission denied|operation not permitted/i, "permission denied"],
+    [/connection refused|cannot connect/i, "connection refused"],
+    [/no space left/i, "disk full"],
+    [/in use|busy|lease held/i, "resource busy"],
+    [/not found|no such file/i, "missing dependency"],
+    [/unhealthy|not ready/i, "readiness failure"],
+  ] as const;
+  const category = reason.find(([pattern]) => pattern.test(output))?.[1];
+  return `rc=${result.exitCode}, ${category ?? "command failure"}, stdout=${Buffer.byteLength(result.stdout)}B, stderr=${Buffer.byteLength(result.stderr)}B`;
+}
+
+export function sampleFailure(opts: {
+  readonly result: Parameters<typeof commandFailure>[0];
+  readonly first200Seconds?: number | null;
+  readonly markerOk?: boolean;
+  readonly slept?: boolean;
+  readonly closed?: boolean;
+  readonly traced?: boolean;
+}): string | undefined {
+  if (opts.result.exitCode !== 0) {
+    return commandFailure(opts.result);
+  }
+  if (opts.first200Seconds === null) {
+    return "application boot unverified";
+  }
+  if (opts.markerOk === false) {
+    return "database marker missing";
+  }
+  if (opts.slept === false) {
+    return "pause transition unverified";
+  }
+  if (opts.closed === false) {
+    return "endpoint closure unverified";
+  }
+  if (opts.traced === false) {
+    return "timing record missing or incomplete";
+  }
+}
 
 export type ProcessMemorySnapshot = {
   readonly pid: number;
@@ -410,4 +459,60 @@ export function summarizeCommandSamples(
     .map((r) => (useFirst200 ? (r.first200Seconds ?? null) : r.wallSeconds))
     .filter((v): v is number => v !== null && Number.isFinite(v));
   return summarizeNumbers(nums);
+}
+
+/** Summaries use one observation per arm, from the same shape and round. */
+export function summarizePairs(samples: readonly CommandSample[]) {
+  const paired = ["warm-up", "ps", "exec", "logs", "restart", "down"];
+  return paired.flatMap((command) => {
+    const fields = ["wallSeconds", "cliCpuSeconds"] as const;
+    const metrics =
+      command === "warm-up" || command === "restart"
+        ? [...fields, "first200Seconds" as const]
+        : fields;
+    return metrics.map((field) => {
+      const rows = samples.filter(
+        (s) =>
+          s.command === command &&
+          s.ok &&
+          !s.flagged &&
+          s.exitCode === 0 &&
+          (field !== "first200Seconds" || s.applicationVerified === true)
+      );
+      const pairs = rows.flatMap((n) => {
+        if (n.engine !== "native") {
+          return [];
+        }
+        const match = rows.filter(
+          (p) => p.pair === n.pair && p.shape === n.shape
+        );
+        const native = n[field];
+        const compose = match.find((s) => s.engine === "compose")?.[field];
+        if (
+          match.length !== 2 ||
+          typeof native !== "number" ||
+          typeof compose !== "number" ||
+          !Number.isFinite(native) ||
+          !Number.isFinite(compose) ||
+          native < 0 ||
+          compose < 0
+        ) {
+          return [];
+        }
+        return [{ pair: n.pair, native, compose }];
+      });
+      return {
+        command,
+        field,
+        pairIds: pairs.map((p) => p.pair),
+        native: summarizeNumbers(pairs.map((p) => p.native)),
+        compose: summarizeNumbers(pairs.map((p) => p.compose)),
+        composeOverNative: summarizeNumbers(
+          pairs
+            .filter((p) => p.native > 0 && p.compose > 0)
+            .map((p) => p.compose / p.native)
+        ),
+      };
+    });
+  });
 }

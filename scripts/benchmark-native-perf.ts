@@ -20,10 +20,12 @@ import {
 } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { readTimingLine } from "../src/lib/timing-record.ts";
 import {
   type BenchEngine,
   buildAlternatingSchedule,
   type CommandSample,
+  commandFailure,
   type DiskBreakdown,
   formatBytes,
   formatSeconds,
@@ -35,8 +37,10 @@ import {
   round,
   type ShapeComparisonRow,
   type ShapeId,
+  sampleFailure,
   summarizeCommandSamples,
   summarizeNumbers,
+  summarizePairs,
 } from "./lib/native-perf-bench.ts";
 /**
  * Repeatable matched benchmark comparing Hack Native (`hack-vmm`)
@@ -52,10 +56,9 @@ import {
  *   - 1-minute load gate before every timed run and alternating ABBA pairs.
  *   - Measures wall time per command (`first-start`, `warm-up` return & HTTP 200,
  *     `ps`, `exec`, `logs`, `restart`, `down`, `stopped-pool-up`, `pool-stop`,
- *     and `sleep`/`wake`), CLI + VM + container CPU time, peak and idle memory
- *     (resident RSS, macOS `phys_footprint`, `phys_footprint_peak`, guest
- *     `/proc/meminfo`, and container cgroup `memory.current`), and disk
- *     (host allocated bytes by category + guest/engine `/system/df`).
+ *     and `sleep`/`wake`), CLI and observed VM CPU time, peak and idle memory
+ *     (resident RSS, macOS `phys_footprint`, `phys_footprint_peak`), and disk
+ *     (host allocation for native and shared image size estimates for Compose).
  *   - Retains shared images/caches. Failed teardown retains state and its lock.
  *
  * Usage:
@@ -104,7 +107,6 @@ type ShapeSpec = {
   readonly execService: string;
   readonly hasBuild: boolean;
   readonly manyFiles: boolean;
-  readonly markerPath: string | null;
 };
 
 const REPO_ROOT = resolve(dirname(import.meta.dir));
@@ -148,7 +150,8 @@ const { values } = parseArgs({
     "keep-homes": { type: "boolean", default: false },
     "skip-sleep": { type: "boolean", default: false },
     "skip-stopped-pool": { type: "boolean", default: false },
-    "capture-timings": { type: "boolean", default: true },
+    "capture-timings": { type: "boolean", default: false },
+    "restart-timings": { type: "boolean", default: false },
   },
 });
 
@@ -214,7 +217,8 @@ const allowExistingVm = values["allow-existing-vm"] === true;
 const keepHomes = values["keep-homes"] === true;
 const skipSleep = values["skip-sleep"] === true;
 const skipStoppedPool = values["skip-stopped-pool"] === true;
-const captureTimings = values["capture-timings"] !== false;
+const restartTimings = values["restart-timings"] === true;
+const captureTimings = values["capture-timings"] === true || restartTimings;
 
 function resolveExecutables(): {
   readonly hackBin: string;
@@ -282,7 +286,6 @@ const ALL_SHAPES: Record<ShapeId, ShapeSpec> = {
     execService: "web",
     hasBuild: false,
     manyFiles: false,
-    markerPath: null,
   },
   "multi-service": {
     id: "multi-service",
@@ -294,7 +297,6 @@ const ALL_SHAPES: Record<ShapeId, ShapeSpec> = {
     execService: "web",
     hasBuild: true,
     manyFiles: true,
-    markerPath: "/marker",
   },
 };
 
@@ -312,13 +314,10 @@ function load1(): number {
 }
 
 function listHostProcesses() {
-  const result = Bun.spawnSync([
-    "/bin/ps",
-    "-A",
-    "-ww",
-    "-o",
-    "pid=,rss=,time=,command=",
-  ]);
+  const result = Bun.spawnSync(
+    ["/bin/ps", "-A", "-ww", "-o", "pid=,rss=,time=,command="],
+    { timeout: 10_000 }
+  );
   if (result.exitCode !== 0) {
     throw new Error("process inspection failed; ownership uncertain");
   }
@@ -332,14 +331,17 @@ function countProviderVms(): number {
 }
 
 function measureFootprint(pid: number) {
-  const result = Bun.spawnSync([
-    "/usr/bin/footprint",
-    "--format",
-    "bytes",
-    "--noCategories",
-    "--pid",
-    String(pid),
-  ]);
+  const result = Bun.spawnSync(
+    [
+      "/usr/bin/footprint",
+      "--format",
+      "bytes",
+      "--noCategories",
+      "--pid",
+      String(pid),
+    ],
+    { timeout: 10_000 }
+  );
   if (result.exitCode !== 0) {
     return { physFootprintBytes: null, physFootprintPeakBytes: null };
   }
@@ -350,7 +352,9 @@ function duAllocatedBytes(targetPath: string): number {
   if (!existsSync(targetPath)) {
     return 0;
   }
-  const result = Bun.spawnSync(["/usr/bin/du", "-sk", targetPath]);
+  const result = Bun.spawnSync(["/usr/bin/du", "-sk", targetPath], {
+    timeout: 60_000,
+  });
   if (result.exitCode !== 0) {
     return 0;
   }
@@ -488,34 +492,32 @@ function runUpAndPoll200(opts: {
 
 const verifyPortClosed = portIsClosed;
 
-async function writeMarker(port: number, path: string): Promise<string | null> {
+async function writeMarker(port: number): Promise<string> {
   const token = randomBytes(12).toString("hex");
   try {
-    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+    const response = await fetch(`http://127.0.0.1:${port}/marker`, {
       method: "POST",
       body: token,
       signal: AbortSignal.timeout(5000),
     });
-    return response.ok && (await verifyMarker(port, path, token))
-      ? token
-      : null;
+    if (response.ok && (await verifyMarker(port, token))) {
+      return token;
+    }
   } catch {
-    return null;
+    // Never publish raw connection errors or the token.
   }
+  throw new Error("database marker setup failed");
 }
 
-async function verifyMarker(
-  port: number,
-  path: string,
-  expected: string
-): Promise<boolean> {
+async function verifyMarker(port: number, expected: string): Promise<boolean> {
   try {
-    const response = await fetch(`http://127.0.0.1:${port}${path}`, {
+    const response = await fetch(`http://127.0.0.1:${port}/marker`, {
       signal: AbortSignal.timeout(5000),
     });
     if (
       response.status !== 200 ||
-      response.headers.get("x-bench-identity") !== responderIdentity(port)
+      response.headers.get("x-bench-identity") !== responderIdentity(port) ||
+      response.headers.get("x-bench-boot") !== responderBoots.get(port)
     ) {
       return false;
     }
@@ -545,28 +547,24 @@ type LaneSamplePoint = {
   readonly helperRssBytes: number;
   readonly helperFootprintBytes: number | null;
   readonly helperCpuSeconds: number;
-  readonly helperCount: number;
+  readonly helperPids: readonly number[];
 };
 
-function sumFootprintForPids(
-  pids: readonly number[],
-  strict: boolean
-): { readonly current: number | null; readonly peak: number | null } {
+function sumFootprintForPids(pids: readonly number[]): {
+  readonly current: number | null;
+  readonly peak: number | null;
+} {
   let current: number | null = 0;
   let peak: number | null = 0;
   for (const pid of pids) {
     const fp = measureFootprint(pid);
     if (fp.physFootprintBytes === null) {
-      if (strict) {
-        current = null;
-      }
+      current = null;
     } else if (current !== null) {
       current += fp.physFootprintBytes;
     }
     if (fp.physFootprintPeakBytes === null) {
-      if (strict) {
-        peak = null;
-      }
+      peak = null;
     } else if (peak !== null) {
       peak += fp.physFootprintPeakBytes;
     }
@@ -577,7 +575,6 @@ function sumFootprintForPids(
 function snapshotLaneProcesses(opts: {
   readonly engine: BenchEngine;
   readonly nativeHome: string;
-  readonly withFootprint: boolean;
 }): LaneSamplePoint {
   const rows = listHostProcesses();
   const isNative = opts.engine === "native";
@@ -593,26 +590,17 @@ function snapshotLaneProcesses(opts: {
         (row) =>
           !PROVIDER_VM_RE.test(row.command.split(" ")[0] ?? "") &&
           row.pid !== process.pid &&
-          (row.command.includes(opts.nativeHome) ||
-            row.command.includes("/hkp-"))
+          row.command.includes(`${dirname(opts.nativeHome)}/`)
       )
     : [];
 
-  const vmFp = opts.withFootprint
-    ? sumFootprintForPids(
-        vmRows.map((row) => row.pid),
-        true
-      )
-    : { current: null, peak: null };
-  const helperFp =
-    opts.withFootprint && helperRows.length > 0
-      ? sumFootprintForPids(
-          helperRows.map((row) => row.pid),
-          false
-        ).current
-      : opts.withFootprint
-        ? 0
-        : null;
+  const vmFp =
+    vmRows.length > 0
+      ? sumFootprintForPids(vmRows.map((row) => row.pid))
+      : { current: null, peak: null };
+  const helperFp = sumFootprintForPids(
+    helperRows.map((row) => row.pid)
+  ).current;
 
   return {
     at: new Date().toISOString(),
@@ -630,8 +618,34 @@ function snapshotLaneProcesses(opts: {
       helperRows.reduce((acc, row) => acc + row.cpuSeconds, 0),
       3
     ),
-    helperCount: helperRows.length,
+    helperPids: helperRows.map((row) => row.pid),
   };
+}
+
+function currentFootprint(point: LaneSamplePoint): number | null {
+  if (point.vmFootprintBytes === null || point.helperFootprintBytes === null) {
+    return null;
+  }
+  return point.vmFootprintBytes + point.helperFootprintBytes;
+}
+
+function sameProcesses(a: LaneSamplePoint, b: LaneSamplePoint): boolean {
+  const same = (x: readonly number[], y: readonly number[]) =>
+    x.length === y.length && x.every((pid) => y.includes(pid));
+  return (
+    a.vmPids.length > 0 &&
+    same(a.vmPids, b.vmPids) &&
+    same(a.helperPids, b.helperPids)
+  );
+}
+
+function observedCpuSeconds(
+  a: LaneSamplePoint,
+  b: LaneSamplePoint
+): number | null {
+  const delta =
+    b.vmCpuSeconds - a.vmCpuSeconds + b.helperCpuSeconds - a.helperCpuSeconds;
+  return sameProcesses(a, b) && delta >= 0 ? round(delta, 3) : null;
 }
 
 async function measureMemoryWindow(opts: {
@@ -640,7 +654,9 @@ async function measureMemoryWindow(opts: {
   readonly settleSec: number;
   readonly windowSec: number;
   readonly intervalSec?: number;
-}): Promise<MemoryWindowSummary> {
+}): Promise<
+  MemoryWindowSummary & { observations: readonly LaneSamplePoint[] }
+> {
   if (opts.settleSec > 0) {
     await pause(opts.settleSec * 1000);
   }
@@ -650,7 +666,6 @@ async function measureMemoryWindow(opts: {
   const first = snapshotLaneProcesses({
     engine: opts.engine,
     nativeHome: opts.nativeHome,
-    withFootprint: true,
   });
   points.push(first);
 
@@ -660,41 +675,29 @@ async function measureMemoryWindow(opts: {
       snapshotLaneProcesses({
         engine: opts.engine,
         nativeHome: opts.nativeHome,
-        withFootprint: true,
       })
     );
   }
   const elapsed = (performance.now() - started) / 1000;
   const last = points.at(-1) ?? first;
-  const rssValues = points.map((p) => p.vmRssBytes + p.helperRssBytes);
+  const rssValues = points
+    .filter((p) => p.vmPids.length > 0)
+    .map((p) => p.vmRssBytes + p.helperRssBytes);
   const fpValues = points
-    .map((p) =>
-      p.vmFootprintBytes === null
-        ? null
-        : p.vmFootprintBytes + (p.helperFootprintBytes ?? 0)
-    )
+    .map(currentFootprint)
     .filter((v): v is number => v !== null);
-  const peakFpValues = points
-    .map((p) => p.vmPeakFootprintBytes)
-    .filter((v): v is number => v !== null);
-
   const rssSummary = summarizeNumbers(rssValues);
   const fpSummary = summarizeNumbers(fpValues);
-  const cpuDelta =
-    last.vmCpuSeconds +
-    last.helperCpuSeconds -
-    (first.vmCpuSeconds + first.helperCpuSeconds);
-  const safeCpuDelta = cpuDelta >= 0 ? round(cpuDelta, 3) : null;
-
+  const safeCpuDelta = points.every((point) => sameProcesses(first, point))
+    ? observedCpuSeconds(first, last)
+    : null;
   return {
+    observations: points,
     sampleCount: points.length,
     medianRssBytes: rssSummary.median,
     peakRssBytes: rssSummary.max,
     medianFootprintBytes: fpSummary.median,
-    peakFootprintBytes:
-      peakFpValues.length > 0
-        ? Math.max(...peakFpValues, fpSummary.max ?? 0)
-        : fpSummary.max,
+    peakFootprintBytes: fpSummary.max,
     cpuDeltaSeconds: safeCpuDelta,
     windowSeconds: round(elapsed, 2),
     cpuPercentOfOneCore:
@@ -728,7 +731,9 @@ function queryUnixEngineDf(socketPath: string): {
     "bc = sum(b.get('Size') or 0 for b in (d.get('BuildCache') or []))",
     "print(json.dumps({'imagesBytes': imgs, 'volumesBytes': vols, 'containersRwBytes': ctrs, 'buildCacheBytes': bc}))",
   ].join("\n");
-  const result = Bun.spawnSync(["/usr/bin/python3", "-c", py, socketPath]);
+  const result = Bun.spawnSync(["/usr/bin/python3", "-c", py, socketPath], {
+    timeout: 35_000,
+  });
   if (result.exitCode !== 0) {
     return null;
   }
@@ -783,7 +788,7 @@ function measureComposeDisk(opts: {
   for (const image of new Set(opts.composeImages)) {
     const inspect = Bun.spawnSync(
       ["docker", "image", "inspect", "--format", "{{.Size}}", image],
-      { env: opts.composeEnv }
+      { env: opts.composeEnv, timeout: 30_000 }
     );
     if (inspect.exitCode === 0) {
       const parsed = Number(inspect.stdout.toString().trim());
@@ -838,6 +843,25 @@ function prepareProjectCopy(opts: {
     originalServer = originalServer
       .replace("Bun.serve({", "export default {")
       .replace("\n});", "\n};");
+  }
+  if (opts.spec.id === "web-postgres") {
+    // Only the isolated copy gets this route. Exercise the real Postgres volume
+    // without adding a query to the application's measured readiness response.
+    originalServer += [
+      "",
+      'app.post("/marker", async (c) => {',
+      "  const token = await c.req.text();",
+      '  if (!/^[a-f0-9]{24}$/.test(token)) return c.text("invalid marker", 400);',
+      "  await sql`create table if not exists perf_markers (token text primary key)`;",
+      "  await sql`insert into perf_markers (token) values (${token})`;",
+      "  return c.json({ ok: true });",
+      "});",
+      'app.get("/marker", async (c) => {',
+      "  const rows = await sql`select token from perf_markers`;",
+      "  return c.json({ tokens: rows.map(row => row.token) });",
+      "});",
+      "",
+    ].join("\n");
   }
   const originalPath = join(dirname(serverPath), "benchmark-original.ts");
   writeFileSync(originalPath, originalServer);
@@ -959,27 +983,78 @@ function buildComposeEnv(): Env {
   };
 }
 
+function timingArgs(spec: ShapeSpec, phase: string, pair: number): string[] {
+  if (!captureTimings || (phase === "restart" && !restartTimings)) {
+    return [];
+  }
+  return [
+    "--timings-file",
+    join(outDir, spec.id, `timings-${phase}-${pair}.json`),
+  ];
+}
+
+function capturedTiming(spec: ShapeSpec, phase: string, pair: number): boolean {
+  const file = timingArgs(spec, phase, pair)[1];
+  if (!file) {
+    return true;
+  }
+  try {
+    return readFileSync(file, "utf8")
+      .split("\n")
+      .some((line) => {
+        const record = readTimingLine(line);
+        return (
+          record?.step === "command.total" &&
+          record.proc === "cli" &&
+          record.outcome === "ok" &&
+          record.parent === null
+        );
+      });
+  } catch {
+    return false;
+  }
+}
+
+function requireCommand(label: string, result: RunResult): void {
+  if (result.exitCode !== 0) {
+    const reason = `${label} failed (${commandFailure(result)})`;
+    log(reason);
+    throw new Error(reason);
+  }
+}
+
 function makeSample(opts: {
+  readonly spec: ShapeSpec;
   readonly pair: number;
   readonly engine: BenchEngine;
   readonly command: string;
   readonly result: RunResult;
-  readonly ok: boolean;
+  readonly markerOk?: boolean;
+  readonly slept?: boolean;
+  readonly closed?: boolean;
+  readonly tracePhase?: string;
   readonly loadBefore: number;
   readonly loadAfter: number;
   readonly first200Seconds?: number | null;
 }): CommandSample {
+  const detail = sampleFailure({
+    ...opts,
+    traced: opts.tracePhase
+      ? capturedTiming(opts.spec, opts.tracePhase, opts.pair)
+      : undefined,
+  });
   const sample: CommandSample = {
+    shape: opts.spec.id,
     pair: opts.pair,
     engine: opts.engine,
     command: opts.command,
-    ok: opts.ok,
+    ok: detail === undefined,
     exitCode: opts.result.exitCode,
     wallSeconds: round(opts.result.wallSeconds, 3),
     ...(opts.first200Seconds === undefined
       ? {}
       : {
-          applicationVerified: opts.ok && opts.first200Seconds !== null,
+          applicationVerified: detail === undefined,
           first200Seconds:
             opts.first200Seconds === null
               ? null
@@ -990,17 +1065,19 @@ function makeSample(opts: {
     loadBefore: opts.loadBefore,
     loadAfter: opts.loadAfter,
     flagged: Math.max(opts.loadBefore, opts.loadAfter) >= maxLoad,
-    ...(opts.result.exitCode === 0
-      ? {}
-      : { detail: opts.result.stderr.slice(-400) }),
+    detail,
   };
   appendFileSync(join(outDir, "samples.jsonl"), `${JSON.stringify(sample)}\n`);
+  if (detail) {
+    const reason = `${opts.spec.id} ${opts.engine} ${opts.command} #${opts.pair} failed (${detail})`;
+    log(reason);
+    throw new Error(reason);
+  }
   return sample;
 }
 
 type ShapeRunners = {
   readonly spec: ShapeSpec;
-  readonly shapeOut: string;
   readonly nativeProject: string;
   readonly nativeHome: string;
   readonly hk: (
@@ -1021,18 +1098,18 @@ type ShapeRunners = {
 async function runNativePairArm(opts: {
   readonly runners: ShapeRunners;
   readonly pairNum: number;
-  readonly activeMarker: string | null;
+  readonly activeMarker: string;
   readonly samples: CommandSample[];
 }): Promise<{ readonly rssBytes: number; readonly footprintBytes: number }> {
   const { runners, pairNum, samples } = opts;
-  const { spec, shapeOut, nativeProject, nativeHome, hk } = runners;
-  const upArgs = ["up", "-d", "--path", nativeProject];
-  if (captureTimings) {
-    upArgs.push(
-      "--timings-file",
-      join(shapeOut, `timings-warm-${pairNum}.json`)
-    );
-  }
+  const { spec, nativeProject, nativeHome, hk } = runners;
+  const upArgs = [
+    "up",
+    "-d",
+    "--path",
+    nativeProject,
+    ...timingArgs(spec, "warm", pairNum),
+  ];
   const upLoad0 = load1();
   const { res: upRes, first200: f200 } = await runUpAndPoll200({
     port: spec.nativePort,
@@ -1040,20 +1117,16 @@ async function runNativePairArm(opts: {
     runUp: () => hk(upArgs, undefined, 300),
   });
   const markerOk =
-    !spec.markerPath ||
-    (opts.activeMarker !== null &&
-      (await verifyMarker(
-        spec.nativePort,
-        spec.markerPath,
-        opts.activeMarker
-      )));
+    f200 !== null && (await verifyMarker(spec.nativePort, opts.activeMarker));
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "native",
       command: "warm-up",
+      tracePhase: "warm",
       result: upRes,
-      ok: upRes.exitCode === 0 && f200 !== null && markerOk,
+      markerOk,
       loadBefore: upLoad0,
       loadAfter: load1(),
       first200Seconds: f200,
@@ -1062,18 +1135,22 @@ async function runNativePairArm(opts: {
   const snap = snapshotLaneProcesses({
     engine: "native",
     nativeHome,
-    withFootprint: true,
   });
 
   const psLoad0 = load1();
-  const psRes = await hk(["ps", "--path", nativeProject], undefined, 60);
+  const psRes = await hk(
+    ["ps", "--path", nativeProject, ...timingArgs(spec, "ps", pairNum)],
+    undefined,
+    60
+  );
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "native",
       command: "ps",
+      tracePhase: "ps",
       result: psRes,
-      ok: psRes.exitCode === 0,
       loadBefore: psLoad0,
       loadAfter: load1(),
     })
@@ -1087,11 +1164,11 @@ async function runNativePairArm(opts: {
   );
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "native",
       command: "exec",
       result: execRes,
-      ok: execRes.exitCode === 0,
       loadBefore: execLoad0,
       loadAfter: load1(),
     })
@@ -1105,11 +1182,11 @@ async function runNativePairArm(opts: {
   );
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "native",
       command: "logs",
       result: logsRes,
-      ok: logsRes.exitCode === 0,
       loadBefore: logsLoad0,
       loadAfter: load1(),
     })
@@ -1121,41 +1198,52 @@ async function runNativePairArm(opts: {
     previousBoot:
       f200 === null ? undefined : responderBoots.get(spec.nativePort),
     restart: () =>
-      hk(["restart", "--path", nativeProject, "--json"], undefined, 300),
+      hk(
+        [
+          "restart",
+          "--path",
+          nativeProject,
+          "--json",
+          ...timingArgs(spec, "restart", pairNum),
+        ],
+        undefined,
+        300
+      ),
     poll: pollHttp200,
   });
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "native",
       command: "restart",
+      tracePhase: "restart",
       result: rstRes,
-      ok: rstRes.exitCode === 0,
       loadBefore: rstLoad0,
       loadAfter: load1(),
-      first200Seconds:
-        !spec.markerPath ||
-        (opts.activeMarker !== null &&
-          (await verifyMarker(
-            spec.nativePort,
-            spec.markerPath,
-            opts.activeMarker
-          )))
-          ? rst200
-          : null,
+      first200Seconds: rst200,
+      markerOk:
+        rst200 !== null &&
+        (await verifyMarker(spec.nativePort, opts.activeMarker)),
     })
   );
 
   const dnLoad0 = load1();
-  const dnRes = await hk(["down", "--path", nativeProject], undefined, 180);
+  const dnRes = await hk(
+    ["down", "--path", nativeProject, ...timingArgs(spec, "down", pairNum)],
+    undefined,
+    180
+  );
   const closed = await verifyPortClosed(spec.nativePort);
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "native",
       command: "down",
+      tracePhase: "down",
       result: dnRes,
-      ok: dnRes.exitCode === 0 && closed,
+      closed,
       loadBefore: dnLoad0,
       loadAfter: load1(),
     })
@@ -1165,14 +1253,14 @@ async function runNativePairArm(opts: {
   );
   return {
     rssBytes: snap.vmRssBytes + snap.helperRssBytes,
-    footprintBytes: snap.vmPeakFootprintBytes ?? snap.vmFootprintBytes ?? 0,
+    footprintBytes: currentFootprint(snap) ?? 0,
   };
 }
 
 async function runComposePairArm(opts: {
   readonly runners: ShapeRunners;
   readonly pairNum: number;
-  readonly activeMarker: string | null;
+  readonly activeMarker: string;
   readonly samples: CommandSample[];
 }): Promise<{ readonly rssBytes: number; readonly footprintBytes: number }> {
   const { runners, pairNum, samples } = opts;
@@ -1184,20 +1272,15 @@ async function runComposePairArm(opts: {
     runUp: () => dc(["up", "-d"], 300),
   });
   const markerOk =
-    !spec.markerPath ||
-    (opts.activeMarker !== null &&
-      (await verifyMarker(
-        spec.composePort,
-        spec.markerPath,
-        opts.activeMarker
-      )));
+    f200 !== null && (await verifyMarker(spec.composePort, opts.activeMarker));
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "compose",
       command: "warm-up",
       result: upRes,
-      ok: upRes.exitCode === 0 && f200 !== null && markerOk,
+      markerOk,
       loadBefore: upLoad0,
       loadAfter: load1(),
       first200Seconds: f200,
@@ -1206,18 +1289,17 @@ async function runComposePairArm(opts: {
   const snap = snapshotLaneProcesses({
     engine: "compose",
     nativeHome,
-    withFootprint: true,
   });
 
   const psLoad0 = load1();
   const psRes = await dc(["ps"], 60);
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "compose",
       command: "ps",
       result: psRes,
-      ok: psRes.exitCode === 0,
       loadBefore: psLoad0,
       loadAfter: load1(),
     })
@@ -1231,11 +1313,11 @@ async function runComposePairArm(opts: {
   const execRes = await dc(execArgs, 60);
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "compose",
       command: "exec",
       result: execRes,
-      ok: execRes.exitCode === 0,
       loadBefore: execLoad0,
       loadAfter: load1(),
     })
@@ -1249,11 +1331,11 @@ async function runComposePairArm(opts: {
   const logsRes = await dc(logsArgs, 60);
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "compose",
       command: "logs",
       result: logsRes,
-      ok: logsRes.exitCode === 0,
       loadBefore: logsLoad0,
       loadAfter: load1(),
     })
@@ -1269,23 +1351,17 @@ async function runComposePairArm(opts: {
   });
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "compose",
       command: "restart",
       result: rstRes,
-      ok: rstRes.exitCode === 0,
       loadBefore: rstLoad0,
       loadAfter: load1(),
-      first200Seconds:
-        !spec.markerPath ||
-        (opts.activeMarker !== null &&
-          (await verifyMarker(
-            spec.composePort,
-            spec.markerPath,
-            opts.activeMarker
-          )))
-          ? rst200
-          : null,
+      first200Seconds: rst200,
+      markerOk:
+        rst200 !== null &&
+        (await verifyMarker(spec.composePort, opts.activeMarker)),
     })
   );
 
@@ -1294,11 +1370,12 @@ async function runComposePairArm(opts: {
   const closed = await verifyPortClosed(spec.composePort);
   samples.push(
     makeSample({
+      spec,
       pair: pairNum,
       engine: "compose",
       command: "down",
       result: dnRes,
-      ok: dnRes.exitCode === 0 && closed,
+      closed,
       loadBefore: dnLoad0,
       loadAfter: load1(),
     })
@@ -1308,13 +1385,31 @@ async function runComposePairArm(opts: {
   );
   return {
     rssBytes: snap.vmRssBytes,
-    footprintBytes: snap.vmPeakFootprintBytes ?? snap.vmFootprintBytes ?? 0,
+    footprintBytes: currentFootprint(snap) ?? 0,
   };
+}
+
+async function prepareDown(
+  runners: ShapeRunners,
+  engine: BenchEngine
+): Promise<void> {
+  const { hk, dc, nativeProject, spec } = runners;
+  const native = engine === "native";
+  const result = native
+    ? await hk(["down", "--path", nativeProject], undefined, 180)
+    : await dc(["down"], 180);
+  requireCommand(`${spec.id} ${engine} preparation down`, result);
+  if (!(await verifyPortClosed(native ? spec.nativePort : spec.composePort))) {
+    throw new Error(
+      `${spec.id} ${engine} preparation down did not close its endpoint`
+    );
+  }
 }
 
 async function runSleepWakeCycles(
   runners: ShapeRunners,
-  samples: CommandSample[]
+  samples: CommandSample[],
+  activeMarker: string
 ): Promise<void> {
   if (skipSleep || sleepRuns <= 0) {
     return;
@@ -1324,7 +1419,11 @@ async function runSleepWakeCycles(
     port: spec.nativePort,
     runUp: () => hk(["up", "-d", "--path", nativeProject], undefined, 300),
   });
-  if (initial.first200 === null) {
+  requireCommand("sleep preparation", initial.res);
+  if (
+    initial.first200 === null ||
+    !(await verifyMarker(spec.nativePort, activeMarker))
+  ) {
     throw new Error("sleep baseline application boot is unverified");
   }
   await pause(2000);
@@ -1361,11 +1460,12 @@ async function runSleepWakeCycles(
       });
     samples.push(
       makeSample({
+        spec,
         pair: i,
         engine: "native",
         command: "sleep",
         result: slRes,
-        ok: slRes.exitCode === 0,
+        slept,
         loadBefore: slLoad0,
         loadAfter: load1(),
       })
@@ -1385,11 +1485,13 @@ async function runSleepWakeCycles(
     });
     samples.push(
       makeSample({
+        spec,
         pair: i,
         engine: "native",
         command: "wake",
         result: wkRes,
-        ok: slept && wkRes.exitCode === 0 && wk200 !== null,
+        markerOk:
+          wk200 !== null && (await verifyMarker(spec.nativePort, activeMarker)),
         loadBefore: wkLoad0,
         loadAfter: load1(),
         first200Seconds: slept ? wk200 : null,
@@ -1399,12 +1501,13 @@ async function runSleepWakeCycles(
       `${spec.id} sleep/wake ${i}: sleep=${slRes.wallSeconds.toFixed(2)}s wake=${wkRes.wallSeconds.toFixed(2)}s (200=${formatSeconds(wk200)})`
     );
   }
-  await hk(["down", "--path", nativeProject], undefined, 180);
+  await prepareDown(runners, "native");
 }
 
 async function runStoppedPoolCycles(
   runners: ShapeRunners,
-  samples: CommandSample[]
+  samples: CommandSample[],
+  activeMarker: string
 ): Promise<void> {
   if (skipStoppedPool || stoppedRuns <= 0) {
     return;
@@ -1415,11 +1518,12 @@ async function runStoppedPoolCycles(
     const stopRes = await nTool(["runtime", "down", "--json"], 180);
     samples.push(
       makeSample({
+        spec,
         pair: i,
         engine: "native",
         command: "pool-stop",
         result: stopRes,
-        ok: stopRes.exitCode === 0 && (await verifyPortClosed(spec.nativePort)),
+        closed: await verifyPortClosed(spec.nativePort),
         loadBefore: stopLoad0,
         loadAfter: load1(),
       })
@@ -1434,11 +1538,13 @@ async function runStoppedPoolCycles(
     });
     samples.push(
       makeSample({
+        spec,
         pair: i,
         engine: "native",
         command: "stopped-pool-up",
         result: upRes,
-        ok: upRes.exitCode === 0 && up200 !== null,
+        markerOk:
+          up200 !== null && (await verifyMarker(spec.nativePort, activeMarker)),
         loadBefore: upLoad0,
         loadAfter: load1(),
         first200Seconds: up200,
@@ -1447,7 +1553,7 @@ async function runStoppedPoolCycles(
     log(
       `${spec.id} stopped-pool ${i}: pool-stop=${stopRes.wallSeconds.toFixed(2)}s up=${upRes.wallSeconds.toFixed(2)}s (200=${formatSeconds(up200)})`
     );
-    await hk(["down", "--path", nativeProject], undefined, 180);
+    await prepareDown(runners, "native");
   }
 }
 
@@ -1458,8 +1564,8 @@ function buildShapeComparisonRows(opts: {
   readonly composeIdleProjectMem: MemoryWindowSummary;
   readonly nativePeakFp: number;
   readonly composePeakFp: number;
-  readonly activeLoopCpuNative: number;
-  readonly activeLoopCpuCompose: number;
+  readonly activeLoopCpuNative: number | null;
+  readonly activeLoopCpuCompose: number | null;
   readonly nativeDisk: DiskBreakdown;
   readonly composeDisk: DiskBreakdown;
 }): ShapeComparisonRow[] {
@@ -1476,12 +1582,20 @@ function buildShapeComparisonRows(opts: {
       metric,
       nativeText: formatSeconds(n),
       composeText: formatSeconds(c),
-      nativeValue: n,
-      composeValue: c,
+      nativeValue: captureTimings ? null : n,
+      composeValue: captureTimings ? null : c,
     };
   };
   return [
-    timeRow("First start (new home -> HTTP 200)", "first-start", true),
+    {
+      ...timeRow(
+        "First HTTP 200 (unmatched caches, one observation)",
+        "first-start",
+        true
+      ),
+      nativeValue: null,
+      composeValue: null,
+    },
     timeRow("Warm `up -d` -> first HTTP 200", "warm-up", true),
     timeRow("Warm `up -d` command return", "warm-up", false),
     timeRow("`ps`", "ps"),
@@ -1519,7 +1633,7 @@ function buildShapeComparisonRows(opts: {
       composeValue: null,
     },
     {
-      metric: "Peak VM memory during dev loop (phys_footprint)",
+      metric: "Largest sampled footprint at warm startup",
       nativeText: formatBytes(opts.nativePeakFp || null),
       composeText: `${formatBytes(opts.composePeakFp || null)} (shared VM)`,
       nativeValue: null,
@@ -1546,14 +1660,15 @@ function buildShapeComparisonRows(opts: {
       composeValue: null,
     },
     {
-      metric: `Active dev-loop VM CPU (${pairs} alternating pairs)`,
+      metric: `Observed VM CPU across both arms (${pairs} pairs, includes idle)`,
       nativeText: formatSeconds(opts.activeLoopCpuNative),
       composeText: `${formatSeconds(opts.activeLoopCpuCompose)} (shared VM)`,
       nativeValue: null,
       composeValue: null,
     },
     {
-      metric: "Host disk allocated (total home / images+project)",
+      metric:
+        "Disk (allocated native home / Compose image estimates + project)",
       nativeText: `${formatBytes(opts.nativeDisk.totalBytes)} (prov ${formatBytes(opts.nativeDisk.providersBytes)}, art ${formatBytes(opts.nativeDisk.artifactsBytes)}, vm ${formatBytes(opts.nativeDisk.vmDisksBytes)})`,
       composeText: `${formatBytes(opts.composeDisk.totalBytes)} (OrbStack VM ${formatBytes(opts.composeDisk.vmDisksBytes)})`,
       nativeValue: null,
@@ -1593,8 +1708,8 @@ async function resolveNativeEngineSocket(
 
 async function runAlternatingPairs(opts: {
   readonly runners: ShapeRunners;
-  readonly activeMarkerNative: string | null;
-  readonly activeMarkerCompose: string | null;
+  readonly activeMarkerNative: string;
+  readonly activeMarkerCompose: string;
   readonly samples: CommandSample[];
 }) {
   const { runners, samples } = opts;
@@ -1603,17 +1718,16 @@ async function runAlternatingPairs(opts: {
   const nativeLoopBefore = snapshotLaneProcesses({
     engine: "native",
     nativeHome,
-    withFootprint: true,
   });
   const composeLoopBefore = snapshotLaneProcesses({
     engine: "compose",
     nativeHome,
-    withFootprint: true,
   });
-  let nativePeakRss = nativeLoopBefore.vmRssBytes;
-  let nativePeakFp = nativeLoopBefore.vmFootprintBytes ?? 0;
-  let composePeakRss = composeLoopBefore.vmRssBytes;
-  let composePeakFp = composeLoopBefore.vmFootprintBytes ?? 0;
+  const loopStart = performance.now();
+  let nativePeakRss = 0;
+  let nativePeakFp = 0;
+  let composePeakRss = 0;
+  let composePeakFp = 0;
 
   for (let idx = 0; idx < schedule.length; idx += 1) {
     const pairNum = idx + 1;
@@ -1645,12 +1759,10 @@ async function runAlternatingPairs(opts: {
   const nativeLoopAfter = snapshotLaneProcesses({
     engine: "native",
     nativeHome,
-    withFootprint: true,
   });
   const composeLoopAfter = snapshotLaneProcesses({
     engine: "compose",
     nativeHome,
-    withFootprint: true,
   });
 
   return {
@@ -1658,21 +1770,11 @@ async function runAlternatingPairs(opts: {
     nativePeakFp,
     composePeakRss,
     composePeakFp,
-    activeLoopCpuNative: round(
-      Math.max(
-        0,
-        nativeLoopAfter.vmCpuSeconds +
-          nativeLoopAfter.helperCpuSeconds -
-          (nativeLoopBefore.vmCpuSeconds + nativeLoopBefore.helperCpuSeconds)
-      ),
-      2
-    ),
-    activeLoopCpuCompose: round(
-      Math.max(
-        0,
-        composeLoopAfter.vmCpuSeconds - composeLoopBefore.vmCpuSeconds
-      ),
-      2
+    wallSeconds: round((performance.now() - loopStart) / 1000, 3),
+    activeLoopCpuNative: observedCpuSeconds(nativeLoopBefore, nativeLoopAfter),
+    activeLoopCpuCompose: observedCpuSeconds(
+      composeLoopBefore,
+      composeLoopAfter
     ),
   };
 }
@@ -1730,11 +1832,7 @@ async function runNativeSetup(
     undefined,
     600
   );
-  if (setupRes.exitCode !== 0) {
-    throw new Error(
-      `native setup failed (rc=${setupRes.exitCode}): ${(setupRes.stderr || setupRes.stdout).slice(-500)}`
-    );
-  }
+  requireCommand("native setup", setupRes);
 }
 
 async function runFirstStartArm(opts: {
@@ -1753,11 +1851,12 @@ async function runFirstStartArm(opts: {
   });
   opts.samples.push(
     makeSample({
+      spec: opts.spec,
       pair: 0,
       engine: opts.engine,
       command: "first-start",
       result: res,
-      ok: res.exitCode === 0 && f200 !== null,
+      tracePhase: opts.engine === "native" ? "first" : undefined,
       loadBefore,
       loadAfter: load1(),
       first200Seconds: f200,
@@ -1766,18 +1865,13 @@ async function runFirstStartArm(opts: {
   log(
     `${opts.spec.id} first-start ${opts.engine}: ret=${res.wallSeconds.toFixed(2)}s first200=${formatSeconds(f200)} rc=${res.exitCode}`
   );
-  if (opts.engine === "native" && (res.exitCode !== 0 || f200 === null)) {
-    throw new Error(
-      `Native first start failed on ${opts.spec.id}: rc=${res.exitCode} ${(res.stderr || res.stdout).slice(-500)}`
-    );
-  }
 }
 
 async function runShapeBenchmark(spec: ShapeSpec) {
   checkpoint();
   log(`=== Starting shape: ${spec.label} ===`);
   const shapeOut = join(outDir, spec.id);
-  mkdirSync(shapeOut, { recursive: true });
+  mkdirSync(shapeOut);
 
   const nativeRoot = join(workRoot, spec.id === "web-postgres" ? "wp" : "ms");
   const composeRoot = join(workRoot, `${spec.id}-compose`);
@@ -1857,7 +1951,6 @@ async function runShapeBenchmark(spec: ShapeSpec) {
 
   const runners: ShapeRunners = {
     spec,
-    shapeOut,
     nativeProject,
     nativeHome,
     hk,
@@ -1873,6 +1966,7 @@ async function runShapeBenchmark(spec: ShapeSpec) {
     env: composeEnv,
     timeoutSeconds: 60,
   });
+  requireCommand("Compose config", configImagesResult);
   const composeImages = configImagesResult.stdout
     .split("\n")
     .map((line) => line.trim())
@@ -1925,15 +2019,24 @@ async function runShapeBenchmark(spec: ShapeSpec) {
       spec,
       engine: "native",
       port: spec.nativePort,
-      runUp: () => hk(["up", "-d", "--path", nativeProject], undefined, 600),
+      runUp: () =>
+        hk(
+          [
+            "up",
+            "-d",
+            "--path",
+            nativeProject,
+            ...timingArgs(spec, "first", 0),
+          ],
+          undefined,
+          600
+        ),
       samples,
     });
 
     const nativeEngineSocket = await resolveNativeEngineSocket(nTool);
     const detectedVmmEngine = detectNativeEngine(nativeHome);
-    const activeMarkerNative = spec.markerPath
-      ? await writeMarker(spec.nativePort, spec.markerPath)
-      : null;
+    const activeMarkerNative = await writeMarker(spec.nativePort);
 
     const nativeIdleProjectMem = await measureMemoryWindow({
       engine: "native",
@@ -1947,7 +2050,7 @@ async function runShapeBenchmark(spec: ShapeSpec) {
       projectDir: nativeProject,
       engineSocket: nativeEngineSocket,
     });
-    await hk(["down", "--path", nativeProject], undefined, 180);
+    await prepareDown(runners, "native");
     const nativeIdlePoolMem = await measureMemoryWindow({
       engine: "native",
       nativeHome,
@@ -1963,9 +2066,7 @@ async function runShapeBenchmark(spec: ShapeSpec) {
         dc(spec.hasBuild ? ["up", "-d", "--build"] : ["up", "-d"], 600),
       samples,
     });
-    const activeMarkerCompose = spec.markerPath
-      ? await writeMarker(spec.composePort, spec.markerPath)
-      : null;
+    const activeMarkerCompose = await writeMarker(spec.composePort);
     const composeIdleProjectMem = await measureMemoryWindow({
       engine: "compose",
       nativeHome,
@@ -1978,7 +2079,7 @@ async function runShapeBenchmark(spec: ShapeSpec) {
       projectDir: composeProject,
       composeImages,
     });
-    await dc(["down"], 180);
+    await prepareDown(runners, "compose");
 
     const loop = await runAlternatingPairs({
       runners,
@@ -1987,8 +2088,15 @@ async function runShapeBenchmark(spec: ShapeSpec) {
       samples,
     });
 
-    await runSleepWakeCycles(runners, samples);
-    await runStoppedPoolCycles(runners, samples);
+    await runSleepWakeCycles(runners, samples, activeMarkerNative);
+    await runStoppedPoolCycles(runners, samples, activeMarkerNative);
+
+    const flagged = samples.filter((sample) => sample.flagged);
+    if (flagged.length > 0) {
+      throw new Error(
+        `${spec.id} load exceeded for ${flagged.length} samples, see samples.jsonl`
+      );
+    }
 
     const rows = buildShapeComparisonRows({
       samples,
@@ -2005,7 +2113,7 @@ async function runShapeBenchmark(spec: ShapeSpec) {
 
     const markdown = renderComparisonTable({
       title: spec.label,
-      subtitle: `Engine: \`${detectedVmmEngine}\`, Compose mode: \`${composeMode}\`, pairs: ${pairs} (ABBA, load gate < ${maxLoad}), generated files: ${nativeCopy.generatedFiles}.`,
+      subtitle: `${captureTimings ? "Diagnostic traces only. " : ""}Engine: \`${detectedVmmEngine}\`, Compose mode: \`${composeMode}\`, pairs: ${pairs} (ABBA, load gate < ${maxLoad}), generated files: ${nativeCopy.generatedFiles}.`,
       rows,
     });
 
@@ -2015,6 +2123,7 @@ async function runShapeBenchmark(spec: ShapeSpec) {
       detectedVmmEngine,
       generatedFiles: nativeCopy.generatedFiles,
       samples,
+      paired: captureTimings ? null : summarizePairs(samples),
       memory: {
         nativeIdleProject: nativeIdleProjectMem,
         nativeIdlePoolOnly: nativeIdlePoolMem,
@@ -2025,6 +2134,7 @@ async function runShapeBenchmark(spec: ShapeSpec) {
         composeActiveLoopPeakFootprintBytes: loop.composePeakFp,
       },
       cpu: {
+        windowSeconds: loop.wallSeconds,
         nativeActiveLoopSeconds: loop.activeLoopCpuNative,
         composeActiveLoopSeconds: loop.activeLoopCpuCompose,
       },
@@ -2045,6 +2155,26 @@ async function runShapeBenchmark(spec: ShapeSpec) {
 }
 
 // --- Entrypoint --------------------------------------------------------------
+
+async function readVersion(
+  label: string,
+  argv: string[],
+  env: Env
+): Promise<string> {
+  const result = await runCmd({
+    argv,
+    env,
+    cwd: REPO_ROOT,
+    timeoutSeconds: 30,
+  });
+  const firstLine = result.stdout.trim().split("\n")[0];
+  if (result.exitCode !== 0 || !firstLine) {
+    throw new Error(
+      `${label} version unavailable (rc=${result.exitCode}). Check the executable and selected Docker context.`
+    );
+  }
+  return firstLine;
+}
 
 async function main(): Promise<void> {
   const plan = {
@@ -2075,6 +2205,8 @@ async function main(): Promise<void> {
       settleSeconds,
       vmm: vmmArg,
       nativeSetup: setupInputs,
+      captureTimings,
+      restartTimings,
       composeMode,
       dockerContext,
       lockFile: noLock ? null : lockFile,
@@ -2102,6 +2234,23 @@ async function main(): Promise<void> {
     );
   }
 
+  if (!Bun.which("docker")) {
+    fail(
+      "Docker CLI not found on PATH. Install Docker with Compose or correct PATH."
+    );
+  }
+  const composeEnv = buildComposeEnv();
+  const dockerVersion = await readVersion(
+    "Docker server",
+    ["docker", "version", "--format", "{{.Server.Version}}"],
+    composeEnv
+  );
+  const composeVersion = await readVersion(
+    "Docker Compose",
+    ["docker", "compose", "version", "--short"],
+    composeEnv
+  );
+
   mkdirSync(outDir, { recursive: true, mode: 0o700 });
   const lock = noLock ? null : acquireRunLock(lockFile);
   let ownedRoot: ReturnType<typeof createRunRoot> | null = null;
@@ -2113,24 +2262,30 @@ async function main(): Promise<void> {
   process.on("SIGTERM", onSignal);
 
   try {
+    if (
+      [
+        "result.json",
+        "REPORT.md",
+        "inconclusive.json",
+        "samples.jsonl",
+        "console.log",
+        ...selectedShapes,
+      ].some((file) => existsSync(join(outDir, file)))
+    ) {
+      throw new Error("choose a fresh output directory for each benchmark");
+    }
     ownedRoot = createRunRoot(workParent);
     workRoot = ownedRoot.path;
-    const hackVersion = Bun.spawnSync([hackBin, "--version"])
-      .stdout.toString()
-      .trim()
-      .split("\n")[0];
-    const dockerVersion = Bun.spawnSync(
-      ["docker", "version", "--format", "{{.Server.Version}}"],
-      { env: buildComposeEnv() }
-    )
-      .stdout.toString()
-      .trim();
-    const composeVersion = Bun.spawnSync(
-      ["docker", "compose", "version", "--short"],
-      { env: buildComposeEnv() }
-    )
-      .stdout.toString()
-      .trim();
+    // Never append to a previous run or accept a stale timings file.
+    writeFileSync(join(outDir, "samples.jsonl"), "", {
+      flag: "wx",
+      mode: 0o600,
+    });
+    const hackVersion = await readVersion(
+      "Hack",
+      [hackBin, "--version"],
+      buildNativeEnv({ homeRoot: workRoot })
+    );
 
     const shapeResults: Awaited<ReturnType<typeof runShapeBenchmark>>[] = [];
     for (const shapeId of selectedShapes) {
@@ -2142,6 +2297,8 @@ async function main(): Promise<void> {
       ...plan,
       config: { ...plan.config, workRoot },
       limitations: [
+        "Idle memory is the sampled footprint of matching processes. Lifetime peak counters are retained separately. Loop CPU spans both arms and excludes transient processes.",
+        "First start uses a new native home and retained Compose caches. No cold-start ratio.",
         "Shared Compose VM and native home CPU, memory and disk boundaries are incompatible; resource ratios are inconclusive.",
         "Readiness requires the isolated responder identity and restart requires a different application boot; missing evidence is inconclusive.",
       ],
@@ -2163,6 +2320,8 @@ async function main(): Promise<void> {
       `- **Docker / Compose:** \`${dockerVersion || "unknown"}\` / \`${composeVersion || "unknown"}\` (context \`${dockerContext}\`)`,
       `- **Load gate:** 1-minute load < ${maxLoad}; alternating ABBA pairs (${pairs} per shape)`,
       "",
+      "Reported times are medians of matched observations. The ratio column divides those medians. See result.json for the distribution of within-pair ratios.",
+      "",
       "Resource observations use incompatible native-home and shared-VM boundaries. Ratios are inconclusive; shared images and caches are retained.",
       "",
       ...shapeResults.map((r) => r.markdown),
@@ -2170,6 +2329,9 @@ async function main(): Promise<void> {
     writeFileSync(join(outDir, "REPORT.md"), `${reportMd}\n`);
     process.stdout.write(`${join(outDir, "REPORT.md")}\n`);
   } catch (error) {
+    if (!ownedRoot) {
+      throw error;
+    }
     writeFileSync(
       join(outDir, "inconclusive.json"),
       `${JSON.stringify({ status: "inconclusive", workRoot, interrupted: interrupted.signal.aborted })}\n`

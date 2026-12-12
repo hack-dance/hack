@@ -13,7 +13,9 @@ import {
 import { join, resolve } from "node:path";
 import {
   type CommandSample,
+  sampleFailure,
   summarizeCommandSamples,
+  summarizePairs,
 } from "../scripts/lib/native-perf-bench.ts";
 import {
   acquireRunLock,
@@ -31,6 +33,34 @@ import { nativeSetupInspection } from "./helpers/native-setup-inspection.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 describe("benchmark ownership and evidence", () => {
+  test("every required observation can invalidate a zero exit, with no raw diagnostics", () => {
+    const result = {
+      exitCode: 0,
+      stdout: "private text",
+      stderr: "private failure",
+    };
+    expect(sampleFailure({ result, closed: true })).toBeUndefined();
+    for (const evidence of [
+      { closed: false },
+      { first200Seconds: null },
+      { markerOk: false },
+      { slept: false },
+      { traced: false },
+    ]) {
+      expect(sampleFailure({ result, ...evidence })).toBeDefined();
+    }
+    const down = sampleFailure({
+      result: { ...result, exitCode: 1, stderr: "" },
+      closed: true,
+    });
+    expect(down).toContain("rc=1");
+    expect(down).not.toContain("private");
+    expect(
+      sampleFailure({
+        result: { ...result, exitCode: 9, stdout: "timed out: private" },
+      })
+    ).toContain("timeout");
+  });
   test("paired comparisons use only the intersection of qualified round ids", () => {
     const sample: CommandSample = {
       pair: 1,
@@ -81,6 +111,23 @@ describe("benchmark ownership and evidence", () => {
       ).n
     ).toBe(1);
     expect(observations).toHaveLength(8);
+    const matched = summarizePairs([
+      ...valid.map((item) => ({ ...item, applicationVerified: true })),
+      { ...sample, pair: 6, shape: "web-postgres" },
+      { ...sample, pair: 6, engine: "compose", shape: "multi-service" },
+    ]);
+    const http = matched.find(
+      (row) => row.command === "warm-up" && row.field === "first200Seconds"
+    );
+    expect(http?.pairIds).toEqual([5]);
+    expect(http?.composeOverNative.median).toBe(2);
+    expect(matched.find((row) => row.field === "wallSeconds")?.pairIds).toEqual(
+      [3, 5]
+    );
+    expect(
+      matched.find((row) => row.field === "cliCpuSeconds")?.composeOverNative.n
+    ).toBe(0);
+    expect(matched.some((row) => row.command === "first-start")).toBe(false);
   });
   test("wake evidence requires an observed running-to-paused transition on the same run and containers", () => {
     const snapshot = (
@@ -383,6 +430,7 @@ test("setup validation runs before creating output or launching commands", () =>
 });
 
 for (const scenario of [
+  "missing-engine",
   "setup-failure",
   "failure",
   "teardown-failure",
@@ -438,7 +486,7 @@ if (process.argv.includes("down")) {
 import { appendFileSync, existsSync } from "node:fs";
 const args = process.argv.slice(2);
 const record = (s) => appendFileSync(${JSON.stringify(events)}, s + " lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
-if (process.env.HACK_RUNTIME_BACKEND === "native") {
+if (!args.includes("--version") && process.env.HACK_RUNTIME_BACKEND === "native") {
   record("cli " + args[0] + " selected=" + (process.env.HACK_NATIVE_BINARY === ${JSON.stringify(executor)}));
   const root = process.cwd().slice(0, -2);
   record("isolated=" + (root.startsWith(${JSON.stringify(join(parent, "hnp-"))}) && process.env.HACK_NATIVE_HOME === root + "/n" && process.env.HOME === root + "/u"));
@@ -454,6 +502,7 @@ if (args[0] === "native" && args[1] === "setup") {
 if (args.includes("up")) {
   record("up");
   if (${JSON.stringify(scenario)} === "signal") { process.kill(process.ppid, "SIGTERM"); await Bun.sleep(100); record("up settled"); }
+  console.log("connection refused and unrelated private text");
   process.exit(1);
 }
 if (args.includes("down")) { record("down"); process.exit(${scenario === "teardown-failure" ? 1 : 0}); }
@@ -471,6 +520,10 @@ if (process.env.HOME !== ${JSON.stringify(env.HOME)} || process.env.DOCKER_CONFI
   throw new Error("docker escaped the private benchmark fixture");
 }
 appendFileSync(${JSON.stringify(events)}, "docker " + args.join(" ") + " lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
+if (args.includes("version")) {
+  if (${scenario === "missing-engine"}) process.exit(3);
+  console.log("1.2.3");
+}
 if (args.includes("--images")) console.log("shared:tag");
 if (args.includes("inspect")) process.exit(1);
 `
@@ -544,6 +597,13 @@ if (args.includes("inspect")) process.exit(1);
       expect(stderr).not.toContain("command not found");
       const log = readFileSync(events, "utf8");
       expect(log).toContain("docker version ");
+      if (scenario === "missing-engine") {
+        expect(stderr).toContain("Docker server version unavailable (rc=3)");
+        expect(log).not.toContain("cli native");
+        expect(existsSync(lock)).toBe(false);
+        expect(existsSync(join(parent, "out"))).toBe(false);
+        return;
+      }
       const expected = setup.map((arg) =>
         arg === "--docker-archive" ? "--engine-archive" : arg
       );
@@ -552,7 +612,7 @@ if (args.includes("inspect")) process.exit(1);
       expect(log.split(setupEvent)).toHaveLength(2);
       expect(log).not.toContain("isolated=false");
       if (scenario === "setup-failure") {
-        expect(stderr).toContain("native setup failed (rc=7)");
+        expect(stderr).toContain("native setup failed (rc=7,");
         expect(log).not.toContain("cli up");
         expect(log).not.toContain("down lock=");
       } else {
@@ -580,6 +640,21 @@ if (args.includes("inspect")) process.exit(1);
       expect(log).not.toContain("selected=false");
       expect(log).not.toContain("image rm");
       expect(log).not.toContain("--rmi");
+      if (scenario === "failure" || scenario === "teardown-failure") {
+        const raw = readFileSync(join(parent, "out/samples.jsonl"), "utf8");
+        expect(JSON.parse(raw)).toMatchObject({
+          shape: "web-postgres",
+          command: "first-start",
+          engine: "native",
+          ok: false,
+          exitCode: 1,
+          first200Seconds: null,
+        });
+        expect(raw).toContain("connection refused");
+        expect(raw).not.toContain("private text");
+        expect(stderr).not.toContain("private text");
+        expect(existsSync(join(parent, "out/result.json"))).toBe(false);
+      }
       if (scenario === "signal") {
         expect(log.indexOf("up settled lock=true")).toBeLessThan(
           log.indexOf("down lock=true")

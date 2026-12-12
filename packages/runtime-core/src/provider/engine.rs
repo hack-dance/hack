@@ -2359,18 +2359,27 @@ mod tests {
         }
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
-        // Wait until the server thread has closed conn 1, then allow hyper's background
-        // connection task to observe EOF and drop the idle entry before issuing the 4th GET.
+        // Wait until the server thread has closed conn 1, then poll until hyper's
+        // background task observes EOF and opens fresh conn 2 without a fixed sleep.
         let wait_deadline = Instant::now() + Duration::from_secs(2);
         while !conn1_closed.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
             std::thread::yield_now();
         }
         assert!(conn1_closed.load(Ordering::SeqCst));
-        std::thread::sleep(Duration::from_millis(25));
-        let bytes = transport
-            .request_bytes(Method::GET, "/_ping", None)
-            .unwrap();
-        assert_eq!(bytes, b"OK");
+        let mut bytes = None;
+        while Instant::now() < wait_deadline {
+            match transport.request_bytes(Method::GET, "/_ping", None) {
+                Ok(reply) => {
+                    bytes = Some(reply);
+                    break;
+                }
+                Err(_) if accepts.load(Ordering::SeqCst) == 1 => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("unexpected 4th GET error: {err:?}"),
+            }
+        }
+        assert_eq!(bytes.expect("4th GET must succeed on conn 2"), b"OK");
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
 
         // Mutation (POST) uses fresh non-pooled conn 3 and must fail closed without retrying.

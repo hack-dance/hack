@@ -105,17 +105,19 @@ TS
 Review [native setup and preflight](../versions/v5/native/start.md) and
 [HTTPS and source grants](../guides/native-candidate.md). Apply the approved
 setup inputs to this fixture only. With download consent, run
-`"${candidate[@]}" native setup --accept-downloads --json`. Set `port` to the
-reserved listener port. The share below allows writes to the disposable
+`"${candidate[@]}" native setup --accept-downloads --json`. Reserve the
+setup-installed Caddy port 18443. A custom port requires a matching Caddy
+binary and digest as well. The share below allows writes to the disposable
 checkout. Use it only with consent. Check the preflight output for
 `ready: true` and a completed runtime review before starting.
 
 ```bash
-run=("${clean[@]}" HACK_NATIVE_SHARED_SOURCE=1 "HACK_NATIVE_HTTPS_PORT=$port" "$root/bin/hack-next")
+port=18443
+run=("${clean[@]}" HACK_NATIVE_SHARED_SOURCE=1 "$root/bin/hack-next")
 "${run[@]}" doctor --native-preflight --path "$fixture" --json
 ```
 
-Use the origin reported by this start and the fixture's CA file. Require
+Use the origin from `open --json` and the fixture's CA file. Require
 trusted HTTPS, the expected hostname and an actual HTTP 200. Record the
 native run and boot identities, executor and guest agent digests, and the
 running VMM and loaded library paths and digests from the owned pool and
@@ -127,22 +129,29 @@ live result open.
 start_project() {
   "${run[@]}" up --detach --wait --path "$fixture" --json
   "${run[@]}" ps --path "$fixture" --json
+  origin="$("${run[@]}" open --path "$fixture" --json | jq -er '.url | rtrimstr("/")')"
+  test "$origin" = "https://web-postgres.hack.local:$port"
 }
 start_project
 ```
 
-Set `origin` to the reported HTTPS origin without a trailing slash and `ca` to
-the verified fixture CA path. Use the same port on the second start. Check
-both status reports for the intended project and ready web and database
-services. A warming response is incomplete.
+For this fresh install the selected version owns the native home. On upgrade
+use the home owner from the manager receipt. Check both status reports for
+the intended project and ready web and database services. A warming response
+is incomplete. Pinning loopback and the fixture CA checks TLS for this host
+name. System DNS and browser trust need [their own pass](../guides/v5-release-readiness.md#qualify-linked-worktree-https-on-macos).
 
 ```bash
+native_home="$root/versions/$version/native-home"
+ca="$native_home/native-https/data/caddy/pki/authorities/local/root.crt"
+test -s "$ca"
 marker="$(uuidgen)"
 db=("${run[@]}" exec --path "$fixture" db -- psql -XAt -v ON_ERROR_STOP=1 -U app -d app)
 "${db[@]}" -c "CREATE TABLE vmm_probe(marker text); INSERT INTO vmm_probe VALUES ('$marker')"
 read_boot() {
   local status
-  status="$(curl --silent --show-error --max-time 10 --cacert "$ca" \
+  status="$("${clean[@]}" curl --disable --silent --show-error --max-time 10 --cacert "$ca" \
+    --noproxy '*' --resolve "web-postgres.hack.local:$port:127.0.0.1" \
     --output "$work/response.json" --write-out '%{http_code}' "$origin/qualification")" || return 1
   test "$status" = 200 || return 1
   jq -er --arg marker "$marker" \

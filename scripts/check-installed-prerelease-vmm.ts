@@ -85,7 +85,7 @@ export function checkVmmEvidence(opts: {
   }
 }
 
-function compareEvidence(
+export function compareEvidence(
   installed: Readonly<Record<string, string>>,
   evidence: string,
   sha256: string
@@ -101,6 +101,7 @@ function compareEvidence(
       execFileSync("/usr/bin/unzip", ["-p", zip, name], {
         env: { PATH: "/usr/bin:/bin" },
         maxBuffer: 64 * 1024,
+        stdio: ["ignore", "pipe", "pipe"],
         timeout: 10_000,
       });
     checkVmmEvidence({
@@ -114,7 +115,7 @@ function compareEvidence(
   }
 }
 
-function verifyDeveloperId(directory: string) {
+export function verifyDeveloperId(directory: string) {
   verifySignatures(directory, "darwin-arm64");
   // The first '=' separates the option. The second marks an inline requirement.
   execFileSync(
@@ -125,32 +126,51 @@ function verifyDeveloperId(directory: string) {
       "--test-requirement==anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
       ...SIGNED.map((name) => join(directory, flat(name))),
     ],
-    { timeout: 30_000 }
+    { timeout: 30_000, stdio: "pipe" }
   );
-  const limits = { maxBuffer: 64 * 1024, timeout: 10_000 };
+  for (const name of SIGNED.map(flat)) {
+    const entitlements = readEntitlements(join(directory, name));
+    if (name === "hack-vmm") {
+      requireThat(
+        entitlements["com.apple.security.hypervisor"] === true &&
+          entitlements["com.apple.security.cs.disable-library-validation"] ===
+            true,
+        "Installed hack-vmm lacks the required VMM entitlements."
+      );
+    } else {
+      requireThat(
+        !Object.hasOwn(entitlements, "com.apple.security.hypervisor"),
+        `Unexpected hypervisor entitlement: ${name}`
+      );
+    }
+  }
+}
+
+function readEntitlements(path: string): Record<string, unknown> {
   const plist = execFileSync(
     "/usr/bin/codesign",
-    ["--display", "--entitlements", "-", "--xml", join(directory, "hack-vmm")],
-    { ...limits, stdio: ["ignore", "pipe", "pipe"] }
+    ["--display", "--entitlements", "-", "--xml", path],
+    { maxBuffer: 64 * 1024, timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] }
   );
-  const entitlements = parseJson(
+  if (plist.length === 0) {
+    return {};
+  }
+  return parseJson(
     execFileSync(
       "/usr/bin/plutil",
       ["-convert", "json", "-o", "-", "--", "-"],
       {
-        ...limits,
+        maxBuffer: 64 * 1024,
+        timeout: 10_000,
         input: plist,
       }
     )
   );
-  requireThat(
-    entitlements["com.apple.security.hypervisor"] === true,
-    "Installed hack-vmm lacks the hypervisor entitlement."
-  );
 }
 
-function run() {
+export function checkInstalledPrereleaseVmm(args: string[]) {
   const { values } = parseArgs({
+    args,
     options: {
       archive: { type: "string" },
       sha256: { type: "string" },
@@ -216,5 +236,5 @@ function run() {
 }
 
 if (import.meta.main) {
-  run();
+  checkInstalledPrereleaseVmm(process.argv.slice(2));
 }

@@ -238,6 +238,22 @@ const startGraphBad = (...flags: readonly StartGraphFlag[]): string =>
     .join(", ")}]`;
 const contracts: readonly ModelContract[] = [
   {
+    name: "candidate-selection",
+    module: "CandidateSelection",
+    states: 72,
+    invariant: "PinnedRetained",
+    fields: ["bundles = {2}", "selected = 1", 'writer = "published"'],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "cleanup-negative",
+        negative: true,
+        invariant: "ListedStageRetained",
+        fields: ["staged = FALSE", "listed = TRUE", 'snapshot = "launch"'],
+      },
+    ],
+  },
+  {
     name: "native-upgrade-home",
     module: "UpgradeHome",
     states: 92,
@@ -4658,7 +4674,23 @@ const contracts: readonly ModelContract[] = [
       // before dispatch, plus persisting a boot-bound `dispatched` fence that
       // blocks same-boot admission until confirmed settlement or boot end, keeps
       // reclaim from executing underneath a live run.
-      { name: "delayed-reclaim", negative: false, states: 471 },
+      // HACK-3457: the start's frontend runs before its receipt, when the
+      // worker's idle recheck cannot see it; the start's first step cancels a
+      // scheduled reclaim. Without that cancel the reclaim is dispatched under
+      // the start.
+      { name: "delayed-reclaim", negative: false, states: 1029 },
+      {
+        name: "delayed-reclaim-no-start-cancel",
+        negative: true,
+        invariant: "NoReclaimOverLiveRun",
+        workers: 1,
+        fields: [
+          "reclaimedLive = TRUE",
+          "starting = TRUE",
+          'reclaim = "dispatched"',
+          'run = "none"',
+        ],
+      },
       {
         name: "delayed-reclaim-no-recheck",
         negative: true,

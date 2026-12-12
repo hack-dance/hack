@@ -183,6 +183,10 @@ export function verifySignatures(
       (name) =>
         name === "hack-config-compiler" ||
         name === "hack-lifecycle-supervisor" ||
+        name === "hack-vmm" ||
+        name === "hack-image-store" ||
+        name === "libkrun.dylib" ||
+        name === "libkrunfw.5.dylib" ||
         (MCP.test(name) && !name.endsWith("/manifest.json"))
     ),
   ];

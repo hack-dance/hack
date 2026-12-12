@@ -136,7 +136,14 @@ fn recover_create(candidate: &Candidate, owner: &mut Owner) -> Result<(), Candid
     }
     provider_idle(candidate)?;
     if config_audit::machine_recorded(candidate, owner)? {
-        SelectedLifecycleBackend::resolve(candidate, owner)?.delete_forced()?;
+        let has_vmm_machine = config_audit::hack_vmm_machine_path(candidate, &owner.machine)
+            .try_exists()
+            .map_err(io)?;
+        if has_vmm_machine {
+            SelectedLifecycleBackend::resolve(candidate, owner)?.delete_forced()?;
+        } else {
+            config_audit::delete_legacy_machine_record(candidate, owner)?;
+        }
         if config_audit::machine_recorded(candidate, owner)? {
             return Err(unrecoverable!(
                 "the provider still records this machine after deleting it"
@@ -796,7 +803,13 @@ mod tests {
             pool.disks(&owner, &["storage.raw", "overlay.raw", "vm.lock"]);
             let data = owner.real_data_dir(&pool.candidate).unwrap();
             fs::write(data.join("name"), "fixture\n").unwrap();
-            state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+            let templates = root(&pool.candidate).join("home/.smolvm");
+            state::private_directory(&templates).unwrap();
+            fs::write(
+                templates.join("overlay-template.ext4.zst"),
+                b"verified input",
+            )
+            .unwrap();
             let pending = root(&pool.candidate).join("untrusted-first-boot.pending");
             fs::write(&pending, b"{\"version\":1").unwrap();
             fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
@@ -890,7 +903,13 @@ mod tests {
         pool.disks(&owner, &["overlay.raw", "vm.lock", "elsewhere"]);
         let data = owner.real_data_dir(&pool.candidate).unwrap();
         std::os::unix::fs::symlink(data.join("elsewhere"), data.join("storage.raw")).unwrap();
-        state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+        let templates = root(&pool.candidate).join("home/.smolvm");
+        state::private_directory(&templates).unwrap();
+        fs::write(
+            templates.join("overlay-template.ext4.zst"),
+            b"verified input",
+        )
+        .unwrap();
         let error = pool.recover(&mut owner).unwrap_err();
         assert_eq!(error.code, "foreign_state");
         assert!(fs::symlink_metadata(data.join("storage.raw")).is_ok());
@@ -969,7 +988,13 @@ mod tests {
         pool.disks(&owner, &["storage.raw", "overlay.raw", "vm.lock"]);
         let data = owner.real_data_dir(&pool.candidate).unwrap();
         fs::write(data.join("name"), "fixture\n").unwrap();
-        state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+        let templates = root(&pool.candidate).join("home/.smolvm");
+        state::private_directory(&templates).unwrap();
+        fs::write(
+            templates.join("overlay-template.ext4.zst"),
+            b"verified input",
+        )
+        .unwrap();
         let lock = state::Lock::acquire(&root(&pool.candidate)).unwrap();
         assert!(set_aside_recorded(&pool.candidate, &mut owner, &lock).unwrap());
         assert_eq!(owner.phase, "stopped-before-engine");
@@ -1027,6 +1052,201 @@ mod tests {
         let mut owner = pool.owner("creating", false, false);
         pool.recover(&mut owner).unwrap();
         assert_eq!(owner.phase, "initializing");
+    }
+
+    #[test]
+    fn next36_interrupted_create_with_smolvm_db_recovers_on_down_and_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct ShortHomeCleanup(std::path::PathBuf);
+        impl Drop for ShortHomeCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let setup_next36_interrupted_home = |label: &str, extra_foreign: bool| {
+            let pool = Pool::new(label);
+            let mut owner = Owner::create_with_project_share(
+                &pool.candidate,
+                super::super::super::Profile::Development,
+                None,
+                super::super::super::NetworkIntent::Isolated,
+                None,
+                None,
+            )
+            .unwrap();
+            let cleanup = ShortHomeCleanup(owner.short_home.clone());
+            owner.created = false;
+            owner.phase = "creating".into();
+            owner.process = None;
+            owner.save(&pool.candidate).unwrap();
+
+            let db_path = super::super::smolvm_database_path(&pool.candidate);
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE vms(name TEXT PRIMARY KEY, data BLOB NOT NULL)")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO vms VALUES (?1, ?2)",
+                rusqlite::params![&owner.machine, b"{}".to_vec()],
+            )
+            .unwrap();
+            if extra_foreign {
+                conn.execute(
+                    "INSERT INTO vms VALUES (?1, ?2)",
+                    rusqlite::params!["foreign-vm", b"{}".to_vec()],
+                )
+                .unwrap();
+            }
+            drop(conn);
+            (pool, owner, cleanup)
+        };
+
+        // 1. `down` recovers an interrupted next.36 create, deletes the verified legacy smolvm.db
+        //    row, transitions to `initializing`, and is idempotent on repeat calls.
+        let (down_pool, down_owner, _down_cleanup) =
+            setup_next36_interrupted_home("next36-down", false);
+        assert!(config_audit::machine_recorded(&down_pool.candidate, &down_owner).unwrap());
+        let after_down =
+            super::super::down(&down_pool.candidate, super::super::LiveRuns::Refuse).unwrap();
+        assert_eq!(after_down.phase, "initializing");
+        assert!(!config_audit::machine_recorded(&down_pool.candidate, &down_owner).unwrap());
+        assert_eq!(
+            Owner::load(&down_pool.candidate).unwrap().phase,
+            "initializing"
+        );
+        let second_down =
+            super::super::down(&down_pool.candidate, super::super::LiveRuns::Refuse).unwrap();
+        assert_eq!(second_down.phase, "initializing");
+
+        // 2. The `up` pre-create recovery path (`recover_interrupted_create_for_up`) recovers an
+        //    interrupted next.36 home directly into `initializing` with `smolvm.db` cleared, ready
+        //    for fresh `hack-vmm` creation with no manual cleanup.
+        let (up_pool, mut up_owner, _up_cleanup) =
+            setup_next36_interrupted_home("next36-up", false);
+        assert!(config_audit::machine_recorded(&up_pool.candidate, &up_owner).unwrap());
+        {
+            let lock = state::Lock::acquire(&root(&up_pool.candidate)).unwrap();
+            super::super::recover_interrupted_create_for_up(
+                &up_pool.candidate,
+                &mut up_owner,
+                &lock,
+            )
+            .unwrap();
+        }
+        assert_eq!(up_owner.phase, "initializing");
+        assert!(!up_owner.created);
+        assert!(!config_audit::machine_recorded(&up_pool.candidate, &up_owner).unwrap());
+        assert_eq!(
+            Owner::load(&up_pool.candidate).unwrap().phase,
+            "initializing"
+        );
+
+        // 2b. Explicit `recover` recovers the interrupted next.36 home cleanly too.
+        let (recover_pool, recover_owner, _recover_cleanup) =
+            setup_next36_interrupted_home("next36-recover", false);
+        assert!(config_audit::machine_recorded(&recover_pool.candidate, &recover_owner).unwrap());
+        let recovered = super::super::recover(&recover_pool.candidate).unwrap();
+        assert_eq!(recovered.phase, "initializing");
+        assert!(!config_audit::machine_recorded(&recover_pool.candidate, &recover_owner).unwrap());
+        assert!(!Owner::load(&recover_pool.candidate).unwrap().created);
+
+        // 3. `HackVmmCli::delete_forced` also clears a legacy smolvm.db record when invoked
+        //    directly against an upgraded Phase 3 home whose hack-vmm machine.json is absent.
+        let (cli_pool, cli_owner, _cli_cleanup) =
+            setup_next36_interrupted_home("next36-cli", false);
+        let stub_vmm = cli_pool
+            .candidate
+            .state_root
+            .join("providers/hack-vmm/bin/hack-vmm");
+        fs::create_dir_all(stub_vmm.parent().unwrap()).unwrap();
+        fs::write(&stub_vmm, b"#!/bin/sh\nexit 99\n").unwrap();
+        fs::set_permissions(&stub_vmm, fs::Permissions::from_mode(0o700)).unwrap();
+        SelectedLifecycleBackend::resolve(&cli_pool.candidate, &cli_owner)
+            .unwrap()
+            .delete_forced()
+            .unwrap();
+        assert!(!config_audit::machine_recorded(&cli_pool.candidate, &cli_owner).unwrap());
+
+        // 4. A foreign record in smolvm.db still refuses on `down` without altering owner.json.
+        let (foreign_pool, _, _foreign_cleanup) =
+            setup_next36_interrupted_home("next36-foreign", true);
+        let err = super::super::down(&foreign_pool.candidate, super::super::LiveRuns::Refuse)
+            .unwrap_err();
+        assert_eq!(err.code, "unaudited_provider_config");
+        assert_eq!(
+            Owner::load(&foreign_pool.candidate).unwrap().phase,
+            "creating"
+        );
+
+        // 5. Non-legacy (`hack-vmm`) interrupted creates (no `smolvm.db`) are NOT auto-recovered
+        //    by `up` or `down`, preserving the modelled `recovery_required` gate until explicit
+        //    `runtime recover`.
+        let non_legacy_pool = Pool::new("non-legacy-creating");
+        let mut non_legacy_owner = Owner::create_with_project_share(
+            &non_legacy_pool.candidate,
+            super::super::super::Profile::Development,
+            None,
+            super::super::super::NetworkIntent::Isolated,
+            None,
+            None,
+        )
+        .unwrap();
+        let _non_legacy_cleanup = ShortHomeCleanup(non_legacy_owner.short_home.clone());
+        non_legacy_owner.phase = "creating".into();
+        non_legacy_owner.created = false;
+        non_legacy_owner.process = None;
+        {
+            let lock = state::Lock::acquire(&root(&non_legacy_pool.candidate)).unwrap();
+            non_legacy_owner.save(&non_legacy_pool.candidate).unwrap();
+            super::super::recover_interrupted_create_for_up(
+                &non_legacy_pool.candidate,
+                &mut non_legacy_owner,
+                &lock,
+            )
+            .unwrap();
+        }
+        assert_eq!(non_legacy_owner.phase, "creating");
+        assert_eq!(
+            Owner::load(&non_legacy_pool.candidate).unwrap().phase,
+            "creating"
+        );
+        let down_err =
+            super::super::down(&non_legacy_pool.candidate, super::super::LiveRuns::Refuse)
+                .unwrap_err();
+        assert_ne!(down_err.code, "unaudited_provider_config");
+        assert_eq!(
+            Owner::load(&non_legacy_pool.candidate).unwrap().phase,
+            "creating"
+        );
+
+        // 6. A second interrupted `hack-vmm` create AFTER successful legacy recovery (when the
+        //    empty `smolvm.db` file still exists on disk without any `vms` row) must NOT be
+        //    misclassified as legacy or auto-recovered by `up` or `down`.
+        assert!(
+            super::super::smolvm_database_path(&up_pool.candidate).is_file(),
+            "legacy recovery leaves the emptied smolvm.db file on disk"
+        );
+        up_owner.phase = "creating".into();
+        up_owner.created = false;
+        up_owner.process = None;
+        {
+            let lock = state::Lock::acquire(&root(&up_pool.candidate)).unwrap();
+            up_owner.save(&up_pool.candidate).unwrap();
+            super::super::recover_interrupted_create_for_up(
+                &up_pool.candidate,
+                &mut up_owner,
+                &lock,
+            )
+            .unwrap();
+        }
+        assert_eq!(up_owner.phase, "creating");
+        assert_eq!(Owner::load(&up_pool.candidate).unwrap().phase, "creating");
+        let second_create_down_err =
+            super::super::down(&up_pool.candidate, super::super::LiveRuns::Refuse).unwrap_err();
+        assert_ne!(second_create_down_err.code, "unaudited_provider_config");
+        assert_eq!(Owner::load(&up_pool.candidate).unwrap().phase, "creating");
     }
 
     #[test]

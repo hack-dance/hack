@@ -212,6 +212,10 @@ const COMMANDS: Readonly<Record<string, Expectation>> = {
     kind: "envelope",
     argv: ["env", "protect", "-p", "DIR", "--json"],
   },
+  "env fix-perms": {
+    kind: "envelope",
+    argv: ["env", "fix-perms", "-p", "DIR", "--json"],
+  },
   "env migrate": {
     kind: "envelope",
     argv: ["env", "migrate", "-p", "DIR", "--json"],

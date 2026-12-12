@@ -106,6 +106,7 @@ const OPS: &[&str] = &[
     "graph.foreground_owner",
     "graph.retained_preflight",
     "graph.restore_selection",
+    "graph.refresh_dependencies",
     "graph.run_selection",
     "graph.exec",
     "graph.source_compatibility",
@@ -137,6 +138,7 @@ const OPS: &[&str] = &[
     "graph.foreground_owner",
     "graph.retained_preflight",
     "graph.restore_selection",
+    "graph.refresh_dependencies",
     "graph.run_selection",
     "graph.exec",
     "graph.source_compatibility",
@@ -1547,6 +1549,9 @@ fn answer(
         }
         "graph.retained_preflight" => graph_retained_preflight_rpc(shared, &request.args),
         "graph.restore_selection" => graph_restore_selection_rpc(shared, &request.args),
+        "graph.refresh_dependencies" => {
+            graph_refresh_dependencies_rpc(shared, &request.args, stream)
+        }
         "graph.run_selection" => graph_run_selection_rpc(shared, &request.args),
         "graph.exec" => graph_exec_rpc(shared, raw_body, &request.args, stream),
         "graph.source_compatibility" => graph_source_compatibility_rpc(shared, &request.args),
@@ -2368,6 +2373,36 @@ fn graph_retained_preflight_rpc(shared: &Shared, args: &Value) -> Result<Value, 
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (candidate, run_id, parsed.report_lease_wait);
+        Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+    }
+}
+
+fn graph_refresh_dependencies_rpc(
+    shared: &Shared,
+    args: &Value,
+    stream: &UnixStream,
+) -> Result<Value, Refusal> {
+    let parsed: GraphLeaseReadArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.refresh_dependencies requires run_id with optional report_lease_wait flag.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    let candidate = require_candidate(shared)?;
+    #[cfg(target_os = "macos")]
+    {
+        encode_lease_read(parsed.report_lease_wait, || {
+            crate::provider::graph::foreground::refresh_dependencies_request_checked(
+                candidate,
+                run_id,
+                Some(stream),
+            )
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (candidate, run_id, parsed.report_lease_wait, stream);
         Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
     }
 }

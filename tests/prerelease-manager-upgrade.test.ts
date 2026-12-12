@@ -3,6 +3,7 @@ import {
   appendFileSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -23,6 +24,10 @@ import {
   REVIEWED_PREDECESSORS,
 } from "../scripts/installer/channel.ts";
 import { digest, hash, jsonBytes } from "../scripts/installer/integrity.ts";
+import {
+  candidateProcesses,
+  candidateProcessSummary,
+} from "../src/lib/candidate-processes.ts";
 // The next.17 manager as it shipped (see the fixture's README).
 import { Channel as Next17Channel } from "./fixtures/prerelease-manager-next17/channel.ts";
 
@@ -99,6 +104,426 @@ function archive(
   return { archive: path, checksum: digest(path) };
 }
 const next18Payload = { "hack-lifecycle-supervisor": "#!/bin/sh\nexit 0\n" };
+
+for (const command of [
+  "status",
+  "uninstall",
+  "select",
+  "rollback",
+  "stable",
+  "install",
+  "upgrade",
+  "upgrade-manager",
+]) {
+  fixtureTest(
+    `a foreign ${command} leaves the predecessor channel usable`,
+    async () => {
+      const root = scratch();
+      const source = join(root, "old-manager");
+      const freshSource = join(root, "new-manager");
+      writeFileSync(source, "predecessor", { mode: 0o700 });
+      writeFileSync(freshSource, "replacement", { mode: 0o700 });
+      const old = new Next17Channel(join(root, "channel"), source, hooks);
+      old.initialize();
+      const before = readdirSync(old.root).sort();
+      const fresh = new Channel(old.root, freshSource, hooks, undefined, {
+        command,
+      });
+      const release = fresh.lock(false, command === "upgrade-manager");
+      try {
+        if (command === "install" || command === "upgrade") {
+          const input = archive(root, "5.0.0-next.18", next18Payload);
+          await expect(
+            fresh.install(
+              "5.0.0-next.18",
+              input.archive,
+              input.checksum,
+              command === "upgrade"
+            )
+          ).rejects.toThrow("upgrade-manager");
+        } else if (command === "upgrade-manager") {
+          expect(() => fresh.upgradeManager()).toThrow("reviewed predecessors");
+        }
+      } finally {
+        release();
+      }
+      expect(readdirSync(old.root).sort()).toEqual(before);
+      expect(() => old.validate()).not.toThrow();
+    }
+  );
+}
+
+for (const writer of [true, false]) {
+  fixtureTest(
+    `${writer ? "launch" : "installer"} waits for a transient selection snapshot`,
+    async () => {
+      const root = scratch();
+      const source = join(root, "manager");
+      writeFileSync(source, "manager", { mode: 0o700 });
+      const channel = new Channel(
+        join(root, "channel"),
+        source,
+        hooks,
+        undefined,
+        { command: writer ? "install" : "run" }
+      );
+      channel.initialize();
+      const release = channel.lock(!writer);
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          join(import.meta.dir, "fixtures/candidate-launch-worker.ts"),
+          channel.root,
+          source,
+          writer ? "--snapshot" : "--publication",
+        ],
+        { stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: 10_000 }
+      );
+      try {
+        const reader = child.stdout.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value)).toContain(
+          "attempting"
+        );
+        reader.releaseLock();
+        await Bun.sleep(150);
+        expect(child.exitCode).toBeNull();
+      } finally {
+        release();
+      }
+      const output = child.stdout.getReader();
+      expect(new TextDecoder().decode((await output.read()).value)).toContain(
+        "acquired"
+      );
+      output.releaseLock();
+      expect(await child.exited).toBe(0);
+    }
+  );
+}
+
+fixtureTest(
+  "failed install waits for snapshot readers before removing its stage",
+  async () => {
+    const root = scratch();
+    const source = join(root, "manager");
+    writeFileSync(source, "manager", { mode: 0o700 });
+    const channel = new Channel(join(root, "channel"), source, hooks);
+    channel.initialize();
+    const input = archive(root, "5.0.0-next.2");
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        join(import.meta.dir, "fixtures/candidate-launch-worker.ts"),
+        channel.root,
+        source,
+        "--failing-install",
+        input.archive,
+        input.checksum,
+      ],
+      { stdin: "pipe", stdout: "pipe", stderr: "pipe", timeout: 10_000 }
+    );
+    let release: (() => void) | undefined;
+    try {
+      const reader = child.stdout.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain(
+        "verifying"
+      );
+      reader.releaseLock();
+      release = new Channel(channel.root, source, hooks).lock(true);
+      child.stdin.write("x");
+      child.stdin.end();
+      await Bun.sleep(150);
+      expect(child.exitCode).toBeNull();
+      expect(
+        readdirSync(channel.root).filter((name) => name.startsWith(".stage-"))
+      ).toHaveLength(1);
+    } finally {
+      release?.();
+      child.stdin.end();
+      await child.exited;
+    }
+    const output = child.stdout.getReader();
+    expect(new TextDecoder().decode((await output.read()).value)).toContain(
+      "cleaned"
+    );
+    output.releaseLock();
+    expect(child.exitCode).toBe(0);
+    expect(
+      readdirSync(channel.root).filter((name) => name.startsWith(".stage-"))
+    ).toHaveLength(0);
+  }
+);
+
+fixtureTest(
+  "installed-forward upgrade preserves the existing refusal to switch independent native homes",
+  async () => {
+    const root = scratch();
+    const source = join(root, "manager");
+    writeFileSync(source, "manager bytes", { mode: 0o700 });
+    const channel = new Channel(join(root, "channel"), source, hooks);
+    channel.initialize();
+    for (const version of ["5.0.0-next.1", "5.0.0-next.2"]) {
+      channel.select(null);
+      const input = archive(root, version);
+      await channel.install(version, input.archive, input.checksum);
+      channel.select(version);
+    }
+    channel.select("5.0.0-next.1");
+    const home = channel.nativeHome("5.0.0-next.1");
+    await expect(
+      channel.install("5.0.0-next.2", undefined, undefined, true)
+    ).rejects.toThrow("select");
+    expect(channel.state.selected).toBe("5.0.0-next.1");
+    const selected = channel.state.selected;
+    if (selected === null) {
+      throw new Error("Upgrade deselected the existing candidate.");
+    }
+    expect(channel.nativeHome(selected)).toBe(home);
+  }
+);
+
+fixtureTest(
+  "a reviewed manager replacement preserves an active predecessor lease without runtime inspection",
+  async () => {
+    const root = scratch();
+    const source = join(root, "manager-before");
+    const target = join(root, "manager-after");
+    writeFileSync(source, "old manager bytes", { mode: 0o700 });
+    writeFileSync(target, "new manager bytes", { mode: 0o700 });
+    const channel = new Channel(join(root, "channel"), source, hooks);
+    channel.initialize();
+    const input = archive(root, "5.0.0-next.1");
+    await channel.install("5.0.0-next.1", input.archive, input.checksum);
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        join(import.meta.dir, "fixtures/candidate-launch-worker.ts"),
+        channel.root,
+        source,
+        "--legacy-lease",
+      ],
+      { stdin: "pipe", stdout: "pipe", stderr: "pipe", timeout: 20_000 }
+    );
+    try {
+      const reader = child.stdout.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain(
+        "legacy lease ready"
+      );
+      reader.releaseLock();
+      const replacement = new Channel(
+        channel.root,
+        target,
+        {
+          signatures: () => {},
+          predecessors: [digest(source)],
+          quiescence: () => {
+            throw new Error("Replacement must not inspect or stop the runtime");
+          },
+        },
+        undefined,
+        { command: "upgrade-manager" }
+      );
+      const release = replacement.lock(false, true);
+      try {
+        replacement.upgradeManager();
+      } finally {
+        release();
+      }
+      expect(digest(join(channel.root, "manager"))).toBe(digest(target));
+      expect(replacement.state.selected).toBe("5.0.0-next.1");
+      expect(child.exitCode).toBeNull();
+    } finally {
+      child.stdin.end();
+      expect(await child.exited).toBe(0);
+    }
+  }
+);
+
+for (const backend of ["compose", "native"]) {
+  fixtureTest(
+    `install retains selection with ${backend} MCP, host exec and legacy leases; upgrade pins new launches`,
+    async () => {
+      const root = scratch();
+      const source = join(root, "manager");
+      writeFileSync(source, "manager bytes", { mode: 0o700 });
+      let probeDuringExtraction = false;
+      const open = (command: string) =>
+        new Channel(
+          join(root, "channel"),
+          source,
+          {
+            signatures: () => {
+              if (probeDuringExtraction) {
+                const result = Bun.spawnSync(
+                  [
+                    process.execPath,
+                    join(
+                      import.meta.dir,
+                      "fixtures/candidate-launch-worker.ts"
+                    ),
+                    join(root, "channel"),
+                    source,
+                    "--version",
+                  ],
+                  {
+                    env: { ...process.env, HACK_RUNTIME_BACKEND: backend },
+                    timeout: 5000,
+                  }
+                );
+                expect(result.stderr.toString()).toBe("");
+                expect(result.exitCode).toBe(0);
+                expect(result.stdout.toString()).toContain("5.0.0-next.1:");
+              }
+            },
+            quiescence: () => {
+              throw new Error(
+                "Online publication must not stop or inspect the runtime"
+              );
+            },
+          },
+          undefined,
+          { command }
+        );
+      const first = open("install");
+      first.initialize();
+      first.validate();
+      const payload = (version: string) =>
+        archive(root, version, {
+          "hack-cli": `#!/bin/sh\nprintf '${version}:%s:%s\\n' "$1" "$2"\ncase "$1" in mcp|host) read -r done ;; esac\n`,
+          "hack-v5": '#!/bin/sh\nexec "$(dirname "$0")/hack-cli" "$@"\n',
+        });
+      const a = payload("5.0.0-next.1");
+      const b = payload("5.0.0-next.2");
+      await first.install("5.0.0-next.1", a.archive, a.checksum);
+      const launch = (args: string[]) =>
+        Bun.spawn(
+          [
+            process.execPath,
+            join(import.meta.dir, "fixtures/candidate-launch-worker.ts"),
+            first.root,
+            source,
+            ...args,
+          ],
+          {
+            env: { ...process.env, HACK_RUNTIME_BACKEND: backend },
+            stdin: "pipe",
+            stdout: "pipe",
+            stderr: "pipe",
+            timeout: 25_000,
+          }
+        );
+      const running = [
+        launch(["mcp", "serve"]),
+        launch(["host", "exec"]),
+        launch(["--legacy-lease"]),
+      ];
+      try {
+        for (const [index, child] of running.entries()) {
+          const reader = child.stdout.getReader();
+          const ready = await reader.read();
+          expect(new TextDecoder().decode(ready.value)).toContain(
+            index === 2 ? "legacy lease ready" : "5.0.0-next.1:"
+          );
+          reader.releaseLock();
+        }
+        const installer = open("install");
+        const releaseInstall = installer.lock();
+        try {
+          expect(() => open("upgrade").lock()).toThrow(
+            "Another candidate manager"
+          );
+          probeDuringExtraction = true;
+          await installer.install("5.0.0-next.2", b.archive, b.checksum);
+          probeDuringExtraction = false;
+          expect(installer.state.selected).toBe("5.0.0-next.1");
+          expect(Object.keys(installer.state.installed)).toContain(
+            "5.0.0-next.2"
+          );
+        } finally {
+          releaseInstall();
+        }
+        const upgrader = open("upgrade");
+        const releaseUpgrade = upgrader.lock();
+        try {
+          await upgrader.install("5.0.0-next.2", undefined, undefined, true);
+        } finally {
+          releaseUpgrade();
+        }
+        expect(upgrader.state.selected).toBe("5.0.0-next.2");
+        expect(upgrader.state.previous).toBe("5.0.0-next.1");
+        const observed = await candidateProcesses({
+          root: first.root,
+          installed: Object.keys(upgrader.state.installed),
+          selected: upgrader.state.selected,
+        });
+        expect(observed.complete).toBe(true);
+        expect(
+          observed.running.filter((item) => item.version === "5.0.0-next.1")
+        ).toHaveLength(2);
+        expect(candidateProcessSummary(observed)).toContain(
+          "2 processes still on 5.0.0-next.1"
+        );
+        const destructive = open("uninstall");
+        expect(() => destructive.lock()).toThrow("launcher is active");
+        for (const child of running) {
+          expect(child.exitCode).toBeNull();
+        }
+        const fresh = launch(["--version"]);
+        expect(await new Response(fresh.stdout).text()).toContain(
+          "5.0.0-next.2:"
+        );
+        expect(await fresh.exited).toBe(0);
+        for (const child of running) {
+          child.stdin.write("done\n");
+          child.stdin.end();
+          expect(await child.exited).toBe(0);
+        }
+      } finally {
+        for (const child of running) {
+          child.stdin.end();
+          if (child.exitCode === null) {
+            child.kill();
+          }
+          await child.exited;
+        }
+      }
+    }
+  );
+}
+
+fixtureTest(
+  "install beside a selected candidate never requires upgrade or quiescence",
+  async () => {
+    const root = scratch();
+    const source = join(root, "manager");
+    writeFileSync(source, "manager bytes", { mode: 0o700 });
+    const channel = new Channel(join(root, "channel"), source, hooks);
+    channel.initialize();
+    channel.validate();
+    const a = archive(root, "5.0.0-next.1");
+    const b = archive(root, "5.0.0-next.2");
+    await channel.install("5.0.0-next.1", a.archive, a.checksum);
+    const installer = new Channel(
+      channel.root,
+      source,
+      {
+        signatures: () => {},
+        quiescence: () => {
+          throw new Error("runtime is active");
+        },
+      },
+      undefined,
+      { command: "install" }
+    );
+    const release = installer.lock();
+    try {
+      await installer.install("5.0.0-next.2", b.archive, b.checksum);
+      expect(installer.state.selected).toBe("5.0.0-next.1");
+      expect(installer.state.previous).toBeNull();
+    } finally {
+      release();
+    }
+  }
+);
 
 fixtureTest(
   "a next.17 channel refuses the next.18 bundle, and the next manager's upgrade-manager takes it over",
@@ -207,6 +632,9 @@ test("the released compiled managers are reviewed predecessors", () => {
     "8ee9fef8f8df749fae668c2fb23fa04a4d067b29e3cc43777c537bf3ed518439", // next.36
     "00b2b47405beee1d4572c98cdb2b99540c76f1c5bae15ca22585fc6ca5bd6092", // next.36 linux-x86_64
     "45e4cfd1b1d13bf321e14ad0f4a2657faa6d0a5e89b23edddca9aee20dc60c0e", // next.36 linux-arm64
+    "82854183ef4fa41ad4c56c563c16bb111a8c20bf9d0cd8fe7237801ec36fe74b", // next.37
+    "8f8a6d8403fc502dc8582a176ae1975709fd2bcc2af7055ec1d2a3c1c1f3d8d8", // next.37 linux-x86_64
+    "314aa3ba57505f37f0d836246000b2ba8706ef85e1486ced1ed211483b83e67c", // next.37 linux-arm64
   ]);
 });
 
@@ -376,6 +804,12 @@ test("the gate runs a previous release only from its own reviewed pins", () => {
       archive:
         "a3955d9868b41dc4d7ddc8a21eebd84634a812c88416d47fc0b4ee5c2ea6aa39",
     },
+    "5.0.0-next.37": {
+      manager:
+        "82854183ef4fa41ad4c56c563c16bb111a8c20bf9d0cd8fe7237801ec36fe74b",
+      archive:
+        "c4aa227e9f0b84b5d62066792e8cd715657752800e48f82f0a43afba94a4dff5",
+    },
   });
   for (const { manager } of Object.values(PUBLISHED_RELEASES)) {
     expect(REVIEWED_PREDECESSORS).toContain(manager);
@@ -383,7 +817,7 @@ test("the gate runs a previous release only from its own reviewed pins", () => {
 });
 
 fixtureTest(
-  "after a rollback, select moves forward to an installed newer version; upgrade names it",
+  "after a rollback, upgrade moves forward to an installed newer version",
   async () => {
     const root = scratch();
     const source = join(root, "manager");
@@ -402,12 +836,7 @@ fixtureTest(
       })
     );
     expect(channel.state.selected).toBe("5.0.0-next.17");
-    // Moving forward again is not an upgrade: the refusal names the command.
-    await expect(
-      channel.install("5.0.0-next.18", a18.archive, a18.checksum, true)
-    ).rejects.toThrow(
-      "5.0.0-next.18 is already installed; select it with: hack-next --manager select --version 5.0.0-next.18"
-    );
+    await channel.install("5.0.0-next.18", a18.archive, a18.checksum, true);
     channel.select(
       selectionTarget({
         command: "select",

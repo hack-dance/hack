@@ -460,6 +460,7 @@ impl BootstrapOps for OsBootstrap {
                 std::ptr::null(),
             )
         };
+        let mut formatted = false;
         if rc != 0 && fstype == "ext4" && !readonly {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINVAL) {
@@ -473,6 +474,7 @@ impl BootstrapOps for OsBootstrap {
                 }
                 cmd.arg(device);
                 if cmd.status().is_ok_and(|s| s.success()) {
+                    formatted = true;
                     // SAFETY: `sync(2)` takes no pointer arguments and flushes the new superblock.
                     unsafe {
                         libc::sync();
@@ -491,12 +493,17 @@ impl BootstrapOps for OsBootstrap {
             }
         }
         if rc == 0 {
-            if fstype == "ext4" && !readonly {
-                if guest_path == Path::new("/overlay") {
-                    let _ = fs::create_dir_all(guest_path.join("upper"));
-                    let _ = fs::create_dir_all(guest_path.join("work"));
+            let mut created_overlay_dirs = false;
+            if fstype == "ext4" && !readonly && guest_path == Path::new("/overlay") {
+                for sub in ["upper", "work"] {
+                    let dir = guest_path.join(sub);
+                    if !dir.exists() && fs::create_dir_all(&dir).is_ok() {
+                        created_overlay_dirs = true;
+                    }
                 }
-                // SAFETY: `sync(2)` flushes superblock/directory metadata to host disk image.
+            }
+            if should_sync_after_mount(fstype, readonly, formatted, created_overlay_dirs) {
+                // SAFETY: `sync(2)` flushes newly formatted superblock or newly created overlay dirs.
                 unsafe {
                     libc::sync();
                 }
@@ -694,6 +701,22 @@ fn disk_mount_flags(fstype: &str, guest_path: &Path, readonly: bool) -> MountFla
         flags |= LINUX_MS_NOATIME;
     }
     flags
+}
+
+/// Return true iff `mount_disk` should issue a global `sync(2)` after a successful mount.
+///
+/// Mounting an already-formatted ext4 volume whose overlay directories already exist does not
+/// create on-disk metadata, so skipping `sync(2)` avoids two full virtio-blk host flush barriers
+/// on every warm boot while still flushing after first-time `mkfs.ext4` or directory initialization
+/// (and `maybe_grow_unmounted_ext4` already syncs after `resize2fs`).
+#[cfg(any(target_os = "linux", test))]
+fn should_sync_after_mount(
+    fstype: &str,
+    readonly: bool,
+    formatted: bool,
+    created_overlay_dirs: bool,
+) -> bool {
+    fstype == "ext4" && !readonly && (formatted || created_overlay_dirs)
 }
 
 /// Return the first candidate tool path that exists on disk as a file or symlink to a file.
@@ -1107,5 +1130,12 @@ space\\040tag /mnt/my\\040share virtiofs rw 0 0
             disk_mount_flags("erofs", Path::new("/mnt/erofs"), true),
             LINUX_MS_RDONLY
         );
+
+        // Warm mount of already-formatted ext4 skips sync(2); first-format or new overlay dirs sync.
+        assert!(!should_sync_after_mount("ext4", false, false, false));
+        assert!(should_sync_after_mount("ext4", false, true, false));
+        assert!(should_sync_after_mount("ext4", false, false, true));
+        assert!(!should_sync_after_mount("ext4", true, true, true));
+        assert!(!should_sync_after_mount("erofs", false, true, true));
     }
 }

@@ -17,6 +17,7 @@ import {
   archiveEmptyNativeHttpsOwner,
   type EmptyNativeHttpsOwnerInspection,
   type EmptyNativeHttpsOwnerSelection,
+  productionEmptyNativeHttpsOwnerInspection,
 } from "../src/backends/native-https-empty-owner-recovery.ts";
 import { ensureNativeHttpsOwner } from "../src/backends/native-https-owner.ts";
 import {
@@ -377,4 +378,53 @@ test("a replacement appearing after rename is retained and success is refused", 
   expect(await absent(join(f.storage, NATIVE_HTTPS_OWNER_ADMISSION))).toBe(
     false
   );
+});
+
+test("production poolAndPublications reads .hack-local/run/smolvm/owner.json", async () => {
+  const f = await fixture();
+  const stubRuntime = join(f.home, "stub-runtime");
+  const expectedOwner = f.config.binding.pool.owner;
+  const expectedBootId = f.config.binding.pool.bootId;
+  await writeFile(
+    stubRuntime,
+    `#!/bin/sh
+case " $* " in
+  *" runtime status "*)
+    printf '{"phase":"running","process_alive":true,"guest_boot_id":"${expectedBootId}"}\\n'
+    ;;
+  *" runtime managed-hostname-authority "*)
+    printf '{"authority":{"present":false}}\\n'
+    ;;
+  *" runtime publication-hostnames "*)
+    printf '{"scope":"durable-ownership-only","claims":[]}\\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`,
+    { mode: 0o700 }
+  );
+  const runtime = { home: f.home, binary: stubRuntime };
+  const smolvmDir = join(f.home, ".hack-local", "run", "smolvm");
+  await mkdir(smolvmDir, { recursive: true, mode: 0o700 });
+  await chmod(join(f.home, ".hack-local"), 0o700);
+  await chmod(join(f.home, ".hack-local", "run"), 0o700);
+  await chmod(smolvmDir, 0o700);
+  await writeFile(
+    join(smolvmDir, "owner.json"),
+    `${JSON.stringify({
+      token: expectedOwner,
+      guest_boot_id: expectedBootId,
+      checkout: f.home,
+    })}\n`,
+    { mode: 0o600 }
+  );
+  expect(
+    await productionEmptyNativeHttpsOwnerInspection.poolAndPublications({
+      runtime,
+      expectedOwner,
+      expectedBootId,
+    })
+  ).toBe(true);
 });

@@ -26,6 +26,10 @@ import { DAEMON_RECONCILE_ONLY_ENV } from "../daemon/reconcile.ts";
 import { diagnoseDaemonPaths } from "../daemon/socket-permissions.ts";
 import { buildDaemonStatusReport, readDaemonStatus } from "../daemon/status.ts";
 import { currentCandidateLauncher } from "../lib/candidate-launcher.ts";
+import {
+  candidateProcessSummary,
+  inspectCandidateProcesses,
+} from "../lib/candidate-processes.ts";
 import { resolveGlobalHackDir } from "../lib/config-paths.ts";
 import { buildDoctorDaemonCheck } from "../lib/doctor-daemon.ts";
 import { INSTALL_FIXES, type InstallId } from "../lib/doctor-metadata.ts";
@@ -271,8 +275,13 @@ export async function inspectInstallChecks(
     : null;
   const launcher = currentCandidateLauncher();
   const userHome = installUserHome();
+  const candidates =
+    userHome && process.env.HACK_HOST_PROBES_DISABLE !== "1"
+      ? await inspectCandidateProcesses({ homeDir: userHome })
+      : null;
   const { state, api, version, daemonPath } = await observeDaemon();
   const stack = await globalStackCheck(home);
+  const homeVersion = await homeVersionCheck(home, HACK_VERSION, stack.legacy);
   return [
     await installPathCheck({
       path: process.env.PATH ?? "",
@@ -290,7 +299,12 @@ export async function inspectInstallChecks(
       stale:
         !(state.running || api) && (state.pid !== null || state.socketExists),
     }),
-    await homeVersionCheck(home, HACK_VERSION, stack.legacy),
+    {
+      ...homeVersion,
+      message: candidates
+        ? `${homeVersion.message} ${candidateProcessSummary(candidates)}`
+        : homeVersion.message,
+    },
     stack.result,
   ];
 }

@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { runCli } from "../../packages/cli/index.ts";
+import { exitWhenDone } from "../../src/lib/process-exit.ts";
 
 // Bundle fixture entrypoint. Observe the committed home after the real command
 // handler, independently of the public JSON (which omits filesystem paths).
@@ -8,6 +9,10 @@ if (!(root && (await Bun.file(join(root, "fixture")).exists()))) {
   throw new Error("Missing fixture home");
 }
 const code = await runCli(Bun.argv.slice(2));
+if (Bun.argv.includes("mcp")) {
+  // Keep stdio alive. The tool's CLI child records its own engine below.
+  await exitWhenDone(code);
+}
 const env = process.env;
 await Bun.write(
   join(root, "outcome"),

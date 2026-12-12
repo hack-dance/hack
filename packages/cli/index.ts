@@ -6,15 +6,8 @@
 export async function runCli(args: readonly string[]): Promise<number> {
   if (args.length === 2 && args[0] === "mcp" && args[1] === "serve") {
     try {
-      if (process.env.HACK_CANDIDATE_DEFAULT) {
-        const { takeCandidate, activateCandidate } = await import(
-          "../../src/cli/candidate-engine.ts"
-        );
-        const candidate = takeCandidate();
-        if (candidate) {
-          await activateCandidate(candidate, "native");
-        }
-      }
+      // Keep the launch environment intact. Each MCP tool can target a
+      // different project and resolves its engine in its own CLI process.
       const { setNoInteractiveFlag } = await import(
         "../../src/lib/interactivity.ts"
       );

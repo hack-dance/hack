@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Channel } from "../scripts/installer/channel.ts";
 import { resolveDaemonPaths } from "../src/daemon/paths.ts";
 import { quoteShellWord } from "../src/lib/logs.ts";
@@ -96,9 +98,13 @@ if [ -n "$HACK_ENV_SECRET_KEY$HACK_CANDIDATE_DEFAULT$HACK_CANDIDATE_NATIVE_HOME$
   echo leaked >> "$HOME/calls"
   exit 97
 fi
-# Only the selected Compose handler needs the project's interpolation env.
+# Existing post-selection handlers inherit ordinary application variables.
+# All selection probes below must use the narrower transport environment.
 case "$*" in
   "compose "*" ps --all --format json") echo '[]'; exit 0 ;;
+  "context show") echo fixture; exit 0 ;;
+  "info --format {{.OperatingSystem}}") echo fixture; exit 0 ;;
+  "ps -a --no-trunc --filter label=com.docker.compose.project --format json") exit 0 ;;
 esac
 if [ -n "$APP_FIXTURE_VALUE" ]; then echo leaked >> "$HOME/calls"; exit 97; fi
 read scenario < "$HOME/scenario"
@@ -126,7 +132,62 @@ type Input = {
   readonly global?: string;
   readonly environment?: string;
   readonly override?: string;
+  readonly human?: boolean;
 };
+
+async function mcpStatus(
+  command: string,
+  args: readonly string[],
+  cwd: string,
+  env: Record<string, string>
+) {
+  const client = new Client({ name: "candidate-fixture", version: "1" });
+  const transport = new StdioClientTransport({
+    command,
+    args: [...args],
+    cwd,
+    env,
+    stderr: "pipe",
+  });
+  try {
+    await client.connect(transport);
+    const response = await client.callTool({
+      name: "hack.project.status",
+      arguments: {},
+    });
+    expect(response.isError).not.toBe(true);
+    return [0, "", ""] as const;
+  } finally {
+    await client.close();
+  }
+}
+
+async function commandResult(
+  command: string,
+  input: Input,
+  cwd: string,
+  env: Record<string, string>
+) {
+  const args = input.args ?? ["config", "get", "runtime.engine"];
+  if (args.includes("mcp")) {
+    return await mcpStatus(command, args, cwd, env);
+  }
+  const child = Bun.spawn(
+    [command, ...args, ...(input.human ? [] : ["--json"])],
+    {
+      cwd,
+      env,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  return await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+}
 
 async function fixture(root: string, managed: boolean) {
   const script = await install(root);
@@ -194,19 +255,7 @@ async function fixture(root: string, managed: boolean) {
         APP_FIXTURE_VALUE: "synthetic-fixture-only",
       },
     });
-    const child = Bun.spawn(
-      [
-        launch,
-        ...(input.args ?? ["config", "get", "runtime.engine"]),
-        "--json",
-      ],
-      { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" }
-    );
-    const [exit, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
+    const [exit, stdout, stderr] = await commandResult(launch, input, cwd, env);
     expect(stdout + stderr).not.toContain("synthetic-fixture-only");
     const calls = await Bun.file(join(root, "calls")).text();
     expect(calls).not.toContain("leaked");
@@ -214,7 +263,12 @@ async function fixture(root: string, managed: boolean) {
     expect(outcome, stderr).not.toBe("");
     const state = JSON.parse(outcome);
     expect(state.pending).toBe(false);
-    return { exit, state, calls, json: stdout ? JSON.parse(stdout) : null };
+    return {
+      exit,
+      state,
+      calls,
+      json: stdout && !input.human ? JSON.parse(stdout) : null,
+    };
   };
 }
 
@@ -359,6 +413,7 @@ test.each([
       direct: !managed,
     });
     expect(explicit.calls).toBe("");
+    await checkEntryPoints(root, managed, run);
     if (managed) {
       await checkRegistries(root, run);
     }
@@ -366,6 +421,57 @@ test.each([
     await rm(root, { recursive: true, force: true });
   }
 }, 90_000);
+
+async function checkEntryPoints(
+  root: string,
+  managed: boolean,
+  run: Awaited<ReturnType<typeof fixture>>
+) {
+  const globalConfig = await run({
+    scenario: "offline",
+    global: "compose",
+    args: ["config", "get", "--global", "runtime"],
+  });
+  expect(globalConfig.json.data.value).toEqual({ engine: "compose" });
+  const init = await run({
+    scenario: "down",
+    args: ["--no-interactive", "init"],
+    human: true,
+  });
+  expect(init.exit).not.toBe(0);
+  expect(init.state).toMatchObject({ backend: "compose", caller: true });
+  // Stop at the handler's JSON requirement, before any host status checks.
+  const global = await run({
+    scenario: "down",
+    global: "compose",
+    args: ["global", "status", "--observe"],
+    human: true,
+  });
+  expect(global.exit).toBe(2);
+  expect(global.state).toMatchObject({ backend: "compose", caller: true });
+  expect(global.calls).toBe("");
+  const projects = await run({
+    scenario: "down",
+    args: ["projects", "--observe"],
+  });
+  expect(projects.exit).toBe(0);
+  expect(projects.state).toMatchObject({ backend: "native", owner: managed });
+  expect(projects.calls).toBe("");
+  // A stable hack on PATH must not receive the candidate's launch envelope.
+  await Bun.write(join(root, "hack"), "#!/bin/sh\nexit 99\n");
+  await chmod(join(root, "hack"), 0o700);
+  const tool = await run({
+    scenario: "down",
+    args: managed ? ["mcp", "serve"] : ["--no-interactive", "mcp", "serve"],
+  });
+  expect(tool.state).toMatchObject({
+    backend: "compose",
+    caller: true,
+    clean: true,
+  });
+  expect(tool.calls).toContain("volume ls --filter label=");
+  expect(tool.calls).toContain(" ps --all --format json");
+}
 
 async function checkRegistries(
   root: string,
@@ -392,6 +498,13 @@ async function checkRegistries(
   await register(root, join(root, "repo"));
   const retained = await run({ scenario: "down", args });
   expect(retained.state).toMatchObject({ caller: true, backend: "compose" });
+  const listing = await run({
+    scenario: "down",
+    args: ["projects", "--project", "fixture", "--observe", "--runtime"],
+  });
+  expect(listing.exit).toBe(0);
+  expect(listing.state).toMatchObject({ caller: true, backend: "compose" });
+  expect(listing.calls).toContain("volume ls --filter label=");
   const home = join(root, "channel/versions/5.0.0-next.1/cli-home");
   await register(home, join(root, "other"));
   const conflict = await run({ scenario: "down", args });

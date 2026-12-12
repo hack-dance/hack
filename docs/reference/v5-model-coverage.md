@@ -153,7 +153,9 @@ and dispatch cannot switch engines. Four controls break these rules by ignoring
 a volume, guessing on unknown, binding the wrong home or retrying on Compose.
 
 [Launcher fixtures](../../tests/candidate-engine.test.ts) exercise the shell
-and manager through CLI dispatch. `resolveCliEngine` checks the caller's settings,
+and manager through CLI dispatch. The stdio MCP server defers selection to
+each tool invocation, which starts at Caller. Machine-wide and offline listing
+commands have no project inventory step. `resolveCliEngine` checks the caller's settings,
 `observeComposeProject` reads evidence for the selected copy and
 `activateCandidate` binds the home before the handler runs. The
 [resolver fixtures](../../tests/compose-project-evidence.test.ts) cover branch

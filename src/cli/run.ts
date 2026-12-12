@@ -163,12 +163,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     beginComposeBuildWarnings(opts.json === true);
     const handler = resolved.command.handler;
     const cwd = process.cwd();
-    const selection = await prepareInvocation({
-      handlerPath,
-      cwd,
-      opts,
-      key: pos.key,
-    });
+    const selection = await prepareInvocation({ handlerPath, cwd, opts });
     engine = selection.engine;
     const invoke = () =>
       handler({
@@ -230,17 +225,19 @@ type Invocation = {
   readonly opts: Readonly<Record<string, unknown>>;
 };
 
-async function prepareInvocation(
-  input: Invocation & { readonly key: unknown }
-) {
-  const candidate = takeCandidate();
+async function prepareInvocation(input: Invocation) {
   const { handlerPath } = input;
+  // As with the exact stdio fast path, leave selection to each tool's CLI.
+  if (handlerPath.join(" ") === "mcp serve") {
+    return { engine: undefined, settings: undefined };
+  }
+  const candidate = takeCandidate();
   // Settings commands own their own discovery and always read or write the
   // caller's engine setting, including when native has a separate CLI home.
   if (
     candidate &&
     handlerPath[0] === "config" &&
-    (handlerPath[1] === "validate" || input.key === "runtime.engine")
+    ["get", "set", "validate"].includes(handlerPath[1] ?? "")
   ) {
     return { settings: candidate, engine: undefined };
   }
@@ -251,6 +248,20 @@ async function prepareInvocation(
     await activateCandidate(candidate, engine?.engine ?? "native");
   }
   return { engine, settings: undefined };
+}
+
+function selectsCandidateProject(command: string, opts: Invocation["opts"]) {
+  if (!candidateScope.getStore()) {
+    return false;
+  }
+  // A machine-wide listing has no single project. Offline observation must
+  // never connect to Docker, even for a named project.
+  return (
+    command === "init" ||
+    (command === "projects" &&
+      (opts.project !== undefined || opts.branch !== undefined) &&
+      (opts.observe !== true || opts.runtime === true))
+  );
 }
 
 function stringOption(value: unknown) {
@@ -266,6 +277,7 @@ async function resolveInvocationEngine(
   const root = handlerPath[0] ?? "";
   if (
     (PROJECT_ENGINE_COMMANDS.has(command) ||
+      selectsCandidateProject(command, opts) ||
       root === "files" ||
       root === "data") &&
     opts.disk !== true

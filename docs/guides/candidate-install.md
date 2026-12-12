@@ -66,7 +66,23 @@ other engine.
 Managed native commands use the verified bundle's executor and the CLI and
 native homes recorded at installation. Compose keeps your `HACK_HOME` and
 `HACK_GLOBAL_CONFIG_PATH`. Explicit `native` commands still use the native
-homes even in a Compose shell. On supported Linux,
+homes even in a Compose shell.
+
+Each `mcp serve` tool that runs a project command selects the engine in its
+own CLI process. The server keeps the caller's registry for path admission.
+In an existing checkout, `init` checks the project before scaffolding.
+Live `projects --project NAME` also checks that project. If the caller and
+managed homes register different checkouts under one name, use a project
+command with `--path` to select the checkout.
+
+Machine-wide `global` commands, unfiltered `projects` and offline
+`projects --observe` use the environment or global setting, then the
+candidate default. They do not scan checkouts to select an engine or combine
+the two registries. Set `HACK_RUNTIME_BACKEND=compose` to list the caller's
+registry or manage its global services. `config get` and `config set` use
+the caller's settings.
+
+On supported Linux,
 `hack-next` uses Compose and refuses explicit native selection. Explicit native project
 adaptation, dependency, routing and source-sharing settings still reach the CLI, as
 do the committed `.hack/native/adaptation.json` and the per-machine

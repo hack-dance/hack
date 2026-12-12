@@ -268,7 +268,30 @@ pub(crate) fn capture(
     receipt: &Receipt,
 ) -> Result<Selection, CandidateError> {
     let store = strict_store(candidate, engine)?;
-    let mut selection = Selection {
+    let mut selected = BTreeMap::new();
+    for (slot, a) in store.slots.iter().filter(|(_, a)| a.run == receipt.run) {
+        if a.phase != "running" {
+            return Err(invalid());
+        }
+        let helper = relay::capture_cleanup(engine, *slot, a)?;
+        selected.insert(
+            *slot,
+            Selected {
+                assignment: a.clone(),
+                helper: Some(helper),
+            },
+        );
+    }
+    finish_capture(engine, receipt, store.next_launch_serial, selected)
+}
+
+fn finish_capture(
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+    serial: u64,
+    selected: BTreeMap<u8, Selected>,
+) -> Result<Selection, CandidateError> {
+    let selection = Selection {
         version: 1,
         owner: engine.guest().incarnation().into(),
         boot: engine.guest().boot_id().into(),
@@ -279,24 +302,107 @@ pub(crate) fn capture(
         run: receipt.run.clone(),
         plan: receipt.plan_id.clone(),
         capacity: engine.guest().bridge_intent().map_or(0, |v| v.slots),
-        serial: store.next_launch_serial,
-        selected: BTreeMap::new(),
+        serial,
+        selected,
     };
-    for (slot, a) in store.slots.iter().filter(|(_, a)| a.run == receipt.run) {
-        if a.phase != "running" {
-            return Err(invalid());
+    validate_selection(engine, receipt, &selection)?;
+    Ok(selection)
+}
+
+// Complete every read in a chunk before returning its first error in slot order.
+// No worker may stop a relay, release a slot, or write enrollment evidence.
+fn observe_slots<T: Sync, R: Send>(
+    parallel: bool,
+    slots: &[T],
+    observe: impl Fn(&T) -> Result<R, CandidateError> + Sync,
+) -> Result<Vec<R>, CandidateError> {
+    let mut results = Vec::with_capacity(slots.len());
+    // A thread-local test provider must never fall through to the real guest.
+    // run_scoped_batch executes a single item inline.
+    let width = if parallel {
+        crate::project::execution::MAX_WAVE_CONCURRENCY
+    } else {
+        1
+    };
+    for chunk in slots.chunks(width) {
+        for result in super::super::run_scoped_batch(
+            "bridge-cleanup-observe",
+            chunk,
+            |_| Err(invalid()),
+            || Err(invalid()),
+            &observe,
+        ) {
+            results.push(result?);
         }
-        let helper = relay::capture_cleanup(engine, *slot, a)?;
-        selection.selected.insert(
-            *slot,
+    }
+    Ok(results)
+}
+
+/// A complete live capture proves the retirement check's running case and
+/// additionally pins the listener descriptor. This fast path cannot certify an
+/// exit. Discard the entire batch on a partial stop or a request for inspection.
+fn live_snapshot(
+    parallel: bool,
+    store: &Store,
+    receipt: &Receipt,
+    boot: &str,
+    probe: impl Fn(u8, &Assignment) -> Result<Option<relay::CleanupEvidence>, CandidateError> + Sync,
+    reread: impl FnOnce() -> Result<Store, CandidateError>,
+) -> Result<Option<BTreeMap<u8, Selected>>, CandidateError> {
+    let mut slots = Vec::new();
+    for (&slot, a) in store.slots.iter().filter(|(_, a)| a.run == receipt.run) {
+        if a.phase != "running"
+            || a.relay
+                .as_ref()
+                .is_none_or(|r| r.transport != relay::Transport::ReservationV1)
+        {
+            return Ok(None);
+        }
+        validate_retirement_binding(receipt, boot, a)?;
+        slots.push((slot, a));
+    }
+    let helpers = observe_slots(parallel, &slots, |&(slot, a)| probe(slot, a))?;
+    if reread()? != *store {
+        return Err(invalid());
+    }
+    let mut selected = BTreeMap::new();
+    for ((slot, a), helper) in slots.into_iter().zip(helpers) {
+        let Some(helper) = helper else {
+            return Ok(None);
+        };
+        selected.insert(
+            slot,
             Selected {
                 assignment: a.clone(),
                 helper: Some(helper),
             },
         );
     }
-    validate_selection(engine, receipt, &selection)?;
-    Ok(selection)
+    Ok(Some(selected))
+}
+
+/// Called only before initial enrollment, under one engine mutation lease.
+/// Never carry a live proof across a changed registry or a retirement effect.
+/// Resume and recovery continue to use a strict, fresh capture.
+pub(crate) fn capture_for_cleanup(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+) -> Result<Selection, CandidateError> {
+    let store = strict_store(candidate, engine)?;
+    let snapshot = live_snapshot(
+        !engine.is_thread_local_fixture(),
+        &store,
+        receipt,
+        engine.guest().boot_id(),
+        |slot, a| relay::probe_cleanup(engine, slot, a),
+        || strict_store(candidate, engine),
+    )?;
+    if let Some(selected) = snapshot {
+        return finish_capture(engine, receipt, store.next_launch_serial, selected);
+    }
+    retire_exited_for_cleanup(candidate, engine, receipt, store)?;
+    capture(candidate, engine, receipt)
 }
 
 // A completed guest relay has no live process/socket identity to capture. Retire
@@ -304,12 +410,12 @@ pub(crate) fn capture(
 // path before enrolling graph cleanup; surviving relays still require capture.
 // A partial stop remains in the registry and can be resumed on the next call,
 // but a missing allocation is sufficient only after the host committed stopped.
-pub(crate) fn retire_exited_for_cleanup(
+fn retire_exited_for_cleanup(
     candidate: &Candidate,
     engine: &Engine<'_>,
     receipt: &Receipt,
+    mut store: Store,
 ) -> Result<(), CandidateError> {
-    let mut store = strict_store(candidate, engine)?;
     let selected = retirement_targets(&store, receipt, engine.guest().boot_id(), |slot, a| {
         if a.phase != "running" {
             match relay::retirement_absence(engine, slot, a)? {
@@ -344,6 +450,30 @@ fn require_exact_retirement_target(
     }
 }
 
+fn validate_retirement_binding(
+    receipt: &Receipt,
+    boot: &str,
+    a: &Assignment,
+) -> Result<(), CandidateError> {
+    if a.boot_id != boot
+        || !receipt
+            .resources
+            .get(&format!("container:{}", a.service))
+            .is_some_and(|r| {
+                r.kind == Kind::Container
+                    && r.key == a.service
+                    && r.id.as_deref() == Some(a.container_id.as_str())
+            })
+        || !receipt
+            .resources
+            .values()
+            .any(|r| r.kind == Kind::Network && r.id.as_deref() == Some(a.network_id.as_str()))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn retirement_targets(
     store: &Store,
     receipt: &Receipt,
@@ -363,22 +493,7 @@ fn retirement_targets(
         {
             continue;
         }
-        if a.boot_id != boot
-            || !receipt
-                .resources
-                .get(&format!("container:{}", a.service))
-                .is_some_and(|r| {
-                    r.kind == Kind::Container
-                        && r.key == a.service
-                        && r.id.as_deref() == Some(a.container_id.as_str())
-                })
-            || !receipt
-                .resources
-                .values()
-                .any(|r| r.kind == Kind::Network && r.id.as_deref() == Some(a.network_id.as_str()))
-        {
-            return Err(invalid());
-        }
+        validate_retirement_binding(receipt, boot, a)?;
         match (a.phase.as_str(), observe(*slot, a)?.as_str()) {
             (_, "exited") | ("stopped", "absent") => {
                 selected.push((*slot, a.clone()));
@@ -1261,6 +1376,36 @@ pub(crate) fn read_recovery_absence(
     Ok(selection)
 }
 
+fn verify_selected_helpers(
+    engine: &Engine<'_>,
+    selection: &Selection,
+) -> Result<(), CandidateError> {
+    verify_helpers(
+        !engine.is_thread_local_fixture(),
+        selection,
+        |slot, a, helper| relay::verify_cleanup(engine, slot, a, helper),
+    )
+}
+
+fn verify_helpers(
+    parallel: bool,
+    selection: &Selection,
+    verify: impl Fn(u8, &Assignment, &relay::CleanupEvidence) -> Result<(), CandidateError> + Sync,
+) -> Result<(), CandidateError> {
+    // A helper from an earlier boot needs no guest read and no worker.
+    let slots = selection
+        .selected
+        .iter()
+        .filter_map(|(&slot, selected)| {
+            Some((slot, &selected.assignment, selected.helper.as_ref()?))
+        })
+        .collect::<Vec<_>>();
+    observe_slots(parallel, &slots, |&(slot, a, helper)| {
+        verify(slot, a, helper)
+    })?;
+    Ok(())
+}
+
 pub(crate) fn verify_recovery(
     candidate: &Candidate,
     engine: &Engine<'_>,
@@ -1275,11 +1420,7 @@ pub(crate) fn verify_recovery(
     {
         return Err(invalid());
     }
-    for (slot, selected) in &selection.selected {
-        if let Some(helper) = &selected.helper {
-            relay::verify_cleanup(engine, *slot, &selected.assignment, helper)?;
-        }
-    }
+    verify_selected_helpers(engine, selection)?;
     engine.guest().verify()?;
     Ok(())
 }
@@ -1300,11 +1441,7 @@ pub(crate) fn verify_recovery_absence(
     {
         return Err(invalid());
     }
-    for (slot, selected) in &selection.selected {
-        if let Some(helper) = &selected.helper {
-            relay::verify_cleanup(engine, *slot, &selected.assignment, helper)?;
-        }
-    }
+    verify_selected_helpers(engine, selection)?;
     engine.guest().verify()
 }
 
@@ -1453,6 +1590,241 @@ mod tests {
             .helper = None));
         // An empty one needs a settled relay startup: this receipt has none.
         assert!(!changed(&|prior| prior.selected.clear()));
+    }
+
+    fn route_and_port() -> (Selection, Store) {
+        let (mut expected, mut store) = live_selection();
+        let mut port = expected.selected[&0].clone();
+        port.assignment.loopback_port = Some(LoopbackPort {
+            host_port: 8081,
+            target: 8080,
+        });
+        port.assignment.reservation = "7".repeat(32);
+        port.assignment.relay.as_mut().unwrap().launch_serial = 2;
+        port.helper = Some(
+            serde_json::from_value(json!({
+                "pid": 21, "start": 21, "executable_device": 1,
+                "executable_inode": 6, "socket_device": 1,
+                "socket_inode": 7, "kernel_socket_inode": 8
+            }))
+            .unwrap(),
+        );
+        store.next_launch_serial = 2;
+        store.slots.insert(1, port.assignment.clone());
+        expected.serial = 2;
+        expected.selected.insert(1, port);
+        validate(&store, &expected.owner, expected.capacity).unwrap();
+        (expected, store)
+    }
+
+    #[test]
+    fn live_snapshot_pins_each_helper_once_under_the_same_registry() {
+        use std::sync::Mutex;
+        let (expected, mut store) = route_and_port();
+        let receipt = receipt_for_assignment(&expected, &store.slots[&0]);
+        let mut other = store.slots[&0].clone();
+        other.run = "9".repeat(32);
+        other.reservation = "8".repeat(32);
+        other.relay.as_mut().unwrap().launch_serial = 3;
+        store.slots.insert(2, other);
+        store.next_launch_serial = 3;
+        let seen = Mutex::new(Vec::new());
+        let selected = live_snapshot(
+            true,
+            &store,
+            &receipt,
+            &expected.boot,
+            |slot, assignment| {
+                seen.lock().unwrap().push(slot);
+                assert_eq!(*assignment, expected.selected[&slot].assignment);
+                Ok(expected.selected[&slot].helper.clone())
+            },
+            || {
+                let mut slots = seen.lock().unwrap().clone();
+                slots.sort_unstable();
+                assert_eq!(slots, [0, 1]);
+                Ok(serde_json::from_value(serde_json::to_value(&store).unwrap()).unwrap())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(selected == expected.selected);
+    }
+
+    #[test]
+    fn cleanup_observations_honor_the_fixture_thread_and_skip_earlier_boot_helpers() {
+        let (mut selection, store) = route_and_port();
+        let receipt = receipt_for_assignment(&selection, &store.slots[&0]);
+        let owner = std::thread::current().id();
+        let selected = live_snapshot(
+            false,
+            &store,
+            &receipt,
+            &selection.boot,
+            |slot, _| {
+                assert_eq!(std::thread::current().id(), owner);
+                Ok(selection.selected[&slot].helper.clone())
+            },
+            || Ok(route_and_port().1),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(selected == selection.selected);
+        verify_helpers(false, &selection, |slot, a, helper| {
+            assert_eq!(std::thread::current().id(), owner);
+            assert_eq!(a, &store.slots[&slot]);
+            assert_eq!(Some(helper), selection.selected[&slot].helper.as_ref());
+            Ok(())
+        })
+        .unwrap();
+        super::super::super::with_scoped_spawn_failure_at("bridge-cleanup-observe", 0, || {
+            assert!(verify_helpers(true, &selection, |_, _, _| Ok(())).is_err());
+        });
+        selection.previous_boot = Some("22222222-2222-2222-2222-222222222222".into());
+        for item in selection.selected.values_mut() {
+            item.helper = None;
+        }
+        super::super::super::with_scoped_spawn_failure_at("bridge-cleanup-observe", 0, || {
+            verify_helpers(true, &selection, |_, _, _| panic!("earlier boot")).unwrap();
+        });
+    }
+
+    #[test]
+    fn cleanup_verification_joins_siblings_and_reports_first_slot_error() {
+        let (selection, _) = route_and_port();
+        let complete = std::sync::atomic::AtomicU8::new(0);
+        let failure = verify_helpers(true, &selection, |slot, _, _| {
+            complete.fetch_or(1 << slot, std::sync::atomic::Ordering::Relaxed);
+            Err(error(if slot == 0 { "first" } else { "second" }, "test"))
+        })
+        .unwrap_err();
+        assert_eq!(complete.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(failure.code, "first");
+    }
+
+    #[test]
+    fn live_snapshot_never_enrolls_a_partial_batch() {
+        let (expected, mut store) = route_and_port();
+        let receipt = receipt_for_assignment(&expected, &store.slots[&0]);
+        let read = || Ok(route_and_port().1);
+        // A canonical request for inspection can trigger the ordinary retirement
+        // path. An error from a sibling still takes precedence over that hint.
+        assert!(
+            live_snapshot(
+                true,
+                &store,
+                &receipt,
+                &expected.boot,
+                |slot, _| if slot == 0 {
+                    Ok(None)
+                } else {
+                    Ok(expected.selected[&slot].helper.clone())
+                },
+                read,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            live_snapshot(
+                true,
+                &store,
+                &receipt,
+                &expected.boot,
+                |slot, _| if slot == 0 { Ok(None) } else { Err(invalid()) },
+                read,
+            )
+            .is_err()
+        );
+        super::super::super::with_scoped_spawn_failure_at("bridge-cleanup-observe", 1, || {
+            assert!(
+                live_snapshot(
+                    true,
+                    &store,
+                    &receipt,
+                    &expected.boot,
+                    |slot, _| Ok(expected.selected[&slot].helper.clone()),
+                    read,
+                )
+                .is_err()
+            );
+        });
+        for phase in ["stopping", "stopped", "starting"] {
+            store.slots.get_mut(&1).unwrap().phase = phase.into();
+            assert!(
+                live_snapshot(
+                    true,
+                    &store,
+                    &receipt,
+                    &expected.boot,
+                    |_, _| panic!("partial batch"),
+                    read
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+        let a = store.slots.get_mut(&1).unwrap();
+        a.phase = "running".into();
+        a.relay.as_mut().unwrap().transport = relay::Transport::Raw;
+        assert!(
+            live_snapshot(
+                true,
+                &store,
+                &receipt,
+                &expected.boot,
+                |_, _| panic!("raw relay"),
+                read
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn live_snapshot_refuses_changed_assignments_serial_or_binding() {
+        let (expected, store) = route_and_port();
+        let mut receipt = receipt_for_assignment(&expected, &store.slots[&0]);
+        let probe = |slot: u8, _: &Assignment| Ok(expected.selected[&slot].helper.clone());
+        for field in 0..5 {
+            let (_, mut changed) = route_and_port();
+            match field {
+                0 => changed.next_launch_serial += 1,
+                1 => changed.slots.get_mut(&1).unwrap().reservation = "8".repeat(32),
+                2 => changed.slots.get_mut(&0).unwrap().phase = "stopping".into(),
+                3 => {
+                    changed.slots.remove(&0);
+                }
+                _ => {
+                    changed.slots.get_mut(&1).unwrap().boot_id =
+                        "22222222-2222-2222-2222-222222222222".into()
+                }
+            }
+            assert!(
+                live_snapshot(true, &store, &receipt, &expected.boot, probe, || Ok(
+                    changed
+                ))
+                .is_err()
+            );
+        }
+        assert!(
+            live_snapshot(true, &store, &receipt, &expected.boot, probe, || Err(
+                invalid()
+            ))
+            .is_err()
+        );
+        receipt.resources.get_mut("container:web").unwrap().key = "changed".into();
+        assert!(
+            live_snapshot(
+                true,
+                &store,
+                &receipt,
+                &expected.boot,
+                |_, _| panic!("wrong key"),
+                || panic!()
+            )
+            .is_err()
+        );
     }
 
     #[test]

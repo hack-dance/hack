@@ -1106,6 +1106,14 @@ impl<'a> Engine<'a> {
         Self::connect_cleanup(candidate)
     }
 
+    pub(super) fn connect_maintenance(candidate: &'a Candidate) -> Result<Self, CandidateError> {
+        #[cfg(test)]
+        if fixture::active(candidate) {
+            return Self::connect_mode(candidate, false);
+        }
+        Self::from_guest(OwnedGuest::connect_maintenance(candidate)?, false)
+    }
+
     fn connect_mode(candidate: &'a Candidate, cleanup_only: bool) -> Result<Self, CandidateError> {
         #[cfg(test)]
         if fixture::active(candidate) {

@@ -53,6 +53,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REQUEST_FILE: &str = "memory-return.json";
+const LAST_OUTCOME_FILE: &str = "last-memory-return.json";
 const WORKER_LOCK_FILE: &str = "memory-return-worker.lock";
 const REQUEST_VERSION: u32 = 1;
 const MAX_REQUEST_BYTES: u64 = 4096;
@@ -213,6 +214,75 @@ pub(in crate::provider) enum ReclaimOutcome {
     /// A guest reclaim was dispatched (or record was corrupt) and did not confirm settlement;
     /// the boot-bound fence remains on disk until the VM boot ends.
     ReclaimUncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct LastOutcome {
+    version: u32,
+    kind: &'static str,
+    outcome: &'static str,
+    owner_token: String,
+    guest_boot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_start_run: Option<String>,
+    at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_kib_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    buffers_kib_before: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    psi_some_avg10_x100: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    psi_full_avg10_x100: Option<u32>,
+}
+
+fn outcome_label(outcome: ReclaimOutcome) -> &'static str {
+    match outcome {
+        ReclaimOutcome::Cancelled => "cancelled",
+        ReclaimOutcome::DeferredBusy => "deferred_busy",
+        ReclaimOutcome::WaitUntil(_) => "wait_until",
+        ReclaimOutcome::SkippedStaleOwner => "skipped_stale_owner",
+        ReclaimOutcome::SkippedNotIdle => "skipped_not_idle",
+        ReclaimOutcome::SkippedPressure => "skipped_pressure",
+        ReclaimOutcome::SkippedNotSent => "skipped_not_sent",
+        ReclaimOutcome::SkippedFailed => "skipped_failed",
+        ReclaimOutcome::Reclaimed => "reclaimed",
+        ReclaimOutcome::ReclaimUncertain => "reclaim_uncertain",
+    }
+}
+
+/// Best-effort diagnostic record of the last memory-return settlement or cancellation.
+/// Never read by admission fencing (`load_record` / `require_settled_for_admission`).
+fn record_last_outcome(provider_root: &Path, entry: &LastOutcome) {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    if state::check_private_directory(provider_root).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(entry) else {
+        return;
+    };
+    let temporary = provider_root.join(format!(
+        "{LAST_OUTCOME_FILE}.{}.{}.new",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let Ok(mut file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)
+    else {
+        return;
+    };
+    let written = file
+        .write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temporary, provider_root.join(LAST_OUTCOME_FILE)))
+        .and_then(|()| sync_dir(provider_root));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
 }
 
 fn request_path(provider_root: &Path) -> PathBuf {
@@ -450,7 +520,28 @@ pub(super) fn require_settled_for_admission(
         RecordState::Valid(request) => match request.phase {
             Phase::Scheduled => {
                 if allow_writes {
+                    let kind = if request.post_start_run.is_some() {
+                        "post_start"
+                    } else {
+                        "post_down"
+                    };
                     remove_request_file(provider_root);
+                    record_last_outcome(
+                        provider_root,
+                        &LastOutcome {
+                            version: REQUEST_VERSION,
+                            kind,
+                            outcome: "cancelled",
+                            owner_token: request.owner_token,
+                            guest_boot_id: request.guest_boot_id,
+                            post_start_run: request.post_start_run,
+                            at_unix_ms: now_unix_ms(),
+                            cached_kib_before: None,
+                            buffers_kib_before: None,
+                            psi_some_avg10_x100: None,
+                            psi_full_avg10_x100: None,
+                        },
+                    );
                 }
                 Ok(())
             }
@@ -483,6 +574,41 @@ pub(super) fn on_connect(
         require_settled_for_admission(provider_root, owner, true)
     } else {
         Ok(())
+    }
+}
+
+/// Hook called under the held host provider lease by opportunistic post-start maintenance
+/// (`runtime retain-build-bases` via `OwnedGuest::connect_maintenance`).
+///
+/// Enforces the exact same boot-bound `dispatched` / corrupt admission fence as
+/// [`on_connect`] and still cancels post-down idle reclaim (`post_start_run == None`),
+/// while preserving a same-boot scheduled `post_start_run` timer so Dockerfile-built
+/// projects do not cancel their own opt-in post-start trim 2 seconds after readiness.
+pub(super) fn on_connect_maintenance(
+    provider_root: &Path,
+    owner: &Owner,
+) -> Result<(), CandidateError> {
+    match load_record(provider_root) {
+        RecordState::Absent => Ok(()),
+        RecordState::Corrupt => Err(uncertain_error()),
+        RecordState::Valid(request) => match request.phase {
+            Phase::Scheduled => {
+                if request.post_start_run.is_some() && matches_owner_boot(&request, owner) {
+                    Ok(())
+                } else {
+                    remove_request_file(provider_root);
+                    Ok(())
+                }
+            }
+            Phase::Dispatched => {
+                if matches_owner_boot(&request, owner) {
+                    Err(uncertain_error())
+                } else {
+                    remove_request_file(provider_root);
+                    Ok(())
+                }
+            }
+        },
     }
 }
 
@@ -822,7 +948,24 @@ pub(super) fn execute_cold_phase_reclaim_if_idle(
         &[&owner.token, &dispatched.guest_boot_id],
         deadline,
     );
-    settle_guest_reclaim(&provider_root, result)
+    let outcome = settle_guest_reclaim(&provider_root, result);
+    record_last_outcome(
+        &provider_root,
+        &LastOutcome {
+            version: REQUEST_VERSION,
+            kind: "cold_phase",
+            outcome: outcome_label(outcome),
+            owner_token: dispatched.owner_token,
+            guest_boot_id: dispatched.guest_boot_id,
+            post_start_run: None,
+            at_unix_ms: now_ms,
+            cached_kib_before: None,
+            buffers_kib_before: None,
+            psi_some_avg10_x100: None,
+            psi_full_avg10_x100: None,
+        },
+    );
+    outcome
 }
 
 /// Production entry point for bounded, quiescent post-import and post-build cold-page release.
@@ -941,8 +1084,33 @@ pub(super) fn execute_scheduled_reclaim_with_stats(
         let clamped_due = request.due_unix_ms.min(now_ms.saturating_add(max_delay));
         return ReclaimOutcome::WaitUntil(clamped_due);
     }
+    let kind = if request.post_start_run.is_some() {
+        "post_start"
+    } else {
+        "post_down"
+    };
+    let record_terminal =
+        |outcome: ReclaimOutcome, stats: Option<&hack_vm_protocol::client::MemoryStats>| {
+            record_last_outcome(
+                &provider_root,
+                &LastOutcome {
+                    version: REQUEST_VERSION,
+                    kind,
+                    outcome: outcome_label(outcome),
+                    owner_token: request.owner_token.clone(),
+                    guest_boot_id: request.guest_boot_id.clone(),
+                    post_start_run: request.post_start_run.clone(),
+                    at_unix_ms: now_ms,
+                    cached_kib_before: stats.map(|s| s.cached_kib),
+                    buffers_kib_before: stats.map(|s| s.buffers_kib),
+                    psi_some_avg10_x100: stats.map(|s| s.psi_some_avg10_x100),
+                    psi_full_avg10_x100: stats.map(|s| s.psi_full_avg10_x100),
+                },
+            );
+        };
     let Ok(owner) = load_owner(candidate) else {
         cancel_scheduled(&provider_root);
+        record_terminal(ReclaimOutcome::SkippedStaleOwner, None);
         return ReclaimOutcome::SkippedStaleOwner;
     };
     if owner.phase != "running"
@@ -950,15 +1118,18 @@ pub(super) fn execute_scheduled_reclaim_with_stats(
         || verify_owner(candidate, &owner).is_err()
     {
         cancel_scheduled(&provider_root);
+        record_terminal(ReclaimOutcome::SkippedStaleOwner, None);
         return ReclaimOutcome::SkippedStaleOwner;
     }
     // Effect-boundary admission fence under the held host provider lease.
     let no_active_build = image_build::require_no_active_build(candidate).is_ok();
+    let mut probed_stats: Option<hack_vm_protocol::client::MemoryStats> = None;
     let script = match request.post_start_run.as_deref() {
         None => {
             let idle = pool_users::require_idle(&candidate.state_root).is_ok() && no_active_build;
             if !idle {
                 cancel_scheduled(&provider_root);
+                record_terminal(ReclaimOutcome::SkippedNotIdle, None);
                 return ReclaimOutcome::SkippedNotIdle;
             }
             RECLAIM_SCRIPT
@@ -969,17 +1140,21 @@ pub(super) fn execute_scheduled_reclaim_with_stats(
                     == Some(expected_run);
             if !sole_match {
                 cancel_scheduled(&provider_root);
+                record_terminal(ReclaimOutcome::SkippedNotIdle, None);
                 return ReclaimOutcome::SkippedNotIdle;
             }
             let stats_deadline = Instant::now() + STATS_PROBE_BUDGET;
             let Some(stats) = read_stats(candidate, &owner, stats_deadline) else {
                 cancel_scheduled(&provider_root);
+                record_terminal(ReclaimOutcome::SkippedPressure, None);
                 return ReclaimOutcome::SkippedPressure;
             };
             if !post_start_stats_eligible(&stats) {
                 cancel_scheduled(&provider_root);
+                record_terminal(ReclaimOutcome::SkippedPressure, Some(&stats));
                 return ReclaimOutcome::SkippedPressure;
             }
+            probed_stats = Some(stats);
             PAGE_CACHE_RECLAIM_SCRIPT
         }
     };
@@ -988,9 +1163,10 @@ pub(super) fn execute_scheduled_reclaim_with_stats(
     // until the VM boot ends.
     let dispatched = Request {
         phase: Phase::Dispatched,
-        ..request
+        ..request.clone()
     };
     if write_request(&provider_root, &dispatched).is_err() {
+        record_terminal(ReclaimOutcome::ReclaimUncertain, probed_stats.as_ref());
         return ReclaimOutcome::ReclaimUncertain;
     }
     let deadline = Instant::now() + RECLAIM_EXEC_BUDGET;
@@ -1001,7 +1177,9 @@ pub(super) fn execute_scheduled_reclaim_with_stats(
         &[&owner.token, &dispatched.guest_boot_id],
         deadline,
     );
-    settle_guest_reclaim(&provider_root, result)
+    let outcome = settle_guest_reclaim(&provider_root, result);
+    record_terminal(outcome, probed_stats.as_ref());
+    outcome
 }
 
 /// Entry point for `--internal-memory-return-worker <candidate-root>`.
@@ -2464,5 +2642,135 @@ mod tests {
         assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "1\n");
         assert_eq!(fs::read_to_string(&compact_memory).unwrap(), "1\n");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn on_connect_maintenance_preserves_same_boot_post_start_but_enforces_dispatch_fence() {
+        let home = TempHome::new("maint-post-start");
+        let candidate = home.candidate();
+        let owner = owner_with(&candidate, "running", "tok-m", Some("boot-m"));
+        let provider_root = init_provider_lock(&candidate);
+        let run_id = "0123456789abcdef0123456789abcdef";
+
+        // 1. Same-boot scheduled post_start_run is preserved across maintenance connect
+        //    (e.g. `runtime retain-build-bases` running 2 s after `onReady`).
+        let scheduled =
+            schedule_post_start_request(&provider_root, true, Some(run_id), &owner, 1_000)
+                .expect("post-start scheduled");
+        on_connect_maintenance(&provider_root, &owner).expect("maintenance preserves post-start");
+        assert_eq!(load_record(&provider_root), RecordState::Valid(scheduled));
+
+        // 2. Post-down idle scheduled request (`post_start_run: None`) IS cancelled by maintenance.
+        remove_request_file(&provider_root);
+        schedule_request(&provider_root, true, true, &owner, 2_000).expect("post-down scheduled");
+        on_connect_maintenance(&provider_root, &owner).expect("maintenance cancels post-down");
+        assert_eq!(load_record(&provider_root), RecordState::Absent);
+
+        // 3. Same-boot `Dispatched` fence MUST still fail closed (`memory_return_uncertain`).
+        let dispatched = Request {
+            version: REQUEST_VERSION,
+            phase: Phase::Dispatched,
+            owner_token: owner.token.clone(),
+            guest_boot_id: "boot-m".to_owned(),
+            generation: 2,
+            due_unix_ms: 2_000,
+            post_start_run: Some(run_id.to_owned()),
+        };
+        write_request(&provider_root, &dispatched).unwrap();
+        let err = on_connect_maintenance(&provider_root, &owner)
+            .expect_err("maintenance must fail closed on same-boot dispatched fence");
+        assert_eq!(err.code, UNCERTAIN_CODE);
+
+        // 4. Corrupt record MUST also fail closed.
+        fs::write(request_path(&provider_root), b"{not-json").unwrap();
+        let corrupt_err = on_connect_maintenance(&provider_root, &owner)
+            .expect_err("maintenance must fail closed on corrupt record");
+        assert_eq!(corrupt_err.code, UNCERTAIN_CODE);
+    }
+
+    #[test]
+    fn durable_last_memory_return_records_skipped_pressure_reclaimed_and_cancelled() {
+        let home = TempHome::new("last-outcome");
+        let candidate = home.candidate();
+        let owner = owner_with(&candidate, "running", "tok-o", Some("boot-o"));
+        let provider_root = init_provider_lock(&candidate);
+        let run_id = "b".repeat(32);
+        let run_id = run_id.as_str();
+        write_compose_run(&candidate, "b", "ready-observed");
+
+        // 1. SkippedPressure writes durable last-memory-return.json with probed MemoryStats.
+        schedule_post_start_request(&provider_root, true, Some(run_id), &owner, 1_000)
+            .expect("scheduled");
+        let outcome = execute_scheduled_reclaim_with_stats(
+            &candidate,
+            1_000 + POST_START_DELAY_MS,
+            |_| Ok(owner.clone()),
+            |_, _| Ok(()),
+            |_, _, _| {
+                Some(hack_vm_protocol::client::MemoryStats {
+                    total_kib: 6_000_000,
+                    available_kib: 5_000_000,
+                    free_kib: 4_500_000,
+                    buffers_kib: 4_096,
+                    cached_kib: 65_536,
+                    reclaimable_kib: 4_096,
+                    psi_some_avg10_x100: 12,
+                    psi_full_avg10_x100: 0,
+                })
+            },
+            |_, _, _, _, _| panic!("must not dispatch under PSI pressure"),
+        );
+        assert_eq!(outcome, ReclaimOutcome::SkippedPressure);
+        let receipt_path = provider_root.join(LAST_OUTCOME_FILE);
+        let meta = fs::metadata(&receipt_path).expect("last-memory-return.json exists");
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        let val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(val["kind"], "post_start");
+        assert_eq!(val["outcome"], "skipped_pressure");
+        assert_eq!(val["post_start_run"], run_id);
+        assert_eq!(val["cached_kib_before"], 65_536);
+        assert_eq!(val["psi_some_avg10_x100"], 12);
+
+        // 2. Reclaimed updates last-memory-return.json with `reclaimed` + stats.
+        schedule_post_start_request(&provider_root, true, Some(run_id), &owner, 5_000)
+            .expect("scheduled");
+        let ok = execute_scheduled_reclaim_with_stats(
+            &candidate,
+            5_000 + POST_START_DELAY_MS,
+            |_| Ok(owner.clone()),
+            |_, _| Ok(()),
+            |_, _, _| {
+                Some(hack_vm_protocol::client::MemoryStats {
+                    total_kib: 6_000_000,
+                    available_kib: 5_000_000,
+                    free_kib: 4_500_000,
+                    buffers_kib: 8_192,
+                    cached_kib: 262_144,
+                    reclaimable_kib: 8_192,
+                    psi_some_avg10_x100: 0,
+                    psi_full_avg10_x100: 0,
+                })
+            },
+            |_, _, _, _, _| {
+                agent::SettledExec::CompletedOk(format!("{RECLAIM_CONFIRMED_MARKER}\n"))
+            },
+        );
+        assert_eq!(ok, ReclaimOutcome::Reclaimed);
+        let val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(val["outcome"], "reclaimed");
+        assert_eq!(val["cached_kib_before"], 262_144);
+        assert_eq!(val["psi_some_avg10_x100"], 0);
+
+        // 3. Regular work-admitting `on_connect` records `cancelled` without blocking admission.
+        schedule_post_start_request(&provider_root, true, Some(run_id), &owner, 9_000)
+            .expect("scheduled");
+        on_connect(&provider_root, &owner, true).expect("admits work");
+        let val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(val["kind"], "post_start");
+        assert_eq!(val["outcome"], "cancelled");
+        assert_eq!(load_record(&provider_root), RecordState::Absent);
     }
 }

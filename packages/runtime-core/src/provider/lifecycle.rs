@@ -799,7 +799,14 @@ impl<'a> OwnedGuest<'a> {
     }
 
     pub(super) fn connect(candidate: &'a Candidate) -> Result<Self, CandidateError> {
-        Self::connect_mode(candidate, true, None)
+        Self::connect_mode_with(candidate, true, None, false)
+    }
+
+    /// Opportunistic background maintenance connection (`runtime retain-build-bases`):
+    /// enforces budget and `dispatched` reclaim fencing identically to [`connect`], while
+    /// preserving a same-boot scheduled `post_start_run` reclaim timer.
+    pub(super) fn connect_maintenance(candidate: &'a Candidate) -> Result<Self, CandidateError> {
+        Self::connect_mode_with(candidate, true, None, true)
     }
 
     pub(super) fn connect_cleanup(candidate: &'a Candidate) -> Result<Self, CandidateError> {
@@ -825,6 +832,15 @@ impl<'a> OwnedGuest<'a> {
         candidate: &'a Candidate,
         enforce_budget: bool,
         deadline: Option<Instant>,
+    ) -> Result<Self, CandidateError> {
+        Self::connect_mode_with(candidate, enforce_budget, deadline, false)
+    }
+
+    fn connect_mode_with(
+        candidate: &'a Candidate,
+        enforce_budget: bool,
+        deadline: Option<Instant>,
+        preserve_post_start: bool,
     ) -> Result<Self, CandidateError> {
         // Load before acquiring a lock: a read/transfer must not initialize absent state.
         reject_aliased_state(&root(candidate))?;
@@ -867,7 +883,11 @@ impl<'a> OwnedGuest<'a> {
         // dispatch fence and cancel any pending `scheduled` debounce; read-only/cleanup
         // connections (`enforce_budget == false`, including `hack down`'s final
         // `graph inspect`) intentionally preserve a scheduled timer.
-        memory_return::on_connect(&root(candidate), &current, enforce_budget)?;
+        if preserve_post_start {
+            memory_return::on_connect_maintenance(&root(candidate), &current)?;
+        } else {
+            memory_return::on_connect(&root(candidate), &current, enforce_budget)?;
+        }
         let lease_root = fs::symlink_metadata(root(candidate)).map_err(io)?;
         let had_live_runs_at_connect = !enforce_budget
             && pool_users::live_graph_runs(&candidate.state_root)

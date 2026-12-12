@@ -1934,7 +1934,7 @@ impl<'a> BuildPool for LivePool<'a> {
         Self::identify(engine)
     }
     fn try_lease(&self) -> Result<(Self::Lease, PoolIdentity), CandidateError> {
-        Self::identify(super::engine::Engine::connect(self.candidate)?)
+        Self::identify(super::engine::Engine::connect_maintenance(self.candidate)?)
     }
     fn observe_build(&self, image: &str) -> Result<(PoolIdentity, Option<Value>), CandidateError> {
         let observer = super::engine::Observer::connect(self.candidate)?;

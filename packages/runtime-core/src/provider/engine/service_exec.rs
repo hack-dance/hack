@@ -590,13 +590,14 @@ impl Engine<'_> {
                 if method == Method::POST {
                     self.guest.before_effect()?;
                 }
-                let remaining = deadline
+                let _ = deadline
                     .checked_duration_since(Instant::now())
                     .filter(|d| !d.is_zero())
                     .ok_or_else(fail)?;
-                let transport = Transport::new(&self.guest.engine_socket()?, remaining)?;
-                let bytes = transport
-                    .request_bytes(method, path, body)
+                let _ = self.guest.engine_socket()?;
+                let bytes = self
+                    .transport
+                    .request_bytes_with_explicit_deadline(method, path, body, deadline)
                     .map_err(|_| fail())?;
                 self.guest.verify().map_err(|_| fail())?;
                 Ok(bytes)
@@ -691,13 +692,14 @@ impl Engine<'_> {
         if method == Method::POST {
             self.guest.before_effect()?;
         }
-        let remaining = deadline
+        let _ = deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(one_off_uncertain)?;
-        let transport = Transport::new(&self.guest.engine_socket()?, remaining)?;
-        let bytes = transport
-            .request_bytes(method, path, body)
+        let _ = self.guest.engine_socket()?;
+        let bytes = self
+            .transport
+            .request_bytes_with_explicit_deadline(method, path, body, deadline)
             .map_err(|error| {
                 if error.code == "engine_not_found" {
                     error

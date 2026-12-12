@@ -165,7 +165,14 @@ pub fn request(
         },
         Duration::from_secs(5),
     )?;
-    let mut deadline = Instant::now() + options.run.timeout + Duration::from_secs(10);
+    let mut deadline = Instant::now()
+        + options.run.timeout
+        + Duration::from_secs(10)
+        + if restart {
+            super::super::restart_in_place::STOP_ALLOWANCE
+        } else {
+            Duration::ZERO
+        };
     if matches!(
         signals.wait_until(Some(deadline))?,
         signals::Wake::Signal | signals::Wake::FrontendExit
@@ -239,10 +246,16 @@ pub(super) fn handle(
         .transpose()?;
     let values = BTreeMap::new();
     let files = super::super::ManagedFiles::new();
-    let deadline = managed.as_ref().map_or_else(
-        || Instant::now() + timeout,
-        |input| input.deadline().min(Instant::now() + timeout),
-    );
+    // An in-place restart adds the stop's own allowance; it compares, and
+    // never stages, private values, so their delivery lifetime does not bound it.
+    let deadline = if request.restart {
+        Instant::now() + timeout + super::super::restart_in_place::STOP_ALLOWANCE
+    } else {
+        managed.as_ref().map_or_else(
+            || Instant::now() + timeout,
+            |input| input.deadline().min(Instant::now() + timeout),
+        )
+    };
     let slots = request
         .routes
         .iter()

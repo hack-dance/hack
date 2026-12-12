@@ -183,7 +183,7 @@ export async function tryNativeInPlaceRestart(opts: {
   const deps = { ...DEFAULTS, ...opts.dependencies };
   const stop = deps.signals();
   try {
-    return await deps.lock(opts.scope, async () => {
+    const outcome = await deps.lock(opts.scope, async () => {
       if (stop.stopRequested()) {
         return stop.interruptedExit();
       }
@@ -224,6 +224,11 @@ export async function tryNativeInPlaceRestart(opts: {
         throw error;
       }
     });
+    // A stop request during the lock's release still forbids the fallback.
+    if (outcome === undefined && stop.stopRequested()) {
+      return stop.interruptedExit();
+    }
+    return outcome;
   } finally {
     stop.dispose();
   }

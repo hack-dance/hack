@@ -315,7 +315,15 @@ fn run_selected(
             "Targeted start timeout is outside the bounded profile.",
         ));
     }
-    let deadline = deadline.min(Instant::now() + options.run.timeout);
+    let deadline = deadline.min(
+        Instant::now()
+            + options.run.timeout
+            + if restart {
+                super::restart_in_place::STOP_ALLOWANCE
+            } else {
+                Duration::ZERO
+            },
+    );
     let engine = Engine::connect_for_start(
         candidate,
         super::super::engine::ConnectionMode::Allocation,
@@ -652,6 +660,12 @@ fn run_selected(
             session.check_cancelled()?;
             shutdown::stop_selected(&session.engine, &session.receipt, false)?;
         }
+        // The resume has the whole start timeout from the end of the stop.
+        let start_deadline = if restart {
+            deadline.min(Instant::now() + options.run.timeout)
+        } else {
+            deadline
+        };
         if !resuming.is_empty() {
             session.check_cancelled()?;
             bridges::release_extension(candidate, &session.engine, &session.receipt, &resuming)?;
@@ -669,7 +683,7 @@ fn run_selected(
         execution::run_seeded(
             &prepared.graph,
             &mut session,
-            deadline.saturating_duration_since(Instant::now()),
+            start_deadline.saturating_duration_since(Instant::now()),
             &existing,
         )?;
         Ok::<_, CandidateError>(templates)

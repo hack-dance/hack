@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { PROJECT_CONFIG_FILENAME } from "../src/constants.ts";
-import { readControlPlaneConfig } from "../src/control-plane/sdk/config.ts";
+import {
+  createDefaultControlPlaneConfig,
+  readControlPlaneConfig,
+} from "../src/control-plane/sdk/config.ts";
 import { restoreEnv } from "./helpers/env.ts";
 
 let tempDir: string | null = null;
@@ -45,6 +48,15 @@ test("readControlPlaneConfig returns defaults when config is missing", async () 
   expect(result.config.supervisor.enabled).toBe(true);
   expect(result.config.daemon.autoStart).toBe(true);
   expect(result.config.daemon.launchd.runAtLoad).toBe(true);
+});
+
+test("missing nested settings are defaulted independently on every read", async () => {
+  const first = createDefaultControlPlaneConfig();
+  first.daemon.launchd.runAtLoad = false;
+  first.execution.sync.exclude.push("first-project-only");
+  const second = (await readControlPlaneConfig({})).config;
+  expect(second.daemon.launchd.runAtLoad).toBe(true);
+  expect(second.execution.sync.exclude).toEqual([]);
 });
 
 test("readControlPlaneConfig reads controlPlane overrides", async () => {

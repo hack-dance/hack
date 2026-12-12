@@ -16,7 +16,6 @@ import {
 } from "../mcp/bundle-launch.ts";
 import type { McpInstallScope, McpTarget } from "../mcp/install.ts";
 import { installMcpConfig, renderMcpConfigSnippet } from "../mcp/install.ts";
-import { serveMcp } from "../mcp/serve.ts";
 import { logger } from "../ui/logger.ts";
 
 const optScope = defineOption({
@@ -176,6 +175,8 @@ async function handleMcpServe({
   readonly ctx: CliContext;
   readonly args: ServeArgs;
 }): Promise<number> {
+  // Registering the command must not initialize the server and protocol schemas.
+  const { serveMcp } = await import("../mcp/serve.ts");
   return await serveMcp();
 }
 

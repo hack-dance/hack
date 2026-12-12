@@ -10,8 +10,11 @@ or bind mounts as a cause without measuring the associated work.
 The CLI loads its terminal renderer only when a TUI handler is selected after
 project resolution. Help, version output and the TUI's
 non-TTY refusal keep their ordinary parser behavior without initializing OpenTUI.
-This changes the startup import path; it does not establish a measured CPU or
-memory improvement.
+The MCP server, candidate bundle verifier and QR renderers also load only in
+the operations that use them. Nested control-plane defaults are parsed on
+demand, with fresh objects for each read. The startup tests check module
+loading in a fresh process. Measure the compiled executable separately for
+CPU, memory and latency.
 
 Compiled executables (`bun run build`, release and candidate builds) carry a
 JavaScriptCore bytecode cache (`--bytecode --format=esm`), so a start does not parse

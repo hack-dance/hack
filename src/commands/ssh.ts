@@ -1,5 +1,4 @@
 import * as p from "@clack/prompts";
-import qrcode from "qrcode-terminal";
 import type { CliContext, CommandArgs } from "../cli/command.ts";
 import { defineCommand, defineOption, withHandler } from "../cli/command.ts";
 import { canPrompt, requireInteractive } from "../lib/interactivity.ts";
@@ -132,6 +131,7 @@ async function handleSsh(opts: {
   }
 
   console.log("Scan to connect from mobile (Blink, Termius, etc.):\n");
+  const { default: qrcode } = await import("qrcode-terminal");
   qrcode.generate(sshUri, { small: true });
   console.log("");
 

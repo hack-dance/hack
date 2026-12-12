@@ -2,6 +2,10 @@ import { resolve } from "node:path";
 import { isCandidateRun } from "../daemon/client.ts";
 import { resolveCandidateLauncher } from "./candidate-launcher.ts";
 import { candidateProcessSummary } from "./candidate-processes.ts";
+import {
+  formatCompanionRepairGuidance,
+  type InstallCompanionsReport,
+} from "./install-companions.ts";
 import { quoteShellWord } from "./logs.ts";
 import { withProcessDeadline } from "./process-deadline.ts";
 import {
@@ -588,6 +592,17 @@ async function inspectMachine(opts: {
   // once above) leaves its check unperformed: incomplete.
   const unperformed: UpgradeFindingStatus =
     probes.disabled === true ? "warn" : "incomplete";
+  if (probes.companions) {
+    const companions = await probe(probes.companions, undefined, deadline);
+    const finding = companionsFinding({
+      companions,
+      installKind: pathHack?.install ?? "standalone",
+      unperformed,
+    });
+    if (finding !== null) {
+      findings.push(finding);
+    }
+  }
   findings.push(daemonFinding(daemon, unperformed));
   findings.push(...infraFindings({ docker, infra, proxy, unperformed }));
   if (linuxDns !== null) {
@@ -632,6 +647,57 @@ function pathHackFinding(opts: {
     summary = `Running ${opts.cliVersion}; the hack on PATH is ${found.version ?? "an unknown version"} (${found.install}) at ${found.path}.`;
   }
   return { id: "installed", status: "info", summary, args: null, action: null };
+}
+
+function companionsFinding(opts: {
+  readonly companions: InstallCompanionsReport | null | undefined;
+  readonly installKind: string;
+  readonly unperformed: UpgradeFindingStatus;
+}): UpgradeFinding | null {
+  if (opts.companions === null) {
+    return null;
+  }
+  if (opts.companions === undefined) {
+    return {
+      id: "install-companions",
+      status: opts.unperformed,
+      summary:
+        "Not checked: companion binaries beside hack could not be inspected.",
+      args: ["update", "--check"],
+      action: null,
+    };
+  }
+  if (opts.companions.ok) {
+    return {
+      id: "install-companions",
+      status: "ok",
+      summary:
+        "Companion binaries (hack-config-compiler, hack-lifecycle-supervisor) match this CLI.",
+      args: null,
+      action: null,
+    };
+  }
+  const kind =
+    opts.installKind === "homebrew" ||
+    opts.installKind === "symlink" ||
+    opts.installKind === "dev-wrapper"
+      ? opts.installKind
+      : "standalone";
+  const guidance = formatCompanionRepairGuidance({
+    installKind: kind,
+    problems: opts.companions.problems,
+  });
+  const hasUntrusted = opts.companions.problems.some(
+    (problem) => problem.status === "untrusted"
+  );
+  const canAutoRepair = kind === "standalone" && !hasUntrusted;
+  return {
+    id: "install-companions",
+    status: "blocker",
+    summary: guidance,
+    args: canAutoRepair ? ["update", "--repair"] : null,
+    action: canAutoRepair ? null : guidance,
+  };
 }
 
 function daemonFinding(

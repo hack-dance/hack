@@ -137,7 +137,7 @@ export async function preflightLifecycleSupervisor(): Promise<{
     return { path, version };
   } catch {
     throw new Error(
-      "Lifecycle supervisor executable is missing, incompatible or not executable; install the matching companion beside this CLI before opting in."
+      "Lifecycle supervisor executable is missing, incompatible or not executable; install the matching companion beside this CLI (run `hack update --repair` for standalone installs, or reinstall with hack-install.sh) before opting in."
     );
   }
 }

@@ -70,7 +70,18 @@ brew upgrade hack-dance/tap/hack
 
 # Release installer
 hack update
+hack update --repair
 ```
+
+> **Upgrading from v4.3.0 or v4.3.1 with `hack update`:** The published v4.3.0
+> and v4.3.1 updaters copy `hack`, `assets/`, and `binaries/` only; they do not
+> install v5's companion binaries (`hack-config-compiler` and
+> `hack-lifecycle-supervisor`) beside `hack`. Run `hack update --repair` once
+> v5 `hack` is in place (or upgrade directly with the v5 `hack-install.sh`) so
+> verified companion binaries and asset permissions are installed. `hack upgrade
+> check` and `hack update --check` flag missing helpers until repaired.
+> Homebrew installs use `brew update && brew upgrade hack-dance/tap/hack` (or
+> `brew reinstall hack-dance/tap/hack` to repair).
 
 Check the version, then restart the daemon on the new version if you use it:
 
@@ -224,7 +235,7 @@ entries. If the key is gone for good, `hack secrets retire-store` moves the stor
 aside without deleting it and prints how to put it back.
 
 **Go back to v4.** Rolling back files does not undo database changes or the CLI
-version. Stop your projects with `hack down`, restore the snapshot and your
+version (`hack update` refuses downgrades via `--tag`). Stop your projects with `hack down`, restore the snapshot and your
 application data, then reinstall v4 with the release installer:
 
 ```sh

@@ -64,6 +64,8 @@ Run the source regressions on both hosts before the real upgrade:
 
 ```sh
 bun test tests/upgrade-installer.test.ts
+bun test tests/v4-updater-compat.test.ts
+bun test tests/update-command.test.ts
 bun test tests/daemon-reconcile.test.ts
 bun test tests/daemon-candidate-launch.test.ts
 bun test tests/daemon-start-wait.test.ts
@@ -73,6 +75,64 @@ On macOS also run `bun test tests/launchd.test.ts` and
 `bun test tests/launchd-isolation.test.ts`. The tests use private fixtures or
 manager stand-ins. Save their results separately from the real launchd and
 systemd observations.
+
+## Published v4.3.0 / v4.3.1 updater compatibility, repair, and backups
+
+The published v4.3.0 and v4.3.1 `hack update` implementation copies only `hack`,
+`assets/`, and `binaries/` from the release archive (`Bun.write` for assets) and
+does not install the adjacent v5 helper executables (`hack-config-compiler` and
+`hack-lifecycle-supervisor`) or preserve `0700`/`0500` modes under `assets/native/`.
+
+### Automated fixture coverage (non-host)
+
+`tests/v4-updater-compat.test.ts`, `tests/update-command.test.ts`, and
+`tests/upgrade-installer.test.ts` exercise the following in isolated temp roots
+with no real network or user install:
+
+- Faithfully reproducing the published v4.3.0/v4.3.1 copy layout against a v5
+  archive built by `writeReleaseArchive`, proving missing companions are detected
+  without searching `PATH` or executing symlinked/writable untrusted files.
+- Refusing to report `"Already up to date"` when companions are missing, surfacing
+  an `install-companions` blocker in `hack upgrade check`, and repairing the
+  installation cleanly via `hack update --repair` against an out-of-archive
+  SHA-256 digest, inner `SHA256SUMS`, staged `--version`, staged compiler
+  `--protocol`, and staged supervisor handshake (including repeated repair over a
+  `0500` `hack-storage-root-witness`).
+- Fresh v5 standalone installs (`publishRelease` and bundled `install.sh`).
+- Refusal guidance for Homebrew (`brew reinstall hack-dance/tap/hack`), symlinks,
+  dev wrappers, non-writable install directories, candidate launchers and missing
+  digests (`tests/update-command.test.ts`), downgrades, and missing platform assets.
+- Backup manifest phase completion (`staging` → `assets-displaced` →
+  `assets-published` → `complete` / `rollback-uncertain`), best-effort
+  age-and-count bounded reclamation (`reclaimReleaseBackups`), and hard-kill
+  recovery at `assets-displaced`, `assets-published`, `compiler-published`, and
+  `supervisor-published`.
+
+### Installed host-window qualification (macOS and Linux)
+
+Fixture passes do not qualify installed hosts. Run these on disposable macOS
+(Apple Silicon) and Linux login users during a shared host qualification window,
+with real published v4.3.0/v4.3.1 and the exact signed v5 release archive:
+
+1. **Published v4.3.0/v4.3.1 `hack update` → `hack update --repair`:** Install
+   published v4.3.0/v4.3.1 into `~/.hack/bin/hack`, run its `hack update` against
+   the v5 release, confirm `hack --version` reports v5 while `hack upgrade check`
+   and `hack update --check` report missing `hack-config-compiler` and
+   `hack-lifecycle-supervisor`, then run `hack update --repair` and confirm:
+   - `~/.hack/bin/hack`, `~/.hack/bin/hack-config-compiler`, and
+     `~/.hack/bin/hack-lifecycle-supervisor` match the signed release archive
+     checksums and pass `codesign --verify --strict` on macOS.
+   - `hack config validate`, `hack upgrade check`, and `hack doctor` succeed with
+     no PATH fallback.
+   - On Apple Silicon macOS with native assets, `~/.hack/assets/native` has mode
+     `0700`, `hack-storage-root-witness` has mode `0500`, and repeating
+     `hack update --repair` succeeds without `EACCES`.
+2. **Fresh v5 installer (`hack-install.sh`) on macOS and Linux:** Verify archive
+   checksum verification, complete helper placement, `hack --version`, and clean
+   rollback/backup state on a subsequent `hack update`.
+3. **Daemon login services (`launchd` on macOS, `systemd --user` on Linux):**
+   Verify the direct and managed-service replacement steps above after both
+   `hack update` and `hack update --repair`.
 
 ## Migration and rollback
 

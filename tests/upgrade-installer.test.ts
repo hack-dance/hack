@@ -336,6 +336,7 @@ test("v4 release layout downloads, verifies every payload and executes the selec
 });
 for (const phase of [
   "staged",
+  "assets-displaced",
   "assets-published",
   "compiler-published",
   "supervisor-published",
@@ -430,7 +431,13 @@ for (const phase of [
   });
 }
 /** A release CLI that declares a companion handshake, as current builds do. */
-async function requireCompanion(release: string, reply: string | null) {
+async function requireCompanion(
+  release: string,
+  reply: string | null,
+  compilerReply:
+    | string
+    | null = '{"transport_version":1,"authored_version":1,"plan_version":1}'
+) {
   const handshake = LIFECYCLE_SUPERVISOR_VERSION;
   await writeFile(
     join(release, "hack"),
@@ -444,6 +451,16 @@ async function requireCompanion(release: string, reply: string | null) {
     await writeFile(
       companion,
       `#!/bin/sh\n[ "$1" = --version ] && printf '%s\\n' '${reply}'\n`,
+      { mode: 0o755 }
+    );
+  }
+  const compiler = join(release, "hack-config-compiler");
+  if (compilerReply === null) {
+    await rm(compiler);
+  } else {
+    await writeFile(
+      compiler,
+      `#!/bin/sh\n[ "$1" = --protocol ] && printf '%s\\n' '${compilerReply}'\n`,
       { mode: 0o755 }
     );
   }
@@ -478,6 +495,44 @@ for (const [label, reply] of [
     ]);
   });
 }
+for (const [label, compilerReply] of [
+  ["missing", null],
+  [
+    "incompatible",
+    '{"transport_version":2,"authored_version":1,"plan_version":1}',
+  ],
+] as const) {
+  test(`${label} config compiler companion for a handshake-declaring CLI leaves the installation unchanged`, async () => {
+    const root = await scratch();
+    const f = await releaseFixture(root);
+    await requireCompanion(
+      f.release,
+      LIFECYCLE_SUPERVISOR_VERSION,
+      compilerReply
+    );
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    const binary = join(bin, "hack");
+    const compiler = join(bin, "hack-config-compiler");
+    await writeFile(binary, "old CLI");
+    await writeFile(compiler, "old compiler", { mode: 0o700 });
+    await expect(
+      publishRelease({
+        version: "4.3.1",
+        extractedReleaseDir: f.release,
+        binaryPath: binary,
+        assetsDir: join(root, "assets"),
+      })
+    ).rejects.toThrow("config compiler companion is missing or does not match");
+    expect(await readFile(binary, "utf8")).toBe("old CLI");
+    expect(await readFile(compiler, "utf8")).toBe("old compiler");
+    expect((await readdir(bin)).sort()).toEqual([
+      "hack",
+      "hack-config-compiler",
+    ]);
+  });
+}
+
 test("matching companion handshake publishes the pair", async () => {
   const root = await scratch();
   const f = await releaseFixture(root);
@@ -570,7 +625,13 @@ const NEWER_THAN_BUILT = (() => {
   return `${major}.${minor}.${(patch ?? 0) + 1}`;
 })();
 
-for (const phase of ["assets-published", "compiler-published"]) {
+for (const phase of [
+  "assets-displaced",
+  "assets-published",
+  "compiler-published",
+  "supervisor-published",
+  "rollback-assets-removed",
+]) {
   test(`a real hard kill at ${phase} leaves the previous built CLI able to rerun update`, async () => {
     const root = await scratch();
     const bin = join(root, "bin");
@@ -582,6 +643,7 @@ for (const phase of ["assets-published", "compiler-published"]) {
     // The compiler is a tripwire: update must not need either version of it.
     await writeFile(compiler, "#!/bin/sh\nexit 91\n", { mode: 0o755 });
     await writeFile(join(assets, "schema.json"), "old schema");
+    await writeFile(join(assets, "mutagen"), "user managed extension");
     const env = privateCliEnv({
       root,
       home: join(root, "home"),
@@ -684,6 +746,9 @@ for (const phase of ["assets-published", "compiler-published"]) {
     );
     expect(await readFile(join(assets, "schema.json"), "utf8")).toBe(
       "new schema\n"
+    );
+    expect(await readFile(join(assets, "mutagen"), "utf8")).toBe(
+      "user managed extension"
     );
   }, 150_000);
 }

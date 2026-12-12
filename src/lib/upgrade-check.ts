@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
-
 import { isCandidateRun } from "../daemon/client.ts";
 import { resolveCandidateLauncher } from "./candidate-launcher.ts";
+import { candidateProcessSummary } from "./candidate-processes.ts";
 import { quoteShellWord } from "./logs.ts";
 import { withProcessDeadline } from "./process-deadline.ts";
 import {
@@ -553,6 +553,24 @@ async function inspectMachine(opts: {
       ? await probe(probes.proxyPorts, "failed" as const, deadline)
       : ("skipped" as const);
   const findings: UpgradeFinding[] = [];
+  if (probes.candidateProcesses) {
+    const candidates = await probe(
+      probes.candidateProcesses,
+      undefined,
+      deadline
+    );
+    if (candidates !== null) {
+      findings.push({
+        id: "candidate-processes",
+        status: candidates?.complete ? "info" : "warn",
+        summary: candidates
+          ? candidateProcessSummary(candidates)
+          : "Candidate process versions could not be inspected.",
+        args: null,
+        action: null,
+      });
+    }
+  }
   if (probes.disabled === true) {
     findings.push({
       id: "host-probes",

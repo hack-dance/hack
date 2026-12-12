@@ -32,14 +32,14 @@ To keep `crun`, `containerd 2.2+`, and read-only `virtio-blk` EROFS attachments 
 
 ## 2. Real-VM Proof Findings (`Linux 6.18.60 aarch64`)
 
-Live mounting tests of `hack-image-store`-generated EROFS v1 blobs inside a real Linux `6.18.60 aarch64` microVM (backed by SmolVM's bundled `libkrunfw.5.dylib`) established two hard kernel invariants that shape Wave 3/4:
+Live mounting tests of `hack-image-store`-generated EROFS v1 blobs inside a real Linux `6.18.60 aarch64` microVM (backed by stock prebuilt `libkrunfw.5.dylib`) established two hard kernel invariants that shape Wave 3/4:
 
 ### Finding A: `CONFIG_EROFS_FS_XATTR=y` Is Missing in Stock `libkrunfw.5.dylib`
 
 - **Observed behavior on stock `libkrunfw.5.dylib` (Linux 6.18.60)**:
   - Pure-Rust EROFS v1 images built by `hack-image-store` (superblock magic `0xE0F5E1E2`, Castagnoli CRC32C checksum, flat-plain payloads, sorted dirents) **mounted cleanly** via `mount -t erofs -o ro`.
   - Stacking those EROFS layers beneath `overlayfs` **passed OCI file whiteout deletion** cleanly: `.wh.<name>` entries mapped to character devices (`S_IFCHR`, `rdev = 0:0`, `EROFS_FT_CHRDEV`) hid lower-layer files as expected.
-  - However, SmolVM's prebuilt `libkrunfw.5.dylib` compiles `erofs` **without `CONFIG_EROFS_FS_XATTR`**. Because inline extended attributes are disabled in that stock kernel build, `overlayfs` cannot read the `trusted.overlay.opaque="y"` inline xattr required to honor `.wh..wh..opq` opaque directory whiteouts.
+  - However, the stock prebuilt `libkrunfw.5.dylib` compiles `erofs` **without `CONFIG_EROFS_FS_XATTR`**. Because inline extended attributes are disabled in that stock kernel build, `overlayfs` cannot read the `trusted.overlay.opaque="y"` inline xattr required to honor `.wh..wh..opq` opaque directory whiteouts.
 - **Wave 3/4 requirement**:
   - Hack's custom Linux 6.18+ ARM64 kernel **must enable `CONFIG_EROFS_FS_XATTR=y`** alongside `CONFIG_EROFS_FS=y` and `CONFIG_OVERLAY_FS=y` so both char `0:0` file whiteouts and `trusted.overlay.opaque="y"` opaque directories work end-to-end with zero tar extraction.
 

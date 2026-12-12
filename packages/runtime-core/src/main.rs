@@ -113,9 +113,8 @@ Usage:
   hack-local runtime project-share add --project-share <exact-project-root> --unfiltered-source --json
   hack-local runtime project-share remove --project-share <absolute-recorded-root> --json
   hack-local graph serve|run ... --shared-source
-  hack-local runtime prepare --archive <pinned-smolvm.tar.gz>
   hack-local runtime setup [--accept-downloads] [--no-interactive] [--json]
-  hack-local runtime setup --archive <pinned-smolvm.tar.gz> --engine-archive <pinned-docker.tgz> --network-tools-directory <private-pinned-apks> [--builder <pinned-docker-buildx>] [--json]
+  hack-local runtime setup --engine-archive <pinned-docker.tgz> --network-tools-directory <private-pinned-apks> [--builder <pinned-docker-buildx>] [--json]
   hack-local runtime prepare-engine --archive <pinned-docker.tgz>
   hack-local runtime prepare-builder --archive <pinned-docker-buildx>
   hack-local runtime prepare-network-tools --directory <private-pinned-apk-directory>
@@ -1363,12 +1362,6 @@ fn run() -> Result<(), CandidateError> {
         ["runtime", "setup", arguments @ ..] => {
             runtime_setup_cli::run(&discover_candidate(&requested)?, arguments)?;
             hack_runtime_core::provider::temp_aliases::sweep(true, false);
-        }
-        ["runtime", "prepare", "--archive", archive] => {
-            print_json(&hack_runtime_core::provider::prepare(
-                &discover_candidate(&requested)?,
-                Path::new(archive),
-            )?)?;
         }
         ["runtime", "prepare-network-tools", "--directory", directory] => {
             print_json(&hack_runtime_core::provider::prepare_network_tools(

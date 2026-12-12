@@ -1994,6 +1994,7 @@ type NativeServiceOp =
   | "graph.foreground_owner"
   | "graph.retained_preflight"
   | "graph.restore_selection"
+  | "graph.refresh_dependencies"
   | "graph.run_selection"
   | "graph.exec"
   | "graph.source_compatibility"
@@ -2632,6 +2633,7 @@ function selectGraphServiceRequest(
   const leaseOps: Readonly<Record<string, NativeServiceOp>> = {
     "retained-preflight": "graph.retained_preflight",
     "restore-selection": "graph.restore_selection",
+    "refresh-dependencies": "graph.refresh_dependencies",
   };
   const leaseOp = args[1] !== undefined ? leaseOps[args[1]] : undefined;
   if (leaseOp) {
@@ -3571,7 +3573,7 @@ function isOwnedDirectory(path: string, euid: number | undefined): boolean {
   }
 }
 
-function hasInitializedNativePool(runDir: string): boolean {
+export function hasInitializedNativePool(runDir: string): boolean {
   // Preserve `setup_only` homes (`run/` contains only `smolvm/` before pool
   // initialization): only auto-start once the pool has been initialized
   // (`run/smolvm/owner.json`) or `run/service` already exists.
@@ -3831,6 +3833,7 @@ function isUncertainOnPostWriteDisconnect(op: NativeServiceOp): boolean {
     op === "runtime.up_warm" ||
     op === "image.ensure_warm" ||
     op === "graph.exec" ||
+    op === "graph.refresh_dependencies" ||
     isGraphMutationServiceOp(op)
   );
 }

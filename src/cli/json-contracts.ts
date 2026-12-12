@@ -55,6 +55,7 @@ export const JSON_COMMAND_SHAPES = {
   "env overlay list": "schema-envelope",
   "env migrate": "envelope",
   "env protect": "legacy-object",
+  "env fix-perms": "legacy-object",
   "env explain": "legacy-object",
   "env apply": "legacy-object",
   "env hydrate": "legacy-object",

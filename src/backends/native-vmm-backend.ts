@@ -1,9 +1,9 @@
 import { HackCliError } from "../lib/cli-result.ts";
 
 /**
- * The VM backend selector the runtime reads: `hack-vmm` (Phase 2 default) or
- * `smolvm` (legacy opt-in). Any other non-empty value is refused explicitly
- * instead of silently falling back.
+ * The VM backend selector the runtime reads (`hack-vmm`, the sole native VMM
+ * backend). Any other non-empty value is refused explicitly instead of silently
+ * falling back.
  */
 export const NATIVE_VMM_BACKEND_SETTING = "HACK_NATIVE_VMM";
 
@@ -20,7 +20,7 @@ export const NATIVE_VMM_AGENT_SETTING = "HACK_VM_AGENT_BINARY";
 export const NATIVE_VMM_IMAGE_STORE_SETTING = "HACK_IMAGE_STORE_BINARY";
 
 const REFUSAL =
-  "HACK_NATIVE_VMM must be 'smolvm' or 'hack-vmm'; refusing silent fallback.";
+  "HACK_NATIVE_VMM must be 'hack-vmm' (or unset); 'smolvm' has been removed.";
 
 /**
  * The environment addition for one runtime request. Runtime subprocesses get a
@@ -39,7 +39,7 @@ export function nativeVmmBackendEnvironment(
   }
   const raw = env[NATIVE_VMM_BACKEND_SETTING];
   const backend = raw === undefined || raw === "" ? "hack-vmm" : raw;
-  if (!(backend === "smolvm" || backend === "hack-vmm")) {
+  if (backend !== "hack-vmm") {
     throw new HackCliError({
       code: "E_CONFIG_INVALID",
       message: REFUSAL,
@@ -49,17 +49,15 @@ export function nativeVmmBackendEnvironment(
   if (raw !== undefined && raw !== "") {
     forwarded[NATIVE_VMM_BACKEND_SETTING] = backend;
   }
-  if (backend === "hack-vmm") {
-    for (const key of [
-      NATIVE_VMM_BINARY_SETTING,
-      NATIVE_VMM_LIBKRUN_SETTING,
-      NATIVE_VMM_AGENT_SETTING,
-      NATIVE_VMM_IMAGE_STORE_SETTING,
-    ]) {
-      const value = env[key];
-      if (value !== undefined) {
-        forwarded[key] = value;
-      }
+  for (const key of [
+    NATIVE_VMM_BINARY_SETTING,
+    NATIVE_VMM_LIBKRUN_SETTING,
+    NATIVE_VMM_AGENT_SETTING,
+    NATIVE_VMM_IMAGE_STORE_SETTING,
+  ]) {
+    const value = env[key];
+    if (value !== undefined) {
+      forwarded[key] = value;
     }
   }
   return forwarded;

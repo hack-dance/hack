@@ -28,8 +28,8 @@ const MAX_ARGV_ELEMENT_BYTES: usize = 4096;
 /// `hack-vm-protocol` caps `Request::Start.argv` at `List<Text<4096>, 128>`.
 /// Reserve 4 slots for the launcher argv (`/bin/sh -c <SCRIPT_LAUNCHER> hack-local`).
 const MAX_DIRECT_ARGS: usize = 128 - 4;
-const POLL_INITIAL: Duration = Duration::from_millis(2);
-const POLL_MAX: Duration = Duration::from_millis(25);
+const POLL_INITIAL: Duration = Duration::from_millis(1);
+const POLL_MAX: Duration = Duration::from_millis(10);
 const ADMIT_LOCK_FILE: &str = ".agent-v2-admit.lock";
 const INITIAL_HANDLE_ID: u128 = 0x100;
 const FULL_RETRY_INITIAL: Duration = Duration::from_millis(10);
@@ -204,12 +204,20 @@ fn bump_handle_fallback(boot: &str, incarnation: &str) -> Result<Handle, Candida
     })
 }
 
-/// Build the `SCRIPT_LAUNCHER` `argv` and framed `stdin` payload (`<script_len>\n<script><input>`)
-/// and validate that the complete encoded `Request::Start` frame fits within `session.max_frame`.
+/// Build the `Request::Start` `argv` and `stdin` payload and validate that the complete encoded
+/// `Request::Start` frame fits within `session.max_frame`.
 ///
-/// Oversized (>4096 B) or high-count (>124) arguments (such as `relay-batch.sh` passing `relay.sh`
-/// as `$1`) are POSIX-quoted into a `set -- ...` preamble on the script body so every wire `argv`
-/// element stays strictly within `List<Text<4096>, 128>` while still executing in one `Start` RPC.
+/// Fast path: when `script` fits within one protocol argv element (`<= 4096` bytes) and all
+/// `arguments` fit directly (`<= 124` args, each `<= 4096` bytes), invoke
+/// `["/bin/sh", "-c", script, "hack-local", ...arguments]` directly with raw `input` on `stdin`.
+/// This avoids spawning the 3-process `SCRIPT_LAUNCHER` (`sh -> dd -> exec sh`) trampoline for
+/// normal guest commands.
+///
+/// Fallback path: oversized scripts (`> 4096` B) or oversized/high-count arguments (such as
+/// `relay-batch.sh` passing `relay.sh` as `$1`) use `SCRIPT_LAUNCHER` with
+/// `<script_len>\n<script><input>` on `stdin` (and a POSIX-quoted `set -- ...` preamble when
+/// arguments exceed protocol limits) so every wire `argv` element stays strictly within
+/// `List<Text<4096>, 128>` in one `Start` RPC.
 fn prepare_launcher_payload(
     session: &Session<'_>,
     script: &str,
@@ -225,6 +233,7 @@ fn prepare_launcher_payload(
 
     let embed_args = arguments.len() > MAX_DIRECT_ARGS
         || arguments.iter().any(|a| a.len() > MAX_ARGV_ELEMENT_BYTES);
+    let use_direct_argv = !embed_args && script.len() <= MAX_ARGV_ELEMENT_BYTES;
     let embedded_storage;
     let (script, arguments): (&str, &[&str]) = if embed_args {
         embedded_storage = embed_args_in_script(script, arguments);
@@ -236,7 +245,11 @@ fn prepare_launcher_payload(
     let mut argv = Vec::with_capacity(4 + arguments.len());
     argv.push("/bin/sh".to_owned());
     argv.push("-c".to_owned());
-    argv.push(SCRIPT_LAUNCHER.to_owned());
+    argv.push(if use_direct_argv {
+        script.to_owned()
+    } else {
+        SCRIPT_LAUNCHER.to_owned()
+    });
     argv.push("hack-local".to_owned());
     for arg in arguments {
         argv.push((*arg).to_owned());
@@ -267,8 +280,18 @@ fn prepare_launcher_payload(
         }
     })?;
 
-    let script_len = format!("{}\n", script.len());
     let input = input.unwrap_or_default();
+    if use_direct_argv {
+        if metadata.len().saturating_add(input.len()) > session.max_frame as usize {
+            return Err(CandidateError::new(
+                "guest_command_too_large",
+                "Guest script and stdin exceed the negotiated Start frame limit (64 KiB maximum, including command metadata).",
+            ));
+        }
+        return Ok((argv, input.as_bytes().to_vec()));
+    }
+
+    let script_len = format!("{}\n", script.len());
     let stdin_len = script_len
         .len()
         .saturating_add(script.len())
@@ -878,7 +901,8 @@ mod tests {
         let (sock, server) = spawn_v2_mock(MAX_FRAME, move |req| match req {
             Request::Start { argv, stdin, .. } => {
                 assert!(!argv.iter().any(|arg| arg.contains(input)));
-                assert_eq!(stdin, b"3\ncat value\0\n  tail");
+                assert_eq!(argv, vec!["/bin/sh", "-c", "cat", "hack-local"]);
+                assert_eq!(stdin, input.as_bytes());
                 assert_eq!(run_launcher(&argv, &stdin), input.as_bytes());
                 Some(Response::Exited { code: 0 })
             }
@@ -903,6 +927,89 @@ mod tests {
         assert_eq!(out, "hello-from-v2\n");
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn v2_exec_switches_between_direct_argv_and_launcher_at_limit() {
+        let body = "\nprintf '%s:%s:' \"$0\" \"$1\"; cat";
+        let exact_pad = MAX_ARGV_ELEMENT_BYTES - body.len() - 1;
+        let exact_script = format!("#{}{body}", "a".repeat(exact_pad));
+        assert_eq!(exact_script.len(), MAX_ARGV_ELEMENT_BYTES);
+        let over_script = format!("#{}{body}", "a".repeat(exact_pad + 1));
+        assert_eq!(over_script.len(), MAX_ARGV_ELEMENT_BYTES + 1);
+
+        // At exactly 4096 bytes, execute directly without SCRIPT_LAUNCHER or stdin framing.
+        let exact_expected = exact_script.clone();
+        let (sock_direct, srv_direct) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+            Request::Start { argv, stdin, .. } => {
+                assert_eq!(argv[2], exact_expected);
+                assert_eq!(argv[3], "hack-local");
+                assert_eq!(argv[4], "arg-1");
+                assert_eq!(stdin, b"raw-in");
+                assert_eq!(run_launcher(&argv, &stdin), b"hack-local:arg-1:raw-in");
+                Some(Response::Exited { code: 0 })
+            }
+            Request::Output { .. } => Some(Response::Output {
+                start_offset: 0,
+                bytes: b"ok".to_vec(),
+                eof: true,
+                truncated: false,
+            }),
+            Request::Release { .. } => Some(Response::Released {}),
+            other => panic!("Unexpected request: {other:?}"),
+        });
+        assert_eq!(
+            exec_input_until(
+                &sock_direct,
+                &exact_script,
+                &["arg-1"],
+                false,
+                Some("raw-in"),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap(),
+            "ok"
+        );
+        srv_direct.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_direct.parent().unwrap());
+
+        // At 4097 bytes, fall back to SCRIPT_LAUNCHER with length-prefixed stdin framing.
+        let over_expected = over_script.clone();
+        let (sock_fallback, srv_fallback) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+            Request::Start { argv, stdin, .. } => {
+                assert_eq!(argv[2], SCRIPT_LAUNCHER);
+                let prefix = format!("{}\n", over_expected.len());
+                let rest = stdin.strip_prefix(prefix.as_bytes()).unwrap();
+                assert_eq!(
+                    rest.strip_prefix(over_expected.as_bytes()),
+                    Some(&b"raw-in"[..])
+                );
+                assert_eq!(run_launcher(&argv, &stdin), b"hack-local:arg-1:raw-in");
+                Some(Response::Exited { code: 0 })
+            }
+            Request::Output { .. } => Some(Response::Output {
+                start_offset: 0,
+                bytes: b"ok".to_vec(),
+                eof: true,
+                truncated: false,
+            }),
+            Request::Release { .. } => Some(Response::Released {}),
+            other => panic!("Unexpected request: {other:?}"),
+        });
+        assert_eq!(
+            exec_input_until(
+                &sock_fallback,
+                &over_script,
+                &["arg-1"],
+                false,
+                Some("raw-in"),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap(),
+            "ok"
+        );
+        srv_fallback.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_fallback.parent().unwrap());
     }
 
     #[test]

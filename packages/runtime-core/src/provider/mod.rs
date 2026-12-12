@@ -170,9 +170,8 @@ pub use source_transfer::{
 };
 pub mod vm_backend;
 pub use vm_backend::{
-    HackVmmBackend, SelectedVmBackend, SmolVmBackend, VmBackend, VmBackendIdentity, VmBackendKind,
-    VmCommandSpec, VmHealthStatus, VmLaunchRequest, VmLifecycleState, VmPreflightReport,
-    VmStopRequest,
+    HackVmmBackend, SelectedVmBackend, VmBackend, VmBackendIdentity, VmBackendKind, VmCommandSpec,
+    VmHealthStatus, VmLaunchRequest, VmLifecycleState, VmPreflightReport, VmStopRequest,
 };
 
 use crate::{Candidate, CandidateError};
@@ -194,14 +193,6 @@ pub struct Status {
 }
 
 pub fn probe(candidate: &Candidate) -> Result<Status, CandidateError> {
-    let prepared = candidate
-        .state_root
-        .join("providers/smolvm.json")
-        .try_exists()
-        .map_err(state::io)?;
-    if prepared {
-        artifact::verify(candidate)?;
-    }
     let engine_prepared = candidate
         .state_root
         .join("providers/docker.json")
@@ -210,6 +201,10 @@ pub fn probe(candidate: &Candidate) -> Result<Status, CandidateError> {
     if engine_prepared {
         artifact::verify_engine(candidate)?;
     }
+    let prepared = vm_backend::HackVmmBackend::resolve(candidate)
+        .and_then(|backend| backend.preflight())
+        .map(|report| report.ready)
+        .unwrap_or(false);
     let builder_prepared = artifact::builder_prepared(candidate)?;
     Ok(Status {
         checkpoint: "WU02-provider-preflight",
@@ -220,10 +215,6 @@ pub fn probe(candidate: &Candidate) -> Result<Status, CandidateError> {
         memory_admission: admission::probe(&candidate.checkout)?,
         runtime_effects: [],
     })
-}
-
-pub fn prepare(candidate: &Candidate, archive: &Path) -> Result<impl Serialize, CandidateError> {
-    artifact::prepare(candidate, archive)
 }
 
 pub fn prepare_engine(

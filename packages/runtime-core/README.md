@@ -560,7 +560,7 @@ the real-backend integration invokes its source with Bun.
 Private Rust implementation for the v5 candidate (local `_docs/docs/plans/v5/README.md`). The library owns
 candidate identity, bounded Compose review and enrollment, native source synchronization,
 immutable source-job admission, durable host fixture jobs, and the
-experimental Apple Silicon SmolVM lifecycle. The installed Hack, existing Docker contexts, and existing project runtimes are separate.
+experimental Apple Silicon `hack-vmm` lifecycle. The installed Hack, existing Docker contexts, and existing project runtimes are separate.
 
 For an explicit relocatable Apple Silicon bundle alongside the supported CLI, see
 [opt-in native candidate installation](../../docs/guides/native-candidate.md).
@@ -576,32 +576,14 @@ Build with `./scripts/build-hack-local.sh`, then run `./hack-local info` and
 pinned package preparation, ownership, resource admission, lifecycle commands, and manual tests.
 The default private build includes native HTTP graph probes (local `_docs/docs/plans/v5/native-http-probe-20260915.md`)
 and requires Zig 0.15.2 plus a host C compiler.
-[Provider pins](provider-pins.json) record the exact package inputs; the engine runs inside the VM.
-A weekly workflow (`.github/workflows/provider-pin-watch.yml`, `scripts/provider-pin-watch.ts`;
-weekly once it is on `main`, by dispatch before that) compares these pins with upstream releases
-and published security advisories. It keeps one issue, "Provider pins behind upstream" (label
-`provider-pin-watch`), listing each newer release, which watched SmolVM interfaces its notes
-mention (libkrun, vsock, virtiofs, balloon or reclaim, disks and templates, the `machine`
-subcommands, flags and `SMOLVM_*` variables the runtime passes; a test keeps that list and the
-runtime source in step), and every security advisory the three upstream repositories published
-whose vulnerable range contains a pinned version and whose fix the pin has not reached. The
-issue carries the `security` label exactly while such an advisory exists. Not covered: advisories
-for components SmolVM bundles (libkrun, libkrunfw, the guest kernel and rootfs packages) or
-published only in the global advisory database. It never changes a pin; bumps are qualified by
-hand. The workflow also checks every pinned download URL, including guest
-packages, with bounded unauthenticated HEAD requests and a comparison of a 200
-reply's `Content-Length` with `size_bytes`. A size disagreement must repeat on a
-one-byte GET from the original pinned URL, requesting cache revalidation under the
-same deadline, before it can reopen an issue. A valid single-byte 206 and Content-Range
-must confirm the same total; ignored or failed ranges stay transient. Only an initial
-HEAD returning 404 or 410 means the pinned file
-is no longer served and can reopen an issue closed as not planned. Timeouts,
-other HTTP errors (including 403, 429 and 5xx), and a missing `Content-Length`
-are transient failures: they are reported but never create or reopen
-an issue by themselves, and an open issue is not closed while availability is
-unknown. Size mismatches and refused redirects are reported as invalid pins.
-Availability alone never authorizes archive use or changes pins. Alpine package
-revisions may be retired upstream.
+[Provider pins](provider-pins.json) record the exact package inputs for the native runtime
+(`hack-vmm` provider archive backed by `libkrun`, `libkrunfw`, and `hack-vm-agent`, plus the
+guest Docker engine, Alpine network tools, Caddy, and BuildKit client); the engine runs inside
+the VM. The `hack-vmm` provider archive is built deterministically with
+[`scripts/build-vmm-provider-archive.ts`](../../scripts/build-vmm-provider-archive.ts) from
+[`provider-patches/hack-vmm.json`](provider-patches/hack-vmm.json); see
+[`provider-patches/README.md`](provider-patches/README.md). Pin updates are qualified by hand
+on Apple Silicon macOS before release.
 `runtime setup` (`provider/setup.rs`) installs the three provider artifacts and then
 the pinned host BuildKit client, the image builder. The provider, the engine and the
 guest network tools are prepared in a private staging home and published together
@@ -768,15 +750,15 @@ the native runs it interrupted (the owner lock probe) and reports them in
 provider lease before it refuses `provider_busy`. A cleanup bound to a run's receipt (its
 owner's or the recovery's) waits for a briefly held lease as the Compose owner's does.
 
-SmolVM seeds a machine's disks during its first start (`machine create` makes none) from expanded
-`*-template.ext4` files that it creates from the verified compressed templates and then reuses.
+The `hack-vmm` provider seeds a machine's disks during its first start from expanded
+`*-template.ext4` files created from verified compressed templates and reused across pools.
 Until a pool adopts its disk identities, those expanded files are verified against content
-digests derived from the pinned SmolVM archive: before create and before each start for any file
-SmolVM would reuse, and after the first start, before disk adoption, for the files it expanded and
-cloned. SmolVM expands and clones within one start, so a first-start expansion is verified only
+digests derived from the pinned provider archive: before create and before each start for any file
+the provider would reuse, and after the first start, before disk adoption, for the files it expanded and
+cloned. Because expansion and cloning happen within one start, a first-start expansion is verified only
 after the guest has booted from it. Size, owner and mode checks are not integrity; the content
 digest is. A mismatch refuses with `disk_template_untrusted` and changes no files. Before a start,
-removing the refused file lets SmolVM re-expand it from the verified compressed template. After a
+removing the refused file lets the provider re-expand it from the verified compressed template. After a
 start, the boot is stopped as a failed boot without adopting its disks. `runtime recover --json`
 then proves the provider stopped and idle, takes the VM lock, finds no process holding the
 disks (the disk-handle scan below), and renames the unadopted `storage.raw` and `overlay.raw`, plus any owned expanded template that
@@ -818,40 +800,34 @@ attempt has three seconds for its whole reply. A forward that never answers fail
 after about 9.2 s. The check does not identify which process answers on that
 socket; it checks that the path is this user's own socket in the pool's directory.
 
-Guest control readiness does not mean exposed bridge sockets have bound. The pinned
-[SmolVM 1.35.4 guest](https://github.com/smol-machines/smolvm/blob/v1.35.4/crates/smolvm-agent/src/main.rs#L664)
-starts [independent expose threads](https://github.com/smol-machines/smolvm/blob/v1.35.4/crates/smolvm-agent/src/publish_socket.rs#L57)
-before signalling ready, without joining them. The pinned
-[launcher removes old expose paths first](https://github.com/smol-machines/smolvm/blob/v1.35.4/src/agent/launcher.rs#L2070);
-freshness depends on that ordering, because private socket metadata alone does not identify
-its binder. A provider-pin upgrade must re-check that contract. Fresh boot waits up to 10 seconds
-plus 1 second per bridge slot for all declared bridge sockets, before disk adoption and the full
-boot audit. Each poll checks the retained provider identity before and after the socket
-observation.
+Guest control readiness does not mean exposed bridge sockets have bound: the guest agent
+starts expose listeners concurrently before signalling ready, while the `hack-vmm` launcher
+removes stale expose socket paths before binding fresh ones. Freshness depends on that
+ordering, because private socket metadata alone does not identify its binder. Fresh boot waits
+up to 10 seconds plus 1 second per bridge slot for all declared bridge sockets, before disk
+adoption and the full boot audit. Each poll checks the retained provider identity before and
+after the socket observation.
 
 The socket directory must be a directory owned by this user with no group or other access.
 It is opened without following a symlink and checked through that descriptor; otherwise the
 boot refuses with `bridge_socket_directory`. Missing nodes can converge.
 
-The pinned provider binds every exposed socket with the VM process's umask at that moment. Its
-file-sharing device clears the umask for the whole process early in each boot (`umask(0)` in
-libkrun's macOS passthrough `init`, in both 1.34.1 and 1.35.4), so on a busy host the sockets
-bound after that are world-accessible for the life of the VM (HACK-2375). A same-user,
-single-link socket with group or other bits therefore has those bits removed. The mode is
-set through the verified directory, which only this user can change. The entry is read again
-just before the change and must still be the same socket inode; the change never follows a
-symlink; and the socket is read back as that inode, still private. Only audits that hold the provider's mutation lease
-repair: fresh boot, a warm start and leased operations. Lease-free observation (status,
-log follow) changes nothing and refuses a world-accessible bridge socket as before. A process running as
-this same user that replaces the entry in the instant between that last read and the
-change is outside this check, as it is for the disk templates: such a process could
-equally rewrite the pool's disks. The guest agent and exposed engine sockets
-(`agent.sock`, `docker.sock`) get the same check and repair in those leased audits when present.
-So does every other socket the pinned SmolVM 1.35.4 binds in that directory, taken from its
-source (`bridge::OTHER_PROVIDER_SOCKETS`): `agent.ready`, `agent.logs`, `port-forward.sock`,
-`auto-ports.sock`, `control.sock` and `ports.sock`. Native never connects to these, so an entry
-of another type, user or link count there is left unchanged instead of refusing the boot. A
-provider-pin upgrade must re-derive that list. Each repair is recorded against the running
+The VM process binds exposed sockets with its active umask at that moment. Because `libkrun`'s
+macOS passthrough `init` clears the process umask (`umask(0)`) early in each boot, sockets
+bound after that can be created with group or other permission bits on a busy host (HACK-2375).
+A same-user, single-link socket with group or other bits therefore has those bits removed. The
+mode is set through the verified directory, which only this user can change. The entry is read
+again just before the change and must still be the same socket inode; the change never follows a
+symlink; and the socket is read back as that inode, still private. Only audits that hold the
+provider's mutation lease repair: fresh boot, a warm start and leased operations. Lease-free
+observation (status, log follow) changes nothing and refuses a world-accessible bridge socket
+as before. A process running as this same user that replaces the entry in the instant between
+that last read and the change is outside this check, as it is for the disk templates: such a
+process could equally rewrite the pool's disks. The guest agent and exposed engine sockets
+(`agent.sock`, `docker.sock`) get the same check and repair in those leased audits when present,
+as do any auxiliary sockets listed in `bridge::OTHER_PROVIDER_SOCKETS`. Native never connects
+to auxiliary sockets, so an entry of another type, user or link count there is left unchanged
+instead of refusing the boot. Each repair is recorded against the running
 provider process (`socket-repairs.json` beside the owner record), and `runtime up` and
 `runtime status` report it as `repaired_sockets: {count, names}`. The field is absent when
 nothing was repaired for the current provider. A repair is recorded as soon as it is made, also
@@ -895,12 +871,12 @@ stopped.
 Prepared bases are an opt-in way to format a **fresh** pool's disks. Without a request, startup is
 unchanged and fresh pools use the stock templates. A base is a pair of templates cloned from a
 sanitized seed machine's disks, published into an explicit, private store with a strict
-`hack.prepared-base/v1` receipt. The receipt pins the SmolVM archive, agent rootfs, engine,
+`hack.prepared-base/v1` receipt. The receipt pins the `hack-vmm` provider archive, agent rootfs, engine,
 network-tools identity and disk capacity, and records content digests and a sanitization record.
 Publication stages under a random name and renames the complete base into place without replacing
 anything. Activation binds a fresh pool only (no machine disks, no plain templates, no prior
 activation) to exactly matching pins. It records its intent first, then clones each template into
-the pool's provider home and verifies the clone's content before placing it. Because SmolVM formats
+the pool's provider home and verifies the clone's content before placing it. Because the VM provider formats
 disks during the first start, the activated templates are verified in place of the stock pins
 before and after that start, and removed only after disk adoption. Recovery rolls back only files
 this activation provably created, and only before the first start. Every pool operation requires
@@ -974,96 +950,43 @@ the bounded window rather than a complete lifetime log. Use the current candidat
 for migrated private state; older experimental candidates do not understand this
 history format. Stable v4 uses its separate state and is unaffected.
 
-## How a provider pin bump is qualified
+## How a `hack-vmm` provider update is built and qualified
 
-[`provider-pins.json`](provider-pins.json) pins SmolVM, the guest Docker engine and
-the BuildKit client by version, SHA-256 and exact `size_bytes`. The SmolVM pin is Hack's
-build of an upstream release (`smolvm.upstream`) with patched host libraries; how it is
-built, reproduced, published and upgraded in place is in
-[`provider-patches/README.md`](provider-patches/README.md). Bump about every four weeks, or sooner
-for a security fix, so each bump stays small enough to review against upstream notes.
+[`provider-pins.json`](provider-pins.json) pins the `hack-vmm` provider archive,
+the guest Docker engine, Alpine network tools, Caddy, and the BuildKit client by
+version, SHA-256, and exact `size_bytes`. Hack builds the `hack-vmm` provider archive
+(patched `libkrun`, `libkrunfw`, and the static `hack-vm-agent` binary, paired with
+`hack-image-store`) deterministically using
+[`scripts/build-vmm-provider-archive.ts`](../../scripts/build-vmm-provider-archive.ts)
+and the recipe in [`provider-patches/hack-vmm.json`](provider-patches/hack-vmm.json);
+see [`provider-patches/README.md`](provider-patches/README.md).
 
-1. Read every upstream release note since the current pin and record, for each
-   provider interface the runtime uses (`machine` subcommands and flags, `SMOLVM_*`
-   variables, the machine database and running configuration, the agent protocol,
-   templates, the guest rootfs release), whether it changed and what was done.
-2. Update each changed pin's SHA-256 and exact compressed `size_bytes` together;
-   measure the downloaded file rather than copying an HTTP header. Keep
-   `max_bytes` as a sanity ceiling. Update `artifact::{VERSION, ARCHIVE_SHA256}`, the expanded template
-   digests in `disk_template::PINNED` (decode the archive's `*.ext4.zst` with an
-   independent decoder and apply the `content_digest` definition), the network-tool
-   packages when the guest Alpine release moves, and the audit lists in
-   `config_audit.rs`. `KNOWN_RECORD_FIELDS` names every field of the pinned
-   `VmRecord`, and a machine record with any other field refuses. So a bump that adds
-   fields must classify each one: inert (`INERT_RECORD_FIELDS`, mirrored in the
-   qualification script), or a rule of its own (`docker_socket` must be `true`,
-   `restart` must keep the `never` policy, `disk_durability` must be `full`).
-   Guest commands search the guest's own directories before the engine share (see
-   "Where guest commands find their programs"), so also compare the top level of the new
-   engine tree with the search directories of the new guest root tree: a file whose
-   name both have refuses every boot (`guest_search_order`), and an engine release that
-   ships its own copy of a system tool (for example `iptables`) would be such a name.
-3. On an Apple Silicon Mac, run [`scripts/qualify-provider-pin.ts`](../../scripts/qualify-provider-pin.ts)
-   once with a bundle built from the current pin (baseline) and once with the bump,
-   each in its own empty private root. Supply `--provider-archive`,
-   `--engine-archive`, `--builder-archive` (the pinned host buildx file) and
-   `--network-tools` so all seven input files have their actual lengths checked
-   against the bundle's `size_bytes` before extraction or preparation. A correct
-   hash with a stale or missing length fails qualification. The builder file is
-   measured and SHA-256 checked here without installing it; a correct length with
-   a wrong builder hash fails before extraction. It checks the archive and signature, prepare,
-   a prepared base built and verified (its overlay inventory), a pool without internet,
-   template expansion and digests, exact disk identity, restart, down and up, network
-   modes, the dependency-socket relay, Rosetta and a web-plus-database project, then
-   prints the timing and idle-footprint measurements to compare. After the warm runs,
-   the full qualification adds a worker to the stopped web and database fixture,
-   then removes it. It checks service-name reachability from the worker, the same run
-   and database volume, independent SQL readback, and observed compute absence after
-   each stop. What `down --recover`
-   does after a lost foreground, and how the pool recovers from an unclean provider
-   stop, are recorded in `qualification.json` but not asserted: exit 0 does not show
-   that recovery works, so read those recorded outcomes. With `--keep-going`, a failed
-   step's pools are stopped and shown gone before the next step; if that cannot be
-   shown, the remaining steps are skipped.
-4. A home prepared under one pin refuses another pin (`provider_pin_changed`);
-   say so in the release notes, because users prepare a fresh candidate home. The one
-   exception is a Hack build of the same upstream release that changes only host-side
-   files: list the pin it replaces in `SMOLVM.upgrades_from` (`artifact::Predecessor`)
-   and setup upgrades such homes in place (`upgrade_available`).
-
-### What the qualification script does
-
-[`scripts/qualify-provider-pin.ts`](../../scripts/qualify-provider-pin.ts) qualifies a
-provider pin on an Apple Silicon Mac using an empty, private, canonical root.
-It previews without `--run`. Foreground startup waits for its own console-ready
-signal before a single `ps --json` confirmation, so qualification does not poll
-the provider lock during startup. A startup `provider_busy` failure stays a failed
-run and is labelled `KNOWN_PRODUCT_BUG provider_busy`, separately from pin failures,
-only when the terminal console error names `provider_busy` as its primary runtime
-code. Lock text in service output, error notes or a cause code cannot supply that
-label; other or unrecognized failures remain failed qualification steps.
-With `--keep-going`, recorded and thrown step failures both settle owned processes
-before advancing; unconfirmed cleanup skips later steps. Restart keeps the previous
-foreground tracked through replacement failure and its bounded exit wait.
-
-The mount-socket step verifies a 64 KiB transfer in each direction, then opens
-256 successive connections through one running relay and checks every
-download's digest. The step repeats the bidirectional transfer after restart.
-Look for the 256-connection check in the qualification evidence.
-
-`--caddy`, `--caddy-sha256` and `--https-port` together select native HTTPS. They also
-route the fixture's `web` service at `web.provider-qual.hack.local`. The web and
-database step then fetches that route with `curl`, resolved to loopback and trusting
-only the home's own Caddy root. Because the fixture is routed, every step runs with
-the HTTPS frontend, including startup, restart, recovery, the warm runs and the idle
-samples. So qualify the baseline pin and the new pin with the same HTTPS options.
-`qualification.json` records `https: true` or `false` next to the measurements.
-
-The full run checks the Development disk budget before the first boot, while
-the owned pool is running, and after a clean runtime stop. It records the
-observed free bytes and requires the corresponding 58 GiB, 16 GiB and 16 GiB
-floors. To qualify admission near those floors, run on a dedicated test
-filesystem with the relevant amount of free space.
+1. Review every change to `libkrun`, `libkrunfw`, `hack-vmm`, `hack-vm-agent`, the
+   guest rootfs, or the guest engine against the runtime's contracts (machine
+   configuration, vsock control protocol, disk templates, socket permissions, and
+   egress/network policies).
+2. Rebuild and verify the `hack-vmm` provider archive with
+   `scripts/build-vmm-provider-archive.ts`, then update each changed pin's SHA-256
+   and exact compressed `size_bytes` together in `provider-pins.json` and the
+   embedded pin constants in `packages/runtime-core`. Keep `max_bytes` as a sanity
+   ceiling. Update the expanded template digests in `disk_template::PINNED`, the
+   network-tool packages if the guest Alpine release moves, and the audit lists in
+   `config_audit.rs`. Guest commands search the guest's own directories before the
+   engine share, so confirm no top-level engine binary shadows a guest system tool
+   (`guest_search_order`).
+3. Qualify the updated bundle on an Apple Silicon Mac in a fresh, private root:
+   verify archive hashes and code signatures, `runtime setup` and `runtime probe
+   --profile development`, prepared-base build and read-only overlay verification,
+   offline pool startup, exact disk identity across stop/restart/down/up, network
+   modes, the dependency-socket relay (bidirectional transfer and repeated
+   connections across restart), Rosetta translation, HTTPS routing through Caddy,
+   a web-plus-database project with SQL readback, and unclean-provider crash
+   recovery. Compare timing and idle-footprint measurements against the baseline.
+4. A home prepared under an incompatible pin refuses with `provider_pin_changed`;
+   document that in release notes so users prepare a fresh candidate home. When a
+   host-only library update keeps guest inputs identical and lists the prior pin as
+   an in-place predecessor (`artifact::Predecessor`), `runtime setup` upgrades
+   existing homes in place (`upgrade_available`).
 
 ## Provider owner receipt compatibility
 
@@ -1723,14 +1646,14 @@ Low-level omission preserves legacy isolated creation and existing intent; norma
 native development selects `--internet` explicitly. The opt-in host mode accepts
 at most 32 canonical DNS name inputs;
 existing pools preserve their intent on omission and refuse a changed configured
-host set. The pinned SmolVM virtio-net provider resolves names during creation.
+host set. The `hack-vmm` virtio-net provider resolves names during creation.
 The candidate validates and pins that initial public-address configuration before
 boot, then audits its retained configuration. That audit is **not** a static runtime
-allowlist: Smol also permits DNS descendants of each configured name and learns
+allowlist: the provider also permits DNS descendants of each configured name and learns
 addresses from permitted DNS answers for a bounded TTL (60–3600 seconds).
 
-Every candidate provider invocation for this mode explicitly sets
-`SMOLVM_EGRESS_FLOOR=strict` in its clean environment. The provider's strict floor
+Every candidate provider invocation for this mode enforces the strict egress floor
+in its clean environment. The provider's strict floor
 blocks private, gateway, loopback and metadata destinations even when learned from
 DNS; the weaker local default is not used. This launch policy does not retroactively
 change an already-running provider. Source review and configuration checks require
@@ -1862,29 +1785,28 @@ and must be included in capacity and performance comparisons.
 
 ### Automatic disk trim limitation
 
-Candidate provider launches explicitly set `SMOLVM_DISK_TRIM=0`, including
-restart and recovery; ambient values cannot enable automatic guest trim. Pinned
-Smol accepts `0` as disabled and forwards it to its guest agent. Its imago discard
-path can truncate backing files, conflicting with the candidate's exact retained
-disk-size identity. Explicit image reclaim can request a single discard of guest
-storage under its verified operation lease after freeing at least 256 MiB.
-Periodic trim remains disabled. This does not relax disk identity checks or repair
-previously shortened files, and does not change the separate memory-reclamation
-policy. Already running providers require an owned stop/start to receive the setting.
+Candidate `hack-vmm` launches keep automatic periodic guest disk trim disabled,
+including across restart and recovery; ambient environment values cannot enable it.
+Automatic discard paths can truncate backing files and conflict with the candidate's
+exact retained disk-size identity. Explicit image reclaim can request a single
+discard of guest storage under its verified operation lease after freeing at least
+256 MiB. Periodic trim remains disabled. This does not relax disk identity checks
+or repair previously shortened files, and does not change the separate
+memory-reclamation policy.
 
 ### Memory reclamation
 
-Every launch also sets `SMOLVM_BALLOON_RECLAIM=1` and `SMOLVM_IDLE_RECLAIM` from the
-pool's recorded reclamation policy: by default `state::IDLE_RECLAIM_MINUTES` (2),
-the minutes of provider CPU idleness before SmolVM pulses the balloon to hand an
-idle guest's page cache back to the host. The value is explicit so a provider pin
-bump cannot change it silently; 2 matches the SmolVM default since 1.34.1. A
-disabled policy passes `0`. The guest agent's own page-cache trim
-(`SMOLVM_MEMORY_TRIM`, new in 1.34.1) is a deliberate exception: it is left at the
-provider default (one quiet minute) because it has not been measured on this runtime
-yet, and pinning an unmeasured value could do worse than upstream's. The provider pin
-qualification script measures idle footprint at 0, 3 and 10 minutes; pin it
-explicitly once those numbers are recorded.
+Managed pools set `SMOLVM_IDLE_RECLAIM=0` even for old receipts with an idle
+threshold. The VMM also refuses to start its CPU-idle monitor on machines labeled
+`hack-local.owner`. Quiet CPU does not prove the absence of a live run, session,
+or pending start. The provider's post-down memory-return worker checks those
+conditions under its lease and honors start cancellation.
+
+Only standalone, unlabeled `hack-vmm` machines can opt in to the unleased monitor.
+It is off by default. `SMOLVM_IDLE_RECLAIM` is measured in whole minutes (`2` is
+120 seconds); `HACK_VMM_IDLE_RECLAIM_SECS` overrides it in seconds. A zero
+threshold or `SMOLVM_BALLOON_RECLAIM=0` disables the monitor. It can drop caches
+and compact memory during quiet workloads, so use it only in isolated experiments.
 
 A fresh boot also starts one best-effort job in the guest
 ([`guest-memory-return.sh`](src/provider/guest-memory-return.sh)), in the agent's
@@ -1959,7 +1881,7 @@ baseline, and the launch waits for it. It reads them once more in the background
 boot, and nothing after that. If the read before the guest starts takes longer than the
 provider allows a boot to show no progress (30 seconds), the provider ends the start.
 
-Measured on the pinned provider alone (SmolVM 1.35.4, one host directory mounted, nothing
+Measured on Apple Silicon with one host directory mounted, nothing
 running in the guest, host load 7 to 29). "Cold" means another 300,000-entry tree was read just
 before, so the host's file cache did not hold the mounted one; "warm" is the next boot.
 
@@ -1980,7 +1902,7 @@ per entry than the copied dependency tree of the same size. The host keeps about
 entries cached (`kern.maxvnodes`), so a larger tree is never warm.
 
 A boot whose shared project directories hold more than `hot_reload::ENTRY_LIMIT` (100,000)
-entries in total therefore starts the provider with `SMOL_NO_HOT_RELOAD` set. At that size the
+entries in total therefore starts `hack-vmm` with host-to-guest hot reload disabled. At that size the
 scan took 3 to 5 seconds cold for dependency trees and about 9 seconds for the slowest tree
 measured, which leaves a margin of three to the provider's limit. Below the limit a pool boot
 waits for the scan and hot reload works; above it the boot does not wait and hot reload is off.
@@ -2260,7 +2182,7 @@ be sampled on the fresh-pool budget and could be refused on a busy host; it is n
 like any running pool.
 
 Provider trees are proven by content once per boot. A successful boot records a witness
-(`run/smolvm/provider-trees.json`) bound to its provider process: for the SmolVM tree, the
+(`run/smolvm/provider-trees.json`) bound to its provider process: for the `hack-vmm` provider tree, the
 engine tree and the guest rootfs copy, a metadata digest taken around the content proof and
 the content digest it was proven against. Later commands of that running pool, including
 retained preflight, accept a tree whose metadata digest and content anchor are unchanged
@@ -2276,7 +2198,7 @@ Two limits on when the witness is used (decided for HACK-2092; the owner can rev
   at each tree root, with device checks in the metadata walk. Any device change within a
   tree disables the witness, including a mount of another APFS volume. APFS keeps nanosecond
   ctime that user space cannot set back, and stores through a shared mapping update it
-  (both observed on Apple Silicon with SmolVM 1.34.1). On any other filesystem, or when the
+  (both observed on Apple Silicon). On any other filesystem, or when the
   type cannot be read, every start proves the trees by content and no witness is written.
 - **Bound to the runtime build.** The witness names the build that recorded it: the runtime
   version plus a hash of source, compiler identity and build options embedded at compile
@@ -2421,7 +2343,7 @@ was killed. Output remains caller-owned and may contain secrets.
 
 Normal native development uses `runtime up --profile development --internet --json`:
 unrestricted public outbound internet/NAT, without hostname allowlisting. The
-pinned provider still receives `SMOLVM_EGRESS_FLOOR=strict`, preserving its
+`hack-vmm` provider still enforces its strict egress floor, preserving its
 private/loopback/metadata boundary. This is not restricted package egress, TLS
 verification, or application authorization. It adds no inbound ports, host gateway
 alias or cross-VM network. Internal Docker networks remain internal.

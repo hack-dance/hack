@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import type { Stats } from "node:fs";
 import { constants } from "node:fs";
 import {
   lstat,
@@ -242,10 +243,32 @@ async function scopeDirectory(scope: NativeProjectRunScope, create: boolean) {
   }
   return { root, hash };
 }
+const MAX_READ_RECORD_ATTEMPTS = 3;
+
+export type NativeFinalizationReadTestHooks = {
+  readonly afterOpen?: (path: string, attempt: number) => Promise<void> | void;
+  readonly beforeLstat?: (
+    path: string,
+    attempt: number
+  ) => Promise<void> | void;
+};
+
+function isPrivateRegularFileStat(stat: Stats, allowUnlinked = false): boolean {
+  return (
+    !stat.isSymbolicLink() &&
+    stat.isFile() &&
+    (stat.nlink === 1 || (allowUnlinked && stat.nlink === 0)) &&
+    stat.uid === process.getuid?.() &&
+    (stat.mode & 0o077) === 0 &&
+    stat.size <= 4096
+  );
+}
+
 async function read(
-  path: string
+  path: string,
+  hooks?: NativeFinalizationReadTestHooks
 ): Promise<NativeProjectFinalizationToken | null> {
-  const value = await readRecord(path);
+  const value = await readRecord(path, hooks);
   if (value === null) {
     return null;
   }
@@ -254,50 +277,105 @@ async function read(
   }
   return value;
 }
-/** One private, singly linked, bounded JSON record; absence is null. */
-async function readRecord(path: string): Promise<unknown> {
-  let file: Awaited<ReturnType<typeof open>>;
+const RECORD_REPLACED = Symbol("record-replaced");
+
+function isAtomicReplacement(stat: Stats, named: Stats): boolean {
+  return (
+    isPrivateRegularFileStat(named) &&
+    (named.dev !== stat.dev || named.ino !== stat.ino)
+  );
+}
+
+async function lstatOrRefuse(path: string): Promise<Stats> {
   try {
-    file = await open(
-      path,
-      constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW
-    );
-  } catch (error) {
-    if (isRecord(error) && error.code === "ENOENT") {
-      return null;
+    return await lstat(path);
+  } catch {
+    throw refused();
+  }
+}
+
+async function readOpenedRecord(
+  file: Awaited<ReturnType<typeof open>>,
+  path: string,
+  attempt: number,
+  hooks?: NativeFinalizationReadTestHooks
+): Promise<unknown> {
+  await hooks?.afterOpen?.(path, attempt);
+  const stat = await file.stat();
+  if (!isPrivateRegularFileStat(stat, true)) {
+    throw refused();
+  }
+  if (stat.nlink === 0) {
+    await hooks?.beforeLstat?.(path, attempt);
+    const named = await lstatOrRefuse(path);
+    if (isAtomicReplacement(stat, named)) {
+      return RECORD_REPLACED;
     }
     throw refused();
   }
-  try {
-    const stat = await file.stat();
-    if (
-      !stat.isFile() ||
-      stat.nlink !== 1 ||
-      stat.uid !== process.getuid?.() ||
-      (stat.mode & 0o077) !== 0 ||
-      stat.size > 4096
-    ) {
-      throw refused();
-    }
-    const bytes = Buffer.alloc(4097);
-    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-    const after = await file.stat();
-    const named = await lstat(path);
-    if (
-      bytesRead !== stat.size ||
-      after.size !== stat.size ||
-      after.mtimeMs !== stat.mtimeMs ||
-      after.ctimeMs !== stat.ctimeMs ||
-      named.dev !== stat.dev ||
-      named.ino !== stat.ino ||
-      named.isSymbolicLink()
-    ) {
-      throw refused();
-    }
-    return JSON.parse(bytes.subarray(0, bytesRead).toString("utf8"));
-  } finally {
-    await file.close();
+  const bytes = Buffer.alloc(4097);
+  const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+  await hooks?.beforeLstat?.(path, attempt);
+  const after = await file.stat();
+  const named = await lstatOrRefuse(path);
+  if (
+    bytesRead !== stat.size ||
+    after.size !== stat.size ||
+    after.mtimeMs !== stat.mtimeMs ||
+    named.isSymbolicLink()
+  ) {
+    throw refused();
   }
+  if (named.dev !== stat.dev || named.ino !== stat.ino) {
+    // Atomic rename unlinks the old inode (nlink 1 -> 0, updating ctime)
+    // and installs a new private regular file at `path`.
+    if (after.nlink === 0 && isPrivateRegularFileStat(named)) {
+      return RECORD_REPLACED;
+    }
+    throw refused();
+  }
+  if (after.ctimeMs !== stat.ctimeMs || after.nlink !== 1) {
+    throw refused();
+  }
+  return JSON.parse(bytes.subarray(0, bytesRead).toString("utf8"));
+}
+
+/**
+ * One private, singly linked, bounded JSON record; absence is null.
+ *
+ * Retries a bounded number of times ONLY when `write()` atomically replaced
+ * `path` with a different private regular file (`rename(tmp, path)`) between
+ * `open` and `lstat` (HACK-3542). Symlinks, hardlinks, unsafe ownership/mode,
+ * oversized files, in-place mutation, or repeated concurrent replacement fail
+ * closed immediately.
+ */
+async function readRecord(
+  path: string,
+  hooks?: NativeFinalizationReadTestHooks
+): Promise<unknown> {
+  for (let attempt = 0; attempt < MAX_READ_RECORD_ATTEMPTS; attempt++) {
+    let file: Awaited<ReturnType<typeof open>>;
+    try {
+      file = await open(
+        path,
+        constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW
+      );
+    } catch (error) {
+      if (isRecord(error) && error.code === "ENOENT") {
+        return null;
+      }
+      throw refused();
+    }
+    try {
+      const result = await readOpenedRecord(file, path, attempt, hooks);
+      if (result !== RECORD_REPLACED) {
+        return result;
+      }
+    } finally {
+      await file.close();
+    }
+  }
+  throw refused();
 }
 async function write(root: string, name: string, token: unknown) {
   const temporary = join(root, `${randomBytes(16).toString("hex")}.tmp`);
@@ -626,9 +704,10 @@ export async function orphanNativeProjectLifetime(
 export async function captureNativeProjectFinalization(opts: {
   readonly scope: NativeProjectRunScope;
   readonly run: NativeProjectRun;
+  readonly readHooks?: NativeFinalizationReadTestHooks;
 }): Promise<NativeProjectFinalizationToken> {
   const { root, hash } = await selected(opts.scope, opts.run, false);
-  const active = await read(join(root, "active.json"));
+  const active = await read(join(root, "active.json"), opts.readHooks);
   if (!(active && matches(active, hash, opts.run))) {
     throw refused();
   }
@@ -645,6 +724,7 @@ export async function waitNativeProjectFinalization(opts: {
   /** Abandons this read-only wait; it changes no finalization state. */
   readonly signal?: AbortSignal;
   readonly isGone?: typeof nativeFrontendGone;
+  readonly readHooks?: NativeFinalizationReadTestHooks;
 }): Promise<void> {
   const timeout = opts.timeoutMs ?? 150_000;
   if (
@@ -661,12 +741,12 @@ export async function waitNativeProjectFinalization(opts: {
   }
   const end = performance.now() + timeout;
   const acknowledged = async () => {
-    const active = await read(join(root, "active.json"));
+    const active = await read(join(root, "active.json"), opts.readHooks);
     if (!(active && same(active, opts.token))) {
       throw refused();
     }
-    const completed = await read(join(root, "completed.json"));
-    const recovered = await read(join(root, "recovered.json"));
+    const completed = await read(join(root, "completed.json"), opts.readHooks);
+    const recovered = await read(join(root, "recovered.json"), opts.readHooks);
     if (
       (completed && same(completed, opts.token)) ||
       (recovered && same(recovered, opts.token))

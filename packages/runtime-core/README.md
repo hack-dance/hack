@@ -1810,26 +1810,56 @@ memory-reclamation policy.
 Managed pools set `SMOLVM_IDLE_RECLAIM=0` even for old receipts with an idle
 threshold. The VMM also refuses to start its CPU-idle monitor on machines labeled
 `hack-local.owner`. Quiet CPU does not prove the absence of a live run, session,
-or pending start. The provider's post-down memory-return worker checks those
-conditions under its lease and honors start cancellation.
+or pending start. All managed-pool guest memory release stays behind the
+provider's lease-fenced `memory_return` coordinator (`operation.lock` + durable
+boot-bound `memory-return.json` dispatch fence) and uses the zero-fork
+`CAP_MEMORY` `Request::MemoryReclaim` RPC (falling back to the verified shell
+script only when an older guest agent lacks `CAP_MEMORY`).
+
+Managed pools run two bounded lease-fenced release paths by default, plus one
+opt-in experiment:
+
+- **Post-down idle reclaim (default ON)**: when a cleanup connection transitions
+  the pool from live runs to idle, `memory_return` schedules a 15-second
+  debounced `drop_caches=3` + `compact=1` release, cancelled by any new work
+  admission (`StartHold` / `OwnedGuest::connect_mode(..., true)`).
+- **Quiescent cold-phase release (default ON)**: immediately after a cold image
+  import (`image_load.rs` / `image_ensure.rs`) or an uncached BuildKit build
+  (`image_build.rs`) drops its image/build fence, `reclaim_after_cold_phase_if_idle`
+  takes a non-blocking `operation.lock`, verifies zero live runs, zero pending
+  recoveries, zero open exec sessions, and zero active builds, persists a
+  durable `phase = "dispatched"` fence, and releases cold import/build pages
+  (`drop_caches=3` + `compact=1`). Warm cache hits skip this path completely.
+- **Opt-in single-project post-start experiment (`HACK_NATIVE_POST_START_RECLAIM=1`,
+  default OFF)**: when a work-admitting `OwnedGuest` transitions a pool from
+  zero live runs to exactly one `ready-observed` run, `OwnedGuest::drop`
+  schedules a strictly one-shot 20-second delayed release bound to that run ID
+  and VM boot. At dispatch time it re-checks `pool_users::sole_ready_run`, zero
+  active builds, and read-only verified `MemoryStats` requiring zero guest
+  memory PSI (`psi_some_avg10_x100 == 0` and `psi_full_avg10_x100 == 0`) and at
+  least 128 MiB of reclaimable page cache (`cached + buffers`), then releases
+  clean unmapped page cache only (`drop_caches=1` + `compact=1`) while keeping
+  dentry/inode slab caches, mapped binaries, and anonymous memory intact.
 
 Only standalone, unlabeled `hack-vmm` machines can opt in to the unleased monitor.
 It is off by default. `SMOLVM_IDLE_RECLAIM` is measured in whole minutes (`2` is
 120 seconds); `HACK_VMM_IDLE_RECLAIM_SECS` overrides it in seconds. A zero
-threshold or `SMOLVM_BALLOON_RECLAIM=0` disables the monitor. It can drop caches
-and compact memory during quiet workloads, so use it only in isolated experiments.
+threshold or `SMOLVM_BALLOON_RECLAIM=0` disables the monitor. Even on standalone
+unlabeled VMs, the monitor skips reclaim when guest `/proc/pressure/memory`
+reports non-zero memory pressure. It can still drop caches and compact memory
+during quiet workloads, so use it only in isolated experiments.
 
 A fresh boot also starts one best-effort job in the guest
 ([`guest-memory-return.sh`](src/provider/guest-memory-return.sh)), in the agent's
 background mode, after the engine answers and before the pool is recorded as running. It
 does two things. It sets the guest kernel's free page reporting to 16 KiB blocks (order
 2) instead of the default 2 MiB, so freed memory in smaller pieces is handed back to the
-host. And it compacts guest memory after the guest has been quiet for seven 10-second
-windows in a row (70 s, each under 15% of one CPU busy), giving up on a busy cycle after
-10 minutes, then sleeps in 60-second idle-watch intervals and re-arms compaction after
-later activity settles back into quiet windows. The 70 s wait is longer than both the
-provider agent's own page-cache trim (one quiet minute) and the 15-second post-down
-cache-drop debounce, so compaction comes after them.
+host. And it compacts guest memory (without dropping caches) after the guest has been
+quiet for three 10-second windows in a row (30 s, each under 15% of one CPU busy), giving
+up on a busy cycle after 10 minutes, then sleeps in 60-second idle-watch intervals and
+re-arms compaction after later activity settles back into quiet windows. The 30 s wait
+still clears both the 15-second post-down cache-drop debounce and the 20-second opt-in
+post-start settle window, so compaction follows them promptly.
 Neither setting returns memory alone on this runtime; together they do. Boot does
 not wait for the job and ignores its result: a guest kernel without either setting, a
 refused write or a guest that never goes quiet is recorded and nothing fails. It runs at
@@ -1837,7 +1867,7 @@ most once per boot (a marker under `/run/hack-local`), checks the pool's owner t
 boot ID before it does anything, and writes nothing under `/storage`. The warm start of a
 pool that is already running does not boot and does not start it. To see what it did,
 read `/run/hack-local/memory-return.status` in the guest: one line such as
-`memory-return-v1 order=2 compaction=done windows=9`.
+`memory-return-v1 order=2 compaction=done windows=5`.
 
 ### Guest memory peak (a record only)
 

@@ -2811,3 +2811,35 @@ source mapping, controls, regressions, bounds, and omissions.
 the pre-create recovery guards, missing provider binaries, incomplete machine
 directories and the row-delete/owner-save crash window to portable regressions.
 The finite model explores 8,164 states with six safety controls and two positive-path reachability probes.
+
+## Bounded cold-phase and opt-in post-start guest memory return
+
+`native-memory-reclaim/MemoryReclaim.tla` bounds the lease-fenced guest memory
+return protocol in `packages/runtime-core/src/provider/lifecycle/memory_return.rs`,
+`pool_users.rs`, `lifecycle.rs`, `image_load.rs`, `image_ensure.rs`,
+`image_build.rs`, and `agent_v2.rs`. Default-ON cold-phase release runs only
+after a cold image upload or uncached build releases its fence while the pool is
+strictly idle (zero live runs, zero open exec sessions, zero active builds) and
+persists a durable boot-bound `dispatched` fence before `drop_caches=3` +
+`compact=1`. The opt-in post-start experiment (`HACK_NATIVE_POST_START_RECLAIM=1`,
+default OFF) schedules one delayed clean page-cache release (`drop_caches=1` +
+`compact=1`) on a `0 -> 1` live-run transition and re-checks `sole_ready_run`,
+no active builds, and zero guest memory PSI before dispatch. Same-boot work
+admission refuses with `memory_return_uncertain` while `dispatched` remains
+unsettled; ending the VM boot clears the fence.
+
+![Bounded cold-phase and opt-in post-start memory return state chart](../../../docs/diagrams/native-memory-reclaim.png)
+[SVG](../../../docs/diagrams/native-memory-reclaim.svg) ·
+[Source](../../../docs/diagrams/native-memory-reclaim.mmd)
+
+The positive configuration explores 1,036 states and checks `TypeOK`,
+`NoCrossProjectReclaim`, `ColdPhaseRequiresIdle`,
+`PostStartRespectsHeadroomAndState`, `DispatchedFenceBlocksSameBoot`, and
+`PostStartAtMostOnce`. Five negative controls (`negative`,
+`poststart-cross-project`, `poststart-over-pressure`, `no-dispatch-fence`,
+`poststart-repeats`) each break one guard, and three reachability controls
+(`reach-cold-reclaim`, `reach-poststart-reclaim`, `reach-uncertain-recovery`)
+witness clean cold-phase reclaim, clean opt-in post-start reclaim, and uncertain
+fence recovery across pool restart.
+[native-memory-reclaim/COVERAGE.md](native-memory-reclaim/COVERAGE.md) has the
+source mapping, controls, regressions, bounds, and omissions.

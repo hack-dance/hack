@@ -881,6 +881,14 @@ pub(super) struct CachedArchive<'a> {
     pub prevalidated: Option<Validated>,
 }
 
+pub(super) struct CachedImportOutcome {
+    pub receipt: ImageReceipt,
+    /// True when the archive was actually uploaded into the guest engine during this call
+    /// (rather than satisfied by an already-loaded image).
+    pub uploaded: bool,
+}
+
+#[allow(dead_code)]
 pub(super) fn load_cached(
     candidate: &Candidate,
     archive: &CachedArchive<'_>,
@@ -888,13 +896,30 @@ pub(super) fn load_cached(
     (observer, existing_engine): (&Observer<'_>, Option<&Engine<'_>>),
     resolved_config: impl FnOnce() -> Result<String, CandidateError>,
 ) -> Result<ImageReceipt, CandidateError> {
+    load_cached_reporting_upload(
+        candidate,
+        archive,
+        policy,
+        (observer, existing_engine),
+        resolved_config,
+    )
+    .map(|outcome| outcome.receipt)
+}
+
+pub(super) fn load_cached_reporting_upload(
+    candidate: &Candidate,
+    archive: &CachedArchive<'_>,
+    policy: &ImagePolicy,
+    (observer, existing_engine): (&Observer<'_>, Option<&Engine<'_>>),
+    resolved_config: impl FnOnce() -> Result<String, CandidateError>,
+) -> Result<CachedImportOutcome, CandidateError> {
     let guest = observer.guest();
     let identity = ImageGuest {
         incarnation: guest.incarnation(),
         boot: guest.boot_id()?,
         emulated: guest.amd64_emulation(),
     };
-    load_cached_with(
+    load_cached_with_upload(
         candidate,
         archive,
         policy,
@@ -903,7 +928,14 @@ pub(super) fn load_cached(
         resolved_config,
         |file| {
             if let Some(engine) = existing_engine {
-                return import(candidate, archive, Some(archive.pin), policy, file, engine);
+                return import_reporting_upload(
+                    candidate,
+                    archive,
+                    Some(archive.pin),
+                    policy,
+                    file,
+                    engine,
+                );
             }
             let engine = measure(Step::ImageImportConnect, None, |_| {
                 connect_for_import(
@@ -911,11 +943,12 @@ pub(super) fn load_cached(
                     policy.image_wait(IMPORT_LEASE_WAIT)?.min(IMPORT_LEASE_WAIT),
                 )
             })?;
-            import(candidate, archive, Some(archive.pin), policy, file, &engine)
+            import_reporting_upload(candidate, archive, Some(archive.pin), policy, file, &engine)
         },
     )
 }
 
+#[cfg(test)]
 fn load_cached_with(
     candidate: &Candidate,
     archive: &CachedArchive<'_>,
@@ -925,6 +958,32 @@ fn load_cached_with(
     resolved_config: impl FnOnce() -> Result<String, CandidateError>,
     load: impl FnOnce(OpenedArchive) -> Result<ImageReceipt, CandidateError>,
 ) -> Result<ImageReceipt, CandidateError> {
+    load_cached_with_upload(
+        candidate,
+        archive,
+        policy,
+        guest,
+        read_image,
+        resolved_config,
+        |file| {
+            load(file).map(|receipt| CachedImportOutcome {
+                receipt,
+                uploaded: false,
+            })
+        },
+    )
+    .map(|outcome| outcome.receipt)
+}
+
+fn load_cached_with_upload(
+    candidate: &Candidate,
+    archive: &CachedArchive<'_>,
+    policy: &ImagePolicy,
+    guest: &ImageGuest<'_>,
+    read_image: impl FnOnce() -> Result<Value, CandidateError>,
+    resolved_config: impl FnOnce() -> Result<String, CandidateError>,
+    load: impl FnOnce(OpenedArchive) -> Result<CachedImportOutcome, CandidateError>,
+) -> Result<CachedImportOutcome, CandidateError> {
     check_hashes(archive.sha, archive.image)?;
     if archive.bytes > policy.archive_limit {
         return Err(error(
@@ -955,7 +1014,10 @@ fn load_cached_with(
     let verified = bound || archive.recorded_config == Some(archive.image);
     if verified && inspect(archive.image, archive.platform, read_image)? {
         requested.phase = "content-id-verified".into();
-        return Ok(requested);
+        return Ok(CachedImportOutcome {
+            receipt: requested,
+            uploaded: false,
+        });
     }
     if archive.require_present {
         return Err(CandidateError::new(
@@ -1107,7 +1169,12 @@ fn load_waiting(
         platform,
         prevalidated: None,
     };
-    import(candidate, &archive, None, policy, file, &engine)
+    let outcome = import_reporting_upload(candidate, &archive, None, policy, file, &engine)?;
+    drop(engine);
+    if outcome.uploaded {
+        let _ = super::lifecycle::reclaim_after_cold_phase_if_idle(candidate);
+    }
+    Ok(outcome.receipt)
 }
 
 fn check_hashes(expected_sha: &str, image: &str) -> Result<(), CandidateError> {
@@ -1204,14 +1271,27 @@ fn upload_verified(
     Ok(())
 }
 
+#[cfg(test)]
 fn import(
+    candidate: &Candidate,
+    archive: &CachedArchive<'_>,
+    source_pin: Option<&str>,
+    policy: &ImagePolicy,
+    opened: OpenedArchive,
+    engine: &impl ImportTarget,
+) -> Result<ImageReceipt, CandidateError> {
+    import_reporting_upload(candidate, archive, source_pin, policy, opened, engine)
+        .map(|outcome| outcome.receipt)
+}
+
+fn import_reporting_upload(
     candidate: &Candidate,
     archive: &CachedArchive<'_>,
     source_pin: Option<&str>,
     policy: &ImagePolicy,
     mut opened: OpenedArchive,
     engine: &impl ImportTarget,
-) -> Result<ImageReceipt, CandidateError> {
+) -> Result<CachedImportOutcome, CandidateError> {
     let guest = engine.identity();
     let platform = archive.platform;
     check_emulation(platform, &guest)?;
@@ -1238,11 +1318,17 @@ fn import(
                 if old.provider_boot_id == receipt.provider_boot_id
                     && old.source_pin == receipt.source_pin
                 {
-                    return Ok(old);
+                    return Ok(CachedImportOutcome {
+                        receipt: old,
+                        uploaded: false,
+                    });
                 }
                 receipt.phase = "content-id-verified".into();
                 state::write(&path, &receipt)?;
-                return Ok(receipt);
+                return Ok(CachedImportOutcome {
+                    receipt,
+                    uploaded: false,
+                });
             }
         }
         if old.phase == "loading" && old.provider_boot_id == receipt.provider_boot_id && !present()?
@@ -1268,6 +1354,7 @@ fn import(
             opened.length,
         )
     }) {
+        let mut uploaded = false;
         if present()? {
             if !opened.hashed {
                 check_digest(&mut opened, expected_sha, policy)?;
@@ -1282,10 +1369,11 @@ fn import(
                 engine,
                 present,
             )?;
+            uploaded = true;
         }
         receipt.phase = "content-id-verified".into();
         state::write(&path, &receipt)?;
-        return Ok(receipt);
+        return Ok(CachedImportOutcome { receipt, uploaded });
     }
     // Validate exactly the bytes that hash to the expected value, then stream the same file;
     // the upload releases only re-read blocks that match the validated ones, and its final
@@ -1311,6 +1399,7 @@ fn import(
     if validated.length != file_length {
         return Err(error("Image archive size changed during verification."));
     }
+    let mut uploaded = false;
     if !present()? {
         upload_verified(
             &mut file,
@@ -1321,10 +1410,11 @@ fn import(
             engine,
             present,
         )?;
+        uploaded = true;
     }
     receipt.phase = "content-id-verified".into();
     state::write(&path, &receipt)?;
-    Ok(receipt)
+    Ok(CachedImportOutcome { receipt, uploaded })
 }
 
 #[cfg(test)]

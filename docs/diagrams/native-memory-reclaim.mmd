@@ -1,0 +1,61 @@
+---
+title: MemoryReclaim · bounded cold-phase and opt-in post-start guest memory return
+---
+stateDiagram-v2
+    direction TB
+    classDef ok stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+
+    state "pool running · idle" as idle
+    state "cold-phase dispatched" as cold_disp
+    state "sole ready · post-start scheduled" as ps_sched
+    state "post-start dispatched" as ps_disp
+    state "settled · active or idle" as settled
+    state "same-boot uncertain fence" as uncertain
+    state "pool stopped · boot ended" as stopped
+
+    [*] --> idle : boot = 1
+    idle --> cold_disp : ColdPhaseDispatch [IdlePool, ~SameBootDispatched]
+    cold_disp --> settled : ReclaimGuestFinish + ReclaimAck
+    cold_disp --> uncertain : timeout / disconnect [inFlight -> FALSE, fence = dispatched]
+    idle --> ps_sched : StartA [opt-in, 0->1 sole ready]
+    ps_sched --> ps_disp : PostStartDispatch [SoleReadyA, ~guestPsiHigh, postCount = 0]
+    ps_sched --> settled : PostStartCancelSkipped [~SoleReadyA \/ guestPsiHigh]
+    ps_sched --> settled : StopA / StartB [cancel_scheduled]
+    ps_disp --> settled : ReclaimGuestFinish + ReclaimAck [one-shot]
+    ps_disp --> uncertain : timeout / disconnect [inFlight -> FALSE, fence = dispatched]
+    uncertain --> stopped : PoolStop [clear_after_boot_ended]
+    stopped --> idle : PoolRestart [boot = 2]
+
+    note right of cold_disp
+        Default ON after image import or build.
+        Requires 0 live runs, 0 exec sessions,
+        0 active builds; durable dispatched
+        fence before drop_caches=3 + compact=1.
+        INV ColdPhaseRequiresIdle,
+        NoCrossProjectReclaim.
+    end note
+    note right of ps_sched
+        Opt-in experiment only
+        (HACK_NATIVE_POST_START_RECLAIM=1).
+        20s delay, 128 MiB cache floor,
+        drop_caches=1 + compact=1.
+        INV PostStartRespectsHeadroomAndState,
+        PostStartAtMostOnce.
+    end note
+    note left of uncertain
+        Same-boot work admission refuses
+        with memory_return_uncertain.
+        Cleanup connections stay allowed;
+        ending the VM boot clears fence.
+        INV DispatchedFenceBlocksSameBoot.
+    end note
+
+    class idle ok
+    class settled ok
+    class stopped ok
+    class ps_sched wait
+    class cold_disp wait
+    class ps_disp wait
+    class uncertain fail

@@ -675,6 +675,114 @@ fn read_stream_bounded(
 }
 
 /// Reclaim guest page cache and compact memory directly over `hack-vm-protocol` v2
+/// (`CAP_MEMORY` + `CAP_BOOTSTRAP` owner verification), preserving the [`SettledExec`]
+/// distinction between pre-send failures (`NotSent`), owner/boot mismatch (`IdentityMismatch`),
+/// confirmed completion (`CompletedOk` / `CompletedFailed`), and post-send uncertainty
+/// (`Uncertain`). Falls back to `exec_settled_until` with `fallback_script` if the v2 peer
+/// does not advertise `CAP_BOOTSTRAP | CAP_MEMORY`.
+pub(super) fn reclaim_settled_until(
+    path: &Path,
+    owner: &str,
+    boot: &str,
+    drop_caches: u8,
+    compact: bool,
+    fallback_script: &str,
+    deadline: Instant,
+) -> SettledExec {
+    if drop_caches > 3 || owner.is_empty() || boot.is_empty() {
+        return SettledExec::NotSent;
+    }
+    let Ok(stream) = connect_until(path, deadline) else {
+        return SettledExec::NotSent;
+    };
+    let Ok(rem) = remaining_until(deadline, "Guest reclaim handshake deadline exceeded.") else {
+        return SettledExec::NotSent;
+    };
+    let Ok(mut session) = Session::ready(&stream, rem) else {
+        return SettledExec::NotSent;
+    };
+    if session.boot != boot {
+        return SettledExec::IdentityMismatch;
+    }
+    if !session.has_capability(CAP_BOOTSTRAP) || !session.has_capability(CAP_MEMORY) {
+        drop(session);
+        drop(stream);
+        return exec_settled_until(path, fallback_script, &[owner, boot], deadline);
+    }
+    let Ok(rem) = remaining_until(deadline, "Guest reclaim owner-verify deadline exceeded.") else {
+        return SettledExec::NotSent;
+    };
+    let _ = stream.set_read_timeout(Some(rem));
+    let _ = stream.set_write_timeout(Some(rem));
+    match session.execute(&Request::VerifyOwner {
+        expected_token: owner.to_owned(),
+    }) {
+        Ok(Response::BootstrapOk { .. }) => {}
+        Ok(Response::Conflict {} | Response::Unknown {} | Response::Invalid {}) => {
+            return SettledExec::IdentityMismatch;
+        }
+        Ok(_) | Err(_) => return SettledExec::NotSent,
+    }
+    let Ok(rem) = remaining_until(deadline, "Guest reclaim dispatch deadline exceeded.") else {
+        return SettledExec::NotSent;
+    };
+    let _ = stream.set_read_timeout(Some(rem));
+    let _ = stream.set_write_timeout(Some(rem));
+    match session.execute(&Request::MemoryReclaim {
+        sync_first: true,
+        drop_caches,
+        compact,
+    }) {
+        Ok(Response::MemoryReclaimed { .. }) => {
+            if Instant::now() >= deadline {
+                SettledExec::Uncertain
+            } else {
+                SettledExec::CompletedOk("memory-return-reclaimed-v1\n".to_owned())
+            }
+        }
+        Ok(Response::Invalid {}) => SettledExec::NotSent,
+        Ok(Response::Unknown {}) => SettledExec::CompletedFailed(4),
+        Ok(_) | Err(_) => SettledExec::Uncertain,
+    }
+}
+
+/// Read-only verified guest memory telemetry over `hack-vm-protocol` v2 (`CAP_MEMORY` +
+/// `CAP_BOOTSTRAP`), returning `None` if the peer cannot be verified or reached within `deadline`.
+pub(super) fn verified_memory_stats_until(
+    path: &Path,
+    owner: &str,
+    boot: &str,
+    deadline: Instant,
+) -> Option<MemoryStats> {
+    if owner.is_empty() || boot.is_empty() {
+        return None;
+    }
+    let stream = connect_until(path, deadline).ok()?;
+    let rem = remaining_until(deadline, "Guest memory stats handshake deadline exceeded.").ok()?;
+    let mut session = Session::ready(&stream, rem).ok()?;
+    if session.boot != boot
+        || !session.has_capability(CAP_BOOTSTRAP)
+        || !session.has_capability(CAP_MEMORY)
+    {
+        return None;
+    }
+    let rem = remaining_until(deadline, "Guest memory stats verify deadline exceeded.").ok()?;
+    let _ = stream.set_read_timeout(Some(rem));
+    let _ = stream.set_write_timeout(Some(rem));
+    match session.execute(&Request::VerifyOwner {
+        expected_token: owner.to_owned(),
+    }) {
+        Ok(Response::BootstrapOk { .. }) => {}
+        _ => return None,
+    }
+    let rem = remaining_until(deadline, "Guest memory stats read deadline exceeded.").ok()?;
+    let _ = stream.set_read_timeout(Some(rem));
+    let _ = stream.set_write_timeout(Some(rem));
+    let stats = session.memory_stats().ok()?;
+    (Instant::now() < deadline).then_some(stats)
+}
+
+/// Reclaim guest page cache and compact memory directly over `hack-vm-protocol` v2
 /// (`CAP_MEMORY` + `CAP_BOOTSTRAP` owner verification), avoiding shell spawn overhead.
 pub(super) fn release_guest_cache(
     path: &Path,
@@ -1507,5 +1615,201 @@ mod tests {
         trunc.stdin.take().unwrap().write_all(b"20\nabc").unwrap();
         let trunc_out = trunc.wait_with_output().unwrap();
         assert!(!trunc_out.status.success());
+    }
+
+    #[test]
+    fn v2_reclaim_settled_until_verifies_identity_and_classifies_outcomes() {
+        let missing = std::env::temp_dir().join(format!(
+            "hack-v2-reclaim-missing-{}.sock",
+            std::process::id()
+        ));
+        assert_eq!(
+            reclaim_settled_until(
+                &missing,
+                "owner-tok",
+                TEST_BOOT,
+                3,
+                true,
+                "true",
+                Instant::now() + Duration::from_secs(2),
+            ),
+            SettledExec::NotSent
+        );
+
+        // 1. Happy path: VerifyOwner + MemoryReclaim(drop_caches=1, compact=true) -> CompletedOk.
+        let saw_reclaim = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let saw_reclaim_srv = std::sync::Arc::clone(&saw_reclaim);
+        let (sock_ok, srv_ok) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+            Request::VerifyOwner { expected_token } if expected_token == "owner-tok" => {
+                Some(Response::BootstrapOk {
+                    detail: "verified".into(),
+                })
+            }
+            Request::MemoryReclaim {
+                sync_first: true,
+                drop_caches,
+                compact: true,
+            } => {
+                saw_reclaim_srv.store(drop_caches, std::sync::atomic::Ordering::SeqCst);
+                Some(Response::MemoryReclaimed {
+                    reclaimed_kib: 131_072,
+                    available_after_kib: 5_500_000,
+                })
+            }
+            _ => Some(Response::Invalid {}),
+        });
+        assert_eq!(
+            reclaim_settled_until(
+                &sock_ok,
+                "owner-tok",
+                TEST_BOOT,
+                1,
+                true,
+                "false",
+                Instant::now() + Duration::from_secs(5),
+            ),
+            SettledExec::CompletedOk("memory-return-reclaimed-v1\n".to_owned())
+        );
+        assert_eq!(saw_reclaim.load(std::sync::atomic::Ordering::SeqCst), 1);
+        srv_ok.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_ok.parent().unwrap());
+
+        // 2. Wrong boot ID -> IdentityMismatch without sending MemoryReclaim.
+        let (sock_boot, srv_boot) = spawn_v2_mock(MAX_FRAME, |_| {
+            panic!("must not send requests after boot mismatch")
+        });
+        assert_eq!(
+            reclaim_settled_until(
+                &sock_boot,
+                "owner-tok",
+                "99999999-9999-9999-9999-999999999999",
+                3,
+                true,
+                "false",
+                Instant::now() + Duration::from_secs(5),
+            ),
+            SettledExec::IdentityMismatch
+        );
+        srv_boot.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_boot.parent().unwrap());
+
+        // 3. VerifyOwner mismatch (Conflict) -> IdentityMismatch without sending MemoryReclaim.
+        let (sock_owner, srv_owner) = spawn_v2_mock(MAX_FRAME, |req| match req {
+            Request::VerifyOwner { .. } => Some(Response::Conflict {}),
+            Request::MemoryReclaim { .. } => {
+                panic!("must not send MemoryReclaim after VerifyOwner refusal")
+            }
+            _ => Some(Response::Invalid {}),
+        });
+        assert_eq!(
+            reclaim_settled_until(
+                &sock_owner,
+                "wrong-owner",
+                TEST_BOOT,
+                3,
+                true,
+                "false",
+                Instant::now() + Duration::from_secs(5),
+            ),
+            SettledExec::IdentityMismatch
+        );
+        srv_owner.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_owner.parent().unwrap());
+
+        // 4. MemoryReclaim returning Unknown (unwritable kernel knob) -> CompletedFailed(4).
+        let (sock_fail, srv_fail) = spawn_v2_mock(MAX_FRAME, |req| match req {
+            Request::VerifyOwner { .. } => Some(Response::BootstrapOk {
+                detail: "verified".into(),
+            }),
+            Request::MemoryReclaim { .. } => Some(Response::Unknown {}),
+            _ => Some(Response::Invalid {}),
+        });
+        assert_eq!(
+            reclaim_settled_until(
+                &sock_fail,
+                "owner-tok",
+                TEST_BOOT,
+                3,
+                true,
+                "false",
+                Instant::now() + Duration::from_secs(5),
+            ),
+            SettledExec::CompletedFailed(4)
+        );
+        srv_fail.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_fail.parent().unwrap());
+
+        // 5. Disconnect after MemoryReclaim is sent -> Uncertain (keeps dispatch fence).
+        let (sock_drop, srv_drop) = spawn_v2_mock(MAX_FRAME, |req| match req {
+            Request::VerifyOwner { .. } => Some(Response::BootstrapOk {
+                detail: "verified".into(),
+            }),
+            Request::MemoryReclaim { .. } => None,
+            _ => Some(Response::Invalid {}),
+        });
+        assert_eq!(
+            reclaim_settled_until(
+                &sock_drop,
+                "owner-tok",
+                TEST_BOOT,
+                3,
+                true,
+                "false",
+                Instant::now() + Duration::from_secs(5),
+            ),
+            SettledExec::Uncertain
+        );
+        srv_drop.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_drop.parent().unwrap());
+    }
+
+    #[test]
+    fn v2_verified_memory_stats_until_requires_boot_and_owner_verification() {
+        let (sock_ok, srv_ok) = spawn_v2_mock(MAX_FRAME, |req| match req {
+            Request::VerifyOwner { expected_token } if expected_token == "owner-tok" => {
+                Some(Response::BootstrapOk {
+                    detail: "verified".into(),
+                })
+            }
+            Request::MemoryStats {} => Some(Response::MemoryStats {
+                total_kib: 6_000_000,
+                available_kib: 5_500_000,
+                free_kib: 5_100_000,
+                buffers_kib: 12_000,
+                cached_kib: 350_000,
+                reclaimable_kib: 6_000,
+                psi_some_avg10_x100: 0,
+                psi_full_avg10_x100: 0,
+            }),
+            _ => Some(Response::Unknown {}),
+        });
+        let stats = verified_memory_stats_until(
+            &sock_ok,
+            "owner-tok",
+            TEST_BOOT,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("verified memory stats");
+        assert_eq!(stats.cached_kib, 350_000);
+        assert_eq!(stats.psi_some_avg10_x100, 0);
+        srv_ok.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_ok.parent().unwrap());
+
+        let (sock_bad, srv_bad) = spawn_v2_mock(MAX_FRAME, |req| match req {
+            Request::VerifyOwner { .. } => Some(Response::Unknown {}),
+            Request::MemoryStats {} => panic!("must not query stats when owner mismatches"),
+            _ => Some(Response::Invalid {}),
+        });
+        assert!(
+            verified_memory_stats_until(
+                &sock_bad,
+                "wrong-owner",
+                TEST_BOOT,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .is_none()
+        );
+        srv_bad.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_bad.parent().unwrap());
     }
 }

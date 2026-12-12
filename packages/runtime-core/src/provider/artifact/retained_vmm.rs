@@ -121,8 +121,10 @@ fn pinned(candidate: &Candidate, recorded: &Path, name: &str) -> Option<(PathBuf
     // the mutable selection. A manual build outside versions has no such pin.
     if candidate.executable.starts_with(versions) {
         let (executor, executor_version) = version(candidate.executable.parent()?.parent()?)?;
+        // A saved agent may come from a newer creator after a quiescent
+        // rollback. It is only evidence. Never take over a newer process.
         if candidate.executable != versions.join(executor).join("bundle/hack-native")
-            || launch_version > executor_version
+            || (name == "hack-vmm" && launch_version > executor_version)
         {
             return None;
         }
@@ -208,9 +210,13 @@ pub(in crate::provider) fn current_agent(
     agent: &Path,
 ) -> Option<String> {
     let bundle = candidate.executable.parent()?;
+    let dir = agent.parent()?;
+    let mut sidecar = bundle.as_os_str().to_owned();
+    sidecar.push(".vmm");
+    let staged = Path::new(&sidecar).join("assets/native");
     if candidate.channel == "installed-candidate" {
-        if vmm.as_os_str() != bundle.join("hack-vmm").as_os_str()
-            || agent.as_os_str() != bundle.join("hack-vm-agent").as_os_str()
+        if vmm.as_os_str() != dir.join("hack-vmm").as_os_str()
+            || agent.as_os_str() != dir.join("hack-vm-agent").as_os_str()
         {
             return None;
         }
@@ -218,20 +224,28 @@ pub(in crate::provider) fn current_agent(
             && versions.ends_with("versions")
             && candidate.executable.starts_with(versions)
         {
+            if dir != bundle {
+                return None;
+            }
             return agent_digest(candidate, agent);
         }
+        // build-native-candidate.sh --runtime-only produces <bundle>.vmm.
+        // Only the executor path can select that sibling, never machine.json.
+        if dir != bundle && dir != staged {
+            return None;
+        }
     }
-    let dir = agent.parent()?;
     crate::reject_aliased_state(dir).ok()?;
-    let (manifest, entry) =
-        if candidate.channel == "local-candidate" && dir.ends_with("assets/native") {
-            (
-                dir.parent()?.parent()?.join("SHA256SUMS"),
-                "assets/native/hack-vm-agent",
-            )
-        } else {
-            (dir.join("SHA256SUMS"), "hack-vm-agent")
-        };
+    let (manifest, entry) = if dir == staged
+        || (candidate.channel == "local-candidate" && dir.ends_with("assets/native"))
+    {
+        (
+            dir.parent()?.parent()?.join("SHA256SUMS"),
+            "assets/native/hack-vm-agent",
+        )
+    } else {
+        (dir.join("SHA256SUMS"), "hack-vm-agent")
+    };
     // A source checkout can also supply a standalone development agent.
     if candidate.channel == "local-candidate" && !manifest.try_exists().ok()? {
         return binary_digest(agent);

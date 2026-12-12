@@ -385,6 +385,21 @@ fn retained_vmm_cold_boot_selects_current_agent_without_rewriting_the_machine() 
     check().unwrap();
     verify_disks(&pool.candidate, &pool.owner).unwrap();
 
+    // After quiescent rollback the creating bundle can be newer. Its agent
+    // remains authenticated history, never an executable selected by the spec.
+    let mut newer_spec = spec.clone();
+    newer_spec["agent"] = json!(new);
+    state::write(&machine, &newer_spec).unwrap();
+    pool.candidate.executable = old.with_file_name("hack-native");
+    let rollback = boot_agent::verify(&pool.candidate, &pool.owner).unwrap();
+    assert_eq!(Path::new(&rollback.path), old);
+    assert_eq!(rollback.sha256, artifact::digest(&old).unwrap());
+    let saved = fs::read(&new).unwrap();
+    fs::write(&new, b"changed").unwrap();
+    assert!(boot_agent::verify(&pool.candidate, &pool.owner).is_err());
+    fs::write(&new, saved).unwrap();
+    state::write(&machine, &spec).unwrap();
+
     // A manual candidate over a managed home verifies its own manifest
     // instead of treating the original bundle as the boot target.
     let manual = pool.cleanup.directory.join("manual");
@@ -402,4 +417,22 @@ fn retained_vmm_cold_boot_selects_current_agent_without_rewriting_the_machine() 
     fs::remove_file(manifest).unwrap();
     assert!(check().is_err());
     assert_eq!(fs::read(&machine).unwrap(), before);
+
+    // --runtime-only puts assets and their checksum file in a sibling tree.
+    let sidecar = pool.cleanup.directory.join("manual.vmm");
+    let native = sidecar.join("assets/native");
+    state::private_directory(&native).unwrap();
+    fs::rename(manual.join("hack-vmm"), native.join("hack-vmm")).unwrap();
+    let agent = native.join("hack-vm-agent");
+    fs::copy(&new, &agent).unwrap();
+    let sums = sidecar.join("SHA256SUMS");
+    assert!(check().is_err());
+    fs::write(
+        &sums,
+        format!("{}  assets/native/hack-vm-agent\n", proof.sha256),
+    )
+    .unwrap();
+    assert_eq!(Path::new(&check().unwrap().path), agent);
+    fs::write(&agent, b"wrong").unwrap();
+    assert!(check().is_err());
 }

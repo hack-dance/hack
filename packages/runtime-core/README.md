@@ -1008,7 +1008,11 @@ the saved machine can still name the agent from its creation bundle. Before
 releasing the boot lock, Hack verifies that path against the same home and
 installation records if it differs from the current agent. It checks the
 current agent against the installed receipt or the selected manual bundle's
-`SHA256SUMS`. A source checkout can also use a standalone development agent.
+`SHA256SUMS` (in the sibling `.vmm` directory for a runtime-only build).
+After quiescent rollback the saved agent can be newer than the executor.
+It must still verify, but only the executor's own agent runs. Keep the
+creating bundle and its receipts intact. A source checkout can also use a
+standalone development agent.
 The machine and agent digests bind this boot only. The provider verifies
 the machine again under its lifecycle lock and installs the verified current
 agent bytes as `/init` only after proving the old worker absent. This leaves

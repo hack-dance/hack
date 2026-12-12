@@ -238,6 +238,22 @@ const startGraphBad = (...flags: readonly StartGraphFlag[]): string =>
     .join(", ")}]`;
 const contracts: readonly ModelContract[] = [
   {
+    name: "candidate-selection",
+    module: "CandidateSelection",
+    states: 72,
+    invariant: "PinnedRetained",
+    fields: ["bundles = {2}", "selected = 1", 'writer = "published"'],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "cleanup-negative",
+        negative: true,
+        invariant: "ListedStageRetained",
+        fields: ["staged = FALSE", "listed = TRUE", 'snapshot = "launch"'],
+      },
+    ],
+  },
+  {
     name: "native-upgrade-home",
     module: "UpgradeHome",
     states: 92,

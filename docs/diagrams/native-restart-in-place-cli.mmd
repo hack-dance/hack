@@ -8,6 +8,8 @@ stateDiagram-v2
   idle --> dispatched : Dispatch [serving]
   dispatched --> fallback : Receive [refused]
   dispatched --> done : Receive [ok]
+  dispatched --> settling : Receive [rolled back]
+  settling --> failed : Settle [stopped]
   dispatched --> failed : Receive [failed or lost]
   fallback --> [*] : FullRestart
   done --> [*]
@@ -18,6 +20,11 @@ stateDiagram-v2
     Lost reply, cancel or failure
     never falls back.
   end note
+  note right of settling
+    INV AdvertiseAfterStop
+    Ordinary stop and finalization
+    before naming hack up.
+  end note
 
   classDef live stroke-width:1.6px
   classDef ok stroke-width:1.6px
@@ -27,3 +34,4 @@ stateDiagram-v2
   class dispatched live
   class done ok
   class failed fail
+  class settling live

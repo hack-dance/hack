@@ -137,6 +137,10 @@ import {
   nativeProjectDown,
 } from "../backends/native-project-down.ts";
 import {
+  captureNativeProjectFinalization,
+  waitNativeProjectFinalization,
+} from "../backends/native-project-finalization.ts";
+import {
   requireNativeProjectInternalExtraHostsUnchanged,
   resolveNativeInternalExtraHostSelection,
 } from "../backends/native-project-internal-hosts.ts";
@@ -8579,6 +8583,54 @@ async function restartNativeImageProject({
   ) {
     const inPlace = await tryNativeInPlaceRestart({
       scope: startup.scope,
+      // As the full restart's coordinator stops a run: capture its frontend
+      // lifetime, stop it without sleep (deferFinalization), then wait for
+      // that frontend's finalizers.
+      settleRolledBack: async (run) => {
+        const token = await captureNativeProjectFinalization({
+          scope: startup.scope,
+          run,
+        });
+        const code = await handleDown({
+          ctx,
+          deferFinalization: true,
+          invoke: (request) =>
+            invokeNativeRuntime({ ...request, processGroup: "own" }),
+          args: {
+            options: {
+              path: args.options.path,
+              project: args.options.project,
+              branch: args.options.branch,
+              env: undefined,
+              profile: undefined,
+              target: undefined,
+              expectComposeProject: undefined,
+              service: undefined,
+              timeout: undefined,
+              json: false,
+              pruneCaches: false,
+              removeData: false,
+              yes: false,
+              recoverNativeCompose: false,
+              progress: false,
+              timings: false,
+              timingsFile: undefined,
+            },
+            positionals: {},
+            raw: args.raw,
+          },
+        });
+        if (code !== 0) {
+          return false;
+        }
+        await waitNativeProjectFinalization({
+          scope: startup.scope,
+          run,
+          token,
+          timeoutMs: 150_000,
+        });
+        return true;
+      },
       envName: startup.envName,
       profiles:
         nativeProfileOption(args.options.profile) === undefined

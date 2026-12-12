@@ -515,7 +515,8 @@ fn restart_in_place_is_accepted_only_once_by_extend() {
             "graph_arguments",
         ),
         ("serve", &["--restart-in-place"], "graph_arguments"),
-        ("restart", &["--restart-in-place"], "graph_arguments"),
+        // `graph restart` refuses this input shape before any flag parsing.
+        ("restart", &["--restart-in-place"], "normalized_cli_input"),
     ] {
         let mut args = vec![
             "--run-id",

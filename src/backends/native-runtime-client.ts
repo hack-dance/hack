@@ -958,7 +958,8 @@ export async function invokeNativeRuntime(opts: {
   } else if (runtimeCommand === "retain-build-bases") {
     maxTimeoutMs = NATIVE_BUILD_RETENTION_TIMEOUT_MS;
   } else if (append) {
-    maxTimeoutMs = 615_000;
+    // An in-place restart (HACK-3478) adds the stop's own 45 s allowance.
+    maxTimeoutMs = opts.args.includes("--restart-in-place") ? 660_000 : 615_000;
   }
   if (
     !Number.isSafeInteger(timeoutMs) ||

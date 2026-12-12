@@ -96,6 +96,11 @@ import {
   nativeBuilderMissingDetachedRefusal,
 } from "./native-image-builder.ts";
 import {
+  isNativeInPlaceRestartOutcome,
+  NATIVE_IN_PLACE_RESTART_FAILED,
+  NativeInPlaceRestartFailedError,
+} from "./native-in-place-restart-failure.ts";
+import {
   isNativeExitedServices,
   NATIVE_SERVICE_EXITED,
   type NativeExitedService,
@@ -557,6 +562,14 @@ export async function nativeDetachedUpFailure(error: unknown): Promise<void> {
     await publishFailure({ code: NATIVE_AUTHORED_ATTEMPT_LIMIT });
     return;
   }
+  // An in-place restart's closed outcome; the launcher rebuilds its report.
+  if (error instanceof NativeInPlaceRestartFailedError) {
+    await publishFailure({
+      code: NATIVE_IN_PLACE_RESTART_FAILED,
+      causeCode: error.outcome,
+    });
+    return;
+  }
   let runtimeError = error;
   if (error instanceof NativeServiceExitedError) {
     const failure: StartupFailure = {
@@ -765,7 +778,21 @@ function admissionRefusedError(
 
 /** A failure whose own error is the whole report, or undefined for the rest. */
 function wholeReportError(failure: StartupFailure): HackCliError | undefined {
-  return serviceExitedError(failure) ?? admissionRefusedError(failure);
+  return (
+    serviceExitedError(failure) ??
+    admissionRefusedError(failure) ??
+    inPlaceRestartReport(failure)
+  );
+}
+
+/** An in-place restart's closed outcome, as its owner reported it. */
+function inPlaceRestartReport(
+  failure: StartupFailure
+): HackCliError | undefined {
+  return failure.code === NATIVE_IN_PLACE_RESTART_FAILED &&
+    isNativeInPlaceRestartOutcome(failure.causeCode)
+    ? new NativeInPlaceRestartFailedError(failure.causeCode)
+    : undefined;
 }
 
 function startupFailureError(failure: StartupFailure): HackCliError {
@@ -781,6 +808,7 @@ function startupFailureError(failure: StartupFailure): HackCliError {
   if (failure.code === NATIVE_AUTHORED_ATTEMPT_LIMIT) {
     return new NativeAuthoredAttemptLimitError();
   }
+
   if (failure.code === "provider_pin_changed") {
     return new HackCliError({
       code: "E_STARTUP_INCOMPLETE",

@@ -34,6 +34,7 @@ import {
   reportNativeImageWork,
   reportNativeStartLeaseWait,
 } from "../lib/native-detached-up.ts";
+import { NativeInPlaceRestartFailedError } from "../lib/native-in-place-restart-failure.ts";
 import {
   describeNativeProcessRefusals,
   type NativeProcessRefusal,
@@ -165,7 +166,12 @@ import {
   type NativeForegroundStopCommands,
   nativeForegroundStopSignals,
 } from "./native-project-foreground-stop.ts";
-import { isNativeHttpsProbePath } from "./native-project-https.ts";
+import {
+  inspectActiveNativeHttpsOwner,
+  isNativeHttpsProbePath,
+  verifyActiveNativeHttpsConnection,
+  verifyNativeHttpsHostname,
+} from "./native-project-https.ts";
 import { admitNativeProjectImages } from "./native-project-image-admission.ts";
 import {
   mergeNativeShellEnvironment,
@@ -707,6 +713,8 @@ export class NativeInPlaceRestartIneligibleError extends Error {
 
 /** The owner's code for an in-place restart refused before any effect. */
 export const NATIVE_IN_PLACE_RESTART_REFUSED = "graph_restart_in_place_refused";
+/** The owner's code for a failure after the stop whose rollback settled. */
+export const NATIVE_IN_PLACE_RESTART_ROLLED_BACK = "graph_restart_rolled_back";
 
 const OWNER_CODE = /^[a-z0-9_]{1,64}$/;
 
@@ -715,36 +723,65 @@ const OWNER_CODE = /^[a-z0-9_]{1,64}$/;
  * the services were stopped, so the report names what is known and the way
  * back, under the strict contract (`--wait`'s failure model: services stopped,
  * data retained, nonzero exit).
+ * - `graph_restart_rolled_back`: the owner confirmed its rollback settled
+ *   (for example a service did not become ready in the start budget): the
+ *   services are stopped again, data retained.
  * - `graph_extend_incomplete`: the owner could not confirm its rollback.
- * - another owner code (for example a service that did not become ready in
- *   the start budget): the owner stopped what it resumed again.
- * - no owner code: the reply was lost, so the outcome is unknown.
+ * - anything else (another owner code, or a lost reply): the outcome is not
+ *   confirmed, so no state is claimed.
  */
-export function nativeInPlaceRestartFailure(error: unknown): HackCliError {
+/**
+ * The live HTTPS owner as a verification frontend, without a lease: each
+ * response must come from that owner's exact receipted listener, as for a
+ * leased frontend. The owner's port must be the selected one.
+ */
+async function nativeInPlaceHttpsFrontend(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly httpsPort: number;
+  readonly invoke: typeof invokeNativeRuntime;
+}) {
+  const owner = await inspectActiveNativeHttpsOwner({
+    runtime: opts.runtime,
+    invoke: opts.invoke,
+  });
+  if (owner.httpsPort !== opts.httpsPort) {
+    throw httpsVerificationFailed("OWNER_PORT");
+  }
+  return {
+    httpsPort: owner.httpsPort,
+    verifyHostname: (hostname: string, path: string) =>
+      verifyNativeHttpsHostname(
+        hostname,
+        owner.httpsPort,
+        owner.caPath,
+        path,
+        (peerPort) =>
+          verifyActiveNativeHttpsConnection({
+            runtime: opts.runtime,
+            owner,
+            peerPort,
+            invoke: opts.invoke,
+          })
+      ),
+  };
+}
+
+export function nativeInPlaceRestartFailure(
+  error: unknown
+): NativeInPlaceRestartFailedError {
   const cause =
     error instanceof NativeRuntimeRequestError &&
     error.nativeCauseCode !== undefined &&
     OWNER_CODE.test(error.nativeCauseCode)
       ? error.nativeCauseCode
       : undefined;
+  if (cause === NATIVE_IN_PLACE_RESTART_ROLLED_BACK) {
+    return new NativeInPlaceRestartFailedError("rolled_back");
+  }
   if (cause === "graph_extend_incomplete") {
-    return new HackCliError({
-      code: "E_RECOVERY_REQUIRED",
-      message:
-        "Native in-place restart failed after it stopped the services and could not confirm its rollback; some services may be stopped. Data is retained. Run hack down, then hack up.",
-    });
+    return new NativeInPlaceRestartFailedError("incomplete");
   }
-  if (cause !== undefined) {
-    return new HackCliError({
-      code: "E_STARTUP_INCOMPLETE",
-      message: `Native in-place restart stopped the services, but they did not all become ready (${cause}); they were stopped again with data retained. Run hack up to start the project again.`,
-    });
-  }
-  return new HackCliError({
-    code: "E_RECOVERY_REQUIRED",
-    message:
-      "Native in-place restart was sent, but its outcome is unconfirmed; services may be stopped. Data is retained. Check hack ps; if services are not running, run hack down, then hack up.",
-  });
+  return new NativeInPlaceRestartFailedError("unconfirmed");
 }
 
 export class NativeStartupCanceledError extends ClosedCliError {
@@ -3707,6 +3744,66 @@ async function nativeCombinedExtensionInput(opts: {
   }
 }
 
+/**
+ * What an in-place restart changes in a targeted-start request: every service
+ * may be stopped by a cancel, the owner's flag, the stop's own allowance
+ * (`STOP_ALLOWANCE`, 45 s, as a full restart's stop has its own budget), and
+ * the result's contract marker.
+ */
+function nativeInPlaceRequest(inPlace: boolean) {
+  return inPlace
+    ? {
+        ready: new Set<string>(),
+        flags: ["--restart-in-place"],
+        stopAllowanceMs: 45_000,
+        result: { restart: "in-place" as const },
+      }
+    : { ready: undefined, flags: [], stopAllowanceMs: 0, result: {} };
+}
+
+/**
+ * The strict contract after the owner's ok reply: routes and published ports
+ * answer, as `--wait` proves them, before anything reports ready.
+ */
+async function confirmNativeInPlaceRestart(opts: {
+  readonly opts: NativeProjectStartOptions;
+  readonly verifyInPlace: (() => Promise<void>) | undefined;
+  readonly signal: AbortSignal;
+}): Promise<void> {
+  try {
+    await opts.verifyInPlace?.();
+  } catch (error) {
+    if (opts.signal.aborted) {
+      throw error;
+    }
+    throw new NativeInPlaceRestartFailedError("unverified");
+  }
+  opts.opts.onInPlaceApplied?.();
+}
+
+/**
+ * Only the owner's explicit refusal before any effect permits a fallback; a
+ * request that was sent and not confirmed is reported, never as success or a
+ * fallback. A stop request keeps the start's own cancellation handling.
+ */
+function nativeInPlaceDispatchError(opts: {
+  readonly error: unknown;
+  readonly dispatched: boolean;
+  readonly aborted: boolean;
+}): Error | undefined {
+  const { error, dispatched, aborted } = opts;
+  if (aborted || error instanceof NativeInPlaceRestartFailedError) {
+    return;
+  }
+  if (
+    error instanceof NativeRuntimeRequestError &&
+    error.nativeCauseCode === NATIVE_IN_PLACE_RESTART_REFUSED
+  ) {
+    return new NativeInPlaceRestartIneligibleError();
+  }
+  return dispatched ? nativeInPlaceRestartFailure(error) : undefined;
+}
+
 async function extendNativeProjectGraph({
   opts,
   deps,
@@ -3722,6 +3819,7 @@ async function extendNativeProjectGraph({
   signal,
   forceSignal,
   admitted,
+  verifyInPlace,
 }: {
   readonly opts: NativeProjectStartOptions;
   readonly deps: Pick<Dependencies, "invoke" | "warn">;
@@ -3739,16 +3837,19 @@ async function extendNativeProjectGraph({
   readonly signal: AbortSignal;
   readonly forceSignal: AbortSignal;
   readonly admitted: (rollback: NativeAppendRollback) => void;
+  /** In-place restart: the strict readiness checks after the owner's reply. */
+  readonly verifyInPlace?: () => Promise<void>;
 }): Promise<number> {
   const run = extension.run.run;
   const services = [...nativeReviewedActiveServices(review.report.plan)].sort();
   const inPlace = opts.inPlaceRestart !== undefined;
+  const request = nativeInPlaceRequest(inPlace);
   let dispatched = false;
   const appendRollback = nativeAppendRollback({
     plan: review.report.plan,
     selected: services,
     // An in-place restart stops every service, so a cancel may stop them all.
-    ready: inPlace ? new Set<string>() : extension.ready,
+    ready: request.ready ?? extension.ready,
     owned: extension.images,
   });
   const delivery = nativeEnvironmentDelivery({
@@ -3809,13 +3910,13 @@ async function extendNativeProjectGraph({
         ...delivery.flags,
         "--timeout-seconds",
         String(budgetSeconds),
-        ...(inPlace ? ["--restart-in-place"] : []),
+        ...request.flags,
         "--json",
       ],
       privateInput: delivery.payload,
       // An in-place restart's stop has its own allowance in the owner
       // (`STOP_ALLOWANCE`, 45 s), as a full restart's stop has its own budget.
-      timeoutMs: budgetSeconds * 1000 + 15_000 + (inPlace ? 45_000 : 0),
+      timeoutMs: budgetSeconds * 1000 + 15_000 + request.stopAllowanceMs,
       signal,
       appendCancellation: { waitMs: appendRollback.waitMs, forceSignal },
     });
@@ -3842,7 +3943,7 @@ async function extendNativeProjectGraph({
       throw unconfirmed("the targeted start result");
     }
     if (inPlace) {
-      opts.onInPlaceApplied?.();
+      await confirmNativeInPlaceRestart({ opts, verifyInPlace, signal });
     }
     const readiness = response.receipt.readiness;
     const started = nativeExtensionServiceSet(response.started, services);
@@ -3862,27 +3963,22 @@ async function extendNativeProjectGraph({
         ...(warnings.length ? { warnings } : {}),
         readiness: "ready",
         warming: [],
-        ...(inPlace ? { restart: "in-place" as const } : {}),
+        ...request.result,
       },
       nativeClosingPortAddresses(review.report.plan)
     );
     progress({ phase: "ready", services, run, endpoints: [] });
     return 0;
   } catch (error) {
-    // Only the owner's explicit refusal before any effect permits a fallback;
-    // a lost or ambiguous reply, or any later failure, never does.
-    if (
-      inPlace &&
-      error instanceof NativeRuntimeRequestError &&
-      error.nativeCauseCode === NATIVE_IN_PLACE_RESTART_REFUSED &&
-      !signal.aborted
-    ) {
-      throw new NativeInPlaceRestartIneligibleError();
-    }
-    // Sent and not confirmed: report it, never as success or a fallback. A
-    // stop request keeps the start's own cancellation handling.
-    if (inPlace && dispatched && !signal.aborted) {
-      throw nativeInPlaceRestartFailure(error);
+    if (inPlace) {
+      const report = nativeInPlaceDispatchError({
+        error,
+        dispatched,
+        aborted: signal.aborted,
+      });
+      if (report) {
+        throw report;
+      }
     }
     if (
       error instanceof NativeRuntimeRequestError &&
@@ -4817,6 +4913,42 @@ async function startNativeProjectAttempt(
               appendRollback = rollback;
               servicesRequested = true;
             },
+            verifyInPlace: opts.inPlaceRestart
+              ? async () => {
+                  const verifiedFrom = performance.now();
+                  if (opts.https) {
+                    await verifyHttpsRoutes(
+                      await nativeInPlaceHttpsFrontend({
+                        runtime: opts.runtime,
+                        httpsPort: opts.https.httpsPort,
+                        invoke: deps.invoke,
+                      }),
+                      review.report.plan,
+                      routes.services
+                    );
+                  }
+                  const reached = await waitPublishedPortsForward({
+                    ports: reviewedNativeLoopbackPorts(review.report.plan),
+                    stopped: () => controller.signal.aborted,
+                    signal: controller.signal,
+                    deadlineMs: Math.max(
+                      0,
+                      verifiedFrom + budgetSeconds * 1000 - performance.now()
+                    ),
+                    probe: (port, probeSignal) =>
+                      deps.publishedPortReached({
+                        runtime: opts.runtime,
+                        invoke: deps.invoke,
+                        run: extension.run.run,
+                        port,
+                        signal: probeSignal,
+                      }),
+                  });
+                  if (!reached) {
+                    throw new Error("published ports not verified");
+                  }
+                }
+              : undefined,
           });
         }
         const directory =

@@ -748,6 +748,11 @@ fn run_selected(
                 // An interrupt may arrive while a failed append is rolling
                 // back. A settled rollback can still confirm cancellation.
                 startup.check_cancelled()?;
+                // An in-place restart reports a settled rollback explicitly:
+                // only this code tells the caller its services are stopped.
+                if restart && error.code != "graph_cancelled" {
+                    return Err(super::restart_in_place::rolled_back());
+                }
                 Err(error)
             } else {
                 Err(super::error(

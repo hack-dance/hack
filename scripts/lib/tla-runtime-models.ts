@@ -2357,7 +2357,7 @@ const contracts: readonly ModelContract[] = [
     // CLI falls back over a changed graph.
     name: "native-restart-in-place",
     module: "RestartInPlace",
-    states: 208,
+    states: 214,
     invariant: "FallbackOnlyWithoutEffects",
     negativeWorkers: 1,
     fields: [
@@ -2400,6 +2400,15 @@ const contracts: readonly ModelContract[] = [
         workers: 1,
         invariant: "SingleOwner",
         fields: ["owners = 2", "fullStarted = TRUE", 'cli = "fallback"'],
+      },
+      {
+        // Naming `hack up` at once after a settled rollback, while the
+        // original frontend may still be stopping the run (review round 4).
+        name: "settle-late",
+        negative: true,
+        workers: 1,
+        invariant: "AdvertiseAfterStop",
+        fields: ['cli = "failed"', 'reply = "rolledback"', 'owner = "serving"'],
       },
     ],
   },

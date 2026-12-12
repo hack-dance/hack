@@ -94,6 +94,7 @@ pub(super) fn refuse_legacy_append(
 
 /// Forward normalized input and optional private delivery to the exact live owner.
 /// A lost reply never retries the start.
+#[allow(clippy::too_many_arguments)]
 pub fn request(
     candidate: &Candidate,
     options: super::super::NormalizedRunOptions<'_>,

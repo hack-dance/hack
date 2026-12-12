@@ -8,6 +8,18 @@ public enum ProjectVisualState: String, Sendable, Equatable {
     case stopping
     case stopped
     case unknown
+
+    public var accessibilityLabel: String {
+        switch self {
+        case .running: return "running"
+        case .degraded: return "degraded"
+        case .failed: return "failed"
+        case .starting: return "starting"
+        case .stopping: return "stopping"
+        case .stopped: return "stopped"
+        case .unknown: return "status unknown"
+        }
+    }
 }
 
 public struct MenuProject: Identifiable, Sendable, Equatable {
@@ -16,6 +28,7 @@ public struct MenuProject: Identifiable, Sendable, Equatable {
     public let subtitle: String
     public let state: ProjectVisualState
     public let repoRoot: String?
+    public let repoExists: Bool
     public let openURL: URL?
     public let backend: String?
     public let alwaysOn: Bool
@@ -27,6 +40,7 @@ public struct MenuProject: Identifiable, Sendable, Equatable {
         subtitle: String,
         state: ProjectVisualState,
         repoRoot: String?,
+        repoExists: Bool = true,
         openURL: URL?,
         backend: String?,
         alwaysOn: Bool,
@@ -37,10 +51,18 @@ public struct MenuProject: Identifiable, Sendable, Equatable {
         self.subtitle = subtitle
         self.state = state
         self.repoRoot = repoRoot
+        self.repoExists = repoExists
         self.openURL = openURL
         self.backend = backend
         self.alwaysOn = alwaysOn
         self.canAct = canAct
+    }
+
+    public var openTargetLabel: String {
+        if let host = openURL?.host, !host.isEmpty {
+            return host
+        }
+        return name
     }
 }
 
@@ -57,7 +79,107 @@ public enum StatusIconState: Sendable, Equatable {
     case daemonOff
     case idle
     case running(Int)
+    case transitioning
+    case unknown
     case failure
+}
+
+public struct StatusItemPresentation: Sendable, Equatable {
+    public let icon: StatusIconState
+    public let toolTip: String
+    public let accessibilityLabel: String
+
+    public init(icon: StatusIconState, toolTip: String, accessibilityLabel: String) {
+        self.icon = icon
+        self.toolTip = toolTip
+        self.accessibilityLabel = accessibilityLabel
+    }
+}
+
+public enum MenuSectionKind: Sendable, Equatable {
+    case running
+    case transitioning
+    case attention
+    case unknown
+    case stopped
+}
+
+public struct MenuProjectSection: Sendable, Equatable {
+    public let kind: MenuSectionKind
+    public let title: String
+    public let projects: [MenuProject]
+    public let collapsible: Bool
+
+    public init(kind: MenuSectionKind, title: String, projects: [MenuProject], collapsible: Bool) {
+        self.kind = kind
+        self.title = title
+        self.projects = projects
+        self.collapsible = collapsible
+    }
+}
+
+public enum ProjectLifecycleAction: Sendable, Equatable {
+    case busy(help: String)
+    case stop(enabled: Bool, help: String)
+    case start(enabled: Bool, help: String)
+    case unavailable(help: String)
+}
+
+public struct ProjectActions: Sendable, Equatable {
+    public let isBusy: Bool
+    public let canOpen: Bool
+    public let openHelp: String?
+    public let canViewLogs: Bool
+    public let logsHelp: String?
+    public let lifecycle: ProjectLifecycleAction
+
+    public init(
+        isBusy: Bool,
+        canOpen: Bool,
+        openHelp: String?,
+        canViewLogs: Bool,
+        logsHelp: String?,
+        lifecycle: ProjectLifecycleAction
+    ) {
+        self.isBusy = isBusy
+        self.canOpen = canOpen
+        self.openHelp = openHelp
+        self.canViewLogs = canViewLogs
+        self.logsHelp = logsHelp
+        self.lifecycle = lifecycle
+    }
+}
+
+public enum DaemonBodyAction: Sendable, Equatable {
+    case none
+    case start(title: String, enabled: Bool)
+    case restart(title: String, enabled: Bool)
+    case retry(title: String, enabled: Bool)
+}
+
+public struct DaemonActions: Sendable, Equatable {
+    public let bodyAction: DaemonBodyAction
+    public let footerShowLogs: Bool
+    public let footerShowStart: Bool
+    public let footerShowRestart: Bool
+    public let footerShowStop: Bool
+    public let footerShowsProgress: Bool
+
+    public init(
+        bodyAction: DaemonBodyAction,
+        footerShowLogs: Bool,
+        footerShowStart: Bool,
+        footerShowRestart: Bool,
+        footerShowStop: Bool,
+        footerShowsProgress: Bool
+    ) {
+        self.bodyAction = bodyAction
+        self.footerShowLogs = footerShowLogs
+        self.footerShowStart = footerShowStart
+        self.footerShowRestart = footerShowRestart
+        self.footerShowStop = footerShowStop
+        self.footerShowsProgress = footerShowsProgress
+    }
 }
 
 public struct MenuSnapshot: Sendable, Equatable {
@@ -94,23 +216,107 @@ public struct MenuSnapshot: Sendable, Equatable {
     }
 
     public var runningProjects: [MenuProject] {
-        projects.filter { $0.state == .running || $0.state == .starting || $0.state == .stopping }
+        projects.filter { $0.state == .running }
+    }
+
+    public var transitioningProjects: [MenuProject] {
+        projects.filter { $0.state == .starting || $0.state == .stopping }
     }
 
     public var attentionProjects: [MenuProject] {
         projects.filter { $0.state == .failed || $0.state == .degraded }
     }
 
+    public var unknownProjects: [MenuProject] {
+        projects.filter { $0.state == .unknown }
+    }
+
     public var stoppedProjects: [MenuProject] {
-        projects.filter { $0.state == .stopped || $0.state == .unknown }
+        projects.filter { $0.state == .stopped }
     }
 
     public var runningCount: Int {
-        projects.filter { $0.state == .running || $0.state == .degraded }.count
+        runningProjects.count
+    }
+
+    public var startingCount: Int {
+        projects.filter { $0.state == .starting }.count
+    }
+
+    public var stoppingCount: Int {
+        projects.filter { $0.state == .stopping }.count
     }
 
     public var failedCount: Int {
         projects.filter { $0.state == .failed }.count
+    }
+
+    public var degradedCount: Int {
+        projects.filter { $0.state == .degraded }.count
+    }
+
+    public var unknownCount: Int {
+        unknownProjects.count
+    }
+
+    public var stoppedCount: Int {
+        stoppedProjects.count
+    }
+
+    public var isTrueIdle: Bool {
+        guard case .running = daemon else { return false }
+        guard runtimeOk != false else { return false }
+        return runningCount == 0
+            && startingCount == 0
+            && stoppingCount == 0
+            && failedCount == 0
+            && degradedCount == 0
+            && unknownCount == 0
+    }
+
+    public var projectSections: [MenuProjectSection] {
+        var sections: [MenuProjectSection] = []
+        let running = runningProjects
+        if !running.isEmpty {
+            sections.append(MenuProjectSection(kind: .running, title: "RUNNING", projects: running, collapsible: false))
+        }
+        let transitioning = transitioningProjects
+        if !transitioning.isEmpty {
+            let title: String
+            if stoppingCount == 0 {
+                title = "STARTING"
+            } else if startingCount == 0 {
+                title = "STOPPING"
+            } else {
+                title = "IN PROGRESS"
+            }
+            sections.append(MenuProjectSection(kind: .transitioning, title: title, projects: transitioning, collapsible: false))
+        }
+        let attention = attentionProjects
+        if !attention.isEmpty {
+            sections.append(MenuProjectSection(kind: .attention, title: "NEEDS ATTENTION", projects: attention, collapsible: false))
+        }
+        let unknown = unknownProjects
+        if !unknown.isEmpty {
+            sections.append(MenuProjectSection(kind: .unknown, title: "UNKNOWN", projects: unknown, collapsible: false))
+        }
+        let stopped = stoppedProjects
+        if !stopped.isEmpty {
+            let inlineStopped = running.isEmpty
+                && transitioning.isEmpty
+                && attention.isEmpty
+                && unknown.isEmpty
+                && stopped.count <= 5
+            sections.append(
+                MenuProjectSection(
+                    kind: .stopped,
+                    title: inlineStopped ? "STOPPED" : "Stopped (\(stopped.count))",
+                    projects: stopped,
+                    collapsible: !inlineStopped
+                )
+            )
+        }
+        return sections
     }
 
     public var statusIcon: StatusIconState {
@@ -122,11 +328,17 @@ public struct MenuSnapshot: Sendable, Equatable {
         case .loading:
             return .idle
         case .running:
-            if failedCount > 0 || runtimeOk == false {
+            if failedCount > 0 || degradedCount > 0 || runtimeOk == false {
                 return .failure
             }
             if runningCount > 0 {
                 return .running(runningCount)
+            }
+            if startingCount > 0 || stoppingCount > 0 {
+                return .transitioning
+            }
+            if unknownCount > 0 {
+                return .unknown
             }
             return .idle
         }
@@ -145,19 +357,195 @@ public struct MenuSnapshot: Sendable, Equatable {
         case .error:
             return "Could not read status"
         case .running:
+            var parts: [String] = []
+            if runningCount > 0 { parts.append("\(runningCount) running") }
+            if startingCount > 0 { parts.append("\(startingCount) starting") }
+            if stoppingCount > 0 { parts.append("\(stoppingCount) stopping") }
+            if failedCount > 0 { parts.append("\(failedCount) failed") }
+            if degradedCount > 0 { parts.append("\(degradedCount) degraded") }
+
             if runtimeOk == false {
-                return "Docker engine down"
+                if parts.isEmpty {
+                    return "Docker engine down"
+                }
+                return "Docker engine down · \(parts.joined(separator: " · "))"
             }
-            if failedCount > 0 && runningCount > 0 {
-                return "\(runningCount) running · \(failedCount) failed"
+
+            if unknownCount > 0 {
+                parts.append("\(unknownCount) unknown")
             }
-            if failedCount > 0 {
-                return "\(failedCount) failed"
+
+            if !parts.isEmpty {
+                return parts.joined(separator: " · ")
             }
-            if runningCount > 0 {
-                return "\(runningCount) running"
+
+            return projects.isEmpty ? "No projects yet" : "Idle · \(stoppedCount) stopped"
+        }
+    }
+
+    public var statusItemPresentation: StatusItemPresentation {
+        let summary = headerSummary
+        let accessibleSummary = summary.replacingOccurrences(of: " · ", with: ", ")
+        return StatusItemPresentation(
+            icon: statusIcon,
+            toolTip: "Hack — \(summary)",
+            accessibilityLabel: "Hack, \(accessibleSummary)"
+        )
+    }
+
+    public func projectActions(
+        for project: MenuProject,
+        isProjectBusy: Bool,
+        isDaemonBusy: Bool
+    ) -> ProjectActions {
+        let daemonIsRunning: Bool
+        if case .running = daemon {
+            daemonIsRunning = true
+        } else {
+            daemonIsRunning = false
+        }
+
+        let isBusy = isProjectBusy || project.state == .stopping
+        let engineUnavailable = runtimeOk == false && project.backend != "native"
+        let hasCheckout = project.repoRoot != nil && project.repoExists
+
+        let disabledReason: String?
+        if !daemonIsRunning {
+            disabledReason = "hackd is not running"
+        } else if isDaemonBusy {
+            disabledReason = "Waiting for hackd"
+        } else if !hasCheckout {
+            disabledReason = "Checkout not found"
+        } else if engineUnavailable {
+            disabledReason = "Docker engine is not running"
+        } else if !project.canAct {
+            disabledReason = "Action unavailable"
+        } else {
+            disabledReason = nil
+        }
+
+        let canActNow = daemonIsRunning
+            && !isBusy
+            && !isDaemonBusy
+            && hasCheckout
+            && !engineUnavailable
+            && project.canAct
+
+        let canOpen = daemonIsRunning
+            && !isBusy
+            && (project.state == .running || project.state == .degraded)
+            && project.openURL != nil
+        let openHelp = canOpen ? "Open \(project.openTargetLabel)" : nil
+
+        let canViewLogs = daemonIsRunning
+            && !isBusy
+            && hasCheckout
+            && !engineUnavailable
+            && project.state != .stopped
+        let logsHelp = canViewLogs ? "View logs for \(project.name)" : nil
+
+        let lifecycle: ProjectLifecycleAction
+        if isBusy {
+            let help = project.state == .stopping ? "Stopping \(project.name)" : "Working on \(project.name)…"
+            lifecycle = .busy(help: help)
+        } else {
+            switch project.state {
+            case .running, .degraded, .starting:
+                lifecycle = .stop(
+                    enabled: canActNow,
+                    help: canActNow ? "Stop \(project.name)" : (disabledReason ?? "Stop unavailable")
+                )
+            case .stopped, .failed:
+                lifecycle = .start(
+                    enabled: canActNow,
+                    help: canActNow ? "Start \(project.name)" : (disabledReason ?? "Start unavailable")
+                )
+            case .unknown:
+                let help = engineUnavailable ? "Docker engine is not running" : "Status unknown — actions disabled"
+                lifecycle = .unavailable(help: help)
+            case .stopping:
+                lifecycle = .busy(help: "Stopping \(project.name)")
             }
-            return projects.isEmpty ? "No projects yet" : "Idle · \(projects.count) stopped"
+        }
+
+        return ProjectActions(
+            isBusy: isBusy,
+            canOpen: canOpen,
+            openHelp: openHelp,
+            canViewLogs: canViewLogs,
+            logsHelp: logsHelp,
+            lifecycle: lifecycle
+        )
+    }
+
+    public func daemonActions(isDaemonBusy: Bool, isRefreshing: Bool = false) -> DaemonActions {
+        let hasCli = cliPath != nil
+        let hasLogs = logPath != nil
+
+        switch daemon {
+        case .loading:
+            return DaemonActions(
+                bodyAction: .none,
+                footerShowLogs: !isDaemonBusy && hasLogs,
+                footerShowStart: false,
+                footerShowRestart: false,
+                footerShowStop: false,
+                footerShowsProgress: isDaemonBusy
+            )
+        case .cliMissing:
+            return DaemonActions(
+                bodyAction: .none,
+                footerShowLogs: false,
+                footerShowStart: false,
+                footerShowRestart: false,
+                footerShowStop: false,
+                footerShowsProgress: false
+            )
+        case .off:
+            return DaemonActions(
+                bodyAction: .start(
+                    title: isDaemonBusy ? "Starting…" : "Start daemon",
+                    enabled: !isDaemonBusy && hasCli
+                ),
+                footerShowLogs: !isDaemonBusy && hasLogs,
+                footerShowStart: false,
+                footerShowRestart: false,
+                footerShowStop: false,
+                footerShowsProgress: isDaemonBusy
+            )
+        case .mismatch:
+            return DaemonActions(
+                bodyAction: .restart(
+                    title: isDaemonBusy ? "Restarting…" : "Restart daemon",
+                    enabled: !isDaemonBusy && hasCli
+                ),
+                footerShowLogs: !isDaemonBusy && hasLogs,
+                footerShowStart: false,
+                footerShowRestart: false,
+                footerShowStop: false,
+                footerShowsProgress: isDaemonBusy
+            )
+        case .error:
+            return DaemonActions(
+                bodyAction: .retry(
+                    title: isRefreshing ? "Retrying…" : "Retry",
+                    enabled: !isRefreshing
+                ),
+                footerShowLogs: !isDaemonBusy && hasLogs,
+                footerShowStart: false,
+                footerShowRestart: false,
+                footerShowStop: false,
+                footerShowsProgress: isDaemonBusy
+            )
+        case .running:
+            return DaemonActions(
+                bodyAction: .none,
+                footerShowLogs: !isDaemonBusy && hasLogs,
+                footerShowStart: false,
+                footerShowRestart: !isDaemonBusy && hasCli,
+                footerShowStop: !isDaemonBusy && hasCli,
+                footerShowsProgress: isDaemonBusy
+            )
         }
     }
 }
@@ -185,7 +573,9 @@ public enum StateReducer {
             if states.contains("starting") { return .starting }
             if states.contains("stopping") { return .stopping }
             if states.contains("running") { return .running }
-            if states.allSatisfy({ $0 == "stopped" }) { return .stopped }
+            if !states.isEmpty && states.count == services.count && states.allSatisfy({ $0 == "stopped" }) {
+                return .stopped
+            }
         }
 
         if row.backend != "native" && runtimeOk == false {
@@ -219,16 +609,32 @@ public enum StateReducer {
             }
         }
 
-        if let host = row.devHost, !host.isEmpty {
-            return host
+        let resolvedHost: String? = {
+            if let host = row.devHost, !host.isEmpty {
+                return host
+            }
+            if let openUrl = row.openUrl, let parsed = URL(string: openUrl), let host = parsed.host, !host.isEmpty {
+                return host
+            }
+            return nil
+        }()
+
+        switch state {
+        case .starting:
+            return resolvedHost.map { "starting · \($0)" } ?? "starting…"
+        case .stopping:
+            return resolvedHost.map { "stopping · \($0)" } ?? "stopping…"
+        case .unknown:
+            if let reason = row.stateReason, !reason.isEmpty {
+                return reason
+            }
+            return resolvedHost.map { "status unknown · \($0)" } ?? "status unknown"
+        case .running, .degraded, .failed, .stopped:
+            if let resolvedHost {
+                return resolvedHost
+            }
+            return row.backend ?? "project"
         }
-        if let openUrl = row.openUrl, let parsed = URL(string: openUrl), let host = parsed.host {
-            return host
-        }
-        if state == .unknown {
-            return "status unknown"
-        }
-        return row.backend ?? "project"
     }
 
     public static func resolveOpenURL(from row: ProjectRowPayload) -> URL? {
@@ -270,6 +676,7 @@ public enum StateReducer {
                 subtitle: subtitle,
                 state: state,
                 repoRoot: row.repoRoot,
+                repoExists: repoExists,
                 openURL: resolveOpenURL(from: row),
                 backend: row.backend,
                 alwaysOn: row.autostart?.enabled == true,
@@ -287,10 +694,13 @@ public enum StateReducer {
 
     private static func sortRank(_ state: ProjectVisualState) -> Int {
         switch state {
-        case .running, .starting, .stopping: return 0
-        case .failed, .degraded: return 1
-        case .stopped: return 2
-        case .unknown: return 3
+        case .running: return 0
+        case .starting: return 1
+        case .stopping: return 2
+        case .failed: return 3
+        case .degraded: return 4
+        case .unknown: return 5
+        case .stopped: return 6
         }
     }
 

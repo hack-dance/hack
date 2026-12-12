@@ -19,7 +19,7 @@ final class AppController {
     let appearanceOverride: AppearanceMode?
     let fixtureName: String?
 
-    var onStatusIconChanged: ((StatusIconState) -> Void)?
+    var onStatusItemChanged: ((StatusItemPresentation) -> Void)?
     var onClosePopover: (() -> Void)?
 
     private var watchTask: Task<Void, Never>?
@@ -51,7 +51,7 @@ final class AppController {
     }
 
     func start() {
-        onStatusIconChanged?(snapshot.statusIcon)
+        onStatusItemChanged?(snapshot.statusItemPresentation)
         guard fixtureName == nil else { return }
         guard watchTask == nil else { return }
         startWatchTask()
@@ -353,10 +353,11 @@ final class AppController {
 
     private func updateSnapshot(_ next: MenuSnapshot) {
         snapshotRevision &+= 1
-        let oldIcon = snapshot.statusIcon
+        let oldPresentation = snapshot.statusItemPresentation
         snapshot = next
-        if oldIcon != next.statusIcon {
-            onStatusIconChanged?(next.statusIcon)
+        let nextPresentation = next.statusItemPresentation
+        if oldPresentation != nextPresentation {
+            onStatusItemChanged?(nextPresentation)
         }
     }
 

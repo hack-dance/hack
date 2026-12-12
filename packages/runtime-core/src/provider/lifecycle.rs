@@ -3561,14 +3561,21 @@ fn down_observed(
         pool_users::refuse_live_runs(&candidate.state_root)?;
     }
     memory_return::cancel_scheduled(&root(candidate));
-    // HACK-3388: recover strictly a legacy pre-Phase-3 (`next.36`) interrupted first create
-    // (`phase == "creating"`, `created == false`, no provider process, no `hack-vmm` machine.json,
-    // and a legacy `smolvm.db` present) on `down`, clearing the verified legacy record before
-    // returning the pool to `initializing`. Non-legacy `hack-vmm` creates keep `recovery_required`.
+    // HACK-3388: automatic `creating -> initializing` recovery on `down` is strictly limited to
+    // a legacy pre-Phase-3 (`next.36`) interrupted first create (`phase == "creating"`,
+    // `created == false`, no provider process, no `hack-vmm` machine.json, and an outstanding
+    // verified `smolvm.db` row). Non-legacy `hack-vmm` interrupted creates stay in `creating`
+    // until explicit `runtime recover`.
     let legacy_interrupted_create = is_legacy_interrupted_create(candidate, &owner)?;
     if legacy_interrupted_create {
         interrupted::recover(candidate, &mut owner, &lock)?;
     }
+    // Any uncreated `initializing` pool with no recorded provider process (not legacy-only:
+    // this covers both legacy recovery above and any non-legacy `hack-vmm` pool returned to
+    // `initializing` by explicit `runtime recover`, plus repeat `down` calls) has no live
+    // provider to verify or stop, so treat it as already stopped (skipping `verify_for_stop`
+    // and `verify_live` while still releasing host authority/publication and clearing any
+    // scheduled memory return).
     let stopped = stopped
         || legacy_interrupted_create
         || (owner.phase == "initializing" && !owner.created && owner.process.is_none());

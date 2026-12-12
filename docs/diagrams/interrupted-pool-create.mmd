@@ -1,0 +1,71 @@
+---
+title: InterruptedCreate · recovery
+---
+stateDiagram-v2
+    direction TB
+    classDef ok stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+    state "directory-clean" as directory_clean
+    state "row-deleted" as row_deleted
+    [*] --> idle
+    idle --> checked : Begin [Allowed]
+    idle --> refused : Begin [not Allowed]
+    idle --> stopped : DownStopped
+    idle --> create : FreshUp
+    committed --> idle : FinishRecovery
+    checked --> directory_clean : CleanDirectory [safe]
+    checked --> refused : CleanDirectory [unsafe]
+    directory_clean --> row_deleted : DeleteRow
+    row_deleted --> committed : Commit
+    directory_clean --> idle : Crash
+    row_deleted --> idle : Crash
+    committed --> create : Create
+    note right of checked
+        INV NoRecoverUnderProcess
+        Both executable censuses run
+        even if binaries are missing.
+        Present or unknown refuses.
+        Creating, not created, no
+        recorded process, no disks,
+        no machine.json or foreign row.
+        Up/down also need exact own
+        legacy row; explicit recover
+        accepts absent/empty DB too.
+    end note
+    note right of directory_clean
+        CleanDirectory only removes
+        an empty user-owned directory.
+        Partial and symlink paths
+        refuse with content retained.
+        INV NoDataLoss
+        INV NoForeignDelete
+        INV NoForeignCleanup
+        Foreign rows refuse before
+        any directory is removed.
+    end note
+    note right of idle
+        A crash after DeleteRow leaves
+        creating with the row absent.
+        Retry with explicit recover.
+        Up preflight is outside this
+        model and can refuse earlier.
+    end note
+    note right of committed
+        phase is initializing.
+        INV NoAutoRecoverNonLegacy
+        INV NoDeadEnd: directory absent
+        permits another create attempt.
+        Create is not a running VM.
+    end note
+    note left of stopped
+        INV NoStoppedProcess
+        DownStopped: initializing,
+        not created, no recorded
+        process; provider verify
+        is not needed.
+    end note
+    class checked wait
+    class refused fail
+    class committed ok
+    class stopped ok

@@ -651,6 +651,17 @@ another test's spawned child to inherit a socket and delay EOF. Retries are zero
 The admission-pool test group retains the old mutex's serialization of whole-host
 disk-handle scans. Ignored helpers remain ignored and their owning tests still invoke
 them explicitly; `cargo test --doc` runs separately because nextest omits doctests.
+
+On Linux, Candidate core sets `HACK_LINUX_CENSUS_ISOLATION=1` to run each
+interrupted-create and process-census fixture in a separate Docker PID namespace
+with its own `/proc`. A same-user process with an unreadable or deleted executable
+can otherwise make an absence check inconclusive, even with one process per test.
+The wrapper mounts the Cargo build profile read-only at its original path so
+the installed-candidate test invokes the compiled `hack-native`. Docker failures
+fail the test. Local runs use the host by default. To reproduce CI isolation
+on Ubuntu with Docker and the pinned nextest, set the same variable and
+`HACK_RUST_TEST_RUNNER=nextest` when running `bun run test:local`.
+
 Use the existing `run_isolated` helper for a fixture that asserts a closed
 descriptor number is invalid or waits for EOF on a macOS socket pair. This
 also isolates those assertions when stock Cargo runs tests in one process.

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   nativeInPlaceRestartLifecycleEligible,
   nativeInPlaceRestartRequested,
+  nativeInPlaceStopSignals,
   tryNativeInPlaceRestart,
 } from "../src/backends/native-project-restart-in-place.ts";
 import type {
@@ -18,6 +19,7 @@ import {
 import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
 import { withCommandTimings } from "../src/lib/command-timings.ts";
 import { readTimingLine } from "../src/lib/timing-record.ts";
+import { withOwnedProcessListeners } from "./helpers/owned-process-listeners.ts";
 
 const run: NativeProjectRun = {
   run: "a".repeat(32),
@@ -73,6 +75,10 @@ function harness(opts: {
           return {
             signal: controller.signal,
             interruptedExit: () => 143,
+            handOff: () => {
+              events.push("handoff");
+            },
+            stopRequested: () => controller.signal.aborted,
             dispose: () => {
               events.push("dispose");
             },
@@ -250,4 +256,31 @@ test("a restart applied in place records cli.restart.inplace; a fallback does no
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("a stop before hand-off aborts the attempt; after it, it is only recorded", async () => {
+  await withOwnedProcessListeners("SIGTERM", () => {
+    const before = nativeInPlaceStopSignals();
+    try {
+      process.emit("SIGTERM");
+      expect(before.signal.aborted).toBe(true);
+      expect(before.stopRequested()).toBe(true);
+      expect(before.interruptedExit()).toBe(143);
+    } finally {
+      before.dispose();
+    }
+    const after = nativeInPlaceStopSignals();
+    try {
+      after.handOff();
+      process.emit("SIGTERM");
+      // The start's own handling owns this request: no second cancellation,
+      // but the attempt can no longer fall back.
+      expect(after.signal.aborted).toBe(false);
+      expect(after.stopRequested()).toBe(true);
+    } finally {
+      after.dispose();
+    }
+    // Disposed handlers are gone: no listener of this attempt remains.
+    expect(process.listenerCount("SIGTERM")).toBe(0);
+  });
 });

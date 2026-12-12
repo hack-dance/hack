@@ -209,10 +209,10 @@ fn restart_case(case: Case) {
     .unwrap();
     let web_inspection = Rc::new(RefCell::new(Value::Null));
     let effects: Effects = Rc::new(RefCell::new(Vec::new()));
-    let started_values = BTreeMap::from([(
-        "web".to_owned(),
-        BTreeMap::from([("TOKEN".to_owned(), "one".to_owned())]),
-    )]);
+    // The owner started without private values. Compose declares none, so the
+    // compiled input admits none; a value only in the restart request is a
+    // change the keyed digest refuses before anything is compiled.
+    let started_values: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let restart_values = if case == Case::ManagedChanged {
         BTreeMap::from([(
             "web".to_owned(),

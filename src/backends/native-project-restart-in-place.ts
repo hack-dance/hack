@@ -61,8 +61,42 @@ export function nativeInPlaceRestartLifecycleEligible(
   return empty(lifecycle);
 }
 
+/**
+ * Stop requests of an in-place attempt. Before hand-off a request aborts the
+ * attempt's signal. From hand-off the start's own handling owns requests; the
+ * listeners stay installed (so no request ends the process with the restart
+ * lock held while the start's handlers are already gone) but only record it,
+ * and a recorded request forbids any fallback.
+ */
+export function nativeInPlaceStopSignals() {
+  const restart = nativeRestartStopSignals();
+  let handedOff = false;
+  let requestedAfterHandOff = false;
+  const controller = new AbortController();
+  restart.signal.addEventListener(
+    "abort",
+    () => {
+      if (handedOff) {
+        requestedAfterHandOff = true;
+      } else {
+        controller.abort();
+      }
+    },
+    { once: true }
+  );
+  return {
+    signal: controller.signal,
+    interruptedExit: restart.interruptedExit,
+    handOff: () => {
+      handedOff = true;
+    },
+    stopRequested: () => controller.signal.aborted || requestedAfterHandOff,
+    dispose: restart.dispose,
+  };
+}
+
 const DEFAULTS = {
-  signals: nativeRestartStopSignals,
+  signals: nativeInPlaceStopSignals,
   lock: withNativeRestartLock,
   load: loadNativeProjectRun,
   pending: loadNativeRestartIntent,
@@ -141,6 +175,8 @@ export async function tryNativeInPlaceRestart(opts: {
     readonly signal: AbortSignal;
     readonly onDispatch: () => void;
     readonly onApplied: () => void;
+    /** The start installed its own stop handling. */
+    readonly onHandOff: () => void;
   }) => Promise<number>;
   readonly dependencies?: Partial<typeof DEFAULTS>;
 }): Promise<number | undefined> {
@@ -148,10 +184,14 @@ export async function tryNativeInPlaceRestart(opts: {
   const stop = deps.signals();
   try {
     return await deps.lock(opts.scope, async () => {
-      if (stop.signal.aborted) {
+      if (stop.stopRequested()) {
         return stop.interruptedExit();
       }
       const run = await selectInPlaceRun({ ...opts, deps });
+      // Selection awaited: a stop request that arrived meanwhile wins.
+      if (stop.stopRequested()) {
+        return stop.interruptedExit();
+      }
       if (!run) {
         return undefined;
       }
@@ -167,12 +207,13 @@ export async function tryNativeInPlaceRestart(opts: {
             dispatched = true;
           },
           onApplied: () => endTiming?.(),
+          onHandOff: stop.handOff,
         });
       } catch (error) {
         const outcome = classifyInPlaceFailure({
           error,
           dispatched,
-          aborted: stop.signal.aborted,
+          aborted: stop.stopRequested(),
         });
         if (outcome === "exit") {
           return stop.interruptedExit();

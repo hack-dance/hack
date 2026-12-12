@@ -1,0 +1,34 @@
+import { join } from "node:path";
+import { runCli } from "../../packages/cli/index.ts";
+
+// Bundle fixture entrypoint. Observe the committed home after the real command
+// handler, independently of the public JSON (which omits filesystem paths).
+const root = process.env.HOME;
+if (!(root && (await Bun.file(join(root, "fixture")).exists()))) {
+  throw new Error("Missing fixture home");
+}
+const code = await runCli(Bun.argv.slice(2));
+const env = process.env;
+await Bun.write(
+  join(root, "outcome"),
+  JSON.stringify({
+    backend: env.HACK_RUNTIME_BACKEND,
+    caller: env.HACK_HOME === join(root, "caller"),
+    owner:
+      env.HACK_HOME === join(root, "channel/versions/5.0.0-next.1/cli-home"),
+    native:
+      env.HACK_NATIVE_HOME ===
+      join(root, "channel/versions/5.0.0-next.1/native-home"),
+    direct: env.HACK_NATIVE_HOME === join(root, "caller/native-runtime"),
+    global: env.HACK_GLOBAL_CONFIG_PATH === join(root, "settings.json"),
+    clean: !(env.HACK_NATIVE_BINARY || env.HACK_NATIVE_HOME),
+    pending: Object.keys(env).some((key) =>
+      [
+        "HACK_CANDIDATE_DEFAULT",
+        "HACK_CANDIDATE_NATIVE_HOME",
+        "HACK_CANDIDATE_CLI_HOME",
+      ].includes(key)
+    ),
+  })
+);
+process.exit(code);

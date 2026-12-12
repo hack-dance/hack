@@ -1,4 +1,5 @@
-import { isAbsolute } from "node:path";
+import { lstat, readdir } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { YAML } from "bun";
 import {
   resolveComposeCommandTarget,
@@ -8,10 +9,13 @@ import {
   containerOwnership,
   listDockerProjectContainers,
 } from "../lib/compose-instance-stop.ts";
+import { internalOverrideStorePath } from "../lib/compose-internal-override-store.ts";
 import { isComposeProjectName } from "../lib/compose-project-name.ts";
+import { resolveGlobalHackDir } from "../lib/config-paths.ts";
 import { DATA_BACKUP_VOLUME_NAME } from "../lib/data-backup-format.ts";
 import {
   COMPOSE_PROJECT_LABEL,
+  plainLocalVolume,
   planDeclaredVolumes,
 } from "../lib/data-backup-volumes.ts";
 import {
@@ -80,7 +84,7 @@ export async function observeComposeProject(
       branchOption: options.branch,
       quiet: true,
     });
-    const executeDocker = createProjectDockerExec();
+    const executeDocker = boundedInventory(createProjectDockerExec());
     const target = await resolveComposeCommandTarget({
       project,
       cfg,
@@ -100,9 +104,10 @@ export async function observeComposeProject(
     return await withProcessDeadline(Date.now() + 5000, () =>
       observeDockerCopy({
         cwd: project.projectDir,
+        branch,
         composeFile: project.composeFile,
         env,
-        executeDocker: boundedInventory(executeDocker),
+        executeDocker,
         composeProject,
       })
     );
@@ -114,6 +119,7 @@ export async function observeComposeProject(
 
 type Copy = {
   readonly cwd: string;
+  readonly branch: string | null;
   readonly composeFile: string;
   readonly composeProject: string;
   readonly env: Readonly<Record<string, string>>;
@@ -123,6 +129,11 @@ type Copy = {
 // A warning, partial capture or invalid path encoding cannot prove absence.
 function boundedInventory(executeDocker: typeof exec): typeof exec {
   return async (argv, opts) => {
+    // Dynamic Compose name expansion requires the project's interpolation
+    // environment. Selection must never pass those values to a plugin.
+    if (argv[1] === "compose") {
+      return { exitCode: 1, stdout: "", stderr: "" };
+    }
     const result = await executeDocker(argv, {
       ...opts,
       maxStdoutBytes: opts?.maxStdoutBytes ?? 256 * 1024,
@@ -174,6 +185,67 @@ async function observeDockerCopy(copy: Copy): Promise<ComposeEvidence> {
     : "unknown";
 }
 
+const OVERRIDE = /^(?:docker-)?compose(?:\..+)?\.override\.ya?ml$/i;
+
+// The start path may generate files and resolve secrets. Never run it for a
+// selection read. Without a project label, a base-only model cannot exclude
+// an unlabelled volume named only in a second file.
+async function hasAdditionalInputs(copy: Copy): Promise<boolean> {
+  const { cwd, branch, env } = copy;
+  if (
+    env.COMPOSE_FILE ||
+    process.env.COMPOSE_FILE ||
+    env.COMPOSE_ENV_FILES ||
+    process.env.COMPOSE_ENV_FILES
+  ) {
+    return true;
+  }
+  const optional = async (path: string) => {
+    try {
+      return await lstat(path);
+    } catch (error) {
+      if (isRecord(error) && error.code === "ENOENT") {
+        return null;
+      }
+      throw error;
+    }
+  };
+  if (
+    await optional(
+      internalOverrideStorePath({
+        hackHome: resolveGlobalHackDir(),
+        projectDir: cwd,
+        branch,
+      })
+    )
+  ) {
+    return true;
+  }
+  for (const path of [
+    cwd,
+    join(cwd, ".internal"),
+    ...(branch ? [join(cwd, ".branch")] : []),
+  ]) {
+    const info = await optional(path);
+    if (!info) {
+      continue;
+    }
+    if (!info.isDirectory()) {
+      return true;
+    }
+    const relevant =
+      path === join(cwd, ".branch")
+        ? (name: string) =>
+            name === `compose.${branch}.override.yml` ||
+            name === `compose.${branch}.runtime.override.yml`
+        : (name: string) => OVERRIDE.test(name);
+    if ((await readdir(path)).some(relevant)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function observeVolumes(copy: Copy): Promise<ComposeEvidence> {
   const { composeProject, cwd, env } = copy;
   const list = async (filter: string, format: string) => {
@@ -210,12 +282,16 @@ async function observeVolumes(copy: Copy): Promise<ComposeEvidence> {
   const model: unknown = YAML.parse(await Bun.file(copy.composeFile).text());
   if (
     !(isRecord(model) && isRecord(model.services)) ||
-    model.include !== undefined
+    model.include !== undefined ||
+    Object.values(model.services).some(
+      (service) => !isRecord(service) || service.extends !== undefined
+    ) ||
+    (await hasAdditionalInputs(copy))
   ) {
     return "unknown";
   }
   const plan = planDeclaredVolumes({ ...model, name: composeProject });
-  if (plan.external.length) {
+  if (plan.external.length || !plan.declared.every(plainLocalVolume)) {
     return "unknown";
   }
   for (const { name } of plan.declared) {

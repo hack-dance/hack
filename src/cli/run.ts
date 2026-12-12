@@ -32,6 +32,11 @@ import {
   writeStartBlocker,
 } from "../ui/start-refusal-output.ts";
 import {
+  activateCandidate,
+  candidateScope,
+  takeCandidate,
+} from "./candidate-engine.ts";
+import {
   type AnyCommandSpec,
   CliUsageError,
   collectAllowedOptionNames,
@@ -158,7 +163,13 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     beginComposeBuildWarnings(opts.json === true);
     const handler = resolved.command.handler;
     const cwd = process.cwd();
-    engine = await resolveInvocationEngine({ handlerPath, cwd, opts });
+    const selection = await prepareInvocation({
+      handlerPath,
+      cwd,
+      opts,
+      key: pos.key,
+    });
+    engine = selection.engine;
     const invoke = () =>
       handler({
         ctx: { cwd, cli },
@@ -168,6 +179,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           raw: { argv, positionals: resolved.remainingPositionals },
         },
       });
+    if (selection.settings) {
+      return await candidateScope.run(selection.settings, invoke);
+    }
     return await (engine ? runtimeEngineScope.run(engine, invoke) : invoke());
   } catch (error: unknown) {
     const sensitiveError = resolveSensitiveOutputError(argv);
@@ -210,12 +224,43 @@ const PROJECT_ENGINE_COMMANDS = new Set([
   "config adopt",
 ]);
 
-/** Discover project settings only for commands that own runtime selection. */
-async function resolveInvocationEngine(input: {
+type Invocation = {
   readonly handlerPath: readonly string[];
   readonly cwd: string;
   readonly opts: Readonly<Record<string, unknown>>;
-}): Promise<EngineSelection | undefined> {
+};
+
+async function prepareInvocation(
+  input: Invocation & { readonly key: unknown }
+) {
+  const candidate = takeCandidate();
+  const { handlerPath } = input;
+  // Settings commands own their own discovery and always read or write the
+  // caller's engine setting, including when native has a separate CLI home.
+  if (
+    candidate &&
+    handlerPath[0] === "config" &&
+    (handlerPath[1] === "validate" || input.key === "runtime.engine")
+  ) {
+    return { settings: candidate, engine: undefined };
+  }
+  const engine = await (candidate
+    ? candidateScope.run(candidate, () => resolveInvocationEngine(input))
+    : resolveInvocationEngine(input));
+  if (candidate) {
+    await activateCandidate(candidate, engine?.engine ?? "native");
+  }
+  return { engine, settings: undefined };
+}
+
+function stringOption(value: unknown) {
+  return typeof value === "string" ? value : undefined;
+}
+
+/** Discover project settings only for commands that own runtime selection. */
+async function resolveInvocationEngine(
+  input: Invocation
+): Promise<EngineSelection | undefined> {
   const { handlerPath, cwd, opts } = input;
   const command = handlerPath.join(" ");
   const root = handlerPath[0] ?? "";
@@ -227,14 +272,15 @@ async function resolveInvocationEngine(input: {
   ) {
     const recovery = command === "config adopt" && opts.recover === true;
     return await resolveCliEngine({
+      defaultEngine:
+        command === "config adopt" || opts.expectComposeProject !== undefined
+          ? "compose"
+          : undefined,
       options: {
-        branch: typeof opts.branch === "string" ? opts.branch : undefined,
-        env: typeof opts.env === "string" ? opts.env : undefined,
-        target: typeof opts.target === "string" ? opts.target : undefined,
-        expectComposeProject:
-          typeof opts.expectComposeProject === "string"
-            ? opts.expectComposeProject
-            : undefined,
+        branch: stringOption(opts.branch),
+        env: stringOption(opts.env),
+        target: stringOption(opts.target),
+        expectComposeProject: stringOption(opts.expectComposeProject),
       },
       selectProject:
         opts.machine === true || recovery
@@ -243,9 +289,8 @@ async function resolveInvocationEngine(input: {
               try {
                 return await selectEngineProject({
                   cwd,
-                  path: typeof opts.path === "string" ? opts.path : undefined,
-                  project:
-                    typeof opts.project === "string" ? opts.project : undefined,
+                  path: stringOption(opts.path),
+                  project: stringOption(opts.project),
                 });
               } catch (error: unknown) {
                 // Doctor and config adopt own pending-adoption diagnostics

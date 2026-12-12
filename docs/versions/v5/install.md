@@ -120,7 +120,9 @@ how to install it and how to check it.
 
 ## Update
 
-Compose is the default backend on every platform. Updates keep your projects,
+The standard install defaults to Compose on every platform. The separate
+[prerelease channel](../guides/prereleases.md) has its own engine selection.
+Updates keep your projects,
 settings and Docker volumes.
 
 - Homebrew: `brew upgrade hack-dance/tap/hack`

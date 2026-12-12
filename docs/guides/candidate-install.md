@@ -37,8 +37,8 @@ Installation creates a private, current-user-owned `~/.hack-next` directory. Eac
 version directory holds a complete bundle. On macOS the first install creates
 a private `native-home` and `cli-home`. A manager with shared-home support binds
 each upgrade to the same directories by path, device and inode. Your stable `hack`
-(Homebrew or `~/.hack/bin/hack`) and `~/.hack` are untouched; no shell profile or PATH entry is edited. Only an
-explicit [Compose test](#test-both-backends) uses your own Hack home.
+(Homebrew or `~/.hack/bin/hack`) and `~/.hack` are untouched; no shell profile or PATH entry is edited. When you run the candidate, [Compose](#test-both-backends) uses your own Hack home.
+Stop stable hackd before testing a project that might select Compose.
 
 Run `hack-next` explicitly:
 
@@ -48,12 +48,25 @@ Run `hack-next` explicitly:
 "$HOME/.hack-next/bin/hack-next" --manager status
 ```
 
-Compose is the default for stable v5. On Apple Silicon macOS, opting into
-`hack-next` selects native with the selected installation's receipt-owned
-native and CLI homes, overriding inherited selectors such as `HACK_NATIVE_BINARY`,
-`HACK_NATIVE_HOME`, `HACK_HOME` and `HACK_GLOBAL_CONFIG_PATH`. To run the same
-verified prerelease on Compose, set `HACK_RUNTIME_BACKEND=compose`. The macOS
-launcher also accepts `HACK_RUNTIME_BACKEND=native`. On supported Linux,
+Stable v5 defaults to Compose. On Apple Silicon macOS, a candidate manager
+and bundle that support project selection check `HACK_RUNTIME_BACKEND`, then
+the project's `runtime.engine`, then your global setting. Use
+`hack-next config get runtime.engine` in the checkout to see the result.
+Older bundles keep their original launcher behavior.
+
+Without a setting, a new native-format project selects native without querying
+Docker. An existing Compose receipt, a matching container (even stopped) or a
+retained project volume keeps the selected instance on Compose after `down`.
+For a legacy project Hack checks the selected Docker engine first. If Docker
+is unavailable or ownership is unclear, the command stops before starting
+either runtime. Check the Docker context, checkout and branch before choosing
+an engine explicitly. Hack never moves data or retries a failed start on the
+other engine.
+
+Managed native commands use the verified bundle's executor and the CLI and
+native homes recorded at installation. Compose keeps your `HACK_HOME` and
+`HACK_GLOBAL_CONFIG_PATH`. Explicit `native` commands still use the native
+homes even in a Compose shell. On supported Linux,
 `hack-next` uses Compose and refuses explicit native selection. Explicit native project
 adaptation, dependency, routing and source-sharing settings still reach the CLI, as
 do the committed `.hack/native/adaptation.json` and the per-machine
@@ -139,7 +152,7 @@ bundled `hack-cli` directly or create a private `HACK_HOME` to test Compose.
 
 | Backend | Command | Hack home | Routing, DNS and TLS |
 | --- | --- | --- | --- |
-| Native (Apple Silicon macOS default) | `"$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | The receipt-owned `cli-home` and `native-home` | Native routing, set up through [the native backend reference](native-candidate.md) |
+| Native (Apple Silicon macOS) | `HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | The receipt-owned `cli-home` and `native-home` | Native routing, set up through [the native backend reference](native-candidate.md) |
 | Compose | `HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | Your own `HACK_HOME` (default `~/.hack`) and `HACK_GLOBAL_CONFIG_PATH` | Your existing global Caddy, CoreDNS and local CA |
 
 Projects and linked worktrees the native pool was started with can run together
@@ -171,9 +184,8 @@ Compose testing shares state with stable Hack:
   directory. That home has no global services, so routing, container DNS and CA
   trust are not tested.
 
-Leave `HACK_RUNTIME_BACKEND` unset, or set it to `native`, to return to the native
-default. A shell that exported `HACK_RUNTIME_BACKEND=compose` for other work also
-selects Compose for `hack-next`; unset it before native testing.
+Set `HACK_RUNTIME_BACKEND=native` for an explicit native test. Unset the
+variable to resume project selection.
 
 The bundled `hack-v5` entrypoint follows the same backend rule for manual bundles.
 Native defaults to `~/.hack/native-runtime`, or `$HACK_HOME/native-runtime` when

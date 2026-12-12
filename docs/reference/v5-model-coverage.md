@@ -142,21 +142,32 @@ safe deletion of every retained resource.
 
 ### Compose evidence before engine selection
 
-The [selection fixtures](../../tests/compose-project-evidence.test.ts) supply
-a proposed native default to the [CLI resolver](../../src/cli/runtime-engine-selection.ts).
-The shipping default stays Compose. Explicit settings bypass the check. For
-legacy inputs, the proposal checks the selected copy's saved launch, all
-containers and retained volumes. A matching volume label identifies a Compose
-namespace but cannot establish checkout ownership. Missing or conflicting
-evidence from Docker blocks an automatic switch. Native-format projects use
-local adoption and generation receipts without asking Docker.
+[CandidateEngine](../../tests/models/tla/candidate-engine/CandidateEngine.tla)
+checks `Preserve` over 204 distinct states. The [state chart](../diagrams/candidate-engine.svg)
+([PNG](../diagrams/candidate-engine.png), [source](../diagrams/candidate-engine.mmd))
+shows one invocation in a direct or managed candidate. The model takes three
+effective choices (auto or either explicit engine) and eight observations.
+It checks that only auto inspects Docker, a retained volume keeps Compose,
+uncertainty cannot select native, only managed native binds the verified homes,
+and dispatch cannot switch engines. Four controls break these rules by ignoring
+a volume, guessing on unknown, binding the wrong home or retrying on Compose.
 
-This is a read-only observation. No model covers a concurrent launch, a
-daemon switch between reads, lost receipts or a renamed copy. Before enabling
-the default, verify both installed entrypoints with a fresh project and with
-data written through Compose. Stop and remove the containers while keeping
-the volume, then verify the same data through an unpinned start. Check the
-reported engine and home with and without an explicit override.
+[Launcher fixtures](../../tests/candidate-engine.test.ts) exercise the shell
+and manager through CLI dispatch. `resolveCliEngine` checks the caller's settings,
+`observeComposeProject` reads evidence for the selected copy and
+`activateCandidate` binds the home before the handler runs. The
+[resolver fixtures](../../tests/compose-project-evidence.test.ts) cover branch
+and worktree identity, while the [Docker client fixture](../../tests/compose-project-evidence-docker.test.ts)
+checks filter and label formats against a private socket. A project label alone
+cannot identify a checkout. An unresolved override or conflicting owner blocks
+an automatic switch.
+
+The model assumes stable files, verified launch inputs and one observation
+per stage. It omits registry races, lost receipts, renamed copies, concurrent
+starts and daemon changes that reverse between identity reads. It does not
+check installation, VM availability or real data retention. The standard CLI
+still defaults to Compose. Qualify both installed paths with a fresh project
+and a retained volume containing known data before changing that default.
 
 ## Maintained finite instances
 

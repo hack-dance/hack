@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { GLOBAL_PROJECTS_REGISTRY_FILENAME } from "../constants.ts";
 import { HackCliError } from "../lib/cli-result.ts";
 import { readGlobalConfig } from "../lib/config.ts";
 import {
@@ -21,6 +22,7 @@ import {
   type RuntimeEngine,
   selectRuntimeEngine,
 } from "../lib/runtime-engine.ts";
+import { candidateScope } from "./candidate-engine.ts";
 import { CliUsageError } from "./command.ts";
 import type { EngineProjectOptions } from "./compose-project-evidence.ts";
 import { parseProjectSelectorOption } from "./project-selector.ts";
@@ -39,11 +41,27 @@ export async function selectEngineProject(opts: {
     throw new CliUsageError("Use either --path or --project (not both).");
   }
   const { name } = parseProjectSelectorOption({ projectOpt: opts.project });
-  const registry = await readProjectsRegistry();
-  const registered = selectRegisteredProjectByName({
-    projects: registry.projects,
-    name,
-  });
+  const lookup = async (registryPath?: string) =>
+    selectRegisteredProjectByName({
+      projects: (await readProjectsRegistry({ registryPath })).projects,
+      name,
+    });
+  const caller = await lookup();
+  const home = candidateScope.getStore()?.cliHome;
+  const managed = home
+    ? await lookup(resolve(home, GLOBAL_PROJECTS_REGISTRY_FILENAME))
+    : null;
+  if (
+    caller &&
+    managed &&
+    (caller.repoRoot !== managed.repoRoot ||
+      caller.projectDirName !== managed.projectDirName)
+  ) {
+    throw new CliUsageError(
+      "The caller and candidate homes register different checkouts. Select the checkout by path."
+    );
+  }
+  const registered = caller ?? managed;
   if (!registered) {
     return null;
   }
@@ -106,7 +124,8 @@ export async function resolveCliEngine(opts: {
   );
   const choice = selectRuntimeEngine({
     global,
-    defaultEngine: opts.defaultEngine,
+    defaultEngine:
+      opts.defaultEngine ?? (candidateScope.getStore() ? "native" : undefined),
   });
   if (
     !selected ||

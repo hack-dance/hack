@@ -972,9 +972,11 @@ function buildNativeEnv(opts: { readonly homeRoot: string }): Env {
   return env;
 }
 
-function buildComposeEnv(): Env {
+function buildComposeEnv(projectName?: string): Env {
+  const { COMPOSE_PROJECT_NAME: _ignored, ...baseEnv } = process.env as Env;
   return {
-    ...(process.env as Env),
+    ...baseEnv,
+    ...(projectName ? { COMPOSE_PROJECT_NAME: projectName } : {}),
     DOCKER_CONTEXT: dockerContext,
     HACK_RUNTIME_BACKEND: "compose",
     HACK_NO_INTERACTIVE: "1",
@@ -1912,7 +1914,7 @@ async function runShapeBenchmark(spec: ShapeSpec) {
   });
 
   const nativeEnv = buildNativeEnv({ homeRoot: nativeRoot });
-  const composeEnv = buildComposeEnv();
+  const composeEnv = buildComposeEnv(`${projectSlug}-c`);
 
   const hk: ShapeRunners["hk"] = (args, extraEnv, timeoutSeconds = 600) =>
     runCmd({

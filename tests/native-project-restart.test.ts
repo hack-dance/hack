@@ -34,6 +34,8 @@ import {
 import { NativeStartupCanceledError } from "../src/backends/native-project-start.ts";
 import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
 import { ClosedCliError, HackCliError } from "../src/lib/cli-result.ts";
+import { withCommandTimings } from "../src/lib/command-timings.ts";
+import { readTimingLine } from "../src/lib/timing-record.ts";
 import {
   expectClosedRefusal,
   expectCodedRefusal,
@@ -179,6 +181,42 @@ test("restart preflights before retaining cleanup and waits for frontend finaliz
     "unlock",
     "serving",
   ]);
+});
+test("restart timing phases are observation only and cover each serial stage", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-restart-timings-"));
+  const file = join(root, "timings.jsonl");
+  try {
+    const f = fixture();
+    expect(
+      await withCommandTimings(file, () => restartNativeProject(f.options))
+    ).toBe(0);
+    // The same serial order as without timing.
+    expect(f.events).toEqual([
+      "preflight",
+      "capture",
+      "intent",
+      "down",
+      "finalized",
+      "start",
+      "remove",
+      "unlock",
+      "serving",
+    ]);
+    const steps = (await readFile(file, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => readTimingLine(line)?.step);
+    for (const step of [
+      "cli.restart.preflight",
+      "cli.restart.down",
+      "cli.restart.finalize.wait",
+      "cli.restart.start",
+    ]) {
+      expect(steps).toContain(step);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 test("changed selection and preflight failure do not stop the app", async () => {
   for (const options of [{ envName: "prod" }, { profiles: [] }]) {

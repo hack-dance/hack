@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
+import { beginUpTiming, timedPhase } from "../lib/command-timings.ts";
 import { isRecord } from "../lib/guards.ts";
 import {
   resolveProjectEnvConfig,
@@ -1232,6 +1233,7 @@ async function nativeProjectDownOnce(opts: {
       }
     }
   }
+  const endObserve = beginUpTiming("cli.down.observe");
   let initial = await inspectOrStartStoppedPool({
     inspect,
     startStoppedPool: opts.startStoppedPool === true,
@@ -1533,6 +1535,8 @@ async function nativeProjectDownOnce(opts: {
       elapsedMs: slept.elapsedMs,
     } as const;
   }
+  endObserve?.();
+  const endBefore = beginUpTiming("cli.down.before");
   const session = hooks
     ? await openLiveDownHookSession({
         scope: opts.scope,
@@ -1574,28 +1578,33 @@ async function nativeProjectDownOnce(opts: {
     }
   }
   await opts.beforeCleanup?.(run);
-  const cleanupResult = await requestOwnedStop({
-    runtime: opts.runtime,
-    projectRoot: opts.scope.projectRoot,
-    scope: opts.scope,
-    run,
-    invoke,
-    selection,
-    verb,
-    ownerExitWaitMs: opts.ownerExitWaitMs,
-    notice: opts.notice,
-  });
+  endBefore?.();
+  const cleanupResult = await timedPhase("cli.down.cleanup", () =>
+    requestOwnedStop({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      scope: opts.scope,
+      run,
+      invoke,
+      selection,
+      verb,
+      ownerExitWaitMs: opts.ownerExitWaitMs,
+      notice: opts.notice,
+    })
+  );
   if (opts.recover === true || !cleanupConfirmedStopped(cleanupResult, run)) {
-    verify(await inspect(), run, true);
+    verify(await timedPhase("cli.down.verify", () => inspect()), run, true);
   }
-  await opts.retireHostProcesses?.(run);
-  await opts.after?.(run);
-  if (hooks && session) {
-    await session.after(() =>
-      hooks.run({ phase: "after", run, graphStopped: true })
-    );
-  }
-  await wait();
+  await timedPhase("cli.down.after", async () => {
+    await opts.retireHostProcesses?.(run);
+    await opts.after?.(run);
+    if (hooks && session) {
+      await session.after(() =>
+        hooks.run({ phase: "after", run, graphStopped: true })
+      );
+    }
+  });
+  await timedPhase("cli.down.finalize.wait", () => wait());
   await clearFailure();
   return {
     backend: "native",

@@ -23,6 +23,7 @@ import { nativeDetachedUpFailure } from "../lib/native-detached-up.ts";
 import { canPrintPathSelector } from "../lib/printed-shell-command.ts";
 import { ProjectEnvValueDecryptError } from "../lib/project-env-decrypt-error.ts";
 import {
+  ENGINE_CONFIG_KEY,
   type EngineSelection,
   runtimeEngineScope,
 } from "../lib/runtime-engine.ts";
@@ -163,7 +164,10 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     beginComposeBuildWarnings(opts.json === true);
     const handler = resolved.command.handler;
     const cwd = process.cwd();
-    const selection = await prepareInvocation({ handlerPath, cwd, opts });
+    const selection = await prepareInvocation(
+      { handlerPath, cwd, opts },
+      pos.key
+    );
     engine = selection.engine;
     const invoke = () =>
       handler({
@@ -225,19 +229,20 @@ type Invocation = {
   readonly opts: Readonly<Record<string, unknown>>;
 };
 
-async function prepareInvocation(input: Invocation) {
+async function prepareInvocation(input: Invocation, configKey: unknown) {
   const { handlerPath } = input;
   // As with the exact stdio fast path, leave selection to each tool's CLI.
   if (handlerPath.join(" ") === "mcp serve") {
     return { engine: undefined, settings: undefined };
   }
   const candidate = takeCandidate();
-  // Settings commands own their own discovery and always read or write the
-  // caller's engine setting, including when native has a separate CLI home.
+  // The engine setting selects the home, so it must be readable before
+  // binding. Other global settings belong to the home that consumes them.
   if (
     candidate &&
     handlerPath[0] === "config" &&
-    ["get", "set", "validate"].includes(handlerPath[1] ?? "")
+    (handlerPath[1] === "validate" ||
+      stringOption(configKey)?.trim() === ENGINE_CONFIG_KEY)
   ) {
     return { settings: candidate, engine: undefined };
   }
@@ -319,7 +324,11 @@ async function resolveInvocationEngine(
             },
     });
   }
-  if (["global", "init", "projects"].includes(handlerPath[0] ?? "")) {
+  if (
+    ["global", "init", "projects"].includes(root) ||
+    (candidateScope.getStore() &&
+      ["config get", "config set"].includes(command))
+  ) {
     return await resolveCliEngine({});
   }
   return undefined;

@@ -433,6 +433,9 @@ async function checkEntryPoints(
     args: ["config", "get", "--global", "runtime"],
   });
   expect(globalConfig.json.data.value).toEqual({ engine: "compose" });
+  if (managed) {
+    await checkGlobalSettings(root, run);
+  }
   const init = await run({
     scenario: "down",
     args: ["--no-interactive", "init"],
@@ -471,6 +474,37 @@ async function checkEntryPoints(
   });
   expect(tool.calls).toContain("volume ls --filter label=");
   expect(tool.calls).toContain(" ps --all --format json");
+}
+
+async function checkGlobalSettings(
+  root: string,
+  run: Awaited<ReturnType<typeof fixture>>
+) {
+  const write = await run({
+    scenario: "offline",
+    args: ["config", "set", "--global", "default_domain", "private.example"],
+  });
+  expect(write.exit).toBe(0);
+  expect(write.state).toMatchObject({ owner: true, privateDomain: true });
+  expect(await Bun.file(join(root, "settings.json")).json()).not.toHaveProperty(
+    "default_domain"
+  );
+  const read = await run({
+    scenario: "offline",
+    args: ["config", "get", "--global", "default_domain"],
+  });
+  expect(read.json.data.value).toBe("private.example");
+  const native = await run({ scenario: "authored", args: ["ps"] });
+  expect(native.state).toMatchObject({
+    backend: "native",
+    privateDomain: true,
+  });
+  expect(native.calls).toBe("");
+  const compose = await run({ scenario: "down", args: ["ps"] });
+  expect(compose.state).toMatchObject({
+    backend: "compose",
+    privateDomain: false,
+  });
 }
 
 async function checkRegistries(

@@ -80,7 +80,10 @@ Machine-wide `global` commands, unfiltered `projects` and offline
 candidate default. They do not scan checkouts to select an engine or combine
 the two registries. Set `HACK_RUNTIME_BACKEND=compose` to list the caller's
 registry or manage its global services. `config get` and `config set` use
-the caller's settings.
+the caller's global `runtime.engine` to choose a home. Other global settings,
+such as `default_domain`, live in the selected home. To configure one engine
+when a project overrides the machine setting, set `HACK_RUNTIME_BACKEND`
+for that configuration command.
 
 On supported Linux,
 `hack-next` uses Compose and refuses explicit native selection. Explicit native project

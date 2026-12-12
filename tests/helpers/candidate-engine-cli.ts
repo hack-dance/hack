@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { runCli } from "../../packages/cli/index.ts";
+import { resolveDefaultDomain } from "../../src/lib/default-domain.ts";
 import { exitWhenDone } from "../../src/lib/process-exit.ts";
 
 // Bundle fixture entrypoint. Observe the committed home after the real command
@@ -26,6 +27,7 @@ await Bun.write(
       join(root, "channel/versions/5.0.0-next.1/native-home"),
     direct: env.HACK_NATIVE_HOME === join(root, "caller/native-runtime"),
     global: env.HACK_GLOBAL_CONFIG_PATH === join(root, "settings.json"),
+    privateDomain: (await resolveDefaultDomain()) === "private.example",
     clean: !(env.HACK_NATIVE_BINARY || env.HACK_NATIVE_HOME),
     pending: Object.keys(env).some((key) =>
       [

@@ -164,6 +164,28 @@ fn selected(resource: &Resource, options: &ServiceLogOptions<'_>) -> Result<(), 
     Ok(())
 }
 
+/// Resolve the current selection anew for each finite log request, even when the
+/// caller reuses a runtime service connection. Never cache identities or output.
+pub fn current_service_logs(
+    candidate: &Candidate,
+    run: &str,
+    service: &str,
+    tail: u16,
+) -> Result<ServiceLogResult, CandidateError> {
+    let selection = service_selection(candidate, run, service)?;
+    service_logs(
+        candidate,
+        &ServiceLogOptions {
+            run,
+            service,
+            expected_container: &selection.container,
+            expected_boot: &selection.boot,
+            expected_generation: &selection.generation,
+            tail,
+        },
+    )
+}
+
 /// Read an explicitly selected service, including exited services, without the lease on macOS.
 /// Immutable identity and ownership are checked before and after reading. Application
 /// logs may contain sensitive values; callers must not persist them as diagnostic receipts.

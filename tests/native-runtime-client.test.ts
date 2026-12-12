@@ -2904,6 +2904,7 @@ bunTest(
       "runtime.check_project_share",
       "runtime.managed_hostname_authority",
       "graph.inspect",
+      "graph.logs",
       "graph.retained_preflight",
       "graph.restore_selection",
       "graph.source_compatibility",
@@ -2915,6 +2916,7 @@ bunTest(
       "project.source_size",
     ];
     let forceLeaseFallback = false;
+    let loseLogReply = false;
     const server = createServer((socket) => {
       connections += 1;
       lastSocket = socket;
@@ -2945,6 +2947,10 @@ bunTest(
               })
             );
             continue;
+          }
+          if (loseLogReply && req.op === "graph.logs") {
+            socket.destroy();
+            return;
           }
           if (forceLeaseFallback && req.args?.report_lease_wait === true) {
             socket.write(
@@ -3029,6 +3035,52 @@ bunTest(
           args: ["graph", "inspect", "--run-id", runId, "--json"],
         })
       ).toEqual({ op: "graph.inspect", args: { run_id: runId } });
+
+      const logs = [
+        "graph",
+        "logs",
+        "--run-id",
+        runId,
+        "--service",
+        "web",
+        "--tail",
+        "50",
+        "--json",
+      ];
+      for (const tail of [1, 50, 1000]) {
+        const args = logs.with(7, String(tail));
+        expect(await invokeNativeRuntime({ runtime, cwd: home, args })).toEqual(
+          {
+            op: "graph.logs",
+            args: { run_id: runId, service: "web", tail },
+          }
+        );
+      }
+      for (const args of [
+        logs.with(1, "logs-follow"),
+        logs.with(3, "bad"),
+        logs.with(5, "../web"),
+        logs.with(7, "0"),
+        logs.with(7, "1001"),
+        logs.with(7, "1.0"),
+        logs.slice(0, -1),
+        [...logs, "--follow"],
+      ]) {
+        expect(await invokeNativeRuntime({ runtime, cwd: home, args })).toEqual(
+          {
+            via: "cli",
+          }
+        );
+      }
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: logs,
+          onLeaseWait: noopLeaseWait,
+        })
+      ).toEqual({ via: "cli" });
+      expect(seen.filter((entry) => entry.op === "graph.logs")).toHaveLength(3);
 
       // `--startup-wait` routes over `graph.inspect` with `startup_wait: true`,
       // and passes `report_lease_wait: true` when `onLeaseWait` is set.
@@ -3286,6 +3338,26 @@ bunTest(
       ).toEqual({ op: "runtime.managed_hostname_authority", args: {} });
       expect(connections).toBe(2);
       expect(seen.filter((entry) => entry.op === "hello")).toHaveLength(2);
+
+      // Once sent, do not silently select another container after a lost reply.
+      loseLogReply = true;
+      const failure = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        args: logs,
+      }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(NativeRuntimeRequestError);
+      expect((failure as NativeRuntimeRequestError).nativeCode).toBe(
+        "service_reply_uncertain"
+      );
+      expect(seen.filter((entry) => entry.op === "graph.logs")).toHaveLength(4);
+
+      // A service from the previous build does not advertise this operation.
+      advertisedOps.splice(advertisedOps.indexOf("graph.logs"), 1);
+      expect(
+        await invokeNativeRuntime({ runtime, cwd: home, args: logs })
+      ).toEqual({ via: "cli" });
+      expect(seen.filter((entry) => entry.op === "graph.logs")).toHaveLength(4);
     } finally {
       closeNativeServicePool(home);
       await new Promise<void>((resolve) => server.close(() => resolve()));

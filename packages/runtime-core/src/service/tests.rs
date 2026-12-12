@@ -1958,6 +1958,7 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
             "runtime.probe",
             "graph.refresh_dependencies",
             "graph.run_selection",
+            "graph.logs",
             "graph.exec",
         ] {
             assert!(
@@ -1997,12 +1998,50 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
             assert!(reply["result"]["ok"].is_boolean(), "{reply}");
         }
 
-        // Strict validation -> E_BAD_REQUEST for all three ops.
+        // A valid finite log read reaches the same runtime checks as the CLI.
+        // This candidate has no VM, so there can be no successful snapshot.
         let run_id = "a".repeat(32);
+        for tail in [1, 1000] {
+            let reply = ask(
+                &mut stream,
+                json!({"v":1, "id":"logs", "op":"graph.logs@1",
+                       "args":{"run_id":run_id, "service":"web", "tail":tail}}),
+            );
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["result"]["ok"], false, "{reply}");
+            assert!(reply["result"]["error"]["code"].is_string(), "{reply}");
+        }
+        // Strict validation rejects malformed selections before provider access.
         let hex64 = "b".repeat(64);
         for (op, args) in [
             ("runtime.probe", json!({ "profile": "invalid" })),
             ("runtime.probe", json!({ "unknown": true })),
+            ("graph.logs", json!([run_id, "web", 50])),
+            (
+                "graph.logs",
+                json!({"run_id":"invalid","service":"web","tail":1}),
+            ),
+            (
+                "graph.logs",
+                json!({"run_id":run_id,"service":"../web","tail":1}),
+            ),
+            (
+                "graph.logs",
+                json!({"run_id":run_id,"service":"web","tail":0}),
+            ),
+            (
+                "graph.logs",
+                json!({"run_id":run_id,"service":"web","tail":1001}),
+            ),
+            (
+                "graph.logs",
+                json!({"run_id":run_id,"service":"web","tail":"5"}),
+            ),
+            ("graph.logs", json!({"run_id":run_id,"service":"web"})),
+            (
+                "graph.logs",
+                json!({"run_id":run_id,"service":"web","tail":1,"follow":true}),
+            ),
             (
                 "graph.run_selection",
                 json!({ "run_id": "bad", "service": "api" }),
@@ -2092,10 +2131,13 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
             assert_eq!(code(&reply), "E_BAD_REQUEST", "{op} with {args}: {reply}");
         }
 
-        // Duplicate JSON keys inside raw wire `graph.exec` args must fail closed
+        // Duplicate JSON keys inside raw wire service args must fail closed
         // with E_BAD_REQUEST (never silently last-key-wins through serde_json::Value).
         let other_hex64 = "c".repeat(64);
         for raw_request in [
+            format!(
+                r#"{{"v":1,"id":"dup-service","op":"graph.logs","args":{{"run_id":"{run_id}","service":"api","service":"db","tail":50}}}}"#
+            ),
             format!(
                 r#"{{"v":1,"id":"dup-plan","op":"graph.exec","args":{{"run_id":"{run_id}","service":"api","expect_plan":"{hex64}","expect_plan":"{other_hex64}","expect_container":"{hex64}","expect_generation":"{hex64}","argv":["true"]}}}}"#
             ),
@@ -2124,6 +2166,7 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
             frame::EXEC_RESPONSE_FRAME_LIMIT
         );
         assert_eq!(response_frame_limit("graph.status"), CONTROL_FRAME_LIMIT);
+        assert_eq!(response_frame_limit("graph.logs@1"), CONTROL_FRAME_LIMIT);
         assert_eq!(response_frame_limit("runtime.probe"), CONTROL_FRAME_LIMIT);
 
         // Large (>128 KiB) exec reply round-trips under EXEC_RESPONSE_FRAME_LIMIT

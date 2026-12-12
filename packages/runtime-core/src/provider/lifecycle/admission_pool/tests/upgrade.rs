@@ -41,11 +41,14 @@ fn installed_pool(launch: &str) -> Pool {
         if version != launch {
             fs::copy("/usr/bin/true", &binary).unwrap();
         }
+        let agent = directory.join("bundle/hack-vm-agent");
+        fs::write(&agent, format!("agent-{version}")).unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
         let mut receipt = json!({
             "schema":"hack.prerelease-version/v1",
             "metadata":{"schema":"hack.prerelease/v1","version":version,
                         "tag":format!("v{version}"),"platform":"darwin-arm64"},
-            "checksums":{"hack-vmm":artifact::digest(&binary).unwrap()},
+            "checksums":{"hack-vmm":artifact::digest(&binary).unwrap(), "hack-vm-agent":artifact::digest(&agent).unwrap()},
             "homes":{"native-home":{"device":home.dev(), "inode":home.ino()}}
         });
         if version != FIRST {
@@ -325,4 +328,78 @@ fn retained_vmm_clean_stop_reserve_requires_the_same_proof() {
         stopped(&pool.candidate, &pool.owner),
         Err(StoppedRefusal::Foreign)
     );
+}
+
+#[test]
+fn retained_vmm_cold_boot_selects_current_agent_without_rewriting_the_machine() {
+    use crate::provider::{config_audit, lifecycle::boot_agent};
+    let mut pool = stop_pool(installed_pool(FIRST));
+    let versions = pool.cleanup.directory.join("versions");
+    let old = versions.join(FIRST).join("bundle/hack-vm-agent");
+    let new = versions.join(SECOND).join("bundle/hack-vm-agent");
+    pool.candidate.executable = new.with_file_name("hack-native");
+    let machine = config_audit::hack_vmm_machine_path(&pool.candidate, &pool.owner.machine);
+    state::private_directory(machine.parent().unwrap()).unwrap();
+    let spec = json!({
+        "name":pool.owner.machine,"labels":{"hack-local.owner":pool.owner.token},
+        "agent":old,"rootfs":root(&pool.candidate).join("rootfs"),
+        "storage_disk":pool.data().join("storage.raw"),"overlay_disk":pool.data().join("overlay.raw"),
+        "volumes":[{"host_path":artifact::engine_root(&pool.candidate),"guest_path":"/opt/hack-engine","readonly":true}],
+        "exposed_sockets":[{"guest_path":"/run/hack-local/docker.sock"}]
+    });
+    state::write(&machine, &spec).unwrap();
+    let before = fs::read(&machine).unwrap();
+    let check = || boot_agent::verify(&pool.candidate, &pool.owner);
+    let proof = check().unwrap();
+    assert_eq!(Path::new(&proof.path), new);
+    assert_eq!(proof.sha256, artifact::digest(&new).unwrap());
+    assert_ne!(proof.sha256, artifact::digest(&old).unwrap());
+    assert_eq!(proof.machine_sha256, artifact::digest(&machine).unwrap());
+    for path in [&new, &old] {
+        let agent = fs::read(path).unwrap();
+        fs::write(path, b"changed").unwrap();
+        assert!(check().is_err());
+        fs::write(path, agent).unwrap();
+        let saved = path.with_extension("saved");
+        fs::rename(path, &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, path).unwrap();
+        assert!(check().is_err());
+        fs::remove_file(path).unwrap();
+        fs::rename(saved, path).unwrap();
+    }
+    assert_eq!(fs::read(&machine).unwrap(), before);
+    for field in [
+        "agent",
+        "storage_disk",
+        "overlay_disk",
+        "rootfs",
+        "labels",
+        "name",
+    ] {
+        let mut changed = spec.clone();
+        changed[field] = json!(pool.cleanup.directory.join("other/hack-vm-agent"));
+        state::write(&machine, &changed).unwrap();
+        assert!(check().is_err(), "{field}");
+    }
+    state::write(&machine, &spec).unwrap();
+    check().unwrap();
+    verify_disks(&pool.candidate, &pool.owner).unwrap();
+
+    // A manual candidate over a managed home verifies its own manifest
+    // instead of treating the original bundle as the boot target.
+    let manual = pool.cleanup.directory.join("manual");
+    state::private_directory(&manual).unwrap();
+    pool.candidate.executable = manual.join("hack-native");
+    fs::copy(new.with_file_name("hack-vmm"), manual.join("hack-vmm")).unwrap();
+    let agent = manual.join("hack-vm-agent");
+    fs::copy(&new, &agent).unwrap();
+    let manifest = manual.join("SHA256SUMS");
+    fs::write(&manifest, format!("{}  hack-vm-agent\n", proof.sha256)).unwrap();
+    let check = || boot_agent::verify(&pool.candidate, &pool.owner);
+    assert_eq!(Path::new(&check().unwrap().path), agent);
+    fs::write(agent, b"tampered").unwrap();
+    assert!(check().is_err());
+    fs::remove_file(manifest).unwrap();
+    assert!(check().is_err());
+    assert_eq!(fs::read(&machine).unwrap(), before);
 }

@@ -10,6 +10,7 @@ pub(super) use backend::hack_vmm_cli::{
 use backend::{MachineSpec, VmBackend, root};
 mod admission_pool;
 mod backend;
+mod boot_agent;
 mod disk_handles;
 mod guest_memory_peak;
 pub mod host_filesystem;
@@ -2407,6 +2408,7 @@ fn start_pool_observed(
     if let Some(guard) = &retained_guard {
         guard.verify(candidate, &lock)?;
     }
+    let boot_agent = boot_agent::verify(candidate, &owner)?;
     // The last check before `machine start` releases the VM lock to the provider.
     let permit = boot.release(candidate, &lock)?;
     // `begin_boot` keeps only one earlier boot id; dead-owner recovery of a run from an
@@ -2431,6 +2433,7 @@ fn start_pool_observed(
         start_machine(
             &SelectedLifecycleBackend::resolve(candidate, &owner)?,
             permit,
+            boot_agent,
         )?;
         let observed = recorded_process(candidate, &owner)?;
         let expected_binary = provider_binary_for_owner(candidate, &owner);
@@ -2509,8 +2512,9 @@ fn create_machine(
 fn start_machine(
     backend: &impl VmBackend,
     permit: admission_pool::StartPermit,
+    agent: boot_agent::BootAgent,
 ) -> Result<(), CandidateError> {
-    backend.start(permit).map_err(stalled_boot)
+    backend.start(permit, agent).map_err(stalled_boot)
 }
 
 /// The pinned provider's words when it ends a start whose VM showed no boot progress for its

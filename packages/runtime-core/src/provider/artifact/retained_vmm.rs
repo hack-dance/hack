@@ -31,7 +31,11 @@ fn receipt(path: &Path, pin: Option<&str>) -> Option<Value> {
     {
         return None;
     }
-    let document = GoJson::parse(&bytes).ok()?;
+    parse(&bytes)
+}
+
+pub(in crate::provider) fn parse(bytes: &[u8]) -> Option<Value> {
+    let document = GoJson::parse(bytes).ok()?;
     unambiguous(&document).then(|| document.to_value())
 }
 
@@ -63,7 +67,7 @@ fn version(directory: &Path) -> Option<(&str, [(usize, &str); 3])> {
     .then_some((name, parts.map(|part| (part.len(), part))))
 }
 
-fn verified_binary(path: &Path, expected: &str) -> Option<()> {
+fn binary_digest(path: &Path) -> Option<String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -76,17 +80,25 @@ fn verified_binary(path: &Path, expected: &str) -> Option<()> {
         || info.uid() != unsafe { libc::geteuid() }
         || info.mode() & 0o7777 != 0o755
         || info.len() == 0
-        || super::digest_file(file).ok()? != expected
     {
         return None;
     }
+    let digest = super::digest_file(file).ok()?;
     let current = path.symlink_metadata().ok()?;
-    (info.dev() == current.dev() && info.ino() == current.ino()).then_some(())
+    (info.dev() == current.dev() && info.ino() == current.ino()).then_some(digest)
 }
 
 /// Return only a reconstructed, pinned path. No lookup follows a path supplied
 /// by a receipt. Never use this path to launch a new provider.
 pub(in crate::provider) fn resolve(candidate: &Candidate, recorded: &Path) -> Option<PathBuf> {
+    pinned(candidate, recorded, "hack-vmm").map(|(path, _)| path)
+}
+
+pub(in crate::provider) fn agent_digest(candidate: &Candidate, recorded: &Path) -> Option<String> {
+    pinned(candidate, recorded, "hack-vm-agent").map(|(_, digest)| digest)
+}
+
+fn pinned(candidate: &Candidate, recorded: &Path, name: &str) -> Option<(PathBuf, String)> {
     let home = &candidate.checkout;
     let owner = home.parent()?;
     let versions = owner.parent()?;
@@ -95,7 +107,7 @@ pub(in crate::provider) fn resolve(candidate: &Candidate, recorded: &Path) -> Op
     let (launched, launch_version) = version(recorded.parent()?.parent()?)?;
     let installation = versions.join(launched);
     let bundle = installation.join("bundle");
-    let binary = bundle.join("hack-vmm");
+    let binary = bundle.join(name);
     if candidate.channel != "installed-candidate"
         || launch_version < owner_version
         || !home.ends_with("native-home")
@@ -180,6 +192,75 @@ pub(in crate::provider) fn resolve(candidate: &Candidate, recorded: &Path) -> Op
     {
         return None;
     }
-    verified_binary(&binary, source["checksums"]["hack-vmm"].as_str()?)?;
-    Some(binary)
+    let expected = source["checksums"][name].as_str()?;
+    if binary_digest(&binary)? != expected {
+        return None;
+    }
+    Some((binary, expected.to_owned()))
+}
+
+/// The installer authenticates its own payload. A manual build instead uses
+/// the checksum manifest beside the explicitly selected executor. A saved
+/// machine path can never choose that manifest or the agent to stage.
+pub(in crate::provider) fn current_agent(
+    candidate: &Candidate,
+    vmm: &Path,
+    agent: &Path,
+) -> Option<String> {
+    let bundle = candidate.executable.parent()?;
+    if candidate.channel == "installed-candidate" {
+        if vmm.as_os_str() != bundle.join("hack-vmm").as_os_str()
+            || agent.as_os_str() != bundle.join("hack-vm-agent").as_os_str()
+        {
+            return None;
+        }
+        if let Some(versions) = candidate.checkout.parent().and_then(Path::parent)
+            && versions.ends_with("versions")
+            && candidate.executable.starts_with(versions)
+        {
+            return agent_digest(candidate, agent);
+        }
+    }
+    let dir = agent.parent()?;
+    crate::reject_aliased_state(dir).ok()?;
+    let (manifest, entry) =
+        if candidate.channel == "local-candidate" && dir.ends_with("assets/native") {
+            (
+                dir.parent()?.parent()?.join("SHA256SUMS"),
+                "assets/native/hack-vm-agent",
+            )
+        } else {
+            (dir.join("SHA256SUMS"), "hack-vm-agent")
+        };
+    // A source checkout can also supply a standalone development agent.
+    if candidate.channel == "local-candidate" && !manifest.try_exists().ok()? {
+        return binary_digest(agent);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(manifest)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o022 != 0
+    {
+        return None;
+    }
+    use std::io::Read;
+    let mut sums = String::new();
+    if file.take(65537).read_to_string(&mut sums).ok()? > 65536 {
+        return None;
+    }
+    let mut pin = None;
+    for line in sums.lines() {
+        let (hash, name) = line.split_once("  ")?;
+        if name == entry && pin.replace(hash).is_some() {
+            return None;
+        }
+    }
+    let digest = binary_digest(agent)?;
+    (digest == pin?).then_some(digest)
 }

@@ -1003,6 +1003,18 @@ The live PID, native start time, UID, executable, machine and disks must still
 match. The same bundle proof applies to clean-stop reserve admission. A new
 boot clears the old process identity and uses the active provider.
 
+On a [cold boot after an upgrade](../../docs/diagrams/upgrade-cold-boot.svg),
+the saved machine can still name the agent from its creation bundle. Before
+releasing the boot lock, Hack verifies that path against the same home and
+installation records if it differs from the current agent. It checks the
+current agent against the installed receipt or the selected manual bundle's
+`SHA256SUMS`. A source checkout can also use a standalone development agent.
+The machine and agent digests bind this boot only. The provider verifies
+the machine again under its lifecycle lock and installs the verified current
+agent bytes as `/init` only after proving the old worker absent. This leaves
+the saved agent path and retained disks alone. Guest setup independently
+checks `/init` before using the storage. A running pool keeps its own agent.
+
 The provider owner receipt is `<state root>/run/smolvm/owner.json`, the `Owner`
 struct in [`src/provider/state.rs`](src/provider/state.rs). This section describes
 what the code does today. There is no migration step, schema negotiation or

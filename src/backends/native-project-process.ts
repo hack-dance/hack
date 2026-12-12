@@ -13,6 +13,7 @@ import {
   parseNativeAuthoredReview,
 } from "./native-authored-graph-protocol.ts";
 import type { NativeAuthoredStorageTool } from "./native-authored-storage-tool.ts";
+import { nativePostStartReclaimEnvironment } from "./native-memory-reclaim.ts";
 import { nativePublisherExitNotice } from "./native-project-publications.ts";
 import {
   invokeNativeRuntime,
@@ -477,6 +478,10 @@ async function serveGraphProcess(
     if (value !== undefined) {
       environment[key] = value;
     }
+  }
+  const postStartReclaimEnv = nativePostStartReclaimEnvironment(opts.command);
+  if (postStartReclaimEnv) {
+    Object.assign(environment, postStartReclaimEnv);
   }
   const child = startupTimingSpawn(
     [

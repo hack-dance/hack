@@ -54,6 +54,7 @@ import {
   networkRequestFailureMessage,
   pendingImageProofReason,
 } from "./native-image-policy.ts";
+import { nativePostStartReclaimEnvironment } from "./native-memory-reclaim.ts";
 import {
   type NativePlanChange,
   nativePlanChangeGuidance,
@@ -984,9 +985,11 @@ export async function invokeNativeRuntime(opts: {
   const hotReloadEnv = nativeHotReloadEnvironment(opts.args);
   const admissionReuseEnv = nativeAdmissionReuseEnvironment(opts.args);
   const vmmBackendEnv = nativeVmmBackendEnvironment(opts.args);
+  const postStartReclaimEnv = nativePostStartReclaimEnvironment(opts.args);
   Object.assign(env, hotReloadEnv);
   Object.assign(env, admissionReuseEnv);
   Object.assign(env, vmmBackendEnv);
+  Object.assign(env, postStartReclaimEnv);
   if (opts.onImageWait) {
     env.HACK_INTERNAL_REPORT_IMAGE_WAIT = imageBatch ? "batch" : "1";
   }
@@ -998,7 +1001,8 @@ export async function invokeNativeRuntime(opts: {
   }
   const hasRuntimeUpEnv =
     Object.keys(hotReloadEnv).length > 0 ||
-    Object.keys(admissionReuseEnv).length > 0;
+    Object.keys(admissionReuseEnv).length > 0 ||
+    Object.keys(postStartReclaimEnv).length > 0;
   // The warm service cannot apply per-request provider settings.
   const serviceEligible =
     bound === undefined &&

@@ -245,9 +245,14 @@ async function scopeDirectory(scope: NativeProjectRunScope, create: boolean) {
 }
 const MAX_READ_RECORD_ATTEMPTS = 3;
 
+/** @internal Test-only hooks for deterministic race injection. */
 export type NativeFinalizationReadTestHooks = {
   readonly afterOpen?: (path: string, attempt: number) => Promise<void> | void;
   readonly beforeLstat?: (
+    path: string,
+    attempt: number
+  ) => Promise<void> | void;
+  readonly afterStatBeforeLstat?: (
     path: string,
     attempt: number
   ) => Promise<void> | void;
@@ -317,6 +322,7 @@ async function readOpenedRecord(
   const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
   await hooks?.beforeLstat?.(path, attempt);
   const after = await file.stat();
+  await hooks?.afterStatBeforeLstat?.(path, attempt);
   const named = await lstatOrRefuse(path);
   if (
     bytesRead !== stat.size ||
@@ -328,8 +334,15 @@ async function readOpenedRecord(
   }
   if (named.dev !== stat.dev || named.ino !== stat.ino) {
     // Atomic rename unlinks the old inode (nlink 1 -> 0, updating ctime)
-    // and installs a new private regular file at `path`.
-    if (after.nlink === 0 && isPrivateRegularFileStat(named)) {
+    // and installs a new private regular file at `path`. Re-stat the opened
+    // fd if the rename landed between `after` and `lstat`.
+    const finalStat = after.nlink === 0 ? after : await file.stat();
+    if (
+      finalStat.nlink === 0 &&
+      finalStat.size === stat.size &&
+      finalStat.mtimeMs === stat.mtimeMs &&
+      isPrivateRegularFileStat(named)
+    ) {
       return RECORD_REPLACED;
     }
     throw refused();

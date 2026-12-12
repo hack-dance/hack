@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   chmod,
+  link,
   mkdir,
   mkdtemp,
   readdir,
@@ -758,4 +759,94 @@ test("HACK-3542: readRecord refuses immediately on symlink swap, unsafe replacem
     "unconfirmed"
   );
   expect(boundedAttempts).toBe(3);
+
+  // 4. Atomic rename landing specifically between `after = file.stat()` and `lstat(path)`
+  //    must also retry cleanly and return the replacement record.
+  await writeFile(join(dir, "active.json"), JSON.stringify(lifetime.token), {
+    mode: 0o600,
+  });
+  let postStatAttempts = 0;
+  const upgradedAfterStat = {
+    ...lifetime.token,
+    attempt: "d".repeat(32),
+  };
+  const retriedCapture = await captureNativeProjectFinalization({
+    ...opts,
+    readHooks: {
+      afterStatBeforeLstat: async (path, attempt) => {
+        postStatAttempts = attempt + 1;
+        if (attempt === 0) {
+          const tmp = `${path}.poststat`;
+          await writeFile(tmp, JSON.stringify(upgradedAfterStat), {
+            mode: 0o600,
+          });
+          await rename(tmp, path);
+        }
+      },
+    },
+  });
+  expect(postStatAttempts).toBe(2);
+  expect(retriedCapture?.attempt).toBe("d".repeat(32));
+
+  // 5. Hardlink at path (both pre-existing nlink=2 and replacement with nlink=2) must refuse on attempt 1.
+  const activePath = join(dir, "active.json");
+  const hardlinkAlias = join(dir, "active.hardlink");
+  await writeFile(activePath, JSON.stringify(lifetime.token), { mode: 0o600 });
+  await link(activePath, hardlinkAlias);
+  let preHardlinkAttempts = 0;
+  await expectClosedRefusal(
+    captureNativeProjectFinalization({
+      ...opts,
+      readHooks: {
+        afterOpen: (_path, attempt) => {
+          preHardlinkAttempts = attempt + 1;
+        },
+      },
+    }),
+    "unconfirmed"
+  );
+  expect(preHardlinkAttempts).toBe(1);
+  await rm(hardlinkAlias);
+
+  let swapHardlinkAttempts = 0;
+  const linkedReplacement = join(dir, "linked-replacement.json");
+  await writeFile(linkedReplacement, JSON.stringify(lifetime.token), {
+    mode: 0o600,
+  });
+  await expectClosedRefusal(
+    captureNativeProjectFinalization({
+      ...opts,
+      readHooks: {
+        beforeLstat: async (path, attempt) => {
+          swapHardlinkAttempts = attempt + 1;
+          const tmp = `${path}.hlink`;
+          await link(linkedReplacement, tmp);
+          await rename(tmp, path);
+        },
+      },
+    }),
+    "unconfirmed"
+  );
+  expect(swapHardlinkAttempts).toBe(1);
+  await rm(linkedReplacement);
+
+  // 6. In-place rewrite of the same inode between read and lstat must refuse on attempt 1.
+  await rm(activePath);
+  await writeFile(activePath, JSON.stringify(lifetime.token), { mode: 0o600 });
+  let inPlaceAttempts = 0;
+  await expectClosedRefusal(
+    captureNativeProjectFinalization({
+      ...opts,
+      readHooks: {
+        beforeLstat: async (path, attempt) => {
+          inPlaceAttempts = attempt + 1;
+          await writeFile(path, `${JSON.stringify(lifetime.token)}\n`, {
+            mode: 0o600,
+          });
+        },
+      },
+    }),
+    "unconfirmed"
+  );
+  expect(inPlaceAttempts).toBe(1);
 });

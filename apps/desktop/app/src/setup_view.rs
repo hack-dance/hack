@@ -165,10 +165,11 @@ impl HackApp {
         let scope = self.setup_flow.checking_scope.take().unwrap_or_default();
         self.setup.finish_scoped(generation, report, scope);
         let needed = self.setup.report.needed();
-        if std::mem::take(&mut self.setup_on_launch) && needed {
+        if !self.quit.is_active() && std::mem::take(&mut self.setup_on_launch) && needed {
             self.pane = Pane::Setup;
         }
-        if self.setup.report.force_cli_gate
+        if !self.quit.is_active()
+            && self.setup.report.force_cli_gate
             && !self.setup.report.cli_ready()
             && self.pane == Pane::Project
         {
@@ -1247,5 +1248,37 @@ mod gate_tests {
             Some("Could not open the terminal drawer. Check again, then press Run.")
         );
         assert!(!busy);
+    }
+
+    #[test]
+    fn a_late_setup_check_never_hijacks_an_active_quit_prompt() {
+        let (mut cx, app) = app();
+        let partial = hack_desktop_core::setup_fixtures::load("partial").expect("fixture");
+        let mut missing_cli =
+            hack_desktop_core::setup_fixtures::load("missing-cli").expect("fixture");
+        missing_cli.force_cli_gate = true;
+
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.pane = Pane::Project;
+                a.setup_on_launch = true;
+                a.quit
+                    .request(hack_desktop_core::config_edit::quit::Intent::Quit, 1);
+                let g1 = a.setup.begin();
+                a.setup_checked(g1, partial, cx);
+                assert_eq!(
+                    a.pane,
+                    Pane::Project,
+                    "setup_on_launch must not steal focus from the quit prompt"
+                );
+                let g2 = a.setup.begin();
+                a.setup_checked(g2, missing_cli, cx);
+                assert_eq!(
+                    a.pane,
+                    Pane::Project,
+                    "force_cli_gate must not interrupt an active quit flow"
+                );
+            });
+        });
     }
 }

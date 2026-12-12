@@ -818,5 +818,87 @@ mod tests {
             assert_eq!(std::fs::read_to_string(config_path(&root)).unwrap(), LEGACY);
             std::fs::remove_dir_all(root).unwrap();
         }
+
+        /// Env › Declared by can create the first dirty draft of a project's
+        /// config before the Config tab was ever opened: the quit prompt must
+        /// still name the project and Save all must open Config and save it.
+        #[test]
+        fn save_all_saves_a_draft_patched_from_env_before_config_opened() {
+            let root = checkout();
+            let file = config_path(&root);
+            let mut cx = HeadlessAppContext::with_platform(
+                Arc::new(gpui_kit::NoopTextSystem::new()),
+                Arc::new(hack_desktop_ui::icons::Assets),
+                || Ok(None),
+            );
+            cx.update(gpui_kit::init);
+            let options = WindowOptions {
+                focus: false,
+                show: false,
+                ..WindowOptions::default()
+            };
+            let root_for_init = root.clone();
+            let (handle, app) = cx
+                .update(|cx| {
+                    gpui_kit::open_window(options, cx, |window, cx| {
+                        cx.new(|cx| {
+                            let fixture = Fixture::Running;
+                            let mut a =
+                                HackApp::new(Arc::new(FixtureSource(fixture)), false, window, cx);
+                            let mut snapshot = a.model.snapshot().unwrap().clone();
+                            snapshot
+                                .projects
+                                .projects
+                                .iter_mut()
+                                .find(|p| p.name == "storefront")
+                                .unwrap()
+                                .repo_root = Some(root_for_init.to_string_lossy().into_owned());
+                            let token = a.model.begin_refresh();
+                            assert!(a.apply_refresh(token, Ok(snapshot), cx));
+                            a.select("storefront");
+                            a.watch_window(window, cx);
+                            a.tab = 2; // Env tab; Config tab has never been opened.
+                            a.live = true;
+                            a
+                        })
+                    })
+                })
+                .expect("open a headless window");
+
+            cx.update(|cx| {
+                app.update(cx, |a, cx| {
+                    a.patch_config_draft(
+                        &file,
+                        |_| {
+                            Ok(vec![Op::Set {
+                                path: JsonPath::parse("/lifecycle/up/before"),
+                                value: json!([{ "name": "migrate", "run": "bun run db:migrate" }]),
+                            }])
+                        },
+                        cx,
+                    )
+                    .expect("patch draft");
+                    assert_eq!(a.draft_label(&file), "storefront");
+                    assert_eq!(a.dirty_drafts(), [file.clone()]);
+                });
+            });
+
+            assert!(!close(&mut cx, handle, &app));
+            cx.update_window(handle, |_, window, cx| {
+                app.update(cx, |app, cx| app.quit_save_all(window, cx));
+            })
+            .unwrap();
+            for _ in 0..20 {
+                if !is_open(&mut cx, handle) {
+                    break;
+                }
+                cx.advance_clock(STEP);
+                cx.run_until_parked();
+            }
+            assert!(!is_open(&mut cx, handle));
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert!(saved.contains("bun run db:migrate"), "{saved}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 }

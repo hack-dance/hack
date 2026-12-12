@@ -225,6 +225,8 @@ struct LastOutcome {
     guest_boot_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     post_start_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancelled_by: Option<String>,
     at_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cached_kib_before: Option<u64>,
@@ -249,6 +251,57 @@ fn outcome_label(outcome: ReclaimOutcome) -> &'static str {
         ReclaimOutcome::Reclaimed => "reclaimed",
         ReclaimOutcome::ReclaimUncertain => "reclaim_uncertain",
     }
+}
+
+fn cancellation_caller_from_args<I>(context: &'static str, args: I) -> String
+where
+    I: IntoIterator<Item = String>,
+{
+    const VALUE_FLAGS: &[&str] = &[
+        "--candidate-root",
+        "--project",
+        "--file",
+        "--branch",
+        "--run-id",
+        "--service",
+        "--timings-file",
+        "--path",
+    ];
+    let mut tokens: Vec<String> = Vec::with_capacity(2);
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&arg.as_str()) {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        if !arg.is_empty()
+            && arg.len() <= 32
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            tokens.push(arg);
+            if tokens.len() == 2 {
+                break;
+            }
+        }
+    }
+    if tokens.is_empty() {
+        context.to_owned()
+    } else {
+        format!("{context}:{}", tokens.join(" "))
+    }
+}
+
+fn cancellation_caller(context: &'static str) -> String {
+    cancellation_caller_from_args(context, std::env::args().skip(1))
 }
 
 /// Best-effort diagnostic record of the last memory-return settlement or cancellation.
@@ -531,6 +584,7 @@ pub(super) fn require_settled_for_admission(
                             owner_token: request.owner_token,
                             guest_boot_id: request.guest_boot_id,
                             post_start_run: request.post_start_run,
+                            cancelled_by: Some(cancellation_caller("work_admission")),
                             at_unix_ms: now_unix_ms(),
                             cached_kib_before: None,
                             buffers_kib_before: None,
@@ -574,12 +628,13 @@ pub(super) fn on_connect(
 }
 
 /// Hook called under the held host provider lease by opportunistic post-start maintenance
-/// (`runtime retain-build-bases` via `OwnedGuest::connect_maintenance`).
+/// (`runtime retain-build-bases` and `runtime reclaim-build-images --best-effort` via
+/// `OwnedGuest::connect_maintenance`).
 ///
 /// Enforces the exact same boot-bound `dispatched` / corrupt admission fence as
 /// [`on_connect`] and still cancels post-down idle reclaim (`post_start_run == None`),
 /// while preserving a same-boot scheduled `post_start_run` timer so Dockerfile-built
-/// projects do not cancel their own opt-in post-start trim 2 seconds after readiness.
+/// projects do not cancel their own opt-in post-start trim after readiness.
 pub(super) fn on_connect_maintenance(
     provider_root: &Path,
     owner: &Owner,
@@ -607,6 +662,7 @@ pub(super) fn on_connect_maintenance(
                             owner_token: request.owner_token,
                             guest_boot_id: request.guest_boot_id,
                             post_start_run: request.post_start_run,
+                            cancelled_by: Some(cancellation_caller("maintenance")),
                             at_unix_ms: now_unix_ms(),
                             cached_kib_before: None,
                             buffers_kib_before: None,
@@ -975,6 +1031,7 @@ pub(super) fn execute_cold_phase_reclaim_if_idle(
             owner_token: dispatched.owner_token,
             guest_boot_id: dispatched.guest_boot_id,
             post_start_run: None,
+            cancelled_by: None,
             at_unix_ms: now_ms,
             cached_kib_before: None,
             buffers_kib_before: None,
@@ -1117,6 +1174,7 @@ pub(super) fn execute_scheduled_reclaim_with_stats(
                     owner_token: request.owner_token.clone(),
                     guest_boot_id: request.guest_boot_id.clone(),
                     post_start_run: request.post_start_run.clone(),
+                    cancelled_by: None,
                     at_unix_ms: now_ms,
                     cached_kib_before: stats.map(|s| s.cached_kib),
                     buffers_kib_before: stats.map(|s| s.buffers_kib),
@@ -2777,10 +2835,11 @@ mod tests {
         let val: serde_json::Value =
             serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
         assert_eq!(val["outcome"], "reclaimed");
+        assert!(val.get("cancelled_by").is_none());
         assert_eq!(val["cached_kib_before"], 262_144);
         assert_eq!(val["psi_some_avg10_x100"], 0);
 
-        // 3. Regular work-admitting `on_connect` records `cancelled` without blocking admission.
+        // 3. Regular work-admitting `on_connect` records `cancelled` + `cancelled_by` without blocking admission.
         schedule_post_start_request(&provider_root, true, Some(run_id), &owner, 9_000)
             .expect("scheduled");
         on_connect(&provider_root, &owner, true).expect("admits work");
@@ -2788,6 +2847,40 @@ mod tests {
             serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
         assert_eq!(val["kind"], "post_start");
         assert_eq!(val["outcome"], "cancelled");
+        assert!(
+            val["cancelled_by"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("work_admission")),
+            "expected cancelled_by starting with work_admission, got {:?}",
+            val["cancelled_by"]
+        );
         assert_eq!(load_record(&provider_root), RecordState::Absent);
+
+        // 4. `cancellation_caller_from_args` keeps only bounded subcommand tokens and never paths/flags.
+        assert_eq!(
+            cancellation_caller_from_args(
+                "work_admission",
+                [
+                    "--candidate-root",
+                    "/private/tmp/secret-path",
+                    "--json",
+                    "runtime",
+                    "reclaim-build-images",
+                    "--best-effort",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            ),
+            "work_admission:runtime reclaim-build-images"
+        );
+        assert_eq!(
+            cancellation_caller_from_args(
+                "maintenance",
+                ["--json", "/abs/path/ignored"]
+                    .into_iter()
+                    .map(str::to_owned),
+            ),
+            "maintenance"
+        );
     }
 }

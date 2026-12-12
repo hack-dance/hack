@@ -29,7 +29,7 @@ use crate::{
     live_boot::{
         DEFAULT_BOOT_TIMEOUT, DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_POLL_INTERVAL,
         DEFAULT_SHUTDOWN_TIMEOUT, GuestFactsSummary, build_library_search_path, run_vmm_worker,
-        sample_process_footprint, stage_minimal_rootfs,
+        sample_process_footprint, stage_verified_rootfs,
     },
 };
 use hack_vm_protocol::{
@@ -408,9 +408,18 @@ pub struct AgentConfigFile {
     pub forkable: bool,
 }
 
+/// A single boot's inputs, pinned by the runtime that audited this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootAgent {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub machine_sha256: String,
+}
+
 /// Options for [`start_machine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineStartOptions {
+    pub boot_agent: Option<BootAgent>,
     pub root: PathBuf,
     pub name: String,
     pub libkrun_path: PathBuf,
@@ -1353,7 +1362,36 @@ pub(crate) fn read_bounded_json_file<T: DeserializeOwned>(
     max_bytes: u64,
     context: &'static str,
 ) -> Result<T, VmmError> {
-    let file = File::open(path).map_err(|source| VmmError::Io { context, source })?;
+    read_pinned_json_file(path, max_bytes, context, None)
+}
+
+fn read_pinned_json_file<T: DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+    context: &'static str,
+    pin: Option<&str>,
+) -> Result<T, VmmError> {
+    let mut open = OpenOptions::new();
+    open.read(true);
+    if pin.is_some() {
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open
+        .open(path)
+        .map_err(|source| VmmError::Io { context, source })?;
+    if pin.is_some() {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file
+            .metadata()
+            .map_err(|source| VmmError::Io { context, source })?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.mode() & 0o7777 != 0o600
+            || meta.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(VmmError::invalid_input("machine", "unsafe machine record"));
+        }
+    }
     let mut bytes = Vec::new();
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
@@ -1362,6 +1400,12 @@ pub(crate) fn read_bounded_json_file<T: DeserializeOwned>(
         return Err(VmmError::invalid_input(
             "json_file",
             format!("file '{}' exceeds {max_bytes} bytes", path.display()),
+        ));
+    }
+    if pin.is_some_and(|digest| crate::initramfs::sha256_hex(&bytes) != digest) {
+        return Err(VmmError::invalid_input(
+            "machine",
+            "machine record changed before boot",
         ));
     }
     let text = String::from_utf8(bytes)
@@ -2552,9 +2596,17 @@ fn write_machine_name_marker(data_dir: &Path, name: &str) -> Result<(), VmmError
 }
 
 fn load_machine_spec(machine_dir: &Path) -> Result<MachineSpec, VmmError> {
+    load_start_spec(machine_dir, None)
+}
+
+fn load_start_spec(machine_dir: &Path, boot: Option<&BootAgent>) -> Result<MachineSpec, VmmError> {
     let spec_path = machine_dir.join("machine.json");
-    let spec: MachineSpec =
-        read_bounded_json_file(&spec_path, MAX_PERSISTED_JSON_BYTES, "reading machine.json")?;
+    let spec: MachineSpec = read_pinned_json_file(
+        &spec_path,
+        MAX_PERSISTED_JSON_BYTES,
+        "reading machine.json",
+        boot.map(|b| b.machine_sha256.as_str()),
+    )?;
     spec.validate(machine_dir)?;
     Ok(spec)
 }
@@ -2795,9 +2847,12 @@ fn prepare_machine_rootfs_with_deferred_cleanup(
     machine_dir: &Path,
     spec: &MachineSpec,
     owner_token: Option<&str>,
+    boot: Option<&BootAgent>,
 ) -> Result<(PathBuf, Option<PathBuf>), VmmError> {
     let staged = machine_dir.join("rootfs");
-    match (&spec.rootfs, &spec.agent) {
+    let agent = boot.map(|b| &b.path).or(spec.agent.as_ref());
+    let digest = boot.map(|b| b.sha256.as_str());
+    match (&spec.rootfs, agent) {
         (Some(source_rootfs), agent_opt) => {
             let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let staging = machine_dir.join(format!(".rootfs.tmp.{}.{seq}", std::process::id()));
@@ -2808,7 +2863,7 @@ fn prepare_machine_rootfs_with_deferred_cleanup(
             let clone_res = (|| -> Result<(), VmmError> {
                 clone_rootfs_tree(source_rootfs, &staging)?;
                 if let Some(agent) = agent_opt {
-                    let _ = stage_minimal_rootfs(agent, &staging, owner_token)?;
+                    let _ = stage_verified_rootfs(agent, &staging, owner_token, digest)?;
                 }
                 if staged.exists() {
                     fs::rename(&staged, &retiring).map_err(|source| VmmError::Io {
@@ -2831,14 +2886,14 @@ fn prepare_machine_rootfs_with_deferred_cleanup(
             })();
             if clone_res.is_err() {
                 let _ = fs::remove_dir_all(&staging);
-                let _ = fs::remove_dir_all(&retiring);
+                // A failed rollback can leave the previous tree at retiring.
             }
             clone_res?;
             sweep_retired_rootfs(machine_dir, &retiring, source_rootfs);
             Ok((staged, retired.then_some(retiring)))
         }
         (None, Some(agent)) => {
-            let _ = stage_minimal_rootfs(agent, &staged, owner_token)?;
+            let _ = stage_verified_rootfs(agent, &staged, owner_token, digest)?;
             Ok((staged, None))
         }
         (None, None) => Err(VmmError::invalid_input(
@@ -2852,7 +2907,7 @@ fn prepare_machine_rootfs_with_deferred_cleanup(
 /// `spec.rootfs`. When `spec.rootfs` is provided, a fresh CoW clone is staged from
 /// `spec.rootfs` on every boot so stale VirtioFS rootfs mutations from a prior boot
 /// never break subsequent boots (persistent state lives on `/storage`), and
-/// `spec.agent` is atomically installed at `<machine_dir>/rootfs/init`.
+/// the selected agent is atomically installed at `<machine_dir>/rootfs/init`.
 #[cfg(test)]
 fn prepare_machine_rootfs(
     machine_dir: &Path,
@@ -2860,7 +2915,7 @@ fn prepare_machine_rootfs(
     owner_token: Option<&str>,
 ) -> Result<PathBuf, VmmError> {
     let (staged, retiring) =
-        prepare_machine_rootfs_with_deferred_cleanup(machine_dir, spec, owner_token)?;
+        prepare_machine_rootfs_with_deferred_cleanup(machine_dir, spec, owner_token, None)?;
     if let Some(old) = retiring {
         let _ = fs::remove_dir_all(old);
     }
@@ -2883,28 +2938,8 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
             format!("machine '{}' does not exist", options.name),
         ));
     }
-    let mut spec = load_machine_spec(&machine_dir)?;
-    if let Some(new_data_dir) = &options.data_dir {
-        let old_data_dir = spec.effective_data_dir(&machine_dir);
-        if *new_data_dir != old_data_dir {
-            spec.data_dir = Some(new_data_dir.clone());
-            for exp in &mut spec.exposed_sockets {
-                if exp.host_socket_path.parent() == Some(old_data_dir.as_path())
-                    && let Some(file_name) = exp.host_socket_path.file_name()
-                {
-                    exp.host_socket_path = new_data_dir.join(file_name);
-                }
-            }
-            spec.validate(&machine_dir)?;
-            write_atomic_json_file(&machine_dir.join("machine.json"), &spec, 0o600)?;
-        }
-    }
-    let data_dir = spec.effective_data_dir(&machine_dir);
-    fs::create_dir_all(&data_dir).map_err(|source| VmmError::Io {
-        context: "ensuring machine data directory exists",
-        source,
-    })?;
-
+    let mut spec = load_start_spec(&machine_dir, options.boot_agent.as_ref())?;
+    let mut stale = false;
     if let Some(existing) = load_machine_state_opt(&machine_dir)? {
         if is_worker_live(
             existing.pid,
@@ -2928,17 +2963,52 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
                 ));
             }
         } else {
-            let _ = fs::remove_file(machine_dir.join("state.json"));
-            remove_agent_runtime_markers(&data_dir);
+            stale = true;
         }
     }
 
+    // Keep a missing or stale state record from authorizing replacement of
+    // a live worker's rootfs. Hand its lock back before the new worker starts.
+    let data_dir = options
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| spec.effective_data_dir(&machine_dir));
+    validate_absolute_host_path("data_dir", &data_dir)?;
+    fs::create_dir_all(&data_dir).map_err(|source| VmmError::Io {
+        context: "ensuring machine data directory exists",
+        source,
+    })?;
+    let staging_lock = DirectoryLock::try_acquire(&data_dir, "vm.lock")?;
+    if stale {
+        let _ = fs::remove_file(machine_dir.join("state.json"));
+        remove_agent_runtime_markers(&data_dir);
+    }
+    if let Some(new_data_dir) = &options.data_dir {
+        let old_data_dir = spec.effective_data_dir(&machine_dir);
+        if *new_data_dir != old_data_dir {
+            spec.data_dir = Some(new_data_dir.clone());
+            for exp in &mut spec.exposed_sockets {
+                if exp.host_socket_path.parent() == Some(old_data_dir.as_path())
+                    && let Some(file_name) = exp.host_socket_path.file_name()
+                {
+                    exp.host_socket_path = new_data_dir.join(file_name);
+                }
+            }
+            spec.validate(&machine_dir)?;
+            write_atomic_json_file(&machine_dir.join("machine.json"), &spec, 0o600)?;
+        }
+    }
     // Only clean stale sockets inside this machine's owned directories after confirming worker is dead.
     clean_machine_owned_sockets(&machine_dir, &spec)?;
 
     let owner_token = spec.labels.get(OWNER_TOKEN_LABEL).map(String::as_str);
-    let (effective_rootfs, retiring_rootfs) =
-        prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, owner_token)?;
+    let (effective_rootfs, retiring_rootfs) = prepare_machine_rootfs_with_deferred_cleanup(
+        &machine_dir,
+        &spec,
+        owner_token,
+        options.boot_agent.as_ref(),
+    )?;
+    drop(staging_lock);
     let retiring_cleanup_handle = retiring_rootfs.map(|old_dir| {
         thread::spawn(move || {
             let _ = fs::remove_dir_all(old_dir);
@@ -4228,6 +4298,7 @@ mod tests {
 
         // Starting an already-finalized running machine still refuses with `machine_running`.
         let dup_start_err = start_machine(&MachineStartOptions {
+            boot_agent: None,
             root: root.clone(),
             name: "app1".to_owned(),
             data_dir: None,
@@ -4573,6 +4644,7 @@ mod tests {
         // abandoned provisional worker + state + sockets, and proceeds past the running check
         // (failing here only because the test fixture has neither --rootfs nor --agent).
         let err = start_machine(&MachineStartOptions {
+            boot_agent: None,
             root: root.clone(),
             name: "rec1".to_owned(),
             data_dir: None,
@@ -4684,6 +4756,7 @@ mod tests {
 
         // `start_machine` refuses to double-launch while the live zero-token worker holds the lock.
         let start_err = start_machine(&MachineStartOptions {
+            boot_agent: None,
             root: root.clone(),
             name: "z0".to_owned(),
             data_dir: None,
@@ -4821,6 +4894,7 @@ mod tests {
 
         // Subsequent start/update/delete cleanly observe the deleted machine.
         let start_err = start_machine(&MachineStartOptions {
+            boot_agent: None,
             root: root.clone(),
             name: "race1".to_owned(),
             data_dir: None,
@@ -5046,6 +5120,93 @@ mod tests {
     }
 
     #[test]
+    fn pinned_boot_stages_current_agent_only_for_an_absent_worker() {
+        use crate::initramfs::sha256_hex;
+        use std::os::unix::fs::MetadataExt;
+        let root = short_temp_dir("hvm-pin");
+        let mut req = base_create_req(&root, "upgrade");
+        let old = root.join("old");
+        let agent = root.join("new");
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(&old, b"old agent").unwrap();
+        fs::write(&agent, b"current agent").unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+        req.agent = Some(old.clone());
+        req.rootfs = Some(source);
+        let disk = root.join("storage.raw");
+        fs::write(&disk, b"retained row").unwrap();
+        let inode = disk.metadata().unwrap().ino();
+        req.storage_disk = Some(disk.clone());
+        let spec = create_machine(&req).unwrap();
+        let dir = machine_dir_for(&root, "upgrade").unwrap();
+        let record = dir.join("machine.json");
+        let before = fs::read(&record).unwrap();
+        let init = prepare_machine_rootfs(&dir, &spec, Some("tok-abc"))
+            .unwrap()
+            .join("init");
+        assert_eq!(fs::read(&init).unwrap(), b"old agent");
+        let boot = BootAgent {
+            path: agent.clone(),
+            sha256: sha256_hex(b"current agent"),
+            machine_sha256: sha256_hex(&before),
+        };
+        let options = MachineStartOptions {
+            root: root.clone(),
+            name: req.name.clone(),
+            libkrun_path: root.join("unused"),
+            data_dir: None,
+            timeout: Duration::from_secs(1),
+            boot_agent: Some(boot.clone()),
+        };
+        // Even without state.json a current vm.lock owner prevents replacement.
+        let lease = DirectoryLock::try_acquire(&dir, "vm.lock").unwrap();
+        assert!(start_machine(&options).is_err());
+        assert_eq!(fs::read(&init).unwrap(), b"old agent");
+        drop(lease);
+        fs::write(&record, [before.as_slice(), b" "].concat()).unwrap();
+        assert!(
+            start_machine(&options)
+                .unwrap_err()
+                .to_string()
+                .contains("record changed")
+        );
+        fs::write(&record, &before).unwrap();
+        fs::write(&agent, b"changed").unwrap();
+        assert!(
+            start_machine(&options)
+                .unwrap_err()
+                .to_string()
+                .contains("digest mismatch")
+        );
+        assert_eq!(fs::read(&init).unwrap(), b"old agent");
+        fs::write(&agent, b"current agent").unwrap();
+        // Exercise the real staging boundary twice, without spawning a VM.
+        for _ in 0..2 {
+            let saved = load_start_spec(&dir, Some(&boot)).unwrap();
+            assert_eq!(saved, spec);
+            let (_, retired) = prepare_machine_rootfs_with_deferred_cleanup(
+                &dir,
+                &saved,
+                Some("tok-abc"),
+                Some(&boot),
+            )
+            .unwrap();
+            assert!(retired.is_some());
+            assert_eq!(fs::read(&init).unwrap(), b"current agent");
+            // A stopped rollback to next.38 reloads the durable spec and
+            // stages its agent without any knowledge of the boot override.
+            let rollback = load_machine_spec(&dir).unwrap();
+            prepare_machine_rootfs(&dir, &rollback, Some("tok-abc")).unwrap();
+            assert_eq!(fs::read(&init).unwrap(), b"old agent");
+            assert_eq!(fs::read(&record).unwrap(), before);
+            assert_eq!(disk.metadata().unwrap().ino(), inode);
+            assert_eq!(fs::read(&disk).unwrap(), b"retained row");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn prepare_machine_rootfs_with_deferred_cleanup_returns_retired_dir_and_preserves_symlinks() {
         let root = short_temp_dir("hvm-rfd");
         let src_rootfs = root.join("src-rootfs");
@@ -5066,7 +5227,7 @@ mod tests {
 
         // First boot has no prior staged rootfs to retire.
         let (staged1, retired1) =
-            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"))
+            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"), None)
                 .unwrap();
         assert_eq!(staged1, machine_dir.join("rootfs"));
         assert!(retired1.is_none());
@@ -5080,7 +5241,7 @@ mod tests {
 
         // Second boot swaps in a clean clone and returns the retired path for parallel cleanup.
         let (staged2, retired2) =
-            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"))
+            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"), None)
                 .unwrap();
         let retired_dir = retired2.expect("second boot returns retired rootfs directory");
         assert_eq!(staged2, machine_dir.join("rootfs"));
@@ -5097,7 +5258,7 @@ mod tests {
         let link = machine_dir.join(".rootfs.old.123.456");
         std::os::unix::fs::symlink(&src_rootfs, &link).unwrap();
         let (_, next_retired) =
-            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"))
+            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"), None)
                 .unwrap();
         assert!(!retired_dir.exists());
         assert!(next_retired.unwrap().is_dir());

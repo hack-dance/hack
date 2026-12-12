@@ -2,6 +2,7 @@
 pub(super) mod hack_vmm_cli;
 
 use super::admission_pool::{FreshCreate, StartPermit};
+use super::boot_agent::BootAgent;
 use crate::provider::{NetworkIntent, ProjectShareIntent};
 use crate::{Candidate, CandidateError};
 use std::path::PathBuf;
@@ -36,7 +37,7 @@ pub(super) struct MachineSpec {
 /// the separately admitted disposable verifier; constructing an adapter grants neither.
 pub(super) trait VmBackend {
     fn create(&self, spec: &MachineSpec, fresh: FreshCreate) -> Result<(), CandidateError>;
-    fn start(&self, permit: StartPermit) -> Result<(), CandidateError>;
+    fn start(&self, permit: StartPermit, agent: BootAgent) -> Result<(), CandidateError>;
     /// Ask the backend to stop. The caller must still observe the retained process exit.
     fn stop(&self) -> Result<(), CandidateError>;
     /// Caller must establish the existing recovery/teardown authority before deletion.

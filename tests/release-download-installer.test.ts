@@ -18,6 +18,7 @@ import { pathToFileURL } from "node:url";
 import {
   renderCodexSlimInstallScript,
   renderInstallScript,
+  stageNativeRelease,
 } from "../scripts/build-release.ts";
 import {
   renderDownloadCodexSlimInstallScript,
@@ -405,20 +406,29 @@ for (const [kind, render] of [
       await Bun.write(join(bundle, "assets", "schemas", "a.json"), "{}\n");
       await Bun.write(join(bundle, "assets", ".marker"), "dotfile\n");
       const writeNative = async (version: string): Promise<void> => {
-        await chmod(native, 0o700);
-        for (const [name, mode] of [
-          ["hack-relay-guest", 0o755],
-          ["hack-storage-root-witness", 0o500],
-          ["native-storage-tool.json", 0o644],
-        ] as const) {
-          const path = join(native, name);
-          await rm(path, { force: true });
-          await Bun.write(path, `${name} ${version}\n`);
-          await chmod(path, mode);
+        const source = join(root, version);
+        await mkdir(source);
+        await writeRunningStandIn(join(source, "hack-native"));
+        for (const name of [
+          "hack-relay-guest",
+          "hack-storage-root-witness",
+          "native-storage-tool.json",
+          "hack-vmm",
+          "hack-image-store",
+          "hack-vm-agent",
+          "provider-pins.json",
+          "libkrun.dylib",
+          "libkrunfw.5.dylib",
+          "storage-template.ext4.zst",
+          "overlay-template.ext4.zst",
+          "agent-rootfs.tar.gz",
+        ]) {
+          await Bun.write(join(source, name), `${name} ${version}\n`);
         }
+        await rm(native, { recursive: true, force: true });
+        await stageNativeRelease({ bundle: source, releaseDir: bundle });
       };
       // Stand-in runtime executable so the first install can stay running.
-      await writeRunningStandIn(join(native, "hack-native"));
       await writeNative("one");
       const installer = join(bundle, "install.sh");
       await Bun.write(installer, render({ nativeBundle: true }));
@@ -468,6 +478,8 @@ for (const [kind, render] of [
       expect((await stat(installed)).mode & 0o777).toBe(0o700);
       for (const [name, mode] of [
         ["hack-native", 0o755],
+        ["hack-vm-agent", 0o755],
+        ["SHA256SUMS", 0o644],
         ["hack-relay-guest", 0o755],
         ["hack-storage-root-witness", 0o500],
         ["native-storage-tool.json", 0o644],
@@ -486,13 +498,19 @@ for (const [kind, render] of [
           `${name} two\n`
         );
       }
+      const digest = createHash("sha256")
+        .update("hack-vm-agent two\n")
+        .digest("hex");
+      expect(await Bun.file(join(installed, "SHA256SUMS")).text()).toBe(
+        `${digest}  hack-vm-agent\n`
+      );
+      expect(await Bun.file(join(installed, "hack-vm-agent")).text()).toBe(
+        "hack-vm-agent two\n"
+      );
       // Nothing staged is left behind, and the other assets still arrive.
-      expect((await readdir(installed)).sort()).toEqual([
-        "hack-native",
-        "hack-relay-guest",
-        "hack-storage-root-witness",
-        "native-storage-tool.json",
-      ]);
+      expect((await readdir(installed)).sort()).toEqual(
+        (await readdir(native)).sort()
+      );
       expect(await Bun.file(join(assets, "schemas", "a.json")).text()).toBe(
         "{}\n"
       );

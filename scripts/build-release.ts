@@ -337,7 +337,7 @@ function parseArgs({
   };
 }
 
-async function stageNativeRelease(opts: {
+export async function stageNativeRelease(opts: {
   readonly bundle: string;
   readonly releaseDir: string;
 }): Promise<void> {
@@ -357,6 +357,18 @@ async function stageNativeRelease(opts: {
       await chmod(to, 0o644);
     }
   }
+  // Stable installers copy assets, leaving the archive inventory behind.
+  // Pin the Linux guest here before the archive hashes both files. Signing
+  // later changes the macOS executables, so don't copy their pre-sign hashes.
+  const agent = await Bun.file(
+    resolve(nativeDir, "hack-vm-agent")
+  ).arrayBuffer();
+  const manifest = resolve(nativeDir, "SHA256SUMS");
+  await Bun.write(
+    manifest,
+    `${Bun.SHA256.hash(agent, "hex")}  hack-vm-agent\n`
+  );
+  await chmod(manifest, 0o644);
 }
 
 async function run({

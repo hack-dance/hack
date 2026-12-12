@@ -253,19 +253,17 @@ fn outcome_label(outcome: ReclaimOutcome) -> &'static str {
 
 /// Best-effort diagnostic record of the last memory-return settlement or cancellation.
 /// Never read by admission fencing (`load_record` / `require_settled_for_admission`).
+/// Uses one fixed temp path under the held provider lease and omits fsyncs so diagnostic
+/// recording adds negligible latency on work-admitting paths (e.g. `hack exec`).
 fn record_last_outcome(provider_root: &Path, entry: &LastOutcome) {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
     if state::check_private_directory(provider_root).is_err() {
         return;
     }
     let Ok(bytes) = serde_json::to_vec(entry) else {
         return;
     };
-    let temporary = provider_root.join(format!(
-        "{LAST_OUTCOME_FILE}.{}.{}.new",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ));
+    let temporary = provider_root.join(format!("{LAST_OUTCOME_FILE}.tmp"));
+    let _ = fs::remove_file(&temporary);
     let Ok(mut file) = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -277,9 +275,7 @@ fn record_last_outcome(provider_root: &Path, entry: &LastOutcome) {
     };
     let written = file
         .write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temporary, provider_root.join(LAST_OUTCOME_FILE)))
-        .and_then(|()| sync_dir(provider_root));
+        .and_then(|()| fs::rename(&temporary, provider_root.join(LAST_OUTCOME_FILE)));
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
     }
@@ -596,7 +592,28 @@ pub(super) fn on_connect_maintenance(
                 if request.post_start_run.is_some() && matches_owner_boot(&request, owner) {
                     Ok(())
                 } else {
+                    let kind = if request.post_start_run.is_some() {
+                        "post_start"
+                    } else {
+                        "post_down"
+                    };
                     remove_request_file(provider_root);
+                    record_last_outcome(
+                        provider_root,
+                        &LastOutcome {
+                            version: REQUEST_VERSION,
+                            kind,
+                            outcome: "cancelled",
+                            owner_token: request.owner_token,
+                            guest_boot_id: request.guest_boot_id,
+                            post_start_run: request.post_start_run,
+                            at_unix_ms: now_unix_ms(),
+                            cached_kib_before: None,
+                            buffers_kib_before: None,
+                            psi_some_avg10_x100: None,
+                            psi_full_avg10_x100: None,
+                        },
+                    );
                     Ok(())
                 }
             }

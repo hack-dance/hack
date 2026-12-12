@@ -15,6 +15,7 @@ import type {
 import {
   NativeInPlaceRestartIneligibleError,
   NativeStartupCanceledError,
+  nativeInPlaceRestartFailure,
 } from "../src/backends/native-project-start.ts";
 import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
 import { withCommandTimings } from "../src/lib/command-timings.ts";
@@ -311,4 +312,39 @@ test("a stop request during the lock's release still forbids the fallback", asyn
     },
   });
   expect(result).toBe(130);
+});
+
+test("a sent in-place restart that failed is reported for its outcome, never as success", () => {
+  const owner = (cause: string) =>
+    new NativeRuntimeRequestError({
+      message: "Native runtime request failed.",
+      nativeCode: "graph_foreground_refused",
+      nativeCauseCode: cause,
+    });
+  // Uncertain rollback: the journal is kept; down is the way back.
+  const uncertain = nativeInPlaceRestartFailure(
+    owner("graph_extend_incomplete")
+  );
+  expect(uncertain.code).toBe("E_RECOVERY_REQUIRED");
+  expect(uncertain.message).toContain("could not confirm its rollback");
+  expect(uncertain.message).toContain("hack down, then hack up");
+  // Slow health or a failed resume: stopped again, data retained, named cause.
+  for (const cause of ["graph_deadline", "engine_rejected"]) {
+    const failed = nativeInPlaceRestartFailure(owner(cause));
+    expect(failed.code).toBe("E_STARTUP_INCOMPLETE");
+    expect(failed.message).toContain(`(${cause})`);
+    expect(failed.message).toContain("stopped again with data retained");
+  }
+  // Lost reply: no owner code, so the outcome is unknown, not a failure claim.
+  for (const lost of [
+    new NativeRuntimeRequestError({
+      message: "Native runtime reply was lost.",
+    }),
+    new Error("socket closed"),
+    owner("Not A Code"),
+  ]) {
+    const unknown = nativeInPlaceRestartFailure(lost);
+    expect(unknown.code).toBe("E_RECOVERY_REQUIRED");
+    expect(unknown.message).toContain("outcome is unconfirmed");
+  }
 });

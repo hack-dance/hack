@@ -708,6 +708,45 @@ export class NativeInPlaceRestartIneligibleError extends Error {
 /** The owner's code for an in-place restart refused before any effect. */
 export const NATIVE_IN_PLACE_RESTART_REFUSED = "graph_restart_in_place_refused";
 
+const OWNER_CODE = /^[a-z0-9_]{1,64}$/;
+
+/**
+ * An in-place restart that was sent and did not succeed. Never a fallback:
+ * the services were stopped, so the report names what is known and the way
+ * back, under the strict contract (`--wait`'s failure model: services stopped,
+ * data retained, nonzero exit).
+ * - `graph_extend_incomplete`: the owner could not confirm its rollback.
+ * - another owner code (for example a service that did not become ready in
+ *   the start budget): the owner stopped what it resumed again.
+ * - no owner code: the reply was lost, so the outcome is unknown.
+ */
+export function nativeInPlaceRestartFailure(error: unknown): HackCliError {
+  const cause =
+    error instanceof NativeRuntimeRequestError &&
+    error.nativeCauseCode !== undefined &&
+    OWNER_CODE.test(error.nativeCauseCode)
+      ? error.nativeCauseCode
+      : undefined;
+  if (cause === "graph_extend_incomplete") {
+    return new HackCliError({
+      code: "E_RECOVERY_REQUIRED",
+      message:
+        "Native in-place restart failed after it stopped the services and could not confirm its rollback; some services may be stopped. Data is retained. Run hack down, then hack up.",
+    });
+  }
+  if (cause !== undefined) {
+    return new HackCliError({
+      code: "E_STARTUP_INCOMPLETE",
+      message: `Native in-place restart stopped the services, but they did not all become ready (${cause}); they were stopped again with data retained. Run hack up to start the project again.`,
+    });
+  }
+  return new HackCliError({
+    code: "E_RECOVERY_REQUIRED",
+    message:
+      "Native in-place restart was sent, but its outcome is unconfirmed; services may be stopped. Data is retained. Check hack ps; if services are not running, run hack down, then hack up.",
+  });
+}
+
 export class NativeStartupCanceledError extends ClosedCliError {
   readonly interruptedExit: number;
   readonly beforeServices: boolean;
@@ -3239,6 +3278,11 @@ type NativeProjectStartOptions = {
       readonly readiness: "warming" | "ready";
       /** Routed services whose routes are not checked yet; empty when ready. */
       readonly warming: readonly string[];
+      /**
+       * Experimental in-place restart (HACK-3478): strict contract, reported
+       * only with `ready` after the owner confirmed every service ready.
+       */
+      readonly restart?: "in-place";
     },
     addresses: readonly string[]
   ) => void | Promise<void>;
@@ -3699,6 +3743,7 @@ async function extendNativeProjectGraph({
   const run = extension.run.run;
   const services = [...nativeReviewedActiveServices(review.report.plan)].sort();
   const inPlace = opts.inPlaceRestart !== undefined;
+  let dispatched = false;
   const appendRollback = nativeAppendRollback({
     plan: review.report.plan,
     selected: services,
@@ -3740,6 +3785,7 @@ async function extendNativeProjectGraph({
     progress({ phase: "services", services, appendRollback });
     admitted(appendRollback);
     if (inPlace) {
+      dispatched = true;
       opts.onInPlaceDispatch?.();
     }
     const response = await deps.invoke({
@@ -3816,6 +3862,7 @@ async function extendNativeProjectGraph({
         ...(warnings.length ? { warnings } : {}),
         readiness: "ready",
         warming: [],
+        ...(inPlace ? { restart: "in-place" as const } : {}),
       },
       nativeClosingPortAddresses(review.report.plan)
     );
@@ -3831,6 +3878,11 @@ async function extendNativeProjectGraph({
       !signal.aborted
     ) {
       throw new NativeInPlaceRestartIneligibleError();
+    }
+    // Sent and not confirmed: report it, never as success or a fallback. A
+    // stop request keeps the start's own cancellation handling.
+    if (inPlace && dispatched && !signal.aborted) {
+      throw nativeInPlaceRestartFailure(error);
     }
     if (
       error instanceof NativeRuntimeRequestError &&

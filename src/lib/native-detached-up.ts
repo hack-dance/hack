@@ -122,6 +122,11 @@ type Ready = {
   /** Absent from an older owner: `ready`. */
   readonly readiness?: "warming" | "ready";
   readonly warming?: readonly string[];
+  /**
+   * Experimental (HACK-3478): the run was restarted in place by its live
+   * owner under the strict contract (every service ready), not replaced.
+   */
+  readonly restart?: "in-place";
 };
 let publishReady: ((ready: Ready) => void) | undefined;
 let publishImageBlocker:
@@ -1383,6 +1388,8 @@ function isReady(value: unknown): value is Ready {
     (value.readiness === undefined ||
       value.readiness === "warming" ||
       value.readiness === "ready") &&
+    (value.restart === undefined ||
+      (value.restart === "in-place" && value.readiness === "ready")) &&
     (value.warming === undefined ||
       (Array.isArray(value.warming) &&
         value.warming.length <= 256 &&
@@ -1816,6 +1823,7 @@ export async function startNativeDetachedUp(opts: {
             services,
             ...(data.warnings?.length ? { warnings: data.warnings } : {}),
             ...(opts.targeted ? {} : { readiness: data.readiness ?? "ready" }),
+            ...(data.restart ? { restart: data.restart } : {}),
             durationMs,
             ...(opts.targeted ? {} : { timings }),
           },
@@ -1836,10 +1844,12 @@ export async function startNativeDetachedUp(opts: {
         warming: data.warming?.length ?? 0,
       });
     } else {
-      const status =
-        data.readiness === "warming"
-          ? "Project restarted; services and routes warm up now."
-          : "Project restarted and is ready.";
+      let status = "Project restarted and is ready.";
+      if (data.restart === "in-place") {
+        status = "Project restarted in place and is ready.";
+      } else if (data.readiness === "warming") {
+        status = "Project restarted; services and routes warm up now.";
+      }
       const address = nativeReadyAddress(data.address);
       process.stdout.write(
         `${address ? `${address}  ` : ""}${status} Use ${currentLauncherCommand(["ps"])}, ${currentLauncherCommand(["logs", "SERVICE", "--no-follow"])}, and ${currentLauncherCommand(["down"])}.\n`

@@ -3370,22 +3370,18 @@ mod linux_runtime {
         }
 
         fn stop_container(&self, id: &str, grace_ms: u32) -> io::Result<ContainerStopOutcome> {
-            let mut stale_preserved_rw = None;
-            let (ctr, had_stopping_slot) = {
+            let (ctr, had_stopping_slot, stale_preserved_rw) = {
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match state.slots.get(id) {
-                    None => {
-                        stale_preserved_rw = state.preserved_rw.remove(id);
-                        (None, false)
-                    }
+                    None => (None, false, state.preserved_rw.remove(id)),
                     Some(ContainerSlot::Starting | ContainerSlot::Stopping { .. }) => {
                         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                     }
                     Some(ContainerSlot::Active(_)) => {
-                        stale_preserved_rw = state.preserved_rw.remove(id);
+                        let stale = state.preserved_rw.remove(id);
                         let Some(ContainerSlot::Active(ctr)) = state.slots.remove(id) else {
                             return Err(io::Error::from(io::ErrorKind::NotFound));
                         };
@@ -3400,7 +3396,7 @@ mod linux_runtime {
                         } else {
                             false
                         };
-                        (Some(ctr), had_stopping)
+                        (Some(ctr), had_stopping, stale)
                     }
                 }
             };

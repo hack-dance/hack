@@ -37,6 +37,8 @@ A client without shell access can use the separate MCP server; see
 For a native-format project, start the MCP server in the project and omit
 `projectName`, `repoRoot` and `path` when asking for status, logs or startup.
 To work from elsewhere, use a name or path from `hack.projects.list`.
+`hack.project.instances` always needs a registered project, even when the
+server runs in that project's directory.
 Check the selected project before starting services.
 
 Foreground MCP `run` and `exec` calls use a 120-second server limit by default.

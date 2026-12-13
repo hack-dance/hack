@@ -153,7 +153,11 @@ A refusal happens before any child process exists. Its `error.reason` is one of
 `ambiguous_project`, `project_not_found`, `path_not_found`,
 `path_not_registered`, `no_project_context`, `project_input_conflict`,
 `project_inspection_failed` and `init_path_required`. The code is
-`E_USAGE` or `E_PROJECT_NOT_FOUND`. The message is fixed text. It never repeats
+`E_USAGE` for invalid arguments or conflicts and `E_PROJECT_NOT_FOUND` for
+missing projects or paths. `project_inspection_failed` uses `E_CONFIG_INVALID`
+when Hack cannot read the project inputs or registry or resolve an interrupted
+adoption. Check access to the files before trying to register the project again.
+The message is fixed text. It never repeats
 caller input or registry values. For `invalid_arguments`, the message names the
 rejected input fields, using only the tool's own schema keys.
 

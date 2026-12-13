@@ -119,7 +119,10 @@ type HackCommandResult = {
 };
 
 /** Existing CLI error codes reused for pre-spawn MCP refusals (no new codes). */
-type McpRefusalCode = Extract<HackErrorCode, "E_USAGE" | "E_PROJECT_NOT_FOUND">;
+type McpRefusalCode = Extract<
+  HackErrorCode,
+  "E_USAGE" | "E_PROJECT_NOT_FOUND" | "E_CONFIG_INVALID"
+>;
 
 /**
  * Project selector descriptions shared by every project tool. Clients found
@@ -130,7 +133,7 @@ export const PROJECT_SELECTOR_DESCRIPTIONS = Object.freeze({
   projectName:
     "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean.",
   repoRoot:
-    "Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it.",
+    "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots.",
   path: "Path inside a registered project (absolute, or relative to the server's working directory).",
 });
 
@@ -162,7 +165,7 @@ export const MCP_REFUSALS = Object.freeze({
   project_not_found: {
     code: "E_PROJECT_NOT_FOUND",
     message:
-      "Unknown project. Check hack.projects.list. For an unregistered project, start the server in its directory and omit projectName, repoRoot and path.",
+      "No usable project registration. Check hack.projects.list and the files at the registered root. Run 'hack projects' for a running project or 'hack init' for a new one. Only tools that support unregistered projects can use the server directory without selectors. hack.project.instances requires registration.",
   },
   project_input_conflict: {
     code: "E_USAGE",
@@ -170,7 +173,7 @@ export const MCP_REFUSALS = Object.freeze({
       "Conflicting Hack project files. Reconcile the project inputs before retrying. Run 'hack config validate' to check the native file.",
   },
   project_inspection_failed: {
-    code: "E_PROJECT_NOT_FOUND",
+    code: "E_CONFIG_INVALID",
     message:
       "Cannot select the project. Check access to the project files and registry, and check for an interrupted adoption before retrying.",
   },
@@ -181,11 +184,12 @@ export const MCP_REFUSALS = Object.freeze({
   path_not_registered: {
     code: "E_PROJECT_NOT_FOUND",
     message:
-      "Path is outside registered hack projects. Omit projectName, repoRoot and path only if the project at the server's working directory is the one you mean (check hack.projects.list); otherwise run 'hack status' (or 'hack init') in the project to register it.",
+      "Path is outside registered Hack projects. Check hack.projects.list. Run 'hack projects' for a running project or 'hack init' for a new one. Only tools that support unregistered projects can use the server directory without selectors. hack.project.instances requires registration.",
   },
   no_project_context: {
     code: "E_PROJECT_NOT_FOUND",
-    message: "No project context found. Provide projectName or path.",
+    message:
+      "No project context found. Provide a registered projectName or path from hack.projects.list.",
   },
   init_path_required: {
     code: "E_USAGE",

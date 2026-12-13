@@ -452,6 +452,72 @@ test("an unregistered native-format working folder supports status, startup and 
   ]);
 });
 
+test("instances always advises registration for unknown names and paths", async () => {
+  const fixture = await startContractFixture({ cwdName: "outside" });
+  for (const selection of [{ projectName: "missing" }, { path: "." }]) {
+    const result = await fixture.client.callTool({
+      name: "hack.project.instances",
+      arguments: selection,
+    });
+    expect(result.structuredContent).toMatchObject({
+      ok: false,
+      spawned: false,
+      error: {
+        code: "E_PROJECT_NOT_FOUND",
+        message: expect.stringContaining(
+          "hack.project.instances requires registration"
+        ),
+      },
+    });
+  }
+  expect(await readStubInvocations(fixture.argvLog)).toEqual([]);
+});
+
+test("named selections refuse unreadable inputs and registry faults before launch", async () => {
+  const fixture = await startContractFixture({ inputs: "unreadable" });
+  const check = async (name: string) => {
+    const result = await fixture.client.callTool({
+      name,
+      arguments: { projectName: "demo" },
+    });
+    expect(result.structuredContent).toMatchObject({
+      ok: false,
+      spawned: false,
+      error: { code: "E_CONFIG_INVALID", reason: "project_inspection_failed" },
+    });
+    expect(JSON.stringify(result)).not.toContain(fixture.root);
+  };
+  await check("hack.project.status");
+  const registry = join(fixture.root, "registry", "projects.json");
+  await rm(registry);
+  await mkdir(registry);
+  await check("hack.project.instances");
+  await check("hack.project.status");
+  expect(await readStubInvocations(fixture.argvLog)).toEqual([]);
+});
+
+test("legacy named selection requires the exact registered Compose directory", async () => {
+  const fixture = await startContractFixture({ cwdName: "elsewhere" });
+  const call = () =>
+    fixture.client.callTool({
+      name: "hack.project.status",
+      arguments: { projectName: "demo" },
+    });
+  expect((await call()).structuredContent).toMatchObject({ ok: true });
+  const repo = join(fixture.root, "repo");
+  await rm(join(repo, ".hack", "docker-compose.yml"));
+  await mkdir(join(repo, ".dev"));
+  await writeFile(join(repo, ".dev", "docker-compose.yml"), "services: {}\n");
+  expect((await call()).structuredContent).toMatchObject({
+    ok: false,
+    spawned: false,
+    error: { reason: "project_not_found" },
+  });
+  expect(
+    (await readStubInvocations(fixture.argvLog)).map((c) => c.args)
+  ).toEqual([["ps", "--project=demo", "--json"]]);
+});
+
 test("a stale nested name cannot select its native-format parent", async () => {
   const fixture = await startContractFixture({
     inputs: "native",

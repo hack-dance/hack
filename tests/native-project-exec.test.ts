@@ -934,7 +934,7 @@ test("native exec post_verified still refuses when project mapping changes durin
         throw new Error(`unexpected runtime call: ${request.args.join(" ")}`);
       },
     }),
-    "unconfirmed"
+    "Native project run mapping is unsafe, changed, or owned by another run"
   );
   expect(calls).toEqual(["status", "exec"]);
 });

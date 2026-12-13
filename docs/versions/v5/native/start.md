@@ -139,11 +139,16 @@ runtime has no VM yet; creating and starting it for this project. The first
 start takes longer." or "The native runtime is not running; starting it for this
 project."), and `up -d` reports `Pool: ready` once the VM is up.
 
-A native-format project's first start creates the VM for what that project
-needs: room for its one route when it has a route, and the project's source
-share when a service mounts project source and this Mac grants source sharing.
-A VM that already exists is started unchanged; Hack does not resize or re-share
-it for a start. If the VM cannot be started, nothing of the project is started
+A native-format project's first start in a home without a VM creates the VM
+with at least 16 application bridge sockets and eight host dependency sockets
+even when the project has no route (see [other limits](limits.md#other-limits)).
+It attaches the project's source share only when a service or job mounts
+project source and this Mac grants source sharing (unlike a Compose-format
+start, which can restart an idle pool to add a missing share; see
+[HTTPS routes and source sharing](setup.md#https-routes-and-source-sharing)).
+An existing VM is started unchanged for native-format starts; Hack keeps the
+existing VM size and shares and does not resize or re-share it for a start. If
+the VM cannot be started, nothing of the project is started
 and `up` fails with `E_STARTUP_INCOMPLETE`: "The native runtime could not be
 started (<code>), so this project was not started.", then the runtime's reason
 when it gave one, and `hack doctor` as the next command. `up -d` and

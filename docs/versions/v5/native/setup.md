@@ -24,7 +24,7 @@ set `CANDIDATE="$HOME/.hack-next/bin/hack-next"` for examples that use
 
 Apple Silicon release and candidate builds automatically assemble and verify the
 standalone `hack-vmm` provider archive (`scripts/prepare-vmm-provider-archive.ts`)
-from the pinned `provider-smolvm-1.35.4-hack.1` base archive and the freshly built
+from the pinned base archive and the freshly built
 `hack-vm-agent`, then stage `libkrun.dylib`, `libkrunfw.5.dylib`,
 `storage-template.ext4.zst`, `overlay-template.ext4.zst`, and `agent-rootfs.tar.gz`
 as flat regular files beside `hack-vmm` (`assets/native/` in stable bundles and

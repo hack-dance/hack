@@ -5278,14 +5278,14 @@ mod tests {
         manifest.services[0].health_http_path = None;
         manifest.services.truncate(1);
 
-        // 1. Session with CAP_CONTAINER only (no CAP_CONTAINER_PERSIST) still supports bootstrap
-        //    but must refuse in-VM restart fail-closed before stopping any service.
+        // 1. Session with CAP_BOOTSTRAP | CAP_CONTAINER (no CAP_CONTAINER_PERSIST) still supports
+        //    bootstrap but must refuse in-VM restart fail-closed before stopping any service.
         let no_persist_stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
         let mut no_persist_session = Session::offer(
             &no_persist_stream,
             Duration::from_secs(2),
             (1, hack_vm_protocol::VERSION),
-            CAP_CONTAINER,
+            CAP_BOOTSTRAP | CAP_CONTAINER,
         )
         .unwrap();
         bootstrap_stack_session(

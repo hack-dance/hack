@@ -1368,12 +1368,34 @@ impl Driver for HostRelayRuntime {
         self.templates = configs.clone();
         self.run = Some(receipt.run.clone());
         self.check(engine, receipt)?;
+        if self.dependencies.is_empty() {
+            if !engine.is_fixture_active() {
+                // `cleanup::absent` is strictly read-only on the guest and independent of
+                // the host receipt write; overlap it with the host fsync while preserving
+                // exact commit -> cancellation -> absence error precedence.
+                let (save_res, absent_res) = std::thread::scope(|scope| {
+                    let absent_handle = scope.spawn(|| cleanup::absent(engine, receipt));
+                    let save_res = state::write(&root.join("state.json"), receipt);
+                    let absent_res = absent_handle.join().unwrap_or_else(|_| {
+                        Err(error(
+                            "graph_startup_cleanup",
+                            "Guest startup absence worker panicked.",
+                        ))
+                    });
+                    (save_res, absent_res)
+                });
+                save_res?;
+                self.check_cancelled()?;
+                return absent_res;
+            }
+            state::write(&root.join("state.json"), receipt)?;
+            // Cancellation is safe only after this graph has a durable cleanup owner.
+            self.check_cancelled()?;
+            return cleanup::absent(engine, receipt);
+        }
         state::write(&root.join("state.json"), receipt)?;
         // Cancellation is safe only after this graph has a durable cleanup owner.
         self.check_cancelled()?;
-        if self.dependencies.is_empty() {
-            return cleanup::absent(engine, receipt);
-        }
         let identity = engine
             .guest()
             .execute(PREPARE, &[&receipt.run, &receipt.owner], None)?;

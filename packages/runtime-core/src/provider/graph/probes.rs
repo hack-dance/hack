@@ -1294,6 +1294,9 @@ impl Session<'_, '_> {
             self.configs.get_mut(name).unwrap(),
             &self.receipt.probes[name],
         );
+        if !self.restarting && self.receipt.probes[name].phase == "allocated" {
+            return Ok(());
+        }
         let mut prefetched_exec = None;
         if self.restarting {
             let resource = &self.receipt.resources[&format!("container:{name}")];

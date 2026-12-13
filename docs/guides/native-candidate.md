@@ -6,7 +6,7 @@ The [overview](../native/README.md) and
 [known limits](../native/limits.md) explain its scope. The
 [reference map](../native/reference.md) lists this page's sections by topic.
 
-Stable v5 runs projects on the Compose backend through `hack`. The native backend
+Stable v4.3.1 runs projects through Compose. The native backend
 is an opt-in beta for Apple Silicon macOS only, delivered by the separate
 `hack-next` channel; see
 [Turn on the native engine (preview)](https://hack.foo/docs/v5/install#turn-on-the-native-engine-preview).

@@ -2,7 +2,7 @@
 
 > Contributor reference: this page documents internal project-qualification procedures for Hack contributors rather than general end-user CLI documentation.
 
-Stable v5 `hack` runs on Compose. The native backend is an opt-in preview on
+Stable v4.3.1 `hack` runs on Compose. The native backend is an opt-in preview on
 Apple Silicon macOS through the separate `hack-next` channel. Use it only for
 projects you have qualified. Keep running other projects on stable `hack` until
 each project's actual workflow passes on native. Publishing a prerelease or passing hosted CI does not establish application

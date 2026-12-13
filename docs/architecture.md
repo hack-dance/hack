@@ -55,10 +55,10 @@ native backend has its own explicitly prepared routing path, described below.
 
 ## Backends
 
-The CLI reads the same `.hack/` project on either backend. Compose is the
-default on every platform. Native is an opt-in preview on Apple Silicon macOS,
-installed through the separate `hack-next` channel. It runs prepared projects
-inside a Linux VM pool with its own routing and a bounded command set.
+Stable v4.3.1 runs Compose. On Apple Silicon, the v5 candidate launcher
+`hack-next` runs supported projects in a Linux VM using Hack VMM. The VM has
+its own routing, images and volumes. Set `HACK_RUNTIME_BACKEND=compose` to
+use Compose with that launcher. On Linux, the candidate supports Compose only.
 
 ```mermaid
 ---
@@ -1232,7 +1232,7 @@ qualify the installed binary, real filesystems or an application.
 
 ## Key design choices
 
-- Compose is the default execution backend on every platform.
+- Stable v4.3.1 uses Compose. The Apple Silicon candidate can use Hack VMM.
 - Caddy routes by container label, so no project carries reverse-proxy config.
 - CoreDNS gives containers the same `*.hack.local` namespace as the host.
 - Logs default to `docker compose logs` for speed; Loki holds history and filtering.

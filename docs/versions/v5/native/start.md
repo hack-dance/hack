@@ -75,13 +75,20 @@ download, use [setup and recovery details](setup.md).
 
 ## Check before starting
 
-`hack upgrade check` reviews a project's native configuration, but not runtime
-setup or runtime admission, so a clean result there is not permission to start. Run setup above and the full preflight below.
+Check which project file you have. For a native-format file with
+`schema_version` in `.hack/hack.config.json`, run
+`"$HOME/.hack-next/bin/hack-next" config validate` in the checkout and follow
+[the native-format commands](authored-commands.md). Validation alone cannot
+confirm runtime setup or start the VM.
+
+The preflight below is for a project with a Compose file. Run setup first.
+`hack upgrade check` reviews configuration but cannot establish runtime readiness.
 
 A first start also needs 58 GiB of free disk and 10 GiB of available memory
 ([what the native engine needs](../install.md#what-the-native-engine-needs)).
-`hack doctor` reports whether the Mac has that room now, as
-`native start capacity`.
+The same disk check can apply after an upgrade, rollback or interrupted
+stop. `hack doctor` estimates the requirement under `native start capacity`.
+`hack up` checks the VM again before using the smaller 16 GiB reserve.
 
 ```sh
 "$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project
@@ -210,15 +217,16 @@ output, so run `hack up` without `-d` in a terminal to see them.
 
 If the Mac is short of free disk or memory, `up` is refused before the VM
 starts and says why with the numbers, for example "Free disk is 55.7 GiB; the
-first native start needs 58 GiB free". Nothing was started, so there is nothing
-to stop or recover: free the space or memory and run the command again.
-`hack doctor` shows the same numbers under `native start capacity`, and
+first native start needs 58 GiB free". Free the space or memory in the
+message and retry. Keep the VM files and receipts. Hack can still reuse
+existing disks even when it asks for the full 58 GiB.
+`hack doctor` reports `native start capacity`, and
 [What the native engine needs](../install.md#what-the-native-engine-needs)
 lists the requirements. With `--json`, `error.detail.nativeCode` is
 `admission_rejected` and `error.detail.admission.reasons` lists each reason:
 its `kind` (`disk`, `memory`, `memory_pressure`, `thermal`, `swap`, `load` or
 `host`) and, for disk and memory, the byte counts (`freeBytes` or
-`availableBytes`, `requiredBytes`, and for a first start
+`availableBytes`, `requiredBytes`, and for the full disk check
 `existingPoolRequiredBytes`).
 
 For a native project backed by a Compose file, use `hack up redis` or pass

@@ -2,10 +2,27 @@
 
 Start here: [1. Install](install.md) → **2. First project**.
 
-You need Hack installed, `hack global install` run once on this machine, and
-Docker running. Hack runs your services with Docker Compose. Compose is the
-default backend everywhere; the native backend is a separate
-[preview for Apple Silicon](native/start.md).
+This walkthrough uses **v5 with Docker Compose**. Run
+[Compose machine setup](install.md#set-up-the-machine) and start Docker.
+For Hack VMM on Apple Silicon, follow [Try native](native/start.md) instead.
+For stable v4.3.1, use [the v4 guide](/docs/v4).
+
+On the [v5 prerelease](native/install.md), Compose shares the standard Hack
+home by default. [Stop the stable daemon](native/install.md#stop-stable-hackd-before-a-compose-run)
+before you start and use only the candidate CLI until you finish. In a new
+terminal, define this helper for the examples below.
+
+```sh
+hack_v5_compose() {
+  HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" "$@"
+}
+hack_v5_compose --version
+```
+
+Check for `5.0.0-next.38`. The helper applies the override to each command
+without changing your shell's default engine. In the text, `hack` refers to
+that same CLI. If you already have a standard v5 build using Compose, use
+`hack` in place of `hack_v5_compose`.
 
 ```mermaid
 ---
@@ -28,11 +45,11 @@ sequenceDiagram
 
 ## Set up your repository
 
-From the repository you want to run:
+In your project directory, initialize the checkout once.
 
 ```sh
 cd your-project
-hack init
+hack_v5_compose init
 ```
 
 Follow the service and domain prompts. Discovery suggests services from your
@@ -73,10 +90,10 @@ Stripe secret keys under ordinary names.
 ## Start and open
 
 ```sh
-hack config validate
-hack up --detach
-hack ps
-hack open
+hack_v5_compose config validate
+hack_v5_compose up --detach
+hack_v5_compose ps
+hack_v5_compose open
 ```
 
 `hack up --detach` starts the services in the background and ends with the
@@ -115,7 +132,7 @@ Values are milliseconds. Set them for one command, or set the two start limits
 for the project in `.hack/hack.config.json`:
 
 ```sh
-HACK_COMPOSE_STARTUP_CEILING_MS=3600000 hack up --detach
+HACK_COMPOSE_STARTUP_CEILING_MS=3600000 hack_v5_compose up --detach
 ```
 
 ```json
@@ -138,8 +155,8 @@ Foreground `hack up` has no start limit.
 ## Read logs and stop
 
 ```sh
-hack logs --no-follow --tail 50
-hack logs --follow
+hack_v5_compose logs --no-follow --tail 50
+hack_v5_compose logs --follow
 ```
 
 The first command prints recent lines. The second keeps watching; Ctrl-C stops
@@ -149,7 +166,7 @@ and exits unless you pass `--follow`. Logs can contain secret values, so don't p
 logs into a public issue.
 
 ```sh
-hack down
+hack_v5_compose down
 ```
 
 This stops the project. It keeps named volumes, so your data survives, and it
@@ -169,7 +186,7 @@ same closing lines as above.
   restarts.
 - [Branches and worktrees](guides/parallel-work.md): run several copies at once.
 - [Share environment and secrets](guides/share-environment.md).
-- To start a project at login, use `hack up --detach --always` and install the
+- With a standard v5 install, use `hack up --detach --always` to start a project at login and install the
   login daemon with `hack daemon install`. `hack doctor` explains why a project
   can't start automatically.
 - If something fails, run `hack doctor` and see [Troubleshooting](troubleshooting.md).

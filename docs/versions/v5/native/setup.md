@@ -17,9 +17,10 @@ disposable project and synthetic data. Read [the limits](limits.md) first.
 "$HOME/.hack-next/bin/hack-next" native setup --accept-downloads --json
 ```
 
-The [standard Apple Silicon installation](../install.md#turn-on-the-native-engine-preview)
-includes the native executor and VM provider. Run `hack native setup` to
-prepare your native runtime home.
+Use the same launcher for setup and project commands. The examples below
+use `hack native setup` as shorthand for the v5 command above. In a shell,
+set `CANDIDATE="$HOME/.hack-next/bin/hack-next"` for examples that use
+`"$CANDIDATE"`. The [stable v4 installation](../install.md) runs Compose.
 
 Apple Silicon release and candidate builds automatically assemble and verify the
 standalone `hack-vmm` provider archive (`scripts/prepare-vmm-provider-archive.ts`)

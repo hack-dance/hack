@@ -1,6 +1,9 @@
 const installerDownload =
   /(releases\/download\/)([^/\s]+)(\/(?:hack-next-install\.sh|hack-next-manager-darwin-arm64|INSTALLER-SHA256SUMS))(?=$|[\s"'`\\?#<)&])/g;
 const installerVersion = /^(V|hack_version)=(5\.0\.0-next\.\d+)\b/gm;
+// Only the manager example's lead-in moves with its downloads. Preserve
+// references to earlier releases in the compatibility and recovery notes.
+const managerExample = /^(The example names `)(v5\.0\.0-next\.\d+)(?=`)/gm;
 const prereleaseTag = /^v5\.0\.0-next\.\d+$/;
 
 /** Align prerelease examples while leaving other channels for validation to reject. */
@@ -12,6 +15,7 @@ export function pinInstallerExamples(options: {
     .replace(installerDownload, (match, prefix, tag, artifact) =>
       prereleaseTag.test(tag) ? `${prefix}${options.tag}${artifact}` : match
     )
+    .replace(managerExample, (_match, prefix) => `${prefix}${options.tag}`)
     .replace(
       installerVersion,
       (_match, name) => `${name}=${options.tag.slice(1)}`
@@ -33,6 +37,7 @@ export function assertPinnedInstallers(options: {
       options.text.matchAll(installerVersion),
       (match) => `v${match[2]}`
     ),
+    ...Array.from(options.text.matchAll(managerExample), (match) => match[2]),
   ];
   for (const tag of tags) {
     if (tag !== options.tag) {

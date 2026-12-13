@@ -56,6 +56,11 @@ exports, legacy redirects and unknown-version handling.
   URLs, curates the generated CLI reference to the supported surface, and writes
   per-page raw Markdown files under `/docs/<version>/...md` along with
   `/<version>/llms.txt` and `/<version>/llms-full.txt`.
+- For the next.38 snapshot, `scripts/docs/curate-channel-guide.ts` corrects
+  channel, setup and recovery instructions before generating those outputs.
+  The full text export marks each affected page. Its SHA-256 identifies the
+  original snapshot. When moving to a newer prerelease, check the new source
+  for those corrections and remove any obsolete replacements.
 
 To move v5 to a newer prerelease:
 

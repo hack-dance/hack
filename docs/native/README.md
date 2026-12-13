@@ -29,7 +29,7 @@ Project file format (native-format `.hack/hack.config.json` with
 
 ## What it is not
 
-- **Backend selection.** Compose is the stable v5 default. On Apple Silicon,
+- **Backend selection.** Stable v4.3.1 uses Compose. On Apple Silicon,
   `hack-next` selects native. Set `HACK_RUNTIME_BACKEND=compose` to run project
   commands through that launcher on Compose.
 - **Not in stable Hack.** It ships only through the separate `hack-next` channel.

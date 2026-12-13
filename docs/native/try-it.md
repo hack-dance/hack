@@ -131,10 +131,12 @@ each command.
 
 ## 3. Check the project
 
-Ask Hack whether the project can run on native before you start it:
+For a project with a native-format `.hack/hack.config.json`, run
+`"$HOME/.hack-next/bin/hack-next" config validate` in the project directory.
+The following preflight checks a project that uses a Compose file.
 
 ```sh
-"$HOME/.hack-next/bin/hack-next" doctor --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project
 ```
 
 Published stable Hack (`v4.3.1`) uses Docker Compose. On Apple Silicon macOS,
@@ -172,10 +174,10 @@ From a second terminal, or after `up -d`:
 "$HOME/.hack-next/bin/hack-next" down --path /absolute/project
 ```
 
-Stop the project with `hack down` from another terminal, as above. A second
-Ctrl-C in the foreground `up` requests a forced stop. If cleanup is uncertain, run
-`hack down`, then `hack down --recover` if it reports that the owner is gone.
-Keep the receipts and follow the printed recovery procedure.
+Use the same launcher to stop the project from another terminal. A second
+Ctrl-C during foreground `up` requests a forced stop. If cleanup is uncertain,
+repeat the `down` command above. Add `--recover` only if Hack says the owner is
+gone. Keep the receipts and follow the recovery instructions.
 
 Then check the application itself: sign in, load a page that reads data, restart,
 and confirm the data is still there. A green status alone does not prove the
@@ -185,18 +187,18 @@ application works.
 
 You have two ways back.
 
-**Use stable Hack.** Run `hack up` in the project as you always did. The native
-test did not touch your stable setup.
+**Use stable Hack.** If the project already runs on v4.3.1 with a Compose
+file, run `hack up` with that CLI. A native-format project created by v5
+needs a v5 CLI on either engine.
 
-**Run `hack-next` on Compose.** Set one variable:
+**Run `hack-next` on Compose.** This shares your regular Hack home by default.
+[Stop stable hackd first](../guides/candidate-install.md#stop-stable-hackd-before-a-compose-run).
+Do not run stable `hack` and `hack-next` against the same home at once.
+Keep the same override for all candidate commands, including `down`.
 
 ```sh
 HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --path /absolute/project
 ```
-
-On Compose, `hack-next` uses your normal Hack home, the same one stable Hack
-uses. Do not run both against it at once. Stop the stable daemon first; the order is
-in [Stop stable hackd before a Compose run](../guides/candidate-install.md#stop-stable-hackd-before-a-compose-run).
 
 Data does not move between backends. A database you filled on native is not in your
 Compose volumes, and the other way round.

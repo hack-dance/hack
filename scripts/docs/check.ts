@@ -358,14 +358,29 @@ if (
 
 /** v5 explains the Compose examples and the native engine selection. */
 for (const [file, facts] of [
-  ["getting-started.md", ["hack up --detach", "Compose", "native"]],
+  [
+    "getting-started.md",
+    [
+      "hack up --detach",
+      "Compose",
+      "native",
+      "HACK_RUNTIME_BACKEND=compose",
+      "hack_v5_compose init",
+    ],
+  ],
   ["core.md", ["Compose backend", "native backend", "runtime.engine"]],
   ["upgrade.md", ["Compose", "native", "Retired", "Hack Tickets", "dashboard"]],
   [
     "install.md",
     [
+      "v4.3.1 installer",
+      "without checking its SHA-256",
+      "HACK_INSTALL_TAG=v4.3.1",
       "brew install hack-dance/tap/hack",
-      "releases/latest/download/hack-install.sh",
+      "releases/download/v4.3.1/hack-install.sh",
+      'HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" global install --plan --json',
+      "brew install dnsmasq",
+      "hack daemon stop",
       "Turn on the native engine (preview)",
       "hack config set runtime.engine native",
       "HACK_RUNTIME_BACKEND=compose",
@@ -476,6 +491,7 @@ for (const text of [
   "releases/download/v4.2.4/hack-next-install.sh?download=1",
   "releases/download/unexpected/hack-next-manager-darwin-arm64)",
   "releases/download/v5.0.0-next.1/INSTALLER-SHA256SUMS",
+  "The example names `v5.0.0-next.1`",
   "V=5.0.0-next.1 # installed version",
   "hack_version=5.0.0-next.1",
 ]) {
@@ -495,6 +511,10 @@ for (const text of [
 }
 
 if (
+  pinnedBootstrapText(
+    "The example names `v5.0.0-next.1`.\nUpgrades from `v5.0.0-next.1`.",
+    "v5 (next.9)"
+  ) !== "The example names `v5.0.0-next.9`.\nUpgrades from `v5.0.0-next.1`." ||
   pinnedBootstrapText(
     "releases/download/v5.0.0-next.1/hack-next-install.sh",
     `v5 (next.${prerelease})`
@@ -623,6 +643,13 @@ for (const [file, facts] of [
 }
 for (const file of [
   "index.md",
+  "install.md",
+  "getting-started.md",
+  "architecture.md",
+  "guides/prereleases.md",
+  "native/full-reference.md",
+  "native/install.md",
+  "native/try-it.md",
   "core.md",
   "release-notes.md",
   "upgrade.md",
@@ -633,6 +660,14 @@ for (const file of [
 ] as const) {
   const text = await Bun.file(resolve(v5Root, file)).text();
   for (const contradiction of [
+    "uses the Compose backend by default",
+    "The standard stable Apple Silicon install includes it",
+    "Stable v5 runs projects on the Compose backend",
+    "Compose is the default for stable v5",
+    "default backend everywhere",
+    "default execution backend on every platform",
+    "default on every platform",
+    "standard stable Apple Silicon install also includes",
     "Compose stays the default everywhere",
     "Compose by default everywhere",
     "will default to Compose",
@@ -640,7 +675,7 @@ for (const file of [
     "by default on every platform",
     "Compose stays the default backend",
   ]) {
-    if (text.includes(contradiction)) {
+    if (text.replace(/\s+/g, " ").includes(contradiction)) {
       throw new Error(
         `v5 doc contradicts current hack-next / conditional v5 default policy: ${file} contains "${contradiction}"`
       );

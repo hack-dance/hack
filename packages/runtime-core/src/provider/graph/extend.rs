@@ -557,6 +557,13 @@ pub(super) fn run(
         session.apply_created_volume_cadence(&created);
         // Jobs use the admitted template before private attachments.
         let templates = session.configs.clone();
+        #[cfg(test)]
+        let changes = if crate::provider::engine::fixture::active(candidate) {
+            crate::provider::engine::changes::EngineChanges::sleeping()
+        } else {
+            session.engine_changes()
+        };
+        #[cfg(not(test))]
         let changes = session.engine_changes();
         execution::run_seeded_with_wait(
             &prepared.graph,

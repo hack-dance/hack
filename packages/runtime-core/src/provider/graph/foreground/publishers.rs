@@ -29,19 +29,27 @@ fn stop_and_reap_children(children: &mut [Owned]) -> Result<(), CandidateError> 
         if owned.exited.is_some() {
             continue;
         }
-        match publication::child_exit_pending(&owned.child) {
-            Ok(true) => {}
+        let can_wait = match publication::child_exit_pending(&owned.child) {
+            Ok(true) => true,
             Ok(false) => {
-                if owned.child.kill().is_err() && first_error.is_none() {
-                    first_error = Some(refused());
+                if owned.child.kill().is_ok() {
+                    true
+                } else {
+                    if first_error.is_none() {
+                        first_error = Some(refused());
+                    }
+                    false
                 }
             }
             Err(error) => {
-                let _ = owned.child.kill();
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
+                owned.child.kill().is_ok()
             }
+        };
+        if !can_wait {
+            continue;
         }
         match owned.child.wait() {
             Ok(status) => owned.exited = Some(status),

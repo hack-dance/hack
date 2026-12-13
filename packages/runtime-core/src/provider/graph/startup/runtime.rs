@@ -3480,7 +3480,7 @@ mod sleep_cleanup_tests {
 
     #[test]
     fn dependency_refresh_noop_checks_every_precondition() {
-        let env = TestEnv::new();
+        let env = TestEnv::new("hack-relay-dependency-refresh-noop");
         let run = "f".repeat(64);
         let web_id = "2".repeat(64);
         let (mut runtime, mut receipt, root) = make_sleeping_relay_setup(&env, &run, &web_id);

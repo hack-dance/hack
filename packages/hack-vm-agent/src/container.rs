@@ -4714,18 +4714,23 @@ mod tests {
         fs::create_dir_all(&db_merged2).unwrap();
 
         let db_rw_c = CString::new(db_rw.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(
-            unsafe {
-                libc::mount(
-                    c"tmpfs".as_ptr(),
-                    db_rw_c.as_ptr(),
-                    c"tmpfs".as_ptr(),
-                    libc::MS_NOSUID | libc::MS_NODEV,
-                    c"mode=0755".as_ptr().cast(),
-                )
-            },
-            0
-        );
+        let tmpfs_rc = unsafe {
+            libc::mount(
+                c"tmpfs".as_ptr(),
+                db_rw_c.as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                c"mode=0755".as_ptr().cast(),
+            )
+        };
+        if tmpfs_rc != 0 {
+            let err = io::Error::last_os_error();
+            let _ = fs::remove_dir_all(&base);
+            if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) {
+                return;
+            }
+            panic!("tmpfs mount failed unexpectedly: {err}");
+        }
         let (upper, work) = prepare_overlay_rw_dirs(&db_rw, false).unwrap();
         let opts = CString::new(format!(
             "lowerdir={},upperdir={},workdir={}",
@@ -4735,18 +4740,29 @@ mod tests {
         ))
         .unwrap();
         let db_merged_c = CString::new(db_merged.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(
+        let overlay_rc = unsafe {
+            libc::mount(
+                c"overlay".as_ptr(),
+                db_merged_c.as_ptr(),
+                c"overlay".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                opts.as_ptr().cast(),
+            )
+        };
+        if overlay_rc != 0 {
+            let err = io::Error::last_os_error();
             unsafe {
-                libc::mount(
-                    c"overlay".as_ptr(),
-                    db_merged_c.as_ptr(),
-                    c"overlay".as_ptr(),
-                    libc::MS_NOSUID | libc::MS_NODEV,
-                    opts.as_ptr().cast(),
-                )
-            },
-            0
-        );
+                let _ = libc::umount2(db_rw_c.as_ptr(), libc::MNT_DETACH);
+            }
+            let _ = fs::remove_dir_all(&base);
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EPERM | libc::EACCES | libc::ENODEV)
+            ) {
+                return;
+            }
+            panic!("overlay mount failed unexpectedly: {err}");
+        }
         fs::write(db_merged.join("state.txt"), b"persisted").unwrap();
 
         // Fork a surviving sibling (`api`) that unshares CLONE_NEWNS and detaches `db`'s mounts.

@@ -10,11 +10,12 @@ The resulting archive (`hack-vmm-provider-0.1.0-darwin-arm64.tar.gz`, top-level
 directory `hack-vmm-provider-0.1.0-darwin-arm64`, release tag
 `provider-hack-vmm-0.1.0`) contains only:
 
-- `lib/libkrun.dylib` (built from the pinned `libkrun` commit plus the patches in this directory)
-- `lib/libkrunfw.5.dylib`
+- `lib/libkrun.dylib` (built from `smol-machines/libkrun` commit `477593c9e2cc4aaac3effa228244aaf4ab6f6970` plus the patches in this directory, `--package libkrun --features blk --features net`)
+- `lib/libkrunfw.5.dylib` (ABI 5; currently retained as a SHA-256-pinned binary — see [Firmware provenance and remaining gap](#firmware-provenance-and-remaining-gap))
 - `lib/libkrunfw.dylib` (symlink to `libkrunfw.5.dylib`)
 - `bin/hack-vm-agent` (static `aarch64-unknown-linux-musl` binary from `packages/hack-vm-agent`)
 - `checksums.txt`
+- Optional guest inputs when prepared for release/candidate bundles: `agent-rootfs/`, `storage-template.ext4.zst`, `overlay-template.ext4.zst`
 
 ## Patches
 
@@ -74,13 +75,59 @@ bun scripts/build-vmm-provider-archive.ts \
 ```
 
 In source build mode, `scripts/build-vmm-provider-archive.ts` fetches `libkrun` at
-the commit pinned in [`hack-vmm.json`](hack-vmm.json), applies every listed patch,
-builds `libkrun.dylib` with the pinned Rust toolchain and features (`blk`, `net`,
+the commit pinned in [`hack-vmm.json`](hack-vmm.json)
+(`477593c9e2cc4aaac3effa228244aaf4ab6f6970`), verifies every listed patch is a
+regular non-symlink file and applies it, verifies the pinned Rust toolchain and
+its `aarch64-unknown-linux-musl` stdlib and bundled `ld.lld` (required by
+`libkrun`'s embedded `init-blob`), builds `--package libkrun` with `--locked`
+and features `blk`, `net` (default `init-blob`; `hack-vmm` does not use `gpu` or
 `input`), sets the install name `@rpath/libkrun.dylib`, ad-hoc signs the library,
+checks `otool -D`/`otool -L` (allowing only `@rpath/`, `@loader_path/`,
+`/usr/lib/`, and `/System/Library/` links), verifies all required and expected
+`krun_*` ABI exports via `nm -gU`, confirms the built library references
+`libkrunfw.5.dylib` and embeds zero host paths, checks `libkrunfw.5.dylib`
+signature and `krunfw_get_kernel` export up front before compiling `libkrun`,
 and builds or stages the static `aarch64-unknown-linux-musl` `hack-vm-agent`
-binary. It packages entries deterministically (sorted paths, normalized ownership
-and fixed `mtime`, no extended attributes, deterministic gzip) and verifies the
-resulting archive against `checksums.txt`, expected entries, and `forbidden_entries`.
+binary. It packages entries
+deterministically (sorted paths, normalized ownership and fixed `mtime`, no
+extended attributes, deterministic gzip) and verifies the resulting archive
+against `checksums.txt`, expected entries, and `forbidden_entries`.
+
+Release and candidate builds invoke `scripts/prepare-vmm-provider-archive.ts`,
+which acquires and SHA-256-verifies only `libkrunfw.5.dylib` and the pinned
+guest inputs (`agent-rootfs/`, `storage-template.ext4.zst`,
+`overlay-template.ext4.zst`) from `provider-smolvm-1.35.4-hack.1` — never
+copying prebuilt `libkrun.dylib` — and delegates to `buildVmmProviderArchive` in
+source mode so `libkrun.dylib` is always compiled from pinned source plus the
+committed patch. Pass `--libkrun-repository` (or `HACK_VMM_LIBKRUN_REPOSITORY`)
+for an offline git mirror and `--source-archive` (or
+`HACK_VMM_PROVIDER_SOURCE_ARCHIVE`) for a local copy of the pinned base archive.
+
+## Firmware provenance and remaining gap
+
+`libkrun` (`477593c9e2cc4aaac3effa228244aaf4ab6f6970`) and `hack-vmm` require
+`libkrunfw.5.dylib` (ABI 5, exporting `krunfw_get_kernel`). The upstream
+`smol-machines/smolvm@v1.35.4` release's `lib/libkrun.provenance` cites
+`smol-machines/libkrunfw` (`cb2901f882a30f923da88e8310006d3ea5a71f79`,
+`FULL_VERSION = 5.5.0`, Linux `6.18.60`), whose macOS Makefile invokes
+`./build_on_krunvm.sh` (a Linux-guest kernel build). Hack has not independently
+reproduced `libkrunfw.5.dylib` from that source commit, and macOS release
+runners do not yet have a reproducible `libkrunfw` source pipeline.
+
+Rather than claiming `libkrunfw` is built from source or that source
+correspondence has been verified, `hack-vmm.json` and `build-info.json`
+explicitly record `libkrunfw.provenance = "pinned_binary"`
+(`built_from_source = false`,
+`correspondence = "unverified_upstream_provenance_record"`) with the exact
+pinned archive, member digest
+(`33f12be46065231ebaae6f03afd2926a5911b3deec17de2ec4bd9bc8618ad3f6`), upstream
+reference commit, and remaining gap. In `prepare-vmm-provider-archive.ts`
+(invoked by `scripts/build-native-candidate.sh`), `libkrun.dylib` is recorded as
+`source_build`, `libkrunfw.5.dylib` is recorded as `pinned_binary`, and
+`hack-vm-agent` (compiled earlier by `scripts/build-native-candidate.sh` and
+passed via `--agent`) is recorded as `staged_input` (direct
+`build-vmm-provider-archive.ts` invocations without `--agent` compile it in
+process and record `agent.provenance = "source_build"`).
 
 Two clean builds with the same inputs produce the same SHA-256. The inputs are the
 `libkrun` commit, patches, `libkrunfw.5.dylib`, `hack-vm-agent`, Rust toolchain,

@@ -35,10 +35,11 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   deterministicGzip,
   gunzip,
@@ -55,6 +56,85 @@ const GIT_SHA_HEX = /^[a-f0-9]{40}$/;
 const CHECKSUM_LINE = /^([a-f0-9]{64}) {2}(\S+)$/;
 const TRAILING_SLASHES = /\/+$/;
 const ADHOC_SIGNATURE = /Signature=adhoc/;
+const WHITESPACE_SPLIT = /\s+/;
+const LIBSTD_RLIB = /^libstd-.*\.rlib$/;
+const GIT_REMOTE_URL = /^(?:https?|ssh|git|file):\/\/|^[^/\s]+@[^/\s]+:/;
+
+const ALLOWED_DYLIB_PREFIXES = [
+  "@rpath/",
+  "@loader_path/",
+  "/usr/lib/",
+  "/System/Library/",
+] as const;
+
+export function normalizeLibkrunRepository(source: string): string {
+  return GIT_REMOTE_URL.test(source) ? source : resolve(source);
+}
+
+/**
+ * Core `libkrun` C ABI symbols required by `packages/hack-vmm/src/krun.rs`
+ * (`REQUIRED_SYMBOLS`). Every source-built `libkrun.dylib` must export all 13.
+ */
+export const REQUIRED_LIBKRUN_SYMBOLS = [
+  "krun_create_ctx",
+  "krun_free_ctx",
+  "krun_set_vm_config",
+  "krun_add_disk",
+  "krun_add_virtiofs",
+  "krun_add_vsock_port2",
+  "krun_set_exec",
+  "krun_set_kernel",
+  "krun_set_workdir",
+  "krun_set_port_map",
+  "krun_set_rlimits",
+  "krun_start_enter",
+  "krun_set_log_level",
+] as const;
+
+/**
+ * Key `smol-machines/libkrun` 2.x extension symbols exercised by `hack-vmm`
+ * (`OPTIONAL_SYMBOLS` in `packages/hack-vmm/src/krun.rs`).
+ */
+export const EXPECTED_HACK_LIBKRUN_SYMBOLS = [
+  "krun_add_disk2",
+  "krun_add_virtiofs3",
+  "krun_add_vsock",
+  "krun_set_root_disk_remount",
+  "krun_set_egress_policy",
+  "krun_set_live_resize",
+  "krun_set_control_socket",
+  "krun_get_guest_ram",
+  "krun_disable_implicit_init",
+  "krun_set_snapshot",
+  "krun_get_last_error",
+] as const;
+
+/**
+ * Firmware kernel entry symbol resolved by `libkrun` and `hack-vmm inspect-abi`
+ * when opening `libkrunfw.5.dylib`.
+ */
+export const REQUIRED_LIBKRUNFW_SYMBOLS = ["krunfw_get_kernel"] as const;
+
+export interface CommandRunOptions {
+  readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly capture?: boolean;
+  readonly allowNonZero?: boolean;
+}
+
+export interface CommandRunResult {
+  readonly status: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly error?: Error;
+}
+
+export type CommandRunner = (
+  command: string,
+  args: readonly string[],
+  options?: CommandRunOptions
+) => CommandRunResult;
 
 export const FORBIDDEN_LEGACY_NAMES = [
   "legacy-vm",
@@ -76,6 +156,27 @@ export interface VmmProviderGuestContents {
   readonly overlay_template: string;
 }
 
+export interface VmmProviderLibkrunfwPinnedArchive {
+  readonly release_tag: string;
+  readonly asset: string;
+  readonly url: string;
+  readonly sha256: string;
+  readonly directory: string;
+  readonly member_path: string;
+  readonly member_sha256: string;
+}
+
+export interface VmmProviderLibkrunfwSpec {
+  readonly provenance: "pinned_binary";
+  readonly abi_version: number;
+  readonly install_name: string;
+  readonly upstream_reference_repository: string;
+  readonly upstream_reference_commit: string;
+  readonly correspondence: "unverified_upstream_provenance_record";
+  readonly pinned_archive: VmmProviderLibkrunfwPinnedArchive;
+  readonly remaining_gap: string;
+}
+
 export interface VmmProviderRecipe {
   readonly schema: "hack.vmm-provider-build/v1";
   readonly version: string;
@@ -90,11 +191,13 @@ export interface VmmProviderRecipe {
   readonly libkrun: {
     readonly repository: string;
     readonly commit: string;
+    readonly package: string;
     readonly patches: readonly string[];
     readonly cargo_features: readonly string[];
     readonly install_name: string;
     readonly macos_deployment_target: string;
   };
+  readonly libkrunfw: VmmProviderLibkrunfwSpec;
   readonly agent: {
     readonly manifest: string;
     readonly binary: string;
@@ -112,12 +215,14 @@ export interface BuildVmmProviderArchiveOptions {
   readonly recipePath?: string;
   readonly libkrunPath?: string;
   readonly libkrunfwPath: string;
+  readonly libkrunfwProvenance?: "pinned_binary" | "staged_input";
   readonly agentPath?: string;
   readonly agentRootfsPath?: string;
   readonly storageTemplatePath?: string;
   readonly overlayTemplatePath?: string;
   readonly libkrunRepository?: string;
   readonly mtime?: number;
+  readonly commandRunner?: CommandRunner;
 }
 
 export interface VmmProviderBuildInfo {
@@ -133,13 +238,39 @@ export interface VmmProviderBuildInfo {
   readonly mtime: number;
   readonly files: Readonly<Record<string, string>>;
   readonly libkrun: {
+    readonly provenance: "source_build" | "staged_input";
+    readonly repository: string;
     readonly commit: string;
+    readonly package: string;
+    readonly cargo_features: readonly string[];
+    readonly install_name: string;
+    readonly macos_deployment_target: string;
+    readonly patches_applied: boolean;
     readonly patches: readonly {
       readonly file: string;
       readonly sha256: string;
     }[];
   };
+  readonly libkrunfw: {
+    readonly provenance: "pinned_binary" | "staged_input";
+    readonly built_from_source: false;
+    readonly abi_version: number;
+    readonly install_name: string;
+    readonly sha256: string;
+    readonly upstream_reference_repository: string;
+    readonly upstream_reference_commit: string;
+    readonly correspondence: "unverified_upstream_provenance_record";
+    readonly pinned_archive?: {
+      readonly release_tag: string;
+      readonly asset: string;
+      readonly archive_sha256: string;
+      readonly member_path: string;
+      readonly member_sha256: string;
+    };
+    readonly remaining_gap: string;
+  };
   readonly agent: {
+    readonly provenance: "source_build" | "staged_input";
     readonly manifest: string;
     readonly binary: string;
     readonly target: string;
@@ -231,25 +362,49 @@ function sha256(data: Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
-function run(
-  command: string,
-  args: readonly string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; capture?: boolean } = {}
-): string {
+const defaultCommandRunner: CommandRunner = (command, args, options = {}) => {
   const result = spawnSync(command, args, {
     cwd: options.cwd,
     env: options.env ?? process.env,
-    stdio: options.capture ? ["ignore", "pipe", "pipe"] : "inherit",
+    // Keep child stdout out of process.stdout so callers that emit structured
+    // JSON on stdout (e.g. prepare-vmm-provider-archive.ts) stay parseable.
+    stdio: options.capture
+      ? ["ignore", "pipe", "pipe"]
+      : ["ignore", "pipe", "inherit"],
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
-  if (result.status !== 0) {
-    const detail = options.capture ? `\n${result.stderr ?? ""}` : "";
+  if (!options.capture && result.stdout && result.stdout.length > 0) {
+    process.stderr.write(result.stdout);
+  }
+  return {
+    status: result.status,
+    signal: result.signal,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+    error: result.error,
+  };
+};
+
+function run(
+  command: string,
+  args: readonly string[],
+  options: CommandRunOptions = {},
+  runner: CommandRunner = defaultCommandRunner
+): string {
+  const result = runner(command, args, options);
+  if (result.error) {
+    fail(
+      `${command} ${args.join(" ")} failed to start: ${result.error.message}`
+    );
+  }
+  if (!options.allowNonZero && result.status !== 0) {
+    const detail = options.capture && result.stderr ? `\n${result.stderr}` : "";
     fail(
       `${command} ${args.join(" ")} exited ${result.status ?? result.signal}${detail}`
     );
   }
-  return options.capture ? (result.stdout ?? "") : "";
+  return options.capture ? result.stdout : "";
 }
 
 function tryRunFirstLine(
@@ -270,6 +425,127 @@ function tryRunFirstLine(
   const stderr = (result.stderr ?? "").trim();
   const first = (stdout || stderr).split("\n")[0]?.trim();
   return first || undefined;
+}
+
+function parseLibkrunfwSpec(
+  raw: unknown,
+  contents: VmmProviderContents
+): VmmProviderLibkrunfwSpec {
+  if (!isRecord(raw)) {
+    fail("recipe.libkrunfw must be an object.");
+  }
+  if (raw.provenance !== "pinned_binary") {
+    fail(
+      `recipe.libkrunfw.provenance must be "pinned_binary" until a reproducible libkrunfw source build exists, got ${JSON.stringify(raw.provenance)}.`
+    );
+  }
+  const abiVersion = raw.abi_version;
+  if (
+    typeof abiVersion !== "number" ||
+    !Number.isSafeInteger(abiVersion) ||
+    abiVersion <= 0
+  ) {
+    fail("recipe.libkrunfw.abi_version must be a positive integer.");
+  }
+  const fwInstallName = requireString(raw, "install_name", "recipe.libkrunfw");
+  if (basename(contents.libkrunfw) !== fwInstallName) {
+    fail(
+      `recipe.libkrunfw.install_name (${fwInstallName}) must match basename(recipe.contents.libkrunfw) (${basename(contents.libkrunfw)}).`
+    );
+  }
+  const fwUpstreamCommit = requireString(
+    raw,
+    "upstream_reference_commit",
+    "recipe.libkrunfw"
+  );
+  if (!GIT_SHA_HEX.test(fwUpstreamCommit)) {
+    fail(
+      `recipe.libkrunfw.upstream_reference_commit must be a 40-char hex SHA, got ${fwUpstreamCommit}.`
+    );
+  }
+  if (raw.correspondence !== "unverified_upstream_provenance_record") {
+    fail(
+      `recipe.libkrunfw.correspondence must be "unverified_upstream_provenance_record" until independently reproduced, got ${JSON.stringify(raw.correspondence)}.`
+    );
+  }
+  if (!isRecord(raw.pinned_archive)) {
+    fail("recipe.libkrunfw.pinned_archive must be an object.");
+  }
+  const fwArchiveSha = requireString(
+    raw.pinned_archive,
+    "sha256",
+    "recipe.libkrunfw.pinned_archive"
+  );
+  if (!SHA256_HEX.test(fwArchiveSha)) {
+    fail(
+      `recipe.libkrunfw.pinned_archive.sha256 must be a 64-char hex SHA-256, got ${fwArchiveSha}.`
+    );
+  }
+  const fwMemberSha = requireString(
+    raw.pinned_archive,
+    "member_sha256",
+    "recipe.libkrunfw.pinned_archive"
+  );
+  if (!SHA256_HEX.test(fwMemberSha)) {
+    fail(
+      `recipe.libkrunfw.pinned_archive.member_sha256 must be a 64-char hex SHA-256, got ${fwMemberSha}.`
+    );
+  }
+  const fwArchiveUrl = requireString(
+    raw.pinned_archive,
+    "url",
+    "recipe.libkrunfw.pinned_archive"
+  );
+  if (!fwArchiveUrl.startsWith("https://")) {
+    fail("recipe.libkrunfw.pinned_archive.url must use https://.");
+  }
+  return {
+    provenance: "pinned_binary",
+    abi_version: abiVersion,
+    install_name: fwInstallName,
+    upstream_reference_repository: requireString(
+      raw,
+      "upstream_reference_repository",
+      "recipe.libkrunfw"
+    ),
+    upstream_reference_commit: fwUpstreamCommit,
+    correspondence: "unverified_upstream_provenance_record",
+    pinned_archive: {
+      release_tag: requireString(
+        raw.pinned_archive,
+        "release_tag",
+        "recipe.libkrunfw.pinned_archive"
+      ),
+      asset: requireSafeRelativePath(
+        requireString(
+          raw.pinned_archive,
+          "asset",
+          "recipe.libkrunfw.pinned_archive"
+        ),
+        "recipe.libkrunfw.pinned_archive.asset"
+      ),
+      url: fwArchiveUrl,
+      sha256: fwArchiveSha,
+      directory: requireSafeRelativePath(
+        requireString(
+          raw.pinned_archive,
+          "directory",
+          "recipe.libkrunfw.pinned_archive"
+        ),
+        "recipe.libkrunfw.pinned_archive.directory"
+      ),
+      member_path: requireSafeRelativePath(
+        requireString(
+          raw.pinned_archive,
+          "member_path",
+          "recipe.libkrunfw.pinned_archive"
+        ),
+        "recipe.libkrunfw.pinned_archive.member_path"
+      ),
+      member_sha256: fwMemberSha,
+    },
+    remaining_gap: requireString(raw, "remaining_gap", "recipe.libkrunfw"),
+  };
 }
 
 /**
@@ -391,6 +667,7 @@ export function loadVmmRecipe(
   const libkrun = {
     repository: requireString(parsed.libkrun, "repository", "recipe.libkrun"),
     commit,
+    package: requireString(parsed.libkrun, "package", "recipe.libkrun"),
     patches,
     cargo_features: requireStringArray(
       parsed.libkrun,
@@ -408,6 +685,8 @@ export function loadVmmRecipe(
       "recipe.libkrun"
     ),
   };
+
+  const libkrunfw = parseLibkrunfwSpec(parsed.libkrunfw, contents);
 
   if (!isRecord(parsed.agent)) {
     fail("recipe.agent must be an object.");
@@ -449,6 +728,7 @@ export function loadVmmRecipe(
     ...(guestContents ? { guest_contents: guestContents } : {}),
     forbidden_entries: forbiddenEntries,
     libkrun,
+    libkrunfw,
     agent,
     toolchain,
   };
@@ -564,17 +844,43 @@ function parseChecksums(text: string): Record<string, string> {
   return result;
 }
 
-function checkoutLibkrun(
-  recipe: VmmProviderRecipe,
-  source: string,
-  directory: string
-): void {
-  const git = (args: string[]) => run("git", ["-C", directory, ...args]);
-  mkdirSync(directory);
-  run("git", ["init", "-q", directory]);
+function assertRegularNonSymlinkFile(path: string, label: string): void {
+  if (!existsSync(path)) {
+    fail(`Missing ${label}: ${path}.`);
+  }
+  const info = lstatSync(path);
+  if (info.isSymbolicLink() || !info.isFile()) {
+    fail(`${label} must be a regular non-symlink file: ${path}.`);
+  }
+}
+
+export function checkoutLibkrun(opts: {
+  readonly recipe: VmmProviderRecipe;
+  readonly source: string;
+  readonly directory: string;
+  readonly patchesDir?: string;
+  readonly runner?: CommandRunner;
+}): void {
+  const { recipe, source, directory } = opts;
+  const patchesDir = opts.patchesDir ?? PATCHES_DIR;
+  const runner = opts.runner ?? defaultCommandRunner;
+  const patchPaths = recipe.libkrun.patches.map((patch) => {
+    const patchPath = join(patchesDir, patch);
+    assertRegularNonSymlinkFile(patchPath, `libkrun patch ${patch}`);
+    return patchPath;
+  });
+
+  const git = (args: readonly string[]) =>
+    run("git", ["-C", directory, ...args], {}, runner);
+  mkdirSync(directory, { mode: 0o700 });
+  run("git", ["init", "-q", directory], {}, runner);
   git([
     "-c",
     "uploadpack.allowAnySHA1InWant=true",
+    "-c",
+    "http.lowSpeedLimit=1000",
+    "-c",
+    "http.lowSpeedTime=60",
     "fetch",
     "-q",
     "--depth",
@@ -591,38 +897,174 @@ function checkoutLibkrun(
     "--detach",
     "FETCH_HEAD",
   ]);
-  const head = run("git", ["-C", directory, "rev-parse", "HEAD"], {
-    capture: true,
-  }).trim();
+  const head = run(
+    "git",
+    ["-C", directory, "rev-parse", "HEAD"],
+    { capture: true },
+    runner
+  ).trim();
   if (head !== recipe.libkrun.commit) {
     fail(`libkrun checkout is ${head}, not ${recipe.libkrun.commit}.`);
   }
-  for (const patch of recipe.libkrun.patches) {
-    const patchPath = join(PATCHES_DIR, patch);
+  for (const patchPath of patchPaths) {
     git(["apply", "--check", patchPath]);
     git(["apply", patchPath]);
   }
 }
 
-function buildLibkrunFromSource(
-  recipe: VmmProviderRecipe,
-  workDir: string,
-  sourceDir: string
-): string {
+function parseMachOExportedSymbols(nmOutput: string): Set<string> {
+  const symbols = new Set<string>();
+  for (const rawLine of nmOutput.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const token = line.split(WHITESPACE_SPLIT).at(-1) ?? "";
+    if (token.startsWith("_")) {
+      symbols.add(token.slice(1));
+    }
+  }
+  return symbols;
+}
+
+function parseOtoolInstallName(otoolOutput: string): string | undefined {
+  const lines = otoolOutput
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return lines[1];
+}
+
+function parseOtoolLinkedLibraries(otoolOutput: string): string[] {
+  const libs: string[] = [];
+  const lines = otoolOutput
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  // Line 0 is "<path>:", line 1 is the library's own install name (ID).
+  for (const line of lines.slice(2)) {
+    const target = line.split(WHITESPACE_SPLIT)[0];
+    if (target) {
+      libs.push(target);
+    }
+  }
+  return libs;
+}
+
+function verifyRustToolchainForLibkrun(opts: {
+  readonly recipe: VmmProviderRecipe;
+  readonly host: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly runner: CommandRunner;
+}): { readonly sysroot: string; readonly gccLdDir: string } {
+  const { recipe, host, env, runner } = opts;
+  const rustcVersion = run(
+    "rustc",
+    ["--version"],
+    { env, capture: true },
+    runner
+  ).trim();
+  const expectedPrefix = `rustc ${recipe.toolchain.rust} `;
+  if (
+    !(
+      rustcVersion.startsWith(expectedPrefix) ||
+      rustcVersion === `rustc ${recipe.toolchain.rust}`
+    )
+  ) {
+    fail(
+      `Pinned Rust ${recipe.toolchain.rust} is required to build libkrun, got ${JSON.stringify(rustcVersion)}.`
+    );
+  }
+  const sysroot = run(
+    "rustc",
+    ["--print", "sysroot"],
+    { env, capture: true },
+    runner
+  ).trim();
+  const muslLibDir = join(
+    sysroot,
+    "lib/rustlib",
+    recipe.toolchain.musl_target,
+    "lib"
+  );
+  if (
+    !(
+      existsSync(muslLibDir) &&
+      readdirSync(muslLibDir).some((name) => LIBSTD_RLIB.test(name))
+    )
+  ) {
+    fail(
+      `Pinned Rust ${recipe.toolchain.rust} is missing target ${recipe.toolchain.musl_target} stdlib in ${muslLibDir} (required by libkrun init-blob).`
+    );
+  }
+  const gccLdDir = join(sysroot, "lib/rustlib", host, "bin/gcc-ld");
+  const lldPath = join(gccLdDir, "ld.lld");
+  if (!existsSync(lldPath)) {
+    fail(
+      `Pinned Rust ${recipe.toolchain.rust} is missing bundled ld.lld at ${lldPath}.`
+    );
+  }
+  return { sysroot, gccLdDir };
+}
+
+export function verifyLibkrunfwDylib(opts: {
+  readonly libraryPath: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly runner?: CommandRunner;
+}): void {
+  const runner = opts.runner ?? defaultCommandRunner;
+  const env = opts.env ?? process.env;
+  run("codesign", ["--verify", "--strict", opts.libraryPath], { env }, runner);
+  const nmOutput = run(
+    "nm",
+    ["-gU", opts.libraryPath],
+    { env, capture: true },
+    runner
+  );
+  const exported = parseMachOExportedSymbols(nmOutput);
+  const missing = REQUIRED_LIBKRUNFW_SYMBOLS.filter(
+    (symbol) => !exported.has(symbol)
+  );
+  if (missing.length > 0) {
+    fail(
+      `libkrunfw dylib is missing required ABI symbols: ${missing.join(", ")}.`
+    );
+  }
+}
+
+export function buildLibkrunFromSource(opts: {
+  readonly recipe: VmmProviderRecipe;
+  readonly workDir: string;
+  readonly sourceDir: string;
+  readonly runner?: CommandRunner;
+}): string {
+  const { recipe, workDir, sourceDir } = opts;
+  const runner = opts.runner ?? defaultCommandRunner;
   const toolchain = recipe.toolchain.rust;
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     RUSTUP_TOOLCHAIN: toolchain,
   };
-  const sysroot = run("rustc", ["--print", "sysroot"], {
-    env,
-    capture: true,
-  }).trim();
   const host = "aarch64-apple-darwin";
-  const remap = `--remap-path-prefix=${workDir}=/build`;
+  const { gccLdDir } = verifyRustToolchainForLibkrun({
+    recipe,
+    host,
+    env,
+    runner,
+  });
+  const realWorkDir = realpathSync(workDir);
+  const remapFlags =
+    realWorkDir === workDir
+      ? [`--remap-path-prefix=${realWorkDir}=/build`]
+      : [
+          `--remap-path-prefix=${realWorkDir}=/build`,
+          `--remap-path-prefix=${workDir}=/build`,
+        ];
+  const remap = remapFlags.join(" ");
   Object.assign(env, {
-    CARGO_HOME: join(workDir, "cargo-home"),
-    PATH: `${join(sysroot, "lib/rustlib", host, "bin/gcc-ld")}:${process.env.PATH ?? ""}`,
+    CARGO_HOME: join(realWorkDir, "cargo-home"),
+    CARGO_NET_RETRY: env.CARGO_NET_RETRY ?? "4",
+    PATH: `${gccLdDir}:${process.env.PATH ?? ""}`,
     MACOSX_DEPLOYMENT_TARGET: recipe.libkrun.macos_deployment_target,
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: "/usr/bin/clang",
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: [
@@ -637,6 +1079,7 @@ function buildLibkrunFromSource(
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_BUILD_TARGET",
+    "KRUN_INIT_BINARY_PATH",
   ]) {
     delete env[key];
   }
@@ -646,30 +1089,84 @@ function buildLibkrunFromSource(
       "build",
       "--release",
       "--locked",
+      "--jobs",
+      "2",
+      "--package",
+      recipe.libkrun.package,
       ...recipe.libkrun.cargo_features.flatMap((feature) => [
         "--features",
         feature,
       ]),
     ],
-    { cwd: sourceDir, env }
+    { cwd: sourceDir, env },
+    runner
   );
-  const library = join(workDir, "libkrun.dylib");
+  const library = join(realWorkDir, "libkrun.dylib");
   copyFileSync(join(sourceDir, "target/release/libkrun.dylib"), library);
-  run("install_name_tool", ["-id", recipe.libkrun.install_name, library], {
+  run(
+    "install_name_tool",
+    ["-id", recipe.libkrun.install_name, library],
+    { env },
+    runner
+  );
+  const actualInstallName = parseOtoolInstallName(
+    run("otool", ["-D", library], { env, capture: true }, runner)
+  );
+  if (actualInstallName !== recipe.libkrun.install_name) {
+    fail(
+      `Rebuilt libkrun.dylib install name is ${JSON.stringify(actualInstallName)}, expected ${JSON.stringify(recipe.libkrun.install_name)}.`
+    );
+  }
+  const linkedLibs = parseOtoolLinkedLibraries(
+    run("otool", ["-L", library], { env, capture: true }, runner)
+  );
+  const forbiddenLinked = linkedLibs.filter(
+    (lib) => !ALLOWED_DYLIB_PREFIXES.some((allowed) => lib.startsWith(allowed))
+  );
+  if (forbiddenLinked.length > 0) {
+    fail(
+      `Rebuilt libkrun.dylib links non-system libraries: ${forbiddenLinked.join(", ")}.`
+    );
+  }
+  run("codesign", ["--force", "--sign", "-", library], { env }, runner);
+  run("codesign", ["--verify", "--strict", library], { env }, runner);
+  const signature = runner("codesign", ["-dv", library], {
     env,
+    capture: true,
+    allowNonZero: true,
   });
-  run("codesign", ["--force", "--sign", "-", library], { env });
-  run("codesign", ["--verify", "--strict", library], { env });
-  const signature = spawnSync("codesign", ["-dv", library], {
-    env,
-    encoding: "utf8",
-  });
-  if (!ADHOC_SIGNATURE.test(signature.stderr ?? "")) {
+  if (signature.error) {
+    fail(`codesign -dv failed to start: ${signature.error.message}`);
+  }
+  if (signature.status !== 0 || !ADHOC_SIGNATURE.test(signature.stderr)) {
     fail("Rebuilt libkrun.dylib is not ad-hoc signed.");
   }
+  const exported = parseMachOExportedSymbols(
+    run("nm", ["-gU", library], { env, capture: true }, runner)
+  );
+  const missingSymbols = [
+    ...REQUIRED_LIBKRUN_SYMBOLS,
+    ...EXPECTED_HACK_LIBKRUN_SYMBOLS,
+  ].filter((symbol) => !exported.has(symbol));
+  if (missingSymbols.length > 0) {
+    fail(
+      `Rebuilt libkrun.dylib is missing required ABI symbols: ${missingSymbols.join(", ")}.`
+    );
+  }
   const contents = readFileSync(library);
-  for (const hostPath of [workDir, process.env.HOME ?? "/nonexistent-home"]) {
-    if (hostPath.length > 0 && contents.includes(Buffer.from(hostPath))) {
+  if (!contents.includes(Buffer.from(recipe.libkrunfw.install_name))) {
+    fail(
+      `Rebuilt libkrun.dylib does not reference expected firmware ABI ${recipe.libkrunfw.install_name}.`
+    );
+  }
+  const forbiddenHostPaths = new Set([
+    workDir,
+    realWorkDir,
+    ROOT,
+    process.env.HOME ?? "",
+  ]);
+  for (const hostPath of forbiddenHostPaths) {
+    if (hostPath.length > 1 && contents.includes(Buffer.from(hostPath))) {
       fail(`Rebuilt libkrun.dylib contains host path ${hostPath}.`);
     }
   }
@@ -678,7 +1175,8 @@ function buildLibkrunFromSource(
 
 function buildAgentFromSource(
   recipe: VmmProviderRecipe,
-  workDir: string
+  workDir: string,
+  runner: CommandRunner = defaultCommandRunner
 ): string {
   const targetDir = join(workDir, "agent-target");
   const env: NodeJS.ProcessEnv = {
@@ -707,7 +1205,8 @@ function buildAgentFromSource(
       "--target-dir",
       targetDir,
     ],
-    { cwd: ROOT, env }
+    { cwd: ROOT, env },
+    runner
   );
   return join(targetDir, recipe.agent.target, "release", recipe.agent.binary);
 }
@@ -1173,28 +1672,24 @@ function collectOptionalGuestEntries(opts: {
   return guestEntries;
 }
 
-/**
- * Assemble (or build from source and assemble) Hack's deterministic standalone
- * `hack-vmm` provider archive, `<archive>.sha256`, `checksums.txt`, and
- * `build-info.json` (with zero host paths).
- */
-export function buildVmmProviderArchive(
-  options: BuildVmmProviderArchiveOptions
-): VmmProviderBuildResult {
-  const outDir = resolve(options.outDir);
-  if (existsSync(outDir)) {
-    fail(`${outDir} exists; pass a new directory.`);
-  }
-  const recipe = loadVmmRecipe(options.recipePath);
-  const mtime = options.mtime ?? recipe.mtime;
-  if (!Number.isSafeInteger(mtime) || mtime <= 0) {
-    fail("mtime must be a positive integer Unix timestamp.");
-  }
-
+function resolveBuildInputs(opts: {
+  readonly options: BuildVmmProviderArchiveOptions;
+  readonly recipe: VmmProviderRecipe;
+  readonly outDir: string;
+  readonly patchesDir: string;
+  readonly runner: CommandRunner;
+}): {
+  readonly mode: "staged" | "source";
+  readonly libkrunPath: string;
+  readonly agentPath: string;
+  readonly libkrunBuiltFromSource: boolean;
+  readonly agentBuiltFromSource: boolean;
+} {
+  const { options, recipe, outDir, patchesDir, runner } = opts;
+  const libkrunBuiltFromSource = !options.libkrunPath;
+  const agentBuiltFromSource = !options.agentPath;
   const mode: "staged" | "source" =
-    options.libkrunPath && options.agentPath ? "staged" : "source";
-
-  mkdirSync(outDir, { recursive: true, mode: 0o700 });
+    libkrunBuiltFromSource || agentBuiltFromSource ? "source" : "staged";
 
   let resolvedLibkrunPath = options.libkrunPath;
   let resolvedAgentPath = options.agentPath;
@@ -1208,16 +1703,32 @@ export function buildVmmProviderArchive(
     const workDir = join(outDir, "work");
     mkdirSync(workDir, { recursive: true, mode: 0o700 });
     if (!resolvedLibkrunPath) {
+      // Fail fast on a bad libkrunfw signature or missing krunfw_get_kernel export
+      // before spending minutes fetching and compiling libkrun from source.
+      verifyLibkrunfwDylib({
+        libraryPath: resolve(options.libkrunfwPath),
+        runner,
+      });
       const sourceDir = join(workDir, "libkrun");
-      checkoutLibkrun(
-        recipe,
-        options.libkrunRepository ?? recipe.libkrun.repository,
-        sourceDir
+      const libkrunSource = normalizeLibkrunRepository(
+        options.libkrunRepository ?? recipe.libkrun.repository
       );
-      resolvedLibkrunPath = buildLibkrunFromSource(recipe, workDir, sourceDir);
+      checkoutLibkrun({
+        recipe,
+        source: libkrunSource,
+        directory: sourceDir,
+        patchesDir,
+        runner,
+      });
+      resolvedLibkrunPath = buildLibkrunFromSource({
+        recipe,
+        workDir,
+        sourceDir,
+        runner,
+      });
     }
     if (!resolvedAgentPath) {
-      resolvedAgentPath = buildAgentFromSource(recipe, workDir);
+      resolvedAgentPath = buildAgentFromSource(recipe, workDir, runner);
     }
   }
 
@@ -1228,16 +1739,149 @@ export function buildVmmProviderArchive(
     fail("Missing hack-vm-agent input path.");
   }
 
-  const libkrunBytes = readInputFile(resolvedLibkrunPath, "libkrun", recipe);
+  return {
+    mode,
+    libkrunPath: resolvedLibkrunPath,
+    agentPath: resolvedAgentPath,
+    libkrunBuiltFromSource,
+    agentBuiltFromSource,
+  };
+}
+
+function createVmmBuildInfo(opts: {
+  readonly recipe: VmmProviderRecipe;
+  readonly patchesDir: string;
+  readonly mode: "staged" | "source";
+  readonly archiveSha256: string;
+  readonly sizeBytes: number;
+  readonly mtime: number;
+  readonly checksums: Readonly<Record<string, string>>;
+  readonly libkrunBuiltFromSource: boolean;
+  readonly libkrunfwSha: string;
+  readonly libkrunfwProvenance: "pinned_binary" | "staged_input";
+  readonly agentBuiltFromSource: boolean;
+}): VmmProviderBuildInfo {
+  const { recipe, patchesDir } = opts;
+  const patchDigests = recipe.libkrun.patches.map((patch) => {
+    const patchPath = join(patchesDir, patch);
+    assertRegularNonSymlinkFile(patchPath, `libkrun patch ${patch}`);
+    return {
+      file: patch,
+      sha256: sha256(new Uint8Array(readFileSync(patchPath))),
+    };
+  });
+
+  return {
+    schema: "hack.vmm-provider-build-info/v1",
+    version: recipe.version,
+    platform: recipe.platform,
+    directory: recipe.directory,
+    asset: recipe.asset,
+    release_tag: recipe.release_tag,
+    mode: opts.mode,
+    archive_sha256: opts.archiveSha256,
+    size_bytes: opts.sizeBytes,
+    mtime: opts.mtime,
+    files: opts.checksums,
+    libkrun: {
+      provenance: opts.libkrunBuiltFromSource ? "source_build" : "staged_input",
+      repository: recipe.libkrun.repository,
+      commit: recipe.libkrun.commit,
+      package: recipe.libkrun.package,
+      cargo_features: recipe.libkrun.cargo_features,
+      install_name: recipe.libkrun.install_name,
+      macos_deployment_target: recipe.libkrun.macos_deployment_target,
+      patches_applied: opts.libkrunBuiltFromSource,
+      patches: patchDigests,
+    },
+    libkrunfw: {
+      provenance: opts.libkrunfwProvenance,
+      built_from_source: false,
+      abi_version: recipe.libkrunfw.abi_version,
+      install_name: recipe.libkrunfw.install_name,
+      sha256: opts.libkrunfwSha,
+      upstream_reference_repository:
+        recipe.libkrunfw.upstream_reference_repository,
+      upstream_reference_commit: recipe.libkrunfw.upstream_reference_commit,
+      correspondence: recipe.libkrunfw.correspondence,
+      ...(opts.libkrunfwProvenance === "pinned_binary"
+        ? {
+            pinned_archive: {
+              release_tag: recipe.libkrunfw.pinned_archive.release_tag,
+              asset: recipe.libkrunfw.pinned_archive.asset,
+              archive_sha256: recipe.libkrunfw.pinned_archive.sha256,
+              member_path: recipe.libkrunfw.pinned_archive.member_path,
+              member_sha256: recipe.libkrunfw.pinned_archive.member_sha256,
+            },
+          }
+        : {}),
+      remaining_gap: recipe.libkrunfw.remaining_gap,
+    },
+    agent: {
+      provenance: opts.agentBuiltFromSource ? "source_build" : "staged_input",
+      ...recipe.agent,
+    },
+    toolchain: collectToolchainInfo(recipe, opts.mode),
+  };
+}
+
+/**
+ * Assemble (or build from source and assemble) Hack's deterministic standalone
+ * `hack-vmm` provider archive, `<archive>.sha256`, `checksums.txt`, and
+ * `build-info.json` (with zero host paths).
+ */
+export function buildVmmProviderArchive(
+  options: BuildVmmProviderArchiveOptions
+): VmmProviderBuildResult {
+  const outDir = resolve(options.outDir);
+  if (existsSync(outDir)) {
+    fail(`${outDir} exists; pass a new directory.`);
+  }
+  const recipe = loadVmmRecipe(options.recipePath);
+  const patchesDir = options.recipePath
+    ? dirname(resolve(options.recipePath))
+    : PATCHES_DIR;
+  const runner = options.commandRunner ?? defaultCommandRunner;
+  const mtime = options.mtime ?? recipe.mtime;
+  if (!Number.isSafeInteger(mtime) || mtime <= 0) {
+    fail("mtime must be a positive integer Unix timestamp.");
+  }
+
+  // Validate libkrunfw bytes and pinned-binary digest before running any
+  // expensive source build so tampered or mismatched firmware fails fast.
   const libkrunfwBytes = readInputFile(
     options.libkrunfwPath,
     "libkrunfw",
     recipe
   );
-  const agentBytes = readInputFile(resolvedAgentPath, "hack-vm-agent", recipe);
+  const libkrunfwSha = sha256(libkrunfwBytes);
+  const matchesPinnedLibkrunfw =
+    libkrunfwSha === recipe.libkrunfw.pinned_archive.member_sha256;
+  if (
+    options.libkrunfwProvenance === "pinned_binary" &&
+    !matchesPinnedLibkrunfw
+  ) {
+    fail(
+      `libkrunfw SHA-256 mismatch for pinned_binary provenance: expected ${recipe.libkrunfw.pinned_archive.member_sha256}, got ${libkrunfwSha}.`
+    );
+  }
+  const resolvedLibkrunfwProvenance: "pinned_binary" | "staged_input" =
+    matchesPinnedLibkrunfw ? "pinned_binary" : "staged_input";
+
+  mkdirSync(outDir, { recursive: true, mode: 0o700 });
+
+  const resolved = resolveBuildInputs({
+    options,
+    recipe,
+    outDir,
+    patchesDir,
+    runner,
+  });
+
+  const libkrunBytes = readInputFile(resolved.libkrunPath, "libkrun", recipe);
+  const agentBytes = readInputFile(resolved.agentPath, "hack-vm-agent", recipe);
 
   const libkrunSha = sha256(libkrunBytes);
-  const libkrunfwSha = sha256(libkrunfwBytes);
   const agentSha = sha256(agentBytes);
 
   const checksums: Record<string, string> = {
@@ -1349,45 +1993,31 @@ export function buildVmmProviderArchive(
   });
   writeFileSync(checksumsPath, checksumsText, { mode: 0o644 });
 
-  const patchDigests = recipe.libkrun.patches.map((patch) => {
-    const patchPath = join(PATCHES_DIR, patch);
-    if (!(existsSync(patchPath) && lstatSync(patchPath).isFile())) {
-      fail(`Missing libkrun patch file: ${patch}.`);
-    }
-    return {
-      file: patch,
-      sha256: sha256(new Uint8Array(readFileSync(patchPath))),
-    };
-  });
-
-  const buildInfo: VmmProviderBuildInfo = {
-    schema: "hack.vmm-provider-build-info/v1",
-    version: recipe.version,
-    platform: recipe.platform,
-    directory: recipe.directory,
-    asset: recipe.asset,
-    release_tag: recipe.release_tag,
-    mode,
-    archive_sha256: archiveSha256,
-    size_bytes: archiveBytes.length,
+  const buildInfo = createVmmBuildInfo({
+    recipe,
+    patchesDir,
+    mode: resolved.mode,
+    archiveSha256,
+    sizeBytes: archiveBytes.length,
     mtime,
-    files: checksums,
-    libkrun: {
-      commit: recipe.libkrun.commit,
-      patches: patchDigests,
-    },
-    agent: recipe.agent,
-    toolchain: collectToolchainInfo(recipe, mode),
-  };
+    checksums,
+    libkrunBuiltFromSource: resolved.libkrunBuiltFromSource,
+    libkrunfwSha,
+    libkrunfwProvenance: resolvedLibkrunfwProvenance,
+    agentBuiltFromSource: resolved.agentBuiltFromSource,
+  });
 
   const buildInfoJson = `${JSON.stringify(buildInfo, null, 2)}\n`;
   assertNoHostPaths(buildInfoJson, [
     outDir,
     ROOT,
     process.env.HOME,
-    resolve(resolvedLibkrunPath),
+    resolve(resolved.libkrunPath),
     resolve(options.libkrunfwPath),
-    resolve(resolvedAgentPath),
+    resolve(resolved.agentPath),
+    options.libkrunRepository && !GIT_REMOTE_URL.test(options.libkrunRepository)
+      ? normalizeLibkrunRepository(options.libkrunRepository)
+      : undefined,
     options.agentRootfsPath ? resolve(options.agentRootfsPath) : undefined,
     options.storageTemplatePath
       ? resolve(options.storageTemplatePath)
@@ -1462,7 +2092,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
     if (pathKey) {
       args[pathKey] = resolve(value);
     } else if (flag === "--libkrun-repository") {
-      args.libkrunRepository = value;
+      args.libkrunRepository = normalizeLibkrunRepository(value);
     } else if (flag === "--mtime") {
       args.mtime = parsePositiveInt(value, flag);
     } else if (flag === "--expected-sha256") {

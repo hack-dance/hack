@@ -462,35 +462,69 @@ fn run_selected(
     let mut owned = BTreeSet::new();
     let mut existing = BTreeSet::new();
     let mut resuming = BTreeSet::new();
-    for name in prepared.configs.keys() {
-        let Some(resource) = receipt.resources.get(&format!("container:{name}")) else {
-            continue;
-        };
-        owned.insert(name.clone());
-        let value = inspect_resource(&engine, &receipt, resource)?.ok_or_else(|| {
-            refused("An already owned service is missing. Use hack down to reconcile the run.")
-        })?;
-        if restart {
-            if !super::restart_in_place::container_restartable(resource, &value)? {
-                return Err(super::restart_in_place::refused());
+    let owned_containers: Vec<(&str, &Resource)> = prepared
+        .configs
+        .keys()
+        .filter_map(|name| {
+            receipt
+                .resources
+                .get(&format!("container:{name}"))
+                .map(|resource| (name.as_str(), resource))
+        })
+        .collect();
+    let parallel_inspect = !engine.is_thread_local_fixture();
+    for chunk in owned_containers.chunks(execution::MAX_WAVE_CONCURRENCY) {
+        let inspected: Vec<Result<Option<Value>, CandidateError>> =
+            if !parallel_inspect || chunk.len() <= 1 {
+                chunk
+                    .iter()
+                    .map(|&(_, resource)| inspect_resource(&engine, &receipt, resource))
+                    .collect()
+            } else {
+                run_scoped_batch(
+                    "extend_inspect_containers",
+                    chunk,
+                    |err| {
+                        Err(error(
+                            "graph_extend",
+                            format!("Extension container inspect worker spawn failed: {err}"),
+                        ))
+                    },
+                    || {
+                        Err(refused(
+                            "Extension container inspect worker terminated unexpectedly.",
+                        ))
+                    },
+                    |&(_, resource)| inspect_resource(&engine, &receipt, resource),
+                )
+            };
+        for (&(name, resource), outcome) in chunk.iter().zip(inspected) {
+            owned.insert(name.to_owned());
+            let value = outcome?.ok_or_else(|| {
+                refused("An already owned service is missing. Use hack down to reconcile the run.")
+            })?;
+            if restart {
+                if !super::restart_in_place::container_restartable(resource, &value)? {
+                    return Err(super::restart_in_place::refused());
+                }
+                restart_policy::verify_admitted(resource, &value)?;
+                resuming.insert(name.to_owned());
+                continue;
             }
-            restart_policy::verify_admitted(resource, &value)?;
-            resuming.insert(name.clone());
-            continue;
-        }
-        let state = observation(&value)?;
-        if value["State"]["Running"] == true
-            || receipt.readiness[name] == Condition::Completed
-                && state == (Observation::Exited { code: 0 })
-        {
-            existing.insert(name.clone());
-        } else if matches!(state, Observation::Exited { .. }) {
-            restart_policy::verify_admitted(resource, &value)?;
-            resuming.insert(name.clone());
-        } else {
-            return Err(refused(
-                "An owned service is changing state. Retry after hack ps reports it running or stopped.",
-            ));
+            let state = observation(&value)?;
+            if value["State"]["Running"] == true
+                || receipt.readiness[name] == Condition::Completed
+                    && state == (Observation::Exited { code: 0 })
+            {
+                existing.insert(name.to_owned());
+            } else if matches!(state, Observation::Exited { .. }) {
+                restart_policy::verify_admitted(resource, &value)?;
+                resuming.insert(name.to_owned());
+            } else {
+                return Err(refused(
+                    "An owned service is changing state. Retry after hack ps reports it running or stopped.",
+                ));
+            }
         }
     }
     // An in-place restart covers exactly the owned services, all of them.
@@ -585,17 +619,19 @@ fn run_selected(
     environments.retain(|service, _| !owned.contains(service));
     let mut new_storage = Vec::new();
     let mut existing_volumes = Vec::new();
+    let mut shared_checks = Vec::new();
+    let mut new_resources = Vec::new();
     for (key, resource) in prepared.resources {
         if let Some(owned) = receipt.resources.get(&key) {
             if owned.name != resource.name
                 || owned.outbound != resource.outbound
                 || owned.cache != resource.cache
-                || inspect_resource(&engine, &receipt, owned)?.is_none()
             {
                 return Err(refused(
                     "A shared network or volume differs from its current ownership.",
                 ));
             }
+            shared_checks.push(key.clone());
             if owned.kind == Kind::Volume {
                 existing_volumes.push(key);
             }
@@ -603,8 +639,44 @@ fn run_selected(
             if resource.kind != Kind::Container {
                 new_storage.push(key.clone());
             }
-            receipt.resources.insert(key, resource);
+            new_resources.push((key, resource));
         }
+    }
+    for chunk in shared_checks.chunks(execution::MAX_WAVE_CONCURRENCY) {
+        let inspected: Vec<Result<Option<Value>, CandidateError>> =
+            if !parallel_inspect || chunk.len() <= 1 {
+                chunk
+                    .iter()
+                    .map(|key| inspect_resource(&engine, &receipt, &receipt.resources[key]))
+                    .collect()
+            } else {
+                run_scoped_batch(
+                    "extend_inspect_shared",
+                    chunk,
+                    |err| {
+                        Err(error(
+                            "graph_extend",
+                            format!("Extension shared resource inspect worker spawn failed: {err}"),
+                        ))
+                    },
+                    || {
+                        Err(refused(
+                            "Extension shared resource inspect worker terminated unexpectedly.",
+                        ))
+                    },
+                    |key| inspect_resource(&engine, &receipt, &receipt.resources[key]),
+                )
+            };
+        for outcome in inspected {
+            if outcome?.is_none() {
+                return Err(refused(
+                    "A shared network or volume differs from its current ownership.",
+                ));
+            }
+        }
+    }
+    for (key, resource) in new_resources {
+        receipt.resources.insert(key, resource);
     }
     for name in prepared.configs.keys() {
         receipt
@@ -711,12 +783,11 @@ fn run_selected(
             )?;
         }
         session.check_cancelled()?;
-        session.receipt.probes.extend(probes::fresh(
-            &session.engine,
-            &session.configs,
-            prepared.probes,
-        )?);
-        session.save()?;
+        let fresh_probes = probes::fresh(&session.engine, &session.configs, prepared.probes)?;
+        if !fresh_probes.is_empty() {
+            session.receipt.probes.extend(fresh_probes);
+            session.save()?;
+        }
         if restart {
             // Retaining stop of every owned container under the journal: no
             // removal, so IDs, mounts, volumes and staged private input stay.

@@ -256,10 +256,19 @@ const contracts: readonly ModelContract[] = [
   {
     name: "native-upgrade-home",
     module: "UpgradeHome",
-    states: 92,
+    states: 219,
     invariant: "RetainsMapping",
     fields: ["selected = 3", "pending = 0"],
     alternativeWitnesses: [["selected = 4", "pending = 0"]],
+    additionalControls: [
+      {
+        name: "creator-agent",
+        negative: true,
+        invariant: "BootMatchesReader",
+        fields: ["selected = 2", "saved = 3", "staged = 3"],
+        alternativeWitnesses: [["selected = 2", "saved = 4", "staged = 4"]],
+      },
+    ],
   },
   {
     name: "native-pool-layout",

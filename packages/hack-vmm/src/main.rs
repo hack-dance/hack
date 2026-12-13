@@ -15,12 +15,12 @@ use hack_vmm::{
         LiveBootRunner, LiveContainerOptions, run_vmm_worker, stage_minimal_rootfs,
     },
     machine::{
-        DEFAULT_MACHINE_START_TIMEOUT, DEFAULT_MACHINE_STOP_TIMEOUT, DEFAULT_OVERLAY_GIB,
-        DEFAULT_STORAGE_GIB, ExposeSocketArg, MachineCreateRequest, MachineDeleteOptions,
-        MachineStartOptions, MachineStopOptions, MachineUpdateOptions, MountSocketArg, NetworkMode,
-        VolumeArg, create_machine, delete_machine, parse_expose_socket_arg, parse_label_arg,
-        parse_mount_socket_arg, parse_volume_arg, run_machine_worker, start_machine,
-        status_machine, stop_machine, update_machine,
+        BootAgent, DEFAULT_MACHINE_START_TIMEOUT, DEFAULT_MACHINE_STOP_TIMEOUT,
+        DEFAULT_OVERLAY_GIB, DEFAULT_STORAGE_GIB, ExposeSocketArg, MachineCreateRequest,
+        MachineDeleteOptions, MachineStartOptions, MachineStopOptions, MachineUpdateOptions,
+        MountSocketArg, NetworkMode, VolumeArg, create_machine, delete_machine,
+        parse_expose_socket_arg, parse_label_arg, parse_mount_socket_arg, parse_volume_arg,
+        run_machine_worker, start_machine, status_machine, stop_machine, update_machine,
     },
     preflight::discover_libkrun,
     stack_runner::{
@@ -1075,6 +1075,7 @@ where
             })
         }
         "start" => {
+            let mut boot_agent = None;
             let mut root: Option<PathBuf> = None;
             let mut name: Option<String> = None;
             let mut libkrun: Option<PathBuf> = None;
@@ -1114,6 +1115,13 @@ where
                         timeout = parse_timeout_ms_flag(&val)?;
                     }
                     "--json" => json = true,
+                    "--boot-agent" if boot_agent.is_none() => {
+                        boot_agent = Some(BootAgent {
+                            path: PathBuf::from(iter.next().ok_or("missing boot agent path")?),
+                            sha256: iter.next().ok_or("missing boot agent SHA-256")?,
+                            machine_sha256: iter.next().ok_or("missing machine SHA-256")?,
+                        });
+                    }
                     other => return Err(format!("unknown flag for 'machine start': {other}")),
                 }
             }
@@ -1126,6 +1134,7 @@ where
             })?;
             Ok(Command::Machine {
                 subcommand: MachineCommand::Start(MachineStartOptions {
+                    boot_agent,
                     root,
                     name,
                     libkrun_path,
@@ -3031,12 +3040,21 @@ mod tests {
                 "/tmp/libkrun.dylib".to_owned(),
                 "--data-dir".to_owned(),
                 "/tmp/d".to_owned(),
+                "--boot-agent".to_owned(),
+                "/tmp/current-agent".to_owned(),
+                "a".repeat(64),
+                "b".repeat(64),
                 "--timeout-ms".to_owned(),
                 "15000".to_owned(),
                 "--json".to_owned(),
             ]),
             Ok(Command::Machine {
                 subcommand: MachineCommand::Start(MachineStartOptions {
+                    boot_agent: Some(BootAgent {
+                        path: PathBuf::from("/tmp/current-agent"),
+                        sha256: "a".repeat(64),
+                        machine_sha256: "b".repeat(64)
+                    }),
                     root: PathBuf::from("/tmp/r"),
                     name: "dev1".to_owned(),
                     libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),

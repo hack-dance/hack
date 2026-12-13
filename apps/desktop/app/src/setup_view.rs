@@ -876,6 +876,53 @@ mod tests {
             })
         });
     }
+
+    #[test]
+    fn a_late_setup_check_never_hijacks_an_active_quit_prompt() {
+        let (mut cx, app) = app();
+        let partial = hack_desktop_core::setup_fixtures::load("partial").expect("fixture");
+        let mut missing_cli =
+            hack_desktop_core::setup_fixtures::load("missing-cli").expect("fixture");
+        missing_cli.force_cli_gate = true;
+
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.pane = Pane::Project;
+                a.setup_on_launch = true;
+                assert_eq!(
+                    a.quit
+                        .request(hack_desktop_core::config_edit::quit::Intent::Quit, 1),
+                    hack_desktop_core::config_edit::quit::Next::Ask
+                );
+                let g1 = a.setup.begin();
+                a.setup_checked(g1, partial.clone(), cx);
+                assert_eq!(
+                    a.pane,
+                    Pane::Project,
+                    "setup_on_launch must not steal focus from the quit prompt"
+                );
+                assert!(
+                    !a.setup_on_launch,
+                    "launch flag is consumed so cancelling quit does not jump to Setup later"
+                );
+                let g2 = a.setup.begin();
+                a.setup_checked(g2, missing_cli, cx);
+                assert_eq!(
+                    a.pane,
+                    Pane::Project,
+                    "force_cli_gate must not interrupt an active quit flow"
+                );
+                a.quit.cancel();
+                let g3 = a.setup.begin();
+                a.setup_checked(g3, partial, cx);
+                assert_eq!(
+                    a.pane,
+                    Pane::Project,
+                    "cancelling quit does not trigger a deferred launch jump to Setup"
+                );
+            });
+        });
+    }
 }
 
 #[cfg(all(test, feature = "screenshots"))]
@@ -1249,41 +1296,5 @@ mod gate_tests {
             Some("Could not open the terminal drawer. Check again, then press Run.")
         );
         assert!(!busy);
-    }
-
-    #[test]
-    fn a_late_setup_check_never_hijacks_an_active_quit_prompt() {
-        let (mut cx, app) = app();
-        let partial = hack_desktop_core::setup_fixtures::load("partial").expect("fixture");
-        let mut missing_cli =
-            hack_desktop_core::setup_fixtures::load("missing-cli").expect("fixture");
-        missing_cli.force_cli_gate = true;
-
-        cx.update(|cx| {
-            app.update(cx, |a, cx| {
-                a.pane = Pane::Project;
-                a.setup_on_launch = true;
-                a.quit
-                    .request(hack_desktop_core::config_edit::quit::Intent::Quit, 1);
-                let g1 = a.setup.begin();
-                a.setup_checked(g1, partial, cx);
-                assert_eq!(
-                    a.pane,
-                    Pane::Project,
-                    "setup_on_launch must not steal focus from the quit prompt"
-                );
-                assert!(
-                    !a.setup_on_launch,
-                    "launch flag is consumed so cancelling quit does not jump to Setup later"
-                );
-                let g2 = a.setup.begin();
-                a.setup_checked(g2, missing_cli, cx);
-                assert_eq!(
-                    a.pane,
-                    Pane::Project,
-                    "force_cli_gate must not interrupt an active quit flow"
-                );
-            });
-        });
     }
 }

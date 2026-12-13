@@ -29,6 +29,6 @@ expect-usage api 2.0% 128 MiB 30
 expect-usage db — — 30
 expect-no-usage CPU 6
 tab env
-wait 6500
+wait 7500
 expect-no-usage api
 quit

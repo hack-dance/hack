@@ -135,7 +135,7 @@ STANDIN
     || { echo "pass $n: switched-away env tab did not open"; ok=0; }
   # Switched-away suppression: no per-service usage or ps read after switching
   # from partial's Services tab to Env (`env list --json ... --path $T/partial`),
-  # while legitimate machine-wide stats sampling continues during the 6.5 s wait.
+  # while legitimate machine-wide stats sampling continues during the 7.5 s wait.
   after_env=$(awk -v marker="$T/partial" 'seen && (/^usage --json --by-service / || /^ps --json /) { print } /^env list --json/ && index($0, marker) { seen = 1 }' "$T/calls")
   [ -z "$after_env" ] \
     || { echo "pass $n: per-service usage/ps ran while switched away: $after_env"; ok=0; }

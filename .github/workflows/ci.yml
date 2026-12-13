@@ -522,7 +522,9 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.changes.outputs.defer_macos == 'true' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.rust_repetitions == '20' && 300 || 45 }}
+    # The macOS leg has exceeded 40 minutes. Keep the 20-pass budget and
+    # the usual Linux budget separate from the regular macOS run.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.rust_repetitions == '20' && 300 || matrix.os == 'macos-latest' && 60 || 45 }}
     env:
       HACK_RUST_TEST_RUNNER: nextest
       HACK_RUST_TEST_KEEP_GOING: "1"

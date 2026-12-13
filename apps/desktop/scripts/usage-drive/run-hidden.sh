@@ -40,6 +40,14 @@ case "\$1" in
   daemon)
     echo '{"running":true,"status":"running","version":"5.0.0","api_ok":true}'
     ;;
+  update)
+    if [ "\${2:-}" = "--check" ] && [ "\${3:-}" = "--json" ] && [ "\${4:-}" = "--observe" ] && [ \$# -eq 4 ]; then
+      echo '{"ok":true,"data":{"updateAvailable":false}}'
+    else
+      echo '{"ok":false,"error":{"code":"E_FAKE","message":"only read-only update --check --json --observe is allowed"}}'
+      exit 1
+    fi
+    ;;
   doctor)
     if [ "\${2:-}" = "--help" ]; then
       printf '  --browser-url <url>\n'
@@ -120,6 +128,7 @@ STANDIN
     -e '^daemon status --json$' \
     -e '^doctor --help$' \
     -e '^doctor --json' \
+    -e '^update --check --json --observe$' \
     -e '^env list --json' \
     -e '^logs ' "$T/calls")
   [ -z "$bad" ] || { echo "pass $n: unexpected commands while hidden: $bad"; ok=0; }

@@ -25,24 +25,26 @@ projects = [{
     "defined_services": ["api", "db"],
     "runtime": {
         "project": "demo",
-        "working_dir": demo_root + "/.hack",
+        "working_dir": demo_root,
         "services": [
             {"service": "api", "containers": [
-                {"id": "demo-api-0001", "state": "running", "status": "Up 1 minute"}]},
+                {"id": "demo-api-0001", "state": "running", "status": "Up 1 minute", "working_dir": demo_root}]},
             {"service": "db", "containers": [
-                {"id": "demo-db-0001", "state": "running", "status": "Up 1 minute"}]},
+                {"id": "demo-db-0001", "state": "running", "status": "Up 1 minute", "working_dir": demo_root}]},
         ],
     },
     "branch_runtime": [{
         "branch": "preview",
+        "compose_project": "demo--preview",
+        "checkout_verified": True,
         "runtime": {
             "project": "demo--preview",
-            "working_dir": demo_root + "/.hack",
+            "working_dir": demo_root,
             "services": [
                 {"service": "api", "containers": [
-                    {"id": "demo-prev-api1", "state": "running", "status": "Up 1 minute"}]},
+                    {"id": "demo-prev-api1", "state": "running", "status": "Up 1 minute", "working_dir": demo_root}]},
                 {"service": "db", "containers": [
-                    {"id": "demo-prev-db01", "state": "running", "status": "Up 1 minute"}]},
+                    {"id": "demo-prev-db01", "state": "running", "status": "Up 1 minute", "working_dir": demo_root}]},
             ],
         },
     }],
@@ -56,12 +58,12 @@ if partial_root:
         "defined_services": ["api", "db"],
         "runtime": {
             "project": "partial",
-            "working_dir": partial_root + "/.hack",
+            "working_dir": partial_root,
             "services": [
                 {"service": "api", "containers": [
-                    {"id": "part-api-0001", "state": "running", "status": "Up 1 minute"}]},
+                    {"id": "part-api-0001", "state": "running", "status": "Up 1 minute", "working_dir": partial_root}]},
                 {"service": "db", "containers": [
-                    {"id": "part-db-0001", "state": "running", "status": "Up 1 minute"}]},
+                    {"id": "part-db-0001", "state": "running", "status": "Up 1 minute", "working_dir": partial_root}]},
             ],
         },
     })

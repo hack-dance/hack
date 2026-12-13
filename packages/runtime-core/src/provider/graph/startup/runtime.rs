@@ -1082,6 +1082,29 @@ impl HostRelayRuntime {
             failure.map_or(Ok(()), Err)
         })
     }
+
+    /// Whether a foreground `refresh-dependencies` request for `receipt` is
+    /// provably a no-op: no admitted host dependency bindings, no active
+    /// one-off jobs, no pending extension or dependency rebind, and the run
+    /// is in `ready-observed`. Callers that already verified the live owner
+    /// via `owner-status` / `status_with_owner` may reuse its generation
+    /// instead of taking a separate refresh roundtrip.
+    pub(in crate::provider::graph) fn dependency_refresh_noop(
+        &self,
+        receipt: &Receipt,
+        root: &Path,
+    ) -> bool {
+        self.job_targets.is_empty()
+            && self.dependencies.is_empty()
+            && receipt.phase == "ready-observed"
+            && receipt.extending.is_empty()
+            && receipt
+                .relay_startup
+                .as_ref()
+                .is_some_and(|startup| startup.services.is_empty())
+            && matches!(root.join("one-off.json").try_exists(), Ok(false))
+            && require_dependency_rebind_complete(root, receipt).is_ok()
+    }
 }
 /// The foreground owner's `graph_foreground_started` line, newline-terminated and
 /// flushed, written only with `--report-started` (`enabled`); otherwise nothing.

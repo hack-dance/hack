@@ -931,8 +931,10 @@ fn serve_input<'a>(
                 } else {
                     Some("graph_extend_incomplete")
                 };
+                let dependency_refresh_noop = runtime_error.is_none()
+                    && runtime.dependency_refresh_noop(&loaded_receipt, &root);
                 Ok::<_, CandidateError>(
-                    json!({"ok":true,"run":loaded_receipt.run,"phase":loaded_receipt.phase,"plan":loaded_receipt.plan_id,"generation":redelivery::generation(&loaded_receipt)?,"foreground_alive":true,"runtime_verified":runtime_error.is_none(),"runtime_error":runtime_error,"publisher_ports":publishers.port_status(),"service_images":images}),
+                    json!({"ok":true,"run":loaded_receipt.run,"phase":loaded_receipt.phase,"plan":loaded_receipt.plan_id,"generation":redelivery::generation(&loaded_receipt)?,"foreground_alive":true,"runtime_verified":runtime_error.is_none(),"runtime_error":runtime_error,"dependency_refresh_noop":dependency_refresh_noop,"publisher_ports":publishers.port_status(),"service_images":images}),
                 )
             })();
             let value = match status {

@@ -21,6 +21,10 @@ pub struct ServiceExecResult {
     pub stdout_base64: String,
     pub stderr_base64: String,
     pub truncated: bool,
+    /// True when `service_exec_inner` confirmed unchanged container `StartedAt`
+    /// and provider pin under the provider lease immediately after exec exit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub post_verified: bool,
 }
 
 /// Bind an explicit service operation to the exact reviewed graph receipt.
@@ -495,6 +499,7 @@ fn service_exec_inner(
         stdout_base64: base64::engine::general_purpose::STANDARD.encode(result.stdout),
         stderr_base64: base64::engine::general_purpose::STANDARD.encode(result.stderr),
         truncated: result.truncated,
+        post_verified: true,
     })
 }
 

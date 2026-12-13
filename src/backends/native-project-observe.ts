@@ -49,6 +49,11 @@ type Item = {
   /** Included only for callers that need the receipt's retained readiness goal. */
   readiness?: "started" | "healthy" | "completed";
 };
+export type NativeOwnerExecProof = {
+  readonly mapping: NativeProjectRun;
+  readonly generation: string;
+  readonly dependencyRefreshNoop: boolean;
+};
 type Options = {
   readonly signal?: AbortSignal;
   readonly runtime: NativeRuntimeSelection;
@@ -56,6 +61,8 @@ type Options = {
   readonly invoke?: typeof invokeNativeRuntime;
   /** Internal admission callers need completion roles; ordinary ps output is unchanged. */
   readonly includeReadiness?: boolean;
+  /** Internal exec caller hook for verified owner-status proof; never added to ps output. */
+  readonly onOwnerExecProof?: (proof: NativeOwnerExecProof) => void;
 };
 function refused(): Error {
   return new ClosedCliError(
@@ -569,6 +576,17 @@ export async function nativeProjectPs(
         }
         if (status !== "owner_unconfirmed" && isRecord(owner)) {
           ports = nativeObservedPorts(ports, owner.publisher_ports);
+          if (
+            status === "observed" &&
+            typeof owner.generation === "string" &&
+            owner.dependency_refresh_noop === true
+          ) {
+            opts.onOwnerExecProof?.({
+              mapping: run,
+              generation: owner.generation,
+              dependencyRefreshNoop: true,
+            });
+          }
         }
       } catch {
         // Keep current container observations, but never call a stale ready receipt healthy.

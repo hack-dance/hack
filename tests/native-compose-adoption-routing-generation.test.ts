@@ -6,6 +6,7 @@ import { DEFAULT_COMPOSE_STARTUP_TIMEOUT_MS } from "../src/lib/compose-startup-b
 import { isRecord } from "../src/lib/guards.ts";
 import * as admission from "../src/lib/native-compose-adoption-compiler.ts";
 import { LegacyComposeAdoptedGenerationError } from "../src/lib/native-compose-adoption-generation.ts";
+import { previewLegacyComposeAdoption } from "../src/lib/native-compose-adoption-preview.ts";
 import { legacyComposePublicationRefusal } from "../src/lib/native-compose-adoption-publication-diagnostics.ts";
 import * as retainedRouting from "../src/lib/native-compose-adoption-routing.ts";
 import { runLegacyComposeRetainedRoutingOperation } from "../src/lib/native-compose-adoption-routing-execution.ts";
@@ -189,6 +190,31 @@ async function red(value: Promise<unknown>) {
     expect(String(error)).not.toContain(h.root);
   }
 }
+test("a routed dry-run maps the existing route without refusals or writes", async () => {
+  const preview = await h.track(
+    previewLegacyComposeAdoption({ projectRoot: h.root, binary: h.compiler })
+  );
+  expect(preview.complete).toBe(true);
+  expect(preview.fields.filter((field) => field.status === "refused")).toEqual(
+    []
+  );
+  expect(
+    preview.fields.find(
+      (field) =>
+        field.document === "compose" && field.pointer === "/services/web/labels"
+    )
+  ).toMatchObject({
+    status: "normalized",
+    code: "existing_routing_binding",
+    target: "/routes/http/web",
+  });
+  for (const value of [ROUTING_CANARY, "original.hack.local", h.root]) {
+    expect(JSON.stringify(preview)).not.toContain(value);
+  }
+  expect(h.effects).toEqual([]);
+  expect(await Bun.file(h.receiptPath).exists()).toBe(false);
+});
+
 test("publication diagnostics preserve a reached private input refusal after the switching receipt", async () => {
   const { store, generation } = await prepare();
   let reached = false;

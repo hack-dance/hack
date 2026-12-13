@@ -2019,121 +2019,110 @@ mod tests {
 
     #[test]
     fn dispatch_loop_closes_idle_session_proactively_and_reconnects_without_rpc_timeout() {
+        const IDLE: Duration = Duration::from_millis(80);
         let dir = unique_temp_dir("idle-reconnect");
         let share_dir = dir.join("project");
         fs::create_dir_all(share_dir.join("src")).unwrap();
         let file = share_dir.join("src/app.ts");
-        fs::write(&file, b"v1").unwrap();
-
         let sock_path = dir.join("agent.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
         listener.set_nonblocking(true).unwrap();
 
-        let hello_count = Arc::new(AtomicUsize::new(0));
-        let hello_srv = Arc::clone(&hello_count);
-        let received = Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
-        let received_srv = Arc::clone(&received);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = Arc::clone(&stop);
-
-        let server = thread::spawn(move || {
-            let boot = "12345678-0000-4000-a000-000000000001".to_owned();
-            let inc = "12345678-0000-4000-a000-000000000002".to_owned();
-            while !stop_srv.load(AtomicOrdering::Acquire) {
+        // Serve the exact exchange on the test thread. Each edit must arrive
+        // on its own accepted stream with a new Hello and the expected path.
+        let receive_edit = || {
+            let deadline = Instant::now() + AGENT_RPC_TIMEOUT;
+            let mut stream = loop {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                        while let Ok(frame) = read_frame::<Request>(&mut stream) {
-                            let resp = match frame.message {
-                                Request::Hello { .. } => {
-                                    hello_srv.fetch_add(1, AtomicOrdering::SeqCst);
-                                    Response::Welcome {
-                                        version: VERSION,
-                                        capabilities: ALL_CAPABILITIES,
-                                        max_frame: MAX_FRAME as u32,
-                                        max_jobs: MAX_JOBS,
-                                        output_retention: 65536,
-                                        boot: boot.clone(),
-                                        incarnation: inc.clone(),
-                                    }
-                                }
-                                Request::InvalidatePaths { paths, .. } => {
-                                    let count = paths.len() as u32;
-                                    received_srv.lock().unwrap().push(paths);
-                                    Response::Invalidated { count }
-                                }
-                                _ => Response::Ack {},
-                            };
-                            if write_frame(&mut stream, frame.channel, true, &resp).is_err() {
-                                break;
-                            }
-                        }
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no new watch session");
+                        thread::sleep(Duration::from_millis(2));
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
+                    Err(err) => panic!("accept failed: {err}"),
                 }
-            }
-        });
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(AGENT_RPC_TIMEOUT)).unwrap();
+            stream.set_write_timeout(Some(AGENT_RPC_TIMEOUT)).unwrap();
+            let hello = read_frame::<Request>(&mut stream).unwrap();
+            assert!(matches!(hello.message, Request::Hello { .. }));
+            write_frame(
+                &mut stream,
+                hello.channel,
+                true,
+                &Response::Welcome {
+                    version: VERSION,
+                    capabilities: ALL_CAPABILITIES,
+                    max_frame: MAX_FRAME as u32,
+                    max_jobs: MAX_JOBS,
+                    output_retention: 65536,
+                    boot: "12345678-0000-4000-a000-000000000001".to_owned(),
+                    incarnation: "12345678-0000-4000-a000-000000000002".to_owned(),
+                },
+            )
+            .unwrap();
+            let edit = read_frame::<Request>(&mut stream).unwrap();
+            let Request::InvalidatePaths { mount_tag, paths } = edit.message else {
+                panic!("expected an invalidation");
+            };
+            assert_eq!(mount_tag, "share-0");
+            assert_eq!(paths, ["src/app.ts"]);
+            let ack_started = Instant::now();
+            write_frame(
+                &mut stream,
+                edit.channel,
+                true,
+                &Response::Invalidated { count: 1 },
+            )
+            .unwrap();
+            (stream, ack_started)
+        };
 
         let (tx, rx) = mpsc::sync_channel::<WatchEvent>(32);
-        let overflow = Arc::new(OverflowTracker::new());
-        let sock_for_loop = sock_path.clone();
         let dispatch = thread::spawn(move || {
             run_dispatch_loop_with_idle_timeout(
                 rx,
-                &sock_for_loop,
-                overflow,
-                Duration::from_millis(80),
+                &sock_path,
+                Arc::new(OverflowTracker::new()),
+                IDLE,
             );
         });
+        let send_edit = |contents: &[u8]| {
+            fs::write(&file, contents).unwrap();
+            let queued = Instant::now();
+            tx.send(WatchEvent {
+                tag: "share-0".to_owned(),
+                rel_path: "src/app.ts".to_owned(),
+                host_path: file.clone(),
+                share_root: share_dir.clone(),
+            })
+            .unwrap();
+            queued
+        };
 
-        // 1. First edit opens session #1.
-        tx.send(WatchEvent {
-            tag: "share-0".to_owned(),
-            rel_path: "src/app.ts".to_owned(),
-            host_path: file.clone(),
-            share_root: share_dir.clone(),
-        })
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && received.lock().unwrap().is_empty() {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(hello_count.load(AtomicOrdering::SeqCst), 1);
+        send_edit(b"v1");
+        let (mut first, ack_started) = receive_edit();
+        // Idle time begins only once the dispatcher has read the reply. A
+        // sleep after seeing the request can race that read. Keep the peer
+        // open and require clean EOF, never a timeout or a second frame.
+        assert!(matches!(
+            read_frame::<Request>(&mut first),
+            Err(hack_vm_protocol::Error::Closed)
+        ));
+        assert!(ack_started.elapsed() >= IDLE, "watch session closed early");
 
-        // 2. Wait past host idle timeout so the host proactively closes session #1.
-        thread::sleep(Duration::from_millis(160));
-
-        // 3. Second edit must reconnect immediately (well under 2 s AGENT_RPC_TIMEOUT) on session #2.
-        fs::write(&file, b"v2-after-idle").unwrap();
-        let edit2_start = Instant::now();
-        tx.send(WatchEvent {
-            tag: "share-0".to_owned(),
-            rel_path: "src/app.ts".to_owned(),
-            host_path: file.clone(),
-            share_root: share_dir.clone(),
-        })
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && received.lock().unwrap().len() < 2 {
-            thread::sleep(Duration::from_millis(10));
-        }
+        let edit2_start = send_edit(b"v2-after-idle");
+        let (second, _) = receive_edit();
         let elapsed = edit2_start.elapsed();
-        assert_eq!(received.lock().unwrap().len(), 2);
-        assert_eq!(hello_count.load(AtomicOrdering::SeqCst), 2);
+        drop(tx);
+        dispatch.join().unwrap();
+        drop(second);
+        drop(listener);
+        fs::remove_dir_all(&dir).unwrap();
         assert!(
             elapsed < Duration::from_millis(1000),
             "post-idle edit must reconnect immediately without hitting 2 s AGENT_RPC_TIMEOUT (took {elapsed:?})"
         );
-
-        drop(tx);
-        let _ = dispatch.join();
-        stop.store(true, AtomicOrdering::Release);
-        let _ = server.join();
-        let _ = fs::remove_dir_all(&dir);
     }
 }

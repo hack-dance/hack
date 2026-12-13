@@ -288,7 +288,7 @@ pub struct DetailView {
 pub const UNKNOWN_CHECKOUT_NOTE: &str = "The checkout that started this branch instance is not one this project registered, so the app does not run actions on it. Run them from that checkout: hack up / down / restart --branch <name>.";
 
 /// Native Start uses detached JSON. The terminal handles Stop and Restart.
-pub const NATIVE_ACTIONS_NOTE: &str = "Stop or restart native projects in a terminal with HACK_RUNTIME_BACKEND=native hack down / restart.";
+pub const NATIVE_ACTIONS_NOTE: &str = "In a terminal, use HACK_RUNTIME_BACKEND=native hack down or HACK_RUNTIME_BACKEND=native hack restart.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -1378,6 +1378,7 @@ impl AppModel {
                 service.running = false;
                 service.completed = false;
                 service.intentionally_stopped = false;
+                service.native_startup = None;
                 service.exit_code = None;
                 service.status = "Status unknown".into();
             }
@@ -2094,6 +2095,8 @@ mod tests {
             .unwrap();
         row.backend = Some("native".into());
         row.repo_root = Some("/work/storefront".into());
+        row.status = "unavailable".into();
+        row.runtime = None;
         row.native = ps.map(|(status, running)| crate::models::NativePs {
             status: status.into(),
             items: vec![crate::models::NativePsItem {
@@ -2115,6 +2118,64 @@ mod tests {
             .into_iter()
             .find(|p| p.name == "storefront")
             .and_then(|p| p.native)
+    }
+
+    #[test]
+    fn a_native_refresh_reports_warming_until_the_next_observation() {
+        let mut m = AppModel::new();
+        let t = m.begin_refresh();
+        assert!(m.finish_refresh(t, Ok(native_storefront(None, true))));
+        m.apply(Event::Select("storefront".into()));
+        let mut empty = observed(true).unwrap();
+        empty.items.clear();
+        empty.phase = Some("preparing".into());
+        empty.readiness = Some("warming".into());
+        assert!(m.finish_native(t, "storefront", "/work/storefront", Some(empty)));
+        assert_eq!(m.detail().unwrap().state, ProjectState::Warming);
+        assert!(m.detail().unwrap().actions.is_empty());
+        assert_eq!(shells(&m), (vec![], false));
+
+        let t = m.begin_refresh();
+        assert!(m.finish_refresh(t, Ok(native_storefront(None, true))));
+        let mut ps = observed(true).unwrap();
+        ps.readiness = Some("warming".into());
+        ps.items[0].readiness = Some("healthy".into());
+        ps.items[0].health = Some("starting".into());
+        assert!(m.finish_native(t, "storefront", "/work/storefront", Some(ps.clone())));
+        let detail = m.detail().unwrap();
+        assert_eq!(detail.state, ProjectState::Warming);
+        assert!(detail.actions.is_empty());
+        assert_eq!(detail.services[0].status, "warming");
+        assert_eq!(shells(&m), (vec!["api".to_owned()], false));
+
+        let t = m.begin_refresh();
+        assert!(m.finish_refresh(t, Ok(native_storefront(None, true))));
+        assert_eq!(m.detail().unwrap().state, ProjectState::Warming);
+        assert!(m.detail().unwrap().actions.is_empty());
+        assert_eq!(shells(&m), (vec!["api".to_owned()], true));
+        ps.readiness = Some("ready".into());
+        ps.items[0].health = Some("healthy".into());
+        assert!(m.finish_native(t, "storefront", "/work/storefront", Some(ps)));
+        let detail = m.detail().unwrap();
+        assert!(matches!(detail.state, ProjectState::Running { .. }));
+        assert_eq!(detail.services[0].status, "running (healthy)");
+        assert!(detail.actions.is_empty());
+
+        for status in [
+            "not_started",
+            "runtime_not_running",
+            "owner_unconfirmed",
+            "runtime_busy",
+        ] {
+            let t = m.begin_refresh();
+            assert!(m.finish_refresh(t, Ok(native_storefront(Some((status, false)), false))));
+            let actions = m.detail().unwrap().actions;
+            if matches!(status, "not_started" | "runtime_not_running") {
+                assert_eq!(actions, [Action::Start]);
+            } else {
+                assert!(actions.is_empty());
+            }
+        }
     }
 
     #[test]

@@ -11,6 +11,8 @@ import {
   inspectLegacyComposeSourceBindResources,
   LegacyComposeAdoptionBindingError,
   type LegacyComposeVerifiedBinding,
+  mapLegacyComposePreparation,
+  supportedLegacyComposePreparationPlan,
 } from "./native-compose-adoption-binding.ts";
 import {
   acquireLegacyComposeBranch,
@@ -1915,37 +1917,8 @@ async function prepare(
     projectRoot: ctx.root,
     signal: ctx.signal,
   });
-  // Versions 6, 10 and 11 require static authored bridges. Projected source
-  // combinations need a separate selected owner, never a binding alias.
-  if (
-    acquired.binding.binding_version === 4 ||
-    acquired.binding.binding_version === 6 ||
-    (acquired.binding.binding_version === 13 &&
-      (!acquired.branch ||
-        acquired.build ||
-        acquired.sourceBindProof ||
-        acquired.projection)) ||
-    ((acquired.binding.binding_version === 3 ||
-      acquired.binding.binding_version === 5) &&
-      acquired.projection)
-  ) {
-    refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
-  }
-  let mapper = selectedMapper(
-    acquired.binding.binding_version === 14,
-    Boolean(acquired.build)
-  );
-  if (acquired.fileProof) {
-    mapper = mapLegacyNativeRetainedFileStorage;
-  } else if (acquired.sourceBindProof) {
-    mapper = mapLegacyNativeRetainedSourceBind;
-  } else if (acquired.build) {
-    mapper = mapLegacyNativeRetainedBasicBuild;
-  } else if (acquired.branch) {
-    mapper = mapLegacyNativeBranchStorageAdoption;
-  }
-  const mapped = mapper(acquired);
-  if (!mapped.candidate) {
+  const mapped = mapLegacyComposePreparation(acquired);
+  if (!mapped?.candidate) {
     refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
   }
   const preparedCandidate = acquired.fileProof
@@ -1956,39 +1929,11 @@ async function prepare(
       })
     : (acquired.projection?.candidate ?? mapped.candidate);
   const candidateText = JSON.stringify(preparedCandidate);
-  const retainedPlan = legacyComposeRetainedPlan(JSON.parse(candidateText));
-  if (
-    (acquired.fileProof &&
-      (acquired.binding.binding_version !== 1 ||
-        acquired.projection ||
-        acquired.branch ||
-        acquired.build ||
-        acquired.sourceBindProof ||
-        retainedPlan.requiresV5 ||
-        retainedPlan.requiresV7)) ||
-    (acquired.sourceBindProof &&
-      (acquired.binding.binding_version !== 12 ||
-        acquired.projection !== undefined ||
-        acquired.build ||
-        acquired.branch ||
-        retainedPlan.requiresV5 ||
-        retainedPlan.requiresV7)) ||
-    (acquired.build &&
-      (acquired.binding.binding_version !== 1 ||
-        acquired.projection !== undefined ||
-        retainedPlan.requiresV5 ||
-        retainedPlan.requiresV7)) ||
-    (retainedPlan.requiresV7 &&
-      (acquired.projection ||
-        acquired.binding.binding_version !== 1 ||
-        !legacyComposeAdoptionCandidateSupported(JSON.parse(candidateText))))
-  ) {
-    refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
-  }
-  if (acquired.binding.binding_version === 5 && retainedPlan.requiresV5) {
-    refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
-  }
-  if (acquired.branch && (retainedPlan.requiresV5 || retainedPlan.requiresV7)) {
+  const retainedPlan = supportedLegacyComposePreparationPlan(
+    acquired,
+    candidateText
+  );
+  if (!retainedPlan) {
     refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
   }
   const admitted = await admitLegacyComposeCandidate({

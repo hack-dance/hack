@@ -1167,12 +1167,29 @@ fn peak_path_bytes() -> usize {
 
 #[test]
 fn a_tree_deeper_than_the_bound_refuses_with_little_held() {
+    const LEVELS: usize = 3_000;
     let tree = Tree::new();
     let context = tree.context();
-    deep_tree(&context, 3_000);
+    // Keep the real 3,000 levels, but avoid repeatedly resolving deep parents
+    // on macOS. Wrap the leaf one level at a time using only shallow paths.
+    let top = context.join("d");
+    let wrapper = context.join("wrapper");
+    let inner = wrapper.join("d");
+    deep_tree(&context, 1);
+    for _ in 1..LEVELS {
+        fs::create_dir(&wrapper).unwrap();
+        fs::rename(&top, &inner).unwrap();
+        fs::rename(&wrapper, &top).unwrap();
+    }
     let result = digest(&context, b"", None, SystemTime::now(), Bounds::DEFAULT);
     let peak = peak_path_bytes();
-    remove_deep_tree(&context, 3_000);
+    // Unwrap exactly what we built. A missing or extra level must fail.
+    for _ in 1..LEVELS {
+        fs::rename(&top, &wrapper).unwrap();
+        fs::rename(&inner, &top).unwrap();
+        fs::remove_dir(&wrapper).unwrap();
+    }
+    remove_deep_tree(&context, 1);
     let error = result.unwrap_err();
     assert_eq!(error.code, "native_build_context_bounds");
     assert!(

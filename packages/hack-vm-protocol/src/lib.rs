@@ -28,6 +28,9 @@ pub const CAP_POWER: u64 = 1 << 4;
 pub const CAP_FS_NOTIFY: u64 = 1 << 5;
 /// Direct OCI container execution inside the guest on EROFS + OverlayFS (`ContainerRun`).
 pub const CAP_CONTAINER: u64 = 1 << 6;
+/// Preserve a persistent container's writable overlay upper layer across in-VM restart
+/// (`ContainerStopKeepState`).
+pub const CAP_CONTAINER_PERSIST: u64 = 1 << 7;
 /// Bitmask of all implemented v2 capabilities.
 pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_DAEMON
@@ -35,7 +38,8 @@ pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_MEMORY
     | CAP_POWER
     | CAP_FS_NOTIFY
-    | CAP_CONTAINER;
+    | CAP_CONTAINER
+    | CAP_CONTAINER_PERSIST;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -566,7 +570,10 @@ messages!(Request,1;
     /// Forward host connections on `AF_VSOCK` `vsock_port` to guest `127.0.0.1:guest_port` (v2, requires `CAP_SOCKETS`).
     33=>TcpForwardStart{vsock_port:ForwardVsockPort,guest_port:TcpPort},
     /// Stop an active `AF_VSOCK`-to-loopback TCP forwarder (v2, requires `CAP_SOCKETS`).
-    34=>TcpForwardStop{vsock_port:ForwardVsockPort}
+    34=>TcpForwardStop{vsock_port:ForwardVsockPort},
+    /// Gracefully stop a persistent container while retaining its writable overlay upper layer
+    /// for the next `ContainerStart` of the same ID (v2, requires `CAP_CONTAINER | CAP_CONTAINER_PERSIST`).
+    35=>ContainerStopKeepState{id:ContainerId,grace_ms:ContainerGraceMs}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -674,6 +681,7 @@ impl Request {
             | Self::ContainerFreeze { .. }
             | Self::ContainerThaw { .. }
             | Self::ContainerStop { .. } => CAP_CONTAINER,
+            Self::ContainerStopKeepState { .. } => CAP_CONTAINER | CAP_CONTAINER_PERSIST,
         }
     }
 }

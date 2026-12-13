@@ -1106,6 +1106,18 @@ impl<'a> Engine<'a> {
         Self::connect_cleanup(candidate)
     }
 
+    pub(super) fn connect_maintenance(
+        candidate: &'a Candidate,
+        deadline: Option<Instant>,
+    ) -> Result<Self, CandidateError> {
+        #[cfg(test)]
+        if fixture::active(candidate) {
+            let _ = deadline;
+            return Self::connect_mode(candidate, false);
+        }
+        Self::from_guest(OwnedGuest::connect_maintenance(candidate, deadline)?, false)
+    }
+
     fn connect_mode(candidate: &'a Candidate, cleanup_only: bool) -> Result<Self, CandidateError> {
         #[cfg(test)]
         if fixture::active(candidate) {
@@ -1834,6 +1846,34 @@ mod tests {
         let (stdout, _, truncated) = decode_logs(&frame(1, &vec![0; 16000])).unwrap();
         assert!(truncated);
         assert!(serde_json::to_vec(&stdout).unwrap().len() <= 16386);
+    }
+
+    #[test]
+    fn finite_logs_with_escaped_text_fit_the_runtime_control_frame() {
+        // A snapshot includes the ordered lines and a second copy split by stream.
+        // Escaped control characters expand up to sixfold in the JSON reply.
+        for byte in [0, b'"', b'\\', b'x'] {
+            let payload = vec![byte; 64 * 1024];
+            let mut frame = vec![2, 0, 0, 0];
+            frame.extend((payload.len() as u32).to_be_bytes());
+            frame.extend(payload);
+            let tail = decode_log_lines(&frame).unwrap();
+            assert!(tail.truncated);
+            let (stdout, stderr) = tail.split();
+            let result = crate::provider::graph::ServiceLogResult {
+                container: "a".repeat(64),
+                stdout,
+                stderr,
+                lines: tail.lines,
+                truncated: tail.truncated,
+            };
+            let response = serde_json::json!({
+                "v": 1, "id": "x".repeat(64), "ok": true,
+                "result": { "ok": true, "value": result }
+            });
+            let length = serde_json::to_vec(&response).unwrap().len();
+            assert!(length <= crate::service::CONTROL_FRAME_LIMIT, "{length}");
+        }
     }
 
     #[test]

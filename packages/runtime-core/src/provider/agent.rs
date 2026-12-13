@@ -422,6 +422,68 @@ pub(super) enum SettledExec {
     Uncertain,
 }
 
+/// Guest kernel memory-reclaim mode passed over `hack-vm-protocol` v2 `CAP_MEMORY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReclaimMode {
+    pub(super) sync_first: bool,
+    pub(super) drop_caches: u8,
+    pub(super) compact: bool,
+}
+
+impl ReclaimMode {
+    /// Post-down idle reclaim: flush dirty pages, drop page cache + slab, and compact.
+    pub(super) const FULL_SYNC: Self = Self {
+        sync_first: true,
+        drop_caches: 3,
+        compact: true,
+    };
+
+    /// Bounded clean page-cache reclaim without `sync(2)`: preserves dentry/inode slabs.
+    pub(super) const PAGE_CACHE_NO_SYNC: Self = Self {
+        sync_first: false,
+        drop_caches: 1,
+        compact: true,
+    };
+}
+
+/// Execute a bounded guest memory reclaim (`sync`, `drop_caches`, optional `compact_memory`),
+/// preferring zero-fork `hack-vm-protocol` v2 (`CAP_MEMORY` + `CAP_BOOTSTRAP` owner verification)
+/// and falling back to `exec_settled_until` with `fallback_script` when v2 is unavailable.
+pub(super) fn reclaim_settled_until(
+    path: &Path,
+    owner: &str,
+    boot: &str,
+    mode: ReclaimMode,
+    fallback_script: &str,
+    deadline: Instant,
+) -> SettledExec {
+    if use_v2_protocol(path) {
+        return super::agent_v2::reclaim_settled_until(
+            path,
+            owner,
+            boot,
+            mode,
+            fallback_script,
+            deadline,
+        );
+    }
+    exec_settled_until(path, fallback_script, &[owner, boot], deadline)
+}
+
+/// Read-only verified guest memory telemetry (`CAP_MEMORY`), returning `None` on legacy
+/// transports or any verification/timeout error.
+pub(super) fn verified_memory_stats_until(
+    path: &Path,
+    owner: &str,
+    boot: &str,
+    deadline: Instant,
+) -> Option<hack_vm_protocol::client::MemoryStats> {
+    if use_v2_protocol(path) {
+        return super::agent_v2::verified_memory_stats_until(path, owner, boot, deadline);
+    }
+    None
+}
+
 /// Execute a synchronous guest script with an aggregate deadline, distinguishing proven
 /// pre-send failure and confirmed process completion from uncertain post-send outcomes.
 pub(super) fn exec_settled_until(

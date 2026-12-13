@@ -63,9 +63,12 @@ jobs:
       draft: ${{ steps.scope.outputs.draft }}
       test_files: ${{ steps.scope.outputs.test_files }}
       test_shards: ${{ steps.scope.outputs.test_shards }}
+      authored_macos: ${{ steps.scope.outputs.authored_macos }}
       selection_mode: ${{ steps.scope.outputs.selection_mode }}
       ci_evidence: ${{ steps.scope.outputs.ci_evidence }}
       docker_suite: ${{ steps.scope.outputs.docker_suite }}
+      docker_tier: ${{ steps.scope.outputs.docker_tier || steps.scope.outputs.docker_suite }}
+      no_docker: ${{ steps.scope.outputs.no_docker }}
       resource_e2e: ${{ steps.scope.outputs.resource_e2e }}
       # Guest crate changes keep the macOS guest-protocol leg even when the PR defers macOS.
       guest_hosts: ${{ (steps.scope.outputs.defer_macos == 'true' && steps.scope.outputs.guest_macos != 'true') && '[{"os":"ubuntu-latest"}]' || '[{"os":"ubuntu-latest"},{"os":"macos-latest"}]' }}
@@ -103,15 +106,19 @@ jobs:
           # This guard is independent of the selector and its fallback list.
           full=false
           docker_exempt=false
+          env_init_e2e=false
+          no_docker=false
+          pr_paths=false
           linux_rust=false
           relocated_cli=false
           resource_e2e=false
           guest_crates=false
+          authored_tests=false
           base=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
             parents=$(git rev-list --parents -n 1 HEAD) || parents=""
-            read -r tip base head extra <<< "$parents"
-            if [ "$PR_FULL" = "true" ] || [ "$PR_BASE_REF" = "main" ] || [ -z "$base" ] || [ -z "$head" ] || [ -n "$extra" ]; then
+            read -r _ base head extra <<< "$parents"
+            if [ -z "$base" ] || [ -z "$head" ] || [ -n "$extra" ]; then
               full=true
             fi
           elif [ "$EVENT_NAME" = "push" ] && [ "$CI_REF" = "refs/heads/next" ]; then
@@ -131,13 +138,31 @@ jobs:
             else
               if [ ! -s "$RUNNER_TEMP/ci-paths" ]; then
                 full=true
-              elif [ "$EVENT_NAME" = "pull_request" ] && [ "$PR_BASE_REF" = "next" ]; then
-                docker_exempt=true
+              elif [ "$EVENT_NAME" = "pull_request" ]; then
+                pr_paths=true
+                if [ "$PR_BASE_REF" = "next" ]; then docker_exempt=true; fi
               fi
               while IFS= read -r -d '' path; do
                 case "$path" in
                   scripts/lib/tla-runtime-models.ts|tests/models/*|packages/runtime-core/*|docs/*) ;;
                   *) docker_exempt=false ;;
+                esac
+                case "$path" in
+                  src/commands/env.ts|src/commands/env-migrate.ts|src/commands/project.ts|\
+                  src/lib/project-env-*.ts|src/lib/doctor-env-key.ts|src/lib/doctor-secret-integrity.ts|\
+                  src/lib/env.ts|src/lib/hack-env*.ts|src/lib/env-layer-*.ts|src/lib/env-migration*.ts|\
+                  src/lib/env-hydrate-input.ts|src/lib/env-value-stdin.ts|src/lib/legacy-env-cleanup-receipt.ts|\
+                  src/lib/private-env-file.ts|src/lib/secret-store*.ts|src/lib/keychain.ts|src/lib/native-keychain.ts|\
+                  src/lib/secret-sources.ts|src/lib/secrets-hygiene.ts|src/lib/upgrade-key-permissions.ts|\
+                  src/lib/compose-env-at-rest.ts|src/lib/compose-managed-env.ts|\
+                  src/lib/native-compose-adoption-env-inputs.ts|\
+                  src/init/*|src/lib/init-existing-project.ts|src/agents/init-*.ts|tests/e2e/*)
+                    env_init_e2e=true ;;
+                esac
+                case "$path" in
+                  src/commands/global*.ts|src/lib/shell.ts|tests/global-command.test.ts|tests/global-command.macos.test.ts|tests/native-first-run.test.ts|\
+                  tests/helpers/scoped-module-mock.ts|tests/helpers/case-executables.ts|tests/preload.ts|bunfig.toml|.github/workflows/ci.yml)
+                    no_docker=true ;;
                 esac
                 case "$path" in
                   src/lib/resource*|src/commands/resources.ts|apps/desktop/*/src/resource*|apps/desktop/core/tests/resource_inventory_cli.rs|apps/desktop/screenshots/resources-inventory-*|tests/e2e/resource-inventory.test.ts)
@@ -151,6 +176,10 @@ jobs:
                   packages/runtime-core/*.md|packages/config-compiler/*.md|packages/hack-vm-agent/*.md|packages/hack-vm-protocol/*.md|packages/hack-vmm/*.md|packages/hack-image-store/*.md) ;;
                   packages/runtime-core/*|packages/config-compiler/*|packages/relay-guest/*|packages/hack-vm-agent/*|packages/hack-vm-protocol/*|packages/hack-vmm/*|packages/hack-image-store/*|tests/models/tla/guest-execution/*)
                     linux_rust=true ;;
+                esac
+                case "$path" in
+                  src/backends/native-authored-*|src/lib/native-authored-*|tests/native-authored-*|tests/helpers/native-authored-*|tests/fixtures/native-authored-*)
+                    authored_tests=true ;;
                 esac
                 case "$path" in
                   packages/hack-vmm/*.md|packages/hack-image-store/*.md|packages/hack-vm-protocol/*.md) ;;
@@ -178,6 +207,12 @@ jobs:
                 full=true
               fi
             fi
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ] && { [ "$PR_FULL" = "true" ] || [ "$PR_BASE_REF" = "main" ]; }; then
+            full=true
+            docker_exempt=false
+            # The full Mac pool already covers native-authored tests.
+            authored_tests=false
           fi
           if [ "$full" = "true" ]; then
             evidence=scoped
@@ -236,8 +271,15 @@ jobs:
           fi
           if [ "$full" = "true" ]; then resource_e2e=true; fi
           echo "resource_e2e=$resource_e2e" >> "$GITHUB_OUTPUT"
-          # Protected inputs retain full Linux/Docker/build coverage. Ready PRs
-          # defer macOS unless targeting main or explicitly labeled. Drafts stay light.
+          # Apply this override even with an older trusted base policy. A full
+          # integration plan already includes the entire Mac pool.
+          authored_macos=false
+          if [ "$authored_tests" = "true" ] && [ "$PR_DRAFT" != "true" ] &&
+             { [ "$EVENT_NAME" = "pull_request" ] || [ "$full" != "true" ]; }; then
+            authored_macos=true
+          fi
+          echo "authored_macos=$authored_macos" >> "$GITHUB_OUTPUT"
+          # Protected inputs retain full Linux/Docker/build coverage. Drafts stay light.
           if [ "$EVENT_NAME" = "pull_request" ]; then
             mac=false; e2e=false; builds=false
             if [ "$PR_DRAFT" != "true" ]; then
@@ -254,8 +296,11 @@ jobs:
               elif [ "$PR_DRAFT" != "true" ] && [ "$relocated_cli" = "true" ]; then
                 compiler='[{"os":"ubuntu-latest","platform":"linux","arch":"x64"}]'
               fi
-              printf 'compiler_hosts=%s\nruntime_core=%s\ntest_shards=[5,6,7,8]\ndefer_macos=true\n' "$compiler" "$native" >> "$GITHUB_OUTPUT"
+              shards='[5,6,7,8]'
+              if [ "$authored_macos" = "true" ]; then shards='[1,5,6,7,8]'; fi
+              printf 'compiler_hosts=%s\nruntime_core=%s\ntest_shards=%s\ndefer_macos=true\n' "$compiler" "$native" "$shards" >> "$GITHUB_OUTPUT"
             else
+              if [ "$authored_macos" = "true" ]; then echo 'test_shards=[1,2,3,4,5,6,7,8]' >> "$GITHUB_OUTPUT"; fi
               echo 'defer_macos=false' >> "$GITHUB_OUTPUT"
               if [ "$linux_rust" = "true" ] && [ "$full" != "true" ]; then
                 compiler=$(sed -n 's/^compiler_hosts=//p' "$GITHUB_OUTPUT" | tail -n 1)
@@ -272,9 +317,20 @@ jobs:
             if [ "$PR_DRAFT" != "true" ] && [ "$guest_crates" = "true" ]; then guest_macos=true; fi
             printf 'guest_macos=%s\n' "$guest_macos" >> "$GITHUB_OUTPUT"
             if [ "$e2e" != "true" ]; then echo 'docker_suite=false' >> "$GITHUB_OUTPUT"; fi
-            printf 'build_smoke=%s\n' "$builds" >> "$GITHUB_OUTPUT"
-            echo 'Ready PRs defer macOS to integration unless targeting main or labeled ci:mac or ci:full; changes to hack-vmm, hack-image-store or hack-vm-protocol keep the macOS guest-protocol leg regardless. Protected inputs and unavailable policy/diff retain full Linux, Docker and build tiers. Light PRs retain selected Linux checks; labels opt into heavy tiers. Drafts stay light.' >> "$GITHUB_STEP_SUMMARY"
+            if [ "$PR_DRAFT" = "true" ]; then
+              no_docker=false
+            else
+              if [ "$pr_paths" != "true" ]; then no_docker=true; fi
+              if [ "$env_init_e2e" = "true" ]; then
+                # Preserve the original triggers for runtime images and process lifetime.
+                docker_tier=$(sed -n 's/^docker_suite=//p' "$GITHUB_OUTPUT" | tail -n 1)
+                printf 'docker_tier=%s\ndocker_suite=true\n' "$docker_tier" >> "$GITHUB_OUTPUT"
+              fi
+            fi
+            printf 'build_smoke=%s\nno_docker=%s\n' "$builds" "$no_docker" >> "$GITHUB_OUTPUT"
+            echo 'Ready PRs defer macOS unless targeting main or labeled ci:mac or ci:full. Guest crate changes retain the macOS guest-protocol leg. Native-authored changes keep the matching Mac tests. Protected inputs and unavailable policy or diff retain the full Linux, Docker and build tiers. Env storage, init and E2E paths select Docker E2E. Global install inputs select Linux tests without Docker on PATH. Drafts stay light.' >> "$GITHUB_STEP_SUMMARY"
           elif [ "$EVENT_NAME" != "merge_group" ]; then
+            if [ "$authored_macos" = "true" ]; then echo 'test_shards=[1,2,3,4,5,6,7,8]' >> "$GITHUB_OUTPUT"; fi
             printf 'defer_macos=false\nguest_macos=true\nbuild_smoke=true\n' >> "$GITHUB_OUTPUT"
           fi
 
@@ -466,7 +522,9 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.changes.outputs.defer_macos == 'true' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.rust_repetitions == '20' && 300 || 45 }}
+    # The macOS leg has exceeded 40 minutes. Keep the 20-pass budget and
+    # the usual Linux budget separate from the regular macOS run.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.rust_repetitions == '20' && 300 || matrix.os == 'macos-latest' && 60 || 45 }}
     env:
       HACK_RUST_TEST_RUNNER: nextest
       HACK_RUST_TEST_KEEP_GOING: "1"
@@ -738,7 +796,7 @@ jobs:
 
   runtime-images:
     needs: changes
-    if: ${{ needs.changes.outputs.docker_suite == 'true' && needs.changes.outputs.draft != 'true' }}
+    if: ${{ needs.changes.outputs.docker_tier == 'true' && needs.changes.outputs.draft != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -1040,8 +1098,8 @@ jobs:
     # `pooled` (pushes and pull requests, HACK-2028): shards 1-4 run the
     # selected platform-sensitive files on macOS and shards 5-8 the rest on Linux
     # (POOLED_MACOS_SHARDS in scripts/test-shard-plan.ts; the runner refuses a
-    # shard on the wrong host). Light PRs defer the macOS pool and report its
-    # selected paths; labels opt into tiers. Integration job names stay unchanged.
+    # shard on the wrong host). On light PRs changing native-authored code or
+    # tests, shard 1 covers just that Mac group. Other Mac tests stay deferred.
     runs-on: ${{ (needs.changes.outputs.draft == 'true' || (needs.changes.outputs.test_layout == 'pooled' && matrix.shard > 4)) && 'ubuntu-latest' || 'macos-15' }}
     # Four macOS shards plan about 16 min each, so a slow GitHub-hosted macOS
     # runner stays below the 30 min file-runner deadline (HACK-3033); the 40 min
@@ -1062,6 +1120,8 @@ jobs:
       - name: Report selected macOS files deferred to the integration run
         if: matrix.shard == 8 && needs.changes.outputs.defer_macos == 'true'
         env:
+          HACK_TEST_AUTHORED_MACOS: ${{ needs.changes.outputs.authored_macos }}
+          HACK_TEST_DRAFT: ${{ needs.changes.outputs.draft }}
           HACK_TEST_SELECTION: ${{ needs.changes.outputs.test_files }}
         run: bun scripts/test-shard.ts report-deferred
       - name: Typecheck (Turbo)
@@ -1095,17 +1155,29 @@ jobs:
           HACK_TEST_SELECTION: ${{ needs.changes.outputs.test_files }}
           HACK_TEST_DRAFT: ${{ needs.changes.outputs.draft }}
           HACK_TEST_DEFER_MACOS: ${{ needs.changes.outputs.defer_macos }}
-        # Only a scheduled Linux shard 8 can take over this fixed list. Its
-        # result is required by the test fan-in as part of the shard matrix.
+          HACK_TEST_AUTHORED_MACOS: ${{ needs.changes.outputs.authored_macos }}
+        # Transfer the fixed list only when Linux shard 8 is scheduled.
+        # All participating jobs belong to the required test matrix.
         run: >-
           bun scripts/test-shard.ts run --shard="$HACK_TEST_SHARD"
           --layout="$HACK_TEST_LAYOUT"
           --durations-out="$RUNNER_TEMP/test-shard-durations.json"
           ${{ runner.os == 'Linux' && contains(fromJSON(needs.changes.outputs.test_shards), 8) && '--route-symlink-temp=true' || '' }}
       - name: Tests (symlinked TMPDIR)
-        if: matrix.shard == 8 && runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard > 4 && contains(fromJSON(needs.changes.outputs.test_shards), 8)
         shell: bash
+        env:
+          SCHEDULED_SHARDS: ${{ needs.changes.outputs.test_shards }}
+          SHARD_ID: ${{ matrix.shard }}
         run: |
+          # Use the duration planner on the complete list, including for PR
+          # subsets. A partial matrix containing only shard 8 gets 1/1.
+          slice=$(jq -er --argjson id "$SHARD_ID" '
+            map(select(. > 4)) | sort |
+            if index(8) == null or index($id) == null or length != (unique | length)
+            then error("invalid Linux shard assignment")
+            else "\(index($id) + 1)/\(length)" end
+          ' <<< "$SCHEDULED_SHARDS")
           root=$(mktemp -d "$RUNNER_TEMP/symlink-tmp.XXXXXX")
           trap 'rm -rf -- "$root"' EXIT
           mkdir "$root/physical"
@@ -1114,7 +1186,8 @@ jobs:
           HACK_TEST_SELECTION=$(cat scripts/test-shard-symlink-temp-files.json)
           : "${HACK_TEST_SELECTION:?Missing symlinked TMPDIR test list}"
           export HACK_TEST_SELECTION
-          bun scripts/test-shard.ts run --shard=1/1 --layout=full
+          bun scripts/test-shard.ts run --shard="$slice" --layout=full \
+            --durations-out="$RUNNER_TEMP/test-shard-symlink-durations.json"
       - name: Preserve measured file durations
         # Per-file seconds only; refresh scripts/test-shard-durations.json with
         # `bun scripts/test-shard.ts update-durations`.
@@ -1122,7 +1195,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-shard-durations-${{ matrix.shard }}
-          path: ${{ runner.temp }}/test-shard-durations.json
+          path: |
+            ${{ runner.temp }}/test-shard-durations.json
+            ${{ runner.temp }}/test-shard-symlink-durations.json
           if-no-files-found: ignore
           retention-days: 7
       - name: Build CLI
@@ -1161,8 +1236,24 @@ jobs:
         if: ${{ needs.changes.outputs.claude_plugins != 'false' }}
         run: bun run validate:claude-plugins
       - name: Install dependencies
-        if: ${{ needs.changes.outputs.test_focus != '' }}
+        if: ${{ needs.changes.outputs.test_focus != '' || needs.changes.outputs.no_docker == 'true' }}
         run: bun install --frozen-lockfile
+      - name: Test global commands without Docker on PATH
+        if: ${{ needs.changes.outputs.no_docker == 'true' }}
+        shell: bash
+        run: |
+          bun_bin=$(command -v bun)
+          test_path=$(mktemp -d "$RUNNER_TEMP/no-docker-path.XXXXXX")
+          # Hosted Ubuntu has Docker in /usr/bin. Expose only the fixture's tools.
+          for tool in bash git id sh uname; do
+            ln -s "$(command -v "$tool")" "$test_path/$tool"
+          done
+          export PATH="$test_path"
+          "$bun_bin" --no-env-file -e 'if (Bun.which("docker") !== null) throw new Error("Docker must be absent from PATH");'
+          # Run each file in its own process, as the regular shards do.
+          for file in tests/global-command.test.ts tests/global-command.macos.test.ts tests/native-first-run.test.ts; do
+            "$bun_bin" --no-env-file test "$file"
+          done
       - name: Privacy check
         if: ${{ needs.changes.outputs.test_focus != '' }}
         run: bun run privacy:check
@@ -1239,7 +1330,10 @@ jobs:
     # succeed; when it runs a focus instead, the focused job must. A cancelled
     # result fails, as do a failure, a failed scope or any skip of
     # the job in scope still fails rather than surfacing as a skipped check.
-    needs: [changes, test-shard, test-focus, linux-process-lifetime, config-compiler, guest-protocol, resource-e2e]
+    # This dependency waits for Docker on any event that selects the shards.
+    # The result gates this required check on PRs; integration and release
+    # events continue to account for Docker via their workflow results.
+    needs: [changes, test-shard, test-focus, linux-process-lifetime, config-compiler, guest-protocol, resource-e2e, docker-e2e]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1258,8 +1352,10 @@ jobs:
           GUEST_RESULT: ${{ needs.guest-protocol.result }}
           COMPILER_ENABLED: ${{ needs.changes.outputs.compiler_hosts != '[]' }}
           COMPILER_RESULT: ${{ needs.config-compiler.result }}
-          LIFETIME_ENABLED: ${{ needs.changes.outputs.docker_suite }}
+          LIFETIME_ENABLED: ${{ needs.changes.outputs.docker_tier }}
           LIFETIME_RESULT: ${{ needs.linux-process-lifetime.result }}
+          PR_DOCKER_ENABLED: ${{ github.event_name == 'pull_request' && needs.changes.outputs.docker_suite == 'true' }}
+          DOCKER_RESULT: ${{ needs.docker-e2e.result }}
           RESOURCE_ENABLED: ${{ needs.changes.outputs.resource_e2e }}
           RESOURCE_RESULT: ${{ needs.resource-e2e.result }}
         run: |
@@ -1295,6 +1391,10 @@ jobs:
             true:success|false:skipped) ;;
             *) echo "Linux process lifetime evidence did not match its plan (enabled: $LIFETIME_ENABLED, result: $LIFETIME_RESULT)" >&2; exit 1 ;;
           esac
+          if [ "$PR_DOCKER_ENABLED" = "true" ] && [ "$DOCKER_RESULT" != "success" ]; then
+            echo "Docker E2E did not succeed (result: $DOCKER_RESULT)" >&2
+            exit 1
+          fi
           if [ "$SUITE" != "true" ]; then
             if [ -z "$TEST_FOCUS" ]; then
               echo "scope $SCOPE runs neither the bun shards nor a focus"
@@ -1331,7 +1431,7 @@ jobs:
 
   linux-process-lifetime:
     needs: changes
-    if: ${{ needs.changes.outputs.docker_suite == 'true' && needs.changes.outputs.draft != 'true' }}
+    if: ${{ needs.changes.outputs.docker_tier == 'true' && needs.changes.outputs.draft != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

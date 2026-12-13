@@ -18,6 +18,7 @@ import {
 } from "./native-interactive-exec.ts";
 import { refreshNativeProjectDependencies } from "./native-project-dependency-refresh.ts";
 import {
+  type NativeOwnerExecProof,
   type NativeProjectPsResult,
   nativeProjectPs,
 } from "./native-project-observe.ts";
@@ -194,11 +195,16 @@ async function nativeProjectExecAttempt(opts: {
   // `up` may have returned at started: wait for ready first, as scripts
   // written for `up -d && hack exec` expect (bounded by the start budget).
   let readyPs: NativeProjectPsResult | undefined;
+  let ownerExecProof: NativeOwnerExecProof | undefined;
   await waitForNativeProjectReady({
     ps: async () => {
+      ownerExecProof = undefined;
       const snapshot = await nativeProjectPs({
         ...opts,
         includeReadiness: true,
+        onOwnerExecProof: (proof) => {
+          ownerExecProof = proof;
+        },
       });
       readyPs = snapshot;
       return snapshot;
@@ -215,6 +221,7 @@ async function nativeProjectExecAttempt(opts: {
   // Auto-wake a sleeping project before refreshing dependencies or executing:
   // dependency refresh requires `ready-observed`, and waking preserves the
   // transparent sleep/wake experience for `hack exec`.
+  let woke = false;
   if (
     readyPs?.status === "observed" &&
     isSleepingReceiptPhase(readyPs.phase) &&
@@ -234,6 +241,7 @@ async function nativeProjectExecAttempt(opts: {
         expectedContainers,
         invoke: opts.invoke,
       });
+      woke = true;
     } catch (error) {
       if (isNativeWakeContainersChangedError(error)) {
         throw new ClosedCliError(
@@ -248,15 +256,36 @@ async function nativeProjectExecAttempt(opts: {
   const onLeaseWait = nativeCommandLeaseWaitReporter({
     given: opts.onLeaseWait,
   });
-  const refreshed = await refreshNativeProjectDependencies({
-    ...opts,
-    command: "hack exec",
-    onLeaseWait,
-  });
+  // When the live foreground owner already confirmed during `status_with_owner`
+  // that this `ready-observed` run has zero host dependency bindings, no active
+  // one-off jobs, and no pending extension/rebind, `refresh-dependencies` is a
+  // provable no-op and we can reuse the verified owner generation and container
+  // snapshot directly without two extra roundtrips.
+  const verifiedNoopProof =
+    !woke &&
+    readyPs?.status === "observed" &&
+    readyPs.phase === "ready-observed" &&
+    ownerExecProof?.dependencyRefreshNoop === true &&
+    ownerExecProof.mapping.run === readyPs.run &&
+    GENERATION.test(ownerExecProof.generation)
+      ? ownerExecProof
+      : undefined;
+  const refreshed = verifiedNoopProof
+    ? {
+        mapping: verifiedNoopProof.mapping,
+        generation: verifiedNoopProof.generation,
+        changedSlots: [],
+      }
+    : await refreshNativeProjectDependencies({
+        ...opts,
+        command: "hack exec",
+        onLeaseWait,
+      });
   // Re-read live container identities after dependency refresh so a same-run
   // replacement completing during refresh (even with changed_slots = []) is
   // freshly observed and pinned before `graph exec`.
-  const before = await nativeProjectPs(opts);
+  const before =
+    verifiedNoopProof && readyPs ? readyPs : await nativeProjectPs(opts);
   if (before.status === "provider_pin_changed") {
     throw new NativeRuntimeRequestError({
       nativeCode: "provider_pin_changed",
@@ -390,20 +419,35 @@ async function nativeProjectExecAttempt(opts: {
   }
   const stdout = decode(value.stdout_base64),
     stderr = decode(value.stderr_base64);
-  const after = await nativeProjectPs(opts);
-  if (after.status === "provider_pin_changed") {
-    throw new NativeRuntimeRequestError({
-      nativeCode: "provider_pin_changed",
-      message: nativeProviderPinMessage(),
-    });
-  }
-  if (
-    after.status !== "observed" ||
-    after.run !== before.run ||
-    after.items.find((item) => item.service === opts.service)?.container !==
-      service.container
-  ) {
-    throw refused();
+  if (verifiedNoopProof && value.post_verified === true) {
+    // Only on dependency-free runs (where the owner proved `dependency_refresh_noop`
+    // before exec) AND when `service_exec_inner` confirmed unchanged container
+    // `StartedAt`, provider pin, and healthy post-exec foreground owner status
+    // (including publisher liveness via `Publishers::observe_readonly`) can we
+    // skip the extra post-exec `nativeProjectPs` RPC. Still confirm the local
+    // project run mapping did not switch.
+    if (
+      JSON.stringify(await loadNativeProjectRun(opts.scope)) !==
+      JSON.stringify(refreshed.mapping)
+    ) {
+      throw refused();
+    }
+  } else {
+    const after = await nativeProjectPs(opts);
+    if (after.status === "provider_pin_changed") {
+      throw new NativeRuntimeRequestError({
+        nativeCode: "provider_pin_changed",
+        message: nativeProviderPinMessage(),
+      });
+    }
+    if (
+      after.status !== "observed" ||
+      after.run !== before.run ||
+      after.items.find((item) => item.service === opts.service)?.container !==
+        service.container
+    ) {
+      throw refused();
+    }
   }
   // A native background command's supervisor holds the admission slot
   // unless the guest exit code is known; it is, from here on.

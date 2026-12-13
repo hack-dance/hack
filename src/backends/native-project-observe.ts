@@ -49,6 +49,11 @@ type Item = {
   /** Included only for callers that need the receipt's retained readiness goal. */
   readiness?: "started" | "healthy" | "completed";
 };
+export type NativeOwnerExecProof = {
+  readonly mapping: NativeProjectRun;
+  readonly generation: string;
+  readonly dependencyRefreshNoop: boolean;
+};
 type Options = {
   readonly signal?: AbortSignal;
   readonly runtime: NativeRuntimeSelection;
@@ -56,6 +61,8 @@ type Options = {
   readonly invoke?: typeof invokeNativeRuntime;
   /** Internal admission callers need completion roles; ordinary ps output is unchanged. */
   readonly includeReadiness?: boolean;
+  /** Internal exec caller hook for verified owner-status proof; never added to ps output. */
+  readonly onOwnerExecProof?: (proof: NativeOwnerExecProof) => void;
 };
 function refused(): Error {
   return new ClosedCliError(
@@ -569,6 +576,17 @@ export async function nativeProjectPs(
         }
         if (status !== "owner_unconfirmed" && isRecord(owner)) {
           ports = nativeObservedPorts(ports, owner.publisher_ports);
+          if (
+            status === "observed" &&
+            typeof owner.generation === "string" &&
+            owner.dependency_refresh_noop === true
+          ) {
+            opts.onOwnerExecProof?.({
+              mapping: run,
+              generation: owner.generation,
+              dependencyRefreshNoop: true,
+            });
+          }
         }
       } catch {
         // Keep current container observations, but never call a stale ready receipt healthy.
@@ -751,15 +769,31 @@ export async function nativeProjectAllLogs(
     { readonly service: string } & Awaited<ReturnType<typeof readServiceLogs>>
   > = [];
   const skipped: string[] = [];
-  for (const item of items) {
-    if (!item.container) {
-      skipped.push(item.service);
-      continue;
+  // Limit concurrent one-shot fallbacks as well as warm service sessions.
+  // Join both reads before reporting the first failure in service order.
+  const selected: { service: string; container: string }[] = [];
+  for (const { service, container } of items) {
+    if (container) {
+      selected.push({ service, container });
+    } else {
+      skipped.push(service);
     }
-    services.push({
-      service: item.service,
-      ...(await readServiceLogs(opts, run, item.service, item.container)),
-    });
+  }
+  const batchSize = 2;
+  for (let index = 0; index < selected.length; index += batchSize) {
+    const batch = selected.slice(index, index + batchSize);
+    const results = await Promise.allSettled(
+      batch.map(async ({ service, container }) => ({
+        service,
+        ...(await readServiceLogs(opts, run, service, container)),
+      }))
+    );
+    for (const result of results) {
+      if (result.status === "rejected") {
+        throw result.reason;
+      }
+      services.push(result.value);
+    }
   }
   const after = await inspect(opts, run, true);
   for (const entry of services) {

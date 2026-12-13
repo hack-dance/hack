@@ -401,3 +401,47 @@ fn startup_outside_cap_uses_fresh_anchor_without_disabling_collection() {
         .finish(Outcome::Ok, false, None, Attrs::default());
     assert!(!records(&sink)[0].attrs.contains_key("anchor_fresh"));
 }
+
+#[test]
+fn memory_sink_and_forwarded_lines_validate_trace_and_bounds() {
+    let trace = "53995c3f42cd8ad84bf92f3577b34da6";
+    let other_trace = "63995c3f42cd8ad84bf92f3577b34da6";
+    let parent = "0123456789abcdef";
+    let (collector, sink) = capture_collector(trace, parent, Role::Runtime).unwrap();
+    let (owner, owner_sink) = capture_collector(trace, parent, Role::Owner).unwrap();
+    let (other, other_sink) = capture_collector(other_trace, parent, Role::Owner).unwrap();
+
+    observe(Some(&owner), Step::GraphCleanup, None, |_| {
+        assert!(current_context().is_some());
+        measure(Step::GraphCleanupStop, None, |_| Ok::<(), ()>(()))
+    })
+    .unwrap();
+    observe(Some(&other), Step::GraphCleanup, None, |_| Ok::<(), ()>(())).unwrap();
+
+    let mut lines = owner_sink.take_lines();
+    assert_eq!(lines.len(), 2);
+    lines.extend(other_sink.take_lines());
+    lines.push("not json".into());
+
+    observe(Some(&collector), Step::ServiceRequest, None, |_| {
+        emit_forwarded_lines(&lines);
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+
+    let captured: Vec<Record> = sink
+        .take_lines()
+        .iter()
+        .map(|line| Record::parse_line(line).unwrap())
+        .collect();
+    let steps: Vec<&str> = captured.iter().map(|r| r.step.as_str()).collect();
+    assert!(steps.contains(&"service.request"));
+    assert!(steps.contains(&"graph.cleanup"));
+    assert!(steps.contains(&"graph.cleanup.stop"));
+    assert!(captured.iter().all(|r| r.trace == trace));
+
+    let bounded = MemorySink::bounded(1, 512);
+    assert!(bounded.write_line(b"{\"a\":1}\n"));
+    assert!(!bounded.write_line(b"{\"a\":2}\n"));
+    assert_eq!(bounded.take_lines(), vec!["{\"a\":1}"]);
+}

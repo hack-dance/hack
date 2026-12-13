@@ -670,10 +670,36 @@ fn open_receipt(path: &Path) -> std::io::Result<File> {
 }
 
 fn read_receipt<T: serde::de::DeserializeOwned>(
-    mut file: File,
+    file: File,
     limit: u64,
     allow_unlinked: bool,
 ) -> Result<T, CandidateError> {
+    let bytes = receipt_bytes(file, limit, allow_unlinked)?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        CandidateError::new(
+            "invalid_receipt",
+            "Invalid provider receipt; refusing adoption.",
+        )
+    })
+}
+
+/// Let the installer verifier hash and decode the same private receipt snapshot.
+pub(super) fn private_receipt_bytes(path: &Path) -> Result<Vec<u8>, CandidateError> {
+    let file = open_receipt(path).map_err(io)?;
+    if file.metadata().map_err(io)?.mode() & 0o7777 != 0o600 {
+        return Err(CandidateError::new(
+            "foreign_state",
+            "Unsafe installation receipt mode.",
+        ));
+    }
+    receipt_bytes(file, MAX_RECEIPT_BYTES, false)
+}
+
+fn receipt_bytes(
+    mut file: File,
+    limit: u64,
+    allow_unlinked: bool,
+) -> Result<Vec<u8>, CandidateError> {
     let m = file.metadata().map_err(io)?;
     if !m.is_file()
         || m.len() > limit
@@ -697,12 +723,7 @@ fn read_receipt<T: serde::de::DeserializeOwned>(
             "Provider receipt grew beyond its limit.",
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|_| {
-        CandidateError::new(
-            "invalid_receipt",
-            "Invalid provider receipt; refusing adoption.",
-        )
-    })
+    Ok(bytes)
 }
 
 pub fn write(path: &Path, value: &impl Serialize) -> Result<(), CandidateError> {

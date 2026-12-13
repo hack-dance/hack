@@ -128,11 +128,18 @@ import {
   resolveNativeProfileSelectionForProject,
   selectNativeProfiles,
 } from "../backends/native-profile-selection.ts";
-import { nativeBuildsEnabled } from "../backends/native-project-builds.ts";
+import {
+  nativeBuildsEnabled,
+  nativeRebuildRequested,
+} from "../backends/native-project-builds.ts";
 import {
   nativeDownEnvironment,
   nativeProjectDown,
 } from "../backends/native-project-down.ts";
+import {
+  captureNativeProjectFinalization,
+  waitNativeProjectFinalization,
+} from "../backends/native-project-finalization.ts";
 import {
   requireNativeProjectInternalExtraHostsUnchanged,
   resolveNativeInternalExtraHostSelection,
@@ -162,8 +169,16 @@ import {
   restartNativeProject,
 } from "../backends/native-project-restart.ts";
 import {
+  nativeInPlaceRestartLifecycleEligible,
+  nativeInPlaceRestartOwnerLifecycleEligible,
+  nativeInPlaceRestartRequested,
+  tryNativeInPlaceRestart,
+} from "../backends/native-project-restart-in-place.ts";
+import {
   nativeRestartSelection,
   preflightNativeRestart,
+  requireNativeRestartAdmission,
+  requireNativeRestartNetwork,
 } from "../backends/native-project-restart-preflight.ts";
 import {
   type NativeProjectRunScope,
@@ -1101,6 +1116,8 @@ const restartOptions = [
   optRecoverFrontend,
   optExpectFinalizationAttempt,
   optExpectFrontendPid,
+  optCommandTimings,
+  optCommandTimingsFile,
 ] as const;
 const psOptions = [
   defineOption({
@@ -1327,7 +1344,14 @@ const restartSpec = defineCommand({
 
 export const restartCommand = withHandler(
   restartSpec,
-  withActivity("restart", handleRestart)
+  withActivity("restart", (input: Parameters<typeof handleRestart>[0]) =>
+    withNativeCommandTimings({
+      command: "restart",
+      timings: input.args.options.timings,
+      timingsFile: input.args.options.timingsFile,
+      run: () => handleRestart(input),
+    })
+  )
 );
 
 const psSpec = defineCommand({
@@ -8545,6 +8569,118 @@ async function restartNativeImageProject({
     }
     reportNativeStartupProgress(event);
   };
+  // Experimental, opt-in (HACK-3478): restart a detached run in place through
+  // its live owner. `undefined` means nothing changed: run the full restart.
+  // `--wait` keeps the full restart: its readiness verifies HTTPS routes and
+  // published ports through the replacement frontend's own lease.
+  if (
+    !recovery &&
+    args.options.wait !== true &&
+    // A forced rebuild would run before a refusal and again in the fallback.
+    !nativeRebuildRequested() &&
+    nativeInPlaceRestartRequested() &&
+    isNativeDetachedOwnerProcess() &&
+    nativeInPlaceRestartLifecycleEligible(cfg.lifecycle)
+  ) {
+    const inPlace = await tryNativeInPlaceRestart({
+      scope: startup.scope,
+      ownerLifecycleEligible: () =>
+        nativeInPlaceRestartOwnerLifecycleEligible({
+          lifecycle: cfg.lifecycle,
+          projectDir: project.projectDir,
+          composeProject,
+        }),
+      // As the full restart's coordinator stops a run: capture its frontend
+      // lifetime, stop it without sleep (deferFinalization), then wait for
+      // that frontend's finalizers.
+      settleRolledBack: async (run) => {
+        const token = await captureNativeProjectFinalization({
+          scope: startup.scope,
+          run,
+        });
+        const code = await handleDown({
+          ctx,
+          deferFinalization: true,
+          invoke: (request) =>
+            invokeNativeRuntime({ ...request, processGroup: "own" }),
+          args: {
+            options: {
+              path: args.options.path,
+              project: args.options.project,
+              branch: args.options.branch,
+              env: undefined,
+              profile: undefined,
+              target: undefined,
+              expectComposeProject: undefined,
+              service: undefined,
+              timeout: undefined,
+              json: false,
+              pruneCaches: false,
+              removeData: false,
+              yes: false,
+              recoverNativeCompose: false,
+              progress: false,
+              timings: false,
+              timingsFile: undefined,
+            },
+            positionals: {},
+            raw: args.raw,
+          },
+        });
+        if (code !== 0) {
+          return false;
+        }
+        await waitNativeProjectFinalization({
+          scope: startup.scope,
+          run,
+          token,
+          timeoutMs: 150_000,
+        });
+        return true;
+      },
+      envName: startup.envName,
+      profiles:
+        nativeProfileOption(args.options.profile) === undefined
+          ? undefined
+          : startup.profiles,
+      start: async ({ run, signal, onDispatch, onApplied, onHandOff }) => {
+        // The full restart's network and runtime admission, before anything
+        // is sent; a refusal falls back and the full restart reports it.
+        const [status, probe] = await Promise.all([
+          invokeNativeRuntime({
+            runtime: native,
+            cwd: startup.scope.projectRoot,
+            args: ["runtime", "status", "--json"],
+            signal,
+          }),
+          invokeNativeRuntime({
+            runtime: native,
+            cwd: startup.scope.projectRoot,
+            args: ["runtime", "probe", "--profile", "development", "--json"],
+            signal,
+          }),
+        ]);
+        requireNativeRestartNetwork(status, startup.allowedHosts);
+        requireNativeRestartAdmission(probe);
+        return await startNativeProject({
+          ...startup,
+          ...nativeRestartSelection({ run }),
+          signal,
+          // The start's own stop handling owns later requests (as a full
+          // restart's start does), so one signal is never delivered twice.
+          onStopSignals: onHandOff,
+          inPlaceRestart: run,
+          onInPlaceDispatch: onDispatch,
+          onInPlaceApplied: onApplied,
+          // The running frontend keeps its own env record for this run.
+          onEnvironmentReady: undefined,
+        });
+      },
+    });
+    if (inPlace !== undefined) {
+      return inPlace;
+    }
+  }
   let verifiedBuildImages:
     | Awaited<ReturnType<typeof preflightNativeRestart>>
     | undefined;

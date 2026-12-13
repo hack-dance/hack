@@ -190,23 +190,18 @@ pub(super) fn command(
         };
         return serde_json::to_value(result).map_err(|_| invalid());
     }
+    if action == "logs" {
+        return serde_json::to_value(graph::current_service_logs(
+            candidate,
+            options.run,
+            options.service,
+            options.tail,
+        )?)
+        .map_err(|_| invalid());
+    }
     let selection = graph::service_selection(candidate, options.run, options.service)?;
     if action == "exec-selection" {
         return serde_json::to_value(selection).map_err(|_| invalid());
-    }
-    if action == "logs" {
-        return serde_json::to_value(graph::service_logs(
-            candidate,
-            &graph::ServiceLogOptions {
-                run: options.run,
-                service: options.service,
-                expected_container: &selection.container,
-                expected_boot: &selection.boot,
-                expected_generation: &selection.generation,
-                tail: options.tail,
-            },
-        )?)
-        .map_err(|_| invalid());
     }
     let exec_options = graph::ServiceExecOptions {
         run: options.run,

@@ -180,6 +180,8 @@ function bindArgs(source: string, target: string): string[] {
   return ["--mount", `type=bind,src=${source},dst=${target},readonly`];
 }
 
+const ROOT_DIGEST = /^[a-f0-9]{64}$/;
+
 function parseProof(opts: {
   readonly stdout: string;
   readonly paths: readonly string[];
@@ -195,7 +197,12 @@ function parseProof(opts: {
   const proven = new Map<string, readonly string[]>();
   for (const [index, path] of opts.paths.entries()) {
     const hits = results[String(index)];
-    if (!Array.isArray(hits)) {
+    const root = roots[String(index)];
+    if (
+      !Array.isArray(hits) ||
+      typeof root !== "string" ||
+      !ROOT_DIGEST.test(root)
+    ) {
       return undefined;
     }
     const names: string[] = [];
@@ -210,7 +217,7 @@ function parseProof(opts: {
     // example /proc/self/root). A mismatched negative proves nothing.
     if (
       names.length > 0 ||
-      roots[String(index)] === createHash("sha256").update(path).digest("hex")
+      root === createHash("sha256").update(path).digest("hex")
     ) {
       proven.set(path, names);
     }

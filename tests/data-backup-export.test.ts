@@ -1876,7 +1876,13 @@ describe("bind sources and alias devices are proven on the daemon", () => {
     expect(fake.leftovers()).toEqual([id]);
   });
 
-  test("an invalid proof index never turns into an empty hit list", async () => {
+  test.each([
+    { results: { "0": ["1"] }, roots: { "0": "a".repeat(64) } },
+    { results: { "0": ["0"] }, roots: {} },
+    { results: { "0": ["0"] }, roots: { "0": 123 } },
+    { results: { "0": ["0"] }, roots: { "0": "g".repeat(64) } },
+    { results: { "0": ["0"] }, roots: { "0": "a".repeat(63) } },
+  ])("an invalid proof index or root makes the whole answer unknown (%j)", async (proof) => {
     const fake = engine({ only: "db" });
     fake.runningContainer("unrelated", [
       { Type: "bind", Source: "/srv/app", Destination: "/app" },
@@ -1887,10 +1893,9 @@ describe("bind sources and alias devices are proven on the daemon", () => {
       capture: async (argv, opts) => {
         const result = await real.capture(argv, opts);
         if (argv[1] === "start" && result.stdout.includes('"results"')) {
-          const { roots } = JSON.parse(result.stdout);
           return {
             ...result,
-            stdout: JSON.stringify({ results: { "0": ["1"] }, roots }),
+            stdout: JSON.stringify(proof),
           };
         }
         return result;

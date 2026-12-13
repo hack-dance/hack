@@ -382,7 +382,12 @@ export const dataExportScenario: Scenario = {
         carrier: scratch,
         holder,
       });
-      await unrelatedBindPublishes({ ctx, fixture, holder: aliasWriter });
+      await unrelatedBindExport({
+        ctx,
+        fixture,
+        holder: aliasWriter,
+        carrier: scratch,
+      });
 
       // A short-lived writer that starts and exits while a copy helper runs:
       // no `docker ps` check can see it, the live event subscription does.
@@ -933,6 +938,30 @@ async function aliasWriterRefuses(opts: {
   });
 }
 
+async function testMountpoint(
+  ctx: ScenarioContext,
+  name: string
+): Promise<string> {
+  const result = await docker(ctx, [
+    "volume",
+    "inspect",
+    "--format",
+    "{{.Mountpoint}}",
+    name,
+  ]);
+  expectExit({
+    result,
+    codes: [0],
+    message: "read the test volume mountpoint",
+  });
+  const path = result.stdout.trim();
+  expect({
+    that: path.startsWith("/") && path !== "/",
+    message: "expected a named volume directory",
+  });
+  return path;
+}
+
 /** The link and both of its targets live on the daemon, even on a Mac. */
 async function retargetedBindRefuses(opts: {
   readonly ctx: ScenarioContext;
@@ -942,27 +971,8 @@ async function retargetedBindRefuses(opts: {
   readonly holder: string;
 }): Promise<void> {
   const { ctx, volume, carrier, holder } = opts;
-  const mountpoint = async (name: string) => {
-    const result = await docker(ctx, [
-      "volume",
-      "inspect",
-      "--format",
-      "{{.Mountpoint}}",
-      name,
-    ]);
-    expectExit({
-      result,
-      codes: [0],
-      message: "read the test volume mountpoint",
-    });
-    const path = result.stdout.trim();
-    expect({
-      that: path.startsWith("/") && path !== "/",
-      message: "expected a named volume directory",
-    });
-    return path;
-  };
-  const link = `${await mountpoint(carrier)}/proof-link`;
+  const source = await testMountpoint(ctx, carrier);
+  const link = `${source}/proof-link`;
   const pointAt = async (target: string) => {
     expectExit({
       result: await docker(ctx, [
@@ -984,7 +994,7 @@ async function retargetedBindRefuses(opts: {
       message: "point the test symlink at the selected directory",
     });
   };
-  await pointAt(await mountpoint(volume));
+  await pointAt(await testMountpoint(ctx, volume));
   const started = await docker(ctx, [
     "run",
     "--detach",
@@ -1004,7 +1014,7 @@ async function retargetedBindRefuses(opts: {
     codes: [0],
     message: "start a writer through the link",
   });
-  await pointAt(`${await mountpoint(carrier)}/empty`);
+  await pointAt(`${source}/empty`);
   const id = started.stdout.trim();
   expectExit({
     result: await docker(ctx, [
@@ -1066,33 +1076,54 @@ async function retargetedBindRefuses(opts: {
 }
 
 /**
- * A running container that binds a directory separate from every copied
- * volume: text cannot settle it, so the daemon-side proof runs, finds it
- * separate, and the export publishes.
+ * Use our own unrelated directory on the daemon, independent of the
+ * client's temp filesystem and any desktop file sharing. Some daemons
+ * still keep volumes on a separate mount. Check the live holder first
+ * so a refusal can never mask a failed export on an ordinary mount.
  */
-async function unrelatedBindPublishes(opts: {
+async function unrelatedBindExport(opts: {
   readonly ctx: ScenarioContext;
   readonly fixture: MonorepoFixture;
   readonly holder: string;
+  readonly carrier: string;
 }): Promise<void> {
   const { ctx } = opts;
+  const source = await testMountpoint(ctx, opts.carrier);
+  const started = await docker(ctx, [
+    "run",
+    "--detach",
+    "--network",
+    "none",
+    "--name",
+    opts.holder,
+    "--mount",
+    `type=bind,src=${source},dst=/src,readonly`,
+    "--entrypoint",
+    "sleep",
+    HELPER,
+    "300",
+  ]);
   expectExit({
-    result: await docker(ctx, [
-      "run",
-      "--detach",
-      "--network",
-      "none",
-      "--name",
-      opts.holder,
-      "--mount",
-      `type=bind,src=${opts.fixture.hackDir},dst=/src,readonly`,
-      "--entrypoint",
-      "sleep",
-      HELPER,
-      "300",
-    ]),
+    result: started,
     codes: [0],
     message: "a container with an unrelated bind should start",
+  });
+  const observed = await docker(ctx, [
+    "exec",
+    opts.holder,
+    "awk",
+    '$5 == "/src" { print $4 }',
+    "/proc/self/mountinfo",
+  ]);
+  expectExit({
+    result: observed,
+    codes: [0],
+    message: "inspect the holder's own bind root",
+  });
+  const root = observed.stdout.trim();
+  expect({
+    that: root.startsWith("/") && !root.includes("\n"),
+    message: "expected one live bind root",
   });
   const exported = await ctx.cli({
     args: [
@@ -1106,12 +1137,32 @@ async function unrelatedBindPublishes(opts: {
     timeoutMs: TIMEOUT_MS,
   });
   const payload = extractJsonObject<ExportPayload>({ text: exported.stdout });
-  expect({
-    that:
-      exported.exitCode === 0 && payload?.data?.manifest?.volumes?.length === 1,
-    message: "an unrelated bind should be proven separate and publish",
-    result: exported,
-  });
+  const canonical = root.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+    String.fromCharCode(Number.parseInt(octal, 8))
+  );
+  if (canonical === source) {
+    expect({
+      that:
+        exported.exitCode === 0 &&
+        payload?.data?.manifest?.volumes?.length === 1,
+      message: "an unrelated bind should be proven separate and publish",
+      result: exported,
+    });
+  } else {
+    const detail = payload?.error?.detail;
+    expect({
+      that:
+        exported.exitCode === 1 &&
+        payload?.error?.code === "E_PROJECT_RUNNING" &&
+        isRecord(detail) &&
+        detail.reason === "unchecked_volume_backing" &&
+        Array.isArray(detail.unchecked) &&
+        detail.unchecked.length === 1 &&
+        detail.unchecked[0] === started.stdout.trim().slice(0, 12),
+      message: "a remapped root must refuse an unproven export",
+      result: exported,
+    });
+  }
   expectExit({
     result: await docker(ctx, ["rm", "--force", opts.holder]),
     codes: [0],

@@ -561,7 +561,8 @@ fn inspect(
     owner.created = true;
     owner.phase = "verifying".into();
     owner.save(verifier)?;
-    SelectedLifecycleBackend::resolve(verifier, &owner)?.start(permit)?;
+    let agent = super::boot_agent::verify(verifier, &owner)?;
+    SelectedLifecycleBackend::resolve(verifier, &owner)?.start(permit, agent)?;
     let observed = recorded_process(verifier, &owner)?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     identity::verify(

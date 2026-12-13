@@ -136,7 +136,27 @@ pub fn stage_minimal_rootfs(
     out_dir: &Path,
     owner_token: Option<&str>,
 ) -> Result<StageRootfsReport, VmmError> {
-    let meta = fs::metadata(agent_path).map_err(|source| VmmError::Io {
+    stage_verified_rootfs(agent_path, out_dir, owner_token, None)
+}
+
+/// Verify and stage the very same bytes. Never reopen a verified path or
+/// publish a partial init when the agent changed after runtime admission.
+pub(crate) fn stage_verified_rootfs(
+    agent_path: &Path,
+    out_dir: &Path,
+    owner_token: Option<&str>,
+    pin: Option<&str>,
+) -> Result<StageRootfsReport, VmmError> {
+    let mut open = OpenOptions::new();
+    open.read(true).custom_flags(libc::O_NONBLOCK);
+    if pin.is_some() {
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open.open(agent_path).map_err(|source| VmmError::Io {
+        context: "opening agent binary for rootfs staging",
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| VmmError::Io {
         context: "stat agent binary for rootfs staging",
         source,
     })?;
@@ -156,6 +176,32 @@ pub fn stage_minimal_rootfs(
         ));
     }
 
+    let mut src: Box<dyn Read> = if let Some(pin) = pin {
+        use std::os::unix::fs::MetadataExt;
+        if !agent_path.is_absolute()
+            || meta.nlink() != 1
+            || meta.mode() & 0o7777 != 0o755
+            || meta.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(VmmError::invalid_input("agent", "unsafe boot agent"));
+        }
+        let mut bytes = Vec::with_capacity(agent_len as usize);
+        file.take(agent_len + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|source| VmmError::Io {
+                context: "reading boot agent",
+                source,
+            })?;
+        if bytes.len() as u64 != agent_len || crate::initramfs::sha256_hex(&bytes) != pin {
+            return Err(VmmError::invalid_input(
+                "agent",
+                "boot agent digest mismatch",
+            ));
+        }
+        Box::new(io::Cursor::new(bytes))
+    } else {
+        Box::new(file)
+    };
     if let Some(token) = owner_token
         && (token.trim().is_empty() || token.len() > 256 || token.contains('\0'))
     {
@@ -187,10 +233,6 @@ pub fn stage_minimal_rootfs(
         created_dirs.push(format!("/{dir}"));
     }
 
-    let mut src = File::open(agent_path).map_err(|source| VmmError::Io {
-        context: "opening agent binary for rootfs staging",
-        source,
-    })?;
     let mut magic = [0u8; 4];
     let magic_read = src.read(&mut magic).map_err(|source| VmmError::Io {
         context: "reading agent binary header",

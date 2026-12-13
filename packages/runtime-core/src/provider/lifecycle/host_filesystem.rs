@@ -7,8 +7,8 @@
 #[cfg(all(test, target_os = "macos"))]
 use super::binary;
 use super::{
-    Owner, any_provider_executable_running, identity, lock_absent_disks, provider_binary_for_owner,
-    root, state,
+    Owner, any_provider_executable_running, identity, lock_absent_disks,
+    provider_binary_for_offline_recovery, root, state,
 };
 use crate::{Candidate, CandidateError};
 use serde::Serialize;
@@ -107,7 +107,7 @@ fn dead_provider(candidate: &Candidate, owner: &Owner, boot: u64) -> Result<(), 
     identity::verify(
         process,
         process,
-        &provider_binary_for_owner(candidate, owner),
+        &provider_binary_for_offline_recovery(candidate, owner),
         unsafe { libc::geteuid() },
     )?;
     if !owner.created

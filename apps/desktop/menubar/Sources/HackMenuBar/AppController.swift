@@ -493,7 +493,11 @@ final class AppController {
         guard let cliPath = snapshot.cliPath, let repoRoot = project.repoRoot else { return }
         errorBanner = nil
         do {
-            let scriptURL = try writeTerminalLogsCommand(cliPath: cliPath, repoRoot: repoRoot)
+            let scriptURL = try writeTerminalLogsCommand(
+                cliPath: cliPath,
+                repoRoot: repoRoot,
+                backend: project.backend
+            )
             onClosePopover?()
             NSWorkspace.shared.open(scriptURL)
         } catch {
@@ -621,25 +625,23 @@ final class AppController {
 
     // MARK: - Terminal handoff script
 
-    private func writeTerminalLogsCommand(cliPath: String, repoRoot: String) throws -> URL {
+    private func writeTerminalLogsCommand(
+        cliPath: String,
+        repoRoot: String,
+        backend: String?
+    ) throws -> URL {
         let fm = FileManager.default
         let cacheRoot = fm.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Caches/dance.hack.menubar", isDirectory: true)
         try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let scriptURL = cacheRoot.appendingPathComponent("logs-\(UUID().uuidString).command")
-        let quotedCli = shellQuote(cliPath)
-        let quotedRepo = shellQuote(repoRoot)
-        let body = """
-        #!/bin/sh
-        rm -f "$0"
-        exec \(quotedCli) logs --path \(quotedRepo)
-        """
+        let body = CliRunner.terminalLogsCommandScript(
+            cliPath: cliPath,
+            repoRoot: repoRoot,
+            backend: backend
+        )
         try body.write(to: scriptURL, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
         return scriptURL
-    }
-
-    private func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

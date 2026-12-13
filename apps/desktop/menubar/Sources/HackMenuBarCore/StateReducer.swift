@@ -406,7 +406,7 @@ public struct MenuSnapshot: Sendable, Equatable {
         }
 
         let isBusy = isProjectBusy || project.state == .stopping
-        let engineUnavailable = runtimeOk == false && project.backend != "native"
+        let engineUnavailable = runtimeOk == false && CliRunner.normalizedRuntimeBackend(project.backend) != "native"
         let hasCheckout = project.repoRoot != nil && project.repoExists
 
         let disabledReason: String?
@@ -578,7 +578,7 @@ public enum StateReducer {
             }
         }
 
-        if row.backend != "native" && runtimeOk == false {
+        if CliRunner.normalizedRuntimeBackend(row.backend) != "native" && runtimeOk == false {
             return .unknown
         }
 
@@ -669,7 +669,7 @@ public enum StateReducer {
             if (row.status == "missing" || !repoExists) && state == .stopped {
                 return nil
             }
-            let canAct = row.repoRoot != nil && repoExists && (payload.runtimeOk != false || row.backend == "native")
+            let canAct = row.repoRoot != nil && repoExists && (payload.runtimeOk != false || CliRunner.normalizedRuntimeBackend(row.backend) == "native")
             return MenuProject(
                 id: id,
                 name: name,

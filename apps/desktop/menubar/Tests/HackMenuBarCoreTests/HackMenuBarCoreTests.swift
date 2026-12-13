@@ -666,7 +666,7 @@ struct UnixHttpClientTests {
     }
 }
 
-@Suite("CliRunner")
+@Suite("CliRunner", .serialized)
 struct CliRunnerTests {
     @Test("Reads stopped daemon JSON even on exit code 1 and filters parent env")
     func daemonStatusAndAllowlistedEnv() throws {
@@ -701,5 +701,257 @@ struct CliRunnerTests {
 
         let version = try runner.cliVersion(timeoutSeconds: 3.0)
         #expect(version == "5.0.0")
+    }
+
+    @Test("Terminal logs script carries known backends, preserves inference for unknown, and quotes unsafe paths")
+    func terminalLogsScriptAndQuoting() {
+        #expect(CliRunner.normalizedRuntimeBackend("compose") == "compose")
+        #expect(CliRunner.normalizedRuntimeBackend("native") == "native")
+        #expect(CliRunner.normalizedRuntimeBackend(" Native \n") == "native")
+        #expect(CliRunner.normalizedRuntimeBackend("COMPOSE") == "compose")
+        #expect(CliRunner.normalizedRuntimeBackend(nil) == nil)
+        #expect(CliRunner.normalizedRuntimeBackend("") == nil)
+        #expect(CliRunner.normalizedRuntimeBackend("   ") == nil)
+        #expect(CliRunner.normalizedRuntimeBackend("unknown") == nil)
+        #expect(CliRunner.normalizedRuntimeBackend("native; rm -rf /") == nil)
+
+        #expect(CliRunner.projectActionEnvironment(backend: "compose") == [
+            "HACK_ORIGIN": "app",
+            "HACK_RUNTIME_BACKEND": "compose",
+        ])
+        #expect(CliRunner.projectActionEnvironment(backend: "native") == [
+            "HACK_ORIGIN": "app",
+            "HACK_RUNTIME_BACKEND": "native",
+        ])
+        #expect(CliRunner.projectActionEnvironment(backend: nil) == ["HACK_ORIGIN": "app"])
+        #expect(CliRunner.projectActionEnvironment(backend: "unknown") == ["HACK_ORIGIN": "app"])
+
+        let composeScript = CliRunner.terminalLogsCommandScript(
+            cliPath: "/usr/local/bin/hack",
+            repoRoot: "/tmp/storefront",
+            backend: "compose"
+        )
+        #expect(composeScript == [
+            "#!/bin/sh",
+            "rm -f \"$0\"",
+            "export HACK_RUNTIME_BACKEND='compose'",
+            "exec '/usr/local/bin/hack' logs --path '/tmp/storefront'",
+            "",
+        ].joined(separator: "\n"))
+
+        let nativeScript = CliRunner.terminalLogsCommandScript(
+            cliPath: "/usr/local/bin/hack",
+            repoRoot: "/tmp/native-app",
+            backend: " Native "
+        )
+        #expect(nativeScript == [
+            "#!/bin/sh",
+            "rm -f \"$0\"",
+            "export HACK_RUNTIME_BACKEND='native'",
+            "exec '/usr/local/bin/hack' logs --path '/tmp/native-app'",
+            "",
+        ].joined(separator: "\n"))
+
+        let unknownBackends: [String?] = [nil, "", "   ", "unknown", "native; rm -rf /"]
+        for unknownBackend in unknownBackends {
+            let inferredScript = CliRunner.terminalLogsCommandScript(
+                cliPath: "/usr/local/bin/hack",
+                repoRoot: "/tmp/inferred-app",
+                backend: unknownBackend
+            )
+            #expect(!inferredScript.contains("HACK_RUNTIME_BACKEND"))
+            #expect(inferredScript == [
+                "#!/bin/sh",
+                "rm -f \"$0\"",
+                "exec '/usr/local/bin/hack' logs --path '/tmp/inferred-app'",
+                "",
+            ].joined(separator: "\n"))
+        }
+
+        let trickyCli = #"/opt/Hack Tools/O'Brien's bin/hack"#
+        let trickyRepo = #"/tmp/My Projects/O'Brien's $HOME $(echo pwn) `uname` "q" \b; rm -rf /"#
+        let quotedScript = CliRunner.terminalLogsCommandScript(
+            cliPath: trickyCli,
+            repoRoot: trickyRepo,
+            backend: "native"
+        )
+        #expect(quotedScript == [
+            "#!/bin/sh",
+            "rm -f \"$0\"",
+            "export HACK_RUNTIME_BACKEND='native'",
+            #"exec '/opt/Hack Tools/O'\''Brien'\''s bin/hack' logs --path '/tmp/My Projects/O'\''Brien'\''s $HOME $(echo pwn) `uname` "q" \b; rm -rf /'"#,
+            "",
+        ].joined(separator: "\n"))
+    }
+
+    @Test("Start, stop, and logs routing agree on known and unknown backends without launching Terminal")
+    func startStopLogsBackendRoutingConsistency() throws {
+        let dir = try makePrivateTempDir(prefix: "hack-mb-route")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let binDir = dir.appendingPathComponent("Hack Tools", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fakeCli = binDir.appendingPathComponent("fake'hack")
+        let fakeCliBody = """
+        #!/bin/sh
+        printf 'origin=%s\\n' "${HACK_ORIGIN-unset}"
+        printf 'backend=%s\\n' "${HACK_RUNTIME_BACKEND-unset}"
+        for arg in "$@"; do
+          printf 'arg=%s\\n' "$arg"
+        done
+        """
+        try makeExecutable(at: fakeCli, body: fakeCliBody)
+
+        let trickyRepo = dir.path + #"/My Projects/O'Brien's $HOME $(echo pwn) `uname` "q" \b; echo injected"#
+
+        func runLogsScript(backend: String?, inheritedBackend: String?) throws -> [String] {
+            let scriptURL = dir.appendingPathComponent("logs-\(UUID().uuidString).command")
+            let body = CliRunner.terminalLogsCommandScript(
+                cliPath: fakeCli.path,
+                repoRoot: trickyRepo,
+                backend: backend
+            )
+            try body.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = [scriptURL.path]
+            var env = ProcessInfo.processInfo.environment
+            env.removeValue(forKey: "HACK_ORIGIN")
+            if let inheritedBackend {
+                env["HACK_RUNTIME_BACKEND"] = inheritedBackend
+            } else {
+                env.removeValue(forKey: "HACK_RUNTIME_BACKEND")
+            }
+            process.environment = env
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+            #expect(!FileManager.default.fileExists(atPath: scriptURL.path))
+
+            let stderr = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            #expect(stderr.isEmpty)
+            let stdout = String(data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return stdout.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n")
+        }
+
+        // Known backends override any opposite inherited HACK_RUNTIME_BACKEND and preserve exact paths.
+        #expect(try runLogsScript(backend: "compose", inheritedBackend: "native") == [
+            "origin=unset",
+            "backend=compose",
+            "arg=logs",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+        #expect(try runLogsScript(backend: "native", inheritedBackend: "compose") == [
+            "origin=unset",
+            "backend=native",
+            "arg=logs",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+        // Unknown backend adds no override so `hack logs` preserves normal CLI inference
+        // (leaving it unset when uninherited and preserving any explicit shell env).
+        #expect(try runLogsScript(backend: nil, inheritedBackend: nil) == [
+            "origin=unset",
+            "backend=unset",
+            "arg=logs",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+        #expect(try runLogsScript(backend: nil, inheritedBackend: "native") == [
+            "origin=unset",
+            "backend=native",
+            "arg=logs",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+        #expect(try runLogsScript(backend: "unknown", inheritedBackend: nil) == [
+            "origin=unset",
+            "backend=unset",
+            "arg=logs",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+
+        // Start and stop follow the exact same backend routing rules.
+        let previousBackend = ProcessInfo.processInfo.environment["HACK_RUNTIME_BACKEND"]
+        unsetenv("HACK_RUNTIME_BACKEND")
+        defer {
+            if let previousBackend {
+                setenv("HACK_RUNTIME_BACKEND", previousBackend, 1)
+            } else {
+                unsetenv("HACK_RUNTIME_BACKEND")
+            }
+        }
+
+        let runner = CliRunner(cliPath: fakeCli.path)
+
+        let startCompose = try runner.startProject(repoRoot: trickyRepo, backend: "compose", timeoutSeconds: 3.0)
+        #expect(startCompose.exitCode == 0)
+        #expect(startCompose.stdoutText.components(separatedBy: "\n") == [
+            "origin=app",
+            "backend=compose",
+            "arg=up",
+            "arg=-d",
+            "arg=--json",
+            "arg=--no-interactive",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+
+        let stopNative = try runner.stopProject(repoRoot: trickyRepo, backend: "native", timeoutSeconds: 3.0)
+        #expect(stopNative.exitCode == 0)
+        #expect(stopNative.stdoutText.components(separatedBy: "\n") == [
+            "origin=app",
+            "backend=native",
+            "arg=down",
+            "arg=--json",
+            "arg=--no-interactive",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+
+        let startUnknown = try runner.startProject(repoRoot: trickyRepo, backend: nil, timeoutSeconds: 3.0)
+        #expect(startUnknown.exitCode == 0)
+        #expect(startUnknown.stdoutText.components(separatedBy: "\n") == [
+            "origin=app",
+            "backend=unset",
+            "arg=up",
+            "arg=-d",
+            "arg=--json",
+            "arg=--no-interactive",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+
+        let stopUnknown = try runner.stopProject(repoRoot: trickyRepo, backend: "unknown", timeoutSeconds: 3.0)
+        #expect(stopUnknown.exitCode == 0)
+        #expect(stopUnknown.stdoutText.components(separatedBy: "\n") == [
+            "origin=app",
+            "backend=unset",
+            "arg=down",
+            "arg=--json",
+            "arg=--no-interactive",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+
+        // Known backend overrides an opposite inherited HACK_RUNTIME_BACKEND for start/stop too.
+        setenv("HACK_RUNTIME_BACKEND", "compose", 1)
+        let startNativeOverride = try runner.startProject(repoRoot: trickyRepo, backend: "native", timeoutSeconds: 3.0)
+        #expect(startNativeOverride.exitCode == 0)
+        #expect(Array(startNativeOverride.stdoutText.components(separatedBy: "\n").prefix(2)) == [
+            "origin=app",
+            "backend=native",
+        ])
     }
 }

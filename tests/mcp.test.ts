@@ -212,6 +212,7 @@ type ContractFixtureOptions = {
   readonly extraProjects?: readonly RegistryEntryFixture[];
   /** Session cwd relative to the fixture root (default: the demo repo). */
   readonly cwdName?: string;
+  readonly inputs?: "native" | "conflict" | "unreadable";
 };
 
 type StubInvocation = {
@@ -230,11 +231,18 @@ async function startContractFixture(
   const registryDir = join(root, "registry");
   await mkdir(projectDir, { recursive: true });
   await mkdir(registryDir);
-  await writeFile(join(projectDir, "docker-compose.yml"), "services: {}\n");
-  await writeFile(
-    join(projectDir, "hack.config.json"),
-    JSON.stringify({ name: "demo" })
-  );
+  if (opts.inputs !== "native") {
+    await writeFile(join(projectDir, "docker-compose.yml"), "services: {}\n");
+  }
+  const config = {
+    name: "demo",
+    ...(opts.inputs ? { schema_version: 1 } : {}),
+  };
+  await writeFile(join(projectDir, "hack.config.json"), JSON.stringify(config));
+  if (opts.inputs === "unreadable") {
+    // ENOTDIR is deterministic even for a privileged test user.
+    await writeFile(join(project, ".dev"), "not a directory");
+  }
   await writeFile(
     join(registryDir, "projects.json"),
     JSON.stringify({
@@ -367,6 +375,99 @@ test("hack's own parser never reads run child flags as hack options", () => {
     "--branch",
     "other",
   ]);
+});
+
+test("registered native-format selectors reach the CLI without changing the selected root", async () => {
+  const fixture = await startContractFixture({
+    inputs: "native",
+    cwdName: "elsewhere",
+  });
+  const project = join(fixture.root, "repo");
+  for (const selection of [
+    { projectName: "demo" },
+    { path: project },
+    { repoRoot: "../repo" },
+  ]) {
+    const result = await fixture.client.callTool({
+      name: "hack.project.status",
+      arguments: selection,
+    });
+    expect(result.structuredContent).toMatchObject({ ok: true });
+  }
+  const doctor = await fixture.client.callTool({
+    name: "hack.project.doctor",
+    arguments: { projectName: "demo" },
+  });
+  expect(doctor.structuredContent).toMatchObject({ ok: true });
+  const calls = await readStubInvocations(fixture.argvLog);
+  expect(calls.map((call) => call.args)).toEqual([
+    ["ps", "--project=demo", "--json"],
+    ["ps", `--path=${project}`, "--json"],
+    ["ps", `--path=${project}`, "--json"],
+    ["doctor", `--path=${project}`, "--json"],
+  ]);
+});
+
+test("an unregistered native-format working folder supports status, startup and both log tools", async () => {
+  const fixture = await startContractFixture({ cwdName: "unregistered" });
+  const dir = join(fixture.root, "unregistered", ".hack");
+  await mkdir(dir);
+  await writeFile(
+    join(dir, "hack.config.json"),
+    JSON.stringify({ schema_version: 1, name: "example" })
+  );
+  for (const tool of ["status", "up", "logs.snapshot", "logs.tail"]) {
+    const result = await fixture.client.callTool({
+      name: `hack.project.${tool}`,
+      arguments: {},
+    });
+    expect(result.structuredContent).toMatchObject({ ok: true });
+  }
+  for (const selection of [
+    { path: "." },
+    { repoRoot: "." },
+    { projectName: "example" },
+  ]) {
+    const denied = await fixture.client.callTool({
+      name: "hack.project.up",
+      arguments: selection,
+    });
+    expect(denied.structuredContent).toMatchObject({
+      ok: false,
+      spawned: false,
+      error: {
+        reason:
+          "projectName" in selection
+            ? "project_not_found"
+            : "path_not_registered",
+      },
+    });
+  }
+  const calls = await readStubInvocations(fixture.argvLog);
+  expect(calls.map((call) => call.args)).toEqual([
+    ["ps", "--json"],
+    ["up", "--detach"],
+    ["logs", "--json", "--no-follow"],
+    ["logs", "--json", "--follow"],
+  ]);
+});
+
+test("a stale nested name cannot select its native-format parent", async () => {
+  const fixture = await startContractFixture({
+    inputs: "native",
+    extraProjects: [{ id: "child", name: "child", repoRoot: "repo/child" }],
+  });
+  await mkdir(join(fixture.root, "repo", "child"));
+  const result = await fixture.client.callTool({
+    name: "hack.project.up",
+    arguments: { projectName: "child" },
+  });
+  expect(result.structuredContent).toMatchObject({
+    ok: false,
+    spawned: false,
+    error: { reason: "project_not_found" },
+  });
+  expect(await readStubInvocations(fixture.argvLog)).toEqual([]);
 });
 
 test("spawning tools force a non-interactive child and echo effective limits", async () => {
@@ -615,6 +716,24 @@ const canaryRefusals: readonly CanaryRefusal[] = [
     reason: "project_not_found",
     name: "hack.project.status",
     arguments: { projectName: CANARY },
+  },
+  {
+    reason: "project_input_conflict",
+    name: "hack.project.up",
+    arguments: {},
+    fixture: { inputs: "conflict" },
+  },
+  {
+    reason: "project_input_conflict",
+    name: "hack.project.status",
+    arguments: { projectName: "demo" },
+    fixture: { inputs: "conflict" },
+  },
+  {
+    reason: "project_inspection_failed",
+    name: "hack.project.status",
+    arguments: {},
+    fixture: { inputs: "unreadable" },
   },
   {
     reason: "ambiguous_project",

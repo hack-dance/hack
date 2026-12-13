@@ -33,8 +33,10 @@ import { isRecord } from "../lib/guards.ts";
 import { resolveHackInvocation } from "../lib/hack-cli.ts";
 import { HACK_VERSION } from "../lib/hack-version.ts";
 import { holdProcessUntil } from "../lib/process-exit.ts";
-import { findProjectContext } from "../lib/project.ts";
-import { ProjectInputSelectionError } from "../lib/project-input-selection.ts";
+import {
+  discoverProjectInputs,
+  inspectProjectInputsAtRoot,
+} from "../lib/project-input-selection.ts";
 import {
   AmbiguousProjectNameError,
   normalizeProjectName,
@@ -43,7 +45,6 @@ import {
   AmbiguousProjectIdError,
   type RegisteredProject,
   readProjectsRegistry,
-  resolveRegisteredProjectByName,
   selectRegisteredProjectByName,
 } from "../lib/projects-registry.ts";
 import {
@@ -160,7 +161,18 @@ export const MCP_REFUSALS = Object.freeze({
   },
   project_not_found: {
     code: "E_PROJECT_NOT_FOUND",
-    message: "Unknown project. Run 'hack init' or 'hack projects' first.",
+    message:
+      "Unknown project. Check hack.projects.list. For an unregistered project, start the server in its directory and omit projectName, repoRoot and path.",
+  },
+  project_input_conflict: {
+    code: "E_USAGE",
+    message:
+      "Conflicting Hack project files. Reconcile the project inputs before retrying. Run 'hack config validate' to check the native file.",
+  },
+  project_inspection_failed: {
+    code: "E_PROJECT_NOT_FOUND",
+    message:
+      "Cannot select the project. Check access to the project files and registry, and check for an interrupted adoption before retrying.",
   },
   path_not_found: {
     code: "E_PROJECT_NOT_FOUND",
@@ -648,7 +660,7 @@ function registerTools(opts: {
   register({
     name: "hack.project.status",
     title: "Project status",
-    description: "Get docker compose status for a project.",
+    description: "Get service status for a project.",
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
     inputSchema: {
       ...projectSelectorInput,
@@ -1270,7 +1282,7 @@ function registerTools(opts: {
         selection: toProjectSelection(input),
         cwd: opts.context.cwd,
         registryPath: opts.context.registryPath,
-      });
+      }).catch(projectSelectionRefusal);
       if (!resolved.ok) {
         return buildToolError(resolved);
       }
@@ -2265,28 +2277,15 @@ function toProjectSelection(input: ProjectSelection): ProjectSelection {
   };
 }
 
-/**
- * Whether the CLI, started in `cwd` with no project argument, selects a
- * project there. A native-format project counts: its commands resolve it from
- * the working folder, and the CLI gives the answer for each of them, so the
- * server must not refuse it first. `path`, `repoRoot` and `projectName` still
- * need a registered project, which a native-format project is not (HACK-3050).
- */
-async function projectAtWorkingFolder(cwd: string): Promise<boolean> {
-  try {
-    return (await findProjectContext(cwd)) !== null;
-  } catch (error) {
-    if (
-      error instanceof ProjectInputSelectionError &&
-      error.code === "E_NATIVE_PROJECT_UNSUPPORTED"
-    ) {
-      return true;
-    }
-    throw error;
+/** Only selection runs behind this boundary. A child failure must never claim spawned: false. */
+function projectSelectionRefusal(error: unknown) {
+  if (error instanceof HackCliError) {
+    return { ok: false, reason: "project_inspection_failed" } as const;
   }
+  throw error;
 }
 
-async function resolveProjectArgs(opts: {
+type ProjectArgsOptions = {
   readonly registryPath: string;
   readonly selection: ProjectSelection;
   readonly cwd: string;
@@ -2296,7 +2295,17 @@ async function resolveProjectArgs(opts: {
    * (doctor) that accept `--path` but not `--project`.
    */
   readonly selectByPath?: boolean;
-}): Promise<ProjectArgsResolution> {
+};
+
+function resolveProjectArgs(
+  opts: ProjectArgsOptions
+): Promise<ProjectArgsResolution> {
+  return selectProjectArgs(opts).catch(projectSelectionRefusal);
+}
+
+async function selectProjectArgs(
+  opts: ProjectArgsOptions
+): Promise<ProjectArgsResolution> {
   const selection = opts.selection;
   const picked = [
     selection.projectName,
@@ -2333,7 +2342,13 @@ async function resolveProjectArgs(opts: {
     return { ok: true, args: [`--path=${absPath}`] };
   }
 
-  if (await projectAtWorkingFolder(opts.cwd)) {
+  // The CLI owns backend selection. Both input formats work without a
+  // registration at the session cwd. A conflict must never select a parent.
+  const selected = await discoverProjectInputs({ startDir: opts.cwd });
+  if (selected?.kind === "conflict") {
+    return { ok: false, reason: "project_input_conflict" };
+  }
+  if (selected) {
     return { ok: true, args: [] };
   }
 
@@ -2360,18 +2375,35 @@ async function resolveProjectNameArgs(opts: {
     return { ok: false, reason: "invalid_project_name" };
   }
   try {
-    const project = await resolveRegisteredProjectByName({
-      name,
+    const registry = await readProjectsRegistry({
       registryPath: opts.registryPath,
     });
+    const project = selectRegisteredProjectByName({
+      projects: registry.projects,
+      name,
+    });
     if (!project) {
+      return { ok: false, reason: "project_not_found" };
+    }
+    // Resolve the registered root exactly as the CLI does. Discovery here
+    // could run a stale child's command against its parent instead.
+    const inputs = await inspectProjectInputsAtRoot({
+      projectRoot: project.repoRoot,
+    });
+    if (inputs.kind === "conflict") {
+      return { ok: false, reason: "project_input_conflict" };
+    }
+    if (
+      inputs.kind !== "native" &&
+      !inputs.composeDirectories.includes(project.projectDirName)
+    ) {
       return { ok: false, reason: "project_not_found" };
     }
     return {
       ok: true,
       args: [
         opts.selectByPath
-          ? `--path=${project.projectRoot}`
+          ? `--path=${inputs.projectRoot}`
           : `--project=${name}`,
       ],
     };

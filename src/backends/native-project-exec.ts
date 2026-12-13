@@ -421,10 +421,11 @@ async function nativeProjectExecAttempt(opts: {
     stderr = decode(value.stderr_base64);
   if (verifiedNoopProof && value.post_verified === true) {
     // Only on dependency-free runs (where the owner proved `dependency_refresh_noop`
-    // before exec) can `service_exec_inner`'s lease-held container `StartedAt` +
-    // provider verification replace the post-exec `nativeProjectPs` check; runs
-    // with admitted host dependencies retain the post-exec owner check. Still
-    // confirm the local project run mapping did not switch.
+    // before exec) AND when `service_exec_inner` confirmed unchanged container
+    // `StartedAt`, provider pin, and healthy post-exec foreground owner status
+    // (including publisher liveness via `Publishers::observe_readonly`) can we
+    // skip the extra post-exec `nativeProjectPs` RPC. Still confirm the local
+    // project run mapping did not switch.
     if (
       JSON.stringify(await loadNativeProjectRun(opts.scope)) !==
       JSON.stringify(refreshed.mapping)

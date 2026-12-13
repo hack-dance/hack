@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +18,7 @@ import {
   INSTRUCTION_SECTIONS,
   type InstructionSurface,
 } from "../src/agents/instruction-source.ts";
+import { HACK_AGENT_INTEGRATION_CONTENT_REVISION } from "../src/agents/integration-revision.ts";
 import { renderAgentPrimer } from "../src/agents/primer.ts";
 import type { NativeAuthoredProjectStatus } from "../src/backends/native-authored-project-observe.ts";
 import type { NativeProjectPsResult } from "../src/backends/native-project-observe.ts";
@@ -209,6 +211,17 @@ test("optional plugin uses current guidance without updating contributor or hist
   ).text();
   expect(content).toContain("explicit opt-ins");
   expect(content).not.toContain("Integration freshness");
+});
+
+test("the guidance revision covers every canonical instruction section", () => {
+  const revision = createHash("sha256")
+    .update(JSON.stringify(INSTRUCTION_SECTIONS))
+    .digest("hex")
+    .slice(0, 12);
+  expect(
+    HACK_AGENT_INTEGRATION_CONTENT_REVISION,
+    `Set HACK_AGENT_INTEGRATION_CONTENT_REVISION in src/agents/integration-revision.ts to "${revision}", run bun run generate:agent-plugins and rerun bun test tests/agent-instruction-source.test.ts`
+  ).toBe(revision);
 });
 
 test("rendered guidance has no runtime freshness marker requirement", () => {

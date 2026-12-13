@@ -34,6 +34,7 @@ use super::{
     state::{self, Owner, io},
 };
 use crate::{Candidate, CandidateError, reject_aliased_state};
+pub(super) use memory_return::reclaim_after_cold_phase_if_idle;
 pub use memory_return::{
     StartHold, cancel_for_start as cancel_memory_return_for_start, run_memory_return_worker,
 };
@@ -670,6 +671,7 @@ pub(super) struct OwnedGuest<'a> {
     lease_root: (u64, u64),
     allocation_allowed: bool,
     had_live_runs_at_connect: bool,
+    had_zero_live_runs_at_connect: bool,
     guard: Option<operating_guard::OperatingGuard>,
 }
 
@@ -698,6 +700,7 @@ impl<'a> OwnedGuest<'a> {
             lease_root: (directory.dev(), directory.ino()),
             allocation_allowed: false,
             had_live_runs_at_connect: false,
+            had_zero_live_runs_at_connect: false,
             guard: None,
         })
     }
@@ -869,6 +872,10 @@ impl<'a> OwnedGuest<'a> {
         let had_live_runs_at_connect = !enforce_budget
             && pool_users::live_graph_runs(&candidate.state_root)
                 .is_some_and(|runs| !runs.is_empty());
+        let had_zero_live_runs_at_connect = enforce_budget
+            && memory_return::post_start_reclaim_enabled()
+            && pool_users::live_graph_runs(&candidate.state_root)
+                .is_some_and(|runs| runs.is_empty());
         Ok(Self {
             candidate,
             owner: current,
@@ -876,6 +883,7 @@ impl<'a> OwnedGuest<'a> {
             lease_root: (lease_root.dev(), lease_root.ino()),
             allocation_allowed: enforce_budget,
             had_live_runs_at_connect,
+            had_zero_live_runs_at_connect,
             guard,
         })
     }
@@ -1039,24 +1047,38 @@ impl<'a> OwnedGuest<'a> {
 
 impl Drop for OwnedGuest<'_> {
     fn drop(&mut self) {
-        if !self.had_live_runs_at_connect || std::thread::panicking() {
+        if std::thread::panicking() {
             return;
         }
         #[cfg(all(test, target_os = "macos"))]
         if self.owner.process.is_none() || super::engine::fixture::active(self.candidate) {
             return;
         }
-        let now_idle = pool_users::require_idle(&self.candidate.state_root).is_ok()
-            && super::image_build::require_no_active_build(self.candidate).is_ok();
-        if !now_idle || self.verify().is_err() {
-            return;
+        if self.had_live_runs_at_connect {
+            let now_idle = pool_users::require_idle(&self.candidate.state_root).is_ok()
+                && super::image_build::require_no_active_build(self.candidate).is_ok();
+            if !now_idle || self.verify().is_err() {
+                return;
+            }
+            memory_return::schedule_if_idle(
+                self.candidate,
+                self.had_live_runs_at_connect,
+                now_idle,
+                &self.owner,
+            );
+        } else if self.allocation_allowed
+            && self.had_zero_live_runs_at_connect
+            && super::image_build::require_no_active_build(self.candidate).is_ok()
+            && self.verify().is_ok()
+        {
+            let sole_ready = pool_users::sole_ready_run(&self.candidate.state_root);
+            memory_return::schedule_if_sole_ready_experiment(
+                self.candidate,
+                self.had_zero_live_runs_at_connect,
+                sole_ready.as_deref(),
+                &self.owner,
+            );
         }
-        memory_return::schedule_if_idle(
-            self.candidate,
-            self.had_live_runs_at_connect,
-            now_idle,
-            &self.owner,
-        );
     }
 }
 /// The host's Rosetta 2 Linux runtime, which SmolVM shares into the guest for x86_64

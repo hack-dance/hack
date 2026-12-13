@@ -30,6 +30,7 @@ import {
 import {
   legacyRoutingStorageDocument,
   mapLegacyComposeRouting,
+  previewCheckoutRouting,
 } from "./native-config-import-routing.ts";
 import { mapLegacySettings } from "./native-config-import-settings.ts";
 import {
@@ -116,7 +117,8 @@ type MappingContext = {
   readonly refuse: (
     document: ImportDocument,
     pointer: string,
-    code: string
+    code: string,
+    descendants?: boolean
   ) => void;
 };
 
@@ -140,10 +142,14 @@ function mappingFields(
         }
       }
     },
-    refuse(document, pointer, code) {
+    refuse(document, pointer, code, descendants = false) {
       let found = false;
       for (const [index, item] of fields.entries()) {
-        if (item.document === document && item.pointer === pointer) {
+        if (
+          item.document === document &&
+          (item.pointer === pointer ||
+            (descendants && item.pointer.startsWith(`${pointer}/`)))
+        ) {
           fields[index] = { ...item, status: "refused", code };
           found = true;
         }
@@ -283,7 +289,10 @@ function mapLegacyNativeInput(opts: {
         true
       );
     }
-  } else {
+  } else if (
+    opts.purpose !== "preview" ||
+    !mapCheckoutRoute(context, compose.value)
+  ) {
     mapOwnedNetwork({
       project: name,
       compose: compose.value,
@@ -353,6 +362,63 @@ function mapLegacyNativeInput(opts: {
     retainedFilePolicies.set(candidate, policies);
   }
   return nativeImportResult({ fields, candidate });
+}
+
+/** Map declarations only. The original containers, networks and files are untouched. */
+function mapCheckoutRoute(
+  ctx: MappingContext,
+  compose: Record<string, unknown>
+): boolean {
+  const checkout = previewCheckoutRouting({ config: ctx.config, compose });
+  if (!(checkout && isRecord(ctx.candidate.services))) {
+    return false;
+  }
+  const service = ctx.candidate.services[checkout.name];
+  if (!isRecord(service) || Object.hasOwn(service, "mounts")) {
+    return false;
+  }
+  const base = `/services/${checkout.name}`;
+  // The literal .. source is the parent of the .hack directory containing
+  // both inputs. It cannot be a missing child that Compose would create.
+  service.mounts = [{ source: ".", target: "/app", access: "read-write" }];
+  ctx.mark(
+    "compose",
+    `${base}/volumes`,
+    `${base}/mounts`,
+    "compose_checkout_bind",
+    true
+  );
+  Object.assign(ctx.candidate, checkout.candidate);
+  if (checkout.httpProbe) {
+    ctx.refuse(
+      "compose",
+      `${base}/healthcheck`,
+      "http_probe_contract_unsupported",
+      true
+    );
+  }
+  // The Compose renderer derives hack-dev and the default attachment from
+  // the route. A private bridge is a separate policy the route cannot carry.
+  for (const pointer of checkout.pointers) {
+    const network = pointer.target.startsWith("/existing_ingress");
+    if (network && checkout.isolated) {
+      ctx.refuse(
+        pointer.document,
+        pointer.source,
+        "isolated_ingress_unsupported",
+        true
+      );
+      continue;
+    }
+    ctx.mark(
+      pointer.document,
+      pointer.source,
+      network ? `/routes/http/${checkout.name}` : pointer.target,
+      network ? "compose_route_ingress" : "compose_checkout_route",
+      true
+    );
+  }
+  return true;
 }
 
 function mapOwnedNetwork(

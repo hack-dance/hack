@@ -81,6 +81,15 @@ definitions into `.hack/docker-compose.yml`. Review relative build and mount
 paths, env delivery and Hack routing labels before starting; keep the old file
 until the app works.
 
+To check an existing pair, run `hack config import --dry-run` from its root.
+It previews field mappings and leaves both files in place. Even a generated
+starter can have settings the new format cannot apply. Keep the originals
+when the preview flags network isolation, health checks, internal DNS or
+logging. The [checkout conversion guide](https://github.com/hack-dance/hack/blob/next/docs/reference/native-config-import.md#preview-a-generated-compose-project)
+describes the current development build. Older releases may refuse more
+fields. To check whether existing containers and volumes can be kept, run
+`HACK_RUNTIME_BACKEND=compose hack config adopt --dry-run` separately.
+
 To hand a new Compose-format setup to an agent instead, run
 `hack init --compose --with claude` or `hack init --compose --with codex`. For
 an existing Compose project, `hack agent onboard` prints an onboarding prompt

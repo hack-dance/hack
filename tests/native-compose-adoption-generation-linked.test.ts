@@ -415,6 +415,72 @@ test("a verified linked checkout adopts and rolls back using the original resour
   }
 });
 
+test("a linked default dry-run retains the branch host as metadata", async () => {
+  await linkedBranchCheckout();
+  const preview = await previewLegacyComposeAdoption({
+    projectRoot: context.projectRoot,
+    binary: await compiler(),
+  });
+  expect(preview.complete).toBe(true);
+  expect(preview.fields.some((field) => field.status === "refused")).toBe(
+    false
+  );
+  expect(preview.fields).toContainEqual(
+    expect.objectContaining({
+      document: "config",
+      pointer: "/dev_host",
+      status: "normalized",
+      code: "retained_branch_host_metadata",
+    })
+  );
+  expect(JSON.stringify(preview)).not.toContain("fixture.test");
+  expect(await Bun.file(join(stateRoot(), "receipt.json")).exists()).toBe(
+    false
+  );
+});
+
+test("a linked default refuses health checks in both preview and preparation", async () => {
+  await linkedBranchCheckout();
+  const path = join(context.projectRoot, ".hack/docker-compose.yml");
+  const original = await readFile(path, "utf8");
+  const withHealth = original.replace(
+    "  db:\n",
+    [
+      "  db:",
+      "    healthcheck:",
+      '      test: ["CMD", "probe"]',
+      "      interval: 1s",
+      "      timeout: 1s",
+      "      retries: 2",
+      "",
+    ].join("\n")
+  );
+  expect(withHealth).not.toBe(original);
+  await writeFile(path, withHealth);
+  const binary = await compiler();
+  const preview = await previewLegacyComposeAdoption({
+    projectRoot: context.projectRoot,
+    binary,
+  });
+  expect(preview.complete).toBe(false);
+  expect(preview.fields).toContainEqual(
+    expect.objectContaining({
+      status: "refused",
+      code: "selection_outside_retained_container_slice",
+    })
+  );
+  const store = await openLegacyComposeAdoptedGenerationStore({
+    projectRoot: context.projectRoot,
+  });
+  try {
+    await refusal(store.prepare({ binary }), "E_LEGACY_ADOPTION_UNSUPPORTED");
+  } finally {
+    await store.close();
+  }
+  expect(await mutationCommands()).toEqual([]);
+  expect(await readFile(path, "utf8")).toBe(withHealth);
+});
+
 test("v13 linked default pins the physical branch originals and explicit selection recovers after Git drift", async () => {
   const physical = await linkedBranchCheckout();
   const binary = await compiler();

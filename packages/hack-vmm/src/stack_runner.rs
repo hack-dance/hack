@@ -5423,7 +5423,6 @@ mod tests {
             &[],
             Some("db"),
             Duration::from_secs(2),
-            None,
         )
         .expect_err("Conflict from ContainerStopKeepState must fail closed without restarting");
         assert!(

@@ -419,10 +419,12 @@ async function nativeProjectExecAttempt(opts: {
   }
   const stdout = decode(value.stdout_base64),
     stderr = decode(value.stderr_base64);
-  if (value.post_verified === true) {
-    // `service_exec_inner` already verified unchanged container `StartedAt`
-    // and provider identity under the provider lease immediately after exec
-    // exit; still confirm the local project run mapping did not switch.
+  if (verifiedNoopProof && value.post_verified === true) {
+    // Only on dependency-free runs (where the owner proved `dependency_refresh_noop`
+    // before exec) can `service_exec_inner`'s lease-held container `StartedAt` +
+    // provider verification replace the post-exec `nativeProjectPs` check; runs
+    // with admitted host dependencies retain the post-exec owner check. Still
+    // confirm the local project run mapping did not switch.
     if (
       JSON.stringify(await loadNativeProjectRun(opts.scope)) !==
       JSON.stringify(refreshed.mapping)

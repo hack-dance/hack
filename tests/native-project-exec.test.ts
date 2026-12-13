@@ -605,7 +605,13 @@ test("HACK-2729: a lock held past the bound refuses clearly before anything ran,
   } catch (error) {
     failure = error;
   }
-  expect(calls).toEqual(["status", "refresh-dependencies", "status", "exec"]);
+  expect(calls).toEqual([
+    "status",
+    "refresh-dependencies",
+    "status",
+    "exec",
+    "status",
+  ]);
   // The refresh already ran, so only the command did not.
   expect((failure as Error).message).toBe(
     expected.replace("nothing ran.", "the command did not run.")
@@ -992,5 +998,11 @@ test("native exec falls back to refresh-dependencies when dependency_refresh_noo
       throw new Error(`unexpected runtime call: ${request.args.join(" ")}`);
     },
   });
-  expect(calls).toEqual(["status", "refresh-dependencies", "status", "exec"]);
+  expect(calls).toEqual([
+    "status",
+    "refresh-dependencies",
+    "status",
+    "exec",
+    "status",
+  ]);
 });

@@ -12,14 +12,16 @@ use gpui_kit::{App, ClipboardItem};
 /// Write `text` to the clipboard, marked concealed where the platform has a
 /// marker.
 pub(crate) fn write_secret(text: &str, cx: &mut App) {
-    #[cfg(target_os = "macos")]
+    // Headless tests must write to the same in-memory clipboard they read.
+    // AppKit would replace the user's clipboard even in a hidden test window.
+    #[cfg(all(target_os = "macos", not(test)))]
     if mac::write_concealed(text) {
         return;
     }
     cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 mod mac {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
     use objc2_foundation::{NSArray, NSString};

@@ -256,10 +256,19 @@ const contracts: readonly ModelContract[] = [
   {
     name: "native-upgrade-home",
     module: "UpgradeHome",
-    states: 92,
+    states: 219,
     invariant: "RetainsMapping",
     fields: ["selected = 3", "pending = 0"],
     alternativeWitnesses: [["selected = 4", "pending = 0"]],
+    additionalControls: [
+      {
+        name: "creator-agent",
+        negative: true,
+        invariant: "BootMatchesReader",
+        fields: ["selected = 2", "saved = 3", "staged = 3"],
+        alternativeWitnesses: [["selected = 2", "saved = 4", "staged = 4"]],
+      },
+    ],
   },
   {
     name: "native-pool-layout",
@@ -2348,6 +2357,67 @@ const contracts: readonly ModelContract[] = [
           'owner = "retired"',
           'restart = "failed"',
         ],
+      },
+    ],
+  },
+  {
+    // HACK-3478, experimental in-place restart. The negative control lets the
+    // owner report a failure after effects as the pre-effect refusal, so the
+    // CLI falls back over a changed graph.
+    name: "native-restart-in-place",
+    module: "RestartInPlace",
+    states: 214,
+    invariant: "FallbackOnlyWithoutEffects",
+    negativeWorkers: 1,
+    fields: [
+      'cli = "fallback"',
+      "effects = TRUE",
+      'reply = "refused"',
+      'containers = "stopped"',
+    ],
+    additionalControls: [
+      {
+        // Stopping before the `extending` journal is durable leaves a window
+        // where services are down with nothing recorded for down or status.
+        name: "stop-before-journal",
+        negative: true,
+        workers: 1,
+        invariant: "StoppedWindowJournaled",
+        fields: [
+          'owner = "resuming"',
+          'containers = "stopped"',
+          'journal = "clear"',
+        ],
+      },
+      {
+        // The exit monitor without the settled observation: it ends the run
+        // on the restart's own stopped window (review finding, round 1).
+        name: "unsettled-monitor",
+        negative: true,
+        workers: 1,
+        invariant: "NoVerdictMidRequest",
+        fields: [
+          'verdict = "midrequest"',
+          'journal = "extending"',
+          'containers = "stopped"',
+        ],
+      },
+      {
+        // A fallback that starts its replacement before the old owner retired.
+        name: "early-replacement",
+        negative: true,
+        workers: 1,
+        invariant: "SingleOwner",
+        fields: ["owners = 2", "fullStarted = TRUE", 'cli = "fallback"'],
+      },
+      {
+        // Naming `hack up` at once after a settled rollback, while the
+        // original frontend may still be stopping the run (review round 4).
+        name: "settle-late",
+        negative: true,
+        workers: 1,
+        invariant: "AdvertiseAfterStop",
+        fields: ['cli = "failed"', 'reply = "rolledback"', 'owner = "serving"'],
       },
     ],
   },
@@ -6268,6 +6338,126 @@ const contracts: readonly ModelContract[] = [
           "sleptOnce = TRUE",
           "sleepPending = FALSE",
           "wakePending = FALSE",
+        ],
+      },
+    ],
+  },
+  {
+    name: "native-memory-reclaim",
+    module: "MemoryReclaim",
+    states: 1132,
+    invariant: "ColdPhaseRequiresIdle",
+    negativeWorkers: 1,
+    fields: [
+      'pool = "running"',
+      "buildActive = TRUE",
+      "coldCount = 1",
+      'fence = "dispatched"',
+      "inFlight = TRUE",
+      "unsafeColdOverLive = TRUE",
+    ],
+    additionalControls: [
+      {
+        name: "poststart-cross-project",
+        negative: true,
+        workers: 1,
+        invariant: "NoCrossProjectReclaim",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "ready"',
+          "postCount = 1",
+          'fence = "dispatched"',
+          "inFlight = TRUE",
+          "unsafeCrossProject = TRUE",
+        ],
+      },
+      {
+        name: "poststart-over-pressure",
+        negative: true,
+        workers: 1,
+        invariant: "PostStartRespectsHeadroomAndState",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "none"',
+          "guestPsiHigh = TRUE",
+          "postCount = 1",
+          'fence = "dispatched"',
+          "inFlight = TRUE",
+          "unsafePostStart = TRUE",
+        ],
+      },
+      {
+        name: "no-dispatch-fence",
+        negative: true,
+        workers: 1,
+        invariant: "DispatchedFenceBlocksSameBoot",
+        fields: [
+          "boot = 1",
+          'pool = "running"',
+          'runA = "ready"',
+          'fence = "dispatched"',
+          "fenceBoot = 1",
+          "inFlight = TRUE",
+          "unsafeSameBootAdmit = TRUE",
+        ],
+      },
+      {
+        name: "poststart-repeats",
+        negative: true,
+        workers: 1,
+        invariant: "PostStartAtMostOnce",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "none"',
+          "postCount = 2",
+          'fence = "dispatched"',
+          "inFlight = TRUE",
+          "unsafeRepeat = TRUE",
+        ],
+      },
+      {
+        name: "reach-cold-reclaim",
+        negative: true,
+        workers: 1,
+        invariant: "NeverColdReclaimed",
+        fields: [
+          'pool = "running"',
+          'runA = "none"',
+          'runB = "none"',
+          "coldCount = 1",
+          'fence = "none"',
+          "inFlight = FALSE",
+          "recoveredUncertain = FALSE",
+        ],
+      },
+      {
+        name: "reach-poststart-reclaim",
+        negative: true,
+        workers: 1,
+        invariant: "NeverPostStartReclaimed",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "none"',
+          "postCount = 1",
+          'fence = "none"',
+          "inFlight = FALSE",
+        ],
+      },
+      {
+        name: "reach-uncertain-recovery",
+        negative: true,
+        workers: 1,
+        invariant: "NeverRecoveredUncertainFence",
+        fields: [
+          "boot = 2",
+          'pool = "running"',
+          'fence = "none"',
+          "recoveredUncertain = TRUE",
+          "inFlight = FALSE",
         ],
       },
     ],

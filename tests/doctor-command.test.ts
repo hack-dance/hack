@@ -481,6 +481,19 @@ async function withDoctorAgentFixture(
   }
 }
 
+test("the upgrade audit distinguishes previous and current legacy guidance revisions", async () => {
+  await withDoctorAgentFixture(async ({ project, inspect }) => {
+    const path = join(project, ".cursor", "rules", "hack.mdc");
+    await mkdir(join(path, ".."), { recursive: true });
+    const render = (revision: string) => `Content revision: \`${revision}\`\n`;
+    // Shipped immediately before the bounded startup guidance in #1559.
+    await writeFile(path, render("5c6348ecce66"));
+    await expect(inspect()).resolves.toEqual({ status: "stale" });
+    await writeFile(path, render(HACK_AGENT_INTEGRATION_CONTENT_REVISION));
+    await expect(inspect()).resolves.toEqual({ status: "current" });
+  });
+});
+
 test("doctor treats a doc with only one Hack marker as stale", async () => {
   const marker = `Content revision: \`${HACK_AGENT_INTEGRATION_CONTENT_REVISION}\``;
   await withDoctorAgentFixture(async ({ project, inspect }) => {

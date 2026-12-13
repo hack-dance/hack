@@ -90,6 +90,11 @@ confirm it; `cli.down.after` host process retirement and `down.after` hooks;
 and `cli.down.finalize.wait` the wait for frontend finalization. A phase that
 fails records no span.
 
+`cli.restart.inplace` is recorded only when the experimental in-place restart
+(`HACK_NATIVE_IN_PLACE_RESTART=1`) restarted the run through its live owner.
+Without it, the restart took the full path and the other `cli.restart.*`
+spans describe it.
+
 For image acquisition, `image.engine.preflight` measures the initial guest
 check and `image.tag.resolve` measures mutable tag resolution.
 `image.cache.inventory` measures receipt and archive metadata checks across
@@ -180,7 +185,10 @@ also records owner launch, acceptance and result preparation. These phases
 can overlap runtime request spans.
 
 The foreground graph owner emits `graph.owner.input` and, for normalized
-inputs, `graph.owner.configure` before entering the graph. It completes
+inputs, `graph.owner.configure` before entering the graph. Before starting
+service waves, a restore emits `graph.source.prepare` (shared-path verification
+and source-revision capture), `image.inspect` (image verification), and
+`graph.create.resources` (network/volume creation and probe preallocation). It completes
 `graph.owner.startup` on the timing descriptor before flushing the ready
 reply. This lets the launcher collect startup work while the owner remains
 alive. Between `services.ready` and that reply, `graph.ready.commit` covers

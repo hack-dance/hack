@@ -5,7 +5,7 @@
 //! and read-only/pure runtime, graph, and project queries (`runtime.status`,
 //! `runtime.admit_images`, `runtime.setup_inspect`, `runtime.check_project_share`,
 //! `runtime.managed_hostname_authority`, `graph.status`, `graph.observe`,
-//! `graph.owner_status`, `graph.inspect`, `graph.foreground_owner`,
+//! `graph.owner_status`, `graph.inspect`, `graph.foreground_owner`, `graph.logs`,
 //! `project.plan`, `project.source_size`).
 //!
 //! Ownership: the process holding both exclusive `flock`s, on the private
@@ -111,6 +111,7 @@ const OPS: &[&str] = &[
     "graph.restore_selection",
     "graph.refresh_dependencies",
     "graph.run_selection",
+    "graph.logs",
     "graph.exec",
     "graph.exec_private",
     "graph.source_compatibility",
@@ -145,6 +146,7 @@ const OPS: &[&str] = &[
     "graph.restore_selection",
     "graph.refresh_dependencies",
     "graph.run_selection",
+    "graph.logs",
     "graph.exec",
     "graph.exec_private",
     "graph.source_compatibility",
@@ -1272,6 +1274,21 @@ struct Request {
     has_intent: bool,
     #[serde(default, rename = "private", deserialize_with = "present")]
     has_private: bool,
+    #[serde(default, deserialize_with = "timings_request")]
+    timings: Option<ServiceTimingsRequest>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceTimingsRequest {
+    trace: String,
+    parent: String,
+}
+
+fn timings_request<'de, D: Deserializer<'de>>(
+    value: D,
+) -> Result<Option<ServiceTimingsRequest>, D::Error> {
+    ServiceTimingsRequest::deserialize(value).map(Some)
 }
 
 /// A string when present; `null` and other types are refused.
@@ -1410,11 +1427,33 @@ fn session(shared: &Shared, mut stream: UnixStream) {
             state.last_activity = Instant::now();
         }
         let busy = Busy(shared);
-        // TIMINGS HOOK (hack.timings/1, HACK-2458): one span per request, step
-        // `service.request`, parented on the trace and span ids the client sends.
-        // Emits nothing until the HACK-2458 record types land; no local type.
-        let result = answer(shared, &mut greeted, &request, &body, &stream);
-        let written = reply_with_limit(&mut stream, &id, result, response_frame_limit(&request.op));
+        let capture = request.timings.as_ref().and_then(|ctx| {
+            crate::timings::capture_collector(
+                &ctx.trace,
+                &ctx.parent,
+                crate::timings::Role::Runtime,
+            )
+        });
+        let result = match &capture {
+            Some((collector, _)) => crate::timings::observe(
+                Some(collector),
+                crate::timings::Step::ServiceRequest,
+                None,
+                |_| answer(shared, &mut greeted, &request, &body, &stream),
+            ),
+            None => answer(shared, &mut greeted, &request, &body, &stream),
+        };
+        let timing_lines = capture
+            .as_ref()
+            .map(|(_, sink)| sink.take_lines())
+            .filter(|lines| !lines.is_empty());
+        let written = reply_with_timings(
+            &mut stream,
+            &id,
+            result,
+            timing_lines.as_deref(),
+            response_frame_limit(&request.op),
+        );
         drop(busy);
         if written.is_err() {
             return;
@@ -1469,6 +1508,7 @@ fn answer(
                 "schema": "hack.runtime.service.hello.v1",
                 "frame": FRAME_VERSION,
                 "service": identity,
+                "timings": true,
                 "ops": OPS.iter().map(|op| json!({"name": op, "versions": [1]})).collect::<Vec<_>>(),
                 "limits": {"sessions": MAX_SESSIONS, "control_frame_bytes": CONTROL_FRAME_LIMIT},
             }))
@@ -1574,6 +1614,7 @@ fn answer(
             graph_refresh_dependencies_rpc(shared, &request.args, stream)
         }
         "graph.run_selection" => graph_run_selection_rpc(shared, &request.args),
+        "graph.logs" => graph_logs_rpc(shared, raw_body, &request.args),
         "graph.exec" => graph_exec_rpc(shared, raw_body, &request.args, stream),
         "graph.exec_private" => {
             if !request.has_private {
@@ -2647,6 +2688,41 @@ struct TypedArgsEnvelope<T> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GraphLogsArgs {
+    run_id: String,
+    service: String,
+    tail: u16,
+}
+
+/// Finite tails keep the same bounded, ownership-checked read as the command
+/// line. The caller receives both streams and ordered lines within the control
+/// frame. No output or selection is retained on the session.
+fn graph_logs_rpc(shared: &Shared, raw_body: &[u8], args: &Value) -> Result<Value, Refusal> {
+    const BAD_ARGS: Refusal = (
+        "E_BAD_REQUEST",
+        "graph.logs requires run_id, service and tail (1 to 1000).",
+    );
+    if !args.is_object() {
+        return Err(BAD_ARGS);
+    }
+    // Decode the original bytes so duplicate selectors cannot collapse to one.
+    let parsed = serde_json::from_slice::<TypedArgsEnvelope<GraphLogsArgs>>(raw_body)
+        .map_err(|_| BAD_ARGS)?
+        .args;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    if !is_valid_service_name(&parsed.service) || !(1..=1000).contains(&parsed.tail) {
+        return Err(BAD_ARGS);
+    }
+    encode_result(crate::provider::graph::current_service_logs(
+        require_candidate(shared)?,
+        run_id,
+        &parsed.service,
+        parsed.tail,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GraphExecArgs {
     run_id: String,
     service: String,
@@ -2867,23 +2943,46 @@ fn encode_result<T: serde::Serialize>(result: Result<T, CandidateError>) -> Resu
     }
 }
 
-/// TIMINGS HOOK (hack.timings/1, HACK-2458): finished span lines for the request
-/// go back with its reply once the record types land; never on stdout or stderr.
 fn reply(stream: &mut UnixStream, id: &Value, result: Result<Value, Refusal>) -> Result<(), ()> {
-    reply_with_limit(stream, id, result, CONTROL_FRAME_LIMIT)
+    reply_with_timings(stream, id, result, None, CONTROL_FRAME_LIMIT)
 }
 
-fn reply_with_limit(
+fn reply_with_timings(
     stream: &mut UnixStream,
     id: &Value,
     result: Result<Value, Refusal>,
+    timings: Option<&[String]>,
     limit: usize,
 ) -> Result<(), ()> {
     let bytes = match result {
         Ok(result) => {
-            serde_json::to_vec(&json!({"id": id, "ok": true, "result": result})).map_err(|_| ())?
+            if let Some(lines) = timings
+                && let Ok(with_timings) = serde_json::to_vec(
+                    &json!({"id": id, "ok": true, "result": result, "timings": lines}),
+                )
+                && with_timings.len() <= limit
+            {
+                with_timings
+            } else {
+                serde_json::to_vec(&json!({"id": id, "ok": true, "result": result}))
+                    .map_err(|_| ())?
+            }
         }
-        Err(refused) => refusal(id, refused),
+        Err(refused) => {
+            if let Some(lines) = timings
+                && let Ok(with_timings) = serde_json::to_vec(&json!({
+                    "id": id,
+                    "ok": false,
+                    "error": {"code": refused.0, "message": refused.1, "admitted": false},
+                    "timings": lines,
+                }))
+                && with_timings.len() <= limit
+            {
+                with_timings
+            } else {
+                refusal(id, refused)
+            }
+        }
     };
     frame::write(stream, &bytes, limit).map_err(|_| ())
 }

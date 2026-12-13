@@ -20,9 +20,8 @@ pub(super) fn current_source() -> String {
     format!("/storage/hack-environment-launcher/{}", current_hash())
 }
 #[cfg(feature = "environment-launcher")]
-pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
+fn launcher_input() -> Result<&'static str, CandidateError> {
     static INPUT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let hash = current_hash();
     let input = INPUT.get_or_init(|| {
         let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/environment-launcher"));
         use std::io::Write;
@@ -38,15 +37,68 @@ pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
             "Compressed launcher exceeds the bounded transport profile.",
         ));
     }
-    let output = engine.guest().execute(PUBLISH, &[hash], Some(input))?;
+    Ok(input)
+}
+#[cfg(feature = "environment-launcher")]
+pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
+    let hash = current_hash();
+    // Verify on-guest presence and content digest without uploading the
+    // ~50 KiB payload on warm starts; never trust an unverified host cache.
+    publish_with(hash, launcher_input, |script, args, input| {
+        engine.guest().execute(script, args, input)
+    })?;
+    Ok(current_source())
+}
+#[cfg(any(feature = "environment-launcher", test))]
+fn publish_with<'a>(
+    hash: &str,
+    payload: impl FnOnce() -> Result<&'a str, CandidateError>,
+    mut execute: impl FnMut(&str, &[&str], Option<&str>) -> Result<String, CandidateError>,
+) -> Result<(), CandidateError> {
+    match execute(CHECK_PUBLISHED, &[hash], None)?.as_str() {
+        "present\n" => return Ok(()),
+        "missing\n" => {}
+        _ => {
+            return Err(error(
+                "environment_launcher",
+                "Launcher integrity check returned an unexpected response.",
+            ));
+        }
+    }
+    let input = payload()?;
+    let output = execute(PUBLISH, &[hash], Some(input))?;
     if output != "launcher-ready-v1\n" {
         return Err(error(
             "environment_launcher",
             "Launcher publication was not confirmed.",
         ));
     }
-    Ok(current_source())
+    Ok(())
 }
+#[cfg(any(feature = "environment-launcher", test))]
+const CHECK_PUBLISHED: &str = r#"
+set -eu
+exec 2>/dev/null
+root=/storage/hack-environment-launcher
+if test ! -e "$root" && test ! -L "$root"; then
+ printf 'missing\n'
+ exit 0
+fi
+test ! -L "$root"
+test -d "$root"
+test "$(stat -c %u:%g:%a "$root")" = 0:0:755
+file="$root/$1"
+if test ! -e "$file" && test ! -L "$file"; then
+ printf 'missing\n'
+ exit 0
+fi
+test ! -L "$file"
+test -f "$file"
+test -x "$file"
+test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1
+test "$(sha256sum "$file" | cut -d' ' -f1)" = "$1"
+printf 'present\n'
+"#;
 #[cfg(all(test, feature = "environment-launcher"))]
 fn transport(bytes: &[u8]) -> Result<String, CandidateError> {
     use std::io::Write;
@@ -62,7 +114,7 @@ fn transport(bytes: &[u8]) -> Result<String, CandidateError> {
     }
     Ok(input)
 }
-#[cfg(feature = "environment-launcher")]
+#[cfg(any(feature = "environment-launcher", test))]
 const PUBLISH: &str = r#"
 (
 set -eu
@@ -567,6 +619,72 @@ mod tests {
         value["Entrypoint"] = json!(["app"]);
         value["Healthcheck"] = json!({"Test":["CMD","true"]});
         assert!(validate(&value).is_ok());
+    }
+
+    #[test]
+    fn publish_with_uses_zero_stdin_check_on_warm_hit_and_uploads_only_on_miss() {
+        let hash = "a".repeat(64);
+        // 1. Warm hit: 1 guest exec with None stdin; payload closure is never invoked.
+        let mut payload_called = false;
+        let mut warm_calls: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
+        publish_with(
+            &hash,
+            || {
+                payload_called = true;
+                Ok("encoded-launcher")
+            },
+            |script, args, input| {
+                warm_calls.push((
+                    script.to_owned(),
+                    args.iter().map(|arg| (*arg).to_owned()).collect(),
+                    input.map(str::to_owned),
+                ));
+                Ok("present\n".into())
+            },
+        )
+        .unwrap();
+        assert!(!payload_called);
+        assert_eq!(warm_calls.len(), 1);
+        assert_eq!(warm_calls[0].0, CHECK_PUBLISHED);
+        assert_eq!(warm_calls[0].1, vec![hash.clone()]);
+        assert_eq!(warm_calls[0].2, None);
+
+        // 2. Cold miss: check returns missing -> uploads once via PUBLISH with payload stdin.
+        let mut miss_calls: Vec<(String, Option<String>)> = Vec::new();
+        publish_with(
+            &hash,
+            || Ok("encoded-launcher"),
+            |script, args, input| {
+                assert_eq!(args, &[hash.as_str()]);
+                miss_calls.push((script.to_owned(), input.map(str::to_owned)));
+                if script == CHECK_PUBLISHED {
+                    Ok("missing\n".into())
+                } else {
+                    Ok("launcher-ready-v1\n".into())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(miss_calls.len(), 2);
+        assert_eq!(miss_calls[0], (CHECK_PUBLISHED.to_owned(), None));
+        assert_eq!(
+            miss_calls[1],
+            (PUBLISH.to_owned(), Some("encoded-launcher".to_owned()))
+        );
+
+        // 3. Unexpected integrity check output fails closed without uploading.
+        let mut unexpected_calls = 0usize;
+        let err = publish_with(
+            &hash,
+            || panic!("must not upload on unexpected integrity output"),
+            |_script, _args, _input| {
+                unexpected_calls += 1;
+                Ok("unexpected\n".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "environment_launcher");
+        assert_eq!(unexpected_calls, 1);
     }
 }
 

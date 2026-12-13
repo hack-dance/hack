@@ -33,23 +33,29 @@ with `releases/latest/download/hack-install.sh`, and `hack-next` becomes `hack`.
 
 Each environment has checked-in setup files in
 [`examples/cloud`](https://github.com/hack-dance/hack/tree/next/examples/cloud)
-that the pages below show in full. An agent can copy them as they are. Each
-script can run again safely, installs `hack-next` when it is missing, and ends
-with a one-line health check: `hack: https://<project host> answers (HTTP <code>)`
-once the project answers through Hack's proxy, or an error and exit status 1.
+that the pages below show in full. The examples test keeps those copies in sync.
+Where a recipe starts the project, check that its health probe reaches the app
+through Hack's proxy.
+
+Before marking a changed recipe as run, execute the checked-in files as written
+in the service or in a reproduction of its documented sandbox. Match the install
+and start phases, persistence, and outbound policy. For recipes that start
+services, exercise the first start and the start after a stop or snapshot restore.
+Record the tested revision, Hack version, environment and any untested paths.
 
 ## Network hosts and release archives
 
 A pinned `hack-next` install needs HTTPS to `github.com`,
 `release-assets.githubusercontent.com` (release downloads redirect there) and
-`api.github.com` (the installer's manager looks up the release). Behind a proxy
-that blocks `github.com`, downloads fail with HTTP 403; without `api.github.com`,
-the installer stops with
+`api.github.com` (the installer's manager looks up the release). Add all three
+to the install phase's outbound allowlist. If the provider's GitHub preset
+omits `api.github.com`, add it explicitly. Behind a proxy that blocks `github.com`,
+downloads fail with HTTP 403; without `api.github.com`, the installer stops with
 `hack-next: Network unavailable or interrupted; installation unchanged.`
-`global install` also pulls the proxy images from Docker Hub
-(`registry-1.docker.io`, `auth.docker.io`, and `production.cloudfront.docker.com`
-for the layers), and tries to download mutagen from `github.com/mutagen-io`,
-which may fail with only a warning.
+Allow Docker's network access to `registry-1.docker.io`, `auth.docker.io`, and
+`production.cloudfront.docker.com` when `global install` pulls the proxy images
+from Docker Hub. Layer downloads can fail even when registry auth succeeds.
+The optional mutagen download from `github.com/mutagen-io` may fail with a warning.
 
 What each release publishes for Linux:
 
@@ -126,10 +132,10 @@ guide as a starting point.
   shows.
 - **Provider preview URLs and forwarded ports** send their own host name. Hack's
   proxy has no route for it yet, so they do not show the app.
-- **Install at run time, not in an image:** run the installer in the
-  environment's setup or start step, as the scripts do. A `~/.hack-next`
-  installed during a Dockerfile build is refused at run time, because image
-  layers give its directory a new identity.
+- **Install the channel in the running sandbox.** A managed `hack-next` install
+  records its directory's device and inode. Image layers and snapshots can change
+  that identity and cause the channel to refuse to run. If that happens, rebuild
+  without the baked-in channel and run the installer in the running sandbox.
 - **Keep the proxy on loopback:** every recipe runs
   `hack-next config set --global proxy.bind_address 127.0.0.1` before
   `hack-next global install`. Without it, Hack's proxy listens on every interface,
@@ -141,9 +147,11 @@ guide as a starting point.
   exposure and protect it yourself.
 - **Persistence:** running containers do not survive a sandbox stop or a
   snapshot restore, and Hack's proxy does not restart by itself. Run
-  `hack-next global up` (or `global install`, which also starts it) and then
-  `hack-next up` from the environment's start hook. Without the proxy, `up`
-  can still report success while nothing answers on ports 80 and 443.
+  `hack-next global install --no-interactive` to create and start the proxy on a
+  fresh Docker engine. On restore, run `hack-next global up --no-interactive`
+  before `hack-next up` if the proxy is already installed. Recipes that run
+  `global install` on each start also restart the proxy. Check the route after
+  starting the project. The pinned `up` can report success with the proxy stopped.
 
 For env-only use without containers (resolving values, running host commands),
 see [Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
@@ -196,5 +204,5 @@ When something is missing, it stops with one line that says what and what to do
 | `E_DOCKER_UNAVAILABLE` "The Docker engine is not reachable…" | The CLI is there, but no engine answers (not started, or `DOCKER_HOST` points elsewhere). | Start the engine (in a container sandbox, `dockerd` must already run or be started by the environment's setup), then retry. |
 | `E_DOCKER_UNAVAILABLE` "…Hack needs the Docker Compose v2 plugin" | `docker compose version` fails. | Install the Compose plugin (`docker-compose-v2` or `docker-compose-plugin` on Ubuntu and Debian). |
 | `E_GLOBAL_INFRA_DOWN` "This project joins Hack's shared network hack-dev…" | A service that this `up` starts joins Hack's shared network, and `hack global install` has not run on this Docker engine yet. | Run `hack global install` once. Creating the network and starting the proxy need no sudo; its DNS and certificate trust steps can ask for it and can be skipped. |
-| `E_GLOBAL_INFRA_DOWN` "Global proxy is stopped (caddy, coredns)…" | Hack's proxy containers exist but are stopped, as after a sandbox restart or snapshot restore. `5.0.0-next.34` (which these pages install) and `5.0.0-next.35` do not refuse here: they start the project anyway, and nothing answers on ports 80 and 443. Later releases refuse. | Run `hack global up`, then retry. The setup scripts do this on every start. |
+| `E_GLOBAL_INFRA_DOWN` "Global proxy is stopped (caddy, coredns)…" | Hack's proxy containers exist but are stopped, as after a sandbox restart or snapshot restore. `5.0.0-next.34` (which these pages install) and `5.0.0-next.35` do not refuse here: they start the project anyway, and nothing answers on ports 80 and 443. Later releases refuse. | Run `hack global up`, then retry and check the route. |
 | `E_ENV_KEY_MISSING` "Missing project env key at …" | The project has encrypted values and this checkout has no key. | Provide the same key as `HACK_ENV_SECRET_KEY` through the environment's secret settings, or copy `.hack.secret.key` from a checkout that has it. A new key cannot decrypt existing values. |

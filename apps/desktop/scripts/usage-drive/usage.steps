@@ -1,8 +1,34 @@
-# The Services tab's resource use (DESIGN.md section 10) against a stand-in
-# CLI (see run.sh): per-service values, the emulated marker and the total.
+# Visible Services-tab resource use (DESIGN.md section 10, HACK-3538) against
+# a stand-in CLI (see run.sh):
+# 1. Base instance ("demo"): per-service CPU/memory, emulated marker, total
+#    isolated from the "demo--preview" branch.
+# 2. Branch instance ("demo preview"): branch-isolated per-service values,
+#    branch-scoped `ps --branch preview` emulated marker, and branch total.
+# 3. Missing-sample negative control ("partial"): missing service values show
+#    unknown dashes ("— —") and suppress the instance total (never 0 or partial).
+# 4. Switched-away suppression: leaving Services for Env clears shown usage
+#    (checked here) and stops further per-service/ps reads past the 5 s refresh
+#    interval while machine stats continue (verified in run.sh's call log).
 select demo
 tab services
 expect-usage api 3.2% 212 MiB 30
 expect-usage db 1.4% 388 MiB 30
 expect-usage emulated api 30
 expect-usage CPU 4.6% · 600 MiB 30
+select demo preview
+tab services
+expect-usage api 50.0% 1.0 GiB 30
+expect-usage db 4.0% 128 MiB 30
+expect-usage emulated db 30
+expect-no-usage emulated api
+expect-no-usage 3.2%
+expect-usage CPU 54.0% · 1.1 GiB 30
+select partial
+tab services
+expect-usage api 2.0% 128 MiB 30
+expect-usage db — — 30
+expect-no-usage CPU 6
+tab env
+wait 7500
+expect-no-usage api
+quit

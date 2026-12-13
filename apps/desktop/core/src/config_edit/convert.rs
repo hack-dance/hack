@@ -402,6 +402,15 @@ pub fn blocker_message(code: &str) -> String {
         "candidate_compiler_refused" => {
             "The converted file wouldn't pass Hack config's own checks.".into()
         }
+        "isolated_ingress_unsupported" => {
+            "Keep docker-compose.yml to preserve network isolation. A route alone cannot preserve it.".into()
+        }
+        "http_probe_contract_unsupported" => {
+            "Keep healthcheck.x-hack-http in docker-compose.yml to preserve its HTTP startup timing.".into()
+        }
+        "native_application_pending" => {
+            "Hack config can store this setting but doesn't apply it yet. Keep your existing project files.".into()
+        }
         "invalid_syntax" => "The file doesn't parse. Fix it, then check again.".into(),
         "unsupported_yaml_reference" | "unsupported_yaml_directive" => {
             "YAML anchors, aliases and directives aren't converted. Write the values out.".into()
@@ -454,6 +463,13 @@ mod tests {
         { "document": "compose", "pointer": "/services/db/environment", "line": 12, "column": 5, "status": "normalized", "code": "environment_map" }
       ]
     }"#;
+
+    #[test]
+    fn generated_compose_blockers_explain_what_conversion_cannot_keep() {
+        assert!(blocker_message("isolated_ingress_unsupported").contains("network isolation"));
+        assert!(blocker_message("http_probe_contract_unsupported").contains("HTTP startup timing"));
+        assert!(blocker_message("native_application_pending").contains("doesn't apply"));
+    }
 
     #[test]
     fn groups_fields_by_file_and_part_with_the_worst_status() {

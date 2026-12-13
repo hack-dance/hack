@@ -3549,8 +3549,6 @@ mod linux_runtime {
                 }
             }
 
-            drop(live_mounts);
-            drop(other_mounts);
             drop(stdout_w);
             drop(stderr_w);
             drop(err_w);
@@ -4663,6 +4661,7 @@ mod tests {
     fn snapshot_other_mounts_isolates_earlier_sibling_layers_deepest_first() {
         use std::collections::BTreeSet;
         use std::ffi::CString;
+        use std::path::PathBuf;
 
         let mut live = BTreeSet::new();
         live.insert(PathBuf::from("/run/hack-containers/ctr-db-1/layer-0"));

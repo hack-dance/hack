@@ -19,6 +19,8 @@ mod extend;
 mod hostname_change;
 mod normalized;
 mod plan_reconcile;
+#[cfg(any(test, target_os = "macos"))]
+mod restart_in_place;
 #[cfg(target_os = "macos")]
 pub use normalized::run_normalized_with_host_dependencies_until;
 pub use normalized::{
@@ -3636,7 +3638,7 @@ type EnvironmentInputs = (
     BTreeMap<String, super::environment::PendingEnvironment>,
 );
 fn environment_deadline(lifetime: Duration) -> Result<std::time::Instant, CandidateError> {
-    if lifetime.is_zero() || lifetime > Duration::from_secs(300) {
+    if lifetime.is_zero() || lifetime > super::environment::MAX_LIFETIME {
         return Err(error(
             "environment_input",
             "Environment lifetime exceeded its budget.",
@@ -3654,7 +3656,7 @@ fn environment_deadline(lifetime: Duration) -> Result<std::time::Instant, Candid
 fn check_environment_deadline(deadline: std::time::Instant) -> Result<(), CandidateError> {
     if deadline
         .checked_duration_since(std::time::Instant::now())
-        .is_some_and(|left| !left.is_zero() && left <= Duration::from_secs(300))
+        .is_some_and(|left| !left.is_zero() && left <= super::environment::MAX_LIFETIME)
     {
         Ok(())
     } else {
@@ -4266,7 +4268,17 @@ pub fn inspect_with_startup_wait(
 #[cfg(target_os = "macos")]
 pub fn observe(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
     let observer = super::engine::Observer::connect(candidate)?;
-    let (receipt, _) = load_at(directory(candidate, run)?, run, observer.incarnation())?;
+    let root = directory(candidate, run)?;
+    // Every receipt write replaces `state.json` (pending file and rename), so its
+    // identity changes with any write that overlaps the container reads.
+    let journal_identity = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(root.join("state.json"))
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec()))
+    };
+    let before = journal_identity();
+    let (receipt, _) = load_at(root.clone(), run, observer.incarnation())?;
     let containers: Vec<&Resource> = receipt
         .resources
         .values()
@@ -4312,7 +4324,11 @@ pub fn observe(candidate: &Candidate, run: &str) -> Result<Value, CandidateError
             services.insert(resource.key.clone(), outcome?);
         }
     }
-    Ok(json!({"run":receipt.run,"phase":receipt.phase,"services":services}))
+    // Not settled: a targeted start or in-place restart is journaled, or the
+    // receipt changed during the reads. Its stopped services are transitional,
+    // and exit observers must not draw a verdict from this observation.
+    let settled = receipt.extending.is_empty() && before.is_some() && journal_identity() == before;
+    Ok(json!({"run":receipt.run,"phase":receipt.phase,"services":services,"settled":settled}))
 }
 
 /// One lock-free service state. A pending engine restart is reported as

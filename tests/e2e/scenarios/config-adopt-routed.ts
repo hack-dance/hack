@@ -377,8 +377,25 @@ async function convertRoutedProject(opts: {
       "the adoption preview of a routed project started by hack up should be complete",
   });
   expect({
-    that: previewReport?.complete === true,
-    message: "the adoption preview should report complete: true",
+    that:
+      previewReport?.complete === true &&
+      Array.isArray(previewReport.fields) &&
+      previewReport.fields.every(
+        (field: unknown) =>
+          isRecord(field) &&
+          (field.status === "exact" || field.status === "normalized")
+      ) &&
+      previewReport.fields.some(
+        (field: unknown) =>
+          isRecord(field) &&
+          field.document === "compose" &&
+          field.pointer === "/services/web/labels" &&
+          field.status === "normalized" &&
+          field.code === "existing_routing_binding" &&
+          field.target === "/routes/http/web"
+      ),
+    message:
+      "the complete adoption preview should map the web route and refuse no fields",
     result: preview,
   });
 

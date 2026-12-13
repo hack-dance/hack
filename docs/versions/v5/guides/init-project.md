@@ -89,6 +89,9 @@ logging. The [checkout conversion guide](https://github.com/hack-dance/hack/blob
 describes the current development build. Older releases may refuse more
 fields. To check whether existing containers and volumes can be kept, run
 `HACK_RUNTIME_BACKEND=compose hack config adopt --dry-run` separately.
+Adoption can keep an existing route that import cannot recreate. In the JSON
+preview, `complete: true` means every field was accepted and the existing
+resources passed the checks. The preview leaves the project unchanged.
 
 To hand a new Compose-format setup to an agent instead, run
 `hack init --compose --with claude` or `hack init --compose --with codex`. For

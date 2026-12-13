@@ -75,9 +75,9 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
         setupStatusItem()
         setupPopover()
 
-        controller.onStatusIconChanged = { [weak self] iconState in
+        controller.onStatusItemChanged = { [weak self] presentation in
             guard let button = self?.statusItem?.button else { return }
-            StatusItemRenderer.apply(iconState, to: button)
+            StatusItemRenderer.apply(presentation, to: button)
         }
         controller.onClosePopover = { [weak self] in
             self?.closePopover()
@@ -132,7 +132,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelega
             button.target = self
             button.action = #selector(togglePopover(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            StatusItemRenderer.apply(controller.snapshot.statusIcon, to: button)
+            StatusItemRenderer.apply(controller.snapshot.statusItemPresentation, to: button)
         }
         statusItem = item
     }

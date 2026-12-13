@@ -63,6 +63,7 @@ jobs:
       draft: ${{ steps.scope.outputs.draft }}
       test_files: ${{ steps.scope.outputs.test_files }}
       test_shards: ${{ steps.scope.outputs.test_shards }}
+      authored_macos: ${{ steps.scope.outputs.authored_macos }}
       selection_mode: ${{ steps.scope.outputs.selection_mode }}
       ci_evidence: ${{ steps.scope.outputs.ci_evidence }}
       docker_suite: ${{ steps.scope.outputs.docker_suite }}
@@ -107,6 +108,7 @@ jobs:
           relocated_cli=false
           resource_e2e=false
           guest_crates=false
+          authored_tests=false
           base=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
             parents=$(git rev-list --parents -n 1 HEAD) || parents=""
@@ -151,6 +153,10 @@ jobs:
                   packages/runtime-core/*.md|packages/config-compiler/*.md|packages/hack-vm-agent/*.md|packages/hack-vm-protocol/*.md|packages/hack-vmm/*.md|packages/hack-image-store/*.md) ;;
                   packages/runtime-core/*|packages/config-compiler/*|packages/relay-guest/*|packages/hack-vm-agent/*|packages/hack-vm-protocol/*|packages/hack-vmm/*|packages/hack-image-store/*|tests/models/tla/guest-execution/*)
                     linux_rust=true ;;
+                esac
+                case "$path" in
+                  src/backends/native-authored-*|src/lib/native-authored-*|tests/native-authored-*|tests/helpers/native-authored-*|tests/fixtures/native-authored-*)
+                    authored_tests=true ;;
                 esac
                 case "$path" in
                   packages/hack-vmm/*.md|packages/hack-image-store/*.md|packages/hack-vm-protocol/*.md) ;;
@@ -236,8 +242,15 @@ jobs:
           fi
           if [ "$full" = "true" ]; then resource_e2e=true; fi
           echo "resource_e2e=$resource_e2e" >> "$GITHUB_OUTPUT"
-          # Protected inputs retain full Linux/Docker/build coverage. Ready PRs
-          # defer macOS unless targeting main or explicitly labeled. Drafts stay light.
+          # Apply this override even with an older trusted base policy. A full
+          # integration plan already includes the entire Mac pool.
+          authored_macos=false
+          if [ "$authored_tests" = "true" ] && [ "$PR_DRAFT" != "true" ] &&
+             { [ "$EVENT_NAME" = "pull_request" ] || [ "$full" != "true" ]; }; then
+            authored_macos=true
+          fi
+          echo "authored_macos=$authored_macos" >> "$GITHUB_OUTPUT"
+          # Protected inputs retain full Linux/Docker/build coverage. Drafts stay light.
           if [ "$EVENT_NAME" = "pull_request" ]; then
             mac=false; e2e=false; builds=false
             if [ "$PR_DRAFT" != "true" ]; then
@@ -254,8 +267,11 @@ jobs:
               elif [ "$PR_DRAFT" != "true" ] && [ "$relocated_cli" = "true" ]; then
                 compiler='[{"os":"ubuntu-latest","platform":"linux","arch":"x64"}]'
               fi
-              printf 'compiler_hosts=%s\nruntime_core=%s\ntest_shards=[5,6,7,8]\ndefer_macos=true\n' "$compiler" "$native" >> "$GITHUB_OUTPUT"
+              shards='[5,6,7,8]'
+              if [ "$authored_macos" = "true" ]; then shards='[1,5,6,7,8]'; fi
+              printf 'compiler_hosts=%s\nruntime_core=%s\ntest_shards=%s\ndefer_macos=true\n' "$compiler" "$native" "$shards" >> "$GITHUB_OUTPUT"
             else
+              if [ "$authored_macos" = "true" ]; then echo 'test_shards=[1,2,3,4,5,6,7,8]' >> "$GITHUB_OUTPUT"; fi
               echo 'defer_macos=false' >> "$GITHUB_OUTPUT"
               if [ "$linux_rust" = "true" ] && [ "$full" != "true" ]; then
                 compiler=$(sed -n 's/^compiler_hosts=//p' "$GITHUB_OUTPUT" | tail -n 1)
@@ -273,8 +289,9 @@ jobs:
             printf 'guest_macos=%s\n' "$guest_macos" >> "$GITHUB_OUTPUT"
             if [ "$e2e" != "true" ]; then echo 'docker_suite=false' >> "$GITHUB_OUTPUT"; fi
             printf 'build_smoke=%s\n' "$builds" >> "$GITHUB_OUTPUT"
-            echo 'Ready PRs defer macOS to integration unless targeting main or labeled ci:mac or ci:full; changes to hack-vmm, hack-image-store or hack-vm-protocol keep the macOS guest-protocol leg regardless. Protected inputs and unavailable policy/diff retain full Linux, Docker and build tiers. Light PRs retain selected Linux checks; labels opt into heavy tiers. Drafts stay light.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Ready PRs defer macOS to integration unless targeting main or labeled ci:mac or ci:full; changes to hack-vmm, hack-image-store or hack-vm-protocol keep the macOS guest-protocol leg. Native-authored changes keep the matching Mac tests on ready PRs. Protected inputs and unavailable policy/diff retain full Linux, Docker and build tiers. Light PRs retain selected Linux checks; labels opt into heavy tiers. Drafts stay light.' >> "$GITHUB_STEP_SUMMARY"
           elif [ "$EVENT_NAME" != "merge_group" ]; then
+            if [ "$authored_macos" = "true" ]; then echo 'test_shards=[1,2,3,4,5,6,7,8]' >> "$GITHUB_OUTPUT"; fi
             printf 'defer_macos=false\nguest_macos=true\nbuild_smoke=true\n' >> "$GITHUB_OUTPUT"
           fi
 
@@ -1042,8 +1059,8 @@ jobs:
     # `pooled` (pushes and pull requests, HACK-2028): shards 1-4 run the
     # selected platform-sensitive files on macOS and shards 5-8 the rest on Linux
     # (POOLED_MACOS_SHARDS in scripts/test-shard-plan.ts; the runner refuses a
-    # shard on the wrong host). Light PRs defer the macOS pool and report its
-    # selected paths; labels opt into tiers. Integration job names stay unchanged.
+    # shard on the wrong host). On light PRs changing native-authored code or
+    # tests, shard 1 covers just that Mac group. Other Mac tests stay deferred.
     runs-on: ${{ (needs.changes.outputs.draft == 'true' || (needs.changes.outputs.test_layout == 'pooled' && matrix.shard > 4)) && 'ubuntu-latest' || 'macos-15' }}
     # Four macOS shards plan about 16 min each, so a slow GitHub-hosted macOS
     # runner stays below the 30 min file-runner deadline (HACK-3033); the 40 min
@@ -1064,6 +1081,8 @@ jobs:
       - name: Report selected macOS files deferred to the integration run
         if: matrix.shard == 8 && needs.changes.outputs.defer_macos == 'true'
         env:
+          HACK_TEST_AUTHORED_MACOS: ${{ needs.changes.outputs.authored_macos }}
+          HACK_TEST_DRAFT: ${{ needs.changes.outputs.draft }}
           HACK_TEST_SELECTION: ${{ needs.changes.outputs.test_files }}
         run: bun scripts/test-shard.ts report-deferred
       - name: Typecheck (Turbo)
@@ -1097,6 +1116,7 @@ jobs:
           HACK_TEST_SELECTION: ${{ needs.changes.outputs.test_files }}
           HACK_TEST_DRAFT: ${{ needs.changes.outputs.draft }}
           HACK_TEST_DEFER_MACOS: ${{ needs.changes.outputs.defer_macos }}
+          HACK_TEST_AUTHORED_MACOS: ${{ needs.changes.outputs.authored_macos }}
         # Transfer the fixed list only when Linux shard 8 is scheduled.
         # All participating jobs belong to the required test matrix.
         run: >-

@@ -69,8 +69,10 @@ import {
 import {
   freezeImportValue,
   mapLegacyNativeBranchStorageAdoption,
+  mapLegacyNativeRetainedBasicBuild,
   mapLegacyNativeRetainedFileStorage,
   mapLegacyNativeRetainedRouting,
+  mapLegacyNativeRetainedSourceBind,
   mapLegacyNativeStorageAdoption,
 } from "./native-config-import-plan.ts";
 import type { LegacyComposeSourceBindIntent } from "./native-config-import-storage.ts";
@@ -1419,6 +1421,93 @@ export type LegacyComposeAdoptionBinding = {
     };
   }>;
 };
+
+type PreparationInputs = Awaited<
+  ReturnType<LegacyComposeAdoptionBinding["resolvePreparationInputs"]>
+>;
+
+/**
+ * Preview and preparation must describe the same verified source mapping.
+ * Pass the original inputs through. Their private source text is non-enumerable.
+ */
+export function mapLegacyComposePreparation(acquired: PreparationInputs) {
+  // Versions 6, 10 and 11 require static authored bridges. Projected source
+  // combinations need a separate selected owner, never a binding alias.
+  if (
+    acquired.binding.binding_version === 4 ||
+    acquired.binding.binding_version === 6 ||
+    (acquired.binding.binding_version === 13 &&
+      (!acquired.branch ||
+        acquired.build ||
+        acquired.sourceBindProof ||
+        acquired.projection)) ||
+    ((acquired.binding.binding_version === 3 ||
+      acquired.binding.binding_version === 5) &&
+      acquired.projection)
+  ) {
+    return undefined;
+  }
+  if (acquired.fileProof) {
+    return mapLegacyNativeRetainedFileStorage(acquired);
+  }
+  if (acquired.sourceBindProof) {
+    return mapLegacyNativeRetainedSourceBind(acquired);
+  }
+  if (acquired.build) {
+    return mapLegacyNativeRetainedBasicBuild(acquired);
+  }
+  if (acquired.branch) {
+    return mapLegacyNativeBranchStorageAdoption(acquired);
+  }
+  return acquired.binding.binding_version === 14
+    ? mapLegacyNativeRetainedRouting(acquired)
+    : mapLegacyNativeStorageAdoption(acquired);
+}
+
+/** Check the same normalized candidate and binding before admitting either path. */
+export function supportedLegacyComposePreparationPlan(
+  acquired: PreparationInputs,
+  candidateText: string
+) {
+  const candidate: unknown = JSON.parse(candidateText);
+  const retainedPlan = legacyComposeRetainedPlan(candidate);
+  if (
+    (acquired.fileProof &&
+      (acquired.binding.binding_version !== 1 ||
+        acquired.projection ||
+        acquired.branch ||
+        acquired.build ||
+        acquired.sourceBindProof ||
+        retainedPlan.requiresV5 ||
+        retainedPlan.requiresV7)) ||
+    (acquired.sourceBindProof &&
+      (acquired.binding.binding_version !== 12 ||
+        acquired.projection !== undefined ||
+        acquired.build ||
+        acquired.branch ||
+        retainedPlan.requiresV5 ||
+        retainedPlan.requiresV7)) ||
+    (acquired.build &&
+      (acquired.binding.binding_version !== 1 ||
+        acquired.projection !== undefined ||
+        retainedPlan.requiresV5 ||
+        retainedPlan.requiresV7)) ||
+    (retainedPlan.requiresV7 &&
+      (acquired.projection ||
+        acquired.binding.binding_version !== 1 ||
+        !legacyComposeAdoptionCandidateSupported(candidate)))
+  ) {
+    return undefined;
+  }
+  if (acquired.binding.binding_version === 5 && retainedPlan.requiresV5) {
+    return undefined;
+  }
+  if (acquired.branch && (retainedPlan.requiresV5 || retainedPlan.requiresV7)) {
+    return undefined;
+  }
+  return retainedPlan;
+}
+
 function translate(error: unknown, signal?: AbortSignal): never {
   retainLegacyAdoptionLocalRefusal(error);
   cancelled(signal);

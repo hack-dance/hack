@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises";
-import { basename, dirname, resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
 import {
@@ -19,10 +19,7 @@ import {
   parseProjectSelectorOption,
   resolveRegisteredProjectOption,
 } from "../cli/project-selector.ts";
-import {
-  HACK_PROJECT_DIR_PRIMARY,
-  PROJECT_COMPOSE_FILENAME,
-} from "../constants.ts";
+import { PROJECT_COMPOSE_FILENAME } from "../constants.ts";
 import { requestDaemonJson } from "../daemon/client.ts";
 import {
   type AutostartGlobalView,
@@ -39,11 +36,8 @@ import { emitCliResult, okResult } from "../lib/cli-result.ts";
 import { readComposeProvider } from "../lib/compose-provider.ts";
 import {
   formatStaleEnvSummary,
-  type InstanceEnvFreshness,
-  inspectComposeInstanceEnvFreshness,
   inspectNativeInstanceEnvFreshness,
   serializePsEnvFreshness,
-  serializeStatusEnvFreshness,
 } from "../lib/env-freshness.ts";
 import { isRecord } from "../lib/guards.ts";
 import { confirmSafe } from "../lib/interactivity.ts";
@@ -119,6 +113,12 @@ import {
   resolveRawRequestedBranchFilter,
   resolveRequestedBranchFilter,
 } from "./projects-branch-filter.ts";
+import {
+  buildStatusEnvFreshness,
+  overlayStatusEnvFreshness,
+  type ProjectStatusEnvFreshness,
+  statusEnvFields,
+} from "./projects-env-freshness.ts";
 
 const optDetails = defineOption({
   name: "details",
@@ -1010,16 +1010,16 @@ async function runProjects(opts: {
           })
         )
       : projectedViews;
-  const envFreshnessByName =
+  const envFreshnessByView =
     opts.status && !opts.summary && runtime.ok
       ? await profiler.measure("env_freshness_ms", () =>
-          buildStatusEnvFreshnessByName({
+          buildStatusEnvFreshness({
             views,
             branch,
             cwd: opts.cwd ?? process.cwd(),
           })
         )
-      : new Map<string, ProjectStatusEnvFreshness>();
+      : new Map<ProjectView, ProjectStatusEnvFreshness>();
   const metaByName = opts.meta
     ? await profiler.measure("metadata_ms", () =>
         buildMetaByProjectName({ views })
@@ -1049,7 +1049,7 @@ async function runProjects(opts: {
       runtime,
       views,
       metaByName,
-      envFreshnessByName,
+      envFreshnessByView,
     });
     return 0;
   }
@@ -1139,7 +1139,7 @@ async function runProjects(opts: {
         caddyIp,
         runtimeOk: runtime.ok,
         meta: opts.meta ? (metaByName.get(p.name) ?? null) : null,
-        envFreshness: envFreshnessByName.get(p.name) ?? null,
+        envFreshness: envFreshnessByView.get(p) ?? null,
       });
     }
   }
@@ -1406,356 +1406,6 @@ type RuntimeRecoveryNotice = {
   readonly lines: readonly string[];
 };
 
-type ProjectStatusEnvFreshness = {
-  readonly base: InstanceEnvFreshness | null;
-  readonly branches: ReadonlyMap<string, InstanceEnvFreshness>;
-};
-
-const STATUS_ENV_FRESHNESS_CONCURRENCY = 4;
-
-async function canonicalizePath(targetPath: string): Promise<string> {
-  const resolved = resolve(targetPath);
-  return await realpath(resolved).catch(() => resolved);
-}
-
-async function resolveCurrentCheckoutRoot(cwd: string): Promise<string | null> {
-  const ctx = await findProjectContext(cwd).catch(() => null);
-  return ctx ? await canonicalizePath(ctx.projectRoot) : null;
-}
-
-async function resolveStatusApplyCommandPath(opts: {
-  readonly cwdProjectRoot: string | null;
-  readonly checkoutRoot: string;
-}): Promise<string | null> {
-  const canonicalCheckout = await canonicalizePath(opts.checkoutRoot);
-  if (
-    opts.cwdProjectRoot !== null &&
-    opts.cwdProjectRoot === canonicalCheckout
-  ) {
-    return null;
-  }
-  return opts.checkoutRoot;
-}
-
-async function mapWithConcurrency<T, R>(opts: {
-  readonly items: readonly T[];
-  readonly limit: number;
-  readonly worker: (item: T) => Promise<R>;
-}): Promise<R[]> {
-  if (opts.items.length === 0) {
-    return [];
-  }
-  const results = new Array<R>(opts.items.length);
-  let nextIndex = 0;
-  const workerCount = Math.min(Math.max(1, opts.limit), opts.items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < opts.items.length) {
-        const index = nextIndex;
-        nextIndex += 1;
-        const item = opts.items[index];
-        if (item !== undefined) {
-          results[index] = await opts.worker(item);
-        }
-      }
-    })
-  );
-  return results;
-}
-
-function resolveRuntimeCheckoutPaths(opts: {
-  readonly workingDir: string | null | undefined;
-  readonly fallbackRepoRoot: string;
-  readonly fallbackProjectDir: string;
-}): { readonly projectRoot: string; readonly projectDir: string } {
-  const workingDir = opts.workingDir?.trim();
-  if (!workingDir) {
-    return {
-      projectRoot: opts.fallbackRepoRoot,
-      projectDir: opts.fallbackProjectDir,
-    };
-  }
-  const resolved = resolve(workingDir);
-  if (basename(resolved) === HACK_PROJECT_DIR_PRIMARY) {
-    return {
-      projectRoot: dirname(resolved),
-      projectDir: resolved,
-    };
-  }
-  return {
-    projectRoot: opts.fallbackRepoRoot,
-    projectDir: opts.fallbackProjectDir,
-  };
-}
-
-function runningServicesFromRuntimeProject(
-  runtime: RuntimeProject | null | undefined
-): readonly string[] {
-  if (!runtime) {
-    return [];
-  }
-  const out: string[] = [];
-  for (const [service, info] of runtime.services.entries()) {
-    if (info.containers.some((container) => container.state === "running")) {
-      out.push(service);
-    }
-  }
-  return out;
-}
-
-function runningServicesFromSerializedRuntime(
-  runtime: unknown
-): readonly string[] {
-  if (!(isRecord(runtime) && Array.isArray(runtime.services))) {
-    return [];
-  }
-  const out: string[] = [];
-  for (const svc of runtime.services) {
-    if (!isRecord(svc) || typeof svc.service !== "string") {
-      continue;
-    }
-    const containers = Array.isArray(svc.containers) ? svc.containers : [];
-    const hasRunning = containers.some(
-      (container) => isRecord(container) && container.state === "running"
-    );
-    if (hasRunning) {
-      out.push(svc.service);
-    }
-  }
-  return out;
-}
-
-async function buildStatusEnvFreshnessByName(opts: {
-  readonly branch?: string | null;
-  readonly views: readonly ProjectView[];
-  readonly cwd: string;
-}): Promise<Map<string, ProjectStatusEnvFreshness>> {
-  const out = new Map<string, ProjectStatusEnvFreshness>();
-  const cwdProjectRoot = await resolveCurrentCheckoutRoot(opts.cwd);
-  await mapWithConcurrency({
-    items: opts.views,
-    limit: STATUS_ENV_FRESHNESS_CONCURRENCY,
-    worker: async (view) => {
-      if (
-        view.kind !== "registered" ||
-        !view.repoRoot ||
-        !view.projectDir ||
-        view.inputDiagnostic ||
-        view.projectFormat === "native"
-      ) {
-        return;
-      }
-      const baseComposeProject =
-        view.runtime?.project || view.composeProject || view.name;
-      const baseRunning = runningServicesFromRuntimeProject(view.runtime);
-      const baseCheckout = resolveRuntimeCheckoutPaths({
-        workingDir: view.runtime?.workingDir,
-        fallbackRepoRoot: view.repoRoot,
-        fallbackProjectDir: view.projectDir,
-      });
-      const baseCommandPath =
-        baseRunning.length > 0
-          ? await resolveStatusApplyCommandPath({
-              cwdProjectRoot,
-              checkoutRoot: baseCheckout.projectRoot,
-            })
-          : null;
-      const base =
-        baseRunning.length > 0
-          ? await inspectComposeInstanceEnvFreshness({
-              projectRoot: baseCheckout.projectRoot,
-              projectDir: baseCheckout.projectDir,
-              composeProject: baseComposeProject,
-              branch: opts.branch ?? null,
-              projectName: view.name,
-              commandPath: baseCommandPath,
-              runningServices: baseRunning,
-              allServiceNames: view.definedServices ?? undefined,
-            }).catch(() => null)
-          : null;
-
-      const branches = new Map<string, InstanceEnvFreshness>();
-      await mapWithConcurrency({
-        items: view.branchRuntime,
-        limit: STATUS_ENV_FRESHNESS_CONCURRENCY,
-        worker: async (entry) => {
-          const running = runningServicesFromRuntimeProject(entry.runtime);
-          if (running.length === 0) {
-            return;
-          }
-          const checkout = resolveRuntimeCheckoutPaths({
-            workingDir: entry.runtime.workingDir,
-            fallbackRepoRoot: view.repoRoot ?? baseCheckout.projectRoot,
-            fallbackProjectDir: view.projectDir ?? baseCheckout.projectDir,
-          });
-          const commandPath = await resolveStatusApplyCommandPath({
-            cwdProjectRoot,
-            checkoutRoot: checkout.projectRoot,
-          });
-          const composeProject =
-            entry.runtime.project ||
-            entry.composeProject ||
-            `${baseComposeProject}--${entry.branch}`;
-          const freshness = await inspectComposeInstanceEnvFreshness({
-            projectRoot: checkout.projectRoot,
-            projectDir: checkout.projectDir,
-            composeProject,
-            branch: entry.branch,
-            projectName: view.name,
-            commandPath,
-            runningServices: running,
-            allServiceNames: view.definedServices ?? undefined,
-          }).catch(() => null);
-          if (freshness) {
-            branches.set(entry.branch, freshness);
-          }
-        },
-      });
-
-      if (base !== null || branches.size > 0) {
-        out.set(view.name, { base, branches });
-      }
-    },
-  });
-  return out;
-}
-
-async function overlayStatusEnvFreshness(opts: {
-  readonly rows: readonly unknown[];
-  readonly cwd: string;
-}): Promise<readonly unknown[]> {
-  const cwdProjectRoot = await resolveCurrentCheckoutRoot(opts.cwd);
-  return await mapWithConcurrency({
-    items: opts.rows,
-    limit: STATUS_ENV_FRESHNESS_CONCURRENCY,
-    worker: async (row) => {
-      if (
-        !isRecord(row) ||
-        row.kind !== "registered" ||
-        typeof row.name !== "string" ||
-        typeof row.repo_root !== "string" ||
-        typeof row.project_dir !== "string" ||
-        row.input_diagnostic ||
-        row.engine === "native"
-      ) {
-        return row;
-      }
-      const runtimeBaseProject =
-        isRecord(row.runtime) && typeof row.runtime.project === "string"
-          ? row.runtime.project
-          : "";
-      const baseComposeProject =
-        runtimeBaseProject ||
-        (typeof row.compose_project === "string" && row.compose_project
-          ? row.compose_project
-          : row.name);
-      const baseRunning = runningServicesFromSerializedRuntime(row.runtime);
-      const baseWorkingDir =
-        isRecord(row.runtime) && typeof row.runtime.working_dir === "string"
-          ? row.runtime.working_dir
-          : null;
-      const baseCheckout = resolveRuntimeCheckoutPaths({
-        workingDir: baseWorkingDir,
-        fallbackRepoRoot: row.repo_root,
-        fallbackProjectDir: row.project_dir,
-      });
-      const baseCommandPath =
-        baseRunning.length > 0
-          ? await resolveStatusApplyCommandPath({
-              cwdProjectRoot,
-              checkoutRoot: baseCheckout.projectRoot,
-            })
-          : null;
-      const baseFreshness =
-        baseRunning.length > 0
-          ? await inspectComposeInstanceEnvFreshness({
-              projectRoot: baseCheckout.projectRoot,
-              projectDir: baseCheckout.projectDir,
-              composeProject: baseComposeProject,
-              branch: null,
-              projectName: row.name,
-              commandPath: baseCommandPath,
-              runningServices: baseRunning,
-            }).catch(() => null)
-          : null;
-
-      const rawBranches = Array.isArray(row.branch_runtime)
-        ? row.branch_runtime
-        : null;
-      const branchRuntime = rawBranches
-        ? await mapWithConcurrency({
-            items: rawBranches,
-            limit: STATUS_ENV_FRESHNESS_CONCURRENCY,
-            worker: async (branchRow) => {
-              if (
-                !isRecord(branchRow) ||
-                typeof branchRow.branch !== "string"
-              ) {
-                return branchRow;
-              }
-              const running = runningServicesFromSerializedRuntime(
-                branchRow.runtime
-              );
-              if (running.length === 0) {
-                return branchRow;
-              }
-              const workingDir =
-                isRecord(branchRow.runtime) &&
-                typeof branchRow.runtime.working_dir === "string"
-                  ? branchRow.runtime.working_dir
-                  : null;
-              const checkout = resolveRuntimeCheckoutPaths({
-                workingDir,
-                fallbackRepoRoot: row.repo_root as string,
-                fallbackProjectDir: row.project_dir as string,
-              });
-              const commandPath = await resolveStatusApplyCommandPath({
-                cwdProjectRoot,
-                checkoutRoot: checkout.projectRoot,
-              });
-              const runtimeBranchProject =
-                isRecord(branchRow.runtime) &&
-                typeof branchRow.runtime.project === "string"
-                  ? branchRow.runtime.project
-                  : "";
-              const composeProject =
-                runtimeBranchProject ||
-                (typeof branchRow.compose_project === "string" &&
-                branchRow.compose_project
-                  ? branchRow.compose_project
-                  : `${baseComposeProject}--${branchRow.branch}`);
-              const freshness = await inspectComposeInstanceEnvFreshness({
-                projectRoot: checkout.projectRoot,
-                projectDir: checkout.projectDir,
-                composeProject,
-                branch: branchRow.branch,
-                projectName: row.name as string,
-                commandPath,
-                runningServices: running,
-              }).catch(() => null);
-              return freshness
-                ? {
-                    ...branchRow,
-                    env_freshness: serializeStatusEnvFreshness(freshness),
-                  }
-                : branchRow;
-            },
-          })
-        : undefined;
-
-      return {
-        ...row,
-        ...(baseFreshness
-          ? { env_freshness: serializeStatusEnvFreshness(baseFreshness) }
-          : {}),
-        ...(branchRuntime !== undefined
-          ? { branch_runtime: branchRuntime }
-          : {}),
-      };
-    },
-  });
-}
-
 function outputProjectsJson(opts: {
   readonly status: boolean;
   readonly branch: string | null;
@@ -1777,7 +1427,10 @@ function outputProjectsJson(opts: {
   readonly runtime: Awaited<ReturnType<typeof readRuntimeProjects>>;
   readonly views: readonly ProjectView[];
   readonly metaByName: ReadonlyMap<string, ProjectMeta>;
-  readonly envFreshnessByName?: ReadonlyMap<string, ProjectStatusEnvFreshness>;
+  readonly envFreshnessByView?: ReadonlyMap<
+    ProjectView,
+    ProjectStatusEnvFreshness
+  >;
 }): void {
   const runtimeMeta = formatRuntimeMeta({ runtime: opts.runtime });
   const payload = {
@@ -1817,38 +1470,10 @@ function outputProjectsJson(opts: {
           : serializeProjectView(view);
         const freshness = opts.summary
           ? undefined
-          : opts.envFreshnessByName?.get(view.name);
-        const branchRuntime =
-          freshness &&
-          freshness.branches.size > 0 &&
-          Array.isArray(serialized.branch_runtime)
-            ? serialized.branch_runtime.map((branchRow: unknown) => {
-                if (
-                  !isRecord(branchRow) ||
-                  typeof branchRow.branch !== "string"
-                ) {
-                  return branchRow;
-                }
-                const branchFreshness = freshness.branches.get(
-                  branchRow.branch
-                );
-                return branchFreshness
-                  ? {
-                      ...branchRow,
-                      env_freshness:
-                        serializeStatusEnvFreshness(branchFreshness),
-                    }
-                  : branchRow;
-              })
-            : undefined;
+          : opts.envFreshnessByView?.get(view);
         return {
           ...serialized,
-          ...(freshness?.base
-            ? { env_freshness: serializeStatusEnvFreshness(freshness.base) }
-            : {}),
-          ...(branchRuntime !== undefined
-            ? { branch_runtime: branchRuntime }
-            : {}),
+          ...statusEnvFields(serialized, freshness),
           provider:
             view.engineSelection?.engine === "compose" ? opts.provider : null,
           autostart: serializeProjectAutostart(view.autostart, {
@@ -1946,6 +1571,17 @@ async function renderProjectDetails(opts: {
       `stale (${formatStaleEnvSummary(opts.envFreshness.base)}) — apply with: ${opts.envFreshness.base.applyCommand}`,
     ]);
   }
+  for (const {
+    root,
+    freshness: env,
+  } of opts.envFreshness?.worktrees.values() ?? []) {
+    if (env.stale && env.applyCommand) {
+      meta.push([
+        `Env (${root})`,
+        `stale (${formatStaleEnvSummary(env)}) — apply with: ${env.applyCommand}`,
+      ]);
+    }
+  }
   if (p.inputDiagnostic) {
     meta.push(["Input diagnostic", p.inputDiagnostic.message]);
   }
@@ -2025,9 +1661,9 @@ async function renderProjectDetails(opts: {
 
   if (opts.runtimeOk && p.branchRuntime.length > 0) {
     const sortedBranches = p.branchRuntime
-      .slice()
-      .sort((a, b) => a.branch.localeCompare(b.branch));
-    const branchRows = sortedBranches.map((entry) => {
+      .map((entry, index) => ({ entry, index }))
+      .sort((a, b) => a.entry.branch.localeCompare(b.entry.branch));
+    const branchRows = sortedBranches.map(({ entry }) => {
       const running = countRunningServices(entry.runtime);
       const total = entry.runtime.services.size;
       const state = summarizeServiceState({ running, total });
@@ -2045,8 +1681,8 @@ async function renderProjectDetails(opts: {
       rows: branchRows,
     });
 
-    const staleBranchLines = sortedBranches.flatMap((entry) => {
-      const freshness = opts.envFreshness?.branches.get(entry.branch);
+    const staleBranchLines = sortedBranches.flatMap(({ entry, index }) => {
+      const freshness = opts.envFreshness?.branches.get(index);
       if (!(freshness?.stale && freshness.applyCommand)) {
         return [];
       }

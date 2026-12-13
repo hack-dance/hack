@@ -4,12 +4,17 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
+  rename,
   rm,
   utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { overlayStatusEnvFreshness } from "../src/commands/projects-env-freshness.ts";
+import { DAEMON_CLI_VERSION } from "../src/daemon/client.ts";
+import { daemonSocketsFitInDir } from "../src/daemon/paths.ts";
 import { withComposeServiceEnvFingerprints } from "../src/lib/compose-env-fingerprint.ts";
 import {
   buildEnvApplyCommand,
@@ -22,6 +27,7 @@ import {
   saveNativeEnvFingerprint,
 } from "../src/lib/native-env-fingerprint-state.ts";
 import { upsertProjectRuntimeStateEntry } from "../src/lib/project-runtime-state.ts";
+import { runFixtureGit } from "./helpers/fixture-git.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const CLI = resolve(import.meta.dir, "..", "index.ts");
@@ -245,6 +251,39 @@ describe("inspectComposeInstanceEnvFreshness", () => {
     expect(JSON.stringify(staleOne)).not.toContain("WEB_FLAG");
     expect(formatStaleEnvSummary(staleOne!)).toBe(
       "Env changed since this instance started (web)"
+    );
+
+    // A branch slug can occur under multiple Compose owners. A stale running
+    // branch must not lend its command to a stopped sibling in a daemon row.
+    const sibling = (project: string, state: string) => ({
+      branch: "feat-1",
+      runtime: {
+        project,
+        working_dir: projectDir,
+        services: ["web", "worker"].map((service) => ({
+          service,
+          containers: [{ state }],
+        })),
+      },
+    });
+    const stopped = sibling("legacy--feat-1", "exited");
+    const running = sibling("sample--feat-1", "running");
+    const [cached] = await overlayStatusEnvFreshness({
+      cwd: projectRoot,
+      rows: [
+        {
+          kind: "registered",
+          name: "sample",
+          repo_root: projectRoot,
+          project_dir: projectDir,
+          branch_runtime: [stopped, running],
+        },
+      ],
+    });
+    expect(cached).not.toHaveProperty("branch_runtime.0.env_freshness");
+    expect(cached).toHaveProperty(
+      "branch_runtime.1.env_freshness.apply_command",
+      "hack env apply --branch feat-1 --service web"
     );
 
     // Breaking overlay YAML falls back to mtime detection without echoing content.
@@ -689,6 +728,248 @@ describe("HACK-3260 CLI stale env detection and hack env apply --branch", () => 
     );
     expect(freshnessAfter?.status).toBe("ok");
   }, 120_000);
+
+  test("status reports the running base in a linked worktree with auto_branch off, directly and from the daemon", async () => {
+    const root = await realpath(await mkdtemp("/tmp/hack-wt-env-"));
+    tempRoots.push(root);
+    const primary = join(root, "primary");
+    const worktree = join(root, "linked");
+    const hackDir = join(worktree, ".hack");
+    const home = join(root, "home");
+    const state = join(home, ".hack");
+    const daemon = join(state, "daemon");
+    const bin = join(root, "bin");
+    expect(daemonSocketsFitInDir({ dir: daemon, platform: "darwin" })).toBe(
+      true
+    );
+    await mkdir(primary);
+    await mkdir(daemon, { recursive: true });
+    await mkdir(bin);
+    for (const args of [
+      ["init", "-b", "main"],
+      ["commit", "--allow-empty", "-m", "fixture"],
+      ["worktree", "add", "-b", "feature", worktree],
+    ]) {
+      const result = await runFixtureGit({ cwd: primary, args });
+      expect(result.exitCode, result.stderr).toBe(0);
+    }
+    for (const checkout of [primary, worktree]) {
+      const dir = join(checkout, ".hack");
+      await mkdir(dir);
+      await writeFile(
+        join(dir, "hack.config.json"),
+        JSON.stringify({
+          name: "sample",
+          worktree: { auto_branch: false },
+          internal: { dns: false, tls: false },
+        })
+      );
+      const name = checkout === primary ? "sample" : "linked_stack";
+      await writeFile(
+        join(dir, "docker-compose.yml"),
+        `name: ${name}\nservices:\n  web: { image: alpine:3.22 }\n  worker: { image: alpine:3.22 }\n`
+      );
+    }
+    const envFile = join(hackDir, "hack.env.default.yaml");
+    const writeMode = (mode: string) =>
+      writeFile(
+        envFile,
+        `version: 1\nenvironment: default\nsecretsprovider: project_key\nvalues:\n  web:\n    MODE: ${mode}\n`
+      );
+    await writeMode("before");
+    await writeFile(
+      join(state, "projects.json"),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          {
+            id: "proj-worktree",
+            name: "sample",
+            repoRoot: primary,
+            projectDir: join(primary, ".hack"),
+            projectDirName: ".hack",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            lastSeenAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      })
+    );
+    await writeFile(join(bin, "docker"), buildDockerStub({ root, hackDir }), {
+      mode: 0o755,
+    });
+    const run = async (cwd: string, ...args: string[]) => {
+      const child = Bun.spawn([process.execPath, CLI, ...args], {
+        cwd,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: privateCliEnv({
+          root,
+          home,
+          env: {
+            PATH: `${bin}:/usr/bin:/bin`,
+            HACK_HOME: state,
+            HACK_RUNTIME_BACKEND: "compose",
+            HACK_NO_INTERACTIVE: "1",
+            NO_COLOR: "1",
+          },
+        }),
+      });
+      const [exit, out, err] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      expect(exit, err).toBe(0);
+      expect(out + err).not.toContain("edited-canary");
+      return out;
+    };
+    await run(worktree, "up", "--detach", "--json");
+    const snapshot = JSON.parse(
+      await run(primary, "projects", "--json", "--no-daemon")
+    );
+    const [row] = snapshot.projects;
+    expect(row.runtime).toBeNull();
+    expect(row.branch_runtime).toEqual([]);
+    expect(row.branch_copies).toMatchObject([
+      {
+        branch: null,
+        checkout: { root: worktree },
+        runtime: { project: "linked_stack" },
+      },
+    ]);
+    expect(row.branch_copies[0]).not.toHaveProperty("env_freshness");
+    await writeMode("edited-canary");
+    const command = `hack env apply --path ${worktree} --service web`;
+    const direct = JSON.parse(await run(primary, "status", "--json"));
+    expect(direct.projects[0]).not.toHaveProperty("env_freshness");
+    expect(direct.projects[0].branch_copies[0].env_freshness).toMatchObject({
+      stale: true,
+      stale_services: ["web"],
+      apply_command: command,
+    });
+    expect(await run(primary, "status")).toContain(command);
+    let requests = 0;
+    const server = Bun.serve({
+      unix: join(daemon, "hackd.sock"),
+      fetch(request) {
+        if (new URL(request.url).pathname === "/v1/status") {
+          return Response.json({ version: DAEMON_CLI_VERSION });
+        }
+        if (new URL(request.url).pathname !== "/v1/projects") {
+          return new Response(null, { status: 404 });
+        }
+        requests++;
+        return Response.json({ ...snapshot, from_fixture: true });
+      },
+    });
+    try {
+      const cached = JSON.parse(await run(worktree, "status", "--json"));
+      expect(requests).toBeGreaterThan(0);
+      expect(cached.from_fixture).toBe(true);
+      expect(cached.projects[0].branch_copies[0].env_freshness).toMatchObject({
+        stale: true,
+        apply_command: "hack env apply --service web",
+      });
+      // Rows can share a root in a daemon snapshot. Never lend the valid
+      // copy's refresh command to a stopped or differently owned neighbor.
+      const live = row.branch_copies[0];
+      row.branch_copies = [
+        { ...live, compose_project: "other_stack" },
+        {
+          ...live,
+          runtime: { ...live.runtime, working_dir: join(primary, ".hack") },
+        },
+        { ...live, checkout: { ...live.checkout, root: primary } },
+        { ...live, branch: "feature" },
+        { ...live, runtime: null },
+        live,
+      ];
+      const mixed = JSON.parse(await run(primary, "status", "--json"));
+      expect(mixed.from_fixture).toBe(true);
+      const copies = mixed.projects[0].branch_copies;
+      expect(copies).toHaveLength(6);
+      for (const copy of copies.slice(0, 5)) {
+        expect(copy).not.toHaveProperty("env_freshness");
+      }
+      expect(copies.at(-1).env_freshness).toMatchObject({
+        stale: true,
+        stale_services: ["web"],
+        apply_command: command,
+      });
+      row.branch_copies = [live];
+      // Keep the snapshot internally consistent while changing the checkout
+      // that the advertised refresh command would actually resolve.
+      const config = join(hackDir, "hack.config.json");
+      const compose = join(hackDir, "docker-compose.yml");
+      const native = join(hackDir, "hack.project.json");
+      for (const [file, contents] of [
+        [config, '{"worktree":{"auto_branch":true}}'],
+        [compose, "name: other_stack\nservices: {}\n"],
+        [compose, "services: [broken"],
+        [native, "{}"],
+      ] as const) {
+        const original = file === native ? null : await readFile(file);
+        await writeFile(file, contents);
+        try {
+          const changed = JSON.parse(await run(primary, "status", "--json"));
+          expect(changed.from_fixture).toBe(true);
+          expect(
+            changed.projects[0].branch_copies[0],
+            contents
+          ).not.toHaveProperty("env_freshness");
+        } finally {
+          if (original) {
+            await writeFile(file, original);
+          } else {
+            await rm(file);
+          }
+        }
+      }
+      // A stale registration invalidates the entire daemon response. The
+      // fallback must recompute the command using the live checkout.
+      row.repo_root = worktree;
+      const staleRegistry = JSON.parse(await run(primary, "status", "--json"));
+      expect(staleRegistry).not.toHaveProperty("from_fixture");
+      expect(
+        staleRegistry.projects[0].branch_copies[0].env_freshness
+      ).toMatchObject({
+        stale: true,
+        apply_command: command,
+      });
+      row.repo_root = primary;
+      // A cached copy can still match the registry and the Docker paths
+      // after its link to the owning repository has disappeared.
+      const link = join(worktree, ".git");
+      const parked = join(root, "parked-link");
+      await rename(link, parked);
+      try {
+        const unlinked = JSON.parse(await run(primary, "status", "--json"));
+        expect(unlinked.from_fixture).toBe(true);
+        expect(unlinked.projects[0].branch_copies[0]).not.toHaveProperty(
+          "env_freshness"
+        );
+      } finally {
+        await rename(parked, link);
+      }
+      row.branch_copies[0].runtime.services[0].containers[0].state = "exited";
+      row.branch_copies[0].runtime.services[1].containers[0].state = "exited";
+      const stopped = JSON.parse(await run(primary, "status", "--json"));
+      expect(stopped.from_fixture).toBe(true);
+      expect(stopped.projects[0].branch_copies[0]).not.toHaveProperty(
+        "env_freshness"
+      );
+    } finally {
+      await server.stop(true);
+    }
+    await run(primary, "env", "apply", "--path", worktree, "--service", "web");
+    const refreshed = JSON.parse(await run(primary, "status", "--json"));
+    expect(refreshed.projects[0].branch_copies[0].env_freshness).toMatchObject({
+      stale: false,
+      apply_command: null,
+    });
+    await run(worktree, "down");
+  }, 60_000);
 
   test("status --json emits --path for owning checkouts across outside cwd and nested linked worktrees", async () => {
     const root = await makeTempRoot("hack-3260-worktree-path-");

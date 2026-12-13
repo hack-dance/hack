@@ -84,6 +84,13 @@ recreates `api` with the overlay the project runs with. To use values you just
 set in `qa`, name it: `hack env apply --service api --env qa`. That records `qa`
 as the project's overlay, so run `hack restart --env qa` to move every service.
 
+Run `hack status` to see which running copies need an environment refresh.
+Use the command it prints for that copy. For a linked worktree with
+`worktree.auto_branch=false`, the command targets the worktree's base instance.
+From another checkout it includes `--path` and omits `--branch`. In
+`hack status --json`, look for `env_freshness` on the matching `branch_copies`
+entry. The Git branch name there is a label.
+
 ### Read plaintext values in one call
 
 ```sh

@@ -22,7 +22,7 @@
  * Usage:
  *   bun scripts/linux-v4-upgrade-qualification.ts \
  *     --scratch /abs/new/dir \
- *     [--staged-out /abs/stage/dir | --staged-dir /abs/existing/stage] \
+ *     [--staged-dir /abs/existing/stage] \
  *     [--cache-dir /abs/v4-archive-cache] \
  *     [--versions 4.3.0,4.3.1] \
  *     [--keep]
@@ -39,7 +39,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { isRecord } from "../src/lib/guards.ts";
 import { LIFECYCLE_SUPERVISOR_VERSION } from "../src/lib/lifecycle-supervisor-handshake.ts";
@@ -122,7 +122,6 @@ export function shouldRunV4UpgradeQualification(
 
 export type QualificationOptions = {
   readonly scratch: string;
-  readonly stagedOut: string | null;
   readonly stagedDir: string | null;
   readonly cacheDir: string | null;
   readonly versions: readonly V4Version[];
@@ -130,13 +129,12 @@ export type QualificationOptions = {
 };
 
 const USAGE =
-  "Usage: bun scripts/linux-v4-upgrade-qualification.ts --scratch /abs/new/dir [--staged-out /abs/stage | --staged-dir /abs/existing/stage] [--cache-dir /abs/cache] [--versions 4.3.0,4.3.1] [--keep]";
+  "Usage: bun scripts/linux-v4-upgrade-qualification.ts --scratch /abs/new/dir [--staged-dir /abs/existing/stage] [--cache-dir /abs/cache] [--versions 4.3.0,4.3.1] [--keep]";
 
 export function parseQualificationArgs(
   argv: readonly string[]
 ): QualificationOptions {
   let scratch: string | null = null;
-  let stagedOut: string | null = null;
   let stagedDir: string | null = null;
   let cacheDir: string | null = null;
   let versions: V4Version[] = ["4.3.0", "4.3.1"];
@@ -148,10 +146,6 @@ export function parseQualificationArgs(
     switch (arg) {
       case "--scratch":
         scratch = next ?? null;
-        i++;
-        break;
-      case "--staged-out":
-        stagedOut = next ?? null;
         i++;
         break;
       case "--staged-dir":
@@ -190,11 +184,7 @@ export function parseQualificationArgs(
   if (!(scratch && isAbsolute(scratch))) {
     throw new Error(`--scratch must be an absolute path. ${USAGE}`);
   }
-  if (stagedOut !== null && stagedDir !== null) {
-    throw new Error(`Use --staged-out or --staged-dir, not both. ${USAGE}`);
-  }
   for (const [label, value] of [
-    ["--staged-out", stagedOut],
     ["--staged-dir", stagedDir],
     ["--cache-dir", cacheDir],
   ] as const) {
@@ -205,7 +195,6 @@ export function parseQualificationArgs(
 
   return {
     scratch,
-    stagedOut,
     stagedDir,
     cacheDir,
     versions,
@@ -267,20 +256,32 @@ export function inspectTarArchiveEntries(opts: {
 
 /**
  * Renders the fail-closed test-local fetch seam for either the legacy v4
- * updater (no out-of-archive digest) or the source v5 repair CLI (with exact
- * staged SHA-256 digest). Any unexpected URL, method, or preconnect fails closed
- * and records an `unrecognized:` entry so the caller can assert zero leaks.
+ * updater (no out-of-archive digest, optional offline denial of the trial's
+ * own local daemon Unix socket status probe) or the source v5 repair CLI (with
+ * exact staged SHA-256 digest and no daemon probe allowance). Records safe
+ * categories only (never arbitrary URLs), and fails closed on any unexpected
+ * URL, method, or preconnect.
  */
 export function renderMockReleasePreloadScript(opts: {
   readonly archiveName: string;
   readonly tag: string;
   readonly includeDigest: boolean;
+  readonly allowLocalDaemonStatus?: boolean;
 }): string {
   const metadataUrl = `https://api.github.com/repos/hack-dance/hack/releases/tags/${opts.tag}`;
   const downloadUrl = `https://github.com/hack-dance/hack/releases/download/${opts.tag}/${opts.archiveName}`;
   const assetExpr = opts.includeDigest
     ? '{ name, browser_download_url: url, digest: "sha256:" + process.env.QUALIFICATION_DIGEST }'
     : "{ name, browser_download_url: url }";
+  const daemonCheckLines = opts.allowLocalDaemonStatus
+    ? [
+        '    const unixSocket = init && typeof init === "object" && "unix" in init && typeof (init as { unix?: unknown }).unix === "string" ? (init as { unix: string }).unix : null;',
+        '    if (address === "http://localhost/v1/status" && unixSocket !== null && process.env.QUALIFICATION_DAEMON_SOCK && unixSocket === process.env.QUALIFICATION_DAEMON_SOCK) {',
+        '      note("local-daemon-status");',
+        '      throw new Error("local daemon offline");',
+        "    }",
+      ]
+    : [];
 
   return [
     "// Test-local fail-closed release response seam for v4 -> v5 qualification.",
@@ -296,9 +297,10 @@ export function renderMockReleasePreloadScript(opts: {
     '    const address = typeof ref === "string" ? ref : ref instanceof URL ? ref.href : ref.url;',
     '    const method = init?.method ?? (ref instanceof Request ? ref.method : "GET");',
     '    if (method !== "GET") {',
-    "      note(`unrecognized-method:${method}`);",
+    '      note("unrecognized-method");',
     '      throw new Error("expected GET");',
     "    }",
+    ...daemonCheckLines,
     "    if (address === metadata) {",
     '      note("metadata");',
     `      return Response.json({ tag_name: ${JSON.stringify(opts.tag)}, assets: [${assetExpr}] });`,
@@ -308,12 +310,12 @@ export function renderMockReleasePreloadScript(opts: {
     "      const file = Bun.file(process.env.QUALIFICATION_ARCHIVE);",
     '      return new Response(file, { headers: { "content-length": String(file.size) } });',
     "    }",
-    "    note(`unrecognized:${address}`);",
+    '    note("unrecognized-url");',
     '    throw new Error("unrecognized test request");',
     "  },",
     "  {",
     "    preconnect: () => {",
-    '      note("unrecognized:preconnect");',
+    '      note("unrecognized-preconnect");',
     '      throw new Error("unexpected preconnect");',
     "    },",
     "  }",
@@ -373,7 +375,18 @@ export function redactText(text: string, values: ReadonlySet<string>): string {
     if (value.length === 0) {
       continue;
     }
-    safe = safe.replaceAll(value, REDACTED);
+    // Match short values only as standalone tokens so a 1-3 character env value
+    // (such as KEYTIMEOUT=1) does not corrupt unrelated report words/digits.
+    safe =
+      value.length < 8
+        ? safe.replace(
+            new RegExp(
+              `(?<![A-Za-z0-9_])${value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_])`,
+              "g"
+            ),
+            REDACTED
+          )
+        : safe.replaceAll(value, REDACTED);
   }
   return safe.replace(/\r\n?/g, "\n");
 }
@@ -568,6 +581,8 @@ class QualificationRun {
   ): void {
     const entry: StepRecord = {
       ...step,
+      step: redactText(step.step, this.secrets),
+      command: redactText(step.command, this.secrets),
       note: redactText(step.note, this.secrets)
         .replaceAll("\n", " ")
         .slice(0, 180),
@@ -601,8 +616,10 @@ class QualificationRun {
         ? "(withheld: may contain a synthetic secret)"
         : redactText(opts.ran.stdout, this.secrets);
       const stderr = redactText(opts.ran.stderr, this.secrets);
+      const safeStep = redactText(opts.step, this.secrets);
+      const safeCommand = redactText(opts.command, this.secrets);
       const details = [
-        `${opts.step} (${opts.command})`,
+        `${safeStep} (${safeCommand})`,
         `Exit: ${opts.ran.exit ?? "none"}`,
         "stdout:",
         stdout.slice(-4000) || "(empty)",
@@ -691,14 +708,14 @@ async function preflight(run: QualificationRun): Promise<boolean> {
     });
     return false;
   }
-  const unsafe = groupWritableAncestors(run.opts.scratch);
-  if (unsafe.length > 0) {
+  const unsafeScratch = groupWritableAncestors(run.opts.scratch);
+  if (unsafeScratch.length > 0) {
     run.record({
       step: "0 preflight scratch",
       command: "stat <scratch ancestors>",
       exit: null,
       result: "fail",
-      note: `unsafe writable ancestor(s): ${unsafe.join(", ")}`,
+      note: `unsafe writable ancestor(s): ${unsafeScratch.join(", ")}`,
     });
     return false;
   }
@@ -888,16 +905,309 @@ async function preparePublishedV4Archive(
   return { releaseDir, archivePath };
 }
 
+const DIST_BINARIES = [
+  "hack",
+  "hack-config-compiler",
+  "hack-lifecycle-supervisor",
+] as const;
+
+export type ScratchIdentity = {
+  readonly path: string;
+  readonly dev: number;
+  readonly ino: number;
+  readonly uid: number;
+};
+
+async function verifyScratchIdentity(
+  identity: ScratchIdentity
+): Promise<boolean> {
+  const info = await lstat(identity.path).catch(() => null);
+  return (
+    info?.isDirectory() === true &&
+    !info.isSymbolicLink() &&
+    info.dev === identity.dev &&
+    info.ino === identity.ino &&
+    info.uid === identity.uid &&
+    (info.mode & 0o777) === 0o700
+  );
+}
+
+/**
+ * Atomically creates a brand-new private (0700) scratch leaf without
+ * `recursive: true`. Refuses any pre-existing directory, regular file, or
+ * symlink before touching, chmodding, writing, or cleaning up anything, so
+ * outside paths and symlink targets are always preserved.
+ */
+export async function createExclusivePrivateScratch(
+  dir: string
+): Promise<ScratchIdentity> {
+  if (!isAbsolute(dir) || dirname(dir) === dir) {
+    throw new Error(`--scratch must be an absolute non-root path: ${dir}`);
+  }
+  const parent = dirname(dir);
+  const parentInfo = await stat(parent).catch(() => null);
+  if (!parentInfo?.isDirectory()) {
+    throw new Error(`--scratch parent directory does not exist: ${parent}`);
+  }
+  const unsafe = groupWritableAncestors(parent);
+  if (unsafe.length > 0) {
+    throw new Error(
+      `--scratch has unsafe writable ancestor(s): ${unsafe.join(", ")}`
+    );
+  }
+  try {
+    await mkdir(dir, { recursive: false, mode: 0o700 });
+  } catch (error: unknown) {
+    const code =
+      error instanceof Error && "code" in error
+        ? String((error as { code?: unknown }).code)
+        : "";
+    if (code === "EEXIST") {
+      throw new Error(
+        `--scratch must be a new path (already exists, left untouched): ${dir}`
+      );
+    }
+    throw error;
+  }
+  const created = await lstat(dir);
+  const expectedUid =
+    typeof process.getuid === "function" ? process.getuid() : created.uid;
+  if (
+    !created.isDirectory() ||
+    created.isSymbolicLink() ||
+    created.uid !== expectedUid
+  ) {
+    throw new Error(`--scratch failed private ownership check: ${dir}`);
+  }
+  await chmod(dir, 0o700);
+  const verified = await lstat(dir);
+  if (
+    !verified.isDirectory() ||
+    verified.isSymbolicLink() ||
+    verified.dev !== created.dev ||
+    verified.ino !== created.ino ||
+    verified.uid !== expectedUid ||
+    (verified.mode & 0o777) !== 0o700
+  ) {
+    throw new Error(`--scratch identity changed during setup: ${dir}`);
+  }
+  return {
+    path: dir,
+    dev: verified.dev,
+    ino: verified.ino,
+    uid: verified.uid,
+  };
+}
+
+/**
+ * Cleans children inside a newly created scratch leaf ONLY after re-verifying
+ * its `(dev, ino, uid, 0700, !symlink)` identity before each removal.
+ */
+export async function cleanupOwnedScratch(opts: {
+  readonly identity: ScratchIdentity;
+  readonly keepReport?: boolean;
+}): Promise<
+  { readonly ok: true } | { readonly ok: false; readonly reason: string }
+> {
+  if (!(await verifyScratchIdentity(opts.identity))) {
+    return {
+      ok: false,
+      reason: "scratch identity mismatch; refusing cleanup",
+    };
+  }
+  const entries = await readdir(opts.identity.path);
+  for (const entry of entries) {
+    if (opts.keepReport && entry === "report.md") {
+      continue;
+    }
+    if (!(await verifyScratchIdentity(opts.identity))) {
+      return {
+        ok: false,
+        reason: "scratch identity changed during cleanup; stopped",
+      };
+    }
+    await rm(join(opts.identity.path, entry), {
+      recursive: true,
+      force: true,
+    });
+  }
+  return { ok: true };
+}
+
+/**
+ * Classifies a `docker ps`/`volume ls`/`network ls` listing fail-closed:
+ * any non-zero exit, signal, or timeout is reported as unknown rather than
+ * empty/clean.
+ */
+export function classifyDockerListResult(
+  ran: Pick<Ran, "exit" | "signal" | "killedAtLimitMs" | "stdout">
+):
+  | { readonly ok: true; readonly items: readonly string[] }
+  | { readonly ok: false; readonly reason: string } {
+  if (ran.killedAtLimitMs !== null) {
+    return { ok: false, reason: `timed out at ${ran.killedAtLimitMs / 1000}s` };
+  }
+  if (ran.signal !== null) {
+    return { ok: false, reason: `signal ${String(ran.signal)}` };
+  }
+  if (ran.exit !== 0) {
+    return { ok: false, reason: `exit ${ran.exit ?? "none"}` };
+  }
+  return {
+    ok: true,
+    items: ran.stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean),
+  };
+}
+
+/**
+ * Computes the overall qualification verdict fail-closed: requires preflight
+ * success, at least one recorded step, zero failed steps, and every requested
+ * v4 version completed.
+ */
+export function evaluateQualificationOutcome(opts: {
+  readonly steps: readonly StepRecord[];
+  readonly requestedVersions: readonly V4Version[];
+  readonly completedVersions: ReadonlySet<V4Version>;
+  readonly passedPreflight: boolean;
+}): {
+  readonly ok: boolean;
+  readonly failedSteps: number;
+  readonly missingVersions: readonly V4Version[];
+  readonly reason: string;
+} {
+  const failedSteps = opts.steps.filter(
+    (step) => step.result === "fail"
+  ).length;
+  const missingVersions = opts.requestedVersions.filter(
+    (version) => !opts.completedVersions.has(version)
+  );
+  if (!opts.passedPreflight) {
+    return {
+      ok: false,
+      failedSteps,
+      missingVersions,
+      reason: "preflight did not pass",
+    };
+  }
+  if (opts.steps.length === 0) {
+    return {
+      ok: false,
+      failedSteps,
+      missingVersions,
+      reason: "no qualification steps recorded",
+    };
+  }
+  if (failedSteps > 0) {
+    return {
+      ok: false,
+      failedSteps,
+      missingVersions,
+      reason: `${failedSteps} step(s) failed`,
+    };
+  }
+  if (missingVersions.length > 0) {
+    return {
+      ok: false,
+      failedSteps,
+      missingVersions,
+      reason: `incomplete version trial(s): ${missingVersions.join(", ")}`,
+    };
+  }
+  return {
+    ok: true,
+    failedSteps: 0,
+    missingVersions: [],
+    reason: "all requested versions completed with zero failures",
+  };
+}
+
+/**
+ * Snapshots any pre-existing `dist/{hack,hack-config-compiler,hack-lifecycle-supervisor}`
+ * files before running `scripts/build-release.ts` and restores them (or removes
+ * newly created files that did not exist before) in `finally`, verifying exact
+ * SHA-256 preservation.
+ */
+export async function preserveDistBinaries<T>(opts: {
+  readonly distDir: string;
+  readonly backupDir: string;
+  readonly fn: () => Promise<T>;
+}): Promise<{
+  readonly result: T;
+  readonly preserved: boolean;
+  readonly restoredCount: number;
+  readonly removedCount: number;
+}> {
+  await mkdir(opts.backupDir, { recursive: true, mode: 0o700 });
+  type SavedEntry =
+    | {
+        readonly kind: "file";
+        readonly mode: number;
+        readonly sha256: string;
+        readonly backupPath: string;
+      }
+    | { readonly kind: "absent" }
+    | { readonly kind: "other" };
+  const saved = new Map<string, SavedEntry>();
+  for (const name of DIST_BINARIES) {
+    const target = join(opts.distDir, name);
+    const info = await lstat(target).catch(() => null);
+    if (info === null) {
+      saved.set(name, { kind: "absent" });
+    } else if (info.isFile() && !info.isSymbolicLink()) {
+      const bytes = await readFile(target);
+      const backupPath = join(opts.backupDir, name);
+      await writeFile(backupPath, bytes, { mode: info.mode & 0o777 });
+      saved.set(name, {
+        kind: "file",
+        mode: info.mode & 0o777,
+        sha256: sha256Hex(bytes),
+        backupPath,
+      });
+    } else {
+      saved.set(name, { kind: "other" });
+    }
+  }
+
+  let restoredCount = 0;
+  let removedCount = 0;
+  let preserved = true;
+  let result: T;
+  try {
+    result = await opts.fn();
+  } finally {
+    for (const [name, entry] of saved) {
+      const target = join(opts.distDir, name);
+      if (entry.kind === "file") {
+        await rm(target, { force: true });
+        await copyFile(entry.backupPath, target);
+        await chmod(target, entry.mode);
+        const restoredBytes = await readFile(target);
+        if (sha256Hex(restoredBytes) !== entry.sha256) {
+          preserved = false;
+        }
+        restoredCount++;
+      } else if (entry.kind === "absent") {
+        await rm(target, { force: true });
+        if ((await lstat(target).catch(() => null)) !== null) {
+          preserved = false;
+        }
+        removedCount++;
+      }
+    }
+  }
+  return { result, preserved, restoredCount, removedCount };
+}
+
 async function prepareStagedV5Release(
   run: QualificationRun
 ): Promise<StagedRelease> {
-  const stageRoot =
-    run.opts.stagedDir ??
-    run.opts.stagedOut ??
-    join(run.opts.scratch, "staged-v5");
+  const stageRoot = run.opts.stagedDir ?? join(run.opts.scratch, "staged-v5");
 
   if (run.opts.stagedDir === null) {
-    await mkdir(stageRoot, { recursive: true, mode: 0o700 });
+    await mkdir(stageRoot, { recursive: false, mode: 0o700 });
     const buildEnv: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
       if (typeof value === "string") {
@@ -905,18 +1215,41 @@ async function prepareStagedV5Release(
       }
     }
     buildEnv.NO_COLOR = "1";
-    const built = await runBounded({
-      argv: [
-        process.execPath,
-        "scripts/build-release.ts",
-        "--skip-tests",
-        `--version=${STAGED_V5_VERSION}`,
-        `--out=${stageRoot}`,
-      ],
-      cwd: run.repoRoot,
-      env: buildEnv,
-      timeoutMs: 600_000,
+    const {
+      result: built,
+      preserved,
+      restoredCount,
+      removedCount,
+    } = await preserveDistBinaries({
+      distDir: join(run.repoRoot, "dist"),
+      backupDir: join(run.opts.scratch, "dist-backup"),
+      fn: async () =>
+        await runBounded({
+          argv: [
+            process.execPath,
+            "scripts/build-release.ts",
+            "--skip-tests",
+            `--version=${STAGED_V5_VERSION}`,
+            `--out=${stageRoot}`,
+          ],
+          cwd: run.repoRoot,
+          env: buildEnv,
+          timeoutMs: 600_000,
+        }),
     });
+    run.record({
+      step: "2 preserve dist/ binaries across staged build",
+      command:
+        "verify dist/{hack,hack-config-compiler,hack-lifecycle-supervisor} sha256",
+      exit: preserved ? 0 : 1,
+      result: preserved ? "pass" : "fail",
+      note: preserved
+        ? `restored ${restoredCount} pre-existing, removed ${removedCount} newly built`
+        : "dist/ binary restoration hash mismatch",
+    });
+    if (!preserved) {
+      throw new Error("Failed to preserve pre-existing dist/ binaries");
+    }
     if (
       !run.recordProcess({
         step: "2 build staged v5.0.0 release",
@@ -1041,26 +1374,38 @@ async function assertExactInstalledBinary(opts: {
 async function cleanupComposeProject(
   run: QualificationRun,
   projectName: string
-): Promise<void> {
+): Promise<{ readonly ok: boolean; readonly errors: readonly string[] }> {
   const label = `label=com.docker.compose.project=${projectName}`;
-  const containers = (
+  const errors: string[] = [];
+
+  const containers = classifyDockerListResult(
     await run.sh(["docker", "ps", "-aq", "--filter", label])
-  ).stdout
-    .split("\n")
-    .filter(Boolean);
-  if (containers.length > 0) {
-    await run.sh(["docker", "rm", "-f", ...containers]);
-  }
-  for (const kind of ["volume", "network"] as const) {
-    const items = (
-      await run.sh(["docker", kind, "ls", "-q", "--filter", label])
-    ).stdout
-      .split("\n")
-      .filter(Boolean);
-    if (items.length > 0) {
-      await run.sh(["docker", kind, "rm", ...items]);
+  );
+  if (!containers.ok) {
+    errors.push(`docker ps (${projectName}): ${containers.reason}`);
+  } else if (containers.items.length > 0) {
+    const removed = await run.sh(["docker", "rm", "-f", ...containers.items]);
+    if (removed.exit !== 0) {
+      errors.push(`docker rm (${projectName}): exit ${removed.exit ?? "none"}`);
     }
   }
+
+  for (const kind of ["volume", "network"] as const) {
+    const listed = classifyDockerListResult(
+      await run.sh(["docker", kind, "ls", "-q", "--filter", label])
+    );
+    if (!listed.ok) {
+      errors.push(`docker ${kind} ls (${projectName}): ${listed.reason}`);
+    } else if (listed.items.length > 0) {
+      const removed = await run.sh(["docker", kind, "rm", ...listed.items]);
+      if (removed.exit !== 0) {
+        errors.push(
+          `docker ${kind} rm (${projectName}): exit ${removed.exit ?? "none"}`
+        );
+      }
+    }
+  }
+  return { ok: errors.length === 0, errors };
 }
 
 async function installPublishedV4(ctx: TrialContext): Promise<boolean> {
@@ -1193,6 +1538,10 @@ async function seedV4ProjectAndMarker(ctx: TrialContext): Promise<boolean> {
     }
   }
 
+  // Published v4.3.0/v4.3.1 `env set --secret` predates `--value-stdin` and
+  // requires either an interactive TTY or `KEY=VALUE` argv. Only this
+  // per-run disposable synthetic value (never logged, stdout withheld) is
+  // passed via argv; all v5 readback paths avoid argv.
   const v4EnvSet = await ctx.run.sh(
     [
       ctx.binaryPath,
@@ -1303,7 +1652,7 @@ async function seedV4ProjectAndMarker(ctx: TrialContext): Promise<boolean> {
     env: ctx.trialEnv(),
     timeoutMs: 180_000,
   });
-  const volumesAfterDown = (
+  const volumeList = classifyDockerListResult(
     await ctx.run.sh([
       "docker",
       "volume",
@@ -1312,20 +1661,22 @@ async function seedV4ProjectAndMarker(ctx: TrialContext): Promise<boolean> {
       "--filter",
       `label=com.docker.compose.project=${ctx.projectName}`,
     ])
-  ).stdout
-    .split("\n")
-    .filter(Boolean);
+  );
+  const retainedOk = volumeList.ok && volumeList.items.length > 0;
   return ctx.run.recordProcess({
     step: `${ctx.tag} Compose stop/down under v4 (volume retained)`,
     command: "hack down",
     ran: v4Down,
-    ok: v4Down.exit === 0 && volumesAfterDown.length > 0,
-    note: `v4 down ok; retained ${volumesAfterDown.length} volume(s)`,
+    ok: v4Down.exit === 0 && retainedOk,
+    note: volumeList.ok
+      ? `v4 down ok; retained ${volumeList.items.length} volume(s)`
+      : `docker volume ls failed (${volumeList.reason}); volume state unknown`,
   });
 }
 
 async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
   const v4EventsPath = join(ctx.testDir, "fixture-events");
+  const daemonSocketPath = join(ctx.hackHome, "daemon", "hackd.sock");
   await writeFile(
     join(ctx.testDir, "bunfig.toml"),
     'preload = ["./fixture.ts"]\n'
@@ -1336,6 +1687,7 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
       archiveName: STAGED_V5_ARCHIVE_NAME,
       tag: `v${STAGED_V5_VERSION}`,
       includeDigest: false,
+      allowLocalDaemonStatus: true,
     })
   );
 
@@ -1352,6 +1704,7 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
       cwd: ctx.testDir,
       env: ctx.trialEnv({
         QUALIFICATION_ARCHIVE: ctx.staged.archivePath,
+        QUALIFICATION_DAEMON_SOCK: daemonSocketPath,
         QUALIFICATION_EVENTS: v4EventsPath,
       }),
     }
@@ -1391,6 +1744,7 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
       cwd: ctx.testDir,
       env: ctx.trialEnv({
         QUALIFICATION_ARCHIVE: ctx.staged.archivePath,
+        QUALIFICATION_DAEMON_SOCK: daemonSocketPath,
         QUALIFICATION_EVENTS: v4EventsPath,
       }),
       timeoutMs: 180_000,
@@ -1402,6 +1756,9 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
     .split("\n")
     .filter(Boolean);
   const assetFetches = v4Events.filter((line) => line === "asset").length;
+  const daemonProbes = v4Events.filter(
+    (line) => line === "local-daemon-status"
+  ).length;
   const unrecognized = v4Events.filter((line) =>
     line.startsWith("unrecognized")
   );
@@ -1435,22 +1792,22 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
       ran: applyRan,
       ok: applyOk,
       note: applyOk
-        ? "v5 CLI installed; both companions absent; 1 asset fetch, 0 unexpected"
-        : `replaced=${binaryReplaced} missingHelpers=${compilerAbsent && supervisorAbsent} assetFetches=${assetFetches} unexpected=${unrecognized.length}`,
+        ? `v5 CLI installed; both companions absent; 1 asset fetch, ${daemonProbes} offline local daemon probe(s), 0 unrecognized`
+        : `replaced=${binaryReplaced} missingHelpers=${compilerAbsent && supervisorAbsent} assetFetches=${assetFetches} daemonProbes=${daemonProbes} unexpected=${unrecognized.length}`,
     })
   ) {
     return false;
   }
 
   // Compiled v5 keeps the ban on bunfig.toml auto-load intact and leaves
-  // `--version` stderr empty and HOME unchanged.
+  // `--version` stderr empty and HOME unchanged across both runs.
   const eventsBeforeV5 = await readFile(v4EventsPath, "utf8");
+  const homeBefore = await listTreeSnapshot(ctx.home);
   const v5InBunfigDir = await ctx.run.sh([ctx.binaryPath, "--version"], {
     cwd: ctx.testDir,
     env: ctx.trialEnv({ QUALIFICATION_EVENTS: v4EventsPath }),
   });
   const eventsAfterV5 = await readFile(v4EventsPath, "utf8");
-  const homeBefore = await listTreeSnapshot(ctx.home);
   const v5InHome = await ctx.run.sh([ctx.binaryPath, "--version"], {
     cwd: ctx.home,
     env: ctx.trialEnv(),
@@ -1878,6 +2235,7 @@ async function verifyInstalledV5StatusAndSecret(
       ran: childEq,
       ok: childEq.exit === 0 && childEq.stdout.includes("child-secret-match"),
       note: "child-process equality verified (value never logged)",
+      sensitiveStdout: true,
     });
   } finally {
     await rm(expectedFile, { force: true });
@@ -1904,10 +2262,12 @@ async function verifyInstalledV5ComposeLifecycle(
     return false;
   }
 
-  const leakedFile = await directoryContainsPlaintext(
-    ctx.projectHackDir,
-    ctx.syntheticSecret
-  );
+  const leakedFile =
+    (await directoryContainsPlaintext(
+      ctx.projectHackDir,
+      ctx.syntheticSecret
+    )) ??
+    (await directoryContainsPlaintext(ctx.projectHackDir, ctx.syntheticKey));
   ctx.run.record({
     step: `${ctx.tag} no plaintext secret in .hack/ after v5 up`,
     command: "scan .hack/ for synthetic secret",
@@ -1997,7 +2357,7 @@ async function verifyInstalledV5ComposeLifecycle(
     env: ctx.trialEnv(),
     timeoutMs: 180_000,
   });
-  const leftoverContainers = (
+  const leftovers = classifyDockerListResult(
     await ctx.run.sh([
       "docker",
       "ps",
@@ -2005,21 +2365,18 @@ async function verifyInstalledV5ComposeLifecycle(
       "--filter",
       `label=com.docker.compose.project=${ctx.projectName}`,
     ])
-  ).stdout
-    .split("\n")
-    .filter(Boolean);
+  );
+  const cleanZero = leftovers.ok && leftovers.items.length === 0;
   return ctx.run.recordProcess({
     step: `${ctx.tag} installed v5 Compose down --json`,
     command: "hack down --json",
     ran: v5Down,
-    ok:
-      v5Down.exit === 0 &&
-      countJsonValues(v5Down.stdout) === 1 &&
-      leftoverContainers.length === 0,
-    note:
-      leftoverContainers.length === 0
+    ok: v5Down.exit === 0 && countJsonValues(v5Down.stdout) === 1 && cleanZero,
+    note: leftovers.ok
+      ? leftovers.items.length === 0
         ? "one JSON value; 0 containers left"
-        : `${leftoverContainers.length} container(s) left`,
+        : `${leftovers.items.length} container(s) left`
+      : `docker ps failed (${leftovers.reason}); container state unknown`,
   });
 }
 
@@ -2110,10 +2467,16 @@ async function runSingleVersionTrial(opts: {
   return await verifyInstalledV5ComposeLifecycle(ctx);
 }
 
-async function writeReport(run: QualificationRun): Promise<number> {
-  const table = renderStepTable(run.steps);
-  const failed = run.steps.filter((step) => step.result === "fail").length;
-  const summary = `${failed === 0 ? "PASS" : "FAIL"}: ${run.steps.length} steps, ${failed} failed. Staged v5 repair ran via current-source CLI against local staged archive digest (compiled v5 keeps bunfig autoload ban intact); real published v5 channel and systemd --user remain outside this run.`;
+async function writeReport(
+  run: QualificationRun,
+  scratchIdentity: ScratchIdentity,
+  outcome: ReturnType<typeof evaluateQualificationOutcome>
+): Promise<number> {
+  const table = redactText(renderStepTable(run.steps), run.secrets);
+  const summary = redactText(
+    `${outcome.ok ? "PASS" : "FAIL"}: ${run.steps.length} steps, ${outcome.failedSteps} failed (${outcome.reason}). Staged v5 repair ran via current-source CLI against local staged archive digest (compiled v5 keeps bunfig autoload ban intact); real published v5 channel and systemd --user remain outside this run.`,
+    run.secrets
+  );
   const appendix =
     run.failures.length === 0
       ? ""
@@ -2124,41 +2487,49 @@ async function writeReport(run: QualificationRun): Promise<number> {
           "<details>",
           "<summary>Failure output</summary>",
           "",
-          prefixLines(run.failures.join("\n\n"), "    "),
+          prefixLines(
+            redactText(run.failures.join("\n\n"), run.secrets),
+            "    "
+          ),
           "",
           "</details>",
           "",
         ].join("\n");
-  const report = [
-    "# Linux x86_64 v4 -> v5 Upgrade Qualification",
-    "",
-    summary,
-    "",
-    table,
-    appendix,
-  ].join("\n");
-  await writeFile(join(run.opts.scratch, "report.md"), report, { mode: 0o600 });
+  const report = redactText(
+    [
+      "# Linux x86_64 v4 -> v5 Upgrade Qualification",
+      "",
+      summary,
+      "",
+      table,
+      appendix,
+    ].join("\n"),
+    run.secrets
+  );
+  if (await verifyScratchIdentity(scratchIdentity)) {
+    await writeFile(join(run.opts.scratch, "report.md"), report, {
+      mode: 0o600,
+    });
+  } else {
+    process.stderr.write(
+      "v4-upgrade-qualification: scratch identity mismatch; skipped writing report.md\n"
+    );
+  }
   process.stdout.write(`${table}\n\n${summary}\n`);
-  return failed === 0 ? 0 : 1;
+  return outcome.ok ? 0 : 1;
 }
 
 export async function main(argv: readonly string[]): Promise<number> {
   const opts = parseQualificationArgs(argv);
   const repoRoot = resolve(import.meta.dir, "..");
-  await mkdir(opts.scratch, { recursive: true, mode: 0o700 });
-  await chmod(opts.scratch, 0o700);
-  if ((await readdir(opts.scratch)).length > 0) {
-    throw new Error(
-      `--scratch must be a new or empty directory: ${opts.scratch}`
-    );
-  }
-  await mkdir(join(opts.scratch, "tmp"), { recursive: true, mode: 0o700 });
+  const scratchIdentity = await createExclusivePrivateScratch(opts.scratch);
+  await mkdir(join(opts.scratch, "tmp"), { recursive: false, mode: 0o700 });
   const mutagenStub = join(opts.scratch, "tmp", "mutagen-stub");
   await writeFile(mutagenStub, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
   const run = new QualificationRun(opts, repoRoot);
   let passedPreflight = false;
-  let builtStagedOut: string | null = null;
+  const completedVersions = new Set<V4Version>();
   try {
     passedPreflight = await preflight(run);
     if (passedPreflight) {
@@ -2170,22 +2541,36 @@ export async function main(argv: readonly string[]): Promise<number> {
         );
         preparedV4.set(version, prepared);
       }
-      if (opts.stagedDir === null && opts.stagedOut !== null) {
-        builtStagedOut = opts.stagedOut;
-      }
       const staged = await prepareStagedV5Release(run);
       for (const version of opts.versions) {
         const v4 = preparedV4.get(version);
         if (!v4) {
           throw new Error(`Missing prepared v${version} release directory`);
         }
-        await runSingleVersionTrial({
+        const failsBefore = run.steps.filter(
+          (step) => step.result === "fail"
+        ).length;
+        const trialOk = await runSingleVersionTrial({
           run,
           pin: OFFICIAL_LINUX_V4_PINS[version],
           v4ReleaseDir: v4.releaseDir,
           staged,
           mutagenStub,
         });
+        if (trialOk) {
+          completedVersions.add(version);
+        } else if (
+          run.steps.filter((step) => step.result === "fail").length ===
+          failsBefore
+        ) {
+          run.record({
+            step: `v${version} trial incomplete`,
+            command: "runSingleVersionTrial",
+            exit: 1,
+            result: "fail",
+            note: `v${version} trial returned false without recording a failed step`,
+          });
+        }
       }
     }
   } catch (error: unknown) {
@@ -2199,29 +2584,49 @@ export async function main(argv: readonly string[]): Promise<number> {
     });
   } finally {
     for (const projectName of run.ownedComposeProjects) {
-      await cleanupComposeProject(run, projectName).catch(() => undefined);
-    }
-    if (!opts.keep && passedPreflight) {
-      for (const entry of await readdir(opts.scratch).catch(
-        () => [] as string[]
-      )) {
-        if (entry === "report.md") {
-          continue;
-        }
-        await rm(join(opts.scratch, entry), {
-          recursive: true,
-          force: true,
-        }).catch(() => undefined);
+      const cleaned = await cleanupComposeProject(run, projectName).catch(
+        (error: unknown) => ({
+          ok: false,
+          errors: [error instanceof Error ? error.message : String(error)],
+        })
+      );
+      if (!cleaned.ok) {
+        run.record({
+          step: `9 cleanup Compose project ${projectName}`,
+          command: `docker cleanup ${projectName}`,
+          exit: 1,
+          result: "fail",
+          note: cleaned.errors.join("; "),
+        });
       }
-      if (builtStagedOut !== null) {
-        await rm(builtStagedOut, { recursive: true, force: true }).catch(
-          () => undefined
-        );
+    }
+    if (!opts.keep) {
+      const scratchClean = await cleanupOwnedScratch({
+        identity: scratchIdentity,
+        keepReport: true,
+      }).catch((error: unknown) => ({
+        ok: false as const,
+        reason: error instanceof Error ? error.message : String(error),
+      }));
+      if (!scratchClean.ok) {
+        run.record({
+          step: "9 cleanup private scratch",
+          command: "cleanupOwnedScratch",
+          exit: 1,
+          result: "fail",
+          note: scratchClean.reason,
+        });
       }
     }
   }
 
-  return await writeReport(run);
+  const outcome = evaluateQualificationOutcome({
+    steps: run.steps,
+    requestedVersions: opts.versions,
+    completedVersions,
+    passedPreflight,
+  });
+  return await writeReport(run, scratchIdentity, outcome);
 }
 
 if (import.meta.main) {

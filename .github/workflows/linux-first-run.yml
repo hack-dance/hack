@@ -66,7 +66,7 @@ jobs:
         github.event.workflow_run.event == 'workflow_dispatch' &&
         github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -168,10 +168,10 @@ jobs:
           printf 'run=%s\n' "$run_v4" >> "$GITHUB_OUTPUT"
       - name: Run Linux v4 -> v5 upgrade qualification (opt-in)
         if: ${{ steps.v4_upgrade_gate.outputs.run == 'true' }}
+        timeout-minutes: 20
         run: |
           bun scripts/linux-v4-upgrade-qualification.ts \
-            --scratch "$RUNNER_TEMP/v4-upgrade" \
-            --staged-out "$RUNNER_TEMP/v4-upgrade-stage"
+            --scratch "$RUNNER_TEMP/v4-upgrade"
       - name: Retain Linux v4 upgrade qualification report
         if: ${{ always() && steps.v4_upgrade_gate.outputs.run == 'true' }}
         uses: actions/upload-artifact@v4

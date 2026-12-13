@@ -133,9 +133,21 @@ release action:
   `hack-4.3.1-linux-x86_64.tar.gz`, `128144847` bytes, SHA-256
   `30821047f0f91a0480215ffd7c0dcc0b2ff21554f3c5f00028fbae7759442d09`), checks
   tar entry types and root containment, and runs `sha256sum -c SHA256SUMS`.
-- **Staged v5 build:** builds the exact staged `5.0.0` release into its own
-  temp directory via
-  `bun scripts/build-release.ts --skip-tests --version=5.0.0 --out="$RUNNER_TEMP/v4-upgrade-stage"`.
+- **Staged v5 build:** builds the exact staged `5.0.0` release exclusively
+  inside `<scratch>/staged-v5` (a subdirectory of the atomically created
+  private `0700` `--scratch` leaf; a caller-provided `--staged-dir` is read-only
+  and never modified or removed) via
+  `bun scripts/build-release.ts --skip-tests --version=5.0.0 --out="<scratch>/staged-v5"`.
+  Because `scripts/build-release.ts` compiles into `dist/`, the harness
+  snapshots and restores pre-existing
+  `dist/{hack,hack-config-compiler,hack-lifecycle-supervisor}` files (and
+  removes any newly built ones that were absent before) around the build,
+  verifying their SHA-256 digests stay unchanged.
+- **Scratch ownership & cleanup:** requires `--scratch` to be a newly created
+  leaf path (refusing pre-existing directories, files, or symlinks before any
+  `chmod` or write), re-verifies its `(dev, ino, uid, 0700, !symlink)` identity
+  before removing children, and fails closed if Docker resource inspection or
+  any requested version trial is incomplete.
 - **Per-version trial (`4.3.0` and `4.3.1`) in private `0700` homes (no global
   install, keychain disabled via `HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK=1`):**
   1. Installs the unmodified published v4 archive via its bundled `install.sh`

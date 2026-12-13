@@ -1,11 +1,27 @@
 import { expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 import {
+  classifyDockerListResult,
+  cleanupOwnedScratch,
+  createExclusivePrivateScratch,
+  evaluateQualificationOutcome,
   inspectTarArchiveEntries,
   OFFICIAL_LINUX_V4_PINS,
   parseQualificationArgs,
+  preserveDistBinaries,
   redactText,
   renderMockReleasePreloadScript,
   STAGED_V5_ARCHIVE_NAME,
@@ -39,10 +55,9 @@ test("pins exact official Linux x86_64 v4.3.0 and v4.3.1 release archives", () =
   expect(STAGED_V5_ARCHIVE_NAME).toBe("hack-5.0.0-linux-x86_64.tar.gz");
 });
 
-test("parseQualificationArgs validates flags, absolute paths, and exclusivity", () => {
+test("parseQualificationArgs validates flags, absolute paths, and rejects removed --staged-out", () => {
   expect(parseQualificationArgs(["--scratch", "/tmp/v4-qual"])).toEqual({
     scratch: "/tmp/v4-qual",
-    stagedOut: null,
     stagedDir: null,
     cacheDir: null,
     versions: ["4.3.0", "4.3.1"],
@@ -53,7 +68,7 @@ test("parseQualificationArgs validates flags, absolute paths, and exclusivity", 
     parseQualificationArgs([
       "--scratch",
       "/tmp/v4-qual",
-      "--staged-out",
+      "--staged-dir",
       "/tmp/v4-stage",
       "--cache-dir",
       "/tmp/v4-cache",
@@ -63,8 +78,7 @@ test("parseQualificationArgs validates flags, absolute paths, and exclusivity", 
     ])
   ).toEqual({
     scratch: "/tmp/v4-qual",
-    stagedOut: "/tmp/v4-stage",
-    stagedDir: null,
+    stagedDir: "/tmp/v4-stage",
     cacheDir: "/tmp/v4-cache",
     versions: ["4.3.1"],
     keep: true,
@@ -80,18 +94,16 @@ test("parseQualificationArgs validates flags, absolute paths, and exclusivity", 
       "/tmp/v4-qual",
       "--staged-out",
       "/tmp/a",
-      "--staged-dir",
-      "/tmp/b",
     ])
-  ).toThrow(/not both/);
+  ).toThrow(/Unknown argument/);
   expect(() =>
     parseQualificationArgs([
       "--scratch",
       "/tmp/v4-qual",
-      "--staged-out",
+      "--staged-dir",
       "relative/stage",
     ])
-  ).toThrow(/--staged-out must be/);
+  ).toThrow(/--staged-dir must be/);
   expect(() =>
     parseQualificationArgs(["--scratch", "/tmp/v4-qual", "--versions", "4.2.0"])
   ).toThrow(/--versions must be/);
@@ -197,17 +209,27 @@ test("inspectTarArchiveEntries accepts rooted regular trees and fails closed on 
   }
 });
 
-test("renderMockReleasePreloadScript enforces fail-closed GET/URL/preconnect rules and optional digest", () => {
+test("renderMockReleasePreloadScript enforces fail-closed GET/URL/preconnect rules, safe categories only, and scoped local daemon denial", () => {
   const v4Script = renderMockReleasePreloadScript({
     archiveName: STAGED_V5_ARCHIVE_NAME,
     tag: "v5.0.0",
     includeDigest: false,
+    allowLocalDaemonStatus: true,
   });
   expect(v4Script).toContain('throw new Error("expected GET")');
   expect(v4Script).toContain('throw new Error("unrecognized test request")');
   expect(v4Script).toContain('throw new Error("unexpected preconnect")');
+  expect(v4Script).toContain('note("unrecognized-url")');
+  expect(v4Script).toContain('note("unrecognized-method")');
+  expect(v4Script).toContain('note("unrecognized-preconnect")');
+  expect(v4Script).toContain('note("local-daemon-status")');
+  expect(v4Script).toContain("QUALIFICATION_DAEMON_SOCK");
+  expect(v4Script).toContain('throw new Error("local daemon offline")');
   expect(v4Script).toContain('"content-length": String(file.size)');
   expect(v4Script).not.toContain("QUALIFICATION_DIGEST");
+  // Never interpolate arbitrary URLs or methods into event logs.
+  expect(v4Script).not.toContain("${address}");
+  expect(v4Script).not.toContain("${method}");
 
   const v5Script = renderMockReleasePreloadScript({
     archiveName: STAGED_V5_ARCHIVE_NAME,
@@ -217,6 +239,8 @@ test("renderMockReleasePreloadScript enforces fail-closed GET/URL/preconnect rul
   expect(v5Script).toContain(
     'digest: "sha256:" + process.env.QUALIFICATION_DIGEST'
   );
+  expect(v5Script).not.toContain("local-daemon-status");
+  expect(v5Script).not.toContain("QUALIFICATION_DAEMON_SOCK");
 });
 
 test("verifyUpgradeCheckCompanionsReport validates blocker repair action and ok state", () => {
@@ -273,10 +297,303 @@ test("verifyUpgradeCheckCompanionsReport validates blocker repair action and ok 
   ).toBe(false);
 });
 
-test("redactText strips ANSI escapes and replaces secrets longest-first", () => {
-  const secrets = new Set(["secret", "secret-longer-value"]);
-  const raw = "\u001b[31msecret-longer-value\u001b[0m and secret\r\nline2";
-  expect(redactText(raw, secrets)).toBe("[REDACTED] and [REDACTED]\nline2");
+test("redactText strips ANSI escapes, replaces secrets longest-first, and matches short values as whole tokens", () => {
+  const secrets = new Set(["1", "secret", "secret-longer-value"]);
+  const raw =
+    "\u001b[31msecret-longer-value\u001b[0m and secret; step 10 code 1\r\nline2";
+  expect(redactText(raw, secrets)).toBe(
+    "[REDACTED] and [REDACTED]; step 10 code [REDACTED]\nline2"
+  );
+});
+
+test("createExclusivePrivateScratch requires a new leaf and never chmods or modifies existing targets or symlinks", async () => {
+  const root = await mkdtemp(join(tmpdir(), "v4-qual-scratch-"));
+  try {
+    const fresh = join(root, "new-leaf");
+    const identity = await createExclusivePrivateScratch(fresh);
+    const info = await lstat(fresh);
+    expect(info.isDirectory()).toBe(true);
+    expect(info.isSymbolicLink()).toBe(false);
+    expect(info.mode & 0o777).toBe(0o700);
+    expect(identity.dev).toBe(info.dev);
+    expect(identity.ino).toBe(info.ino);
+
+    // Pre-existing empty dir: refused without changing its 0755 mode.
+    const existingEmpty = join(root, "existing-empty");
+    await mkdir(existingEmpty, { mode: 0o755 });
+    await chmod(existingEmpty, 0o755);
+    await expect(createExclusivePrivateScratch(existingEmpty)).rejects.toThrow(
+      /already exists/
+    );
+    expect((await lstat(existingEmpty)).mode & 0o777).toBe(0o755);
+
+    // Pre-existing non-empty dir: refused and contents untouched.
+    const nonEmpty = join(root, "non-empty");
+    const sentinel = join(nonEmpty, "keep.txt");
+    await mkdir(nonEmpty, { mode: 0o755 });
+    await chmod(nonEmpty, 0o755);
+    await writeFile(sentinel, "do-not-delete");
+    await expect(createExclusivePrivateScratch(nonEmpty)).rejects.toThrow(
+      /already exists/
+    );
+    expect((await lstat(nonEmpty)).mode & 0o777).toBe(0o755);
+    expect(await readFile(sentinel, "utf8")).toBe("do-not-delete");
+
+    // Pre-existing regular file: refused and contents untouched.
+    const filePath = join(root, "regular-file");
+    await writeFile(filePath, "keep-file", { mode: 0o644 });
+    await expect(createExclusivePrivateScratch(filePath)).rejects.toThrow(
+      /already exists/
+    );
+    expect(await readFile(filePath, "utf8")).toBe("keep-file");
+
+    // Pre-existing symlink to an outside user directory: refused without chmodding target.
+    const outsideTarget = join(root, "outside-user-dir");
+    const outsideFile = join(outsideTarget, "user-data.txt");
+    await mkdir(outsideTarget, { mode: 0o755 });
+    await chmod(outsideTarget, 0o755);
+    await writeFile(outsideFile, "outside-precious");
+    const dirLink = join(root, "dir-link");
+    await symlink(outsideTarget, dirLink);
+    await expect(createExclusivePrivateScratch(dirLink)).rejects.toThrow(
+      /already exists/
+    );
+    expect((await lstat(outsideTarget)).mode & 0o777).toBe(0o755);
+    expect(await readFile(outsideFile, "utf8")).toBe("outside-precious");
+
+    // Pre-existing dangling symlink: refused cleanly.
+    const danglingLink = join(root, "dangling-link");
+    await symlink(join(root, "nonexistent-target"), danglingLink);
+    await expect(createExclusivePrivateScratch(danglingLink)).rejects.toThrow(
+      /already exists/
+    );
+
+    // Missing parent directory: refused without recursive mkdir.
+    await expect(
+      createExclusivePrivateScratch(join(root, "missing-parent", "leaf"))
+    ).rejects.toThrow(/parent directory does not exist/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("cleanupOwnedScratch verifies identity before removal and preserves swapped or outside targets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "v4-qual-clean-"));
+  try {
+    const scratch = join(root, "run-1");
+    const identity = await createExclusivePrivateScratch(scratch);
+    await mkdir(join(scratch, "staged-v5"), { mode: 0o700 });
+    await writeFile(join(scratch, "staged-v5", "archive.tar.gz"), "bytes");
+    await writeFile(join(scratch, "report.md"), "# report\n", { mode: 0o600 });
+
+    expect(await cleanupOwnedScratch({ identity, keepReport: true })).toEqual({
+      ok: true,
+    });
+    expect(await readFile(join(scratch, "report.md"), "utf8")).toBe(
+      "# report\n"
+    );
+    expect(
+      await lstat(join(scratch, "staged-v5")).catch(() => null)
+    ).toBeNull();
+
+    // Swap scratch with a symlink pointing to an outside user directory: cleanup MUST refuse.
+    const outsideDir = join(root, "outside-user-data");
+    const outsideFile = join(outsideDir, "important.txt");
+    await mkdir(outsideDir, { mode: 0o700 });
+    await writeFile(outsideFile, "preserve-me");
+    const movedAway = join(root, "moved-away");
+    await rename(scratch, movedAway);
+    await symlink(outsideDir, scratch);
+
+    const swappedResult = await cleanupOwnedScratch({
+      identity,
+      keepReport: true,
+    });
+    expect(swappedResult.ok).toBe(false);
+    expect(await readFile(outsideFile, "utf8")).toBe("preserve-me");
+
+    // Replace scratch with a different directory inode: cleanup MUST still refuse.
+    await rm(scratch);
+    const replacementFile = join(scratch, "keep-replacement.txt");
+    await mkdir(scratch, { mode: 0o700 });
+    await writeFile(replacementFile, "new-inode-data");
+    const replacedResult = await cleanupOwnedScratch({
+      identity,
+      keepReport: true,
+    });
+    expect(replacedResult.ok).toBe(false);
+    expect(await readFile(replacementFile, "utf8")).toBe("new-inode-data");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("classifyDockerListResult never classifies non-zero exit, signal, or timeout as zero leftovers", () => {
+  expect(
+    classifyDockerListResult({
+      exit: 0,
+      signal: null,
+      killedAtLimitMs: null,
+      stdout: "",
+    })
+  ).toEqual({ ok: true, items: [] });
+
+  expect(
+    classifyDockerListResult({
+      exit: 0,
+      signal: null,
+      killedAtLimitMs: null,
+      stdout: "cid-1\ncid-2\n",
+    })
+  ).toEqual({ ok: true, items: ["cid-1", "cid-2"] });
+
+  // Non-zero exit with empty stdout MUST fail closed (unknown state, NOT 0 leftovers).
+  expect(
+    classifyDockerListResult({
+      exit: 1,
+      signal: null,
+      killedAtLimitMs: null,
+      stdout: "",
+    })
+  ).toEqual({ ok: false, reason: "exit 1" });
+
+  expect(
+    classifyDockerListResult({
+      exit: null,
+      signal: "SIGTERM",
+      killedAtLimitMs: null,
+      stdout: "",
+    })
+  ).toEqual({ ok: false, reason: "signal SIGTERM" });
+
+  expect(
+    classifyDockerListResult({
+      exit: null,
+      signal: "SIGKILL",
+      killedAtLimitMs: 120_000,
+      stdout: "",
+    })
+  ).toEqual({ ok: false, reason: "timed out at 120s" });
+});
+
+test("evaluateQualificationOutcome fails closed on incomplete versions, failed preflight, or empty steps", () => {
+  const passStep = {
+    step: "1 pass",
+    command: "true",
+    exit: 0,
+    seconds: 0.1,
+    result: "pass" as const,
+    note: "ok",
+  };
+
+  expect(
+    evaluateQualificationOutcome({
+      steps: [passStep],
+      requestedVersions: ["4.3.0", "4.3.1"],
+      completedVersions: new Set(["4.3.0"]),
+      passedPreflight: true,
+    })
+  ).toMatchObject({
+    ok: false,
+    missingVersions: ["4.3.1"],
+  });
+
+  expect(
+    evaluateQualificationOutcome({
+      steps: [passStep],
+      requestedVersions: ["4.3.0"],
+      completedVersions: new Set(["4.3.0"]),
+      passedPreflight: false,
+    }).ok
+  ).toBe(false);
+
+  expect(
+    evaluateQualificationOutcome({
+      steps: [],
+      requestedVersions: ["4.3.0"],
+      completedVersions: new Set(["4.3.0"]),
+      passedPreflight: true,
+    }).ok
+  ).toBe(false);
+
+  expect(
+    evaluateQualificationOutcome({
+      steps: [passStep],
+      requestedVersions: ["4.3.0", "4.3.1"],
+      completedVersions: new Set(["4.3.0", "4.3.1"]),
+      passedPreflight: true,
+    })
+  ).toMatchObject({
+    ok: true,
+    failedSteps: 0,
+    missingVersions: [],
+  });
+});
+
+test("preserveDistBinaries restores pre-existing dist binaries and removes newly created ones even on failure", async () => {
+  const root = await mkdtemp(join(tmpdir(), "v4-qual-dist-"));
+  try {
+    const distDir = join(root, "dist");
+    const backupDir = join(root, "backup");
+    await mkdir(distDir, { mode: 0o755 });
+    await writeFile(join(distDir, "hack"), "original-hack", { mode: 0o755 });
+    await writeFile(
+      join(distDir, "hack-config-compiler"),
+      "original-compiler",
+      { mode: 0o755 }
+    );
+
+    const outcome = await preserveDistBinaries({
+      distDir,
+      backupDir,
+      fn: async () => {
+        await writeFile(join(distDir, "hack"), "staged-5.0.0-hack");
+        await writeFile(
+          join(distDir, "hack-config-compiler"),
+          "staged-5.0.0-compiler"
+        );
+        await writeFile(
+          join(distDir, "hack-lifecycle-supervisor"),
+          "staged-5.0.0-supervisor"
+        );
+        return "built";
+      },
+    });
+    expect(outcome).toEqual({
+      result: "built",
+      preserved: true,
+      restoredCount: 2,
+      removedCount: 1,
+    });
+    expect(await readFile(join(distDir, "hack"), "utf8")).toBe("original-hack");
+    expect(await readFile(join(distDir, "hack-config-compiler"), "utf8")).toBe(
+      "original-compiler"
+    );
+    expect(
+      await lstat(join(distDir, "hack-lifecycle-supervisor")).catch(() => null)
+    ).toBeNull();
+
+    await expect(
+      preserveDistBinaries({
+        distDir,
+        backupDir: join(root, "backup-err"),
+        fn: async () => {
+          await writeFile(join(distDir, "hack"), "mutated-before-throw");
+          await writeFile(
+            join(distDir, "hack-lifecycle-supervisor"),
+            "temp-supervisor"
+          );
+          throw new Error("simulated build failure");
+        },
+      })
+    ).rejects.toThrow(/simulated build failure/);
+    expect(await readFile(join(distDir, "hack"), "utf8")).toBe("original-hack");
+    expect(
+      await lstat(join(distDir, "hack-lifecycle-supervisor")).catch(() => null)
+    ).toBeNull();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("existing linux-first-run.yml wires opt-in v4 upgrade step safely after first-run", async () => {
@@ -328,6 +645,7 @@ test("existing linux-first-run.yml wires opt-in v4 upgrade step safely after fir
   if (!(isRecord(job) && Array.isArray(job.steps))) {
     return;
   }
+  expect(job["timeout-minutes"]).toBe(35);
 
   const steps = job.steps.filter(isRecord);
   const checkout = steps.find(
@@ -365,20 +683,71 @@ test("existing linux-first-run.yml wires opt-in v4 upgrade step safely after fir
     expect(gateStep.run).toContain("git rev-list --parents -n 1 HEAD");
     expect(gateStep.run).toContain("git diff --name-only --no-renames -z");
     expect(gateStep.run).not.toContain("${{");
+
+    // Keep the workflow bash case arms in sync with V4_UPGRADE_QUALIFICATION_PATH_PATTERNS.
+    const caseMatch = gateStep.run.match(
+      /case "\$path" in\s*([\s\S]*?)\)\s*run_v4=true/
+    );
+    expect(caseMatch).not.toBeNull();
+    const casePatterns = (caseMatch?.[1] ?? "")
+      .replaceAll("\\\n", "\n")
+      .split("|")
+      .map((arm) => arm.trim())
+      .filter(Boolean)
+      .map(
+        (glob) =>
+          new RegExp(
+            `^${glob.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*")}$`
+          )
+      );
+    expect(casePatterns.length).toBeGreaterThanOrEqual(17);
+
+    const syncSamples = [
+      "scripts/linux-v4-upgrade-qualification.ts",
+      "tests/linux-v4-upgrade-qualification.test.ts",
+      "docs/qualification/v4-upgrade.md",
+      ".github/workflows/linux-first-run.yml",
+      "src/commands/update.ts",
+      "src/commands/upgrade.ts",
+      "src/lib/self-update.ts",
+      "src/lib/release-install.ts",
+      "src/lib/release-staging.ts",
+      "src/lib/install-companions.ts",
+      "src/lib/upgrade-check-probes.ts",
+      "scripts/build-release.ts",
+      "scripts/build-config-compiler.ts",
+      "scripts/build-lifecycle-supervisor.ts",
+      "scripts/install.sh",
+      "scripts/installer/channel.ts",
+      "install.sh",
+      "tests/v4-updater-compat.test.ts",
+      "tests/upgrade-installer.test.ts",
+      "README.md",
+      "src/commands/ps.ts",
+      "src/lib/global-status.ts",
+      "docs/versions/v5/install.md",
+      "tests/cli-help.test.ts",
+    ];
+    for (const sample of syncSamples) {
+      const bashMatch = casePatterns.some((pattern) => pattern.test(sample));
+      expect(bashMatch, `workflow case parity for ${sample}`).toBe(
+        shouldRunV4UpgradeQualification([sample])
+      );
+    }
   }
 
   const v4RunStep = steps[v4RunIdx];
   expect(v4RunStep?.if).toBe(
     "${{ steps.v4_upgrade_gate.outputs.run == 'true' }}"
   );
+  expect(v4RunStep?.["timeout-minutes"]).toBe(20);
   expect(typeof v4RunStep?.run).toBe("string");
   if (typeof v4RunStep?.run === "string") {
     expect(v4RunStep.run).toContain(
       "bun scripts/linux-v4-upgrade-qualification.ts"
     );
-    expect(v4RunStep.run).toContain(
-      '--staged-out "$RUNNER_TEMP/v4-upgrade-stage"'
-    );
+    expect(v4RunStep.run).toContain('--scratch "$RUNNER_TEMP/v4-upgrade"');
+    expect(v4RunStep.run).not.toContain("--staged-out");
   }
 
   const v4ReportStep = steps[v4ReportIdx];

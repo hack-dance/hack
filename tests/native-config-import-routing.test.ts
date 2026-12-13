@@ -117,6 +117,82 @@ test("an edited probe keeps its unknown key and source location", () => {
   });
 });
 
+test("an edited probe never masks malformed settings or their locations", () => {
+  const source = starter("native");
+  for (const [from, to] of [
+    ["path: /", "path:\n          custom: true"],
+    ["port: 3000", "port: [3000]"],
+    ["port: 3000", "port: bad"],
+    ["retries: 60", "retries: 0"],
+    ["start_period_ms: 120000", "start_period_ms: -1"],
+  ] as const) {
+    const composeText = source.composeText.replace(from, to);
+    expect(composeText).not.toBe(source.composeText);
+    const result = mapLegacyNativeImport({ ...source, composeText });
+    expect(result.candidate).toBeUndefined();
+    expect(
+      result.report.fields.some(
+        (item) => item.code === "http_probe_contract_unsupported"
+      )
+    ).toBe(false);
+    if (to.includes("custom")) {
+      expect(
+        result.report.fields.find(
+          (item) =>
+            item.pointer === "/services/app/healthcheck/x-hack-http/path/custom"
+        )
+      ).toMatchObject({
+        status: "refused",
+        code: "unsupported_field",
+        line:
+          composeText
+            .split("\n")
+            .findIndex((line) => line.includes("custom: true")) + 1,
+      });
+    }
+  }
+  const empty = source.composeText.replace(
+    /x-hack-http:\n(?: {8}[^\n]+\n)+/,
+    "x-hack-http: {}\n"
+  );
+  expect(empty).not.toBe(source.composeText);
+  const result = mapLegacyNativeImport({ ...source, composeText: empty });
+  expect(result.candidate).toBeUndefined();
+  expect(
+    result.report.fields.find(
+      (item) => item.pointer === "/services/app/healthcheck"
+    )?.code
+  ).toBe("dependency_or_health_contract_unsupported");
+});
+
+test.each([
+  "123",
+  "0xff",
+  "gy",
+])("a checkout preserves only OAuth aliases the router can use (%s)", (tld) => {
+  const source = starter("compose");
+  const configText = JSON.stringify({
+    name: "starter",
+    dev_host: "starter.hack.local",
+    oauth: { enabled: true, tld },
+    open: { prefer: "alias" },
+  });
+  const composeText = source.composeText.replace(
+    "starter.hack.local",
+    `starter.hack.local, starter.hack.${tld}`
+  );
+  const result = mapLegacyNativeImport({ configText, composeText });
+  expect(result.report.complete).toBe(tld === "gy");
+  if (tld === "gy") {
+    expect(result.candidate).toMatchObject({
+      oauth: { enabled: true, tld },
+      open: { prefer: "alias" },
+    });
+  } else {
+    expect(result.candidate).toBeUndefined();
+  }
+});
+
 test("a supported checkout route preserves port, host, open preference and write access", () => {
   const { composeText } = starter("compose");
   const configText = JSON.stringify({

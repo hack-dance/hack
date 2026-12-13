@@ -1,3 +1,4 @@
+import { invalidNativeHttpProbeField } from "../backends/native-http-probe-admission.ts";
 import { DEFAULT_INGRESS_NETWORK } from "../constants.ts";
 import { isRecord } from "./guards.ts";
 import { importPointer } from "./native-config-import-parser.ts";
@@ -157,7 +158,12 @@ export function previewCheckoutRouting(opts: {
       networks: { [DEFAULT_INGRESS_NETWORK]: { external: true } },
     },
   });
-  if (!routing || routing.candidate.dev_host !== config.dev_host) {
+  if (
+    !routing ||
+    routing.candidate.dev_host !== config.dev_host ||
+    (routing.intent.aliasHost !== null &&
+      numericLastLabel(routing.intent.aliasHost))
+  ) {
     return;
   }
   return {
@@ -178,14 +184,8 @@ function checkoutHttpProbe(healthcheck: unknown): boolean {
   const probe = healthcheck["x-hack-http"];
   return (
     isRecord(probe) &&
-    exact(probe, [
-      "port",
-      "path",
-      "interval_ms",
-      "timeout_ms",
-      "retries",
-      "start_period_ms",
-    ])
+    !Object.hasOwn(probe, "start_interval_ms") &&
+    invalidNativeHttpProbeField(probe) === undefined
   );
 }
 

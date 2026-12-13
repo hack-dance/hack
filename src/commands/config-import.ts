@@ -40,10 +40,10 @@ function importAdvice(field: ImportField): string | undefined {
       return "Keep healthcheck.x-hack-http in the Compose file. Converting it would lose the HTTP startup timing.";
     case "native_application_pending":
       if (field.pointer === "/internal") {
-        return "Keep the Compose file for internal DNS and TLS settings. Native config does not apply them yet.";
+        return "Keep internal DNS and TLS settings in hack.config.json. Native config does not apply them yet.";
       }
       if (field.pointer === "/logs") {
-        return "Keep the Compose file for log backend and cleanup settings. Native config does not apply them yet.";
+        return "Keep log backend and cleanup settings in hack.config.json. Native config does not apply them yet.";
       }
       return "Keep this setting in the existing project until native config applies it.";
     case "unsupported_network_policy":

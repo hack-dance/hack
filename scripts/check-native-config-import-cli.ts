@@ -346,8 +346,12 @@ async function checkStarter(backend: "compose" | "native") {
   const human = await invoke(["config", "import", "--dry-run"], cwd, backend);
   assert(
     human.exit === 1 &&
-      human.stdout.includes("internal DNS") &&
-      human.stdout.includes("log backend") &&
+      human.stdout.includes(
+        "internal DNS and TLS settings in hack.config.json"
+      ) &&
+      human.stdout.includes(
+        "log backend and cleanup settings in hack.config.json"
+      ) &&
       human.stdout.includes("config adopt --dry-run"),
     "human preview distinguishes settings and resource adoption"
   );

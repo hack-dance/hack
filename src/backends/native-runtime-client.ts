@@ -4365,19 +4365,28 @@ async function sendSessionRequest(opts: {
   const { session, request } = opts;
   const requestId = String(session.nextId);
   session.nextId += 1;
-  const timing = session.supportsTimings
+  let timing = session.supportsTimings
     ? beginServiceTimingRequest()
     : undefined;
-  const requestFrame = encodeServiceFrame({
+  const basePayload = {
     v: 1,
     id: requestId,
     op: request.op,
     args: request.args,
     ...(request.privatePayload ? { private: request.privatePayload } : {}),
+  };
+  let requestFrame = encodeServiceFrame({
+    ...basePayload,
     ...(timing
       ? { timings: { trace: timing.trace, parent: timing.parent } }
       : {}),
   });
+  if (!requestFrame && timing) {
+    // Diagnostic timings must never push a near-limit request over the frame cap.
+    timing.finish("error");
+    timing = undefined;
+    requestFrame = encodeServiceFrame(basePayload);
+  }
   if (!requestFrame) {
     timing?.finish("error");
     return { kind: "protocol_fallback", keepSession: false };

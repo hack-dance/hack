@@ -1428,7 +1428,11 @@ fn session(shared: &Shared, mut stream: UnixStream) {
         }
         let busy = Busy(shared);
         let capture = request.timings.as_ref().and_then(|ctx| {
-            crate::timings::capture_collector(&ctx.trace, &ctx.parent, crate::timings::Role::Runtime)
+            crate::timings::capture_collector(
+                &ctx.trace,
+                &ctx.parent,
+                crate::timings::Role::Runtime,
+            )
         });
         let result = match &capture {
             Some((collector, _)) => crate::timings::observe(

@@ -874,7 +874,7 @@ fn serve_input<'a>(
                 let capture = request.timings.as_ref().and_then(|ctx| {
                     timings::capture_collector(&ctx.trace, &ctx.parent, timings::Role::Owner)
                 });
-                let run_cleanup = || -> Result<Receipt, (bool, CandidateError)> {
+                let mut run_cleanup = || -> Result<Receipt, (bool, CandidateError)> {
                     let cleaned = publishers
                         .cleanup(candidate, &mut runtime, remove_data)
                         .map_err(|err| (false, err))?;
@@ -883,10 +883,8 @@ fn serve_input<'a>(
                         super::explicit_cleanup_done(&root);
                     }
                     timings::measure(Step::GraphCleanupReap, None, |_| {
-                        publishers.reap_after_cleanup(
-                            &signals,
-                            Instant::now() + Duration::from_secs(5),
-                        )
+                        publishers
+                            .reap_after_cleanup(&signals, Instant::now() + Duration::from_secs(5))
                     })
                     .map_err(|err| (true, err))?;
                     Ok(cleaned)

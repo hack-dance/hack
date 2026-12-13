@@ -3808,34 +3808,37 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn read_fd_until_eof_distinguishes_eof_from_timeout() {
-        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::fd::AsRawFd;
         use std::time::Duration;
 
-        let mut fds = [0 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        // Exercise descriptor churn on Linux without extending the job's
+        // critical path. Only the open-writer control waits for a timeout.
+        let attempts = if cfg!(target_os = "linux") { 200 } else { 1 };
+        for _ in 0..attempts {
+            // Use a close-on-exec pipe. Concurrent subprocesses must not keep
+            // the writer alive after this test has dropped it.
+            let (reader, writer) = io::pipe().unwrap();
+            let fd = reader.as_raw_fd();
+            let outcome = unix_helpers::read_fd_until_eof_outcome(fd, 16, Duration::from_millis(1));
+            assert!(matches!(outcome, unix_helpers::PipeReadOutcome::TimedOut));
 
-        // Write end still open -> must report TimedOut, never clean Eof.
-        let outcome =
-            unix_helpers::read_fd_until_eof_outcome(fds[0], 16, Duration::from_millis(25));
-        assert!(matches!(outcome, unix_helpers::PipeReadOutcome::TimedOut));
+            drop(writer);
+            let outcome =
+                unix_helpers::read_fd_until_eof_outcome(fd, 16, Duration::from_millis(250));
+            assert!(matches!(outcome, unix_helpers::PipeReadOutcome::Eof(v) if v.is_empty()));
 
-        // Close write end -> must report clean Eof.
-        drop(w);
-        let outcome =
-            unix_helpers::read_fd_until_eof_outcome(fds[0], 16, Duration::from_millis(250));
-        assert!(matches!(outcome, unix_helpers::PipeReadOutcome::Eof(v) if v.is_empty()));
-        let bad_fd = fds[0];
-        drop(r);
-
-        // Closed descriptor -> must report IoError (distinct from Eof/TimedOut).
-        let outcome =
-            unix_helpers::read_fd_until_eof_outcome(bad_fd, 16, Duration::from_millis(250));
-        assert!(matches!(
-            outcome,
-            unix_helpers::PipeReadOutcome::IoError(err) if err.kind() == io::ErrorKind::BrokenPipe
-        ));
+            // poll ignores negative fds. Use an out-of-range positive fd for
+            // POLLNVAL: another thread can reuse a just-closed number immediately.
+            let outcome = unix_helpers::read_fd_until_eof_outcome(
+                libc::c_int::MAX,
+                16,
+                Duration::from_millis(250),
+            );
+            assert!(matches!(
+                outcome,
+                unix_helpers::PipeReadOutcome::IoError(err) if err.kind() == io::ErrorKind::BrokenPipe
+            ));
+        }
     }
 
     #[cfg(unix)]

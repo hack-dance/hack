@@ -5408,11 +5408,8 @@ mod tests {
         manifest.services[0].health_http_path = None;
         let stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
         let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
-        let err =
-            bootstrap_stack_session(&mut session, &manifest, &[], Duration::from_millis(90))
-                .expect_err(
-                    "second service start must fail when aggregate stack_up budget is spent",
-                );
+        let err = bootstrap_stack_session(&mut session, &manifest, &[], Duration::from_millis(90))
+            .expect_err("second service start must fail when aggregate stack_up budget is spent");
         let msg = err.to_string();
         assert!(
             msg.contains("timed out") || msg.contains("Deadline"),
@@ -5422,7 +5419,8 @@ mod tests {
         drop(session);
         drop(stream);
         let shutdown_stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
-        let mut shutdown_session = Session::ready(&shutdown_stream, Duration::from_secs(2)).unwrap();
+        let mut shutdown_session =
+            Session::ready(&shutdown_stream, Duration::from_secs(2)).unwrap();
         let _ = shutdown_session.shutdown(false);
         drop(shutdown_session);
         drop(shutdown_stream);

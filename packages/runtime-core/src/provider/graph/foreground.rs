@@ -913,12 +913,14 @@ fn serve_input<'a>(
                 }
                 let observer = crate::provider::engine::Observer::connect(candidate)?;
                 let root = super::directory(candidate, &receipt.run)?;
-                let (loaded_receipt, checked) = super::status::stable(&root, || {
-                    let verified = super::verify_graph_using(candidate, &observer, &receipt.run)?;
-                    let checked =
-                        runtime.check_readonly(&observer, &verified.receipt, &verified.root);
-                    Ok((verified.receipt, checked))
-                })?;
+                let (loaded_receipt, journal_incomplete, checked) =
+                    super::status::stable(&root, || {
+                        let verified =
+                            super::verify_graph_using(candidate, &observer, &receipt.run)?;
+                        let checked =
+                            runtime.check_readonly(&observer, &verified.receipt, &verified.root);
+                        Ok((verified.receipt, verified.journal_incomplete, checked))
+                    })?;
                 let images = loaded_receipt
                     .resources
                     .values()
@@ -934,7 +936,7 @@ fn serve_input<'a>(
                 let dependency_refresh_noop = runtime_error.is_none()
                     && runtime.dependency_refresh_noop(&loaded_receipt, &root);
                 Ok::<_, CandidateError>(
-                    json!({"ok":true,"run":loaded_receipt.run,"phase":loaded_receipt.phase,"plan":loaded_receipt.plan_id,"generation":redelivery::generation(&loaded_receipt)?,"foreground_alive":true,"runtime_verified":runtime_error.is_none(),"runtime_error":runtime_error,"dependency_refresh_noop":dependency_refresh_noop,"publisher_ports":publishers.port_status(),"service_images":images}),
+                    json!({"ok":true,"run":loaded_receipt.run,"phase":loaded_receipt.phase,"plan":loaded_receipt.plan_id,"generation":redelivery::generation(&loaded_receipt)?,"foreground_alive":true,"journal_incomplete":journal_incomplete,"runtime_verified":runtime_error.is_none(),"runtime_error":runtime_error,"dependency_refresh_noop":dependency_refresh_noop,"publisher_ports":publishers.port_status(),"service_images":images}),
                 )
             })();
             let value = match status {

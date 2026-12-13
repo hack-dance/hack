@@ -521,6 +521,7 @@ fn owner_status_confirms_post_exec(value: &Value, run: &str, expected_generation
         && value["phase"].as_str() == Some("ready-observed")
         && value["generation"].as_str() == Some(expected_generation)
         && value["foreground_alive"] == true
+        && value["journal_incomplete"] == false
         && value["runtime_verified"] == true
         && value["runtime_error"].is_null()
 }
@@ -1095,6 +1096,7 @@ mod tests {
             "phase": "ready-observed",
             "generation": generation,
             "foreground_alive": true,
+            "journal_incomplete": false,
             "runtime_verified": true,
             "runtime_error": Value::Null,
         });
@@ -1107,6 +1109,26 @@ mod tests {
                 "phase": "ready-observed",
                 "generation": generation,
                 "foreground_alive": true,
+                "journal_incomplete": true,
+                "runtime_verified": true,
+                "runtime_error": Value::Null,
+            }),
+            json!({
+                "ok": true,
+                "run": run,
+                "phase": "ready-observed",
+                "generation": generation,
+                "foreground_alive": true,
+                "runtime_verified": true,
+                "runtime_error": Value::Null,
+            }),
+            json!({
+                "ok": true,
+                "run": run,
+                "phase": "ready-observed",
+                "generation": generation,
+                "foreground_alive": true,
+                "journal_incomplete": false,
                 "runtime_verified": false,
                 "runtime_error": "publisher_exited",
             }),
@@ -1116,6 +1138,7 @@ mod tests {
                 "phase": "ready-observed",
                 "generation": generation,
                 "foreground_alive": true,
+                "journal_incomplete": false,
                 "runtime_verified": false,
                 "runtime_error": "publisher_exit_pending",
             }),
@@ -1125,6 +1148,7 @@ mod tests {
                 "phase": "sleeping",
                 "generation": generation,
                 "foreground_alive": true,
+                "journal_incomplete": false,
                 "runtime_verified": true,
                 "runtime_error": Value::Null,
             }),
@@ -1134,6 +1158,7 @@ mod tests {
                 "phase": "ready-observed",
                 "generation": "c".repeat(64),
                 "foreground_alive": true,
+                "journal_incomplete": false,
                 "runtime_verified": true,
                 "runtime_error": Value::Null,
             }),
@@ -1143,6 +1168,7 @@ mod tests {
                 "phase": "ready-observed",
                 "generation": generation,
                 "foreground_alive": false,
+                "journal_incomplete": false,
                 "runtime_verified": true,
                 "runtime_error": Value::Null,
             }),

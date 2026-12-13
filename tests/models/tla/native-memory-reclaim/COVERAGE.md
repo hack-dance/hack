@@ -53,6 +53,7 @@ reclaim step whose acknowledgement may be lost before pool stop.
 | `PostStartDispatch` / `PostStartCancelSkipped` | `execute_scheduled_reclaim_with_stats` in `memory_return.rs` re-checks `pool_users::sole_ready_run == Some(expected_run)`, `image_build::require_no_active_build`, and verified `MemoryStats` (`psi == 0`, `cached + buffers >= 128 MiB`) before writing durable `dispatched` and sending `sync_first = false`, `drop_caches = 1`, `compact = true`; otherwise skips cleanly without writing `dispatched`. |
 | `ReclaimGuestFinish` / `ReclaimAck` | `agent_v2::reclaim_settled_until` verifies `session.boot == boot` and `VerifyOwner` before sending `Request::MemoryReclaim`; `memory_return.rs` clears `dispatched` only on `CompletedOk`, `CompletedFailed`, `NotSent`, or `IdentityMismatch`, leaving `dispatched` durable on `Uncertain`. |
 | `StopA` / `StopB` | Cleanup connections (`enforce_budget = false`) remain allowed even under a same-boot `dispatched` fence and preserve lingering `scheduled` records on connect (`StopA` leaves `fence` unchanged in the model so `PostStartCancelSkipped` exercises dropping a lingering post-start request). |
+| `ToggleBuild` | Active image build/retention fence (`builds/active.lock` via `image_build.rs`, `image_build/retain.rs`, and `image_build/reclaim.rs`). Opportunistic `runtime retain-build-bases` and `runtime reclaim-build-images --best-effort` connect via `OwnedGuest::connect_maintenance` -> `memory_return::on_connect_maintenance`, which enforces the same-boot `dispatched`/corrupt fence and cancels post-down `scheduled` timers while preserving a same-boot `post_start_run` timer; `ToggleBuild` leaves a scheduled post-start timer intact and the model does not separately model maintenance's fence check. |
 | `PoolStop` / `PoolRestart` | `lifecycle.rs` calls `memory_return::clear_after_boot_ended` once the VM boot ends, clearing any same-boot `dispatched` uncertainty before the replacement boot starts. |
 
 | Configuration | Result |
@@ -70,7 +71,9 @@ reclaim step whose acknowledgement may be lost before pool stop.
 Regressions: Rust `provider::lifecycle::memory_return::tests`
 (`cold_phase_reclaim_fences_dispatch_skips_busy_or_active_and_preserves_uncertainty`,
 `post_start_experiment_is_opt_in_single_project_psi_gated_and_one_shot`,
-`page_cache_reclaim_script_writes_drop_caches_1_and_compact_1`, plus existing
+`page_cache_reclaim_script_writes_drop_caches_1_and_compact_1`,
+`on_connect_maintenance_preserves_same_boot_post_start_but_enforces_dispatch_fence`,
+`durable_last_memory_return_records_skipped_pressure_reclaimed_and_cancelled`, plus existing
 debounce, crash-uncertainty, and boot-bound tests),
 `provider::lifecycle::pool_users::tests`
 (`sole_ready_run_accepts_only_one_ready_observed_run_with_no_peers_or_sessions`),

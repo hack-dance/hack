@@ -382,7 +382,16 @@ pub(super) fn run<P: ReclaimPool>(
     allow_trim: bool,
 ) -> Result<ReclaimReport, CandidateError> {
     let _fence = image_fence(candidate, libc::LOCK_EX)?;
-    let (lease, identity) = pool.lease()?;
+    // Best-effort post-start reclamation (`!allow_trim`) runs immediately after
+    // `hack up` readiness; use the maintenance lease (`connect_maintenance`) so it
+    // preserves a same-boot scheduled `post_start` memory-return timer while still
+    // enforcing the boot-bound `dispatched` fence. Explicit manual reclamation
+    // (`allow_trim`) keeps the regular work-admitting lease.
+    let (lease, identity) = if allow_trim {
+        pool.lease()?
+    } else {
+        pool.try_lease()?
+    };
     super::aliases::sweep_stranded(
         &builds_root(candidate),
         pool,

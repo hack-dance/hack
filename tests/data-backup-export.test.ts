@@ -15,6 +15,7 @@ import {
   requireComposeBackendForData,
 } from "../src/commands/data.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
+import { createBackingProver } from "../src/lib/data-backup-backing-proof.ts";
 import { cleanupRecordedRun } from "../src/lib/data-backup-cleanup.ts";
 import type { DataBackupDocker } from "../src/lib/data-backup-docker.ts";
 import {
@@ -28,6 +29,7 @@ import {
   dataBackupTimestamp,
 } from "../src/lib/data-backup-format.ts";
 import {
+  DataHelperContainers,
   TIMED_OUT_CREATE_LOOKUP_GAP_MS,
   TIMED_OUT_CREATE_LOOKUPS,
   TIMED_OUT_CREATE_SETTLE_MS,
@@ -1850,6 +1852,54 @@ describe("bind sources and alias devices are proven on the daemon", () => {
     });
   });
 
+  test.each([
+    "bind",
+    "alias",
+  ])("a retargeted %s cannot prove an existing writer separate", async (kind) => {
+    const fake = engine({ only: "db" });
+    const source = "/carrier/private-link";
+    fake.symlinks.set(source, MOUNTPOINT);
+    alias(fake, "elsewhere", source);
+    const id = fake.runningContainer("unrelated", [
+      kind === "bind"
+        ? { Type: "bind", Source: source, Destination: "/data" }
+        : aliasMount("elsewhere"),
+    ]);
+    fake.symlinks.set(source, "/srv/private-empty");
+    const error = await caught(exportProjectData(input(fake)));
+    expect(error.code).toBe("E_PROJECT_RUNNING");
+    expect(error.detail).toEqual({
+      unchecked: [id.slice(0, 12)],
+      reason: "unchecked_volume_backing",
+    });
+    expect(error.message).not.toContain("private-");
+    expect(fake.leftovers()).toEqual([id]);
+  });
+
+  test("an invalid proof index never turns into an empty hit list", async () => {
+    const fake = engine({ only: "db" });
+    fake.runningContainer("unrelated", [
+      { Type: "bind", Source: "/srv/app", Destination: "/app" },
+    ]);
+    const real = fake.docker();
+    const docker: DataBackupDocker = {
+      ...real,
+      capture: async (argv, opts) => {
+        const result = await real.capture(argv, opts);
+        if (argv[1] === "start" && result.stdout.includes('"results"')) {
+          const { roots } = JSON.parse(result.stdout);
+          return {
+            ...result,
+            stdout: JSON.stringify({ results: { "0": ["1"] }, roots }),
+          };
+        }
+        return result;
+      },
+    };
+    const error = await caught(exportProjectData(input(fake, { docker })));
+    expect(error.detail).toMatchObject({ reason: "unchecked_volume_backing" });
+  });
+
   test("a bind alias and a bind of truly separate directories publish after the proof", async () => {
     const fake = engine({ only: "db" });
     alias(fake, "elsewhere", "/srv/data");
@@ -1869,6 +1919,100 @@ describe("bind sources and alias devices are proven on the daemon", () => {
     expect(
       fake.leftovers().filter((id) => fake.containers.get(id)?.name !== "app")
     ).toEqual([]);
+  });
+
+  test.each([
+    "unknown-create",
+    "failed-removal",
+  ] as const)("a storage proof with %s retains its scoped cleanup command", async (failure) => {
+    const fake = engine({ only: "db" });
+    const foreign = fake.runningContainer("app", [
+      { Type: "bind", Source: "/srv/app", Destination: "/app" },
+    ]);
+    const real = fake.docker();
+    let helper = "";
+    const docker: DataBackupDocker = {
+      ...real,
+      hackCleanupCommand: (nonce) =>
+        `hack data cleanup --nonce=${nonce} --branch=feature`,
+      capture: async (argv, opts) => {
+        const result = await real.capture(argv, opts);
+        if (
+          argv[1] === "create" &&
+          argv.some((arg) => arg.includes("dst=/c/0"))
+        ) {
+          helper = result.stdout.trim();
+          if (failure === "unknown-create") {
+            throw new Error("synthetic private endpoint");
+          }
+          fake.rmFails.add(helper);
+        }
+        return result;
+      },
+    };
+    const error = await caught(
+      exportProjectData(input(fake, { docker, branch: "feature" }))
+    );
+    expect(helper).not.toBe("");
+    const command = await recordedCleanupCommand();
+    const nonce = command.split("=")[1] ?? "";
+    const hackCommand = `${command} --branch=feature`;
+    expect(error.detail).toMatchObject({
+      cleanup: {
+        removed: false,
+        hackCommand,
+        ...(failure === "unknown-create"
+          ? { container: null, outcome: "unknown" }
+          : { container: helper }),
+      },
+    });
+    expect(error.message).toContain(hackCommand);
+    expect(error.message).not.toContain("synthetic private endpoint");
+    const hackHome = join(root, "home");
+    const record = await readDataCleanupRecord({ hackHome, nonce });
+    expect(record.branch).toBe("feature");
+    if (failure === "unknown-create") {
+      const tracked = fake.containers.get(helper);
+      if (!tracked) {
+        throw new Error("the simulated unknown create must retain its helper");
+      }
+      expect(record.unresolvedCreates).toEqual([tracked.name]);
+    }
+    fake.rmFails.clear();
+    const result = await cleanupRecordedRun({
+      hackHome,
+      record,
+      docker,
+      deadlines: DEADLINES,
+    });
+    expect(result.removed).toHaveLength(1);
+    expect(fake.leftovers()).toEqual([foreign]);
+    expect(await readdir(join(hackHome, "data-cleanup"))).toEqual([]);
+  });
+
+  test("a failed proof record sends no create and makes no unknown-outcome claim", async () => {
+    const fake = engine({ only: "db" });
+    const helpers = new DataHelperContainers();
+    helpers.recordCreatesWith(async () => {
+      throw new Error("private record path");
+    });
+    const prove = createBackingProver({
+      docker: fake.docker(),
+      purpose: "import",
+      deadlines: DEADLINES,
+      helpers,
+    });
+    const error = await caught(
+      prove({
+        paths: ["/srv/app"],
+        volumes: [{ name: "shop_db", mountpoint: MOUNTPOINT }],
+      })
+    );
+    expect(error.code).toBe("E_DATA_CLEANUP_RECORD");
+    expect(error.message).not.toContain("private record path");
+    expect(error.message).not.toContain("--nonce");
+    expect(fake.calls).toEqual([]);
+    expect(helpers.settled).toBe(true);
   });
 
   test("a proof that cannot be made refuses closed", async () => {

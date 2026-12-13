@@ -375,6 +375,13 @@ export const dataExportScenario: Scenario = {
         holder: aliasWriter,
         devicePrefix: "/proc/self/root",
       });
+      await retargetedBindRefuses({
+        ctx,
+        fixture,
+        volume: data,
+        carrier: scratch,
+        holder,
+      });
       await unrelatedBindPublishes({ ctx, fixture, holder: aliasWriter });
 
       // A short-lived writer that starts and exits while a copy helper runs:
@@ -923,6 +930,138 @@ async function aliasWriterRefuses(opts: {
     result: await docker(ctx, ["volume", "rm", opts.alias]),
     codes: [0],
     message: "remove the alias volume",
+  });
+}
+
+/** The link and both of its targets live on the daemon, even on a Mac. */
+async function retargetedBindRefuses(opts: {
+  readonly ctx: ScenarioContext;
+  readonly fixture: MonorepoFixture;
+  readonly volume: string;
+  readonly carrier: string;
+  readonly holder: string;
+}): Promise<void> {
+  const { ctx, volume, carrier, holder } = opts;
+  const mountpoint = async (name: string) => {
+    const result = await docker(ctx, [
+      "volume",
+      "inspect",
+      "--format",
+      "{{.Mountpoint}}",
+      name,
+    ]);
+    expectExit({
+      result,
+      codes: [0],
+      message: "read the test volume mountpoint",
+    });
+    const path = result.stdout.trim();
+    expect({
+      that: path.startsWith("/") && path !== "/",
+      message: "expected a named volume directory",
+    });
+    return path;
+  };
+  const link = `${await mountpoint(carrier)}/proof-link`;
+  const pointAt = async (target: string) => {
+    expectExit({
+      result: await docker(ctx, [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--volume",
+        `${carrier}:/v`,
+        "--entrypoint",
+        "sh",
+        HELPER,
+        "-ec",
+        'mkdir -p /v/empty && ln -sfn "$1" /v/proof-link',
+        "sh",
+        target,
+      ]),
+      codes: [0],
+      message: "point the test symlink at the selected directory",
+    });
+  };
+  await pointAt(await mountpoint(volume));
+  const started = await docker(ctx, [
+    "run",
+    "--detach",
+    "--network",
+    "none",
+    "--name",
+    holder,
+    "--mount",
+    `type=bind,src=${link},dst=/x`,
+    "--entrypoint",
+    "sleep",
+    HELPER,
+    "300",
+  ]);
+  expectExit({
+    result: started,
+    codes: [0],
+    message: "start a writer through the link",
+  });
+  await pointAt(`${await mountpoint(carrier)}/empty`);
+  const id = started.stdout.trim();
+  expectExit({
+    result: await docker(ctx, [
+      "exec",
+      id,
+      "sh",
+      "-ec",
+      'test "$(cat /x/a.txt)" = one && echo live > /x/retarget-marker',
+    ]),
+    codes: [0],
+    message: "the running writer retains access to the old target",
+  });
+  expectExit({
+    result: await docker(ctx, [
+      "run",
+      "--rm",
+      "--network",
+      "none",
+      "--volume",
+      `${volume}:/v`,
+      "--entrypoint",
+      "sh",
+      HELPER,
+      "-ec",
+      'test "$(cat /v/retarget-marker)" = live && rm /v/retarget-marker',
+    ]),
+    codes: [0],
+    message: "read the writer's marker through the original named volume",
+  });
+  const out = join(ctx.tempRoot, "retargeted-bind-out");
+  const refused = await ctx.cli({
+    args: ["data", "export", "--json", "--out", out],
+    cwd: opts.fixture.root,
+    timeoutMs: TIMEOUT_MS,
+  });
+  const payload = extractJsonObject<ExportPayload>({ text: refused.stdout });
+  const detail = payload?.error?.detail;
+  // A daemon that already canonicalizes Source can report a direct hit.
+  const short = id.slice(0, 12);
+  expect({
+    that:
+      refused.exitCode === 1 &&
+      payload?.error?.code === "E_PROJECT_RUNNING" &&
+      isRecord(detail) &&
+      ((detail.reason === "unchecked_volume_backing" &&
+        Array.isArray(detail.unchecked) &&
+        detail.unchecked.includes(short)) ||
+        (Array.isArray(detail.running) && detail.running.includes(short))) &&
+      !refused.stdout.includes(holder) &&
+      !refused.stdout.includes(link),
+    message: "export refuses the old writer after the symlink is retargeted",
+    result: refused,
+  });
+  expectExit({
+    result: await docker(ctx, ["rm", "--force", id]),
+    codes: [0],
+    message: "remove the retargeted bind writer",
   });
 }
 

@@ -654,6 +654,8 @@ export async function withTrackedContainer<T>(
     readonly createTimeoutMs: number;
     /** Throws the refusal for a failed create. */
     readonly checkCreate: (result: DataBackupProcessResult) => void;
+    /** Map a failed record write separately from a failed Docker request. */
+    readonly recordFailure?: () => HackCliError;
     readonly deadlines: DataBackupDeadlines;
     readonly helpers: DataHelperContainers;
   },
@@ -712,6 +714,7 @@ async function createTracked(opts: {
   readonly createTimeoutMs: number;
   readonly deadlines: DataBackupDeadlines;
   readonly helpers: DataHelperContainers;
+  readonly recordFailure?: () => HackCliError;
 }): Promise<{
   readonly created: DataBackupProcessResult;
   readonly printed: string | null;
@@ -726,7 +729,11 @@ async function createTracked(opts: {
   const nonce = opts.helpers.nonce;
   // In the cleanup record before Docker sees it, so a run killed while the
   // create is in flight still names it; cleared once the outcome is known.
-  await opts.helpers.beginCreate(opts.name);
+  try {
+    await opts.helpers.beginCreate(opts.name);
+  } catch (error: unknown) {
+    throw opts.recordFailure?.() ?? error;
+  }
   let outcome: Awaited<ReturnType<typeof reconcileCreate>>;
   try {
     outcome = await reconcileCreate({ ...opts, nonce });

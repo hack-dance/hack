@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { HackCliError } from "./cli-result.ts";
 import type { DataBackupDeadlines } from "./data-backup-deadlines.ts";
 import type { DataBackupDocker } from "./data-backup-docker.ts";
 import { dataBackupHelperImage } from "./data-backup-format.ts";
@@ -29,8 +31,11 @@ import { isRecord } from "./guards.ts";
  * A candidate overlaps an owned volume when one of its mounts is on the same
  * filesystem and either root is inside the other (equal, inside or above).
  * A candidate that is not a directory also overlaps when the owned tree
- * holds the same device and inode (a hard link). Every other outcome of
- * the helper (an error, a timeout, a path that does not exist) is unknown.
+ * holds the same device and inode (a hard link). For a negative answer the
+ * exact mount root must also match the daemon's recorded source. A symlink
+ * could now point somewhere other than the live container's original bind.
+ * Only digests leave the helper. Filesystem remapping can make the two path
+ * spellings incomparable. In that case the answer stays unknown.
  */
 export const DATA_BACKUP_BACKING_PROOF_SCRIPT = `
 const fs=require("node:fs");
@@ -38,11 +43,13 @@ const unescape=s=>s.replace(/\\\\([0-7]{3})/g,(_,o)=>String.fromCharCode(parseIn
 const mounts=fs.readFileSync("/proc/self/mountinfo","utf8").split("\\n").filter(Boolean).map(l=>{const f=l.split(" ");return {dev:f[2],root:unescape(f[3]),at:unescape(f[4])};});
 const within=(p,r)=>r==="/"||p===r||p.startsWith(r+"/");
 const own=fs.readdirSync("/o").map(j=>{const at="/o/"+j;const m=mounts.filter(x=>x.at===at).pop();if(!m)throw new Error("owned mount missing");return {j,at,m,st:fs.statSync(at,{bigint:true})};});
-const results={},files=[];
+const results={},roots={},files=[];
 for(const i of fs.readdirSync("/c")){
   const at="/c/"+i;
   const es=mounts.filter(x=>x.at===at||x.at.startsWith(at+"/"));
-  if(es.length===0)throw new Error("candidate mount missing");
+  const exact=es.filter(e=>e.at===at);
+  if(exact.length!==1)throw new Error("candidate mount missing or ambiguous");
+  roots[i]=require("node:crypto").createHash("sha256").update(exact[0].root).digest("hex");
   results[i]=own.filter(o=>es.some(e=>e.dev===o.m.dev&&(within(o.m.root,e.root)||within(e.root,o.m.root)))).map(o=>o.j);
   const st=fs.lstatSync(at,{bigint:true});
   if(!st.isDirectory())files.push({i,st});
@@ -60,7 +67,7 @@ for(const o of own){
     }
   }
 }
-process.stdout.write(JSON.stringify({results})+"\\n");
+process.stdout.write(JSON.stringify({results,roots})+"\\n");
 `;
 
 /**
@@ -117,6 +124,12 @@ export function createBackingProver(opts: {
             DATA_BACKUP_BACKING_PROOF_SCRIPT,
           ],
           createTimeoutMs: opts.deadlines.stepMs,
+          recordFailure: () =>
+            new HackCliError({
+              code: "E_DATA_CLEANUP_RECORD",
+              message:
+                "Hack could not save the cleanup record, so it did not start the storage check helper. Check free space and permissions in Hack's data-cleanup directory, then retry.",
+            }),
           checkCreate: (created) => {
             if (created.exitCode !== 0) {
               throw new Error("the proof helper could not be created");
@@ -137,8 +150,23 @@ export function createBackingProver(opts: {
         }
       );
       return parseProof({ stdout, paths, owned });
-    } catch {
-      // Not proven: every candidate stays unknown (fail closed).
+    } catch (error: unknown) {
+      if (error instanceof HackCliError) {
+        if (error.code === "E_DATA_CLEANUP_RECORD") {
+          throw error;
+        }
+        const cleanup = isRecord(error.detail) && error.detail.cleanup;
+        if (isRecord(cleanup) && typeof cleanup.hackCommand === "string") {
+          // Keep the recovery instruction but never include a Docker
+          // diagnostic, which can contain an endpoint or a bind source.
+          throw new HackCliError({
+            code: error.code,
+            message: `Hack could not confirm cleanup of the storage check helper. Run \`${cleanup.hackCommand}\` before retrying.`,
+            detail: { cleanup },
+          });
+        }
+      }
+      // An ordinary proof failure leaves every candidate unknown.
       return undefined;
     }
   };
@@ -160,7 +188,8 @@ function parseProof(opts: {
   const value = parseJsonText(opts.stdout.trim());
   const results =
     isRecord(value) && isRecord(value.results) ? value.results : null;
-  if (results === null) {
+  const roots = isRecord(value) && isRecord(value.roots) ? value.roots : null;
+  if (results === null || roots === null) {
     return undefined;
   }
   const proven = new Map<string, readonly string[]>();
@@ -169,13 +198,22 @@ function parseProof(opts: {
     if (!Array.isArray(hits)) {
       return undefined;
     }
-    proven.set(
-      path,
-      hits.flatMap((hit) => {
-        const volume = opts.owned[Number(hit)];
-        return volume === undefined ? [] : [volume.name];
-      })
-    );
+    const names: string[] = [];
+    for (const hit of hits) {
+      const volume = opts.owned[Number(hit)];
+      if (typeof hit !== "string" || String(Number(hit)) !== hit || !volume) {
+        return undefined;
+      }
+      names.push(volume.name);
+    }
+    // A proven overlap is useful even if the spelling differs (for
+    // example /proc/self/root). A mismatched negative proves nothing.
+    if (
+      names.length > 0 ||
+      roots[String(index)] === createHash("sha256").update(path).digest("hex")
+    ) {
+      proven.set(path, names);
+    }
   }
   return proven;
 }

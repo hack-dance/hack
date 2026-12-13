@@ -257,6 +257,15 @@ fn cancellation_caller_from_args<I>(context: &'static str, args: I) -> String
 where
     I: IntoIterator<Item = String>,
 {
+    const KNOWN_ROOTS: &[&str] = &[
+        "runtime",
+        "graph",
+        "project",
+        "image",
+        "service",
+        "direct-vmm",
+        "internal",
+    ];
     const VALUE_FLAGS: &[&str] = &[
         "--candidate-root",
         "--project",
@@ -267,7 +276,8 @@ where
         "--timings-file",
         "--path",
     ];
-    let mut tokens: Vec<String> = Vec::with_capacity(2);
+    let mut root: Option<String> = None;
+    let mut verb: Option<String> = None;
     let mut skip_next = false;
     for arg in args {
         if skip_next {
@@ -281,22 +291,26 @@ where
         if arg.starts_with('-') {
             continue;
         }
+        if root.is_none() {
+            if KNOWN_ROOTS.contains(&arg.as_str()) {
+                root = Some(arg);
+            }
+            continue;
+        }
         if !arg.is_empty()
             && arg.len() <= 32
             && arg
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
-            tokens.push(arg);
-            if tokens.len() == 2 {
-                break;
-            }
+            verb = Some(arg);
         }
+        break;
     }
-    if tokens.is_empty() {
-        context.to_owned()
-    } else {
-        format!("{context}:{}", tokens.join(" "))
+    match (root, verb) {
+        (Some(root), Some(verb)) => format!("{context}:{root} {verb}"),
+        (Some(root), None) => format!("{context}:{root}"),
+        (None, _) => context.to_owned(),
     }
 }
 

@@ -805,8 +805,11 @@ impl<'a> OwnedGuest<'a> {
     /// Opportunistic background maintenance connection (`runtime retain-build-bases`):
     /// enforces budget and `dispatched` reclaim fencing identically to [`connect`], while
     /// preserving a same-boot scheduled `post_start_run` reclaim timer.
-    pub(super) fn connect_maintenance(candidate: &'a Candidate) -> Result<Self, CandidateError> {
-        Self::connect_mode_with(candidate, true, None, true)
+    pub(super) fn connect_maintenance(
+        candidate: &'a Candidate,
+        deadline: Option<Instant>,
+    ) -> Result<Self, CandidateError> {
+        Self::connect_mode_with(candidate, true, deadline, true)
     }
 
     pub(super) fn connect_cleanup(candidate: &'a Candidate) -> Result<Self, CandidateError> {

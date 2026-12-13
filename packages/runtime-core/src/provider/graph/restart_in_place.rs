@@ -30,6 +30,7 @@ pub(super) const REFUSED: &str = "graph_restart_in_place_refused";
 /// The stop's own budget, beyond the start timeout, as a full restart's stop
 /// has its own: up to the 30 s grace shutdown admits, plus overhead. The
 /// resume then gets the whole start timeout from the end of the stop.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(in crate::provider::graph) const STOP_ALLOWANCE: std::time::Duration =
     std::time::Duration::from_secs(45);
 
@@ -99,8 +100,10 @@ fn feed(mac: &mut HmacSha256, input: ManagedInput<'_>) {
 
 /// Code of a failure after the stop whose rollback settled: every resumed
 /// container is stopped again, data retained, and the journal is cleared.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) const ROLLED_BACK: &str = "graph_restart_rolled_back";
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn rolled_back() -> CandidateError {
     CandidateError::new(
         ROLLED_BACK,
@@ -116,6 +119,7 @@ pub(super) fn refused() -> CandidateError {
 }
 
 /// The plan the live receipt was admitted or last combined under.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn admitted_plan(receipt: &Receipt) -> &str {
     receipt.input_plan_id.as_deref().unwrap_or(&receipt.plan_id)
 }

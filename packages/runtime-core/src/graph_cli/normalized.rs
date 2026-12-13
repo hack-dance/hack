@@ -51,6 +51,8 @@ pub(super) fn command(
         returned_at_started,
         restart_in_place,
     } = flags;
+    #[cfg(not(target_os = "macos"))]
+    let _ = restart_in_place;
     #[cfg(target_os = "macos")]
     let configure = if matches!(action, "serve" | "serve-restore") {
         use hack_runtime_core::timings::{self, Step};

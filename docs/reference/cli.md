@@ -2695,11 +2695,18 @@ hack update [options]
 
 Downloads and installs the latest stable hack release from GitHub.
 
+Refusals (installation left unchanged):
+- Refuses Homebrew installs (`brew upgrade hack-dance/tap/hack` or `brew reinstall hack-dance/tap/hack`), symlinks, local-dev wrappers, candidate launchers (`hack-next` / `hack-v5`), and non-writable binaries or directories.
+- Refuses downgrades via `--tag` (use `hack-install.sh` with `HACK_INSTALL_TAG`), missing platform assets, missing out-of-archive SHA-256 digests, checksum/version/companion handshake mismatches, and non-regular installation targets.
+
+Backups & retention:
+- Backups are written to private 0700 `.hack-update-backup-*` directories beside the assets directory (default `~/.hack/`, or `dirname(HACK_ASSETS_DIR)`), each with a 0600 `manifest.json`.
+- Keeps the 2 newest completed backups and all completed backups younger than 7 days; older completed backups beyond the newest 2, and incomplete backups (`staging`, `assets-published`, or already-recovered `assets-displaced`) older than 24 hours while the live assets directory exists, are reclaimed best-effort on subsequent updates.
+- Safety limits: never adopts or deletes legacy backups created before phase/identity tracking, `rollback-uncertain` backups, `assets-displaced` backups holding displaced assets, unrecognized/non-private/symlinked directories, or any backup holding `assets/` while the live assets directory is absent.
+
 Notes:
-- Refuses to self-update when running from a Homebrew install, local dev wrapper, or symlink install.
-- Updates the current hack binary, companion helpers, and assets.
-- `--repair` reinstalls the current (or `--tag`) release from verified archive bytes to restore missing or mismatched helpers.
-- Refuses downgrades via `--tag`; use `hack-install.sh` with `HACK_INSTALL_TAG` to install an older release.
+- Updates the current hack binary, companion helpers (`hack-config-compiler`, `hack-lifecycle-supervisor`), and assets.
+- `--repair` reinstalls the current (or `--tag`) release from verified archive bytes to restore missing or mismatched helpers and asset modes (v5 standalone installs only).
 - `--check --json --observe` only reports: current, latest, availability, install kind and the upgrade command for this install.
 
 ### Options

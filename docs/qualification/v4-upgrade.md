@@ -89,7 +89,8 @@ does not install the adjacent v5 helper executables (`hack-config-compiler` and
 `tests/upgrade-installer.test.ts` exercise the following in isolated temp roots
 with no real network or user install:
 
-- Faithfully reproducing the published v4.3.0/v4.3.1 copy layout against a v5
+- Faithfully reproducing the published v4.3.0/v4.3.1 copy layout in fixtures
+  (not executing the published v4.3.0/v4.3.1 binary itself) against a v5
   archive built by `writeReleaseArchive`, proving missing companions are detected
   without searching `PATH` or executing symlinked/writable untrusted files.
 - Refusing to report `"Already up to date"` when companions are missing, surfacing
@@ -99,14 +100,15 @@ with no real network or user install:
   `--protocol`, and staged supervisor handshake (including repeated repair over a
   `0500` `hack-storage-root-witness`).
 - Fresh v5 standalone installs (`publishRelease` and bundled `install.sh`).
-- Refusal guidance for Homebrew (`brew reinstall hack-dance/tap/hack`), symlinks,
-  dev wrappers, non-writable install directories, candidate launchers and missing
-  digests (`tests/update-command.test.ts`), downgrades, and missing platform assets.
+- Refusal guidance and `hack update --help` contract for Homebrew (`brew reinstall hack-dance/tap/hack`),
+  symlinks, dev wrappers, non-writable install directories, candidate launchers
+  and missing digests (`tests/update-command.test.ts`), downgrades, missing
+  platform assets, backup location/retention count/age, and older-backup safety limits.
 - Backup manifest phase completion (`staging` → `assets-displaced` →
   `assets-published` → `complete` / `rollback-uncertain`), best-effort
   age-and-count bounded reclamation (`reclaimReleaseBackups`), and hard-kill
-  recovery at `assets-displaced`, `assets-published`, `compiler-published`, and
-  `supervisor-published`.
+  recovery at `assets-displaced`, `assets-published`, `compiler-published`,
+  `supervisor-published`, and `rollback-assets-removed`.
 
 ### Installed host-window qualification (macOS and Linux)
 

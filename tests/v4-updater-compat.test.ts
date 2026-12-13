@@ -1132,3 +1132,26 @@ test("recoverDisplacedReleaseAssets restores a single displaced assets dir and r
   );
   expect(await lstat(assetsDir).catch(() => null)).toBeNull();
 });
+
+test("hack update --help states backup location, retention count/age, safety limits, and refusals", async () => {
+  const help = await capturedRun(["update", "--help"]);
+  expect(help.exitCode).toBe(0);
+  const text = help.stdout;
+  expect(text).toContain(".hack-update-backup-*");
+  expect(text).toContain("~/.hack/");
+  expect(text).toContain("HACK_ASSETS_DIR");
+  expect(text).toContain("2 newest completed backups");
+  expect(text).toContain("7 days");
+  expect(text).toContain("24 hours");
+  expect(text).toContain("legacy backups");
+  expect(text).toContain("rollback-uncertain");
+  expect(text).toContain("assets-displaced");
+  expect(text).toContain("Homebrew");
+  expect(text).toContain("symlinks");
+  expect(text).toContain("local-dev wrappers");
+  expect(text).toContain("hack-next");
+  expect(text).toContain("Refuses downgrades via");
+  expect(text).toContain("--tag");
+  expect(text).toContain("SHA-256 digests");
+  expect(text).toContain("non-regular installation targets");
+});

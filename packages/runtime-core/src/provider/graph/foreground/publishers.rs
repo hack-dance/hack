@@ -20,6 +20,74 @@ fn refused() -> CandidateError {
     )
 }
 
+/// Kill and reap every unreaped direct child launched in this batch before
+/// returning an error to graph cleanup: an authorized child might otherwise
+/// bind after cleanup observes no socket.
+fn stop_and_reap_children(children: &mut [Owned]) -> Result<(), CandidateError> {
+    let mut first_error = None;
+    for owned in children {
+        if owned.exited.is_some() {
+            continue;
+        }
+        match publication::child_exit_pending(&owned.child) {
+            Ok(true) => {}
+            Ok(false) => {
+                if owned.child.kill().is_err() && first_error.is_none() {
+                    first_error = Some(refused());
+                }
+            }
+            Err(error) => {
+                let _ = owned.child.kill();
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match owned.child.wait() {
+            Ok(status) => owned.exited = Some(status),
+            Err(_) if first_error.is_none() => first_error = Some(refused()),
+            Err(_) => {}
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Poll every launched publication in `items` concurrently until all report
+/// ready, rechecking exit state for every child and publication readiness only
+/// for items not yet observed ready.
+fn await_batch_published<T>(
+    items: &[T],
+    mut check: impl FnMut() -> Result<(), CandidateError>,
+    mut exit_pending: impl FnMut(&T) -> Result<bool, CandidateError>,
+    mut is_published: impl FnMut(&T) -> Result<bool, CandidateError>,
+    mut sleep: impl FnMut(Instant),
+) -> Result<(), CandidateError> {
+    let mut pending = (0..items.len()).collect::<Vec<_>>();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let wait_started = Instant::now();
+    loop {
+        check()?;
+        for item in items {
+            if exit_pending(item)? {
+                return Err(refused());
+            }
+        }
+        let mut waiting = Vec::with_capacity(pending.len());
+        for idx in pending {
+            if !is_published(&items[idx])? {
+                waiting.push(idx);
+            }
+        }
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        pending = waiting;
+        sleep(wait_started);
+    }
+}
+
 struct Owned {
     child: Child,
     run: String,
@@ -146,15 +214,18 @@ impl EarlyPublications {
                     return Err(error);
                 }
             };
+            let first = self.publishers.children.len();
+            let mut probe_generations = Vec::new();
             for (slot, assignment) in selected {
                 let port = assignment.loopback_port.map(|binding| binding.host_port);
                 let hostnames = if port.is_none() {
-                    resource
-                        .routing
-                        .as_ref()
-                        .ok_or_else(refused)?
-                        .hostnames
-                        .clone()
+                    match resource.routing.as_ref() {
+                        Some(routing) => routing.hostnames.clone(),
+                        None => {
+                            stop_and_reap_children(&mut self.publishers.children[first..])?;
+                            return Err(refused());
+                        }
+                    }
                 } else {
                     Vec::new()
                 };
@@ -169,15 +240,21 @@ impl EarlyPublications {
                         Some((service, container_id)),
                     )
                 };
-                let endpoint = graph::bridges::prepare_publication_upstream(
+                let endpoint = match graph::bridges::prepare_publication_upstream(
                     engine,
                     resource,
                     slot,
                     &assignment,
                     port,
                     &hostnames,
-                )?;
-                let child = publication::launch_child(
+                ) {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => {
+                        stop_and_reap_children(&mut self.publishers.children[first..])?;
+                        return Err(error);
+                    }
+                };
+                let child = match publication::launch_child(
                     candidate,
                     &publication::Launch {
                         owner: &receipt.owner,
@@ -195,7 +272,16 @@ impl EarlyPublications {
                         }
                         check()
                     },
-                )?;
+                ) {
+                    Ok(child) => child,
+                    Err(error) => {
+                        stop_and_reap_children(&mut self.publishers.children[first..])?;
+                        return Err(error);
+                    }
+                };
+                if port.is_none() && resource.restart_policy.is_some() {
+                    probe_generations.push(assignment.generation);
+                }
                 self.publishers.children.push(Owned {
                     child,
                     run: run.clone(),
@@ -208,37 +294,34 @@ impl EarlyPublications {
                     exit_proof: None,
                     exit_pending: false,
                 });
-                let owned = self.publishers.children.last_mut().ok_or_else(refused)?;
+            }
+            if first < self.publishers.children.len() {
                 let observed = timings::measure_candidate(Step::GraphPublishAwait, None, |_| {
-                    let wait_started = Instant::now();
-                    loop {
-                        check()?;
-                        if publication::child_exit_pending(&owned.child)? {
-                            return Err(refused());
-                        }
-                        if published(candidate, owned).is_ok() {
+                    let launched = &self.publishers.children[first..];
+                    await_batch_published(
+                        launched,
+                        check,
+                        |owned| publication::child_exit_pending(&owned.child),
+                        |owned| {
+                            if published(candidate, owned).is_err() {
+                                return Ok(false);
+                            }
                             #[cfg(debug_assertions)]
                             graph::publisher_recovery_fault(candidate, run, "publisher-bound")?;
-                            return Ok(());
-                        }
-                        std::thread::sleep(published_poll_delay(wait_started));
-                    }
+                            Ok(true)
+                        },
+                        |wait_started| std::thread::sleep(published_poll_delay(wait_started)),
+                    )
                 });
                 if let Err(error) = observed {
-                    // The direct child is unreaped, so its PID cannot be reused.
-                    // Stop before returning to graph cleanup: an authorized
-                    // child might otherwise bind after cleanup observes no socket.
-                    if !publication::child_exit_pending(&owned.child)? {
-                        owned.child.kill().map_err(|_| refused())?;
-                    }
-                    owned.exited = Some(owned.child.wait().map_err(|_| refused())?);
+                    stop_and_reap_children(&mut self.publishers.children[first..])?;
                     return Err(error);
                 }
-                if port.is_none() && resource.restart_policy.is_some() {
-                    self.publishers
-                        .probe_generations
-                        .insert(service.to_owned(), assignment.generation);
-                }
+            }
+            for generation in probe_generations {
+                self.publishers
+                    .probe_generations
+                    .insert(service.to_owned(), generation);
             }
             Ok(())
         })
@@ -1327,5 +1410,49 @@ mod tests {
             (unavailable.code, attempts),
             ("bridge_endpoint_unavailable", 1)
         );
+    }
+
+    #[test]
+    fn await_batch_published_overlaps_readiness_and_skips_rechecking_ready_items() {
+        let items = [0usize, 1];
+        let mut round = 0usize;
+        let mut sleeps = 0usize;
+        let mut published_checks = [0usize; 2];
+        await_batch_published(
+            &items,
+            || {
+                round += 1;
+                Ok(())
+            },
+            |_| Ok(false),
+            |&idx| {
+                published_checks[idx] += 1;
+                Ok((idx == 0 && round >= 2) || (idx == 1 && round >= 3))
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap();
+        assert_eq!(round, 3);
+        assert_eq!(sleeps, 2);
+        assert_eq!(published_checks, [2, 3]);
+    }
+
+    #[test]
+    fn await_batch_published_catches_exit_of_already_ready_sibling() {
+        let items = [0usize, 1];
+        let mut round = 0usize;
+        let err = await_batch_published(
+            &items,
+            || {
+                round += 1;
+                Ok(())
+            },
+            |&idx| Ok(idx == 0 && round >= 2),
+            |&idx| Ok(idx == 0),
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "graph_route_publisher");
+        assert_eq!(round, 2);
     }
 }

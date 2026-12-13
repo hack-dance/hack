@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { renderCompose } from "../src/init/compose.ts";
 import {
   planLegacyComposeAdoption,
   planLegacyComposeRetainedRoutingAdoption,
@@ -14,8 +15,145 @@ import {
   legacyFoldedRoutingCandidate,
   mapLegacyComposeRouting,
 } from "../src/lib/native-config-import-routing.ts";
+import { renderProjectConfigJson } from "../src/templates.ts";
 
 const CANARY = "private-route-source-canary";
+function starter(backend: "native" | "compose") {
+  const name = "starter";
+  const devHost = "starter.hack.local";
+  return {
+    configText: renderProjectConfigJson({ name, devHost }),
+    composeText: renderCompose({
+      name,
+      backend,
+      services: [
+        {
+          name: "app",
+          role: "http",
+          image: CANARY,
+          workingDir: "/app",
+          command: "bun run dev",
+          env: new Map(),
+          labels: new Map([
+            ["caddy", devHost],
+            ["caddy.reverse_proxy", "{{upstreams 3000}}"],
+            ["caddy.tls", "internal"],
+          ]),
+          networks: ["hack-dev", "default"],
+          httpPort: 3000,
+        },
+      ],
+    }),
+  };
+}
+
+test.each([
+  "compose",
+  "native",
+] as const)("the %s starter maps its literal route and root bind but preserves every blocker", (backend) => {
+  const source = starter(backend);
+  const result = mapLegacyNativeImport(source);
+  expect(result.candidate).toBeUndefined();
+  expect(result.report.adoption).toBe("not_performed");
+  expect(JSON.stringify(result)).not.toContain(CANARY);
+  const row = (pointer: string) =>
+    result.report.fields.find((item) => item.pointer === pointer);
+  expect(row("/services/app/labels")).toMatchObject({
+    status: "normalized",
+    target: "/routes/http/app",
+  });
+  expect(row("/open/prefer")?.target).toBe("/open");
+  expect(row("/services/app/volumes/0")?.target).toBe("/services/app/mounts");
+  for (const pointer of ["/internal", "/logs"]) {
+    expect(row(pointer)?.code).toBe("native_application_pending");
+  }
+  if (backend === "native") {
+    expect(row("/networks")?.code).toBe("isolated_ingress_unsupported");
+    expect(row("/services/app/healthcheck")?.code).toBe(
+      "http_probe_contract_unsupported"
+    );
+    expect(
+      row("/services/app/healthcheck/x-hack-http/start_period_ms")
+    ).toMatchObject({
+      status: "refused",
+      code: "http_probe_contract_unsupported",
+    });
+    expect(row("/networks/hack-dev/x-hack-isolated")).toMatchObject({
+      status: "refused",
+      code: "isolated_ingress_unsupported",
+    });
+    expect(
+      result.report.fields.some((item) => item.code === "unsupported_field")
+    ).toBe(false);
+  } else {
+    expect(
+      result.report.fields.filter((item) => item.status === "refused")
+    ).toHaveLength(2);
+  }
+  expect(mapLegacyNativeRetainedRouting(source).candidate).toBeUndefined();
+  expect(mapLegacyNativeRetainedSourceBind(source).candidate).toBeUndefined();
+});
+
+test("an edited probe keeps its unknown key and source location", () => {
+  const source = starter("native");
+  const composeText = source.composeText.replace(
+    "x-hack-http:",
+    "x-hack-http:\n        custom_probe: true"
+  );
+  const result = mapLegacyNativeImport({ ...source, composeText });
+  expect(result.candidate).toBeUndefined();
+  expect(
+    result.report.fields.find(
+      (item) =>
+        item.pointer === "/services/app/healthcheck/x-hack-http/custom_probe"
+    )
+  ).toMatchObject({
+    status: "refused",
+    code: "unsupported_field",
+    line:
+      composeText
+        .split("\n")
+        .findIndex((line) => line.includes("custom_probe")) + 1,
+  });
+});
+
+test("a supported checkout route preserves port, host, open preference and write access", () => {
+  const { composeText } = starter("compose");
+  const configText = JSON.stringify({
+    name: "starter",
+    dev_host: "starter.hack.local",
+    open: { prefer: "dev" },
+  });
+  const result = mapLegacyNativeImport({ configText, composeText });
+  expect(result.report.complete).toBe(true);
+  expect(result.candidate).toMatchObject({
+    name: "starter",
+    dev_host: "starter.hack.local",
+    open: { prefer: "dev" },
+    routes: {
+      http: { app: { service: "app", port: 3000, hostname: "project" } },
+    },
+    services: {
+      app: { mounts: [{ source: ".", target: "/app", access: "read-write" }] },
+    },
+  });
+  for (const [from, to] of [
+    ["..:/app", "../missing:/app"],
+    ["..:/app", "..:/app:ro"],
+    ["caddy.tls: internal", "caddy.tls: external"],
+    ["starter.hack.local", "changed.hack.local"],
+    ["external: true", "external: true\n    custom_option: true"],
+    ["external: true", "external: true\n    x-hack-isolated: true"],
+    ["external: true", "external: true\n    x-hack-isolated: false"],
+    ["external: true", "external: true\n    x-hack-isolated: invalid"],
+  ] as const) {
+    const edited = composeText.replace(from, to);
+    expect(edited).not.toBe(composeText);
+    const changed = mapLegacyNativeImport({ configText, composeText: edited });
+    expect(changed.report.complete).toBe(false);
+    expect(changed.candidate).toBeUndefined();
+  }
+});
 function fixture() {
   return {
     config: {

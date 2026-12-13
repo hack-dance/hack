@@ -151,6 +151,8 @@ try {
   );
   const usage = await cli([]);
   assert(usage.exit !== 0 && usage.report.ok === false, "non-dry-run refuses");
+  await checkStarter("compose");
+  await checkStarter("native");
   await Bun.write(
     join(authoredDir, "docker-compose.yml"),
     JSON.stringify({
@@ -250,28 +252,25 @@ function fields(report: Record<string, unknown>): Record<string, unknown>[] {
   );
   return report.fields;
 }
-async function cli(args: readonly string[]) {
-  const child = Bun.spawn(
-    [
-      join(bundle, "hack"),
-      "config",
-      "import",
-      "--path",
-      project,
-      "--json",
-      ...args,
-    ],
-    {
-      cwd: project,
-      env: {
-        PATH: process.env.PATH,
-        HACK_HOME: join(directory, "home"),
-        FORCE_COLOR: "0",
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    }
-  );
+async function invoke(
+  args: readonly string[],
+  cwd: string,
+  backend?: "native" | "compose"
+) {
+  const child = Bun.spawn([join(bundle, "hack"), ...args], {
+    cwd,
+    env: {
+      PATH: process.env.PATH,
+      HOME: directory,
+      HACK_HOME: join(directory, backend ?? "home"),
+      HACK_DAEMON_AUTOSTART_DISABLE: "1",
+      ...(backend ? { HACK_RUNTIME_BACKEND: backend } : {}),
+      FORCE_COLOR: "0",
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [stdout, stderr, exit] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
@@ -285,6 +284,19 @@ async function cli(args: readonly string[]) {
     !(stdout + stderr).includes("relative-private-path"),
     "compiler refusal contains no authored private literal"
   );
+  return { stdout, exit };
+}
+
+async function cli(
+  args: readonly string[],
+  cwd = project,
+  backend?: "compose" | "native"
+) {
+  const { stdout, exit } = await invoke(
+    ["config", "import", "--path", cwd, "--json", ...args],
+    cwd,
+    backend
+  );
   const report: unknown = JSON.parse(stdout);
   assert(isRecord(report), "CLI returns a report object");
   assert(
@@ -295,4 +307,86 @@ async function cli(args: readonly string[]) {
     "CLI exposes neither private candidate nor compiler identity"
   );
   return { report, exit };
+}
+
+async function checkStarter(backend: "compose" | "native") {
+  const cwd = join(directory, `starter-${backend}`);
+  await mkdir(cwd);
+  const init = await invoke(
+    ["init", "--compose", "--manual", "--auto", "--name", "starter"],
+    cwd,
+    backend
+  );
+  assert(init.exit === 0, `${backend} starter initialized`);
+  const settings = join(cwd, ".hack/hack.config.json");
+  const yaml = join(cwd, ".hack/docker-compose.yml");
+  const before = await readFile(settings, "utf8");
+  const original = await readFile(yaml, "utf8");
+  const result = await cli(["--dry-run"], cwd, backend);
+  const rows = fields(result.report);
+  assert(
+    result.exit === 1 &&
+      result.report.complete === false &&
+      result.report.adoption === "not_performed" &&
+      !rows.some((field) => field.code === "unsupported_field") &&
+      rows.some(
+        (field) =>
+          field.pointer === "/services/app/labels" &&
+          field.target === "/routes/http/app" &&
+          field.status === "normalized"
+      ) &&
+      rows.some((field) => field.code === "compose_checkout_bind") &&
+      rows.some((field) => field.code === "native_application_pending") &&
+      rows.some((field) => field.code === "http_probe_contract_unsupported") ===
+        (backend === "native") &&
+      rows.some((field) => field.code === "isolated_ingress_unsupported") ===
+        (backend === "native"),
+    `${backend} starter maps its route without dropping unsupported behavior`
+  );
+  const human = await invoke(["config", "import", "--dry-run"], cwd, backend);
+  assert(
+    human.exit === 1 &&
+      human.stdout.includes("internal DNS") &&
+      human.stdout.includes("log backend") &&
+      human.stdout.includes("config adopt --dry-run"),
+    "human preview distinguishes settings and resource adoption"
+  );
+  assert(
+    (await readFile(settings, "utf8")) === before &&
+      (await readFile(yaml, "utf8")) === original,
+    "preview preserves the generated inputs"
+  );
+  if (backend !== "compose") {
+    return;
+  }
+  // Independent positive control for the supported route and mount subset.
+  const minimal = JSON.stringify({
+    name: "starter",
+    dev_host: "starter.hack.local",
+    open: { prefer: "dev" },
+  });
+  await Bun.write(settings, minimal);
+  const supported = await cli(["--dry-run"], cwd, backend);
+  assert(
+    supported.exit === 0 &&
+      supported.report.complete === true &&
+      supported.report.adoption === "not_performed",
+    "the compiled bundle accepts the bounded checkout route"
+  );
+  const edited = original.replace("..:/app", "../missing:/app");
+  await Bun.write(yaml, edited);
+  const changed = await cli(["--dry-run"], cwd, backend);
+  assert(
+    edited !== original &&
+      changed.exit === 1 &&
+      changed.report.complete === false &&
+      fields(changed.report).some(
+        (field) =>
+          field.pointer === "/services/app/volumes/0" &&
+          field.status === "refused"
+      ) &&
+      (await readFile(yaml, "utf8")) === edited &&
+      (await readFile(settings, "utf8")) === minimal,
+    "an unverified child bind stays refused and unchanged"
+  );
 }

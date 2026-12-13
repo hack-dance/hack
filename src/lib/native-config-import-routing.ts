@@ -108,6 +108,87 @@ function network(source: unknown): boolean {
   );
 }
 
+/**
+ * Recognize the single routed checkout written by init --compose. Reuse the
+ * retained route parser for host, alias, TLS and attachment checks, but never
+ * issue a retained resource binding. The caller still reviews the original
+ * healthcheck and must refuse the isolated bridge extension independently.
+ */
+export function previewCheckoutRouting(opts: {
+  readonly config: Record<string, unknown>;
+  readonly compose: Record<string, unknown>;
+}) {
+  const { config, compose } = opts;
+  if (
+    typeof config.name !== "string" ||
+    compose.name !== config.name ||
+    !isRecord(compose.networks) ||
+    Object.keys(compose.networks).length !== 1 ||
+    !isRecord(compose.services) ||
+    Object.keys(compose.services).length !== 1
+  ) {
+    return;
+  }
+  const name = Object.keys(compose.services)[0];
+  const service = name && compose.services[name];
+  const ingress = compose.networks[DEFAULT_INGRESS_NETWORK];
+  if (
+    !(name && isRecord(service)) ||
+    service.working_dir !== "/app" ||
+    !Array.isArray(service.volumes) ||
+    service.volumes.length !== 1 ||
+    service.volumes[0] !== "..:/app" ||
+    !isRecord(ingress) ||
+    ingress.external !== true ||
+    !exact(ingress, ["external", "x-hack-isolated"]) ||
+    (Object.hasOwn(ingress, "x-hack-isolated") &&
+      ingress["x-hack-isolated"] !== true)
+  ) {
+    return;
+  }
+  const { healthcheck, ...routed } = service;
+  if (healthcheck !== undefined && !checkoutHttpProbe(healthcheck)) {
+    return;
+  }
+  const routing = mapLegacyComposeRouting({
+    config,
+    compose: {
+      services: { [name]: routed },
+      networks: { [DEFAULT_INGRESS_NETWORK]: { external: true } },
+    },
+  });
+  if (!routing || routing.candidate.dev_host !== config.dev_host) {
+    return;
+  }
+  return {
+    name,
+    candidate: routing.candidate,
+    pointers: routing.pointers,
+    httpProbe: healthcheck !== undefined,
+    isolated: ingress["x-hack-isolated"] === true,
+  };
+}
+
+// Only attribute the entire subtree to the HTTP contract when it has no
+// unrelated options. Edited health checks keep their own refusal rows.
+function checkoutHttpProbe(healthcheck: unknown): boolean {
+  if (!(isRecord(healthcheck) && exact(healthcheck, ["x-hack-http"]))) {
+    return false;
+  }
+  const probe = healthcheck["x-hack-http"];
+  return (
+    isRecord(probe) &&
+    exact(probe, [
+      "port",
+      "path",
+      "interval_ms",
+      "timeout_ms",
+      "retries",
+      "start_period_ms",
+    ])
+  );
+}
+
 /** Closed static route conversion. Literal origins preserve the original host even
  * when it differs from the Compose name. This grants no ingress/resource authority. */
 export function mapLegacyComposeRouting(opts: {

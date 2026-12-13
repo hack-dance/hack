@@ -17,9 +17,8 @@ use hack_vm_agent::{
 };
 use hack_vm_protocol::{
     ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_DAEMON,
-    CAP_FS_NOTIFY, CAP_MEMORY,
-    CAP_POWER, CAP_SOCKETS, ContainerSummary, DaemonKind, DaemonLifecycle, Error, Request,
-    Response,
+    CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerSummary, DaemonKind,
+    DaemonLifecycle, Error, Request, Response,
     client::{
         ContainerExecSpec, ContainerRunSpec, ContainerStartSpec, DaemonState, GuestClient, Session,
         SocketReady,

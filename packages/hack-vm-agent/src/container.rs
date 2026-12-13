@@ -1039,11 +1039,14 @@ mod linux_runtime {
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
     }
 
+    /// Unmount container overlay/layer mounts and remove `base_dir` and `cgroup_dir`.
+    /// Returns `true` when every mount unmounted synchronously without needing lazy `MNT_DETACH`.
     fn cleanup_mounts_and_dirs(
         mounts: &mut Vec<CString>,
         base_dir: &Path,
         cgroup_dir: Option<&Path>,
-    ) {
+    ) -> bool {
+        let mut clean_unmount = true;
         while let Some(target) = mounts.pop() {
             // First attempt synchronous unmount so the superblock is released immediately
             // before any back-to-back warm repeat; fall back to MNT_DETACH on EBUSY.
@@ -1052,6 +1055,7 @@ mod linux_runtime {
             if rc != 0 {
                 let err = io::Error::last_os_error();
                 if !matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOENT)) {
+                    clean_unmount = false;
                     // SAFETY: `target` is a valid NUL-terminated C string.
                     unsafe {
                         let _ = libc::umount2(target.as_ptr(), libc::MNT_DETACH);
@@ -1077,6 +1081,7 @@ mod linux_runtime {
                 }
             }
         }
+        clean_unmount
     }
 
     fn cleanup_rw_dir(rw_dir: &Path) {
@@ -1578,7 +1583,9 @@ mod linux_runtime {
                 }
                 super::prepare_overlay_rw_dirs(&rw_dir, false)?
             }
-            OverlayRwMode::ReuseStandalone(rw_dir) => super::prepare_overlay_rw_dirs(&rw_dir, true)?,
+            OverlayRwMode::ReuseStandalone(rw_dir) => {
+                super::prepare_overlay_rw_dirs(&rw_dir, true)?
+            }
         };
 
         let merged_dir = base_dir.join("merged");
@@ -2340,7 +2347,7 @@ mod linux_runtime {
             had_stopping_slot: bool,
             grace_ms: u32,
             keep_state: bool,
-        ) -> ContainerStopOutcome {
+        ) -> io::Result<ContainerStopOutcome> {
             let stop_start = Instant::now();
             terminate_persistent_container(&mut ctr, grace_ms);
 
@@ -2376,14 +2383,15 @@ mod linux_runtime {
                 }
             }
 
-            cleanup_mounts_and_dirs(&mut ctr.mounts, &ctr.base_dir, ctr.cgroup_dir.as_deref());
+            let clean_unmount =
+                cleanup_mounts_and_dirs(&mut ctr.mounts, &ctr.base_dir, ctr.cgroup_dir.as_deref());
             if keep_state {
                 let discard_rw = {
                     let mut state = self
                         .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let discard = if state.admission_closed {
+                    let discard = if state.admission_closed || !clean_unmount {
                         Some(ctr.rw_dir)
                     } else {
                         state.preserved_rw.insert(id.to_owned(), ctr.rw_dir)
@@ -2397,14 +2405,20 @@ mod linux_runtime {
                 if let Some(old_rw) = discard_rw {
                     cleanup_rw_dir(&old_rw);
                 }
+                if !clean_unmount {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "overlay busy during keep-state stop; writable state discarded",
+                    ));
+                }
             } else {
                 cleanup_rw_dir(&ctr.rw_dir);
             }
             let stop_us = stop_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            ContainerStopOutcome {
+            Ok(ContainerStopOutcome {
                 exit_code: ctr.exit_code.unwrap_or(0),
                 stop_us,
-            }
+            })
         }
 
         fn set_cgroup_frozen(
@@ -2759,7 +2773,8 @@ mod linux_runtime {
             let (rw_dir, rw_mode) = match reused_rw_dir {
                 Some(existing) => (existing.clone(), OverlayRwMode::ReuseStandalone(existing)),
                 None => {
-                    let fresh = PathBuf::from(format!("/run/hack-containers/rw-{}-{seq}", input.id));
+                    let fresh =
+                        PathBuf::from(format!("/run/hack-containers/rw-{}-{seq}", input.id));
                     (fresh.clone(), OverlayRwMode::FreshStandalone(fresh))
                 }
             };
@@ -3395,7 +3410,7 @@ mod linux_runtime {
             let Some(ctr) = ctr else {
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             };
-            Ok(self.finish_stop_container(id, ctr, had_stopping_slot, grace_ms, false))
+            self.finish_stop_container(id, ctr, had_stopping_slot, grace_ms, false)
         }
 
         fn stop_container_keep_state(
@@ -3430,7 +3445,7 @@ mod linux_runtime {
                     }
                 }
             };
-            Ok(self.finish_stop_container(id, ctr, true, grace_ms, true))
+            self.finish_stop_container(id, ctr, true, grace_ms, true)
         }
 
         fn close_admission(&self) {

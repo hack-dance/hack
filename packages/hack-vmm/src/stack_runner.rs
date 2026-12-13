@@ -1700,10 +1700,9 @@ fn bootstrap_stack_session_until(
     timeout: Duration,
     interrupted: Option<&AtomicBool>,
 ) -> Result<StackSessionBootstrap, VmmError> {
-    let required = CAP_CONTAINER | CAP_CONTAINER_PERSIST;
-    if !session.has_capability(required) {
+    if !session.has_capability(CAP_CONTAINER) {
         return Err(VmmError::MissingCapability {
-            required,
+            required: CAP_CONTAINER,
             negotiated: session.capabilities,
         });
     }
@@ -2490,10 +2489,9 @@ pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmErro
             context: "connecting to stack agent for exec",
             source,
         })?;
-    let required = CAP_CONTAINER | CAP_CONTAINER_PERSIST;
-    if !session.has_capability(required) {
+    if !session.has_capability(CAP_CONTAINER) {
         return Err(VmmError::MissingCapability {
-            required,
+            required: CAP_CONTAINER,
             negotiated: session.capabilities,
         });
     }
@@ -2536,10 +2534,9 @@ fn toggle_stack_services(
             context: "connecting to stack agent for freeze/thaw",
             source,
         })?;
-    let required = CAP_CONTAINER | CAP_CONTAINER_PERSIST;
-    if !session.has_capability(required) {
+    if !session.has_capability(CAP_CONTAINER) {
         return Err(VmmError::MissingCapability {
-            required,
+            required: CAP_CONTAINER,
             negotiated: session.capabilities,
         });
     }
@@ -5281,7 +5278,8 @@ mod tests {
         manifest.services[0].health_http_path = None;
         manifest.services.truncate(1);
 
-        // 1. Session without CAP_CONTAINER_PERSIST must refuse in-VM restart fail-closed.
+        // 1. Session with CAP_CONTAINER only (no CAP_CONTAINER_PERSIST) still supports bootstrap
+        //    but must refuse in-VM restart fail-closed before stopping any service.
         let no_persist_stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
         let mut no_persist_session = Session::offer(
             &no_persist_stream,
@@ -5290,6 +5288,13 @@ mod tests {
             CAP_CONTAINER,
         )
         .unwrap();
+        bootstrap_stack_session(
+            &mut no_persist_session,
+            &manifest,
+            &[],
+            Duration::from_secs(5),
+        )
+        .expect("bootstrap must remain compatible with CAP_CONTAINER-only agents");
         let err = restart_stack_session(
             &mut no_persist_session,
             &manifest,
@@ -5305,6 +5310,8 @@ mod tests {
         ));
         assert!(containers.keep_stops.lock().unwrap().is_empty());
         assert!(containers.destructive_stops.lock().unwrap().is_empty());
+        no_persist_session.container_stop("db", 500).unwrap();
+        containers.destructive_stops.lock().unwrap().clear();
         drop(no_persist_session);
         drop(no_persist_stream);
 

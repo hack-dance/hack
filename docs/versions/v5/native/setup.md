@@ -1,36 +1,35 @@
 # Prepare the native runtime
 
-The native backend is an opt-in preview for Apple Silicon Macs using bundled
-**Hack VMM** (`hack-vmm`). Published stable Hack (`v4.3.1`) runs Docker Compose
-only, and standard v5 releases will default to Compose once v5 promotes (with
-`runtime.engine` opting into native on Apple Silicon). Today the native preview
-ships through the opt-in `hack-next` v5 candidate channel (`v5.0.0-next.38`),
-where invoking `"$HOME/.hack-next/bin/hack-next"` on Apple Silicon selects
-native by default with its receipt-owned homes (`HACK_RUNTIME_BACKEND=compose`
-runs the candidate on Compose; Linux `hack-next` is Compose-only). Prepare its
-runtime with `"$HOME/.hack-next/bin/hack-next" native setup` (or
-`hack native setup` on standard Apple Silicon v5 releases once promoted; do not
-run `hack config set runtime.engine native` with stable `v4.3.1`). Native setup
-and full real-VM acceptance remain **under verification**: setup success does
-not prove that a VM or your application works. Use a disposable project and
-synthetic data. Read [the limits](limits.md) first.
+The native backend is an Apple Silicon preview using bundled **Hack VMM**
+(`hack-vmm`). Published stable (`v4.3.1`) uses Docker Compose. On the separate
+`v5.0.0-next.38` `hack-next` candidate channel (`"$HOME/.hack-next/bin/hack-next"`),
+Apple Silicon selects native unless overridden (`HACK_RUNTIME_BACKEND=compose`
+uses Compose and shares `~/.hack` with stable — stop stable `hackd` first);
+Linux uses Compose only. Existing Compose users can keep Compose and their data,
+and the future stable v5 default on Apple Silicon remains conditional on
+qualification. Native setup and real-VM acceptance remain **under verification**:
+setup success does not prove that a VM or your application works. Use a
+disposable project and synthetic data. Read [the limits](limits.md) first.
 
-Apple Silicon v5 builds (`hack-next` candidate bundles today, and `assets/native/`
-in standard Apple Silicon v5 releases once promoted) include the native executor
-and bundled `hack-vmm` provider files. See
-[Turn on the native engine (preview)](../install.md#turn-on-the-native-engine-preview)
-for engine selection, then run `hack native setup` to prepare your native
-runtime home.
+```sh
+"$HOME/.hack-next/bin/hack-next" native setup
+# Noninteractive runs require explicit download consent:
+"$HOME/.hack-next/bin/hack-next" native setup --accept-downloads --json
+```
 
-Apple Silicon candidate and release builds assemble and verify the standalone
-`hack-vmm` provider archive (`scripts/prepare-vmm-provider-archive.ts`) from
-Hack's pinned `libkrun`/`libkrunfw` base archive (derived from
-`provider-smolvm-1.35.4-hack.1`; no legacy SmolVM binary is copied or staged)
-and the freshly built `hack-vm-agent`, then stage `libkrun.dylib`,
-`libkrunfw.5.dylib`, `storage-template.ext4.zst`, `overlay-template.ext4.zst`,
-and `agent-rootfs.tar.gz` as flat regular files beside `hack-vmm`. Release
-workflows sign and notarize the `libkrun`/`libkrunfw` dylibs alongside `hack-vmm`
-and `hack-image-store`; `hack native setup` and `hack native up` unpack
+The [standard Apple Silicon installation](../install.md#turn-on-the-native-engine-preview)
+includes the native executor and VM provider. Run `hack native setup` to
+prepare your native runtime home.
+
+Apple Silicon release and candidate builds automatically assemble and verify the
+standalone `hack-vmm` provider archive (`scripts/prepare-vmm-provider-archive.ts`)
+from the pinned `provider-smolvm-1.35.4-hack.1` base archive and the freshly built
+`hack-vm-agent`, then stage `libkrun.dylib`, `libkrunfw.5.dylib`,
+`storage-template.ext4.zst`, `overlay-template.ext4.zst`, and `agent-rootfs.tar.gz`
+as flat regular files beside `hack-vmm` (`assets/native/` in stable bundles and
+the top-level bundle directory in `hack-next` prereleases). Release workflows sign
+and notarize the `libkrun`/`libkrunfw` dylibs alongside `hack-vmm` and
+`hack-image-store`; `hack native setup` and `hack native up` unpack
 `agent-rootfs.tar.gz` atomically into `.hack-local/providers/hack-vmm/agent-rootfs`.
 Local builds can still override the staged archive explicitly with
 `HACK_VMM_PROVIDER_ARCHIVE` and `HACK_VMM_PROVIDER_SHA256`, or pass a pre-verified
@@ -107,7 +106,7 @@ nothing and prints one line saying that the image builder is not installed. To
 add it, give the download consent:
 
 ```sh
-hack native setup --accept-downloads
+"$HOME/.hack-next/bin/hack-next" native setup --accept-downloads
 ```
 
 On such a home this adds the pinned builder and Caddy if missing. The provider, engine and
@@ -135,7 +134,7 @@ record `.hack-local/providers/buildx.json`). Remove them, then run
 Supply both inputs from the matching pinned release (`hack-vmm`, `libkrun`, `libkrunfw.5.dylib`, and its guest rootfs and disk templates ship directly inside both `hack-next` prerelease bundles and stable native bundles):
 
 ```sh
-hack native setup \
+"$HOME/.hack-next/bin/hack-next" native setup \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools
 ```
@@ -144,7 +143,7 @@ To prepare the image builder too, add the pinned `buildx` release file that
 `provider-pins.json` names:
 
 ```sh
-hack native setup \
+"$HOME/.hack-next/bin/hack-next" native setup \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools \
   --builder /absolute/docker-buildx

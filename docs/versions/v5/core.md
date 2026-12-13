@@ -32,19 +32,23 @@ guessing a port or hostname.
 
 ## Backends
 
-A **backend** runs the containers. Hack uses the Compose backend by default on
-every platform (published stable `v4.3.1` runs Compose only). The examples in
-these docs use Compose with shared local routing.
+A **backend** runs the containers. Published stable Hack (`v4.3.1`) uses the
+Compose backend, and existing Compose users can keep Compose and their existing
+data. The examples in these docs use Compose with shared local routing unless a
+page names the native preview.
 
-Apple Silicon v5 builds (currently published via the opt-in `hack-next`
-candidate channel at `v5.0.0-next.38`, and bundled in standard Apple Silicon v5
-releases once v5 promotes) include **Hack VMM** (`hack-vmm` with `libkrun`) as
-an opt-in native backend preview. It runs prepared projects
-without Docker Desktop or OrbStack. Project file format (native-format
-`.hack/hack.config.json` with `schema_version` vs `.hack/docker-compose.yml`)
-and engine choice (`runtime.engine`: `compose` or `native`) are separate
-decisions. Set `runtime.engine` per project or globally. `hack status` and
-`hack doctor` show the active engine and where the choice came from. See
+The separate `v5.0.0-next.38` `hack-next` candidate channel
+(`"$HOME/.hack-next/bin/hack-next"`) bundles **Hack VMM** (`hack-vmm` with
+`libkrun`) on Apple Silicon macOS and selects native unless overridden
+(`HACK_RUNTIME_BACKEND=compose`, which shares `~/.hack` with stable — stop
+stable `hackd` first), while using Compose on Linux. The future stable v5
+default on Apple Silicon remains conditional on qualification. Project file
+format (native-format `.hack/hack.config.json` with `schema_version` vs
+`.hack/docker-compose.yml`) and engine choice (`runtime.engine`: `compose` or
+`native`) are separate decisions (under `hack-next`, `runtime.engine` is
+ignored because the launcher exports `HACK_RUNTIME_BACKEND`; do not write
+`runtime.engine` with `v4.3.1`). `hack status` and `hack doctor` show the
+active engine and where the choice came from. See
 [Try native on Apple Silicon](native/start.md) and
 [the native backend overview](native/overview.md). A Compose example does not
 imply native support for the same flag.

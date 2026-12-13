@@ -4,11 +4,11 @@ This page sets up a project that already runs on the Compose backend so that it
 also runs on native, without editing its Compose file where native can avoid it.
 Stop the project on Compose first, then run setup through the `v5.0.0-next.38`
 Apple Silicon candidate launcher (`"$HOME/.hack-next/bin/hack-next"`, which
-selects native by default with its receipt-owned homes; do not run
-`hack config set runtime.engine native` with stable `v4.3.1`). Once v5 promotes
-to standard `hack`, opt into native per project with
-`hack config set runtime.engine native`. See [Try native](start.md) for runtime
-setup.
+selects native unless overridden with `HACK_RUNTIME_BACKEND=compose`; do not run
+`hack config set runtime.engine native` with stable `v4.3.1`). Existing Compose
+users can keep Compose and their existing data; on v5 builds where
+`runtime.engine` selects the backend, choose native or Compose per project
+explicitly. See [Try native](start.md) for runtime setup.
 
 ```sh
 hack down

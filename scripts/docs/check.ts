@@ -596,6 +596,7 @@ for (const [file, facts] of [
     [
       "under verification",
       "hack-vmm",
+      '"$HOME/.hack-next/bin/hack-next" native setup',
       "hack native setup",
       "--accept-downloads",
     ],
@@ -622,21 +623,37 @@ for (const [file, facts] of [
 }
 for (const file of [
   "index.md",
+  "core.md",
+  "release-notes.md",
+  "upgrade.md",
   "native/overview.md",
   "native/setup.md",
   "native/start.md",
+  "native/existing-compose-project.md",
 ] as const) {
   const text = await Bun.file(resolve(v5Root, file)).text();
   for (const contradiction of [
     "Compose stays the default everywhere",
     "Compose by default everywhere",
+    "will default to Compose",
+    "default backend on every platform",
+    "by default on every platform",
+    "Compose stays the default backend",
   ]) {
     if (text.includes(contradiction)) {
       throw new Error(
-        `v5 doc contradicts Apple Silicon hack-next native default: ${file} contains "${contradiction}"`
+        `v5 doc contradicts current hack-next / conditional v5 default policy: ${file} contains "${contradiction}"`
       );
     }
   }
+}
+for (const file of [
+  "index.md",
+  "native/overview.md",
+  "native/setup.md",
+  "native/start.md",
+] as const) {
+  const text = await Bun.file(resolve(v5Root, file)).text();
   if (!text.includes("HACK_RUNTIME_BACKEND=compose")) {
     throw new Error(
       `v5 doc must explain HACK_RUNTIME_BACKEND=compose for the Apple Silicon hack-next candidate: ${file}`

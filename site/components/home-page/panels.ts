@@ -140,7 +140,7 @@ export const nativePreviewPanel = `<f># Apple Silicon v5 candidate (hack-next) Â
 <f>$</f> HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" ps <f># Compose on the same candidate</f>
 
 <f>config format (.hack/hack.config.json vs docker-compose.yml) and</f>
-<f>runtime.engine (standard v5 setting) stay separate from the hack-next launcher default.</f>`;
+<f>runtime.engine (compose or native) stay separate from the hack-next launcher.</f>`;
 
 export const resourcesPanel = `<f># v5 candidate ("$HOME/.hack-next/bin/hack-next"; shorthand: hack-next)</f>
 <f>$</f> "$HOME/.hack-next/bin/hack-next" resources list --json      <f># containers, volumes and disk use</f>
@@ -157,9 +157,9 @@ export const resourcesPanel = `<f># v5 candidate ("$HOME/.hack-next/bin/hack-nex
 export const worksWith = `<k>[x]</k> compose files   <d>run as they are (v4 and v5), or author v5 hack.config.json</d>
 <k>[x]</k> dockerfiles     <d>and any OCI image</d>
 <k>[x]</k> any stack       <d>node, python, go, rust, php, ruby</d>
-<k>[x]</k> macos           <d>apple silicon and intel (compose); apple silicon (hack-next native default)</d>
+<k>[x]</k> macos           <d>apple silicon and intel (compose); apple silicon (hack-next selects native)</d>
 <k>[x]</k> linux           <d>x86_64 and arm64 (compose only, including hack-next)</d>
-<k>[x]</k> docker          <d>required on compose (v4 stable, Linux, standard v5 default); optional on Apple Silicon hack-next</d>
+<k>[x]</k> docker          <d>required for compose (v4.3.1, Linux, Intel macOS); optional on Apple Silicon hack-next</d>
 <k>[x]</k> agents          <d>claude code, codex, cursor</d>
 <k>[x]</k> v4 projects     <d>same commands, same .hack folder, reversible v5 upgrade</d>`;
 

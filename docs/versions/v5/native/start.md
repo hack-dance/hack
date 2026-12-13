@@ -3,21 +3,23 @@
 Start here: [1. Install](../install.md) · [2. First project](../getting-started.md) ·
 [3. Upgrade](../upgrade.md) · **4. Try native**.
 
-Native is an opt-in preview for Apple Silicon Macs using bundled **Hack VMM**
-(`hack-vmm` with `libkrun`). Published stable Hack (`v4.3.1`) runs Docker
-Compose only, and standard v5 builds will default to Compose once v5 promotes
-(with `runtime.engine` opting into native on Apple Silicon). Today, the native
-preview ships through the separate `hack-next` v5 candidate channel
-(`v5.0.0-next.38`), installed under `~/.hack-next` without editing `PATH`. On
-Apple Silicon macOS, invoking `"$HOME/.hack-next/bin/hack-next"` (abbreviated
-`hack-next` in prose below) selects **native by default** with its receipt-owned
-homes — pass `HACK_RUNTIME_BACKEND=compose` to run the same candidate on
-Compose. On Linux, `hack-next` is Compose-only. Use a disposable project with
-synthetic data. Native does not move Compose/Docker volumes or support every
-Compose feature. Project config format (`.hack/hack.config.json` vs
-`.hack/docker-compose.yml`) and `runtime.engine` (`compose` vs `native`) are
-separate choices; do not run `hack config set runtime.engine native` with
-stable `v4.3.1`. Read [the limits](limits.md) first.
+Native is a preview for Apple Silicon Macs using bundled **Hack VMM**
+(`hack-vmm` with `libkrun`). Published stable Hack (`v4.3.1`) uses Docker
+Compose only. Today, the native preview ships through the separate `hack-next`
+v5 candidate channel (`v5.0.0-next.38`), installed under `~/.hack-next` without
+editing `PATH`. On Apple Silicon macOS, invoking
+`"$HOME/.hack-next/bin/hack-next"` (abbreviated `hack-next` in prose below)
+selects **native unless overridden** with its receipt-owned homes — pass
+`HACK_RUNTIME_BACKEND=compose` to run the same candidate on Compose (shares
+`~/.hack` with stable; stop stable `hackd` first). On Linux, `hack-next` uses
+Compose only. Existing Compose users can keep Compose and their existing data,
+and the future stable v5 default on Apple Silicon remains conditional on
+qualification. Use a disposable project with synthetic data. Native does not
+move Compose/Docker volumes or support every Compose feature. Project config
+format (`.hack/hack.config.json` vs `.hack/docker-compose.yml`) and
+`runtime.engine` (`compose` vs `native`) are separate choices; do not run
+`hack config set runtime.engine native` with stable `v4.3.1`. Read
+[the limits](limits.md) first.
 
 ```mermaid
 ---
@@ -43,11 +45,12 @@ Install the `v5.0.0-next.38` candidate first ([Install a Hack prerelease](instal
 Because `hack-next-install.sh` does not edit `PATH`, invoke the candidate
 launcher directly as `"$HOME/.hack-next/bin/hack-next"` (prose shorthand
 `hack-next` below refers to this path). On Apple Silicon macOS, that launcher
-already selects the native engine with its receipt-owned homes, so you do not
-need to edit `runtime.engine` (and must not write `runtime.engine` using stable
-`v4.3.1`). Once v5 promotes to standard `hack`, Compose stays the default and
-you opt in with `hack config set runtime.engine native` ([Turn on the native
-engine (preview)](../install.md#turn-on-the-native-engine-preview)).
+selects the native engine unless overridden (`HACK_RUNTIME_BACKEND=compose`)
+with its receipt-owned homes, so you do not need to edit `runtime.engine` (and
+must not write `runtime.engine` using stable `v4.3.1`). For future stable v5
+builds, engine selection via `runtime.engine` remains separate while the Apple
+Silicon default stays conditional on qualification ([Turn on the native engine
+(preview)](../install.md#turn-on-the-native-engine-preview)).
 
 Prepare the bundled Hack VMM runtime once for this candidate home:
 
@@ -580,8 +583,8 @@ Candidate Compose mode uses your ordinary `~/.hack` home rather than the
 private native home, so stop stable `hackd` before running `hack-next` on
 Compose (see [stop stable hackd before a Compose run](install.md#stop-stable-hackd-before-a-compose-run)).
 Under `hack-next`, `runtime.engine` is ignored because the launcher always
-exports `HACK_RUNTIME_BACKEND`. On a standard v5 install once promoted (where
-`runtime.engine` selects the backend), switch back with
+exports `HACK_RUNTIME_BACKEND`. On a v5 build where `runtime.engine` selects
+the backend, choose Compose explicitly with
 `hack config set --path /absolute/project runtime.engine compose` and
 `hack up --detach --path /absolute/project`.
 

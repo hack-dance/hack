@@ -123,7 +123,7 @@ const ANY_HACK = /^hack(?:-next)?\b/;
 
 /** What the terminal shows when the page runs without JavaScript. */
 const TRANSCRIPT = `<f>~/code/myapp $</f> <u>hack up -d</u>
-<c0>✓</c0> runtime <d>ready         </d><f>compose (default) or v5 hack-vmm preview</f>
+<c0>✓</c0> runtime <d>ready         </d><f>compose or apple silicon hack-vmm preview</f>
 <c0>✓</c0> db      <d>postgres:17   </d><f>ready</f>
 <c0>✓</c0> api     <d>healthy       </d><f>ready</f>
 <c0>✓</c0> jobs    <d>running       </d><f>ready</f>

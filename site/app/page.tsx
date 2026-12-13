@@ -651,13 +651,14 @@ export default function Home() {
                 <code>hack tools plan</code>.
               </p>
               <p className="vs-note">
-                Published stable {stable ?? "v4"} runs Docker Compose only, and
-                standard v5 keeps Compose as its default once promoted. Opting
-                into the {nextTag} <code>hack-next</code> candidate (invoked via{" "}
+                Published stable {stable ?? "v4"} uses Docker Compose. Opting
+                into the separate {nextTag} <code>hack-next</code> command (
                 <code>"$HOME/.hack-next/bin/hack-next"</code>) selects Hack VMM
-                native by default on Apple Silicon (pass{" "}
-                <code>HACK_RUNTIME_BACKEND=compose</code> for Compose) and stays
-                Compose-only on Linux. Same config either way.
+                native on Apple Silicon unless overridden (
+                <code>HACK_RUNTIME_BACKEND=compose</code>) and uses Compose on
+                Linux. Existing Compose users can keep Compose and their data;
+                the future stable v5 default on Apple Silicon remains
+                conditional on qualification. Same config either way.
               </p>
             </div>
           </div>
@@ -743,18 +744,20 @@ export default function Home() {
               <Fig number="12">hack vmm (apple silicon preview)</Fig>
               <h2>Hack VMM on Apple Silicon. Opt-in preview.</h2>
               <p>
-                Published stable ({stable ?? "v4"}) runs Docker Compose only,
-                and standard v5 will default to Compose once promoted (with{" "}
-                <code>runtime.engine</code> opting into native on Apple
-                Silicon). Choosing the current {nextTag} candidate channel (
+                Published stable ({stable ?? "v4"}) uses Docker Compose.
+                Choosing the separate {nextTag} candidate command (
                 <code>"$HOME/.hack-next/bin/hack-next"</code>, abbreviated{" "}
                 <code>hack-next</code> below; the installer does not edit{" "}
                 <code>PATH</code>) bundles <b>Hack VMM</b> (
                 <code>hack-vmm</code> with <code>libkrun</code>) and selects{" "}
-                <b>native by default on Apple Silicon macOS</b> with its own
-                receipt-owned homes — pass{" "}
+                <b>native on Apple Silicon macOS unless overridden</b> with its
+                own receipt-owned homes — pass{" "}
                 <code>HACK_RUNTIME_BACKEND=compose</code> to run the candidate
-                on Compose. On Linux, <code>hack-next</code> is Compose-only.
+                on Compose (shares <code>~/.hack</code>; stop stable{" "}
+                <code>hackd</code> first). On Linux, <code>hack-next</code> uses
+                Compose only. Existing Compose users can keep Compose and their
+                existing data; the future stable v5 default on Apple Silicon
+                stays conditional on qualification.
               </p>
               <ul className="plus">
                 <li>
@@ -762,9 +765,9 @@ export default function Home() {
                   <code>.hack/hack.config.json</code> (
                   <code>schema_version: 1</code>) and legacy{" "}
                   <code>.hack/docker-compose.yml</code> are file formats;{" "}
-                  <code>runtime.engine</code> (<code>compose</code> default vs{" "}
-                  <code>native</code> on standard v5) is a separate setting and
-                  is not supported by v4.3.1.
+                  <code>runtime.engine</code> (<code>compose</code> or{" "}
+                  <code>native</code>) is a separate setting (ignored under{" "}
+                  <code>hack-next</code> and not supported by v4.3.1).
                 </li>
                 <li>
                   <b>
@@ -906,8 +909,8 @@ export default function Home() {
                 <code>hack-next init --compose</code> and adds a single
                 native-format <code>.hack/hack.config.json</code> via{" "}
                 <code>hack-next init</code>, kept separate from your{" "}
-                <code>runtime.engine</code> choice (Compose default, or Hack VMM
-                preview on Apple Silicon).
+                <code>runtime.engine</code> choice (Compose on every platform,
+                or Hack VMM preview on Apple Silicon).
               </p>
               <p className="more">
                 <DocLink href="/docs/v5/native/existing-compose-project" />

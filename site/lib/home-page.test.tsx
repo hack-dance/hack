@@ -72,15 +72,22 @@ test("homepage distinguishes stable v4.3.1 from candidate v5.0.0-next.38 and omi
   expect(visibleText).toContain("runtime.engine");
   expect(visibleText).toContain("&quot;$HOME/.hack-next/bin/hack-next&quot;");
   expect(visibleText).toContain("HACK_RUNTIME_BACKEND=compose");
-  expect(visibleText).toContain("native by default on Apple Silicon");
+  expect(visibleText).toContain(
+    "native on Apple Silicon macOS unless overridden"
+  );
+  expect(visibleText).toContain("conditional on qualification");
   expect(visibleText).toContain("hack-next up -d --wait");
   expect(visibleText).toContain("data export");
   expect(visibleText).toContain("down --recover");
   expect(html).toContain("/docs/v5/upgrade");
 
-  // Do not contradict the Apple Silicon hack-next launcher default or leak broken entities/commands.
+  // Do not contradict the Apple Silicon hack-next launcher, promise an undecided v5 default, or leak broken entities/commands.
   expect(visibleText).not.toContain("Compose stays the default everywhere");
   expect(visibleText).not.toContain("Compose by default everywhere");
+  expect(visibleText).not.toContain("standard v5 will default to Compose");
+  expect(visibleText).not.toContain("standard v5 keeps Compose as its default");
+  expect(visibleText).not.toContain("standard v5 default");
+  expect(visibleText).not.toContain("compose (default)");
   expect(html).not.toContain("&amp;lt;");
   expect(html).not.toContain("&amp;gt;");
   expect(html).not.toContain("&amp;amp;");

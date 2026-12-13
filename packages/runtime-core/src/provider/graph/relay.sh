@@ -81,6 +81,12 @@ check_staging() {
  # Includes dotfiles and unexpected process/socket receipts; never recursively delete them.
  test "$(find "$root" -mindepth 1 -maxdepth 1 | wc -l)" -eq "$expected"
 }
+if test "$action" = start-cached; then
+ if test ! -e "$cached" && test ! -L "$cached"; then
+  printf 'need-binary\n'; exit 0
+ fi
+ action=start
+fi
 # RELAY_FENCE
 if test "$action" = start; then
  test ! -L "$base"

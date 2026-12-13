@@ -753,6 +753,16 @@ impl Agent {
                 };
                 return container::handle_container_stop(self.containers.as_ref(), id, grace_ms);
             }
+            ContainerStopKeepState { .. } => {
+                let Request::ContainerStopKeepState { id, grace_ms } = req else {
+                    unreachable!()
+                };
+                return container::handle_container_stop_keep_state(
+                    self.containers.as_ref(),
+                    id,
+                    grace_ms,
+                );
+            }
             TcpForwardStart {
                 vsock_port,
                 guest_port,

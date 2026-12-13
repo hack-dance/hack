@@ -16,7 +16,8 @@ use hack_vm_agent::{
     system::SystemOps,
 };
 use hack_vm_protocol::{
-    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY,
+    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_DAEMON,
+    CAP_FS_NOTIFY, CAP_MEMORY,
     CAP_POWER, CAP_SOCKETS, ContainerSummary, DaemonKind, DaemonLifecycle, Error, Request,
     Response,
     client::{
@@ -581,6 +582,10 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
                 id: "denied-web".into(),
                 grace_ms: 1_000,
             },
+            Request::ContainerStopKeepState {
+                id: "denied-web".into(),
+                grace_ms: 1_000,
+            },
             Request::TcpForwardStart {
                 vsock_port: 5100,
                 guest_port: 8080,
@@ -612,7 +617,8 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
             | CAP_MEMORY
             | CAP_POWER
             | CAP_FS_NOTIFY
-            | CAP_CONTAINER,
+            | CAP_CONTAINER
+            | CAP_CONTAINER_PERSIST,
         ALL_CAPABILITIES
     );
 
@@ -851,6 +857,21 @@ fn persistent_containers_and_tcp_forward_end_to_end() {
             })
         }
 
+        fn stop_container_keep_state(
+            &self,
+            id: &str,
+            _grace_ms: u32,
+        ) -> io::Result<ContainerStopOutcome> {
+            let mut slots = self.slots.lock().unwrap();
+            if slots.remove(id).is_none() {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            Ok(ContainerStopOutcome {
+                exit_code: 0,
+                stop_us: 420,
+            })
+        }
+
         fn stop_all_containers(&self) -> bool {
             self.stop_all_calls.fetch_add(1, Ordering::SeqCst);
             self.slots.lock().unwrap().clear();
@@ -988,6 +1009,29 @@ fn persistent_containers_and_tcp_forward_end_to_end() {
     let thawed = session.container_thaw("worker").unwrap();
     assert!(!thawed.frozen);
     assert_eq!(session.container_ps().unwrap()[1].state, "running");
+
+    // Stop worker with keep-state, verify Absent on repeat, restart it, then stop normally.
+    let kept = session.container_stop_keep_state("worker", 500).unwrap();
+    assert_eq!(kept.id, "worker");
+    assert_eq!(kept.exit_code, 0);
+    assert_eq!(
+        session.execute(&Request::ContainerStopKeepState {
+            id: "worker".into(),
+            grace_ms: 0,
+        }),
+        Ok(Response::Absent {})
+    );
+    let restarted_worker = session
+        .container_start(ContainerStartSpec {
+            id: "worker".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()],
+            env: vec![],
+            workdir: "/".into(),
+            memory_max_mib: 64,
+        })
+        .unwrap();
+    assert_eq!(restarted_worker.id, "worker");
 
     // Stop worker explicitly; stopping missing returns Absent.
     let stopped = session.container_stop("worker", 1_000).unwrap();

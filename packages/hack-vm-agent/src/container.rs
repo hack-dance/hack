@@ -235,6 +235,17 @@ pub trait ContainerOps: Send + Sync {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
+    /// Gracefully stop (`SIGTERM` then `SIGKILL`), reap, and unmount a persistent container
+    /// while retaining its writable overlay upper layer for the next [`Self::start_container`]
+    /// of the same container ID (`CAP_CONTAINER | CAP_CONTAINER_PERSIST`).
+    fn stop_container_keep_state(
+        &self,
+        _id: &str,
+        _grace_ms: u32,
+    ) -> io::Result<ContainerStopOutcome> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
     /// Atomically close admission for new container runs/starts/execs during shutdown.
     fn close_admission(&self) {}
 
@@ -610,6 +621,47 @@ pub fn handle_container_stop(ops: &dyn ContainerOps, id: String, grace_ms: u32) 
     }
 }
 
+/// Handle `Request::ContainerStopKeepState` via an injectable [`ContainerOps`] runtime boundary.
+pub fn handle_container_stop_keep_state(
+    ops: &dyn ContainerOps,
+    id: String,
+    grace_ms: u32,
+) -> Response {
+    if !is_valid_container_id(&id) || grace_ms > MAX_CONTAINER_GRACE_MS {
+        return Response::Invalid {};
+    }
+    match ops.stop_container_keep_state(&id, grace_ms) {
+        Ok(outcome) => Response::ContainerStopped {
+            id,
+            exit_code: outcome.exit_code.clamp(-128, 255),
+            stop_us: outcome.stop_us,
+        },
+        Err(err) => map_container_error(err),
+    }
+}
+
+/// Prepare the OverlayFS `upper/` and `work/` directories inside a writable tmpfs directory.
+/// When `reusing` is `true`, preserves existing contents under `upper/` while resetting `work/`
+/// so Linux OverlayFS always mounts against a clean workdir on the same filesystem.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn prepare_overlay_rw_dirs(
+    rw_dir: &Path,
+    reusing: bool,
+) -> io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let upper_dir = rw_dir.join("upper");
+    let work_dir = rw_dir.join("work");
+    if reusing {
+        match std::fs::remove_dir_all(&work_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    std::fs::create_dir_all(&upper_dir)?;
+    std::fs::create_dir_all(&work_dir)?;
+    Ok((upper_dir, work_dir))
+}
+
 #[cfg(all(unix, any(target_os = "linux", test)))]
 mod unix_helpers {
     use super::*;
@@ -916,6 +968,7 @@ mod linux_runtime {
     #[derive(Debug, Default)]
     pub(super) struct ContainerRegistryState {
         pub(super) slots: BTreeMap<String, ContainerSlot>,
+        pub(super) preserved_rw: BTreeMap<String, PathBuf>,
         pub(super) admission_closed: bool,
         pub(super) in_flight_starts: usize,
         pub(super) in_flight_runs: usize,
@@ -936,6 +989,7 @@ mod linux_runtime {
         proc_dir_fd: OwnedFd,
         merged_dir: PathBuf,
         base_dir: PathBuf,
+        rw_dir: PathBuf,
         mounts: Vec<CString>,
         cgroup_dir: Option<PathBuf>,
         frozen: bool,
@@ -1025,11 +1079,30 @@ mod linux_runtime {
         }
     }
 
-    /// RAII guard guaranteeing all mounts (LIFO), temp directories, and optional cgroup leaf
-    /// are cleaned up on every exit path unless disarmed for a persistent container.
+    fn cleanup_rw_dir(rw_dir: &Path) {
+        if let Ok(target) = path_to_cstring(rw_dir) {
+            // SAFETY: `target` is a valid NUL-terminated C string.
+            let rc = unsafe { libc::umount2(target.as_ptr(), 0) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if !matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOENT)) {
+                    // SAFETY: `target` is a valid NUL-terminated C string.
+                    unsafe {
+                        let _ = libc::umount2(target.as_ptr(), libc::MNT_DETACH);
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(rw_dir);
+    }
+
+    /// RAII guard guaranteeing all mounts (LIFO), temp directories, optional standalone fresh rw
+    /// tmpfs, and optional cgroup leaf are cleaned up on every exit path unless disarmed for a
+    /// persistent container.
     struct ContainerCleanupGuard {
         mounts: Vec<CString>,
         base_dir: PathBuf,
+        owned_rw_dir: Option<PathBuf>,
         cgroup_dir: Option<PathBuf>,
         disarmed: bool,
     }
@@ -1039,6 +1112,7 @@ mod linux_runtime {
             Self {
                 mounts: Vec::new(),
                 base_dir,
+                owned_rw_dir: None,
                 cgroup_dir: None,
                 disarmed: false,
             }
@@ -1046,6 +1120,10 @@ mod linux_runtime {
 
         fn push_mount(&mut self, target: CString) {
             self.mounts.push(target);
+        }
+
+        fn set_owned_rw_dir(&mut self, dir: PathBuf) {
+            self.owned_rw_dir = Some(dir);
         }
 
         fn set_cgroup_dir(&mut self, dir: PathBuf) {
@@ -1056,6 +1134,7 @@ mod linux_runtime {
             self.disarmed = true;
             let mounts = std::mem::take(&mut self.mounts);
             let base_dir = std::mem::take(&mut self.base_dir);
+            let _ = self.owned_rw_dir.take();
             let cgroup_dir = self.cgroup_dir.take();
             (mounts, base_dir, cgroup_dir)
         }
@@ -1066,6 +1145,9 @@ mod linux_runtime {
             }
             let cg = self.cgroup_dir.take();
             cleanup_mounts_and_dirs(&mut self.mounts, &self.base_dir, cg.as_deref());
+            if let Some(rw_dir) = self.owned_rw_dir.take() {
+                cleanup_rw_dir(&rw_dir);
+            }
         }
     }
 
@@ -1075,42 +1157,66 @@ mod linux_runtime {
         }
     }
 
-    /// RAII guard that tracks an in-flight persistent start and cleans up its `Starting` slot
-    /// on early exit, notifying shutdown waiters via `changed`.
+    /// RAII guard that tracks an in-flight persistent start, returns any reused writable tmpfs
+    /// back to `preserved_rw` (or tears it down if shutdown closed admission), and cleans up its
+    /// `Starting` slot on early exit, notifying shutdown waiters via `changed`.
     struct SlotReservationGuard<'a> {
         state: &'a Mutex<ContainerRegistryState>,
         changed: &'a Condvar,
         id: String,
+        reused_rw_dir: Option<PathBuf>,
         disarmed: bool,
     }
 
     impl<'a> SlotReservationGuard<'a> {
-        fn new(state: &'a Mutex<ContainerRegistryState>, changed: &'a Condvar, id: String) -> Self {
+        fn new(
+            state: &'a Mutex<ContainerRegistryState>,
+            changed: &'a Condvar,
+            id: String,
+            reused_rw_dir: Option<PathBuf>,
+        ) -> Self {
             Self {
                 state,
                 changed,
                 id,
+                reused_rw_dir,
                 disarmed: false,
             }
         }
 
         fn disarm(&mut self) {
             self.disarmed = true;
+            self.reused_rw_dir = None;
         }
     }
 
     impl Drop for SlotReservationGuard<'_> {
         fn drop(&mut self) {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !self.disarmed && matches!(guard.slots.get(&self.id), Some(ContainerSlot::Starting))
-            {
-                guard.slots.remove(&self.id);
+            let orphan_rw = {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut orphan = None;
+                if !self.disarmed {
+                    if let Some(rw_dir) = self.reused_rw_dir.take() {
+                        if guard.admission_closed {
+                            orphan = Some(rw_dir);
+                        } else {
+                            orphan = guard.preserved_rw.insert(self.id.clone(), rw_dir);
+                        }
+                    }
+                    if matches!(guard.slots.get(&self.id), Some(ContainerSlot::Starting)) {
+                        guard.slots.remove(&self.id);
+                    }
+                }
+                guard.in_flight_starts = guard.in_flight_starts.saturating_sub(1);
+                self.changed.notify_all();
+                orphan
+            };
+            if let Some(rw_dir) = orphan_rw {
+                cleanup_rw_dir(&rw_dir);
             }
-            guard.in_flight_starts = guard.in_flight_starts.saturating_sub(1);
-            self.changed.notify_all();
         }
     }
 
@@ -1382,12 +1488,24 @@ mod linux_runtime {
         _proc_fd: OwnedFd,
     }
 
+    enum OverlayRwMode {
+        /// Ephemeral one-shot container: mount a fresh tmpfs under `base_dir/rw`.
+        EphemeralInsideBase,
+        /// Persistent container fresh start: mount a fresh tmpfs at a standalone directory outside
+        /// `base_dir` so it can optionally outlive `base_dir` across in-VM restart.
+        FreshStandalone(PathBuf),
+        /// Persistent container restart: reuse an already-mounted standalone tmpfs directory,
+        /// keeping `upper/` intact and resetting `work/`.
+        ReuseStandalone(PathBuf),
+    }
+
     /// Mount EROFS lower layers, tmpfs writable layer, and OverlayFS merged rootfs under `base_dir`,
     /// enforcing `MS_NOSUID | MS_NODEV` on all rootfs mounts and pinning `merged`, `merged/dev`,
     /// and `merged/proc` without following image-controlled symlinks.
     fn mount_erofs_and_overlay(
         base_dir: &Path,
         erofs_devices: &[String],
+        rw_mode: OverlayRwMode,
         guard: &mut ContainerCleanupGuard,
     ) -> io::Result<(PinnedMergedRoot, u64, u64)> {
         // 1. Mount each EROFS layer read-only with MS_NOSUID | MS_NODEV.
@@ -1417,31 +1535,53 @@ mod linux_runtime {
         }
         let erofs_mount_us = erofs_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
-        // 2. Mount in-memory tmpfs writable layer and OverlayFS merged rootfs with MS_NOSUID | MS_NODEV.
+        // 2. Prepare in-memory tmpfs writable layer and mount OverlayFS merged rootfs with
+        //    MS_NOSUID | MS_NODEV.
         let overlay_start = Instant::now();
-        let rw_dir = base_dir.join("rw");
-        fs::create_dir_all(&rw_dir)?;
-        let rw_cstr = path_to_cstring(&rw_dir)?;
-        // SAFETY: Static C strings and valid `rw_cstr` for `mount(2)`.
-        let rw_rc = unsafe {
-            libc::mount(
-                c"tmpfs".as_ptr(),
-                rw_cstr.as_ptr(),
-                c"tmpfs".as_ptr(),
-                libc::MS_NOSUID | libc::MS_NODEV,
-                c"mode=0755".as_ptr().cast(),
-            )
+        let (upper_dir, work_dir) = match rw_mode {
+            OverlayRwMode::EphemeralInsideBase => {
+                let rw_dir = base_dir.join("rw");
+                fs::create_dir_all(&rw_dir)?;
+                let rw_cstr = path_to_cstring(&rw_dir)?;
+                // SAFETY: Static C strings and valid `rw_cstr` for `mount(2)`.
+                let rw_rc = unsafe {
+                    libc::mount(
+                        c"tmpfs".as_ptr(),
+                        rw_cstr.as_ptr(),
+                        c"tmpfs".as_ptr(),
+                        libc::MS_NOSUID | libc::MS_NODEV,
+                        c"mode=0755".as_ptr().cast(),
+                    )
+                };
+                if rw_rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                guard.push_mount(rw_cstr);
+                super::prepare_overlay_rw_dirs(&rw_dir, false)?
+            }
+            OverlayRwMode::FreshStandalone(rw_dir) => {
+                fs::create_dir_all(&rw_dir)?;
+                guard.set_owned_rw_dir(rw_dir.clone());
+                let rw_cstr = path_to_cstring(&rw_dir)?;
+                // SAFETY: Static C strings and valid `rw_cstr` for `mount(2)`.
+                let rw_rc = unsafe {
+                    libc::mount(
+                        c"tmpfs".as_ptr(),
+                        rw_cstr.as_ptr(),
+                        c"tmpfs".as_ptr(),
+                        libc::MS_NOSUID | libc::MS_NODEV,
+                        c"mode=0755".as_ptr().cast(),
+                    )
+                };
+                if rw_rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                super::prepare_overlay_rw_dirs(&rw_dir, false)?
+            }
+            OverlayRwMode::ReuseStandalone(rw_dir) => super::prepare_overlay_rw_dirs(&rw_dir, true)?,
         };
-        if rw_rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        guard.push_mount(rw_cstr);
 
-        let upper_dir = rw_dir.join("upper");
-        let work_dir = rw_dir.join("work");
         let merged_dir = base_dir.join("merged");
-        fs::create_dir_all(&upper_dir)?;
-        fs::create_dir_all(&work_dir)?;
         fs::create_dir_all(&merged_dir)?;
 
         let overlay_opts = format!(
@@ -2199,6 +2339,7 @@ mod linux_runtime {
             mut ctr: PersistentContainer,
             had_stopping_slot: bool,
             grace_ms: u32,
+            keep_state: bool,
         ) -> ContainerStopOutcome {
             let stop_start = Instant::now();
             terminate_persistent_container(&mut ctr, grace_ms);
@@ -2227,13 +2368,38 @@ mod linux_runtime {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     state = next;
                 }
-                if matches!(state.slots.get(id), Some(ContainerSlot::Stopping { .. })) {
+                if !keep_state
+                    && matches!(state.slots.get(id), Some(ContainerSlot::Stopping { .. }))
+                {
                     state.slots.remove(id);
+                    self.changed.notify_all();
                 }
-                self.changed.notify_all();
             }
 
             cleanup_mounts_and_dirs(&mut ctr.mounts, &ctr.base_dir, ctr.cgroup_dir.as_deref());
+            if keep_state {
+                let discard_rw = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let discard = if state.admission_closed {
+                        Some(ctr.rw_dir)
+                    } else {
+                        state.preserved_rw.insert(id.to_owned(), ctr.rw_dir)
+                    };
+                    if matches!(state.slots.get(id), Some(ContainerSlot::Stopping { .. })) {
+                        state.slots.remove(id);
+                    }
+                    self.changed.notify_all();
+                    discard
+                };
+                if let Some(old_rw) = discard_rw {
+                    cleanup_rw_dir(&old_rw);
+                }
+            } else {
+                cleanup_rw_dir(&ctr.rw_dir);
+            }
             let stop_us = stop_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             ContainerStopOutcome {
                 exit_code: ctr.exit_code.unwrap_or(0),
@@ -2319,8 +2485,12 @@ mod linux_runtime {
             fs::create_dir_all(&base_dir)?;
             let mut guard = ContainerCleanupGuard::new(base_dir.clone());
 
-            let (pinned_root, erofs_mount_us, overlay_mount_us) =
-                mount_erofs_and_overlay(&base_dir, &input.erofs_devices, &mut guard)?;
+            let (pinned_root, erofs_mount_us, overlay_mount_us) = mount_erofs_and_overlay(
+                &base_dir,
+                &input.erofs_devices,
+                OverlayRwMode::EphemeralInsideBase,
+                &mut guard,
+            )?;
 
             // Optional cgroup v2 memory.max leaf — fail closed if a memory limit was requested
             // and cannot be configured.
@@ -2547,7 +2717,7 @@ mod linux_runtime {
             input: &ContainerStartInput,
         ) -> io::Result<ContainerStartOutcome> {
             let start_time = Instant::now();
-            {
+            let reused_rw_dir = {
                 let mut state = self
                     .state
                     .lock()
@@ -2561,24 +2731,40 @@ mod linux_runtime {
                 if state.slots.contains_key(&input.id) {
                     return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                 }
-                if state.slots.len() >= MAX_PERSISTENT_CONTAINERS {
+                let reusing = state.preserved_rw.contains_key(&input.id);
+                if !reusing
+                    && state.slots.len() + state.preserved_rw.len() >= MAX_PERSISTENT_CONTAINERS
+                {
                     return Err(io::Error::from(io::ErrorKind::OutOfMemory));
                 }
+                let reused = state.preserved_rw.remove(&input.id);
                 state
                     .slots
                     .insert(input.id.clone(), ContainerSlot::Starting);
                 state.in_flight_starts += 1;
-            }
-            let mut reservation =
-                SlotReservationGuard::new(&self.state, &self.changed, input.id.clone());
+                reused
+            };
+            let mut reservation = SlotReservationGuard::new(
+                &self.state,
+                &self.changed,
+                input.id.clone(),
+                reused_rw_dir.clone(),
+            );
 
             let seq = CONTAINER_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
             let base_dir = PathBuf::from(format!("/run/hack-containers/ctr-{}-{seq}", input.id));
             fs::create_dir_all(&base_dir)?;
             let mut guard = ContainerCleanupGuard::new(base_dir.clone());
 
+            let (rw_dir, rw_mode) = match reused_rw_dir {
+                Some(existing) => (existing.clone(), OverlayRwMode::ReuseStandalone(existing)),
+                None => {
+                    let fresh = PathBuf::from(format!("/run/hack-containers/rw-{}-{seq}", input.id));
+                    (fresh.clone(), OverlayRwMode::FreshStandalone(fresh))
+                }
+            };
             let (pinned_root, erofs_mount_us, overlay_mount_us) =
-                mount_erofs_and_overlay(&base_dir, &input.erofs_devices, &mut guard)?;
+                mount_erofs_and_overlay(&base_dir, &input.erofs_devices, rw_mode, &mut guard)?;
 
             // Always create a parent cgroup v2 directory for persistent containers (owning
             // aggregate `memory.max`, `memory.current`, `cgroup.freeze`, and container-wide
@@ -2839,6 +3025,7 @@ mod linux_runtime {
                     proc_dir_fd,
                     merged_dir,
                     base_dir: disarmed_base,
+                    rw_dir,
                     mounts,
                     cgroup_dir,
                     frozen: false,
@@ -3168,17 +3355,22 @@ mod linux_runtime {
         }
 
         fn stop_container(&self, id: &str, grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+            let mut stale_preserved_rw = None;
             let (ctr, had_stopping_slot) = {
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match state.slots.get(id) {
-                    None => return Err(io::Error::from(io::ErrorKind::NotFound)),
+                    None => {
+                        stale_preserved_rw = state.preserved_rw.remove(id);
+                        (None, false)
+                    }
                     Some(ContainerSlot::Starting | ContainerSlot::Stopping { .. }) => {
                         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                     }
                     Some(ContainerSlot::Active(_)) => {
+                        stale_preserved_rw = state.preserved_rw.remove(id);
                         let Some(ContainerSlot::Active(ctr)) = state.slots.remove(id) else {
                             return Err(io::Error::from(io::ErrorKind::NotFound));
                         };
@@ -3193,11 +3385,52 @@ mod linux_runtime {
                         } else {
                             false
                         };
-                        (ctr, had_stopping)
+                        (Some(ctr), had_stopping)
                     }
                 }
             };
-            Ok(self.finish_stop_container(id, ctr, had_stopping_slot, grace_ms))
+            if let Some(old_rw) = stale_preserved_rw {
+                cleanup_rw_dir(&old_rw);
+            }
+            let Some(ctr) = ctr else {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            };
+            Ok(self.finish_stop_container(id, ctr, had_stopping_slot, grace_ms, false))
+        }
+
+        fn stop_container_keep_state(
+            &self,
+            id: &str,
+            grace_ms: u32,
+        ) -> io::Result<ContainerStopOutcome> {
+            let ctr = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match state.slots.get(id) {
+                    None => return Err(io::Error::from(io::ErrorKind::NotFound)),
+                    Some(ContainerSlot::Starting | ContainerSlot::Stopping { .. }) => {
+                        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                    }
+                    Some(ContainerSlot::Active(_)) => {
+                        let Some(ContainerSlot::Active(ctr)) = state.slots.remove(id) else {
+                            return Err(io::Error::from(io::ErrorKind::NotFound));
+                        };
+                        // Hold a `Stopping` slot until overlay mounts are detached and `rw_dir`
+                        // is published into `preserved_rw` so a concurrent `start_container(id)`
+                        // cannot race ahead of unmount or miss the preserved writable layer.
+                        state.slots.insert(
+                            id.to_owned(),
+                            ContainerSlot::Stopping {
+                                active_execs: ctr.active_execs,
+                            },
+                        );
+                        ctr
+                    }
+                }
+            };
+            Ok(self.finish_stop_container(id, ctr, true, grace_ms, true))
         }
 
         fn close_admission(&self) {
@@ -3214,7 +3447,10 @@ mod linux_runtime {
             self.close_admission();
             let settle_deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                let drained: Vec<(String, PersistentContainer, bool)> = {
+                let (drained, preserved_to_clean): (
+                    Vec<(String, PersistentContainer, bool)>,
+                    Vec<PathBuf>,
+                ) = {
                     let mut state = self
                         .state
                         .lock()
@@ -3242,11 +3478,17 @@ mod linux_runtime {
                             out.push((key, ctr, had_stopping));
                         }
                     }
-                    out
+                    let preserved: Vec<PathBuf> = std::mem::take(&mut state.preserved_rw)
+                        .into_values()
+                        .collect();
+                    (out, preserved)
                 };
 
                 for (id, ctr, had_stopping) in drained {
-                    let _ = self.finish_stop_container(&id, ctr, had_stopping, 500);
+                    let _ = self.finish_stop_container(&id, ctr, had_stopping, 500, false);
+                }
+                for rw_dir in preserved_to_clean {
+                    cleanup_rw_dir(&rw_dir);
                 }
 
                 let state = self
@@ -3257,7 +3499,7 @@ mod linux_runtime {
                     .slots
                     .values()
                     .any(|slot| matches!(slot, ContainerSlot::Active(_)));
-                if has_active {
+                if has_active || !state.preserved_rw.is_empty() {
                     continue;
                 }
                 if state.in_flight_starts == 0
@@ -3625,6 +3867,19 @@ mod tests {
                     stop_us: 900,
                 })
             }
+            fn stop_container_keep_state(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                if id == "missing" {
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                }
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 650,
+                })
+            }
         }
 
         let rt = MockPersistent;
@@ -3733,6 +3988,51 @@ mod tests {
             handle_container_stop(&rt, "missing".into(), 0),
             Response::Absent {}
         );
+        assert_eq!(
+            handle_container_stop_keep_state(&rt, "web".into(), 1_000),
+            Response::ContainerStopped {
+                id: "web".into(),
+                exit_code: 0,
+                stop_us: 650,
+            }
+        );
+        assert_eq!(
+            handle_container_stop_keep_state(&rt, "web".into(), 60_001),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            handle_container_stop_keep_state(&rt, "missing".into(), 0),
+            Response::Absent {}
+        );
+    }
+
+    #[test]
+    fn prepare_overlay_rw_dirs_preserves_upper_and_resets_work_on_reuse() {
+        let dir = std::env::temp_dir().join(format!(
+            "hack-vm-agent-rw-reuse-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (upper, work) = prepare_overlay_rw_dirs(&dir, false).unwrap();
+        let data_file = upper.join("var/lib/app/state.txt");
+        fs::create_dir_all(data_file.parent().unwrap()).unwrap();
+        fs::write(&data_file, b"persisted-across-restart").unwrap();
+        let stale_work = work.join("work/stale");
+        fs::create_dir_all(stale_work.parent().unwrap()).unwrap();
+        fs::write(&stale_work, b"stale").unwrap();
+
+        let (upper2, work2) = prepare_overlay_rw_dirs(&dir, true).unwrap();
+        assert_eq!(upper2, upper);
+        assert_eq!(work2, work);
+        assert_eq!(fs::read(&data_file).unwrap(), b"persisted-across-restart");
+        assert!(!stale_work.exists());
+        assert!(work2.is_dir());
+        assert_eq!(fs::read_dir(&work2).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

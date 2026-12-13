@@ -26,8 +26,9 @@ use hack_vmm::{
     stack_runner::{
         DEFAULT_STACK_DOWN_TIMEOUT, DEFAULT_STACK_EXEC_MAX_OUTPUT_BYTES,
         DEFAULT_STACK_EXEC_TIMEOUT_MS, DEFAULT_STACK_UP_TIMEOUT, StackDownOptions,
-        StackExecOptions, StackServiceToggleOptions, StackUpOptions, run_port_proxy,
-        run_stack_worker, stack_down, stack_exec, stack_freeze, stack_ps, stack_thaw, stack_up,
+        StackExecOptions, StackRestartOptions, StackServiceToggleOptions, StackUpOptions,
+        run_port_proxy, run_stack_worker, stack_down, stack_exec, stack_freeze, stack_ps,
+        stack_restart, stack_thaw, stack_up,
     },
 };
 use serde::Serialize;
@@ -152,6 +153,7 @@ enum StackCommand {
     Exec(StackExecOptions),
     Freeze(StackServiceToggleOptions),
     Thaw(StackServiceToggleOptions),
+    Restart(StackRestartOptions),
     Down(StackDownOptions),
 }
 
@@ -1520,6 +1522,46 @@ where
             };
             Ok(Command::Stack { subcommand, json })
         }
+        "restart" => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut service: Option<String> = None;
+            let mut timeout = DEFAULT_STACK_UP_TIMEOUT;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--state-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--state-dir'".to_owned())?;
+                        state_dir = Some(PathBuf::from(val));
+                    }
+                    "--service" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing service id after '--service'".to_owned())?;
+                        service = Some(val);
+                    }
+                    "--timeout-ms" => {
+                        let val = iter.next().ok_or_else(|| {
+                            "missing milliseconds after '--timeout-ms'".to_owned()
+                        })?;
+                        timeout = parse_timeout_ms_flag(&val)?;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'stack restart': {other}")),
+                }
+            }
+            let state_dir = state_dir
+                .ok_or_else(|| "required flag '--state-dir <dir>' was not provided".to_owned())?;
+            Ok(Command::Stack {
+                subcommand: StackCommand::Restart(StackRestartOptions {
+                    state_dir,
+                    service,
+                    timeout,
+                }),
+                json,
+            })
+        }
         "down" => {
             let mut state_dir: Option<PathBuf> = None;
             let mut timeout = DEFAULT_STACK_DOWN_TIMEOUT;
@@ -1550,7 +1592,7 @@ where
             })
         }
         other => Err(format!(
-            "unknown stack subcommand '{other}'; expected up, ps, exec, freeze, thaw, or down"
+            "unknown stack subcommand '{other}'; expected up, ps, exec, freeze, thaw, restart, or down"
         )),
     }
 }
@@ -1601,7 +1643,7 @@ fn usage() -> &'static str {
      \x20 hack-vmm bench-stack --config <path> [--libkrun <path>] --erofs-device <dev>... [--vsock-port <port>] [--guest-port <port>] [--http-requests <N>] [--exec-probes <N>] [--memory-max-mib <N>] [--trim-memory] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
      \x20 hack-vmm machine create --root <dir> --name <name> [--cpus <N>] [--mem <MiB>] [--storage-disk <path>] [--overlay-disk <path>] [--storage-gib <N>] [--overlay-gib <N>] [--rootfs <dir>] [--agent <path>] [--data-dir <dir>] [--label <k=v>...] [--volume <host:guest[:ro]>...] [--expose-socket <guest[:host]>...] [--mount-socket <host:guest>...] [--net-mode <mode>] [--allow-host <host>...] [--allow-cidr <cidr>...] [--rosetta] [--json]\n\
      \x20 hack-vmm machine <start|stop|delete|update|status> --root <dir> --name <name> [flags] [--json]\n\
-     \x20 hack-vmm stack <up|ps|exec|freeze|thaw|down> --state-dir <dir> [flags] [--json]\n\
+     \x20 hack-vmm stack <up|ps|exec|freeze|thaw|restart|down> --state-dir <dir> [flags] [--json]\n\
      \n\
      When --libkrun is omitted, hack-vmm resolves HACK_LIBKRUN_PATH, loader library paths, then standard directories.\n"
 }
@@ -2223,6 +2265,24 @@ fn run_stack_command(cmd: StackCommand, json: bool) -> Result<(String, ExitCode)
             }
             Ok((
                 format!("thawed {} service(s)\n", report.services.len()),
+                ExitCode::SUCCESS,
+            ))
+        }
+        StackCommand::Restart(opts) => {
+            let report = stack_restart(&opts)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing stack restart report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            Ok((
+                format!(
+                    "restarted {} service(s) in stack {} ({:.1}ms)\n",
+                    report.services.len(),
+                    report.name,
+                    report.elapsed_ms
+                ),
                 ExitCode::SUCCESS,
             ))
         }
@@ -3257,6 +3317,28 @@ mod tests {
                 subcommand: StackCommand::Thaw(StackServiceToggleOptions {
                     state_dir: PathBuf::from("/tmp/st"),
                     service: None,
+                }),
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "stack".to_owned(),
+                "restart".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/st".to_owned(),
+                "--service".to_owned(),
+                "api".to_owned(),
+                "--timeout-ms".to_owned(),
+                "8000".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::Stack {
+                subcommand: StackCommand::Restart(StackRestartOptions {
+                    state_dir: PathBuf::from("/tmp/st"),
+                    service: Some("api".to_owned()),
+                    timeout: Duration::from_millis(8_000),
                 }),
                 json: true,
             })

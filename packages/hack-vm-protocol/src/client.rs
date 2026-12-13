@@ -919,6 +919,32 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Gracefully stop a persistent container while retaining its writable overlay upper layer
+    /// for the next [`Self::container_start`] of the same container ID
+    /// (`CAP_CONTAINER | CAP_CONTAINER_PERSIST`).
+    /// `grace_ms` must be in `0..=60_000`.
+    pub fn container_stop_keep_state(
+        &mut self,
+        id: impl Into<String>,
+        grace_ms: u32,
+    ) -> Result<ContainerStopped, Error> {
+        match self.execute(&Request::ContainerStopKeepState {
+            id: id.into(),
+            grace_ms,
+        })? {
+            Response::ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            } => Ok(ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// Start forwarding host connections on `AF_VSOCK` `vsock_port` (`1024..=65535`, `!= 5000`)
     /// to guest loopback `127.0.0.1:guest_port` (`1..=65535`) (`CAP_SOCKETS`).
     pub fn tcp_forward_start(
@@ -997,7 +1023,8 @@ impl GuestClient for Session<'_> {
             | Request::ContainerPs {}
             | Request::ContainerFreeze { .. }
             | Request::ContainerThaw { .. }
-            | Request::ContainerStop { .. } => None,
+            | Request::ContainerStop { .. }
+            | Request::ContainerStopKeepState { .. } => None,
         };
         if handle.is_some_and(|h| h.boot != self.boot || h.incarnation != self.incarnation) {
             return Err(Error::StaleHandle);

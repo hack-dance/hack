@@ -737,7 +737,7 @@ fn v2_control_plane_typed_client_rpcs_and_capability_gating() {
 #[test]
 fn persistent_container_and_tcp_forward_session_methods() {
     use hack_vm_protocol::{
-        CAP_CONTAINER, ContainerSummary,
+        CAP_CONTAINER, CAP_CONTAINER_PERSIST, ContainerSummary,
         client::{
             ContainerExecResult, ContainerExecSpec, ContainerFreezeResult, ContainerStartSpec,
             ContainerStarted, ContainerStopped, ContainerThawResult, TcpForwardStarted,
@@ -747,7 +747,11 @@ fn persistent_container_and_tcp_forward_session_methods() {
 
     let (host, mut guest) = UnixStream::pair().unwrap();
     let server = thread::spawn(move || {
-        welcome_with_caps(&mut guest, 2, CAP_CONTAINER | CAP_SOCKETS);
+        welcome_with_caps(
+            &mut guest,
+            2,
+            CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_SOCKETS,
+        );
 
         let f1 = read_frame::<Request>(&mut guest).unwrap();
         assert!(matches!(f1.message, Request::ContainerStart { .. }));
@@ -862,6 +866,26 @@ fn persistent_container_and_tcp_forward_session_methods() {
         let f8 = read_frame::<Request>(&mut guest).unwrap();
         assert_eq!(
             f8.message,
+            Request::ContainerStopKeepState {
+                id: "web".into(),
+                grace_ms: 500,
+            }
+        );
+        write_frame(
+            &mut guest,
+            f8.channel,
+            true,
+            &Response::ContainerStopped {
+                id: "web".into(),
+                exit_code: 0,
+                stop_us: 450,
+            },
+        )
+        .unwrap();
+
+        let f9 = read_frame::<Request>(&mut guest).unwrap();
+        assert_eq!(
+            f9.message,
             Request::ContainerStop {
                 id: "web".into(),
                 grace_ms: 1000,
@@ -869,7 +893,7 @@ fn persistent_container_and_tcp_forward_session_methods() {
         );
         write_frame(
             &mut guest,
-            f8.channel,
+            f9.channel,
             true,
             &Response::ContainerStopped {
                 id: "web".into(),
@@ -956,6 +980,14 @@ fn persistent_container_and_tcp_forward_session_methods() {
         })
     );
     assert_eq!(
+        session.container_stop_keep_state("web", 500),
+        Ok(ContainerStopped {
+            id: "web".into(),
+            exit_code: 0,
+            stop_us: 450,
+        })
+    );
+    assert_eq!(
         session.container_stop("web", 1000),
         Ok(ContainerStopped {
             id: "web".into(),
@@ -967,6 +999,20 @@ fn persistent_container_and_tcp_forward_session_methods() {
     assert_eq!(session.tcp_forward_start(5000, 80), Err(Error::Invalid));
     assert_eq!(session.tcp_forward_stop(5000), Err(Error::Invalid));
     server.join().unwrap();
+
+    // Verify ContainerStopKeepState is refused locally when peer negotiated CAP_CONTAINER
+    // without CAP_CONTAINER_PERSIST.
+    let (host_no_persist, mut guest_no_persist) = UnixStream::pair().unwrap();
+    let no_persist_server = thread::spawn(move || {
+        welcome_with_caps(&mut guest_no_persist, 2, CAP_CONTAINER);
+    });
+    let mut no_persist_session =
+        Session::negotiate(&host_no_persist, Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        no_persist_session.container_stop_keep_state("web", 500),
+        Err(Error::Invalid)
+    );
+    no_persist_server.join().unwrap();
 }
 
 #[test]

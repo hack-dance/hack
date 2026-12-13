@@ -916,9 +916,12 @@ test("native exec post_verified still refuses when project mapping changes durin
           };
         }
         if (request.args[1] === "exec") {
-          await saveNativeProjectRun(opts.scope, {
-            ...run,
-            run: "e".repeat(64),
+          await saveNativeProjectRun({
+            ...opts.scope,
+            run: {
+              ...run,
+              run: "e".repeat(64),
+            },
           });
           return {
             exit_code: 0,

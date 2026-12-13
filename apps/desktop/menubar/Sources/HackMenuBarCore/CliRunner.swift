@@ -233,26 +233,64 @@ public struct CliRunner: Sendable {
         )
     }
 
-    public func startProject(repoRoot: String, backend: String?, timeoutSeconds: TimeInterval = 300.0) throws -> CliRunOutput {
-        let extra: [String: String] = [
-            "HACK_ORIGIN": "app",
-            "HACK_RUNTIME_BACKEND": backend == "native" ? "native" : "compose",
+    /// Normalizes a known project runtime backend (`compose` or `native`).
+    /// Returns `nil` when unknown so the CLI preserves its own backend inference.
+    public static func normalizedRuntimeBackend(_ backend: String?) -> String? {
+        guard let normalized = backend?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+            normalized == "compose" || normalized == "native"
+        else {
+            return nil
+        }
+        return normalized
+    }
+
+    /// Builds the extra environment passed to project start/stop CLI invocations.
+    public static func projectActionEnvironment(backend: String?) -> [String: String] {
+        var extra: [String: String] = ["HACK_ORIGIN": "app"]
+        if let resolved = normalizedRuntimeBackend(backend) {
+            extra["HACK_RUNTIME_BACKEND"] = resolved
+        }
+        return extra
+    }
+
+    /// Quotes an arbitrary string as a single POSIX `/bin/sh` word.
+    public static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Builds the self-cleaning `/bin/sh` `.command` script used to open project logs in Terminal.
+    /// Carries `HACK_RUNTIME_BACKEND` when known (`compose` or `native`) and adds no override
+    /// when unknown so `hack logs` preserves normal CLI backend inference.
+    public static func terminalLogsCommandScript(
+        cliPath: String,
+        repoRoot: String,
+        backend: String?
+    ) -> String {
+        var lines: [String] = [
+            "#!/bin/sh",
+            "rm -f \"$0\"",
         ]
+        if let resolved = normalizedRuntimeBackend(backend) {
+            lines.append("export HACK_RUNTIME_BACKEND=\(shellQuote(resolved))")
+        }
+        lines.append("exec \(shellQuote(cliPath)) logs --path \(shellQuote(repoRoot))")
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    public func startProject(repoRoot: String, backend: String?, timeoutSeconds: TimeInterval = 300.0) throws -> CliRunOutput {
         return try run(
             args: ["up", "-d", "--json", "--no-interactive", "--path", repoRoot],
-            extraEnv: extra,
+            extraEnv: Self.projectActionEnvironment(backend: backend),
             timeoutSeconds: timeoutSeconds
         )
     }
 
     public func stopProject(repoRoot: String, backend: String?, timeoutSeconds: TimeInterval = 180.0) throws -> CliRunOutput {
-        let extra: [String: String] = [
-            "HACK_ORIGIN": "app",
-            "HACK_RUNTIME_BACKEND": backend == "native" ? "native" : "compose",
-        ]
         return try run(
             args: ["down", "--json", "--no-interactive", "--path", repoRoot],
-            extraEnv: extra,
+            extraEnv: Self.projectActionEnvironment(backend: backend),
             timeoutSeconds: timeoutSeconds
         )
     }

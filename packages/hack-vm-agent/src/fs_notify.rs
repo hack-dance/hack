@@ -15,12 +15,10 @@
 //!   macOS APFS (which would emit a second FSEvent echo storm and clobber `mtime` backwards
 //!   during active guest writes). `utimensat` is used only as a fallback when
 //!   `/proc/smolvm-fsnotify` is absent or returns an error.
-//! - `posix_fadvise(POSIX_FADV_DONTNEED)` runs for every regular file invalidated by
-//!   `InvalidatePaths` regardless of file size or batch length (each RPC is already bounded by
-//!   `MAX_INVALIDATE_PATHS_PER_RPC`). This preserves instant hot-reload freshness even for
-//!   same-mtime/same-size in-place host edits, large files (`> 16 MiB`), and bulk bursts
-//!   (`> 32` paths) where `statx(AT_STATX_FORCE_SYNC)` alone only refreshes metadata and not
-//!   cached VirtioFS data pages.
+//! - `posix_fadvise(POSIX_FADV_DONTNEED)` runs for every host-notified regular file so
+//!   host-side edits never serve stale bytes from the VirtioFS/FUSE page cache (regardless of
+//!   file size or prior guest metadata lookups). Non-regular files (directories/symlinks) skip
+//!   `posix_fadvise`.
 use crate::bootstrap::find_virtiofs_mount;
 use hack_vm_protocol::Response;
 use std::{
@@ -56,7 +54,7 @@ pub trait FsNotifyOps: Send + Sync {
     /// already been revalidated via [`Self::revalidate_parent`].
     ///
     /// Default implementation delegates to [`Self::revalidate_path`].
-    fn revalidate_path_in_batch(&self, full_path: &Path, _batch_len: usize) -> io::Result<()> {
+    fn revalidate_path_in_batch(&self, full_path: &Path) -> io::Result<()> {
         self.revalidate_path(full_path)
     }
 }
@@ -71,15 +69,11 @@ pub fn is_safe_relative_path(path: &str) -> bool {
 
 /// Returns true when explicit `posix_fadvise(POSIX_FADV_DONTNEED)` should run for a path.
 ///
-/// Every regular file notified by `InvalidatePaths` evicts clean cached pages before
-/// fsnotify delivery — including files larger than 16 MiB and batches larger than 32 paths —
-/// because `statx(AT_STATX_FORCE_SYNC)` refreshes metadata only, not VirtioFS data pages.
+/// Evicts clean cached pages for every host-notified regular file regardless of size so
+/// host edits are never served stale from the VirtioFS/FUSE page cache. Non-regular files
+/// (directories/symlinks) skip `posix_fadvise`.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const fn should_evict_page_cache(
-    is_regular: bool,
-    _file_size: u64,
-    _batch_len: usize,
-) -> bool {
+pub(crate) const fn should_evict_page_cache(is_regular: bool) -> bool {
     is_regular
 }
 
@@ -140,10 +134,9 @@ pub fn invalidate_paths(
         full_paths.push(full);
     }
 
-    let batch_len = full_paths.len();
     let mut count = 0u32;
     for full in &full_paths {
-        match ops.revalidate_path_in_batch(full, batch_len) {
+        match ops.revalidate_path_in_batch(full) {
             Ok(()) => {
                 count = count.saturating_add(1);
             }
@@ -268,12 +261,7 @@ impl OsFsNotify {
     }
 
     #[cfg(target_os = "linux")]
-    fn revalidate_path_inner(
-        &self,
-        full_path: &Path,
-        revalidate_parent: bool,
-        batch_len: usize,
-    ) -> io::Result<()> {
+    fn revalidate_path_inner(&self, full_path: &Path, revalidate_parent: bool) -> io::Result<()> {
         use std::ffi::CString;
 
         if revalidate_parent
@@ -300,12 +288,11 @@ impl OsFsNotify {
         };
 
         let is_regular = (stx.stx_mode as libc::mode_t & libc::S_IFMT) == libc::S_IFREG;
-        let c_path = if should_evict_page_cache(is_regular, stx.stx_size, batch_len) {
+        let c_path = if should_evict_page_cache(is_regular) {
             let c_path = CString::new(full_path.as_os_str().as_encoded_bytes())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            // Drop clean cached pages BEFORE injecting fsnotify so host-side edits (including
-            // same-mtime/same-size in-place edits, large files >16 MiB, and bulk bursts >32
-            // paths) are never served stale from the VirtioFS/FUSE page cache.
+            // Drop clean cached pages BEFORE injecting fsnotify so host-side edits are never
+            // served stale from the VirtioFS/FUSE page cache.
             // SAFETY: `c_path` is a valid NUL-terminated C string.
             let fd = unsafe {
                 libc::open(
@@ -451,12 +438,12 @@ impl FsNotifyOps for OsFsNotify {
 
     #[cfg(target_os = "linux")]
     fn revalidate_path(&self, full_path: &Path) -> io::Result<()> {
-        self.revalidate_path_inner(full_path, true, 1)
+        self.revalidate_path_inner(full_path, true)
     }
 
     #[cfg(target_os = "linux")]
-    fn revalidate_path_in_batch(&self, full_path: &Path, batch_len: usize) -> io::Result<()> {
-        self.revalidate_path_inner(full_path, false, batch_len)
+    fn revalidate_path_in_batch(&self, full_path: &Path) -> io::Result<()> {
+        self.revalidate_path_inner(full_path, false)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -465,7 +452,7 @@ impl FsNotifyOps for OsFsNotify {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn revalidate_path_in_batch(&self, full_path: &Path, _batch_len: usize) -> io::Result<()> {
+    fn revalidate_path_in_batch(&self, full_path: &Path) -> io::Result<()> {
         fs::symlink_metadata(full_path).map(|_| ())
     }
 }
@@ -479,7 +466,7 @@ mod tests {
         root: PathBuf,
         resolve_calls: AtomicUsize,
         parent_calls: Mutex<Vec<PathBuf>>,
-        batch_calls: Mutex<Vec<(PathBuf, usize)>>,
+        batch_calls: Mutex<Vec<PathBuf>>,
     }
 
     impl RecordingOps {
@@ -505,14 +492,14 @@ mod tests {
         }
 
         fn revalidate_path(&self, full_path: &Path) -> io::Result<()> {
-            self.revalidate_path_in_batch(full_path, 1)
+            self.revalidate_path_in_batch(full_path)
         }
 
-        fn revalidate_path_in_batch(&self, full_path: &Path, batch_len: usize) -> io::Result<()> {
+        fn revalidate_path_in_batch(&self, full_path: &Path) -> io::Result<()> {
             self.batch_calls
                 .lock()
                 .unwrap()
-                .push((full_path.to_path_buf(), batch_len));
+                .push(full_path.to_path_buf());
             Ok(())
         }
     }
@@ -604,7 +591,6 @@ mod tests {
 
         let batch_calls = ops.batch_calls.lock().unwrap().clone();
         assert_eq!(batch_calls.len(), 5);
-        assert!(batch_calls.iter().all(|(_, len)| *len == 5));
 
         // Second call hits the cached mount root without re-calling resolve_mount_root.
         assert_eq!(
@@ -672,17 +658,11 @@ mod tests {
 
     #[test]
     fn page_cache_eviction_and_utimensat_fallback_policies() {
-        // Every regular file gets explicit page-cache eviction — including interactive edits,
-        // large files (> 16 MiB), and bulk batches (> 32 paths).
-        assert!(should_evict_page_cache(true, 4096, 1));
-        assert!(should_evict_page_cache(true, 16 * 1024 * 1024, 32));
-        assert!(should_evict_page_cache(true, 16 * 1024 * 1024 + 1, 1));
-        assert!(should_evict_page_cache(true, 512 * 1024 * 1024, 1));
-        assert!(should_evict_page_cache(true, 1024, 33));
-        assert!(should_evict_page_cache(true, 64 * 1024 * 1024, 128));
+        // Every host-notified regular file evicts clean page cache so host edits never serve stale
+        // bytes regardless of file size or prior guest metadata reads.
+        assert!(should_evict_page_cache(true));
         // Non-regular files (directories/symlinks) never call fadvise.
-        assert!(!should_evict_page_cache(false, 0, 1));
-        assert!(!should_evict_page_cache(false, 4096, 64));
+        assert!(!should_evict_page_cache(false));
 
         // When /proc/smolvm-fsnotify succeeds, skip utimensat completely.
         assert!(!should_fallback_to_utimensat(&Ok(true)));

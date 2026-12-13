@@ -192,6 +192,11 @@ pub struct AbiInspection {
     pub optional_total: usize,
     /// True when every required symbol is exported.
     pub all_required_present: bool,
+    /// True when bare `dlopen("libkrunfw.5.dylib")` / `dlopen("libkrunfw.so.5")`
+    /// (the exact lookup `libkrun` performs at VM boot) succeeds and exports
+    /// `krunfw_get_kernel` without relying on `DYLD_LIBRARY_PATH`.
+    #[serde(default)]
+    pub krunfw_loadable: bool,
     /// Ordered per-symbol discovery table.
     pub symbols: Vec<AbiSymbolStatus>,
 }
@@ -606,8 +611,18 @@ unsafe impl Send for DlHandle {}
 // the handle itself is never mutated or closed while shared references exist.
 unsafe impl Sync for DlHandle {}
 
+/// Sibling firmware kernel library loaded dynamically by `libkrun` at VM boot.
+#[cfg(target_os = "macos")]
+const KRUNFW_LIB_NAME: &str = "libkrunfw.5.dylib";
+#[cfg(not(target_os = "macos"))]
+const KRUNFW_LIB_NAME: &str = "libkrunfw.so.5";
+
 impl DlHandle {
     fn open(path: &Path) -> Result<Self, VmmError> {
+        Self::open_with_flags(path, libc::RTLD_NOW | libc::RTLD_LOCAL)
+    }
+
+    fn open_with_flags(path: &Path, flags: libc::c_int) -> Result<Self, VmmError> {
         let path_str = path
             .to_str()
             .ok_or_else(|| VmmError::invalid_input("libkrun_path", "path must be valid UTF-8"))?;
@@ -622,12 +637,11 @@ impl DlHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // SAFETY: `dlerror` clears any stale error string, `c_path` is a valid
-        // NUL-terminated string, and `RTLD_NOW | RTLD_LOCAL` avoids mutating
-        // the global symbol namespace.
+        // SAFETY: `dlerror` clears any stale error string and `c_path` is a valid
+        // NUL-terminated string.
         let handle = unsafe {
             let _ = libc::dlerror();
-            libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
+            libc::dlopen(c_path.as_ptr(), flags)
         };
         if let Some(raw) = NonNull::new(handle) {
             return Ok(Self { raw });
@@ -647,6 +661,51 @@ impl DlHandle {
             path: path.to_path_buf(),
             reason,
         })
+    }
+
+    /// Pre-load a sibling `libkrunfw` by absolute path with `RTLD_NOW | RTLD_GLOBAL`
+    /// before loading `libkrun`.
+    ///
+    /// On macOS hardened-runtime builds (`--options runtime`), `dyld` ignores
+    /// `DYLD_LIBRARY_PATH` and refuses bare relative `dlopen("libkrunfw.5.dylib")`
+    /// unless the image is already loaded in the process or reachable via an rpath.
+    /// Pre-loading the exact sibling `libkrunfw.5.dylib` beside `libkrun.dylib` by
+    /// absolute path satisfies `libkrun`'s bare `dlopen("libkrunfw.5.dylib")` even
+    /// when `libkrun.dylib` lives outside `hack-vmm`'s directory (e.g., an upgraded
+    /// home or `HACK_VMM_LIBKRUN`).
+    fn preload_sibling_krunfw(libkrun_path: &Path) -> Result<Option<Self>, VmmError> {
+        let Some(parent) = libkrun_path.parent() else {
+            return Ok(None);
+        };
+        let sibling = parent.join(KRUNFW_LIB_NAME);
+        if !std::fs::metadata(&sibling).is_ok_and(|meta| meta.is_file()) {
+            return Ok(None);
+        }
+        Self::open_with_flags(&sibling, libc::RTLD_NOW | libc::RTLD_GLOBAL).map(Some)
+    }
+
+    /// Verify that bare `dlopen(KRUNFW_LIB_NAME, RTLD_LAZY)` — the exact call
+    /// `libkrun` makes during `krun_start_enter` — succeeds and exports
+    /// `krunfw_get_kernel`.
+    fn probe_krunfw_bare_name() -> bool {
+        let Ok(c_name) = CString::new(KRUNFW_LIB_NAME) else {
+            return false;
+        };
+        let _guard = DLOPEN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // SAFETY: `c_name` is a valid NUL-terminated library name; any non-null
+        // handle is inspected for `krunfw_get_kernel` and closed before returning.
+        unsafe {
+            let _ = libc::dlerror();
+            let raw = libc::dlopen(c_name.as_ptr(), libc::RTLD_LAZY);
+            let Some(handle) = NonNull::new(raw) else {
+                return false;
+            };
+            let sym = libc::dlsym(handle.as_ptr(), c"krunfw_get_kernel".as_ptr());
+            let _ = libc::dlclose(handle.as_ptr());
+            !sym.is_null()
+        }
     }
 
     fn symbol_raw(&self, name: &str) -> Result<Option<NonNull<c_void>>, VmmError> {
@@ -695,6 +754,7 @@ impl DlHandle {
             optional_present,
             optional_total,
             all_required_present: required_present == required_total,
+            krunfw_loadable: DlHandle::probe_krunfw_bare_name(),
             symbols,
         })
     }
@@ -804,6 +864,7 @@ unsafe fn resolve_optional<F: Copy>(
 /// struct is dropped.
 pub struct DlopenKrunApi {
     _handle: DlHandle,
+    _krunfw_handle: Option<DlHandle>,
     library_path: PathBuf,
     inspection: AbiInspection,
     f_create_ctx: KrunCreateCtxFn,
@@ -845,6 +906,7 @@ impl DlopenKrunApi {
     /// symbols are exported before returning.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, VmmError> {
         let path = path.as_ref();
+        let krunfw_handle = DlHandle::preload_sibling_krunfw(path)?;
         let handle = DlHandle::open(path)?;
         let inspection = handle.inspect(path)?;
 
@@ -935,6 +997,7 @@ impl DlopenKrunApi {
 
         Ok(Self {
             _handle: handle,
+            _krunfw_handle: krunfw_handle,
             library_path: path.to_path_buf(),
             inspection,
             f_create_ctx,
@@ -974,6 +1037,7 @@ impl DlopenKrunApi {
     /// VM context or failing early when required symbols are missing.
     pub fn inspect_library(path: impl AsRef<Path>) -> Result<AbiInspection, VmmError> {
         let path = path.as_ref();
+        let _krunfw_handle = DlHandle::preload_sibling_krunfw(path)?;
         let handle = DlHandle::open(path)?;
         handle.inspect(path)
     }

@@ -535,6 +535,7 @@ fn private_owner_restore_preserves_data_and_retires_values() {
                 generation: restored["generation"].as_str().unwrap().into(),
                 environment: transport::PrivateText::from_bytes(&expired).unwrap(),
             }),
+            timings: None,
         },
         Duration::from_secs(5),
     )

@@ -43,21 +43,17 @@ struct HackMarkView: View {
 
 @MainActor
 enum StatusItemRenderer {
-    static func apply(_ state: StatusIconState, to button: NSStatusBarButton) {
-        switch state {
+    static func apply(_ presentation: StatusItemPresentation, to button: NSStatusBarButton) {
+        switch presentation.icon {
         case .daemonOff:
             button.image = makeIcon(alpha: 0.38, dotColor: nil, isTemplate: true)
             button.title = ""
             button.imagePosition = .imageOnly
-            button.toolTip = "Hack — daemon off"
-            button.setAccessibilityLabel("Hack, daemon off")
 
         case .idle:
             button.image = makeIcon(alpha: 1.0, dotColor: nil, isTemplate: true)
             button.title = ""
             button.imagePosition = .imageOnly
-            button.toolTip = "Hack — idle"
-            button.setAccessibilityLabel("Hack, idle")
 
         case .running(let count):
             button.image = makeIcon(alpha: 1.0, dotColor: nil, isTemplate: true)
@@ -70,17 +66,24 @@ enum StatusItemRenderer {
                 ]
             )
             button.imagePosition = .imageLeading
-            let noun = count == 1 ? "project" : "projects"
-            button.toolTip = "Hack — \(count) \(noun) running"
-            button.setAccessibilityLabel("Hack, \(count) \(noun) running")
+
+        case .transitioning:
+            button.image = makeIcon(alpha: 1.0, dotColor: .systemOrange, isTemplate: false)
+            button.title = ""
+            button.imagePosition = .imageOnly
+
+        case .unknown:
+            button.image = makeIcon(alpha: 1.0, dotColor: .secondaryLabelColor, isTemplate: false)
+            button.title = ""
+            button.imagePosition = .imageOnly
 
         case .failure:
             button.image = makeIcon(alpha: 1.0, dotColor: .systemRed, isTemplate: false)
             button.title = ""
             button.imagePosition = .imageOnly
-            button.toolTip = "Hack — attention needed"
-            button.setAccessibilityLabel("Hack, attention needed")
         }
+        button.toolTip = presentation.toolTip
+        button.setAccessibilityLabel(presentation.accessibilityLabel)
     }
 
     static func makeIcon(alpha: CGFloat, dotColor: NSColor?, isTemplate: Bool) -> NSImage {

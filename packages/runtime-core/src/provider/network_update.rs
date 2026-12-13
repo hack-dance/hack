@@ -339,12 +339,15 @@ pub(super) enum RecordStore {
 
 impl RecordStore {
     pub(super) fn for_owner(candidate: &Candidate, owner: &Owner) -> Result<Self, CandidateError> {
-        match lifecycle::pool_backend_kind(candidate, owner)? {
-            super::vm_backend::VmBackendKind::HackVmm => Ok(Self::HackVmm(
-                config_audit::hack_vmm_machine_path(candidate, &owner.machine),
-            )),
-            super::vm_backend::VmBackendKind::SmolVm => Ok(Self::SmolVm(database(candidate))),
+        let hack_vmm_path = config_audit::hack_vmm_machine_path(candidate, &owner.machine);
+        if hack_vmm_path.exists() {
+            return Ok(Self::HackVmm(hack_vmm_path));
         }
+        let legacy_db = database(candidate);
+        if legacy_db.exists() {
+            return Ok(Self::SmolVm(legacy_db));
+        }
+        Ok(Self::HackVmm(hack_vmm_path))
     }
 
     pub(super) fn path(&self) -> &Path {

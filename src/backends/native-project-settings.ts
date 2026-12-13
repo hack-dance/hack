@@ -12,6 +12,7 @@ import {
   parseNativeGcloudSelection,
 } from "./native-gcloud-environment.ts";
 import { nativeHotReloadEnvironment } from "./native-hot-reload-notice.ts";
+import { nativePostStartReclaimEnvironment } from "./native-memory-reclaim.ts";
 import {
   type NativePreparedBase,
   parseNativePreparedBase,
@@ -833,6 +834,7 @@ export async function resolveNativeHostSettings(opts: {
   nativeHotReloadEnvironment(["runtime", "up"], env);
   nativeAdmissionReuseEnvironment(["runtime", "up"], env);
   nativeVmmBackendEnvironment(["runtime", "up"], env);
+  nativePostStartReclaimEnvironment(["runtime", "up"], env);
   const machine = await readMachineSettings({
     env,
     projectName: opts.projectName,

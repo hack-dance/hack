@@ -55,6 +55,7 @@ use crate::{Candidate, CandidateError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -194,7 +195,6 @@ fn metadata_cache_hits() -> usize {
 }
 
 /// Names of the witnessed trees.
-pub(super) const SMOLVM: &str = "smolvm";
 pub(super) const ENGINE: &str = "engine";
 pub(super) const ROOTFS: &str = "rootfs";
 
@@ -342,19 +342,57 @@ pub(super) fn metadata_digest(root: &Path, marker: Option<&str>) -> Result<Strin
     metadata_cached(root, marker).map(|(digest, _)| digest)
 }
 
-fn validate_cached_tree(cached: &CachedTreeMetadata, root_stat: StatSnapshot) -> bool {
-    if cached.root_stat != root_stat {
-        return false;
+/// Both walks use the same bytewise sibling order. Charge all siblings before
+/// descending so pending names at every depth share the same entry limit.
+fn child_names(path: &Path, remaining: &mut usize) -> Result<Vec<OsString>, CandidateError> {
+    let mut names = fs::read_dir(path)
+        .map_err(state::io)?
+        .take(*remaining + 1)
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(state::io)?;
+    if names.len() > *remaining {
+        return Err(invalid("Prepared tree has too many entries to witness."));
     }
-    for (entry_path, expected) in &cached.entries {
-        let Ok(meta) = fs::symlink_metadata(entry_path) else {
+    *remaining -= names.len();
+    names.sort_unstable();
+    Ok(names)
+}
+
+fn validate_cached_tree(root: &Path, cached: &CachedTreeMetadata, root_stat: StatSnapshot) -> bool {
+    // A new name can leave every stat unchanged within one timestamp tick.
+    // Compare the live directory listings with the depth-first snapshot, including
+    // the excluded marker. Any doubt sends the caller through the full walk.
+    fn visit(
+        dir: &Path,
+        entries: &mut std::slice::Iter<'_, (PathBuf, StatSnapshot)>,
+        remaining: &mut usize,
+    ) -> bool {
+        let Ok(names) = child_names(dir, remaining) else {
             return false;
         };
-        if StatSnapshot::from_metadata(&meta) != *expected {
-            return false;
+        for name in names {
+            let Some((expected_path, expected)) = entries.next() else {
+                return false;
+            };
+            let path = dir.join(name);
+            if path.as_os_str() != expected_path.as_os_str() {
+                return false;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if StatSnapshot::from_metadata(&meta) != *expected
+                || (meta.is_dir() && !visit(&path, entries, remaining))
+            {
+                return false;
+            }
         }
+        true
     }
-    true
+    let mut entries = cached.entries.iter();
+    let mut remaining = entries.len();
+    cached.root_stat == root_stat && visit(root, &mut entries, &mut remaining) && entries.len() == 0
 }
 
 fn metadata_cached(root: &Path, marker: Option<&str>) -> Result<(String, bool), CandidateError> {
@@ -383,7 +421,7 @@ fn metadata_cached(root: &Path, marker: Option<&str>) -> Result<(String, bool), 
             .unwrap_or_else(|e| e.into_inner())
             .get(key);
         if let Some(cached) = existing {
-            if validate_cached_tree(&cached, root_stat) {
+            if validate_cached_tree(root, &cached, root_stat) {
                 #[cfg(test)]
                 note_metadata_cache_hit();
                 return Ok((cached.digest.clone(), cached.qualified));
@@ -440,7 +478,7 @@ fn metadata_with(
     snapshot: Option<&mut Vec<(PathBuf, StatSnapshot)>>,
 ) -> Result<(String, bool), CandidateError> {
     struct Walk<'a, D> {
-        count: usize,
+        remaining: usize,
         root_device: u64,
         qualified: bool,
         device: &'a mut D,
@@ -453,17 +491,8 @@ fn metadata_with(
         marker: Option<&str>,
         walk: &mut Walk<'_, D>,
     ) -> Result<(), CandidateError> {
-        let mut entries = fs::read_dir(path)
-            .map_err(state::io)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(state::io)?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            walk.count += 1;
-            if walk.count > MAX_ENTRIES {
-                return Err(invalid("Prepared tree has too many entries to witness."));
-            }
-            let path = entry.path();
+        for name in child_names(path, &mut walk.remaining)? {
+            let path = path.join(name);
             let relative = path.strip_prefix(base).expect("tree child");
             let text = relative
                 .to_str()
@@ -521,7 +550,7 @@ fn metadata_with(
     hash.update(DOMAIN);
     let metadata = fs::symlink_metadata(root).map_err(state::io)?;
     let mut walk = Walk {
-        count: 0,
+        remaining: MAX_ENTRIES,
         root_device: device(root, &metadata),
         qualified: metadata.is_dir()
             && filesystem(root).is_some_and(|kind| QUALIFIED_FILESYSTEMS.contains(&kind.as_str())),
@@ -887,55 +916,55 @@ mod tests {
         let (_home, candidate, lease) = home("witness");
         let booted = process(41);
         let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
         record(
             &candidate,
             &lease,
             &booted,
-            BTreeMap::from([(SMOLVM.to_owned(), proven('a', 'c'))]),
+            BTreeMap::from([(ENGINE.to_owned(), proven('a', 'c'))]),
         )
         .unwrap();
-        assert!(matches(&candidate, &booted, SMOLVM, &a, &c));
+        assert!(matches(&candidate, &booted, ENGINE, &a, &c));
         // Other metadata, another content anchor, another tree or another process: no match.
-        assert!(!matches(&candidate, &booted, SMOLVM, &b, &c));
-        assert!(!matches(&candidate, &booted, SMOLVM, &a, &b));
-        assert!(!matches(&candidate, &booted, ENGINE, &a, &c));
-        assert!(!matches(&candidate, &process(42), SMOLVM, &a, &c));
+        assert!(!matches(&candidate, &booted, ENGINE, &b, &c));
+        assert!(!matches(&candidate, &booted, ENGINE, &a, &b));
+        assert!(!matches(&candidate, &booted, ROOTFS, &a, &c));
+        assert!(!matches(&candidate, &process(42), ENGINE, &a, &c));
         let mut restarted = booted.clone();
         restarted.start_micros += 1;
-        assert!(!matches(&candidate, &restarted, SMOLVM, &a, &c));
+        assert!(!matches(&candidate, &restarted, ENGINE, &a, &c));
         // A rewrite replaces the witness; a damaged one is no witness.
         record(
             &candidate,
             &lease,
             &booted,
-            BTreeMap::from([(SMOLVM.to_owned(), proven('b', 'c'))]),
+            BTreeMap::from([(ENGINE.to_owned(), proven('b', 'c'))]),
         )
         .unwrap();
-        assert!(matches(&candidate, &booted, SMOLVM, &b, &c));
+        assert!(matches(&candidate, &booted, ENGINE, &b, &c));
         fs::remove_file(path(&candidate)).unwrap();
         fs::write(path(&candidate), b"{").unwrap();
         fs::set_permissions(path(&candidate), fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
     }
 
     #[test]
     fn only_a_successful_boot_with_a_recorded_provider_records_a_witness() {
         let (_home, candidate, lease) = home("boot");
-        let trees = || BTreeMap::from([(SMOLVM.to_owned(), proven('a', 'c'))]);
+        let trees = || BTreeMap::from([(ENGINE.to_owned(), proven('a', 'c'))]);
         let booted = process(41);
         record_boot(&candidate, &lease, false, Some(&booted), trees());
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
         record_boot(&candidate, &lease, true, None, trees());
         assert!(!path(&candidate).exists());
         record_boot(&candidate, &lease, true, Some(&booted), trees());
         assert_eq!(
-            witnessed(&candidate, &booted, SMOLVM),
+            witnessed(&candidate, &booted, ENGINE),
             Some(proven('a', 'c'))
         );
         // A later failed boot leaves the earlier witness, which names another process.
         record_boot(&candidate, &lease, false, Some(&process(43)), trees());
-        assert!(witnessed(&candidate, &process(43), SMOLVM).is_none());
+        assert!(witnessed(&candidate, &process(43), ENGINE).is_none());
     }
 
     #[test]
@@ -944,13 +973,13 @@ mod tests {
         candidate.executable = home.0.join("runtime");
         fs::write(&candidate.executable, b"old image").unwrap();
         let booted = process(41);
-        let trees = || BTreeMap::from([(SMOLVM.to_owned(), proven('a', 'c'))]);
+        let trees = || BTreeMap::from([(ENGINE.to_owned(), proven('a', 'c'))]);
         record(&candidate, &lease, &booted, trees()).unwrap();
         let before: Witness = state::read(&path(&candidate)).unwrap();
         fs::write(home.0.join("replacement"), b"new image").unwrap();
         fs::rename(home.0.join("replacement"), &candidate.executable).unwrap();
         assert_eq!(
-            witnessed(&candidate, &booted, SMOLVM),
+            witnessed(&candidate, &booted, ENGINE),
             Some(proven('a', 'c'))
         );
         record(&candidate, &lease, &booted, trees()).unwrap();
@@ -961,7 +990,7 @@ mod tests {
         other.build.push_str("-another-build");
         fs::remove_file(path(&candidate)).unwrap();
         state::write(&path(&candidate), &other).unwrap();
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
     }
 
     #[test]
@@ -1061,6 +1090,46 @@ mod tests {
         assert!(metadata_digest(&tree.0, Some(".smolvm-ready.fixture")).is_err());
         fs::write(&marker, b"ready").unwrap();
         metadata_digest(&tree.0, Some(".smolvm-ready.fixture")).unwrap();
+    }
+
+    #[test]
+    fn matching_directory_stats_cannot_hide_new_names_or_an_unsafe_marker() {
+        const MARKER: &str = ".smolvm-ready.fixture";
+        for name in ["lib/empty/.extra", MARKER] {
+            let tree = Tree::new("same-tick");
+            let mut entries = Vec::new();
+            let (digest, qualified) = metadata_with(
+                &tree.0,
+                Some(MARKER),
+                &mut |_| Some("apfs".into()),
+                &mut |_, m| m.dev(),
+                Some(&mut entries),
+            )
+            .unwrap();
+            if name == MARKER {
+                symlink("smolvm-bin", tree.0.join(name)).unwrap();
+            } else {
+                fs::write(tree.0.join(name), b"added").unwrap();
+            }
+            // Model a single clock tick on any host: keep the old membership and
+            // digest but give the cache the exact directory stats it will observe.
+            let stat =
+                |path: &Path| StatSnapshot::from_metadata(&fs::symlink_metadata(path).unwrap());
+            let parent = tree.0.join("lib/empty");
+            for (path, expected) in &mut entries {
+                if *path == parent {
+                    *expected = stat(path);
+                }
+            }
+            let root_stat = stat(&tree.0);
+            let cached = CachedTreeMetadata {
+                root_stat,
+                entries,
+                digest,
+                qualified,
+            };
+            assert!(!validate_cached_tree(&tree.0, &cached, root_stat), "{name}");
+        }
     }
 
     #[test]

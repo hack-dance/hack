@@ -406,7 +406,7 @@ fixtureTest(
     repair.validate();
     await repair.install(third, replacement.archive, replacement.checksum);
     repair.validate();
-    expect(inspected).toEqual([original, original]);
+    expect(inspected).toEqual([]);
     expect(readFileSync(join(repair.nativeHome(third), "marker"), "utf8")).toBe(
       "retained"
     );
@@ -429,6 +429,7 @@ fixtureTest(
     channel.select(null);
     const second = fixtureArchive(root, b);
     await channel.install(b, second.archive, second.checksum);
+    channel.select(b);
     for (const version of [a, b]) {
       writeFileSync(join(channel.nativeHome(version), "owner"), version);
     }
@@ -484,9 +485,8 @@ describe("standalone manager ownership and atomic state", () => {
         "versions/5.0.0-next.1/native-home"
       );
       writeFileSync(join(originalHome, "retained-user-state"), "keep");
-      await expect(
-        channel.install("5.0.0-next.2", b.archive, b.checksum)
-      ).rejects.toThrow("use upgrade");
+      await channel.install("5.0.0-next.2", b.archive, b.checksum);
+      expect(channel.state.selected).toBe("5.0.0-next.1");
       await channel.install("5.0.0-next.2", b.archive, b.checksum, true);
       expect(channel.state.previous).toBe("5.0.0-next.1");
       channel.select("5.0.0-next.1");

@@ -517,9 +517,11 @@ mod tests {
         assert_eq!(SkipSetting::parse(None).unwrap(), None);
         assert_eq!(SkipSetting::parse(Some("")).unwrap(), None);
         assert_eq!(
-            SkipSetting::parse(Some(" /build , dist, !apps/web/dist , !.cache/generated/ "))
-                .unwrap(),
-            Some("/build,dist,!apps/web/dist,!.cache/generated/".to_owned())
+            SkipSetting::parse(Some(
+                " /build , dist, !apps/web/dist , !.cache/generated/ , c# , /#cache "
+            ))
+            .unwrap(),
+            Some("/build,dist,!apps/web/dist,!.cache/generated/,c#,/#cache".to_owned())
         );
         for refused in [
             " ",

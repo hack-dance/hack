@@ -574,6 +574,9 @@ impl HostRelayRuntime {
             }
         };
         check_cancelled()?;
+        // Any new pre-effect refusal or side effect added here must also be
+        // reflected in `HostRelayRuntime::dependency_refresh_noop` so the
+        // `owner_status` fast path never skips a non-noop refresh.
         if self.candidate != candidate.checkout
             || self.run.as_deref() != Some(run)
             || !hex(expected_generation, 64)

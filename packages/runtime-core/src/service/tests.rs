@@ -1954,27 +1954,35 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
             .iter()
             .filter_map(|entry| entry["name"].as_str())
             .collect();
-        for expected in ["runtime.probe", "graph.run_selection", "graph.exec"] {
+        for expected in [
+            "runtime.probe",
+            "graph.refresh_dependencies",
+            "graph.run_selection",
+            "graph.logs",
+            "graph.exec",
+        ] {
             assert!(
                 op_names.contains(&expected),
                 "missing {expected} in {op_names:?}"
             );
         }
-        assert!(
-            !op_names.contains(&"graph.refresh_dependencies"),
-            "graph.refresh_dependencies must stay on direct subprocess path: {op_names:?}"
-        );
 
-        let refresh_reply = ask(
-            &mut stream,
-            json!({
-                "v": 1,
-                "id": "refresh-unknown",
-                "op": "graph.refresh_dependencies",
-                "args": { "run_id": "a".repeat(32) }
-            }),
-        );
-        assert_eq!(code(&refresh_reply), "E_UNKNOWN_OP", "{refresh_reply}");
+        for bad_refresh_args in [
+            json!({}),
+            json!({ "run_id": "not-hex" }),
+            json!({ "run_id": "a".repeat(32), "extra": true }),
+        ] {
+            let refresh_reply = ask(
+                &mut stream,
+                json!({
+                    "v": 1,
+                    "id": "refresh-bad",
+                    "op": "graph.refresh_dependencies",
+                    "args": bad_refresh_args,
+                }),
+            );
+            assert_eq!(code(&refresh_reply), "E_BAD_REQUEST", "{refresh_reply}");
+        }
 
         // runtime.probe works with default and explicit profiles.
         for args in [
@@ -1990,12 +1998,50 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
             assert!(reply["result"]["ok"].is_boolean(), "{reply}");
         }
 
-        // Strict validation -> E_BAD_REQUEST for all three ops.
+        // A valid finite log read reaches the same runtime checks as the CLI.
+        // This candidate has no VM, so there can be no successful snapshot.
         let run_id = "a".repeat(32);
+        for tail in [1, 1000] {
+            let reply = ask(
+                &mut stream,
+                json!({"v":1, "id":"logs", "op":"graph.logs@1",
+                       "args":{"run_id":run_id, "service":"web", "tail":tail}}),
+            );
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["result"]["ok"], false, "{reply}");
+            assert!(reply["result"]["error"]["code"].is_string(), "{reply}");
+        }
+        // Strict validation rejects malformed selections before provider access.
         let hex64 = "b".repeat(64);
         for (op, args) in [
             ("runtime.probe", json!({ "profile": "invalid" })),
             ("runtime.probe", json!({ "unknown": true })),
+            ("graph.logs", json!([run_id, "web", 50])),
+            (
+                "graph.logs",
+                json!({"run_id":"invalid","service":"web","tail":1}),
+            ),
+            (
+                "graph.logs",
+                json!({"run_id":run_id,"service":"../web","tail":1}),
+            ),
+            (
+                "graph.logs",
+                json!({"run_id":run_id,"service":"web","tail":0}),
+            ),
+            (
+                "graph.logs",
+                json!({"run_id":run_id,"service":"web","tail":1001}),
+            ),
+            (
+                "graph.logs",
+                json!({"run_id":run_id,"service":"web","tail":"5"}),
+            ),
+            ("graph.logs", json!({"run_id":run_id,"service":"web"})),
+            (
+                "graph.logs",
+                json!({"run_id":run_id,"service":"web","tail":1,"follow":true}),
+            ),
             (
                 "graph.run_selection",
                 json!({ "run_id": "bad", "service": "api" }),
@@ -2085,10 +2131,13 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
             assert_eq!(code(&reply), "E_BAD_REQUEST", "{op} with {args}: {reply}");
         }
 
-        // Duplicate JSON keys inside raw wire `graph.exec` args must fail closed
+        // Duplicate JSON keys inside raw wire service args must fail closed
         // with E_BAD_REQUEST (never silently last-key-wins through serde_json::Value).
         let other_hex64 = "c".repeat(64);
         for raw_request in [
+            format!(
+                r#"{{"v":1,"id":"dup-service","op":"graph.logs","args":{{"run_id":"{run_id}","service":"api","service":"db","tail":50}}}}"#
+            ),
             format!(
                 r#"{{"v":1,"id":"dup-plan","op":"graph.exec","args":{{"run_id":"{run_id}","service":"api","expect_plan":"{hex64}","expect_plan":"{other_hex64}","expect_container":"{hex64}","expect_generation":"{hex64}","argv":["true"]}}}}"#
             ),
@@ -2117,6 +2166,7 @@ fn exec_and_probe_service_ops_validate_and_frame_large_exec_replies() {
             frame::EXEC_RESPONSE_FRAME_LIMIT
         );
         assert_eq!(response_frame_limit("graph.status"), CONTROL_FRAME_LIMIT);
+        assert_eq!(response_frame_limit("graph.logs@1"), CONTROL_FRAME_LIMIT);
         assert_eq!(response_frame_limit("runtime.probe"), CONTROL_FRAME_LIMIT);
 
         // Large (>128 KiB) exec reply round-trips under EXEC_RESPONSE_FRAME_LIMIT
@@ -2262,4 +2312,151 @@ fn graph_exec_cancels_on_client_disconnect_while_provider_lease_is_held() {
         );
         drop(held_lease);
     });
+}
+
+#[test]
+fn graph_status_with_owner_and_exec_private_validate_protocol_and_private_bounds() {
+    let dir = Root::new();
+    let (handle, _) = spawn(&dir.0, Duration::from_secs(30));
+    let mut stream = connect(&dir.0);
+    let reply = hello(&mut stream);
+    let ops: Vec<&str> = reply["result"]["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(ops.contains(&"graph.status_with_owner"));
+    assert!(ops.contains(&"graph.exec_private"));
+
+    // Plain graph.exec still rejects private input with E_PRIVATE_REFUSED.
+    let base_args = json!({
+        "run_id": "a".repeat(32),
+        "service": "web",
+        "expect_plan": "b".repeat(64),
+        "expect_container": "c".repeat(64),
+        "expect_generation": "d".repeat(64),
+        "argv": ["true"],
+        "timeout_seconds": 30,
+    });
+    let refused_plain = ask(
+        &mut stream,
+        json!({
+            "v": 1,
+            "id": "p1",
+            "op": "graph.exec",
+            "args": base_args,
+            "private": {"environment_stdin_base64": "e30="},
+        }),
+    );
+    assert_eq!(code(&refused_plain), "E_PRIVATE_REFUSED");
+
+    // graph.exec_private rejects missing private payload, unknown fields, and invalid base64.
+    for (id, frame) in [
+        (
+            "p2",
+            json!({"v": 1, "id": "p2", "op": "graph.exec_private", "args": base_args}),
+        ),
+        (
+            "p3",
+            json!({
+                "v": 1,
+                "id": "p3",
+                "op": "graph.exec_private",
+                "args": base_args,
+                "private": {"environment_stdin_base64": "e30=", "extra": 1},
+            }),
+        ),
+        (
+            "p4",
+            json!({
+                "v": 1,
+                "id": "p4",
+                "op": "graph.exec_private",
+                "args": base_args,
+                "private": {"environment_stdin_base64": "not-valid-base64!!!"},
+            }),
+        ),
+    ] {
+        let res = ask(&mut stream, frame);
+        assert_eq!(res["id"], id);
+        assert_eq!(code(&res), "E_BAD_REQUEST");
+    }
+
+    // graph.status_with_owner rejects invalid run_id cleanly.
+    let bad_status = ask(
+        &mut stream,
+        json!({"v": 1, "id": "s1", "op": "graph.status_with_owner", "args": {"run_id": "bad"}}),
+    );
+    assert_eq!(code(&bad_status), "E_BAD_REQUEST");
+
+    // Response frame limit matches graph.exec for graph.exec_private.
+    assert_eq!(
+        response_frame_limit("graph.exec_private"),
+        frame::EXEC_RESPONSE_FRAME_LIMIT
+    );
+    assert_eq!(
+        response_frame_limit("graph.status_with_owner"),
+        CONTROL_FRAME_LIMIT
+    );
+
+    drop(stream);
+    call(&dir.0, "service.retire", json!({})).unwrap();
+    assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+}
+
+#[test]
+fn service_timings_captures_request_spans_only_when_requested() {
+    let dir = Root::new();
+    let (handle, _) = spawn(&dir.0, Duration::from_secs(30));
+    let mut stream = connect(&dir.0);
+    let greeting = hello(&mut stream);
+    assert_eq!(greeting["ok"], true);
+    assert_eq!(greeting["result"]["timings"], true);
+
+    let plain = ask(
+        &mut stream,
+        json!({"v": 1, "id": "p1", "op": "service.status", "args": {}}),
+    );
+    assert_eq!(plain["ok"], true);
+    assert!(plain.get("timings").is_none());
+
+    let trace = "53995c3f42cd8ad84bf92f3577b34da6";
+    let parent = "0123456789abcdef";
+    let timed = ask(
+        &mut stream,
+        json!({
+            "v": 1,
+            "id": "t1",
+            "op": "service.status",
+            "args": {},
+            "timings": {"trace": trace, "parent": parent},
+        }),
+    );
+    assert_eq!(timed["ok"], true);
+    let lines = timed["timings"].as_array().expect("timings array");
+    assert_eq!(lines.len(), 1);
+    let record = crate::timings::Record::parse_line(lines[0].as_str().unwrap()).unwrap();
+    assert_eq!(record.trace, trace);
+    assert_eq!(record.parent.as_deref(), Some(parent));
+    assert_eq!(record.step, "service.request");
+    assert_eq!(record.outcome, crate::timings::Outcome::Ok);
+
+    // Explicit `timings: null` is rejected at frame parse time.
+    let raw = serde_json::to_vec(&json!({
+        "v": 1,
+        "id": "bad1",
+        "op": "service.status",
+        "args": {},
+        "timings": null,
+    }))
+    .unwrap();
+    frame::write(&mut stream, &raw, CONTROL_FRAME_LIMIT).unwrap();
+    let bad_body = frame::read(&mut stream, Duration::from_secs(2), CONTROL_FRAME_LIMIT).unwrap();
+    let bad: Value = serde_json::from_slice(&bad_body).unwrap();
+    assert_eq!(code(&bad), "E_BAD_FRAME");
+
+    drop(stream);
+    call(&dir.0, "service.retire", json!({})).unwrap();
+    assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
 }

@@ -70,6 +70,7 @@ fn send(
             remove_data: None,
             restore: None,
             job: Some(job),
+            timings: None,
         },
         Duration::from_secs(5),
     )?;

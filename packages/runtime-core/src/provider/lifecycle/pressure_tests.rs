@@ -331,10 +331,6 @@ fn start_pool_takes_its_admission_steps_in_the_modelled_order() {
         ),
         (
             "ProveTrees",
-            "artifact::verify_witnessed(candidate, &artifact::SMOLVM)?",
-        ),
-        (
-            "ProveTrees",
             "artifact::verify_witnessed(candidate, &artifact::ENGINE)?",
         ),
         (
@@ -546,7 +542,7 @@ fn down_samples_the_host_beside_the_stop_and_settles_it_after() {
         "let mut owner = Owner::load(candidate)?;",
         "let stopped = provider_stopped(&owner.phase, initial.process_alive);",
         "admission::opening::StopSample::beside(",
-        "artifact::verify_for_stop(candidate)?;",
+        "artifact::verify_for_stop(candidate, &owner)?;",
         "super::hostname_authority::managed::stop(candidate, owner)?;",
         "super::publication::release(",
         "guest_stop(candidate, &mut owner)",

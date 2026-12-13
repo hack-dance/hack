@@ -93,8 +93,8 @@ for helper in hack-config-compiler hack-lifecycle-supervisor; do
   require_regular_single_link_file "$release/$helper" "helper binary $helper"
 done
 
-# The stable layout does not stage the VMM binaries yet. A bundle that carries either
-# hack-vmm or hack-image-store must carry both, and both are then signed and notarized.
+# A bundle that carries either hack-vmm or hack-image-store must carry both, and
+# both are then signed and notarized.
 has_vmm=false
 if [ -e "$release/assets/native/hack-vmm" ] || [ -L "$release/assets/native/hack-vmm" ] ||
   [ -e "$release/assets/native/hack-image-store" ] || [ -L "$release/assets/native/hack-image-store" ]; then
@@ -103,6 +103,28 @@ if [ -e "$release/assets/native/hack-vmm" ] || [ -L "$release/assets/native/hack
   require_regular_single_link_file "$release/assets/native/hack-vmm" "hack-vmm binary"
   require_regular_single_link_file "$release/assets/native/hack-image-store" "hack-image-store binary"
   has_vmm=true
+fi
+
+# When any libkrun/libkrunfw dylib is staged, both must be present as regular
+# single-link files alongside hack-vmm so every shipped dylib is signed and notarized.
+has_vmm_dylibs=false
+vmm_dylibs=(assets/native/libkrun.dylib assets/native/libkrunfw.5.dylib)
+for dylib in "${vmm_dylibs[@]}"; do
+  if [ -e "$release/$dylib" ] || [ -L "$release/$dylib" ]; then
+    has_vmm_dylibs=true
+    break
+  fi
+done
+if [ "$has_vmm_dylibs" = true ]; then
+  if [ "$has_vmm" != true ]; then
+    echo "Refusing libkrun dylibs without hack-vmm and hack-image-store" >&2
+    exit 1
+  fi
+  require_dir_not_symlink "$release/assets" "assets directory"
+  require_dir_not_symlink "$release/assets/native" "assets/native directory"
+  for dylib in "${vmm_dylibs[@]}"; do
+    require_regular_single_link_file "$release/$dylib" "VMM dylib $(basename "$dylib")"
+  done
 fi
 
 require_absent_output "$release/notarization.json" "notarization receipt"
@@ -140,6 +162,7 @@ if ! [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
   exit 1
 fi
 sign=(--force --timestamp --options runtime --sign "$identity" --keychain "$keychain")
+sign_dylib=(--force --timestamp --sign "$identity" --keychain "$keychain")
 
 codesign "${sign[@]}" --entitlements "$scripts/cli.entitlements" "$release/$cli_bin"
 for name in "$native_bin" hack-config-compiler hack-lifecycle-supervisor; do
@@ -156,6 +179,13 @@ if [ "$has_vmm" = true ]; then
   test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.cs.disable-library-validation' "$work/vmm-entitlements.plist")" = true
   notarized_bins+=(assets/native/hack-vmm assets/native/hack-image-store)
   plain_bins+=(assets/native/hack-image-store)
+fi
+if [ "$has_vmm_dylibs" = true ]; then
+  for dylib in "${vmm_dylibs[@]}"; do
+    codesign "${sign_dylib[@]}" "$release/$dylib"
+    notarized_bins+=("$dylib")
+    plain_bins+=("$dylib")
+  done
 fi
 
 # Keep hack, hack-native, helpers, and hack-image-store free of the hypervisor entitlement.

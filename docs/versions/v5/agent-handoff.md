@@ -21,8 +21,20 @@ application's own health, not just the CLI exit status. Do not create or modify
 agent policy, hooks, rules or skills as a side effect.
 ```
 
-Agents with shell access can use the CLI directly. `hack agent onboard` prints a
-project onboarding prompt for an existing Compose repository;
+Agents with shell access can use the CLI directly. Start stacks detached with
+`hack up -d`, then wait for readiness with an explicit timeout: because a cold
+first start (image pulls or builds) can itself exceed a short agent tool
+timeout, run `hack up -d` in the background or with a longer tool timeout when
+starting cold, then poll `hack ps --json` (native engine: `data.phase` reaches
+`ready-observed` once startup completes, with live per-item `state`/`health` in
+[Command contracts](reference/command-contracts.md); Compose engine: per-service
+status/health in `data.services[]` for native-format projects or `items[]` in
+[Machine-readable output](guides/machine-output.md)) and verify the long-running service's
+own health endpoint on a bounded deadline. Require running/healthy status for
+expected long-running services; dependency installers, migrations and other
+expected one-shot services must complete successfully with exit code 0.
+`hack agent onboard` prints a project
+onboarding prompt for an existing Compose repository;
 `hack init --compose --with claude|codex` hands first Compose-format setup to an
 agent. Neither writes instruction files into your repository.
 

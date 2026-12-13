@@ -22,7 +22,7 @@ service, have their own codes.
 | Command | Supported on native | Refusal for unsupported forms | What a Compose project can use that native lacks |
 | --- | --- | --- | --- |
 | `hack up` | Whole project or selected services from a Compose file, in the foreground, with `--detach`, or with `--json` (detached) | `E_USAGE` for `--target`; authored native projects still refuse service selection | See the configuration gaps below. |
-| `hack restart` | Whole project in the foreground. Detached restart through `--json` on Compose-backed projects and, on macOS, on authored projects (HACK-2927). | `E_USAGE` for service selection or `--target` on Compose-backed projects. Authored projects return `E_NATIVE_PROJECT_UNSUPPORTED` for those forms. The parser rejects `--detach` on either backend. | Restart selected services. |
+| `hack restart` | Whole project in the foreground. Detached restart through `--json` on Compose-backed projects and, on macOS, on authored projects. | `E_USAGE` for service selection or `--target` on Compose-backed projects. Authored projects return `E_NATIVE_PROJECT_UNSUPPORTED` for those forms. The parser rejects `--detach` on either backend. | Restart selected services. |
 | `hack down`, `hack down --recover` | Whole-project stop and explicit recovery for an interrupted native run, plain or with `--json`. For an authored project the JSON result adds `data.outcome` ([JSON forms](../reference/native-authored-commands.md)) | `E_NATIVE_PROJECT_UNSUPPORTED` for authored env/profile overrides | Native recovery applies to native owners. |
 | `hack ps` | Status and `--json` | `E_NATIVE_PROJECT_UNSUPPORTED` for an authored `ps --profile` | Select Compose profiles when listing services. |
 | `hack logs` | Finite snapshots and live follow under verification. Compose-backed projects accept a service name or all services. Authored projects require one service. | `E_USAGE` for `--loki`, `--services`, `--query`, `--until` and `--pretty`. Authored projects without a service return `E_NATIVE_PROJECT_UNSUPPORTED`. | Query Loki history, choose several services with `--services`, and use Compose log formatting and line-size controls. |
@@ -137,16 +137,15 @@ Details and the exact checks:
   `hack down --recover` if it reports the owner is gone; do not delete state.
 - **Removing folders on shared source.** Inside a service, `rm -rf` of a folder with
   many entries on shared source can stop with "Directory not empty" and leave files
-  behind. This is a fault in the virtual machine's file share and is still present in
-  the pinned SmolVM 1.35.4. Run the command again, remove the folder from the Mac, or
-  keep that folder on a named volume.
-- **Large command output (5.0.0-next.29 and earlier).** Native `hack exec` can lose
-  the end of its output, from a few hundred KB upward, in about 1 in 4 runs, and
-  `hack run` can lose it when the Mac reads its output slowly. This was a fault in
-  the pinned virtual machine provider. The first prerelease after 5.0.0-next.29 pins
-  Hack's provider build with the fix, and an existing native home moves to it on its
-  first `hack up` or `hack native setup`. On earlier releases, redirect large output
-  to a file in the container and copy the file out with `docker cp`. See
+  behind. This is a limitation of the virtual machine's file share. Run the command
+  again, remove the folder from the Mac, or keep that folder on a named volume.
+- **Large command output (5.0.0-next.29 and earlier).** In those earlier prereleases,
+  native `hack exec` could lose the end of its output, from a few hundred KB upward,
+  in about 1 in 4 runs, and `hack run` could lose it when the Mac read its output
+  slowly. Current releases run on Hack's `hack-vmm` engine with a patched `libkrun`
+  that fixes this, and an existing native home moves to it on its first `hack up` or
+  `hack native setup`. On earlier releases, redirect large output to a file in the
+  container and copy the file out with `docker cp`. See
   [known issues](../guides/native-candidate.md#known-issues).
 - **Hot reload with a large checkout.** Normally an edit made on the Mac reaches
   services within about a tenth of a second and file watchers inside them fire.
@@ -168,13 +167,21 @@ Details and the exact checks:
   files and `.DS_Store` are skipped too. The files still reach services after a
   short delay, but a file watcher inside a service does not see the change.
   Source and output folders named `build`, `dist` and `target` are not skipped
-  by default. To tune the list per project, add literal rules (one per line, `#`
-  comments allowed) to `.hack/hot-reload-ignore` in the project root, or pass a
-  comma-separated list in `HACK_NATIVE_HOT_RELOAD_SKIP` (applied on top of
-  project files at `hack up`). A bare name matches at any depth (`target`), a
-  path with `/` matches only from the share root (`/build`, `apps/web/dist`),
-  and a leading `!` re-enables hot reload for a matching path (`!.cache/generated`).
-  Changes apply on the next virtual machine start.
+  by default. To tune the list per project on `hack-vmm`, add up to 64 literal
+  rules (one per line, `#` comments on their own line—inline `#` comments are
+  not supported, and folder names containing `#` such as `c#` remain valid;
+  UTF-8 regular file up to 64 KiB) to `.hack/hot-reload-ignore` in the project
+  root, or pass up to 64 comma-separated rules in `HACK_NATIVE_HOT_RELOAD_SKIP`
+  (applied on top of project files to every project in the pool at `hack up`).
+  These skip settings have no effect on the legacy SmolVM backend. A bare name
+  matches at any depth (`target`), a path with `/` matches only from the share
+  root (`/build`, `apps/web/dist`), and a leading `!` re-enables hot reload for
+  a matching path (`dist` followed by `!apps/web/dist`). Negation follows
+  gitignore rules: it cannot re-include a path inside an ignored parent folder
+  unless that parent is negated first (for example `!.cache` before
+  `.cache/babel`). Rules past the 64-rule cap, unreachable negations, inline
+  comments, or malformed ignore files produce a warning on `hack up` and
+  `hack doctor`. Changes apply on the next virtual machine start.
 - **The wait before the virtual machine starts.** Before native starts the
   virtual machine it checks the Mac's resources twice, at least one second
   apart. When a check that passed is on record from the last 60 seconds (a

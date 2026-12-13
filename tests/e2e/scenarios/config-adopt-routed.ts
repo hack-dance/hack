@@ -57,6 +57,7 @@ import { requireDockerPreconditions } from "./docker-shared.ts";
  */
 
 const PROXY_PROJECT = "hack-dev-proxy";
+const PROXY_ADDRESS = "127.0.0.1";
 const PROXY_VOLUME = `${PROXY_PROJECT}_caddy_data`;
 const LOGGING_NETWORK = "hack-logging";
 const WEB_PORT = 8080;
@@ -136,7 +137,26 @@ export const configAdoptRoutedScenario: Scenario = {
     try {
       await writeRoutedFixture(project);
 
+      // Use only the loopback address curl verifies below. A runner can
+      // already have a listener on a different address such as 127.0.0.2.
+      // The setting is confined to this scenario's isolated HACK_HOME.
+      expectExit({
+        result: await project.cli([
+          "config",
+          "set",
+          "--global",
+          "proxy.bind_address",
+          PROXY_ADDRESS,
+        ]),
+        codes: [0],
+        message: "configure the routed fixture's loopback proxy",
+      });
       const install = await project.cli(["global", "install"]);
+      if (install.timedOut || install.exitCode !== 0) {
+        ctx.log(
+          `global install (${install.timedOut ? "timeout" : `exit ${install.exitCode}`}) stderr tail: ${install.stderr.trim().slice(-1600)}`
+        );
+      }
       expectExit({
         result: install,
         codes: [0],
@@ -357,8 +377,25 @@ async function convertRoutedProject(opts: {
       "the adoption preview of a routed project started by hack up should be complete",
   });
   expect({
-    that: previewReport?.complete === true,
-    message: "the adoption preview should report complete: true",
+    that:
+      previewReport?.complete === true &&
+      Array.isArray(previewReport.fields) &&
+      previewReport.fields.every(
+        (field: unknown) =>
+          isRecord(field) &&
+          (field.status === "exact" || field.status === "normalized")
+      ) &&
+      previewReport.fields.some(
+        (field: unknown) =>
+          isRecord(field) &&
+          field.document === "compose" &&
+          field.pointer === "/services/web/labels" &&
+          field.status === "normalized" &&
+          field.code === "existing_routing_binding" &&
+          field.target === "/routes/http/web"
+      ),
+    message:
+      "the complete adoption preview should map the web route and refuse no fields",
     result: preview,
   });
 
@@ -523,7 +560,7 @@ async function routeStatus(opts: {
         "--cacert",
         opts.caFile,
         "--resolve",
-        `${opts.devHost}:443:127.0.0.1`,
+        `${opts.devHost}:443:${PROXY_ADDRESS}`,
         "--write-out",
         "\n%{http_code}",
         `https://${opts.devHost}/`,

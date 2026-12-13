@@ -594,10 +594,18 @@ impl Engine<'_> {
                     .checked_duration_since(Instant::now())
                     .filter(|d| !d.is_zero())
                     .ok_or_else(fail)?;
-                let transport = Transport::new(&self.guest.engine_socket()?, remaining)?;
-                let bytes = transport
-                    .request_bytes(method, path, body)
-                    .map_err(|_| fail())?;
+                let socket = self.guest.engine_socket()?;
+                let bytes = if self.is_fixture_active() {
+                    // Hybrid test fixtures mock `/version` and container inspects in-process
+                    // while serving `/exec` over a real Unix socket at `docker.sock`.
+                    Transport::new(&socket, remaining)?
+                        .request_bytes(method, path, body)
+                        .map_err(|_| fail())?
+                } else {
+                    self.transport
+                        .request_bytes_with_explicit_deadline(method, path, body, deadline)
+                        .map_err(|_| fail())?
+                };
                 self.guest.verify().map_err(|_| fail())?;
                 Ok(bytes)
             },
@@ -695,16 +703,28 @@ impl Engine<'_> {
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(one_off_uncertain)?;
-        let transport = Transport::new(&self.guest.engine_socket()?, remaining)?;
-        let bytes = transport
-            .request_bytes(method, path, body)
-            .map_err(|error| {
-                if error.code == "engine_not_found" {
-                    error
-                } else {
-                    one_off_uncertain()
-                }
-            })?;
+        let socket = self.guest.engine_socket()?;
+        let bytes = if self.is_fixture_active() {
+            Transport::new(&socket, remaining)?
+                .request_bytes(method, path, body)
+                .map_err(|error| {
+                    if error.code == "engine_not_found" {
+                        error
+                    } else {
+                        one_off_uncertain()
+                    }
+                })?
+        } else {
+            self.transport
+                .request_bytes_with_explicit_deadline(method, path, body, deadline)
+                .map_err(|error| {
+                    if error.code == "engine_not_found" {
+                        error
+                    } else {
+                        one_off_uncertain()
+                    }
+                })?
+        };
         self.guest.verify().map_err(|_| one_off_uncertain())?;
         Ok(bytes)
     }

@@ -74,7 +74,8 @@ the restored files. It never overwrites a
 volume that holds data. Use `--from-project <name>` to restore a backup taken
 from another Compose project, such as a branch instance. If a refusal reports a
 helper container it could not track or confirm removed, run the `hack data cleanup --nonce …`
-command it prints: it reads the run's cleanup record under
+command it prints. This also applies to helpers checking whether a bind mount
+can reach the data. Cleanup reads the run's record under
 `~/.hack/data-cleanup/` and removes the container only on the same engine the
 export or import used. These commands work on Compose only; see
 [Data backup](https://github.com/hack-dance/hack/blob/next/docs/reference/data-backup.md).

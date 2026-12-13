@@ -7,6 +7,10 @@ import {
 } from "../cli/command.ts";
 import { optJson, optPath } from "../cli/options.ts";
 import type { ImportField } from "../lib/native-config-import-parser.ts";
+import {
+  UNROUTED_STORAGE_ADVICE,
+  UNROUTED_STORAGE_CODE,
+} from "../lib/native-config-import-plan.ts";
 import { previewNativeConfigImport } from "../lib/native-config-import-preview.ts";
 
 const spec = defineCommand({
@@ -34,6 +38,8 @@ const spec = defineCommand({
 // refusal codes, never by an authored value or a compiler diagnostic.
 function importAdvice(field: ImportField): string | undefined {
   switch (field.code) {
+    case UNROUTED_STORAGE_CODE:
+      return UNROUTED_STORAGE_ADVICE;
     case "isolated_ingress_unsupported":
       return "Keep the Compose file to preserve its isolated ingress network. A route alone cannot preserve isolation.";
     case "http_probe_contract_unsupported":

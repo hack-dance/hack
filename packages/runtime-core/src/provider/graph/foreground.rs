@@ -423,6 +423,8 @@ fn serve_input<'a>(
     if options.routing_enrolled != !route_slots.is_empty() {
         return Err(refused());
     }
+    // Keyed, process-local and value-free: only an in-place restart compares it.
+    runtime.managed_digest = Some(super::restart_in_place::ManagedDigest::new(managed)?);
     let (managed, files) = (managed.values, managed.files);
     let compiled_normalized = if let Some((compose, _)) = normalized {
         let compiled = match precompiled {
@@ -723,7 +725,8 @@ fn serve_input<'a>(
                 continue;
             }
             if let Some(extend) = request.extend {
-                let has_routes = extend.has_routes();
+                // An in-place restart adds no route: the frontend keeps its ingress.
+                let has_routes = extend.has_routes() && !extend.restarts_in_place();
                 let stop = std::rc::Rc::new(std::cell::RefCell::new(None));
                 let serve = (|| {
                     Ok::<_, CandidateError>(StartupServer {
@@ -780,6 +783,7 @@ fn serve_input<'a>(
                             job: None,
                             refresh_dependencies: None,
                             extend: None,
+                            timings: None,
                         },
                     ));
                 }
@@ -870,29 +874,67 @@ fn serve_input<'a>(
             }
             if let Some(remove_data) = request.remove_data {
                 lifecycle.cleanup_attempted = true;
-                match publishers.cleanup(candidate, &mut runtime, remove_data) {
+                let capture = request.timings.as_ref().and_then(|ctx| {
+                    timings::capture_collector(&ctx.trace, &ctx.parent, timings::Role::Owner)
+                });
+                let mut run_cleanup = || -> Result<Receipt, (bool, CandidateError)> {
+                    let cleaned = publishers
+                        .cleanup(candidate, &mut runtime, remove_data)
+                        .map_err(|err| (false, err))?;
+                    // Explicit, unlike this owner's own cleanup after a failure.
+                    if let Ok(root) = super::directory(candidate, &cleaned.run) {
+                        super::explicit_cleanup_done(&root);
+                    }
+                    timings::measure(Step::GraphCleanupReap, None, |_| {
+                        publishers
+                            .reap_after_cleanup(&signals, Instant::now() + Duration::from_secs(5))
+                    })
+                    .map_err(|err| (true, err))?;
+                    Ok(cleaned)
+                };
+                let outcome = match &capture {
+                    Some((collector, _)) => {
+                        timings::observe(Some(collector), Step::GraphCleanup, None, |_| {
+                            run_cleanup()
+                        })
+                    }
+                    None => run_cleanup(),
+                };
+                let timing_lines = capture
+                    .as_ref()
+                    .map(|(_, sink)| sink.take_lines())
+                    .filter(|lines| !lines.is_empty());
+                match outcome {
                     Ok(cleaned) => {
-                        // Explicit, unlike this owner's own cleanup after a failure.
-                        if let Ok(root) = super::directory(candidate, &cleaned.run) {
-                            super::explicit_cleanup_done(&root);
-                        }
-                        publishers.reap_after_cleanup(
-                            &signals,
-                            Instant::now() + Duration::from_secs(5),
-                        )?;
                         // A lost reply cannot undo cleanup; completion is also returned to
                         // the foreground caller and retained in the graph journal.
-                        let _ = transport::write(
-                            &mut stream,
-                            &json!({"ok":true,"run":cleaned.run,"phase":cleaned.phase,"receipt":cleaned}),
-                            Duration::from_secs(5),
-                        );
+                        let mut reply = json!({"ok":true,"run":cleaned.run,"phase":cleaned.phase,"receipt":cleaned});
+                        if let Some(lines) = timing_lines {
+                            let mut with_timings = reply.clone();
+                            with_timings["timings"] = json!(lines);
+                            if serde_json::to_vec(&with_timings)
+                                .is_ok_and(|bytes| bytes.len() <= 256 * 1024)
+                            {
+                                reply = with_timings;
+                            }
+                        }
+                        let _ = transport::write(&mut stream, &reply, Duration::from_secs(5));
                         return Ok(cleaned);
                     }
-                    Err(error) => {
+                    Err((true, error)) => return Err(error),
+                    Err((false, error)) => {
                         let mut reply = json!({"ok":false,"run":receipt.run,"code":error.code});
                         if let Some(detail) = error.stop_failures {
                             reply["stop_failures"] = json!(detail);
+                        }
+                        if let Some(lines) = timing_lines {
+                            let mut with_timings = reply.clone();
+                            with_timings["timings"] = json!(lines);
+                            if serde_json::to_vec(&with_timings)
+                                .is_ok_and(|bytes| bytes.len() <= 256 * 1024)
+                            {
+                                reply = with_timings;
+                            }
                         }
                         let _ = transport::write(&mut stream, &reply, Duration::from_secs(5));
                         continue;
@@ -913,12 +955,14 @@ fn serve_input<'a>(
                 }
                 let observer = crate::provider::engine::Observer::connect(candidate)?;
                 let root = super::directory(candidate, &receipt.run)?;
-                let (loaded_receipt, checked) = super::status::stable(&root, || {
-                    let verified = super::verify_graph_using(candidate, &observer, &receipt.run)?;
-                    let checked =
-                        runtime.check_readonly(&observer, &verified.receipt, &verified.root);
-                    Ok((verified.receipt, checked))
-                })?;
+                let (loaded_receipt, journal_incomplete, checked) =
+                    super::status::stable(&root, || {
+                        let verified =
+                            super::verify_graph_using(candidate, &observer, &receipt.run)?;
+                        let checked =
+                            runtime.check_readonly(&observer, &verified.receipt, &verified.root);
+                        Ok((verified.receipt, verified.journal_incomplete, checked))
+                    })?;
                 let images = loaded_receipt
                     .resources
                     .values()
@@ -931,8 +975,10 @@ fn serve_input<'a>(
                 } else {
                     Some("graph_extend_incomplete")
                 };
+                let dependency_refresh_noop = runtime_error.is_none()
+                    && runtime.dependency_refresh_noop(&loaded_receipt, &root);
                 Ok::<_, CandidateError>(
-                    json!({"ok":true,"run":loaded_receipt.run,"phase":loaded_receipt.phase,"plan":loaded_receipt.plan_id,"generation":redelivery::generation(&loaded_receipt)?,"foreground_alive":true,"runtime_verified":runtime_error.is_none(),"runtime_error":runtime_error,"publisher_ports":publishers.port_status(),"service_images":images}),
+                    json!({"ok":true,"run":loaded_receipt.run,"phase":loaded_receipt.phase,"plan":loaded_receipt.plan_id,"generation":redelivery::generation(&loaded_receipt)?,"foreground_alive":true,"journal_incomplete":journal_incomplete,"runtime_verified":runtime_error.is_none(),"runtime_error":runtime_error,"dependency_refresh_noop":dependency_refresh_noop,"publisher_ports":publishers.port_status(),"service_images":images}),
                 )
             })();
             let value = match status {
@@ -1045,6 +1091,12 @@ fn request_with_append_guard_timeout(
     // A cleanup diagnostic may name only services in this pinned run's receipt.
     // Retain its identity before the effect and compare again after the reply.
     let selected = remove_data.and_then(|_| admitted_services(candidate, run));
+    let timings = if remove_data.is_some() && pin.same_current_executable() {
+        timings::current_context()
+            .map(|(trace, parent)| transport::TimingsRequest { trace, parent })
+    } else {
+        None
+    };
     let mut stream = pin.connect()?;
     transport::write(
         &mut stream,
@@ -1057,10 +1109,18 @@ fn request_with_append_guard_timeout(
             remove_data,
             restore: None,
             job: None,
+            timings,
         },
         Duration::from_secs(5),
     )?;
-    let response: Value = transport::read(&mut stream, read_timeout, 256 * 1024)?;
+    let mut response: Value = transport::read(&mut stream, read_timeout, 256 * 1024)?;
+    if let Some(lines) = response
+        .as_object_mut()
+        .and_then(|map| map.remove("timings"))
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+    {
+        timings::emit_forwarded_lines(&lines);
+    }
     let current = response
         .get("stop_failures")
         .and_then(|_| admitted_services(candidate, run));
@@ -1236,6 +1296,7 @@ pub fn restore_request(
             generation: expected_generation.into(),
             environment: transport::PrivateText::from_bytes(&bytes)?,
         }),
+        timings: None,
     };
     let pin = transport::Pin::load(candidate, run)?;
     let mut stream = pin.connect()?;

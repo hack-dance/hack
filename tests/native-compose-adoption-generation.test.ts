@@ -642,6 +642,7 @@ test("dry-run reports storage provenance and existing counts without state, sour
     binary: await compiler(),
   });
   expect(report.complete).toBe(true);
+  expect(report.fields.some((field) => field.status === "refused")).toBe(false);
   expect(report).toMatchObject({
     containers: 1,
     volumes: 1,
@@ -936,14 +937,17 @@ test("explicit preparation stop journals before effect and running dry-run needs
   context.fixture.running = true;
   await save();
   const binary = await compiler();
-  expect(
-    (
-      await previewLegacyComposeAdoption({
-        projectRoot: context.projectRoot,
-        binary,
-      })
-    ).complete
-  ).toBe(false);
+  const running = await previewLegacyComposeAdoption({
+    projectRoot: context.projectRoot,
+    binary,
+  });
+  expect(running.complete).toBe(false);
+  expect(running.fields).toContainEqual(
+    expect.objectContaining({
+      status: "refused",
+      code: "original_containers_must_be_stopped",
+    })
+  );
   expect(
     await previewLegacyComposeAdoption({
       projectRoot: context.projectRoot,

@@ -77,13 +77,17 @@ struct Pool {
 impl Pool {
     fn new() -> Self {
         let directory = private_directory();
+        let candidate = Candidate::discover(&directory).unwrap();
+        let provider = artifact::vmm_root(&candidate).join("bin");
+        Self::launch(directory, candidate, provider)
+    }
+
+    fn launch(directory: PathBuf, candidate: Candidate, provider: PathBuf) -> Self {
         let mut cleanup = Cleanup {
             directory: directory.clone(),
             alias: None,
             child: None,
         };
-        let candidate = Candidate::discover(&directory).unwrap();
-        let provider = artifact::vmm_root(&candidate).join("bin");
         state::private_directory(&provider).unwrap();
         let binary = provider.join("hack-vmm");
         crate::provider::test_executable::sleeping_executable(&binary);
@@ -136,6 +140,8 @@ impl Pool {
         self.owner.save(&self.candidate).unwrap();
     }
 }
+
+mod upgrade;
 
 #[test]
 fn only_a_live_owned_development_pool_selects_the_host_reserve() {
@@ -327,7 +333,10 @@ fn isolated(child: &str) {
 /// its last boot, clean-stop marker recorded, retained disks identified, provider
 /// configuration audited, VM lock free and no listener or disk handle.
 fn stopped_pool() -> Pool {
-    let mut pool = Pool::new();
+    stop_pool(Pool::new())
+}
+
+fn stop_pool(mut pool: Pool) -> Pool {
     let child = pool.cleanup.child.as_mut().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();

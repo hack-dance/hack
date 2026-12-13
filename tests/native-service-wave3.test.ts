@@ -16,6 +16,8 @@ import {
   closeNativeServicePool,
   invokeNativeRuntime,
 } from "../src/backends/native-runtime-client.ts";
+import { withCommandTimings } from "../src/lib/command-timings.ts";
+import { TIMING_SCHEMA, type TimingRecord } from "../src/lib/timing-record.ts";
 
 const roots: string[] = [];
 
@@ -79,7 +81,9 @@ function encodeFrame(value: unknown): Buffer {
 
 async function startFakeRuntimeService(opts: {
   readonly ops: readonly string[];
+  readonly supportsTimings?: boolean;
   readonly onRequest: (req: Record<string, unknown>) => unknown;
+  readonly onTimings?: (req: Record<string, unknown>) => readonly string[];
 }) {
   const home = await realpath(await mkdtemp(join("/tmp", "nw3-")));
   roots.push(home);
@@ -124,6 +128,7 @@ async function startFakeRuntimeService(opts: {
                 schema: "hack.runtime.service.hello.v1",
                 frame: 1,
                 service: { build_id: FAKE_BUILD_ID },
+                ...(opts.supportsTimings ? { timings: true } : {}),
                 ops: opts.ops.map((name) => ({ name, versions: [1] })),
               },
             })
@@ -131,7 +136,15 @@ async function startFakeRuntimeService(opts: {
           continue;
         }
         const result = opts.onRequest(req);
-        socket.write(encodeFrame({ id: req.id, ok: true, result }));
+        const timings = opts.onTimings?.(req);
+        socket.write(
+          encodeFrame({
+            id: req.id,
+            ok: true,
+            result,
+            ...(timings ? { timings } : {}),
+          })
+        );
       }
     });
   });
@@ -340,6 +353,115 @@ describe("runtime-service wave 3 ops", () => {
       expect(execReq?.private).toEqual({
         environment_stdin_base64: secretPayload.toString("base64"),
       });
+    } finally {
+      await service.close();
+    }
+  });
+
+  test("service RPC forwards timings context when advertised and ingests validated spans", async () => {
+    const service = await startFakeRuntimeService({
+      ops: ["hello", "graph.cleanup"],
+      supportsTimings: true,
+      onRequest: () => ({
+        ok: true,
+        value: {
+          ok: true,
+          run: RUN.run,
+          phase: "stopped-data-retained",
+        },
+      }),
+      onTimings: (req) => {
+        const ctx = req.timings as
+          | { readonly trace: string; readonly parent: string }
+          | undefined;
+        if (!ctx) {
+          return [];
+        }
+        return [
+          JSON.stringify({
+            schema: TIMING_SCHEMA,
+            trace: ctx.trace,
+            span: "1111111111111111",
+            parent: ctx.parent,
+            proc: "owner",
+            clock: "host",
+            origin_unix_us: 1_700_000_000_000_000,
+            origin_mono_us: 1000,
+            step: "graph.cleanup.stop",
+            start_us: 10,
+            dur_us: 500,
+            outcome: "ok",
+            attrs: {},
+          }),
+          // Mismatched trace must be ignored.
+          JSON.stringify({
+            schema: TIMING_SCHEMA,
+            trace: "1".repeat(32),
+            span: "2222222222222222",
+            parent: ctx.parent,
+            proc: "owner",
+            clock: "host",
+            origin_unix_us: 1_700_000_000_000_000,
+            origin_mono_us: 1000,
+            step: "graph.cleanup.bridges",
+            start_us: 10,
+            dur_us: 50,
+            outcome: "ok",
+            attrs: {},
+          }),
+        ];
+      },
+    });
+    let published: readonly TimingRecord[] = [];
+    try {
+      await withCommandTimings(
+        undefined,
+        async () => {
+          await invokeNativeRuntime({
+            runtime: { binary: service.binary, home: service.home },
+            cwd: service.home,
+            args: ["graph", "cleanup", "--run-id", RUN.run, "--json"],
+            timeoutMs: 5000,
+          });
+        },
+        (records) => {
+          published = records;
+        }
+      );
+      const cleanupReq = service.seen.find((r) => r.op === "graph.cleanup");
+      expect(cleanupReq?.timings).toBeDefined();
+      const steps = published.map((record) => record.step);
+      expect(steps).toContain("runtime.request");
+      expect(steps).toContain("graph.cleanup.stop");
+      expect(steps).not.toContain("graph.cleanup.bridges");
+    } finally {
+      await service.close();
+    }
+  });
+
+  test("service RPC omits timings context when hello does not advertise timings", async () => {
+    const service = await startFakeRuntimeService({
+      ops: ["hello", "graph.cleanup"],
+      onRequest: () => ({
+        ok: true,
+        value: {
+          ok: true,
+          run: RUN.run,
+          phase: "stopped-data-retained",
+        },
+      }),
+    });
+    try {
+      await withCommandTimings(undefined, async () => {
+        await invokeNativeRuntime({
+          runtime: { binary: service.binary, home: service.home },
+          cwd: service.home,
+          args: ["graph", "cleanup", "--run-id", RUN.run, "--json"],
+          timeoutMs: 5000,
+        });
+      });
+      const cleanupReq = service.seen.find((r) => r.op === "graph.cleanup");
+      expect(cleanupReq?.timings).toBeUndefined();
     } finally {
       await service.close();
     }

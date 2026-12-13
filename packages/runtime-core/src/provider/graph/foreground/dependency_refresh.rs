@@ -123,6 +123,7 @@ pub fn request_checked(
             restore: None,
             refresh_dependencies: Some(selected),
             extend: None,
+            timings: None,
         },
         Duration::from_secs(5),
     )?;

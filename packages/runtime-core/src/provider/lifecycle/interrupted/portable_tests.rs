@@ -356,6 +356,11 @@ fn runtime_up_recovers_next36_creating_home_and_reaches_hack_vmm_create() {
             .state_root
             .join("providers/hack-vmm/bin/hack-vmm");
         fs::create_dir_all(stub_vmm.parent().unwrap()).unwrap();
+        // Reach machine creation with a complete local provider. The VMM stub
+        // records the selected agent without booting a guest.
+        let agent = stub_vmm.with_file_name("hack-vm-agent");
+        fs::write(&agent, b"#!/bin/sh\nexit 70\n").unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
         let script = format!(
             r#"#!/bin/sh
 case "$1" in
@@ -366,7 +371,7 @@ printf '{{"name":"hack-vmm","version":"0.1.0","protocol_version":2}}\n'
 printf '{{"library_path":"%s","required_present":2,"required_total":2,"optional_present":0,"optional_total":0,"all_required_present":true,"symbols":[{{"name":"krun_create_ctx","required":true,"present":true}},{{"name":"krun_start_enter","required":true,"present":true}}]}}\n' "$3"
 ;;
   machine)
-printf '%s\n' "$*" >> '{}'
+printf '%s\n' "$@" >> '{}'
 exit 42
 ;;
   *)
@@ -414,10 +419,16 @@ esac
         "legacy smolvm.db row must be deleted during `runtime up`"
     );
     let logged = fs::read_to_string(&legacy_log).unwrap();
-    assert!(
-        logged.contains("machine create"),
-        "expected stub hack-vmm to receive `machine create`, got: {logged:?}"
-    );
+    let mut args = logged.lines();
+    assert_eq!(args.next(), Some("machine"));
+    assert_eq!(args.next(), Some("create"));
+    let agent = legacy_pool
+        .candidate
+        .state_root
+        .join("providers/hack-vmm/bin/hack-vm-agent");
+    assert_eq!(args.find(|arg| *arg == "--agent"), Some("--agent"));
+    assert_eq!(args.next(), Some(agent.to_str().unwrap()));
+    assert!(!args.any(|arg| arg == "--agent"));
 
     // 2. Real `provider::up` on a non-legacy `hack-vmm` home left in `creating` (no
     //    `smolvm.db`) still refuses with `recovery_required` and never calls `machine create`.

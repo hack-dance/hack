@@ -45,11 +45,12 @@ bash "$release/install-codex-slim.sh"
 # Install a second time: a reinstall must replace the installed files, including
 # the witness that has no owner write permission, and keep bytes and modes.
 bash "$release/install-codex-slim.sh"
-for name in hack-native hack-relay-guest hack-storage-root-witness hack-vmm hack-image-store hack-vm-agent native-storage-tool.json provider-pins.json libkrun.dylib libkrunfw.5.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz; do
+for name in hack-native hack-relay-guest hack-storage-root-witness hack-vmm hack-image-store hack-vm-agent SHA256SUMS native-storage-tool.json provider-pins.json libkrun.dylib libkrunfw.5.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz; do
   cmp "$release/assets/native/$name" "$HACK_INSTALL_ASSETS/native/$name"
   test "$(stat -f %Lp "$HACK_INSTALL_ASSETS/native/$name")" = "$(stat -f %Lp "$release/assets/native/$name")"
 done
-test "$(find "$HACK_INSTALL_ASSETS/native" -mindepth 1 | wc -l | tr -d ' ')" = 13
+test "$(find "$HACK_INSTALL_ASSETS/native" -mindepth 1 | wc -l | tr -d ' ')" = 14
+(cd "$HACK_INSTALL_ASSETS/native" && shasum -a 256 hack-vm-agent | cmp - SHA256SUMS)
 test "$(stat -f %Lp "$HACK_INSTALL_ASSETS/native")" = 700
 # Verify the hardened-runtime signed hack-vmm loads both libkrun and libkrunfw.5.dylib
 # without DYLD_LIBRARY_PATH (which macOS hardened runtime ignores).

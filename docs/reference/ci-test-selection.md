@@ -3,8 +3,8 @@
 > Contributor reference: this page documents Hack's internal pull-request CI selection policy for contributors rather than end-user CLI documentation.
 
 A PR uses a light tier by default: typecheck, lint/privacy, secret scan, docs
-checks when relevant, and selected Linux unit files on four Linux shards. It runs
-no macOS jobs, Docker E2E shards or state-model job. Ready PRs changing CLI
+checks when relevant, and selected Linux unit files on four Linux shards. It normally defers
+macOS, Docker E2E and state models. Ready PRs changing CLI
 source (`src/`, `index.ts`, `packages/cli/`) retain the existing Linux x64
 Config compiler job, including its release build and relocated CLI acceptance.
 This deliberately covers activity recording, HOME writes, output envelopes and
@@ -20,12 +20,19 @@ manifests, lockfiles and Rust toolchains) automatically run the full Linux,
 Docker, state-model and build tiers. They defer macOS to the `next` integration
 run unless labeled `ci:mac` or `ci:full`. This macOS rule applies to every PR
 whose base is not `main`, including missing diffs or unavailable base policy.
-One exception keeps a macOS leg without a label: a ready PR that changes a
+A ready PR that changes a
 non-Markdown file under `packages/hack-vmm/`, `packages/hack-image-store/` or
 `packages/hack-vm-protocol/` runs the guest-protocol job on both Ubuntu and
-macOS (the `guest_macos` output). Only that job widens; the macOS
-unit pool, native compiler hosts and Candidate core stay deferred, and drafts
-stay light. The required `test` fan-in is unchanged.
+macOS (the `guest_macos` output).
+
+Ready PRs and scoped `next` pushes that change `native-authored-*` files in
+`src/backends/`, `src/lib/`, `tests/`, `tests/helpers/` or `tests/fixtures/`
+include all `tests/native-authored-*` files from the macOS test pool.
+An otherwise light PR
+runs them together on `test shard 1/8` and retains the four Linux shards.
+The ordinary Mac tier splits them across its regular shards. Both use the same
+per-file runner and required `test` check. This selection leaves compiler hosts,
+Candidate core, guest-protocol and Docker unchanged. Drafts stay light.
 Ready PRs targeting `main` retain the full tier, including the Intel compiler.
 Linux unit-test preflight still prepares its matching compiler. The last Linux
 shard lists selected macOS
@@ -112,9 +119,9 @@ predecessors and API errors force full, so supersession cannot lose coverage.
 If the base predates the selector, bootstrap selects the full set. The independent
 shell applies PR tiers after either policy path, including old base policies.
 On ready PRs its full guard also enables Linux native hosts, Docker, state
-models and build smoke. macOS requires a main base or ci:mac/ci:full label,
-except the guest-protocol macOS leg for guest crate changes described above;
-draft fan-ins fail and keep heavy tiers disabled.
+models and build smoke. The guest-protocol and native-authored exceptions above
+also apply when a ready PR changes protected files alongside those paths.
+Draft fan-ins fail and keep heavy tiers disabled.
 The `resource_e2e` output enables the dedicated Ubuntu Docker resource
 inventory and desktop CLI contract job on full plans and changes to the
 resource implementation, desktop resource files, or Docker inventory test.
@@ -146,8 +153,9 @@ An empty or unavailable diff does too. Documentation Markdown still runs the
 always-run set. These rules intentionally sacrifice some savings when a graph
 cannot represent a dependency.
 
-Selected files retain their macOS/Linux pools. PRs that defer macOS run only
-selected Linux files; selected macOS paths remain in the plan and deferral summary.
+Selected files retain their macOS/Linux pools. The deferral summary lists
+selected Mac paths left for integration. It excludes the native-authored
+Mac tests when shard 1 already runs them.
 Integration pushes, ready PRs into main and ready PRs labeled ci:mac or ci:full
 admit macOS shards when their selected pool is nonempty. Full discovery and
 independent Git enumeration still agree before filtering. Duplicate/unknown
@@ -233,8 +241,9 @@ inputs. CLI source changes retain Linux x64 compiler acceptance even when
 macOS is deferred. These are job
 input gates, separate from the unit import graph.
 
-Cost: this adds **0 macOS minutes** to an ordinary CLI PR and one Linux x64
-Config compiler job, without adding a second release build. A Linux measurement
+The relocated CLI check adds one Linux x64 Config compiler job and no extra
+Mac job. A change to the native-authored files above can still require the
+focused Mac shard. A Linux measurement
 on the 5002cf87 base with Bun 1.4.4 and Rust 1.97.1 took 59.5 seconds for the
 eight relocated CLI scripts, 0.7 seconds for the CLI build, and 41.9 seconds for
 compiler preparation with cached dependencies (102.1 seconds combined). These

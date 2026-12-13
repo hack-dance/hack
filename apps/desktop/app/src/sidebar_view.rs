@@ -67,6 +67,37 @@ fn tree_dot(status: Status, ui: &Ui) -> Div {
     }
 }
 
+/// A collapsed project includes every copy. Running containers alone cannot
+/// establish readiness, and one warming copy must not mask another's failure.
+fn project_summary<'a>(
+    base: &'a ProjectState,
+    branches: impl Iterator<Item = &'a ProjectState>,
+    running: usize,
+) -> (Status, Option<String>) {
+    let mut warming = false;
+    let mut degraded = false;
+    for state in std::iter::once(base).chain(branches) {
+        match state {
+            ProjectState::FailedStart { .. } => return (Status::Failed, Some("failed".into())),
+            ProjectState::NeedsAttention { .. } => {
+                return (Status::Failed, Some("needs attention".into()));
+            }
+            ProjectState::Degraded { .. } => degraded = true,
+            ProjectState::Warming => warming = true,
+            _ => {}
+        }
+    }
+    if degraded {
+        (Status::Degraded, Some("degraded".into()))
+    } else if warming {
+        (Status::Busy, Some("warming…".into()))
+    } else if running > 0 {
+        (Status::Running, Some(format!("{running} running")))
+    } else {
+        (Status::of(base), None)
+    }
+}
+
 fn sidebar_row(ui: &Ui) -> Div {
     div()
         .h(size::ROW)
@@ -200,12 +231,11 @@ impl HackApp {
             let opened = self.sidebar_open.project_open(&row.name);
             let project = row.name.clone();
             let toggled = row.name.clone();
-            let active = row.running_services;
-            let status = if active > 0 {
-                Status::Running
-            } else {
-                Status::of(&row.state)
-            };
+            let (status, summary) = project_summary(
+                &row.state,
+                row.branches.iter().map(|branch| &branch.state),
+                row.running_services,
+            );
             tree = tree.child(
                 sidebar_row(ui)
                     .id(format!("project-{project}"))
@@ -225,12 +255,12 @@ impl HackApp {
                     .when(row.always_on, |row| {
                         row.child(icon(Glyph::Pin, size::ICON, p.text_muted))
                     })
-                    .children((active > 0).then(|| {
+                    .children(summary.map(|label| {
                         div()
                             .flex_none()
                             .type_step(text::SMALL_STRONG)
                             .text_color(p.text_muted)
-                            .child(format!("{active} running"))
+                            .child(label)
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // A row click selects and opens; the caret only toggles.
@@ -767,6 +797,46 @@ fn service_url(service: &ServiceView) -> Option<String> {
 }
 
 /// HACK-2848: a caret toggles its row; only a row click selects.
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn collapsed_projects_show_pending_health_even_when_all_containers_run() {
+        let warming = ProjectState::Warming;
+        let stopped = ProjectState::Stopped;
+        let busy = (Status::Busy, Some("warming…".into()));
+        assert_eq!(project_summary(&warming, [].into_iter(), 3), busy);
+        assert_eq!(project_summary(&stopped, [&warming].into_iter(), 0), busy);
+        let unhealthy = ProjectState::Degraded {
+            down: vec!["db".into()],
+        };
+        assert_eq!(
+            project_summary(&warming, [&unhealthy].into_iter(), 3).0,
+            Status::Degraded
+        );
+        let failed = ProjectState::FailedStart {
+            services: vec!["api".into()],
+        };
+        assert_eq!(
+            project_summary(&failed, [&warming].into_iter(), 1).0,
+            Status::Failed
+        );
+        let ready = ProjectState::Running {
+            uptime: None,
+            exited_ok: vec![],
+        };
+        assert_eq!(
+            project_summary(&stopped, [&ready].into_iter(), 3),
+            (Status::Running, Some("3 running".into()))
+        );
+        assert_eq!(
+            project_summary(&stopped, [].into_iter(), 0),
+            (Status::Stopped, None)
+        );
+    }
+}
+
 #[cfg(all(test, feature = "screenshots"))]
 mod caret_tests {
     use std::sync::Arc;

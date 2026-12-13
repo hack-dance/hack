@@ -43,6 +43,10 @@
 //! expect-usage <text> [<seconds>] wait for a line of the Services tab's
 //!                                 usage: "<service> <cpu> <memory>",
 //!                                 "emulated <service>" or the header total
+//! expect-no-usage <text> [<seconds>]
+//!                                 assert no line of the Services tab's usage
+//!                                 contains <text> (immediately, or for
+//!                                 <seconds>)
 //! upgrade                         open the Upgrade pane (runs the check and
 //!                                 lists the snapshots)
 //! expect-upgrade <text> [<seconds>]
@@ -163,6 +167,10 @@ pub enum Step {
     Wait(Duration),
     Tab(usize),
     ExpectUsage {
+        text: String,
+        within: Duration,
+    },
+    ExpectNoUsage {
         text: String,
         within: Duration,
     },
@@ -317,15 +325,20 @@ pub fn parse(text: &str, base: &Path) -> Result<Vec<Step>, String> {
             ("upgrade-restore", []) => Step::UpgradeRestore,
             (
                 "expect" | "expect-notice" | "expect-cli" | "expect-hackd" | "expect-upgrade"
-                | "expect-usage" | "expect-setup",
+                | "expect-usage" | "expect-no-usage" | "expect-setup",
                 _,
             ) if !rest.is_empty() => {
+                let default_within = if word == "expect-no-usage" {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(10)
+                };
                 let (text, within) = match rest.rsplit_once(char::is_whitespace) {
                     Some((t, secs)) if secs.parse::<u64>().is_ok() => (
                         t.trim(),
                         Duration::from_secs(secs.parse().unwrap_or_default()),
                     ),
-                    _ => (rest, Duration::from_secs(10)),
+                    _ => (rest, default_within),
                 };
                 let text = unescape(text);
                 match word {
@@ -334,6 +347,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Vec<Step>, String> {
                     "expect-hackd" => Step::ExpectHackd { text, within },
                     "expect-upgrade" => Step::ExpectUpgrade { text, within },
                     "expect-usage" => Step::ExpectUsage { text, within },
+                    "expect-no-usage" => Step::ExpectNoUsage { text, within },
                     "expect-setup" => Step::ExpectSetup { text, within },
                     _ => Step::ExpectNotice { text, within },
                 }
@@ -708,6 +722,22 @@ async fn run_step(handle: &Win, step: &Step, cx: &mut AsyncApp) -> Result<String
                     .unwrap_or_default();
                 format!("Services tab did not show {text:?} within {within:?} (shows: {now:?})")
             })?;
+            Ok(String::new())
+        }
+        Step::ExpectNoUsage { text, within } => {
+            let found = poll(handle, cx, *within, |app, _, _| {
+                let lines = app.usage_lines();
+                lines
+                    .iter()
+                    .any(|l| l.contains(text.as_str()))
+                    .then_some(lines)
+            })
+            .await;
+            if let Some(now) = found {
+                return Err(format!(
+                    "Services tab unexpectedly showed {text:?} (shows: {now:?})"
+                ));
+            }
             Ok(String::new())
         }
         Step::Upgrade => {
@@ -1311,5 +1341,27 @@ mod tests {
     fn an_unknown_step_names_its_line() {
         let err = parse("logs\nfly away\n", Path::new(".")).expect_err("refused");
         assert!(err.starts_with("line 2:"), "{err}");
+    }
+
+    #[test]
+    fn expect_no_usage_parses_with_and_without_duration() {
+        let steps = parse(
+            "expect-no-usage CPU\nexpect-no-usage emulated api 2\n",
+            Path::new("."),
+        )
+        .expect("parse");
+        assert_eq!(
+            steps,
+            vec![
+                Step::ExpectNoUsage {
+                    text: "CPU".into(),
+                    within: Duration::ZERO,
+                },
+                Step::ExpectNoUsage {
+                    text: "emulated api".into(),
+                    within: Duration::from_secs(2),
+                },
+            ]
+        );
     }
 }

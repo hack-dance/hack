@@ -184,6 +184,7 @@ pub(in crate::provider) fn observe(
                     stdout_base64: base64::engine::general_purpose::STANDARD.encode(stdout),
                     stderr_base64: base64::engine::general_purpose::STANDARD.encode(stderr),
                     truncated,
+                    post_verified: false,
                 });
             }
         }

@@ -37,6 +37,14 @@ pub(super) struct WireRequest {
     pub refresh_dependencies: Option<DependencyRefreshRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extend: Option<super::service_start::ExtendRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<TimingsRequest>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TimingsRequest {
+    pub trace: String,
+    pub parent: String,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -795,6 +803,42 @@ impl Pin {
     fn matches_pin(&self, recorded: (u64, u64), observed: (u64, u64)) -> bool {
         self.device_rebind
             .map_or(recorded == observed, |v| v.matches(recorded, observed))
+    }
+    /// True only when the live pinned owner is proven to be running this exact
+    /// executable binary (started strictly after the executable's inode ctime).
+    /// Prevents sending additive `WireRequest` fields to an older owner across
+    /// an upgrade where `WireRequest` uses `deny_unknown_fields`.
+    #[cfg(target_os = "macos")]
+    pub(super) fn same_current_executable(&self) -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let (Ok(exe_meta), Ok(owner_meta)) = (
+            fs::metadata(&exe),
+            fs::metadata(&self.record.process.executable),
+        ) else {
+            return false;
+        };
+        if id(&exe_meta) != id(&owner_meta) {
+            return false;
+        }
+        let (Ok(sec), Ok(nsec)) = (
+            u64::try_from(exe_meta.ctime()),
+            u64::try_from(exe_meta.ctime_nsec()),
+        ) else {
+            return false;
+        };
+        let Some(ctime_micros) = sec
+            .checked_mul(1_000_000)
+            .and_then(|us| us.checked_add(nsec / 1_000))
+        else {
+            return false;
+        };
+        self.record.process.start_micros > ctime_micros
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn same_current_executable(&self) -> bool {
+        false
     }
     pub(in crate::provider::graph) fn legacy_summary(
         candidate: &Candidate,

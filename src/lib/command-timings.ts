@@ -172,6 +172,42 @@ class CommandTimings {
     }
   }
 
+  beginServiceRequest():
+    | {
+        readonly trace: string;
+        readonly parent: string;
+        readonly receive: (lines: readonly unknown[]) => void;
+        readonly finish: (outcome: Outcome) => void;
+      }
+    | undefined {
+    if (this.snapshot || this.cliSpans.size > MAX_CHILD_RECORDS) {
+      return undefined;
+    }
+    const start = this.now();
+    const span = id();
+    this.cliSpans.add(span);
+    let finished = false;
+    return {
+      trace: this.trace,
+      parent: span,
+      receive: (lines) => {
+        for (const entry of lines) {
+          if (typeof entry === "string") {
+            const normalized = entry.endsWith("\n") ? entry : `${entry}\n`;
+            this.receive(normalized);
+          }
+        }
+      },
+      finish: (outcome) => {
+        if (finished) {
+          return;
+        }
+        finished = true;
+        this.add(this.record(span, "runtime.request", start, outcome));
+      },
+    };
+  }
+
   beginPhase(step: UpTimingStep) {
     if (this.snapshot) {
       return;
@@ -477,6 +513,10 @@ export async function timedPhase<T>(
   const result = await action();
   end?.();
   return result;
+}
+
+export function beginServiceTimingRequest() {
+  return context.getStore()?.beginServiceRequest();
 }
 
 export function completeUpTimings() {

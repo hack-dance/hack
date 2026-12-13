@@ -81,6 +81,10 @@ fn datagram_limit(fd: i32) -> Option<usize> {
     }
 }
 
+pub(crate) fn host_time() -> Arc<dyn TimeSource> {
+    Arc::new(HostTime)
+}
+
 struct HostTime;
 impl TimeSource for HostTime {
     fn sample(&self) -> Option<(u64, u64)> {

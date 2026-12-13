@@ -489,21 +489,28 @@ pub fn run(
 }
 
 /// Extend a graph using existing services only as dependency witnesses.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(test)]
 pub(crate) fn run_seeded(
     graph: &Graph,
     driver: &mut impl Driver,
     timeout: Duration,
     existing: &BTreeSet<String>,
 ) -> Result<(), CandidateError> {
-    run_with_clock_seeded(
-        graph,
-        driver,
-        timeout,
-        std::thread::sleep,
-        Instant::now,
-        existing,
-    )
+    run_seeded_with_wait(graph, driver, timeout, std::thread::sleep, existing)
+}
+
+/// [`run_seeded`] with the wait between passes supplied by the caller so targeted
+/// starts and in-place restarts wake immediately on engine change events instead of
+/// sleeping out fixed polling ticks.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn run_seeded_with_wait(
+    graph: &Graph,
+    driver: &mut impl Driver,
+    timeout: Duration,
+    wait: impl FnMut(Duration),
+    existing: &BTreeSet<String>,
+) -> Result<(), CandidateError> {
+    run_with_clock_seeded(graph, driver, timeout, wait, Instant::now, existing)
 }
 
 /// [`run`] with the wait between passes supplied by the caller: it is called with
@@ -973,6 +980,87 @@ mod tests {
         .unwrap();
         assert_eq!(fake.starts, ["cache", "redis"]);
         assert!(fake.events.iter().all(|event| !event.contains("web")));
+    }
+
+    #[test]
+    fn run_seeded_with_wait_uses_caller_wait_for_targeted_progress() {
+        let graph = Graph {
+            services: BTreeMap::from([
+                (
+                    "db".into(),
+                    Service {
+                        ready: Condition::Healthy,
+                        dependencies: BTreeMap::new(),
+                    },
+                ),
+                (
+                    "api".into(),
+                    Service {
+                        ready: Condition::Healthy,
+                        dependencies: BTreeMap::from([("db".into(), Condition::Healthy)]),
+                    },
+                ),
+                (
+                    "web".into(),
+                    Service {
+                        ready: Condition::Started,
+                        dependencies: BTreeMap::from([("api".into(), Condition::Healthy)]),
+                    },
+                ),
+            ]),
+        };
+        struct Stepping {
+            starts: Vec<String>,
+            api_polls: usize,
+        }
+        impl Driver for Stepping {
+            fn record(&mut self, _event: Event<'_>) -> Result<(), CandidateError> {
+                Ok(())
+            }
+            fn start(&mut self, service: &str) -> Result<(), CandidateError> {
+                self.starts.push(service.into());
+                Ok(())
+            }
+            fn observe(&mut self, service: &str) -> Result<Observation, CandidateError> {
+                match service {
+                    "db" => Ok(Observation::Running {
+                        health: Health::Healthy,
+                    }),
+                    "api" => {
+                        self.api_polls += 1;
+                        Ok(Observation::Running {
+                            health: if self.api_polls >= 2 {
+                                Health::Healthy
+                            } else {
+                                Health::Starting
+                            },
+                        })
+                    }
+                    "web" => Ok(Observation::Running {
+                        health: Health::None,
+                    }),
+                    other => panic!("unexpected service {other}"),
+                }
+            }
+        }
+        let mut driver = Stepping {
+            starts: Vec::new(),
+            api_polls: 0,
+        };
+        let mut waits = Vec::new();
+        run_seeded_with_wait(
+            &graph,
+            &mut driver,
+            Duration::from_secs(5),
+            |interval| waits.push(interval),
+            &BTreeSet::from(["db".into()]),
+        )
+        .unwrap();
+        assert_eq!(driver.starts, ["api", "web"]);
+        assert!(
+            !waits.is_empty(),
+            "run_seeded_with_wait must delegate inter-pass waits to the event-driven wait hook"
+        );
     }
     struct CancelledDriver<'a> {
         inner: Fake,

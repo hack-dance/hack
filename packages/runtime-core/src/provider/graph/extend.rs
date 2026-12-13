@@ -212,18 +212,67 @@ fn select_resources(prepared: &mut config::Prepared, existing: &BTreeSet<String>
         });
 }
 
+/// Ordinary appends stage new input and share one deadline. An in-place
+/// restart compares input under its original lifetime, then stops and resumes
+/// the existing services with a separate operation budget.
+#[cfg(target_os = "macos")]
+pub(super) struct RequestBudget {
+    pub operation: Instant,
+    delivery: Instant,
+    restart: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl RequestBudget {
+    pub(super) fn new(
+        now: Instant,
+        timeout: Duration,
+        restart: bool,
+        forwarded: Option<Instant>,
+    ) -> Self {
+        let start = now + timeout;
+        if restart {
+            let operation = start + super::restart_in_place::STOP_ALLOWANCE;
+            // No delivery to time out when there was no envelope. The
+            // compiler still expects a bounded deadline even for empty input.
+            let delivery = forwarded.unwrap_or(now + super::super::environment::MAX_LIFETIME);
+            Self {
+                operation,
+                delivery: delivery.min(operation),
+                restart,
+            }
+        } else {
+            let deadline = forwarded.map_or(start, |limit| limit.min(start));
+            Self {
+                operation: deadline,
+                delivery: deadline,
+                restart,
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) struct Selection<'a> {
     pub options: NormalizedRunOptions<'a>,
     pub generation: &'a str,
     pub combined: Option<super::foreground::CombinedExtensionInput>,
     pub managed: ManagedInput<'a>,
-    pub deadline: Instant,
+    pub budget: RequestBudget,
 }
 
 /// The foreground loop serializes this request with down, jobs and dependency
 /// refresh. The Engine lease covers ownership checks, intent and guest effects.
 /// Every effect then has the same cleanup authority as a cold graph start.
+#[cfg(target_os = "macos")]
+struct CombinedCommit {
+    combined: Input,
+    reviewed: project::PlanReport,
+    review: CombinedReview,
+    covers_owned: bool,
+    identity: NormalizedInputIdentity,
+}
+
 #[cfg(target_os = "macos")]
 pub(super) struct Started {
     pub receipt: Receipt,
@@ -233,22 +282,65 @@ pub(super) struct Started {
     pub combined_review: CombinedReview,
 }
 
+/// A targeted start, or with `restart` an in-place restart. An in-place
+/// restart's error before its first durable write is reported as
+/// [`super::restart_in_place::REFUSED`] (a cancel keeps its own code); later
+/// errors keep their codes and never permit a fallback.
 #[cfg(target_os = "macos")]
 pub(super) fn run(
     candidate: &Candidate,
     selected: Selection<'_>,
     startup: &mut HostRelayRuntime,
 ) -> Result<Started, CandidateError> {
+    let restart = selected.budget.restart;
+    let mut effects = false;
+    let result = run_selected(candidate, selected, startup, &mut effects);
+    match result {
+        Err(error) if restart && !effects && error.code != "graph_cancelled" => {
+            Err(super::restart_in_place::refused())
+        }
+        result => {
+            if result.is_ok() && !restart && effects {
+                // Services started by an append received input the recorded
+                // digest does not describe; in-place restart is refused from now on.
+                startup.managed_digest = None;
+            }
+            result
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_selected(
+    candidate: &Candidate,
+    selected: Selection<'_>,
+    startup: &mut HostRelayRuntime,
+    effects: &mut bool,
+) -> Result<Started, CandidateError> {
     let Selection {
         options,
         generation,
         combined: full_identity,
         managed,
-        deadline,
+        budget:
+            RequestBudget {
+                operation: deadline,
+                delivery,
+                restart,
+            },
     } = selected;
-    check_environment_deadline(deadline)?;
+    if restart
+        && (full_identity.is_some()
+            || !startup
+                .managed_digest
+                .as_ref()
+                .is_some_and(|digest| digest.matches(managed)))
+    {
+        return Err(super::restart_in_place::refused());
+    }
+    check_environment_deadline(delivery)?;
     let compiled = compile_normalized_inputs(candidate, &options, managed.values)?;
-    let mut environments = pending_environments(&compiled, managed.files, deadline)?;
+    let mut environments = pending_environments(&compiled, managed.files, delivery)?;
     let inputs = compiled.executable;
     let next_input = Input::read(options.compose, &inputs.review.plan)?;
     if inputs
@@ -265,7 +357,15 @@ pub(super) fn run(
             "Targeted start timeout is outside the bounded profile.",
         ));
     }
-    let deadline = deadline.min(Instant::now() + options.run.timeout);
+    let deadline = deadline.min(
+        Instant::now()
+            + options.run.timeout
+            + if restart {
+                super::restart_in_place::STOP_ALLOWANCE
+            } else {
+                Duration::ZERO
+            },
+    );
     let engine = Engine::connect_for_start(
         candidate,
         super::super::engine::ConnectionMode::Allocation,
@@ -288,17 +388,53 @@ pub(super) fn run(
             "The current graph is changed or incomplete. Inspect it before retrying, or stop it with hack down.",
         ));
     }
+    if restart {
+        let same_plan =
+            super::restart_in_place::admitted_plan(&receipt) == options.run.expected_plan;
+        // Shared project edits can change the inventory in the plan ID while
+        // leaving the execution contract unchanged. Only replay below may
+        // prove that equivalence, never equality of the mount path alone.
+        if receipt.readiness != *options.run.readiness
+            || receipt.normalized_input.as_ref().is_none_or(|input| {
+                !input.matches_plan(&inputs.review.plan)
+                    || input.original_compose_sha256 != options.compose.expected_compose_sha256
+            })
+            || (!same_plan && !options.run.shared_source)
+        {
+            return Err(super::restart_in_place::refused());
+        }
+    }
     startup.check_cancelled()?;
-    startup.verify(&engine, &mut receipt, &root)?;
+    if restart {
+        // Read-only: an in-place restart writes nothing before its journal.
+        startup.check_readonly(&engine, &receipt, &root)?;
+    } else {
+        startup.verify(&engine, &mut receipt, &root)?;
+    }
     let before = receipt.clone();
-    let source = source::prepare_mode(
-        candidate,
-        &engine,
-        &inputs.review.plan,
-        options.run.source_revision,
-        false,
-        options.run.shared_source,
-    )?;
+    let source = if restart {
+        // Reuse the restore proof under the engine lease. It binds the share,
+        // mount roots, ignore policy, execution and pinned cache inputs to the
+        // old receipt without changing the publication or rebinding a device.
+        source::prepare_replay(
+            &engine,
+            &inputs,
+            &receipt,
+            options.run.source_revision,
+            false,
+            options.run.shared_source,
+            options.run.non_secret_values,
+        )?
+    } else {
+        source::prepare_mode(
+            candidate,
+            &engine,
+            &inputs.review.plan,
+            options.run.source_revision,
+            false,
+            options.run.shared_source,
+        )?
+    };
     if let (Some(existing), Some(source)) = (&receipt.source, &source)
         && *existing != source.binding
         && !(existing.shared.is_some()
@@ -326,28 +462,81 @@ pub(super) fn run(
     let mut owned = BTreeSet::new();
     let mut existing = BTreeSet::new();
     let mut resuming = BTreeSet::new();
-    for name in prepared.configs.keys() {
-        let Some(resource) = receipt.resources.get(&format!("container:{name}")) else {
-            continue;
-        };
-        owned.insert(name.clone());
-        let value = inspect_resource(&engine, &receipt, resource)?.ok_or_else(|| {
-            refused("An already owned service is missing. Use hack down to reconcile the run.")
-        })?;
-        let state = observation(&value)?;
-        if value["State"]["Running"] == true
-            || receipt.readiness[name] == Condition::Completed
-                && state == (Observation::Exited { code: 0 })
-        {
-            existing.insert(name.clone());
-        } else if matches!(state, Observation::Exited { .. }) {
-            restart_policy::verify_admitted(resource, &value)?;
-            resuming.insert(name.clone());
-        } else {
-            return Err(refused(
-                "An owned service is changing state. Retry after hack ps reports it running or stopped.",
-            ));
+    let owned_containers: Vec<(&str, &Resource)> = prepared
+        .configs
+        .keys()
+        .filter_map(|name| {
+            receipt
+                .resources
+                .get(&format!("container:{name}"))
+                .map(|resource| (name.as_str(), resource))
+        })
+        .collect();
+    let parallel_inspect = !engine.is_thread_local_fixture();
+    for chunk in owned_containers.chunks(execution::MAX_WAVE_CONCURRENCY) {
+        let inspected: Vec<Result<Option<Value>, CandidateError>> =
+            if !parallel_inspect || chunk.len() <= 1 {
+                chunk
+                    .iter()
+                    .map(|&(_, resource)| inspect_resource(&engine, &receipt, resource))
+                    .collect()
+            } else {
+                run_scoped_batch(
+                    "extend_inspect_containers",
+                    chunk,
+                    |err| {
+                        Err(error(
+                            "graph_extend",
+                            format!("Extension container inspect worker spawn failed: {err}"),
+                        ))
+                    },
+                    || {
+                        Err(refused(
+                            "Extension container inspect worker terminated unexpectedly.",
+                        ))
+                    },
+                    |&(_, resource)| inspect_resource(&engine, &receipt, resource),
+                )
+            };
+        for (&(name, resource), outcome) in chunk.iter().zip(inspected) {
+            owned.insert(name.to_owned());
+            let value = outcome?.ok_or_else(|| {
+                refused("An already owned service is missing. Use hack down to reconcile the run.")
+            })?;
+            if restart {
+                if !super::restart_in_place::container_restartable(resource, &value)? {
+                    return Err(super::restart_in_place::refused());
+                }
+                restart_policy::verify_admitted(resource, &value)?;
+                resuming.insert(name.to_owned());
+                continue;
+            }
+            let state = observation(&value)?;
+            if value["State"]["Running"] == true
+                || receipt.readiness[name] == Condition::Completed
+                    && state == (Observation::Exited { code: 0 })
+            {
+                existing.insert(name.to_owned());
+            } else if matches!(state, Observation::Exited { .. }) {
+                restart_policy::verify_admitted(resource, &value)?;
+                resuming.insert(name.to_owned());
+            } else {
+                return Err(refused(
+                    "An owned service is changing state. Retry after hack ps reports it running or stopped.",
+                ));
+            }
         }
+    }
+    // An in-place restart covers exactly the owned services, all of them.
+    if restart
+        && (prepared.configs.len() != owned.len()
+            || !receipt
+                .resources
+                .values()
+                .filter(|resource| resource.kind == Kind::Container)
+                .all(|resource| owned.contains(&resource.key)))
+    {
+        return Err(super::restart_in_place::refused());
     }
     let previous_input = startup.extension_input.as_ref();
     let authored = previous_input
@@ -383,30 +572,43 @@ pub(super) fn run(
             })
         })
     });
-    let combined = if let Some(previous) = previous_input {
-        previous.combine(next_input, &prepared.configs)?
+    // An in-place restart adds nothing: the receipt keeps its admitted input
+    // identity and the owner its recorded input, so no combined review runs.
+    let combined_commit = if restart {
+        None
     } else {
-        next_input
-    };
-    let combined_services = receipt
-        .readiness
-        .keys()
-        .chain(prepared.configs.keys())
-        .map(String::as_str)
-        .collect();
-    let (reviewed, review) = review_combined(
-        candidate,
-        options.compose,
-        &combined.document,
-        full_identity.as_ref().and_then(|full| full.review()),
-        &combined_services,
-    )?;
-    let combined_review = committed_review(offered, full_identity.is_some(), review);
-    let combined_covers_owned = reviews_services(&reviewed.plan, &combined_services);
-    let combined_identity = NormalizedInputIdentity {
-        namespace: receipt.namespace.clone(),
-        original_compose_sha256: options.compose.expected_compose_sha256.to_owned(),
-        normalized_compose_sha256: reviewed.plan.compose_sha256.clone(),
+        let combined = if let Some(previous) = previous_input {
+            previous.combine(next_input, &prepared.configs)?
+        } else {
+            next_input
+        };
+        let combined_services = receipt
+            .readiness
+            .keys()
+            .chain(prepared.configs.keys())
+            .map(String::as_str)
+            .collect();
+        let (reviewed, review) = review_combined(
+            candidate,
+            options.compose,
+            &combined.document,
+            full_identity.as_ref().and_then(|full| full.review()),
+            &combined_services,
+        )?;
+        let combined_review = committed_review(offered, full_identity.is_some(), review);
+        let combined_covers_owned = reviews_services(&reviewed.plan, &combined_services);
+        let combined_identity = NormalizedInputIdentity {
+            namespace: receipt.namespace.clone(),
+            original_compose_sha256: options.compose.expected_compose_sha256.to_owned(),
+            normalized_compose_sha256: reviewed.plan.compose_sha256.clone(),
+        };
+        Some(CombinedCommit {
+            combined,
+            reviewed,
+            review: combined_review,
+            covers_owned: combined_covers_owned,
+            identity: combined_identity,
+        })
     };
     let bridge_count = prepared
         .resources
@@ -417,17 +619,19 @@ pub(super) fn run(
     environments.retain(|service, _| !owned.contains(service));
     let mut new_storage = Vec::new();
     let mut existing_volumes = Vec::new();
+    let mut shared_checks = Vec::new();
+    let mut new_resources = Vec::new();
     for (key, resource) in prepared.resources {
         if let Some(owned) = receipt.resources.get(&key) {
             if owned.name != resource.name
                 || owned.outbound != resource.outbound
                 || owned.cache != resource.cache
-                || inspect_resource(&engine, &receipt, owned)?.is_none()
             {
                 return Err(refused(
                     "A shared network or volume differs from its current ownership.",
                 ));
             }
+            shared_checks.push(key.clone());
             if owned.kind == Kind::Volume {
                 existing_volumes.push(key);
             }
@@ -435,8 +639,44 @@ pub(super) fn run(
             if resource.kind != Kind::Container {
                 new_storage.push(key.clone());
             }
-            receipt.resources.insert(key, resource);
+            new_resources.push((key, resource));
         }
+    }
+    for chunk in shared_checks.chunks(execution::MAX_WAVE_CONCURRENCY) {
+        let inspected: Vec<Result<Option<Value>, CandidateError>> =
+            if !parallel_inspect || chunk.len() <= 1 {
+                chunk
+                    .iter()
+                    .map(|key| inspect_resource(&engine, &receipt, &receipt.resources[key]))
+                    .collect()
+            } else {
+                run_scoped_batch(
+                    "extend_inspect_shared",
+                    chunk,
+                    |err| {
+                        Err(error(
+                            "graph_extend",
+                            format!("Extension shared resource inspect worker spawn failed: {err}"),
+                        ))
+                    },
+                    || {
+                        Err(refused(
+                            "Extension shared resource inspect worker terminated unexpectedly.",
+                        ))
+                    },
+                    |key| inspect_resource(&engine, &receipt, &receipt.resources[key]),
+                )
+            };
+        for outcome in inspected {
+            if outcome?.is_none() {
+                return Err(refused(
+                    "A shared network or volume differs from its current ownership.",
+                ));
+            }
+        }
+    }
+    for (key, resource) in new_resources {
+        receipt.resources.insert(key, resource);
     }
     for name in prepared.configs.keys() {
         receipt
@@ -491,12 +731,15 @@ pub(super) fn run(
     }
     // Keep the approved share and cache publication. Its execution contract
     // must describe the combined review, even when only the old services bind source.
-    let combined_contract = receipt
-        .source
-        .as_ref()
-        .filter(|binding| binding.shared.is_some() && combined_covers_owned)
-        .map(|_| source::review_shared_contract(&reviewed.plan))
-        .transpose()?;
+    let combined_contract = match &combined_commit {
+        Some(commit) => receipt
+            .source
+            .as_ref()
+            .filter(|binding| binding.shared.is_some() && commit.covers_owned)
+            .map(|_| source::review_shared_contract(&commit.reviewed.plan))
+            .transpose()?,
+        None => None,
+    };
     startup.check_cancelled()?;
     receipt.extending = prepared
         .configs
@@ -524,6 +767,9 @@ pub(super) fn run(
     };
     // A single journal commit enrolls every new name before the first create.
     // Keep the active phase and all old entries until the extension commits.
+    // From here on an in-place restart is never refused: its caller must not
+    // fall back, and a failure rolls back as a failed targeted start does.
+    *effects = true;
     session.save()?;
     let result = (|| {
         for key in existing_volumes {
@@ -537,12 +783,24 @@ pub(super) fn run(
             )?;
         }
         session.check_cancelled()?;
-        session.receipt.probes.extend(probes::fresh(
-            &session.engine,
-            &session.configs,
-            prepared.probes,
-        )?);
-        session.save()?;
+        let fresh_probes = probes::fresh(&session.engine, &session.configs, prepared.probes)?;
+        if !fresh_probes.is_empty() {
+            session.receipt.probes.extend(fresh_probes);
+            session.save()?;
+        }
+        if restart {
+            // Retaining stop of every owned container under the journal: no
+            // removal, so IDs, mounts, volumes and staged private input stay.
+            // The resume below starts the same containers in graph order.
+            session.check_cancelled()?;
+            shutdown::stop_selected(&session.engine, &session.receipt, false)?;
+        }
+        // The resume has the whole start timeout from the end of the stop.
+        let start_deadline = if restart {
+            deadline.min(Instant::now() + options.run.timeout)
+        } else {
+            deadline
+        };
         if !resuming.is_empty() {
             session.check_cancelled()?;
             bridges::release_extension(candidate, &session.engine, &session.receipt, &resuming)?;
@@ -568,7 +826,7 @@ pub(super) fn run(
         execution::run_seeded_with_wait(
             &prepared.graph,
             &mut session,
-            deadline.saturating_duration_since(Instant::now()),
+            start_deadline.saturating_duration_since(Instant::now()),
             |interval| changes.wait(interval),
             &existing,
         )?;
@@ -588,8 +846,10 @@ pub(super) fn run(
             .ok_or_else(|| refused("Targeted start requires the owner's publication set."))?;
         publications.verify_extension(candidate, &receipt)?;
         startup.check_cancelled()?;
-        receipt.normalized_input = Some(combined_identity);
-        receipt.input_plan_id = Some(reviewed.plan_id);
+        if let Some(commit) = &combined_commit {
+            receipt.normalized_input = Some(commit.identity.clone());
+            receipt.input_plan_id = Some(commit.reviewed.plan_id.clone());
+        }
         if let Some(contract) = combined_contract {
             let source = receipt
                 .source
@@ -603,8 +863,14 @@ pub(super) fn run(
     });
     match committed {
         Ok(templates) => {
-            startup.remember_extensions(templates);
-            startup.extension_input = Some(combined);
+            let combined_review = match combined_commit {
+                Some(commit) => {
+                    startup.remember_extensions(templates);
+                    startup.extension_input = Some(commit.combined);
+                    commit.review
+                }
+                None => CombinedReview::Cli,
+            };
             Ok(Started {
                 receipt,
                 services,
@@ -626,6 +892,11 @@ pub(super) fn run(
                 // An interrupt may arrive while a failed append is rolling
                 // back. A settled rollback can still confirm cancellation.
                 startup.check_cancelled()?;
+                // An in-place restart reports a settled rollback explicitly:
+                // only this code tells the caller its services are stopped.
+                if restart && error.code != "graph_cancelled" {
+                    return Err(super::restart_in_place::rolled_back());
+                }
                 Err(error)
             } else {
                 Err(super::error(
@@ -733,6 +1004,27 @@ fn rollback(
 mod tests {
     use super::*;
     use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn restart_in_place_keeps_input_expiry_separate_from_stop_and_start() {
+        let now = Instant::now();
+        let input = now + Duration::from_secs(17);
+        for seconds in [60, 255, 256, 300, 600] {
+            let timeout = Duration::from_secs(seconds);
+            let budget = RequestBudget::new(now, timeout, true, None);
+            assert_eq!(
+                budget.operation,
+                now + timeout + super::super::restart_in_place::STOP_ALLOWANCE
+            );
+            check_environment_deadline(budget.delivery).unwrap();
+            let received = RequestBudget::new(now, timeout, true, Some(input));
+            assert_eq!(received.operation, budget.operation);
+            assert_eq!(received.delivery, input);
+            let append = RequestBudget::new(now, timeout, false, Some(input));
+            assert_eq!((append.operation, append.delivery), (input, input));
+        }
+    }
 
     #[test]
     fn tags_in_authored_input_skip_optional_change_digests() {

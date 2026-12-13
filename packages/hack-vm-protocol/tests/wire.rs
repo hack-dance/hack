@@ -512,6 +512,7 @@ fn v2_capabilities_version_negotiation_and_bounds() {
 #[test]
 fn v2_control_plane_roundtrip_and_required_capabilities() {
     assert_eq!(CAP_CONTAINER, 1 << 6);
+    assert_eq!(CAP_CONTAINER_PERSIST, 1 << 7);
     assert_eq!(
         ALL_CAPABILITIES,
         CAP_BOOTSTRAP
@@ -521,6 +522,7 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
             | CAP_POWER
             | CAP_FS_NOTIFY
             | CAP_CONTAINER
+            | CAP_CONTAINER_PERSIST
     );
 
     let requests = [
@@ -1344,6 +1346,15 @@ fn persistent_containers_and_tcp_forward_wire_roundtrip_and_refusals() {
             34u8,
             "TcpForwardStop",
         ),
+        (
+            Request::ContainerStopKeepState {
+                id: "web-01".into(),
+                grace_ms: 5_000,
+            },
+            CAP_CONTAINER | CAP_CONTAINER_PERSIST,
+            35u8,
+            "ContainerStopKeepState",
+        ),
     ];
 
     for (req, expected_cap, expected_opcode, expected_debug) in requests {
@@ -1489,6 +1500,23 @@ fn persistent_containers_and_tcp_forward_wire_roundtrip_and_refusals() {
     let len = stop_wire.len();
     stop_wire[len - 4..].copy_from_slice(&60_001u32.to_be_bytes());
     assert_eq!(read_frame::<Request>(&stop_wire[..]), Err(Error::Invalid));
+
+    // ContainerStopKeepState grace_ms must also be 0..=60_000 on encode and decode.
+    check(Request::ContainerStopKeepState {
+        id: "web".into(),
+        grace_ms: 0,
+    });
+    check(Request::ContainerStopKeepState {
+        id: "web".into(),
+        grace_ms: 60_000,
+    });
+    refuses_req(
+        &Request::ContainerStopKeepState {
+            id: "web".into(),
+            grace_ms: 60_001,
+        },
+        Error::Invalid,
+    );
 
     // TcpForwardStart / TcpForwardStop must refuse ports < 1024, > 65535, port 5000, and guest_port == 0.
     for bad_vsock in [0u32, 1, 1023, 5000, 65536, u32::MAX] {

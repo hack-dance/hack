@@ -39,6 +39,7 @@ import {
   DURATION_TABLE_PATH,
   DURATION_TABLE_SCHEMA,
   discoverTestFiles,
+  nativeAuthoredTest,
   POOLED_MACOS_SHARDS,
   parseDurationTable,
   parseShardSelection,
@@ -569,6 +570,13 @@ function selectionInput(): readonly string[] | undefined {
   return selectedFiles as readonly string[] | undefined;
 }
 
+function authoredMacosEnabled(): boolean {
+  return (
+    process.env.HACK_TEST_AUTHORED_MACOS === "true" &&
+    process.env.HACK_TEST_DRAFT !== "true"
+  );
+}
+
 function deferralForLayout(layout: string): boolean {
   const deferred = process.env.HACK_TEST_DEFER_MACOS === "true";
   if (deferred && layout !== "pooled") {
@@ -628,12 +636,39 @@ async function resolveTarget(opts: {
       files: plan.shards[selection.index - 1] ?? [],
     };
   }
-  const pooled = pooledSelection(selection);
-  if (deferMacos && pooled.pool !== "linux") {
+  return resolvePooledTarget({
+    selection,
+    deferMacos,
+    subset,
+    requireHost: opts.requireHost,
+  });
+}
+
+function authoredMacosScope(opts: {
+  readonly selection: ShardSelection;
+  readonly deferMacos: boolean;
+}): "only" | "include" | undefined {
+  if (!opts.deferMacos) {
+    return authoredMacosEnabled() ? "include" : undefined;
+  }
+  if (!authoredMacosEnabled() || opts.selection.index !== 1) {
     throw new ClosedCliError(
       "test shard: macOS deferral requires a Linux shard."
     );
   }
+  return "only";
+}
+
+async function resolvePooledTarget(opts: {
+  readonly selection: ShardSelection;
+  readonly deferMacos: boolean;
+  readonly subset: readonly string[] | undefined;
+  readonly requireHost: boolean;
+}): Promise<ShardTarget> {
+  const { selection, deferMacos, subset } = opts;
+  const pooled = pooledSelection(selection);
+  const authoredMacos =
+    pooled.pool === "macos" ? authoredMacosScope(opts) : undefined;
   if (process.env.HACK_TEST_DRAFT === "true" && !deferMacos) {
     if (
       pooled.pool !== "linux" ||
@@ -661,10 +696,24 @@ async function resolveTarget(opts: {
   }
   const plan = await buildVerifiedPlan({
     repoRoot: REPO_ROOT,
-    count: pooled.selection.count,
+    count: authoredMacos === "only" ? 1 : pooled.selection.count,
     pool: pooled.pool,
     selectedFiles: subset,
+    authoredMacos,
   });
+  if (authoredMacos === "only") {
+    const files = plan.shards[0];
+    if (!files?.length) {
+      throw new ClosedCliError(
+        "test shard: no native-authored macOS tests found."
+      );
+    }
+    return {
+      label: `[test shard ${selection.index}/${selection.count} macos native-authored]`,
+      plan,
+      files,
+    };
+  }
   return {
     label: `[test shard ${selection.index}/${selection.count} ${pooled.pool} ${pooled.selection.index}/${pooled.selection.count}]`,
     plan,
@@ -729,7 +778,11 @@ async function commandReportDeferred(): Promise<number> {
     pool: "macos",
     selectedFiles: selectionInput(),
   });
-  const summary = deferredMacosSummary(plan.scope);
+  const summary = deferredMacosSummary(
+    authoredMacosEnabled()
+      ? plan.scope.filter((file) => !nativeAuthoredTest(file))
+      : plan.scope
+  );
   console.log(summary);
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);

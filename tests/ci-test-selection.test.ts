@@ -465,6 +465,73 @@ describe("PR matrix policy", () => {
       []
     );
   }, 30_000);
+  test("ordinary PRs touching native-authored code retain one Mac shard", async () => {
+    const opts = {
+      repoRoot,
+      changed: ["src/backends/native-authored-project-start.ts"],
+      selection: { mode: "selected", reason: "fixture", files: [] },
+      draft: false,
+      full: false,
+    } as const;
+    expect(await planPullRequest(opts)).toMatchObject({
+      authored_macos: true,
+      test_shards: "[1,5,6,7,8]",
+      defer_macos: true,
+      guest_macos: false,
+    });
+    expect(await planPullRequest({ ...opts, draft: true })).toMatchObject({
+      authored_macos: false,
+      test_shards: "[5,6,7,8]",
+    });
+    expect(await planPullRequest({ ...opts, mac: true })).toMatchObject({
+      defer_macos: false,
+      test_shards: "[1,2,3,4,5,6,7,8]",
+    });
+    for (const path of [
+      "src/lib/native-authored-open.ts",
+      "tests/helpers/native-authored-start-fixture.ts",
+      "tests/fixtures/native-authored-exec-output-worker.ts",
+    ]) {
+      expect(await planPullRequest({ ...opts, changed: [path] })).toMatchObject(
+        {
+          authored_macos: true,
+          test_shards: "[1,5,6,7,8]",
+        }
+      );
+    }
+    expect(
+      await planPullRequest({ ...opts, pullRequest: false })
+    ).toMatchObject({
+      authored_macos: true,
+      test_shards: "[1,2,3,4,5,6,7,8]",
+    });
+    for (const tier of [{ full: true }, { baseRef: "main" }]) {
+      expect(
+        await planPullRequest({
+          ...opts,
+          ...tier,
+          selection: {
+            mode: "full",
+            reason: "fixture",
+            files: ["tests/native-authored-project-start.test.ts"],
+          },
+        })
+      ).toMatchObject({
+        authored_macos: false,
+        defer_macos: false,
+        test_shards: "[1,2,3,4,5,6,7,8]",
+      });
+    }
+    expect(
+      await planPullRequest({
+        ...opts,
+        changed: ["tests/native-project-start.test.ts"],
+      })
+    ).toMatchObject({
+      authored_macos: false,
+      test_shards: "[5,6,7,8]",
+    });
+  });
   test("ordinary light PRs defer platform and Docker inputs until opt-in or integration", async () => {
     const selection = {
       mode: "selected",

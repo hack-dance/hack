@@ -165,10 +165,12 @@ impl HackApp {
         let scope = self.setup_flow.checking_scope.take().unwrap_or_default();
         self.setup.finish_scoped(generation, report, scope);
         let needed = self.setup.report.needed();
-        if std::mem::take(&mut self.setup_on_launch) && needed {
+        let on_launch = std::mem::take(&mut self.setup_on_launch);
+        if on_launch && needed && !self.quit.is_active() {
             self.pane = Pane::Setup;
         }
-        if self.setup.report.force_cli_gate
+        if !self.quit.is_active()
+            && self.setup.report.force_cli_gate
             && !self.setup.report.cli_ready()
             && self.pane == Pane::Project
         {
@@ -872,6 +874,53 @@ mod tests {
                     Some("Fixture: no terminal opened")
                 );
             })
+        });
+    }
+
+    #[test]
+    fn a_late_setup_check_never_hijacks_an_active_quit_prompt() {
+        let (mut cx, app) = app();
+        let partial = hack_desktop_core::setup_fixtures::load("partial").expect("fixture");
+        let mut missing_cli =
+            hack_desktop_core::setup_fixtures::load("missing-cli").expect("fixture");
+        missing_cli.force_cli_gate = true;
+
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.pane = Pane::Project;
+                a.setup_on_launch = true;
+                assert_eq!(
+                    a.quit
+                        .request(hack_desktop_core::config_edit::quit::Intent::Quit, 1),
+                    hack_desktop_core::config_edit::quit::Next::Ask
+                );
+                let g1 = a.setup.begin();
+                a.setup_checked(g1, partial.clone(), cx);
+                assert_eq!(
+                    a.pane,
+                    Pane::Project,
+                    "setup_on_launch must not steal focus from the quit prompt"
+                );
+                assert!(
+                    !a.setup_on_launch,
+                    "launch flag is consumed so cancelling quit does not jump to Setup later"
+                );
+                let g2 = a.setup.begin();
+                a.setup_checked(g2, missing_cli, cx);
+                assert_eq!(
+                    a.pane,
+                    Pane::Project,
+                    "force_cli_gate must not interrupt an active quit flow"
+                );
+                a.quit.cancel();
+                let g3 = a.setup.begin();
+                a.setup_checked(g3, partial, cx);
+                assert_eq!(
+                    a.pane,
+                    Pane::Project,
+                    "cancelling quit does not trigger a deferred launch jump to Setup"
+                );
+            });
         });
     }
 }

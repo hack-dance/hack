@@ -435,7 +435,7 @@ async function pinRestartImages(opts: {
  * memory. Refuse here, before anything is stopped, and say why with the
  * runtime's own numbers when it names its reasons (HACK-3001).
  */
-function requireNativeRestartAdmission(probe: unknown): void {
+export function requireNativeRestartAdmission(probe: unknown): void {
   if (isRecord(probe) && probe.admitted === true) {
     return;
   }

@@ -99,6 +99,7 @@ Usage:
   hack-local graph serve ... [--route-slot <service=index|auto>]...
   hack-local graph serve|serve-restore ... [--auto-dependency-slots]
   hack-local graph serve|serve-restore ... [--report-started [--returned-at-started]]
+  hack-local graph extend ... [--restart-in-place]
   hack-local graph start-bridge --run-id <32-hex> --slot <index> --expect-reservation <32-hex> [--json]
   hack-local graph publish-bridge --run-id <32-hex> --slot <index> --expect-reservation <32-hex> (--port <loopback-port> | --unix [--hostname <name>]...)
   hack-local graph unpublish-bridge --run-id <32-hex> --expect-reservation <32-hex> [--json]

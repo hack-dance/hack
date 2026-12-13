@@ -1,7 +1,11 @@
 import { join } from "node:path";
 import { HACK_PROJECT_DIR_PRIMARY } from "../constants.ts";
 import { inspectComposeEnvOverrideAtRest } from "./compose-env-at-rest.ts";
-import { acquireLegacyComposeAdoptionPreparationBinding } from "./native-compose-adoption-binding.ts";
+import {
+  acquireLegacyComposeAdoptionPreparationBinding,
+  mapLegacyComposePreparation,
+  supportedLegacyComposePreparationPlan,
+} from "./native-compose-adoption-binding.ts";
 import { admitLegacyComposeCandidate } from "./native-compose-adoption-compiler.ts";
 import {
   legacyComposeAdoptionCandidateSupported,
@@ -14,13 +18,7 @@ import {
   inspectLegacyComposeRuntimeConfig,
 } from "./native-compose-adoption-runtime.ts";
 import type { ImportField } from "./native-config-import-parser.ts";
-import {
-  freezeImportValue,
-  mapLegacyNativeRetainedBasicBuild,
-  mapLegacyNativeRetainedFileStorage,
-  mapLegacyNativeRetainedSourceBind,
-  mapLegacyNativeStorageAdoption,
-} from "./native-config-import-plan.ts";
+import { freezeImportValue } from "./native-config-import-plan.ts";
 
 function refused(code: string): ImportField {
   return {
@@ -74,19 +72,29 @@ export async function previewLegacyComposeAdoption(input: {
     }
     const owner = await acquireLegacyComposeAdoptionPreparationBinding(opts),
       acquired = await owner.resolvePreparationInputs(opts);
-    let mapper = mapLegacyNativeStorageAdoption;
-    if (acquired.fileProof) {
-      mapper = mapLegacyNativeRetainedFileStorage;
-    } else if (acquired.sourceBindProof) {
-      mapper = mapLegacyNativeRetainedSourceBind;
-    } else if (acquired.build) {
-      mapper = mapLegacyNativeRetainedBasicBuild;
+    const mapped = mapLegacyComposePreparation(acquired);
+    if (!mapped) {
+      return report({
+        complete: false,
+        adoption: "not_performed",
+        fields: [refused("selection_outside_retained_container_slice")],
+      });
     }
-    const mapped = mapper(acquired);
     fields = [
       ...mapped.report.fields,
       ...(acquired.projection?.localFields ?? []),
     ];
+    // A projected candidate cannot override a refused source or local field.
+    if (
+      !mapped.candidate ||
+      fields.some((field) => field.status === "refused")
+    ) {
+      return report({
+        complete: false,
+        adoption: "not_performed",
+        fields,
+      });
+    }
     const candidate = acquired.fileProof
       ? normalizeLegacyComposeRetainedFileCandidate({
           candidate: mapped.candidate,
@@ -94,15 +102,10 @@ export async function previewLegacyComposeAdoption(input: {
           containers: acquired.binding.containers,
         })
       : (acquired.projection?.candidate ?? mapped.candidate);
-    if (!candidate) {
-      return report({
-        complete: false,
-        adoption: "not_performed",
-        fields,
-      });
-    }
+    const candidateText = JSON.stringify(candidate);
     if (
       !(
+        supportedLegacyComposePreparationPlan(acquired, candidateText) &&
         (acquired.projection ||
           (await legacyComposeAdoptionLayoutSupported({
             ...opts,
@@ -121,7 +124,7 @@ export async function previewLegacyComposeAdoption(input: {
       });
     }
     const admitted = await admitLegacyComposeCandidate({
-      candidateText: JSON.stringify(candidate),
+      candidateText,
       metadata: acquired.projection?.metadata,
       binary: opts.binary,
       signal: opts.signal,

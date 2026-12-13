@@ -90,6 +90,11 @@ confirm it; `cli.down.after` host process retirement and `down.after` hooks;
 and `cli.down.finalize.wait` the wait for frontend finalization. A phase that
 fails records no span.
 
+`cli.restart.inplace` is recorded only when the experimental in-place restart
+(`HACK_NATIVE_IN_PLACE_RESTART=1`) restarted the run through its live owner.
+Without it, the restart took the full path and the other `cli.restart.*`
+spans describe it.
+
 For image acquisition, `image.engine.preflight` measures the initial guest
 check and `image.tag.resolve` measures mutable tag resolution.
 `image.cache.inventory` measures receipt and archive metadata checks across

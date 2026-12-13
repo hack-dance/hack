@@ -106,19 +106,24 @@ above). For a path that is not a directory it also looks for the same
 device and inode in the copied tree (a hard link). A plain local volume's
 own directory is separate by construction and is not proven. A proof that
 cannot be made (the helper fails or times out, or a path does not exist)
-refuses with `unchecked_volume_backing`. On a host with busy containers
-this adds one short helper run to each running check and to the end of
-the window.
+refuses with `unchecked_volume_backing`. If Hack cannot confirm a proof
+helper's creation or removal, it gives the scoped `hack data cleanup`
+command instead. If saving the record fails before the create, Hack
+reports `E_DATA_CLEANUP_RECORD` and does not start that helper.
+On a host with busy containers, the proof adds one short helper run to
+each running check and to the end of the window.
 
-The proof resolves each path now, not when the foreign container started.
-A foreign container whose bind `Source` was resolved before the proof ran
-(a symlink later pointed elsewhere, a directory renamed or replaced, or a
-mount placed over it) still reaches what the path named then, while the
-proof sees what it names now. Catching that needs the foreign container's
-own mount table, which the export does not read. The guarantee is against writers nobody coordinated with, such
-as a forgotten container; it is not a defence against someone who controls
-containers on the same engine, who can change volume data in other ways
-too.
+An existing container can keep writing through a bind even after its
+source symlink points elsewhere. Before accepting a separate directory,
+Hack checks that the mount root the helper sees matches the source path
+Docker recorded. A mismatch gives `unchecked_volume_backing`. This can
+also happen on a separate filesystem or a shared folder where the daemon
+rewrites paths. Stop the listed containers and retry.
+
+Hack checks the current mount, so a directory replaced at the same path
+or a mount placed over it can still hide an older bind. Hack does not
+inspect another container's mount namespace. Stop other writers before
+backing up, including containers started outside this project.
 
 `error.detail.running` lists their short (12 character) container IDs, never
 their names; stop the project with `hack down` and retry. Hack never stops anything for an export.

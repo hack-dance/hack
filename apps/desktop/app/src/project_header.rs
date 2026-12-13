@@ -110,14 +110,15 @@ fn key_hint() -> &'static str {
 }
 
 /// "Running · 5 of 5", "Degraded · 2 of 5 down", "Failed to start · api",
-/// "Restarting · 3 of 5 ready", "Stopped".
+/// "Restarting · 3 of 5 running", "Stopped".
 pub(crate) fn state_label(d: &DetailView, restarting: bool) -> String {
     let total = d.services.len();
     let running = d.services.iter().filter(|s| s.running).count();
     match &d.state {
-        ProjectState::Starting if total > 0 => format!("Starting · {running} of {total} ready"),
+        ProjectState::Starting if total > 0 => format!("Starting · {running} of {total} running"),
+        ProjectState::Warming => d.state.label(),
         ProjectState::Stopping => "Stopping".into(),
-        _ if restarting && total > 0 => format!("Restarting · {running} of {total} ready"),
+        _ if restarting && total > 0 => format!("Restarting · {running} of {total} running"),
         ProjectState::Running { .. } if total > 0 => format!("Running · {running} of {total}"),
         ProjectState::Degraded { down } if total > 0 => {
             format!("Degraded · {} of {total} down", down.len())
@@ -987,6 +988,7 @@ mod tests {
             route: None,
             compose_container: true,
             intentionally_stopped: false,
+            native_startup: None,
         }
     }
 
@@ -1269,9 +1271,12 @@ mod tests {
             exited_ok: vec![],
         };
         assert_eq!(state_label(&d, false), "Running · 2 of 3");
-        assert_eq!(state_label(&d, true), "Restarting · 2 of 3 ready");
+        assert_eq!(state_label(&d, true), "Restarting · 2 of 3 running");
         d.state = ProjectState::Starting;
-        assert_eq!(state_label(&d, true), "Starting · 2 of 3 ready");
+        assert_eq!(state_label(&d, true), "Starting · 2 of 3 running");
+        d.state = ProjectState::Warming;
+        assert_eq!(state_label(&d, true), "Warming…");
+        assert_eq!(state_label(&d, false), "Warming…");
         d.state = ProjectState::Degraded {
             down: vec!["worker".into()],
         };

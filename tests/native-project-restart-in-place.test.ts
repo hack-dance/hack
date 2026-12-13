@@ -230,7 +230,7 @@ test("tryNativeInPlaceRestart falls back when the running owner holds lifecycle 
           // No-op test double.
         },
       }),
-      lock: (_scope, action) => action(),
+      lock: (_scope, action) => action(() => Promise.resolve(undefined)),
       load: () => Promise.resolve(run),
       pending: () => Promise.resolve(null),
     },

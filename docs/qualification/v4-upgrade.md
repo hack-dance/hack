@@ -66,6 +66,7 @@ Run the source regressions on both hosts before the real upgrade:
 bun test tests/upgrade-installer.test.ts
 bun test tests/v4-updater-compat.test.ts
 bun test tests/update-command.test.ts
+bun test tests/linux-v4-upgrade-qualification.test.ts
 bun test tests/daemon-reconcile.test.ts
 bun test tests/daemon-candidate-launch.test.ts
 bun test tests/daemon-start-wait.test.ts
@@ -110,11 +111,73 @@ with no real network or user install:
   recovery at `assets-displaced`, `assets-published`, `compiler-published`,
   `supervisor-published`, and `rollback-assets-removed`.
 
+### Hosted Linux x86_64 CI qualification (advisory)
+
+`scripts/linux-v4-upgrade-qualification.ts` (covered by
+`tests/linux-v4-upgrade-qualification.test.ts`) exercises both published Linux
+x86_64 releases (`v4.3.0` and `v4.3.1`) end-to-end inside the existing advisory
+`.github/workflows/linux-first-run.yml` job (`ubuntu-24.04`, `contents: read`,
+`persist-credentials: false`, Bun 1.4.4, Rust 1.97.1, Docker Compose, and
+preloaded `alpine:3.20`). It adds no new workflow, job, required gate, or
+release action:
+
+- **Opt-in scope:** runs only after `Run Linux first-run check` and
+  `Retain first-run report` finish (leaving first-run evidence and `dist/hack`
+  bytes intact), and only when a `pull_request` diff against the base first
+  parent (`fetch-depth: 2`) touches upgrade, updater, installer, or
+  qualification files, or when explicitly dispatched via
+  `workflow_dispatch` with `v4_upgrade=true`.
+- **Pinned official v4 inputs:** downloads and verifies exact published Linux
+  x86_64 archives (`hack-4.3.0-linux-x86_64.tar.gz`, `128144768` bytes,
+  SHA-256 `a5df15bc84b93810d9de3f3795b5f66d082fb7c4e09bfc34f8e1160e4d743007`;
+  `hack-4.3.1-linux-x86_64.tar.gz`, `128144847` bytes, SHA-256
+  `30821047f0f91a0480215ffd7c0dcc0b2ff21554f3c5f00028fbae7759442d09`), checks
+  tar entry types and root containment, and runs `sha256sum -c SHA256SUMS`.
+- **Staged v5 build:** builds the exact staged `5.0.0` release into its own
+  temp directory via
+  `bun scripts/build-release.ts --skip-tests --version=5.0.0 --out="$RUNNER_TEMP/v4-upgrade-stage"`.
+- **Per-version trial (`4.3.0` and `4.3.1`) in private `0700` homes (no global
+  install, keychain disabled via `HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK=1`):**
+  1. Installs the unmodified published v4 archive via its bundled `install.sh`
+     (declining `hack global install`) and verifies `hack --version`.
+  2. Creates an isolated Compose project (`alpine:3.20`, `pull_policy: never`,
+     internal default network, named volume `app-data:/data`), writes a
+     v4-encrypted synthetic secret (`encrypted_file` backend, AES-256-GCM,
+     never logged) and a retained volume marker (`/data/marker.txt`), checks
+     the container secret digest, and runs `hack down` while retaining the
+     volume.
+  3. Runs the unmodified published v4 binary's `hack update --tag v5.0.0`
+     (`--check` and `--yes`) against a fail-closed test-local fetch preload,
+     reproducing the missing `hack-config-compiler` and
+     `hack-lifecycle-supervisor` companions.
+  4. Verifies the installed compiled v5 binary keeps the `bunfig.toml` autoload
+     ban intact (`--version` stays clean and leaves `HOME` unchanged) and
+     refuses via `hack upgrade check --json` (`install-companions` blocker
+     recommending `hack update --repair`).
+  5. Runs the **current-source CLI** (`bun --no-env-file --preload ... index.ts`)
+     for `update --check` and `update --repair --yes` **twice** against mocked
+     release responses carrying the exact staged archive SHA-256 (labeled
+     explicitly as source CLI repair because compiled v5 refuses `bunfig.toml`
+     preloads), verifying exact installed bytes (`0755`), schemas, `0700`/`0600`
+     completed backup manifests, and zero unexpected fetches.
+  6. Verifies the repaired installed compiled v5 binary: `hack upgrade check
+     --json` reports `install-companions` `ok`, both companion handshakes pass,
+     the same v4-encrypted synthetic value matches via in-process
+     (`hack env get`, stdout withheld) and child-process (`hack env exec`)
+     readback before and after `hack env migrate --apply`, zero plaintext
+     secret bytes remain under `.hack/`, and real Compose `up`, `restart`, and
+     `down` preserve the v4 application marker and container secret SHA-256.
+  7. Cleans up disposable Compose containers, volumes, networks, scratch
+     fixtures, and the staged output directory, uploading only the redacted
+     `linux-v4-upgrade-qualification-report` artifact.
+
 ### Installed host-window qualification (macOS and Linux)
 
-Fixture passes do not qualify installed hosts. Run these on disposable macOS
-(Apple Silicon) and Linux login users during a shared host qualification window,
-with real published v4.3.0/v4.3.1 and the exact signed v5 release archive:
+Fixture passes and the hosted Linux CI run do not replace live-channel or
+service-manager host checks. Run these on disposable macOS (Apple Silicon) and
+Linux login users during a shared host qualification window, with real
+published v4.3.0/v4.3.1 and the exact signed v5 release archive on the live
+update channel:
 
 1. **Published v4.3.0/v4.3.1 `hack update` → `hack update --repair`:** Install
    published v4.3.0/v4.3.1 into `~/.hack/bin/hack`, run its `hack update` against

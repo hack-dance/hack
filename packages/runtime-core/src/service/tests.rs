@@ -2404,3 +2404,59 @@ fn graph_status_with_owner_and_exec_private_validate_protocol_and_private_bounds
     call(&dir.0, "service.retire", json!({})).unwrap();
     assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
 }
+
+#[test]
+fn service_timings_captures_request_spans_only_when_requested() {
+    let dir = Root::new();
+    let (handle, _) = spawn(&dir.0, Duration::from_secs(30));
+    let mut stream = connect(&dir.0);
+    let greeting = hello(&mut stream);
+    assert_eq!(greeting["ok"], true);
+    assert_eq!(greeting["result"]["timings"], true);
+
+    let plain = ask(
+        &mut stream,
+        json!({"v": 1, "id": "p1", "op": "service.status", "args": {}}),
+    );
+    assert_eq!(plain["ok"], true);
+    assert!(plain.get("timings").is_none());
+
+    let trace = "53995c3f42cd8ad84bf92f3577b34da6";
+    let parent = "0123456789abcdef";
+    let timed = ask(
+        &mut stream,
+        json!({
+            "v": 1,
+            "id": "t1",
+            "op": "service.status",
+            "args": {},
+            "timings": {"trace": trace, "parent": parent},
+        }),
+    );
+    assert_eq!(timed["ok"], true);
+    let lines = timed["timings"].as_array().expect("timings array");
+    assert_eq!(lines.len(), 1);
+    let record = crate::timings::Record::parse_line(lines[0].as_str().unwrap()).unwrap();
+    assert_eq!(record.trace, trace);
+    assert_eq!(record.parent.as_deref(), Some(parent));
+    assert_eq!(record.step, "service.request");
+    assert_eq!(record.outcome, crate::timings::Outcome::Ok);
+
+    // Explicit `timings: null` is rejected at frame parse time.
+    let raw = serde_json::to_vec(&json!({
+        "v": 1,
+        "id": "bad1",
+        "op": "service.status",
+        "args": {},
+        "timings": null,
+    }))
+    .unwrap();
+    frame::write(&mut stream, &raw, CONTROL_FRAME_LIMIT).unwrap();
+    let bad_body = frame::read(&mut stream, Duration::from_secs(2), CONTROL_FRAME_LIMIT).unwrap();
+    let bad: Value = serde_json::from_slice(&bad_body).unwrap();
+    assert_eq!(code(&bad), "E_BAD_FRAME");
+
+    drop(stream);
+    call(&dir.0, "service.retire", json!({})).unwrap();
+    assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+}

@@ -1274,6 +1274,21 @@ struct Request {
     has_intent: bool,
     #[serde(default, rename = "private", deserialize_with = "present")]
     has_private: bool,
+    #[serde(default, deserialize_with = "timings_request")]
+    timings: Option<ServiceTimingsRequest>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceTimingsRequest {
+    trace: String,
+    parent: String,
+}
+
+fn timings_request<'de, D: Deserializer<'de>>(
+    value: D,
+) -> Result<Option<ServiceTimingsRequest>, D::Error> {
+    ServiceTimingsRequest::deserialize(value).map(Some)
 }
 
 /// A string when present; `null` and other types are refused.
@@ -1412,11 +1427,33 @@ fn session(shared: &Shared, mut stream: UnixStream) {
             state.last_activity = Instant::now();
         }
         let busy = Busy(shared);
-        // TIMINGS HOOK (hack.timings/1, HACK-2458): one span per request, step
-        // `service.request`, parented on the trace and span ids the client sends.
-        // Emits nothing until the HACK-2458 record types land; no local type.
-        let result = answer(shared, &mut greeted, &request, &body, &stream);
-        let written = reply_with_limit(&mut stream, &id, result, response_frame_limit(&request.op));
+        let capture = request.timings.as_ref().and_then(|ctx| {
+            crate::timings::capture_collector(
+                &ctx.trace,
+                &ctx.parent,
+                crate::timings::Role::Runtime,
+            )
+        });
+        let result = match &capture {
+            Some((collector, _)) => crate::timings::observe(
+                Some(collector),
+                crate::timings::Step::ServiceRequest,
+                None,
+                |_| answer(shared, &mut greeted, &request, &body, &stream),
+            ),
+            None => answer(shared, &mut greeted, &request, &body, &stream),
+        };
+        let timing_lines = capture
+            .as_ref()
+            .map(|(_, sink)| sink.take_lines())
+            .filter(|lines| !lines.is_empty());
+        let written = reply_with_timings(
+            &mut stream,
+            &id,
+            result,
+            timing_lines.as_deref(),
+            response_frame_limit(&request.op),
+        );
         drop(busy);
         if written.is_err() {
             return;
@@ -1471,6 +1508,7 @@ fn answer(
                 "schema": "hack.runtime.service.hello.v1",
                 "frame": FRAME_VERSION,
                 "service": identity,
+                "timings": true,
                 "ops": OPS.iter().map(|op| json!({"name": op, "versions": [1]})).collect::<Vec<_>>(),
                 "limits": {"sessions": MAX_SESSIONS, "control_frame_bytes": CONTROL_FRAME_LIMIT},
             }))
@@ -2905,23 +2943,46 @@ fn encode_result<T: serde::Serialize>(result: Result<T, CandidateError>) -> Resu
     }
 }
 
-/// TIMINGS HOOK (hack.timings/1, HACK-2458): finished span lines for the request
-/// go back with its reply once the record types land; never on stdout or stderr.
 fn reply(stream: &mut UnixStream, id: &Value, result: Result<Value, Refusal>) -> Result<(), ()> {
-    reply_with_limit(stream, id, result, CONTROL_FRAME_LIMIT)
+    reply_with_timings(stream, id, result, None, CONTROL_FRAME_LIMIT)
 }
 
-fn reply_with_limit(
+fn reply_with_timings(
     stream: &mut UnixStream,
     id: &Value,
     result: Result<Value, Refusal>,
+    timings: Option<&[String]>,
     limit: usize,
 ) -> Result<(), ()> {
     let bytes = match result {
         Ok(result) => {
-            serde_json::to_vec(&json!({"id": id, "ok": true, "result": result})).map_err(|_| ())?
+            if let Some(lines) = timings
+                && let Ok(with_timings) = serde_json::to_vec(
+                    &json!({"id": id, "ok": true, "result": result, "timings": lines}),
+                )
+                && with_timings.len() <= limit
+            {
+                with_timings
+            } else {
+                serde_json::to_vec(&json!({"id": id, "ok": true, "result": result}))
+                    .map_err(|_| ())?
+            }
         }
-        Err(refused) => refusal(id, refused),
+        Err(refused) => {
+            if let Some(lines) = timings
+                && let Ok(with_timings) = serde_json::to_vec(&json!({
+                    "id": id,
+                    "ok": false,
+                    "error": {"code": refused.0, "message": refused.1, "admitted": false},
+                    "timings": lines,
+                }))
+                && with_timings.len() <= limit
+            {
+                with_timings
+            } else {
+                refusal(id, refused)
+            }
+        }
     };
     frame::write(stream, &bytes, limit).map_err(|_| ())
 }

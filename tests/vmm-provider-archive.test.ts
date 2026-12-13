@@ -44,6 +44,7 @@ import {
 } from "../scripts/prepare-vmm-provider-archive.ts";
 import { stageVmmLibraries } from "../scripts/stage-vmm-libraries.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
+import { fixtureGitEnv, runFixtureGitSync } from "./helpers/fixture-git.ts";
 
 const repoRoot = resolve(import.meta.dir, "..");
 const patchesDir = join(repoRoot, "packages/runtime-core/provider-patches");
@@ -175,7 +176,7 @@ function createStubSourceBuildRunner(opts: {
     if (command === "git") {
       const real = spawnSyncBounded(["git", ...args], {
         cwd: runOpts?.cwd,
-        env: runOpts?.env,
+        env: runOpts?.env ?? fixtureGitEnv(),
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -1066,19 +1067,9 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       const originRepo = join(root, "origin-libkrun");
       mkdirSync(join(originRepo, "src"), { recursive: true });
       const gitOrigin = (args: string[]) => {
-        const res = spawnSyncBounded(["git", "-C", originRepo, ...args], {
-          env: {
-            ...process.env,
-            GIT_AUTHOR_NAME: "Test",
-            GIT_AUTHOR_EMAIL: "test@example.com",
-            GIT_COMMITTER_NAME: "Test",
-            GIT_COMMITTER_EMAIL: "test@example.com",
-          },
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        expect(res.exitCode).toBe(0);
-        return res.stdout.toString().trim();
+        const res = runFixtureGitSync({ cwd: originRepo, args });
+        expect(res.exitCode, res.stderr).toBe(0);
+        return res.stdout.trim();
       };
       gitOrigin(["init", "-q"]);
       writeFileSync(
@@ -1371,19 +1362,9 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
         const originRepo = join(root, "origin-libkrun");
         mkdirSync(join(originRepo, "src"), { recursive: true });
         const gitOrigin = (args: string[]) => {
-          const res = spawnSyncBounded(["git", "-C", originRepo, ...args], {
-            env: {
-              ...process.env,
-              GIT_AUTHOR_NAME: "Test",
-              GIT_AUTHOR_EMAIL: "test@example.com",
-              GIT_COMMITTER_NAME: "Test",
-              GIT_COMMITTER_EMAIL: "test@example.com",
-            },
-            stdout: "pipe",
-            stderr: "pipe",
-          });
-          expect(res.exitCode).toBe(0);
-          return res.stdout.toString().trim();
+          const res = runFixtureGitSync({ cwd: originRepo, args });
+          expect(res.exitCode, res.stderr).toBe(0);
+          return res.stdout.trim();
         };
         gitOrigin(["init", "-q"]);
         writeFileSync(join(originRepo, "src/unix.rs"), "shutdown_now();\n");
@@ -1525,6 +1506,7 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
     const root = mkdtempSync(join(tmpdir(), "hack-vmm-dl-timeout-"));
     const payload = Buffer.from("verified-provider-archive-payload-bytes\n");
     const expectedSha = sha256Hex(payload);
+    let stallAfter200Attempts = 0;
     let flakeyAttempts = 0;
 
     const server = Bun.serve({
@@ -1533,6 +1515,7 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       fetch(req) {
         const { pathname } = new URL(req.url);
         if (pathname === "/stall-after-200") {
+          stallAfter200Attempts += 1;
           const stream = new ReadableStream<Uint8Array>({
             start(controller) {
               controller.enqueue(new TextEncoder().encode("partial-"));
@@ -1586,23 +1569,32 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
     try {
       const baseUrl = `http://127.0.0.1:${server.port}`;
 
-      // 1. Negative control: stall AFTER HTTP 200 headers must abort during arrayBuffer().
+      // 1. Negative control: exhaustion after two post-200 body stalls must abort during
+      //    arrayBuffer() with bounded elapsed time and leave the temp directory empty.
       const stalledDest = join(root, "stalled.tar.gz");
       const startedAt = Date.now();
-      await expect(
-        downloadVerifiedSourceArchive({
+      let stallError: unknown = null;
+      try {
+        await downloadVerifiedSourceArchive({
           destination: stalledDest,
           url: `${baseUrl}/stall-after-200`,
           expectedSha256: expectedSha,
           timeoutMs: 150,
-          maxAttempts: 1,
-        })
-      ).rejects.toThrow("Download timed out after 150ms");
+          maxAttempts: 2,
+          retryDelayMs: () => 10,
+        });
+      } catch (error) {
+        stallError = error;
+      }
+      expect(stallError).toBeInstanceOf(Error);
+      const stallMessage =
+        stallError instanceof Error ? stallError.message : String(stallError);
+      expect(stallMessage).toContain("after 2 attempts");
+      expect(stallMessage).toContain("Download timed out after 150ms");
+      expect(stallAfter200Attempts).toBe(2);
       expect(Date.now() - startedAt).toBeLessThan(3000);
       expect(existsSync(stalledDest)).toBe(false);
-      expect(
-        readdirSync(root).filter((name) => name.includes(".part-"))
-      ).toEqual([]);
+      expect(readdirSync(root)).toEqual([]);
 
       // 2. Negative control: stall BEFORE headers must abort within timeout.
       const headerStallDest = join(root, "header-stall.tar.gz");

@@ -16,8 +16,8 @@ vsock drain patch in `packages/runtime-core/provider-patches/hack-vmm.json`
 (`--package libkrun --features blk --features net`) and combining it with the
 freshly built `hack-vm-agent` plus the SHA-256-pinned `libkrunfw.5.dylib`
 (ABI 5; retained as a pinned binary until a reproducible `libkrunfw` source
-pipeline exists) and guest inputs (`agent-rootfs/`, `storage-template.ext4.zst`,
-`overlay-template.ext4.zst`) from `provider-smolvm-1.35.4-hack.1`. The build then
+pipeline exists) and pinned guest inputs (`agent-rootfs/`,
+`storage-template.ext4.zst`, `overlay-template.ext4.zst`). The build then
 stages `libkrun.dylib`, `libkrunfw.5.dylib`, `storage-template.ext4.zst`,
 `overlay-template.ext4.zst`, and `agent-rootfs.tar.gz` as flat regular files
 beside `hack-vmm` (`assets/native/` in stable bundles and the top-level bundle

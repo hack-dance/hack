@@ -88,7 +88,8 @@
     "tests/subprocess-signal.test.ts",
     "tests/test-config-compiler.test.ts",
     "tests/unix-socket-publish.test.ts",
-    "tests/update-command.test.ts"
+    "tests/update-command.test.ts",
+    "tests/vmm-provider-archive.test.ts"
   ],
   "macos_cli_paths": [
     "tests/autostart-lifecycle-intent.test.ts",

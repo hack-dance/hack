@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   nativeInPlaceRestartLifecycleEligible,
+  nativeInPlaceRestartOwnerLifecycleEligible,
   nativeInPlaceRestartRequested,
   nativeInPlaceStopSignals,
   tryNativeInPlaceRestart,
@@ -136,6 +137,106 @@ test("any lifecycle hook, process or helper keeps the full restart", () => {
   expect(nativeInPlaceRestartLifecycleEligible({ sharedHelpers: ["x"] })).toBe(
     false
   );
+});
+
+test("running owner lifecycle processes, held helpers, or unreadable state keep the full restart", async () => {
+  expect(
+    await nativeInPlaceRestartOwnerLifecycleEligible({
+      lifecycle: undefined,
+      projectDir: "/tmp/unused",
+      composeProject: "demo",
+      readLifecycle: () =>
+        Promise.resolve([
+          {
+            composeProject: "other-branch",
+            projectName: "demo",
+            branch: "other",
+            sessionName: "other",
+            backend: "supervisor",
+            processes: [],
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ]),
+      listHelpers: () => Promise.resolve([]),
+    })
+  ).toBe(true);
+
+  expect(
+    await nativeInPlaceRestartOwnerLifecycleEligible({
+      lifecycle: undefined,
+      projectDir: "/tmp/unused",
+      composeProject: "demo",
+      readLifecycle: () =>
+        Promise.resolve([
+          {
+            composeProject: "demo",
+            projectName: "demo",
+            branch: null,
+            sessionName: "demo",
+            backend: "supervisor",
+            processes: [],
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+        ]),
+      listHelpers: () => Promise.resolve([]),
+    })
+  ).toBe(false);
+
+  expect(
+    await nativeInPlaceRestartOwnerLifecycleEligible({
+      lifecycle: undefined,
+      projectDir: "/tmp/unused",
+      composeProject: "demo",
+      readLifecycle: () => Promise.resolve([]),
+      listHelpers: () => Promise.resolve(["removed-helper"]),
+    })
+  ).toBe(false);
+
+  expect(
+    await nativeInPlaceRestartOwnerLifecycleEligible({
+      lifecycle: undefined,
+      projectDir: "/tmp/unused",
+      composeProject: "demo",
+      readLifecycle: () => Promise.reject(new Error("corrupt lifecycle state")),
+      listHelpers: () => Promise.resolve([]),
+    })
+  ).toBe(false);
+});
+
+test("tryNativeInPlaceRestart falls back when the running owner holds lifecycle state", async () => {
+  let started = false;
+  const result = await tryNativeInPlaceRestart({
+    scope: {
+      projectRoot: "/tmp/unused",
+      projectDir: "/tmp/unused/.hack",
+      nativeHome: "/tmp/unused/home",
+      branch: null,
+    },
+    ownerLifecycleEligible: () => Promise.resolve(false),
+    start: () => {
+      started = true;
+      return Promise.resolve(0);
+    },
+    settleRolledBack: () => Promise.resolve(true),
+    dependencies: {
+      signals: () => ({
+        signal: new AbortController().signal,
+        interruptedExit: () => 130,
+        handOff: () => {
+          // No-op test double.
+        },
+        stopRequested: () => false,
+        dispose: () => {
+          // No-op test double.
+        },
+      }),
+      lock: (_scope, action) => action(),
+      load: () => Promise.resolve(run),
+      pending: () => Promise.resolve(null),
+    },
+  });
+  expect(result).toBeUndefined();
+  expect(started).toBe(false);
 });
 
 test("an unchanged detached run restarts in place under the restart lock", async () => {

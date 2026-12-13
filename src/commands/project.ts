@@ -170,6 +170,7 @@ import {
 } from "../backends/native-project-restart.ts";
 import {
   nativeInPlaceRestartLifecycleEligible,
+  nativeInPlaceRestartOwnerLifecycleEligible,
   nativeInPlaceRestartRequested,
   tryNativeInPlaceRestart,
 } from "../backends/native-project-restart-in-place.ts";
@@ -8583,6 +8584,12 @@ async function restartNativeImageProject({
   ) {
     const inPlace = await tryNativeInPlaceRestart({
       scope: startup.scope,
+      ownerLifecycleEligible: () =>
+        nativeInPlaceRestartOwnerLifecycleEligible({
+          lifecycle: cfg.lifecycle,
+          projectDir: project.projectDir,
+          composeProject,
+        }),
       // As the full restart's coordinator stops a run: capture its frontend
       // lifetime, stop it without sleep (deferFinalization), then wait for
       // that frontend's finalizers.

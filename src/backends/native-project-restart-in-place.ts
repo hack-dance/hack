@@ -1,6 +1,8 @@
 import { beginUpTiming } from "../lib/command-timings.ts";
 import { isRecord } from "../lib/guards.ts";
+import { readLifecycleState } from "../lib/lifecycle-runtime.ts";
 import { NativeInPlaceRestartFailedError } from "../lib/native-in-place-restart-failure.ts";
+import { listSharedHelpersHeld } from "../lib/project-shared-helpers.ts";
 import { nativeRestartStopSignals } from "./native-project-restart.ts";
 import { nativeRestartSelection } from "./native-project-restart-preflight.ts";
 import {
@@ -63,6 +65,41 @@ export function nativeInPlaceRestartLifecycleEligible(
 }
 
 /**
+ * Confirm neither the current config nor the running owner holds lifecycle
+ * processes or shared helpers (including declarations removed from
+ * `hack.config.json` after startup). Unreadable lifecycle state fails closed
+ * and falls back to the full restart.
+ */
+export async function nativeInPlaceRestartOwnerLifecycleEligible(opts: {
+  readonly lifecycle: unknown;
+  readonly projectDir: string;
+  readonly composeProject: string;
+  readonly readLifecycle?: typeof readLifecycleState;
+  readonly listHelpers?: typeof listSharedHelpersHeld;
+}): Promise<boolean> {
+  if (!nativeInPlaceRestartLifecycleEligible(opts.lifecycle)) {
+    return false;
+  }
+  const readLifecycle = opts.readLifecycle ?? readLifecycleState;
+  const listHelpers = opts.listHelpers ?? listSharedHelpersHeld;
+  try {
+    const [entries, heldHelpers] = await Promise.all([
+      readLifecycle({ projectDir: opts.projectDir, readOnly: true }),
+      listHelpers({ helpers: undefined, composeProject: opts.composeProject }),
+    ]);
+    if (entries.some((entry) => entry.composeProject === opts.composeProject)) {
+      return false;
+    }
+    if (heldHelpers.length > 0) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Stop requests of an in-place attempt. Before hand-off a request aborts the
  * attempt's signal. From hand-off the start's own handling owns requests; the
  * listeners stay installed (so no request ends the process with the restart
@@ -108,6 +145,7 @@ async function selectInPlaceRun(opts: {
   readonly scope: NativeProjectRunScope;
   readonly envName?: string | null;
   readonly profiles?: readonly string[];
+  readonly ownerLifecycleEligible?: () => Promise<boolean>;
   readonly deps: typeof DEFAULTS;
 }): Promise<NativeProjectRun | undefined> {
   // A pending restart is resumed by the full path, as before.
@@ -116,6 +154,12 @@ async function selectInPlaceRun(opts: {
   }
   const run = await opts.deps.load(opts.scope);
   if (!run || run.detached !== true) {
+    return undefined;
+  }
+  if (
+    opts.ownerLifecycleEligible &&
+    !(await opts.ownerLifecycleEligible().catch(() => false))
+  ) {
     return undefined;
   }
   try {
@@ -178,6 +222,7 @@ export async function tryNativeInPlaceRestart(opts: {
   readonly scope: NativeProjectRunScope;
   readonly envName?: string | null;
   readonly profiles?: readonly string[];
+  readonly ownerLifecycleEligible?: () => Promise<boolean>;
   /**
    * Start with `inPlaceRestart: run` and `signal`; call `onDispatch` just
    * before sending and `onApplied` once the owner confirmed the restart.

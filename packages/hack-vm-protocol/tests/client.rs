@@ -740,7 +740,8 @@ fn persistent_container_and_tcp_forward_session_methods() {
         CAP_CONTAINER, CAP_CONTAINER_PERSIST, ContainerSummary,
         client::{
             ContainerExecResult, ContainerExecSpec, ContainerFreezeResult, ContainerStartSpec,
-            ContainerStarted, ContainerStopped, ContainerThawResult, TcpForwardStarted,
+            ContainerStarted, ContainerStopKeepStateOutcome, ContainerStopped,
+            ContainerThawResult, TcpForwardStarted,
             TcpForwardStopped,
         },
     };
@@ -883,6 +884,26 @@ fn persistent_container_and_tcp_forward_session_methods() {
         )
         .unwrap();
 
+        let f8b = read_frame::<Request>(&mut guest).unwrap();
+        assert_eq!(
+            f8b.message,
+            Request::ContainerStopKeepState {
+                id: "absent".into(),
+                grace_ms: 0,
+            }
+        );
+        write_frame(&mut guest, f8b.channel, true, &Response::Absent {}).unwrap();
+
+        let f8c = read_frame::<Request>(&mut guest).unwrap();
+        assert_eq!(
+            f8c.message,
+            Request::ContainerStopKeepState {
+                id: "busy".into(),
+                grace_ms: 0,
+            }
+        );
+        write_frame(&mut guest, f8c.channel, true, &Response::Conflict {}).unwrap();
+
         let f9 = read_frame::<Request>(&mut guest).unwrap();
         assert_eq!(
             f9.message,
@@ -981,11 +1002,19 @@ fn persistent_container_and_tcp_forward_session_methods() {
     );
     assert_eq!(
         session.container_stop_keep_state("web", 500),
-        Ok(ContainerStopped {
+        Ok(ContainerStopKeepStateOutcome::Stopped(ContainerStopped {
             id: "web".into(),
             exit_code: 0,
             stop_us: 450,
-        })
+        }))
+    );
+    assert_eq!(
+        session.container_stop_keep_state("absent", 0),
+        Ok(ContainerStopKeepStateOutcome::Absent)
+    );
+    assert_eq!(
+        session.container_stop_keep_state("busy", 0),
+        Ok(ContainerStopKeepStateOutcome::Conflict)
     );
     assert_eq!(
         session.container_stop("web", 1000),

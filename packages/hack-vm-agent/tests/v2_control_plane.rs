@@ -1011,14 +1011,24 @@ fn persistent_containers_and_tcp_forward_end_to_end() {
 
     // Stop worker with keep-state, verify Absent on repeat, restart it, then stop normally.
     let kept = session.container_stop_keep_state("worker", 500).unwrap();
-    assert_eq!(kept.id, "worker");
-    assert_eq!(kept.exit_code, 0);
     assert_eq!(
-        session.execute(&Request::ContainerStopKeepState {
-            id: "worker".into(),
-            grace_ms: 0,
-        }),
-        Ok(Response::Absent {})
+        kept,
+        hack_vm_protocol::client::ContainerStopKeepStateOutcome::Stopped(
+            hack_vm_protocol::client::ContainerStopped {
+                id: "worker".into(),
+                exit_code: 0,
+                stop_us: match kept {
+                    hack_vm_protocol::client::ContainerStopKeepStateOutcome::Stopped(ref s) => {
+                        s.stop_us
+                    }
+                    _ => unreachable!(),
+                },
+            }
+        )
+    );
+    assert_eq!(
+        session.container_stop_keep_state("worker", 0),
+        Ok(hack_vm_protocol::client::ContainerStopKeepStateOutcome::Absent)
     );
     let restarted_worker = session
         .container_start(ContainerStartSpec {

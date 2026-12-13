@@ -2672,30 +2672,17 @@ fn stop_if_present(
     .unwrap_or(DEFAULT_CONTAINER_STOP_GRACE_MS);
     session.set_timeout(remaining);
     match session.container_stop_keep_state(service_id, grace_ms) {
-        Ok(_) => Ok(()),
-        Err(hack_vm_protocol::Error::Invalid) => {
-            let ps_remaining = remaining_budget(
-                deadline,
+        Ok(
+            hack_vm_protocol::client::ContainerStopKeepStateOutcome::Stopped(_)
+            | hack_vm_protocol::client::ContainerStopKeepStateOutcome::Absent,
+        ) => Ok(()),
+        Ok(hack_vm_protocol::client::ContainerStopKeepStateOutcome::Conflict) => {
+            Err(VmmError::supervisor(
                 "stack_restart",
-                &format!("restart timed out verifying absent service '{service_id}'"),
-            )?;
-            session.set_timeout(ps_remaining);
-            let still_present = session
-                .container_ps()
-                .map_err(|source| VmmError::Protocol {
-                    context: "verifying absent container before stack restart",
-                    source,
-                })?
-                .into_iter()
-                .any(|c| c.id == service_id);
-            if still_present {
-                Err(VmmError::supervisor(
-                    "stack_restart",
-                    format!("service '{service_id}' refused stop while still registered"),
-                ))
-            } else {
-                Ok(())
-            }
+                format!(
+                    "service '{service_id}' failed to stop cleanly while preserving writable state (conflict)"
+                ),
+            ))
         }
         Err(source) => Err(VmmError::Protocol {
             context: "stopping stack service container for restart",
@@ -5355,6 +5342,97 @@ mod tests {
         assert_eq!(
             after_restart.stdout, b"row=persisted",
             "writable container state must survive in-VM restart"
+        );
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_restart_fails_closed_on_keep_state_conflict_even_when_ps_is_empty() {
+        #[derive(Default)]
+        struct ConflictKeepStateMock {
+            starts: Mutex<Vec<String>>,
+        }
+        impl ContainerOps for ConflictKeepStateMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.starts.lock().unwrap().push(input.id.clone());
+                Ok(ContainerStartOutcome {
+                    pid: 850,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                // Simulates the registry slot already having been removed after a busy unmount
+                // discarded the writable layer.
+                Ok(Vec::new())
+            }
+            fn stop_container_keep_state(
+                &self,
+                _id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "overlay busy during keep-state stop; writable state discarded",
+                ))
+            }
+        }
+
+        let dir = short_temp_dir("hvm-keep-conf");
+        let sock = dir.join("agent.sock");
+        let containers = Arc::new(ConflictKeepStateMock::default());
+        let containers_srv = Arc::clone(&containers);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000975".to_owned(),
+                    "00000000-0000-4000-8000-000000000976".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(containers_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let mut manifest = sample_manifest();
+        manifest.services.retain(|s| s.id == "db");
+        manifest.services[0].health_http_path = None;
+
+        let stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
+        let err = restart_stack_session(
+            &mut session,
+            &manifest,
+            &[],
+            Some("db"),
+            Duration::from_secs(2),
+            None,
+        )
+        .expect_err("Conflict from ContainerStopKeepState must fail closed without restarting");
+        assert!(
+            err.to_string().contains("conflict"),
+            "expected conflict error, got: {err}"
+        );
+        assert!(
+            containers.starts.lock().unwrap().is_empty(),
+            "must not call ContainerStart after a keep-state Conflict"
         );
 
         let _ = session.shutdown(false);

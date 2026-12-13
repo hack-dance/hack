@@ -247,20 +247,28 @@ instance. See [agent integrations](docs/integrations.md).
 
 ## Backends
 
-**Compose is the default backend on every platform.** Published stable Hack
-(`v4.3.1`, via Homebrew or the release installer) runs Docker Compose only.
-Project config format (native-format `.hack/hack.config.json` with
-`"schema_version": 1` written by v5 `hack init`, vs `.hack/docker-compose.yml`
-written by `hack init --compose`) and runtime engine (`runtime.engine`:
-`compose` or `native`) are separate choices.
+**Compose is the default backend for stable Hack and standard v5.** Published
+stable Hack (`v4.3.1`, via Homebrew or the release installer) runs Docker
+Compose only, and standard v5 builds will keep Compose as the default on macOS
+and Linux once v5 promotes (with `runtime.engine` opting into native on Apple
+Silicon; do not write `runtime.engine` using `v4.3.1`). Project config format
+(native-format `.hack/hack.config.json` with `"schema_version": 1` written by v5
+`hack init`, vs `.hack/docker-compose.yml` written by `hack init --compose`) and
+runtime engine (`runtime.engine`: `compose` or `native`) are separate choices.
 
 **Native is an opt-in preview on Apple Silicon macOS.** Powered by Hack's
 bundled **Hack VMM** (`hack-vmm` with `libkrun`), it runs prepared projects in a
 Linux VM without Docker Desktop or OrbStack. It ships today through the separate
 `hack-next` v5 candidate channel (`v5.0.0-next.38`), which installs under
-`~/.hack-next` and leaves stable `hack` and `~/.hack` alone. Native `hack up`
+`~/.hack-next` without editing `PATH`. On native, it uses its own receipt-owned
+homes and leaves stable `hack` and `~/.hack` alone. Invoking
+`"$HOME/.hack-next/bin/hack-next"` on Apple Silicon selects **native by
+default** (pass `HACK_RUNTIME_BACKEND=compose` to run the candidate on Compose,
+which shares `~/.hack` with stable — stop stable `hackd` first; on Linux,
+`hack-next` is Compose-only). Native `hack up`
 returns once containers start while routes warm (pass `hack up --wait` to wait
-for readiness). Native and Compose keep separate retained data — `hack down`
+for readiness; on Compose `--wait` requires `-d`). Native and Compose keep
+separate retained data — `hack down`
 keeps volumes on both engines, and neither migrates the other's volumes. See
 [Try native on Apple Silicon](https://hack.foo/docs/v5/native/start) and
 [native support and limits](docs/native/limits.md). We make no unverified speed

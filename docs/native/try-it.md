@@ -137,11 +137,17 @@ Ask Hack whether the project can run on native before you start it:
 "$HOME/.hack-next/bin/hack-next" doctor --path /absolute/project
 ```
 
-Compose is the default for stable Hack (`v4.3.1`) and across platforms. On Apple
-Silicon macOS, the `hack-next` candidate channel selects native (`hack-vmm`). Project
-file format (native-format `.hack/hack.config.json` with `schema_version` vs Compose
-`.hack/docker-compose.yml`) and runtime engine (`compose` vs `native`) are separate
-choices. If a Compose project uses a Compose
+Published stable Hack (`v4.3.1`) runs Docker Compose only, and standard v5
+builds will default to Compose once v5 promotes (with `runtime.engine` opting
+into native on Apple Silicon). On Apple Silicon macOS, opting into the
+`hack-next` candidate channel (`"$HOME/.hack-next/bin/hack-next"`) selects
+**native by default** (`hack-vmm`) with its receipt-owned homes; pass
+`HACK_RUNTIME_BACKEND=compose` to run the same candidate on Compose (on Linux,
+`hack-next` is Compose-only). Project file format (native-format
+`.hack/hack.config.json` with `schema_version` vs Compose
+`.hack/docker-compose.yml`) and `runtime.engine` (`compose` vs `native`) are
+separate choices; do not run `hack config set runtime.engine native` with
+stable `v4.3.1`. If a Compose project uses a Compose
 feature that native does not support, `doctor` names it. Starting the project would
 refuse with `E_NATIVE_PROJECT_UNSUPPORTED` and change nothing. Both print the
 command that runs it on Compose instead, with the full `hack-next` path. See

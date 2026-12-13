@@ -601,6 +601,14 @@ for (const [file, facts] of [
     ],
   ],
   [
+    "native/start.md",
+    [
+      '"$HOME/.hack-next/bin/hack-next" native setup',
+      '"$HOME/.hack-next/bin/hack-next" doctor --native-preflight',
+      "HACK_RUNTIME_BACKEND=compose",
+    ],
+  ],
+  [
     "native/log-follow.md",
     ["under verification", "--follow", "native_log_stopped_idle"],
   ],
@@ -611,6 +619,38 @@ for (const [file, facts] of [
       throw new Error(`Pinned release feature missing: ${file}/${fact}`);
     }
   }
+}
+for (const file of [
+  "index.md",
+  "native/overview.md",
+  "native/setup.md",
+  "native/start.md",
+] as const) {
+  const text = await Bun.file(resolve(v5Root, file)).text();
+  for (const contradiction of [
+    "Compose stays the default everywhere",
+    "Compose by default everywhere",
+  ]) {
+    if (text.includes(contradiction)) {
+      throw new Error(
+        `v5 doc contradicts Apple Silicon hack-next native default: ${file} contains "${contradiction}"`
+      );
+    }
+  }
+  if (!text.includes("HACK_RUNTIME_BACKEND=compose")) {
+    throw new Error(
+      `v5 doc must explain HACK_RUNTIME_BACKEND=compose for the Apple Silicon hack-next candidate: ${file}`
+    );
+  }
+}
+if (
+  (await Bun.file(resolve(v5Root, "native/start.md")).text()).includes(
+    "```sh\nhack config set runtime.engine native"
+  )
+) {
+  throw new Error(
+    "native/start.md must not lead candidate setup with bare hack config set runtime.engine native"
+  );
 }
 if (
   JSON.stringify(recipeNavigation.pages) !==

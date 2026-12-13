@@ -5,13 +5,19 @@ Start here: [1. Install](../install.md) · [2. First project](../getting-started
 
 Native is an opt-in preview for Apple Silicon Macs using bundled **Hack VMM**
 (`hack-vmm` with `libkrun`). Published stable Hack (`v4.3.1`) runs Docker
-Compose only; the native preview ships today through the separate `hack-next` v5
-candidate channel (`v5.0.0-next.38`) and will bundle in standard Apple Silicon
-v5 releases once v5 promotes. Use a disposable project with synthetic data. Native
-does not move Compose/Docker volumes or support every Compose feature. Project
-config format (`.hack/hack.config.json` vs `.hack/docker-compose.yml`) and
-`runtime.engine` (`compose` vs `native`) are separate choices. Read
-[the limits](limits.md) first.
+Compose only, and standard v5 builds will default to Compose once v5 promotes
+(with `runtime.engine` opting into native on Apple Silicon). Today, the native
+preview ships through the separate `hack-next` v5 candidate channel
+(`v5.0.0-next.38`), installed under `~/.hack-next` without editing `PATH`. On
+Apple Silicon macOS, invoking `"$HOME/.hack-next/bin/hack-next"` (abbreviated
+`hack-next` in prose below) selects **native by default** with its receipt-owned
+homes — pass `HACK_RUNTIME_BACKEND=compose` to run the same candidate on
+Compose. On Linux, `hack-next` is Compose-only. Use a disposable project with
+synthetic data. Native does not move Compose/Docker volumes or support every
+Compose feature. Project config format (`.hack/hack.config.json` vs
+`.hack/docker-compose.yml`) and `runtime.engine` (`compose` vs `native`) are
+separate choices; do not run `hack config set runtime.engine native` with
+stable `v4.3.1`. Read [the limits](limits.md) first.
 
 ```mermaid
 ---
@@ -33,16 +39,22 @@ stateDiagram-v2
 
 ## Prepare the runtime
 
-From your project, choose native and prepare the bundled Hack VMM runtime (via
-`hack-next` on the current `v5.0.0-next.38` candidate channel, or standard Apple
-Silicon v5 builds once promoted; see
-[Turn on the native engine (preview)](../install.md#turn-on-the-native-engine-preview)):
+Install the `v5.0.0-next.38` candidate first ([Install a Hack prerelease](install.md)).
+Because `hack-next-install.sh` does not edit `PATH`, invoke the candidate
+launcher directly as `"$HOME/.hack-next/bin/hack-next"` (prose shorthand
+`hack-next` below refers to this path). On Apple Silicon macOS, that launcher
+already selects the native engine with its receipt-owned homes, so you do not
+need to edit `runtime.engine` (and must not write `runtime.engine` using stable
+`v4.3.1`). Once v5 promotes to standard `hack`, Compose stays the default and
+you opt in with `hack config set runtime.engine native` ([Turn on the native
+engine (preview)](../install.md#turn-on-the-native-engine-preview)).
+
+Prepare the bundled Hack VMM runtime once for this candidate home:
 
 ```sh
-hack config set runtime.engine native
-hack native setup
+"$HOME/.hack-next/bin/hack-next" native setup
 # Noninteractive downloads need explicit consent:
-hack native setup --accept-downloads --json
+"$HOME/.hack-next/bin/hack-next" native setup --accept-downloads --json
 ```
 
 Setup shows file sizes, download hosts, hashes and locations, then asks once for
@@ -69,7 +81,7 @@ A first start also needs 58 GiB of free disk and 10 GiB of available memory
 `native start capacity`.
 
 ```sh
-hack doctor --native-preflight --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project
 ```
 
 Native `hack up` selects Compose profiles as Compose does: `--profile`, else
@@ -97,9 +109,9 @@ env files native reads, which declarations refuse and how to fix them.
 ## Start, check and stop
 
 ```sh
-hack up --detach --path /absolute/project
-hack ps --path /absolute/project
-hack logs api --no-follow --tail 50 --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" up --detach --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" ps --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" logs api --no-follow --tail 50 --path /absolute/project
 ```
 
 Replace `api` with a service in your project. Start still checks images, source
@@ -532,8 +544,8 @@ For Compose-format native projects, set `HACK_NATIVE_SLEEP=1` to pause a
 running project instead of stopping and removing its containers:
 
 ```sh
-HACK_NATIVE_SLEEP=1 hack down --path /absolute/project
-HACK_NATIVE_SLEEP=1 hack up --detach --path /absolute/project
+HACK_NATIVE_SLEEP=1 "$HOME/.hack-next/bin/hack-next" down --path /absolute/project
+HACK_NATIVE_SLEEP=1 "$HOME/.hack-next/bin/hack-next" up --detach --path /absolute/project
 ```
 
 - `HACK_NATIVE_SLEEP=1 hack down` pauses the project's containers in place
@@ -551,12 +563,27 @@ you stop it with plain `hack down` or stop the pool VM via the native executor's
 
 ## Back to Compose
 
-After `hack down` confirms the native project has stopped, switch its setting:
+After `"$HOME/.hack-next/bin/hack-next" down --path /absolute/project` confirms
+the native project has stopped, return to Compose with your stable `hack`
+install (`hack up --detach --path /absolute/project`), or run the same candidate
+on Compose with `HACK_RUNTIME_BACKEND=compose`:
 
 ```sh
-hack config set --path /absolute/project runtime.engine compose
+"$HOME/.hack-next/bin/hack-next" down --path /absolute/project
+# Return on stable Hack:
 hack up --detach --path /absolute/project
+# Or test Compose with the candidate (shares ~/.hack; stop stable hackd first):
+HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --detach --path /absolute/project
 ```
+
+Candidate Compose mode uses your ordinary `~/.hack` home rather than the
+private native home, so stop stable `hackd` before running `hack-next` on
+Compose (see [stop stable hackd before a Compose run](install.md#stop-stable-hackd-before-a-compose-run)).
+Under `hack-next`, `runtime.engine` is ignored because the launcher always
+exports `HACK_RUNTIME_BACKEND`. On a standard v5 install once promoted (where
+`runtime.engine` selects the backend), switch back with
+`hack config set --path /absolute/project runtime.engine compose` and
+`hack up --detach --path /absolute/project`.
 
 Native data stays in the native home. Compose uses its own volumes and images.
 

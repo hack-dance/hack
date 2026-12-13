@@ -63,10 +63,14 @@ each page distinguishes the compatibility audit from its original execution note
 
 An opt-in preview for Apple Silicon Macs powered by bundled **Hack VMM**
 (`hack-vmm` with `libkrun`). Published stable (`v4.3.1`) runs Docker Compose
-only; the native preview ships today in the opt-in `hack-next` v5 candidate
-(`v5.0.0-next.38`) and will bundle in standard Apple Silicon v5 releases once v5
-promotes. Compose stays the default everywhere. We make no speed, memory or
-battery claim for native.
+only; standard v5 builds will default to Compose once v5 promotes (opting into
+native via `runtime.engine` on Apple Silicon). Choosing the current
+`v5.0.0-next.38` `hack-next` candidate (`"$HOME/.hack-next/bin/hack-next"`,
+installed under `~/.hack-next` without editing `PATH`) selects **native by
+default on Apple Silicon macOS** with its receipt-owned homes (pass
+`HACK_RUNTIME_BACKEND=compose` to run the candidate on Compose; on Linux,
+`hack-next` is Compose-only). We make no speed, memory or battery claim for
+native.
 
 - [Try native on Apple Silicon](native/start.md): enable, prepare, start, wait for readiness (`--wait`), recover and return to Compose.
 - [Overview](native/overview.md): what Hack VMM is, config format vs engine choice, and why to try it.

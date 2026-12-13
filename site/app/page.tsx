@@ -651,10 +651,13 @@ export default function Home() {
                 <code>hack tools plan</code>.
               </p>
               <p className="vs-note">
-                On macOS and Linux, Docker Compose is the default (published
-                stable {stable ?? "v4"} runs Compose). On Apple Silicon, the{" "}
-                {nextTag} candidate adds Hack VMM as an opt-in preview. In a
-                sandbox, the machine's Docker. Same config either way.
+                Published stable {stable ?? "v4"} runs Docker Compose only, and
+                standard v5 keeps Compose as its default once promoted. Opting
+                into the {nextTag} <code>hack-next</code> candidate (invoked via{" "}
+                <code>"$HOME/.hack-next/bin/hack-next"</code>) selects Hack VMM
+                native by default on Apple Silicon (pass{" "}
+                <code>HACK_RUNTIME_BACKEND=compose</code> for Compose) and stays
+                Compose-only on Linux. Same config either way.
               </p>
             </div>
           </div>
@@ -740,13 +743,18 @@ export default function Home() {
               <Fig number="12">hack vmm (apple silicon preview)</Fig>
               <h2>Hack VMM on Apple Silicon. Opt-in preview.</h2>
               <p>
-                Published stable ({stable ?? "v4"}) runs Docker Compose on macOS
-                and Linux. The current v5 candidate ({nextTag}, installed beside
-                stable via <code>hack-next</code>) bundles <b>Hack VMM</b> (
-                <code>hack-vmm</code> with <code>libkrun</code>) on Apple
-                Silicon macOS so prepared projects can run containers in a Linux
-                VM without Docker Desktop or OrbStack. Compose stays the default
-                everywhere.
+                Published stable ({stable ?? "v4"}) runs Docker Compose only,
+                and standard v5 will default to Compose once promoted (with{" "}
+                <code>runtime.engine</code> opting into native on Apple
+                Silicon). Choosing the current {nextTag} candidate channel (
+                <code>"$HOME/.hack-next/bin/hack-next"</code>, abbreviated{" "}
+                <code>hack-next</code> below; the installer does not edit{" "}
+                <code>PATH</code>) bundles <b>Hack VMM</b> (
+                <code>hack-vmm</code> with <code>libkrun</code>) and selects{" "}
+                <b>native by default on Apple Silicon macOS</b> with its own
+                receipt-owned homes — pass{" "}
+                <code>HACK_RUNTIME_BACKEND=compose</code> to run the candidate
+                on Compose. On Linux, <code>hack-next</code> is Compose-only.
               </p>
               <ul className="plus">
                 <li>
@@ -754,8 +762,9 @@ export default function Home() {
                   <code>.hack/hack.config.json</code> (
                   <code>schema_version: 1</code>) and legacy{" "}
                   <code>.hack/docker-compose.yml</code> are file formats;{" "}
-                  <code>runtime.engine</code> (<code>compose</code> or{" "}
-                  <code>native</code>) is chosen separately.
+                  <code>runtime.engine</code> (<code>compose</code> default vs{" "}
+                  <code>native</code> on standard v5) is a separate setting and
+                  is not supported by v4.3.1.
                 </li>
                 <li>
                   <b>
@@ -769,12 +778,15 @@ export default function Home() {
                 </li>
                 <li>
                   <b>Explicit setup and recovery.</b>{" "}
-                  <code>hack-next native setup</code> verifies bundled Hack VMM
-                  files and asks once before downloading pinned dependencies;{" "}
-                  <code>hack-next doctor --native-preflight</code> checks
-                  Compose compatibility first, and{" "}
-                  <code>hack-next down --recover</code> reconciles interrupted
-                  stops without deleting unowned data.
+                  <code>"$HOME/.hack-next/bin/hack-next" native setup</code>{" "}
+                  verifies bundled Hack VMM files and asks once before
+                  downloading pinned dependencies;{" "}
+                  <code>
+                    "$HOME/.hack-next/bin/hack-next" doctor --native-preflight
+                  </code>{" "}
+                  checks Compose compatibility first, and{" "}
+                  <code>"$HOME/.hack-next/bin/hack-next" down --recover</code>{" "}
+                  reconciles interrupted stops without deleting unowned data.
                 </li>
                 <li>
                   <b>No unverified benchmarks.</b> Speed and resource figures

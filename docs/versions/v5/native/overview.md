@@ -2,11 +2,16 @@
 
 The native backend is a second way for Hack to run your project. It is an opt-in
 preview for Apple Silicon macOS using **Hack VMM** (`hack-vmm` with `libkrun`).
-Published stable Hack (`v4.3.1`) runs Docker Compose only; the native preview
-ships today through the separate `hack-next` v5 candidate channel
-(`v5.0.0-next.38`) and will bundle in standard Apple Silicon v5 releases once v5
-promotes. Hack uses Compose by default everywhere. To change the setting, see
-[Turn on the native engine (preview)](../install.md#turn-on-the-native-engine-preview).
+Published stable Hack (`v4.3.1`) runs Docker Compose only, and standard v5
+releases will default to Compose on every platform once v5 promotes (with
+`runtime.engine` opting into native on Apple Silicon; see
+[Turn on the native engine (preview)](../install.md#turn-on-the-native-engine-preview)).
+Today, the native preview ships through the opt-in `hack-next` v5 candidate
+channel (`v5.0.0-next.38`, invoked via `"$HOME/.hack-next/bin/hack-next"`). On
+Apple Silicon macOS, invoking `"$HOME/.hack-next/bin/hack-next"` selects
+**native by default** with its receipt-owned homes (set
+`HACK_RUNTIME_BACKEND=compose` to run the candidate on Compose); on Linux,
+`hack-next` is Compose-only and refuses native.
 
 Native setup, live log following, and full real-VM acceptance remain **under verification**;
 start with disposable projects and synthetic data. See
@@ -33,7 +38,12 @@ Project file format (native-format `.hack/hack.config.json` with
 
 ## What it is not
 
-- **Opt-in.** Set `runtime.engine` per project or globally on Apple Silicon macOS.
+- **Opt-in channel or setting.** On the current `v5.0.0-next.38` candidate,
+  opting into `"$HOME/.hack-next/bin/hack-next"` selects native by default on
+  Apple Silicon (override with `HACK_RUNTIME_BACKEND=compose`). Once v5 promotes
+  to standard `hack`, Compose stays the default and `runtime.engine` opts in per
+  project or globally on Apple Silicon macOS (do not write `runtime.engine`
+  with stable `v4.3.1`).
 - **Not for every platform.** It runs on Apple Silicon macOS only. Intel Macs,
   Linux and Windows use Compose.
 - **Not a full replacement for Compose yet.** It supports a limited set of commands

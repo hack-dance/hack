@@ -2,13 +2,18 @@
 
 The native backend is an opt-in preview for Apple Silicon Macs using bundled
 **Hack VMM** (`hack-vmm`). Published stable Hack (`v4.3.1`) runs Docker Compose
-only; today the native preview ships through the opt-in `hack-next` v5 candidate
-channel (`v5.0.0-next.38`) and will bundle in standard Apple Silicon v5 releases
-once v5 promotes. Prepare its runtime with `hack native setup` (or
-`hack-next native setup` on the candidate channel). Native setup and full
-real-VM acceptance remain **under verification**: setup success does not prove
-that a VM or your application works. Use a disposable project and synthetic
-data. Read [the limits](limits.md) first.
+only, and standard v5 releases will default to Compose once v5 promotes (with
+`runtime.engine` opting into native on Apple Silicon). Today the native preview
+ships through the opt-in `hack-next` v5 candidate channel (`v5.0.0-next.38`),
+where invoking `"$HOME/.hack-next/bin/hack-next"` on Apple Silicon selects
+native by default with its receipt-owned homes (`HACK_RUNTIME_BACKEND=compose`
+runs the candidate on Compose; Linux `hack-next` is Compose-only). Prepare its
+runtime with `"$HOME/.hack-next/bin/hack-next" native setup` (or
+`hack native setup` on standard Apple Silicon v5 releases once promoted; do not
+run `hack config set runtime.engine native` with stable `v4.3.1`). Native setup
+and full real-VM acceptance remain **under verification**: setup success does
+not prove that a VM or your application works. Use a disposable project and
+synthetic data. Read [the limits](limits.md) first.
 
 Apple Silicon v5 builds (`hack-next` candidate bundles today, and `assets/native/`
 in standard Apple Silicon v5 releases once promoted) include the native executor

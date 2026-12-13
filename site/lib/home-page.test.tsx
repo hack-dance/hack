@@ -70,12 +70,17 @@ test("homepage distinguishes stable v4.3.1 from candidate v5.0.0-next.38 and omi
   expect(visibleText).toContain("Hack VMM");
   expect(visibleText).toContain("hack-vmm");
   expect(visibleText).toContain("runtime.engine");
+  expect(visibleText).toContain("&quot;$HOME/.hack-next/bin/hack-next&quot;");
+  expect(visibleText).toContain("HACK_RUNTIME_BACKEND=compose");
+  expect(visibleText).toContain("native by default on Apple Silicon");
   expect(visibleText).toContain("hack-next up -d --wait");
-  expect(visibleText).toContain("hack-next data export");
-  expect(visibleText).toContain("hack-next down --recover");
+  expect(visibleText).toContain("data export");
+  expect(visibleText).toContain("down --recover");
   expect(html).toContain("/docs/v5/upgrade");
 
-  // No literal/double-escaped HTML entities or nonexistent CLI commands leak into panels.
+  // Do not contradict the Apple Silicon hack-next launcher default or leak broken entities/commands.
+  expect(visibleText).not.toContain("Compose stays the default everywhere");
+  expect(visibleText).not.toContain("Compose by default everywhere");
   expect(html).not.toContain("&amp;lt;");
   expect(html).not.toContain("&amp;gt;");
   expect(html).not.toContain("&amp;amp;");

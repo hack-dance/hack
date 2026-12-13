@@ -130,33 +130,36 @@ STRIPE_KEY     api    production   <a>encrypted</a>
 SESSION_KEY    api    default      <a>encrypted</a>`;
 
 export const nativePreviewPanel = `<f># Apple Silicon v5 candidate (hack-next) · bundled hack-vmm</f>
-<f>$</f> hack-next native setup              <f># verifies hack-vmm + downloads with consent</f>
-<f>$</f> hack-next doctor --native-preflight <f># checks Compose compatibility first</f>
-<f>$</f> hack-next up -d --wait              <f># waits until services and routes answer</f>
-<f>$</f> hack-next up -d --timings           <f># measures native startup spans on stderr</f>
-<f>$</f> hack-next down                      <f># stops containers, keeps native volumes</f>
-<f>$</f> hack-next down --recover            <f># reconciles an interrupted stop safely</f>
+<f># the candidate installer does not edit PATH; invoke its launcher directly:</f>
+<f>$</f> "$HOME/.hack-next/bin/hack-next" native setup              <f># verifies hack-vmm + downloads with consent</f>
+<f>$</f> "$HOME/.hack-next/bin/hack-next" doctor --native-preflight <f># checks Compose compatibility first</f>
+<f>$</f> "$HOME/.hack-next/bin/hack-next" up -d --wait              <f># native by default on Apple Silicon</f>
+<f>$</f> "$HOME/.hack-next/bin/hack-next" up -d --timings           <f># measures native startup spans on stderr</f>
+<f>$</f> "$HOME/.hack-next/bin/hack-next" down                      <f># stops containers, keeps native volumes</f>
+<f>$</f> "$HOME/.hack-next/bin/hack-next" down --recover            <f># reconciles an interrupted stop safely</f>
+<f>$</f> HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" ps <f># Compose on the same candidate</f>
 
 <f>config format (.hack/hack.config.json vs docker-compose.yml) and</f>
-<f>runtime.engine (compose default vs native preview) are separate choices.</f>`;
+<f>runtime.engine (standard v5 setting) stay separate from the hack-next launcher default.</f>`;
 
-export const resourcesPanel = `<f># v5 candidate (hack-next) inspection and backup commands</f>
-<f>$</f> hack-next resources list --json      <f># containers, volumes and disk use</f>
-<f>$</f> hack-next usage --json --by-service  <f># live CPU and memory per service</f>
-<f>$</f> hack-next native disk-usage --json   <f># native home disk use without booting the VM</f>
-<f>$</f> hack-next data export                <f># verified backup of stopped Compose volumes</f>
-<f>$</f> hack-next data import BACKUP_DIR     <f># restores into empty Compose volumes only</f>
-<f>$</f> hack down                            <f># stops services, retains data (v4 and v5)</f>
+export const resourcesPanel = `<f># v5 candidate ("$HOME/.hack-next/bin/hack-next"; shorthand: hack-next)</f>
+<f>$</f> "$HOME/.hack-next/bin/hack-next" resources list --json      <f># containers, volumes and disk use</f>
+<f>$</f> "$HOME/.hack-next/bin/hack-next" usage --json --by-service  <f># live CPU and memory per service</f>
+<f>$</f> "$HOME/.hack-next/bin/hack-next" native disk-usage --json   <f># native home disk use without booting the VM</f>
+<f>$</f> HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" data export <f># stopped Compose volumes</f>
+<f>$</f> HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" data import BACKUP_DIR <f># empty Compose volumes</f>
+<f>$</f> hack down                                                   <f># stops services, retains data (v4 and v5)</f>
 
 <f>Compose/Docker volumes and native volumes stay separate; neither migrates automatically.</f>
+<f>Compose-mode hack-next shares ~/.hack with stable; stop stable hackd first.</f>
 <f>Cleanup previews with --dry-run and deletes only ownership-proven unused resources.</f>`;
 
 export const worksWith = `<k>[x]</k> compose files   <d>run as they are (v4 and v5), or author v5 hack.config.json</d>
 <k>[x]</k> dockerfiles     <d>and any OCI image</d>
 <k>[x]</k> any stack       <d>node, python, go, rust, php, ruby</d>
-<k>[x]</k> macos           <d>apple silicon and intel (compose); apple silicon (hack-vmm preview)</d>
-<k>[x]</k> linux           <d>x86_64 and arm64 (compose)</d>
-<k>[x]</k> docker          <d>required for compose (default); optional on apple silicon preview</d>
+<k>[x]</k> macos           <d>apple silicon and intel (compose); apple silicon (hack-next native default)</d>
+<k>[x]</k> linux           <d>x86_64 and arm64 (compose only, including hack-next)</d>
+<k>[x]</k> docker          <d>required on compose (v4 stable, Linux, standard v5 default); optional on Apple Silicon hack-next</d>
 <k>[x]</k> agents          <d>claude code, codex, cursor</d>
 <k>[x]</k> v4 projects     <d>same commands, same .hack folder, reversible v5 upgrade</d>`;
 

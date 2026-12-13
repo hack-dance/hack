@@ -2,13 +2,17 @@
 
 This page sets up a project that already runs on the Compose backend so that it
 also runs on native, without editing its Compose file where native can avoid it.
-Stop the project on Compose first, then choose native from its directory.
-See [Try native](start.md) for runtime setup.
+Stop the project on Compose first, then run setup through the `v5.0.0-next.38`
+Apple Silicon candidate launcher (`"$HOME/.hack-next/bin/hack-next"`, which
+selects native by default with its receipt-owned homes; do not run
+`hack config set runtime.engine native` with stable `v4.3.1`). Once v5 promotes
+to standard `hack`, opt into native per project with
+`hack config set runtime.engine native`. See [Try native](start.md) for runtime
+setup.
 
 ```sh
 hack down
-hack config set runtime.engine native
-hack native setup
+"$HOME/.hack-next/bin/hack-next" native setup
 ```
 
 Native is a preview. Keep a copy of any data you care about; native does not move
@@ -22,7 +26,7 @@ on a start that creates its data volume and uses the fast defaults with retained
 ## 1. List the blockers
 
 ```sh
-hack doctor --native-preflight --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project
 ```
 
 Add `--profile` if the project uses profiles. Preflight starts nothing. Work
@@ -204,8 +208,8 @@ once the first `up` has created it.
 Finish steps 2 to 4 first: the routes and hostnames are read at `up`.
 
 ```sh
-hack up --detach --path /absolute/project
-hack ps --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" up --detach --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" ps --path /absolute/project
 ```
 
 A project that builds images builds them on this `up`. With HTTPS selected,
@@ -213,7 +217,7 @@ this first `up` creates the native CA. While the project runs, let Doctor instal
 and check one route:
 
 ```sh
-hack doctor --fix --browser-url https://web.my-app.v5.example:18443
+"$HOME/.hack-next/bin/hack-next" doctor --fix --browser-url https://web.my-app.v5.example:18443
 ```
 
 Doctor installs only the verified live root, after your confirmation and the macOS
@@ -224,7 +228,7 @@ running VM does not prove the app works. Stop it
 when you are done:
 
 ```sh
-hack down --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" down --path /absolute/project
 ```
 
 To go back, run the project with `HACK_RUNTIME_BACKEND=compose`, as described in

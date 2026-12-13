@@ -36,11 +36,16 @@ unreviewed download through a shell. Managed containers use the slim path in
 \`hack-remote\`; slim mode does not provision a full container runtime.
 
 Stable runs projects on Compose by default. Hack v4 stable releases run Docker
-Compose only and do not include v5's native engine. On Apple Silicon macOS, the
-opt-in native engine preview (Hack VMM, \`hack-vmm\`) ships today in the
-\`hack-next\` v5 candidate channel (\`5.0.0-next.N\`) and will bundle in standard
-Apple Silicon v5 builds once v5 promotes. Selecting and preparing it is the
-\`hack-native\` skill.
+Compose only and do not include v5's native engine (do not write
+\`runtime.engine\` with v4 stable). Standard v5 releases will keep Compose as
+the default once v5 promotes, with \`runtime.engine\` opting into native on
+Apple Silicon. Today, the opt-in native engine preview (Hack VMM, \`hack-vmm\`)
+ships in the \`hack-next\` v5 candidate channel (\`5.0.0-next.N\`, invoked as
+\`"$HOME/.hack-next/bin/hack-next"\` because installation does not edit
+\`PATH\`): on Apple Silicon macOS, \`hack-next\` selects native by default with
+its receipt-owned homes (\`HACK_RUNTIME_BACKEND=compose\` switches the candidate
+to Compose), while Linux \`hack-next\` is Compose-only. Selecting and preparing
+it is the \`hack-native\` skill.
 
 ## Update stable
 

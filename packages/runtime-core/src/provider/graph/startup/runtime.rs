@@ -118,6 +118,11 @@ pub struct HostRelayRuntime {
         Option<crate::provider::graph::foreground::publishers::EarlyPublications>,
     #[cfg(target_os = "macos")]
     pub(in crate::provider::graph) extension_input: Option<super::super::extend::Input>,
+    /// Keyed digest of the private input this owner's services started with,
+    /// for in-place restart only. Cleared when an append starts more services.
+    #[cfg(target_os = "macos")]
+    pub(in crate::provider::graph) managed_digest:
+        Option<super::super::restart_in_place::ManagedDigest>,
     /// Sticky: a dependency rebind wrote its journal and did not complete. Its
     /// effects are unconfirmed, so automatic refresh must never try again.
     rebind_unconfirmed: bool,
@@ -739,6 +744,8 @@ impl HostRelayRuntime {
             early_publications: None,
             #[cfg(target_os = "macos")]
             extension_input: None,
+            #[cfg(target_os = "macos")]
+            managed_digest: None,
             rebind_unconfirmed: false,
             dependency_reservation,
         })

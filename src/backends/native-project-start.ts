@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { noteActivityFailedServices } from "../lib/activity-log.ts";
 import type { BranchDroppedSites } from "../lib/branch-hosts.ts";
 import { currentLauncherCommand } from "../lib/candidate-launcher.ts";
@@ -33,6 +34,7 @@ import {
   reportNativeImageWork,
   reportNativeStartLeaseWait,
 } from "../lib/native-detached-up.ts";
+import { NativeInPlaceRestartFailedError } from "../lib/native-in-place-restart-failure.ts";
 import {
   describeNativeProcessRefusals,
   type NativeProcessRefusal,
@@ -164,7 +166,12 @@ import {
   type NativeForegroundStopCommands,
   nativeForegroundStopSignals,
 } from "./native-project-foreground-stop.ts";
-import { isNativeHttpsProbePath } from "./native-project-https.ts";
+import {
+  inspectActiveNativeHttpsOwner,
+  isNativeHttpsProbePath,
+  verifyActiveNativeHttpsConnection,
+  verifyNativeHttpsHostname,
+} from "./native-project-https.ts";
 import { admitNativeProjectImages } from "./native-project-image-admission.ts";
 import {
   mergeNativeShellEnvironment,
@@ -691,6 +698,92 @@ function httpsVerificationFailed(code: string): Error {
  * before any service of the run was requested, and the start's cleanup (hooks,
  * finalization) then completed: nothing of the new run was admitted.
  */
+/**
+ * An experimental in-place restart (HACK-3478) did not run: either its
+ * selection failed before any request was sent, or the live owner refused it
+ * with `graph_restart_in_place_refused` before any effect. Nothing changed,
+ * so the caller may run the full restart. No other error permits that.
+ */
+export class NativeInPlaceRestartIneligibleError extends Error {
+  constructor() {
+    super("Native in-place restart is not applicable; nothing was changed.");
+    this.name = "NativeInPlaceRestartIneligibleError";
+  }
+}
+
+/** The owner's code for an in-place restart refused before any effect. */
+export const NATIVE_IN_PLACE_RESTART_REFUSED = "graph_restart_in_place_refused";
+/** The owner's code for a failure after the stop whose rollback settled. */
+export const NATIVE_IN_PLACE_RESTART_ROLLED_BACK = "graph_restart_rolled_back";
+
+const OWNER_CODE = /^[a-z0-9_]{1,64}$/;
+
+/**
+ * An in-place restart that was sent and did not succeed. Never a fallback:
+ * the services were stopped, so the report names what is known and the way
+ * back, under the strict contract (`--wait`'s failure model: services stopped,
+ * data retained, nonzero exit).
+ * - `graph_restart_rolled_back`: the owner confirmed its rollback settled
+ *   (for example a service did not become ready in the start budget): the
+ *   services are stopped again, data retained.
+ * - `graph_extend_incomplete`: the owner could not confirm its rollback.
+ * - anything else (another owner code, or a lost reply): the outcome is not
+ *   confirmed, so no state is claimed.
+ */
+/**
+ * The live HTTPS owner as a verification frontend, without a lease: each
+ * response must come from that owner's exact receipted listener, as for a
+ * leased frontend. The owner's port must be the selected one.
+ */
+async function nativeInPlaceHttpsFrontend(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly httpsPort: number;
+  readonly invoke: typeof invokeNativeRuntime;
+}) {
+  const owner = await inspectActiveNativeHttpsOwner({
+    runtime: opts.runtime,
+    invoke: opts.invoke,
+  });
+  if (owner.httpsPort !== opts.httpsPort) {
+    throw httpsVerificationFailed("OWNER_PORT");
+  }
+  return {
+    httpsPort: owner.httpsPort,
+    verifyHostname: (hostname: string, path: string) =>
+      verifyNativeHttpsHostname(
+        hostname,
+        owner.httpsPort,
+        owner.caPath,
+        path,
+        (peerPort) =>
+          verifyActiveNativeHttpsConnection({
+            runtime: opts.runtime,
+            owner,
+            peerPort,
+            invoke: opts.invoke,
+          })
+      ),
+  };
+}
+
+export function nativeInPlaceRestartFailure(
+  error: unknown
+): NativeInPlaceRestartFailedError {
+  const cause =
+    error instanceof NativeRuntimeRequestError &&
+    error.nativeCauseCode !== undefined &&
+    OWNER_CODE.test(error.nativeCauseCode)
+      ? error.nativeCauseCode
+      : undefined;
+  if (cause === NATIVE_IN_PLACE_RESTART_ROLLED_BACK) {
+    return new NativeInPlaceRestartFailedError("rolled_back");
+  }
+  if (cause === "graph_extend_incomplete") {
+    return new NativeInPlaceRestartFailedError("incomplete");
+  }
+  return new NativeInPlaceRestartFailedError("unconfirmed");
+}
+
 export class NativeStartupCanceledError extends ClosedCliError {
   readonly interruptedExit: number;
   readonly beforeServices: boolean;
@@ -2246,7 +2339,15 @@ async function selectNativeStartup(opts: {
   readonly load: typeof loadNativeProjectRun;
   readonly invoke: typeof invokeNativeRuntime;
   readonly signal?: AbortSignal;
+  /** Experimental in-place restart of exactly this live run (HACK-3478). */
+  readonly inPlaceRestart?: NativeProjectRun;
 }) {
+  if (opts.inPlaceRestart) {
+    return await selectNativeInPlaceRestart({
+      ...opts,
+      run: opts.inPlaceRestart,
+    });
+  }
   const retained = await opts.load(opts.scope);
   const selection =
     retained && !opts.restore
@@ -2382,6 +2483,57 @@ async function selectNativeStartup(opts: {
     extension: undefined,
     wakeSleeping: undefined,
   };
+}
+
+/**
+ * Select the live graph of exactly `run` for an in-place restart. Every
+ * failure here happens before any request that could change the graph, so it
+ * is reported as ineligible (a stop request keeps its own error).
+ */
+async function selectNativeInPlaceRestart(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly scope: NativeProjectRunScope;
+  readonly run: NativeProjectRun;
+  readonly load: typeof loadNativeProjectRun;
+  readonly invoke: typeof invokeNativeRuntime;
+  readonly signal?: AbortSignal;
+}) {
+  try {
+    const retained = await opts.load(opts.scope);
+    if (!(retained && isDeepStrictEqual(retained, opts.run))) {
+      throw new NativeInPlaceRestartIneligibleError();
+    }
+    const selection = retainedStartupSelection({ run: retained });
+    const extension = await selectNativeGraphExtension({
+      runtime: opts.runtime,
+      scope: opts.scope,
+      run: retained,
+      invoke: opts.invoke,
+      signal: opts.signal,
+      onSleeping: () => undefined,
+    });
+    // A sleeping, stopped or still starting graph returns no extension.
+    if (!extension) {
+      throw new NativeInPlaceRestartIneligibleError();
+    }
+    return {
+      retained,
+      restore: undefined,
+      selection,
+      retainedFlags: [] as string[],
+      extension,
+      wakeSleeping: undefined,
+    };
+  } catch (error) {
+    if (
+      opts.signal?.aborted ||
+      (error instanceof NativeRuntimeRequestError &&
+        error.stopSignal !== undefined)
+    ) {
+      throw error;
+    }
+    throw new NativeInPlaceRestartIneligibleError();
+  }
 }
 
 function nativeGraphStillStarting() {
@@ -3093,6 +3245,20 @@ function reportStopped(opts: {
 
 type NativeProjectStartOptions = {
   /**
+   * Experimental (HACK-3478): restart exactly this live run in place through
+   * its owner instead of starting a new one. Refusals before any effect throw
+   * {@link NativeInPlaceRestartIneligibleError}; nothing else may fall back.
+   */
+  readonly inPlaceRestart?: NativeProjectRun;
+  /**
+   * Called immediately before the in-place restart request is sent. Until
+   * then nothing could have changed the graph; from then on no failure may
+   * fall back to a full restart.
+   */
+  readonly onInPlaceDispatch?: () => void;
+  /** The owner confirmed an in-place restart, before ready is reported. */
+  readonly onInPlaceApplied?: () => void;
+  /**
    * Build images a restart preflight verified before it stopped the old graph:
    * those services are pinned as they are and never built again (HACK-2533).
    */
@@ -3149,6 +3315,11 @@ type NativeProjectStartOptions = {
       readonly readiness: "warming" | "ready";
       /** Routed services whose routes are not checked yet; empty when ready. */
       readonly warming: readonly string[];
+      /**
+       * Experimental in-place restart (HACK-3478): strict contract, reported
+       * only with `ready` after the owner confirmed every service ready.
+       */
+      readonly restart?: "in-place";
     },
     addresses: readonly string[]
   ) => void | Promise<void>;
@@ -3573,6 +3744,66 @@ async function nativeCombinedExtensionInput(opts: {
   }
 }
 
+/**
+ * What an in-place restart changes in a targeted-start request: every service
+ * may be stopped by a cancel, the owner's flag, the stop's own allowance
+ * (`STOP_ALLOWANCE`, 45 s, as a full restart's stop has its own budget), and
+ * the result's contract marker.
+ */
+function nativeInPlaceRequest(inPlace: boolean) {
+  return inPlace
+    ? {
+        ready: new Set<string>(),
+        flags: ["--restart-in-place"],
+        stopAllowanceMs: 45_000,
+        result: { restart: "in-place" as const },
+      }
+    : { ready: undefined, flags: [], stopAllowanceMs: 0, result: {} };
+}
+
+/**
+ * The strict contract after the owner's ok reply: routes and published ports
+ * answer, as `--wait` proves them, before anything reports ready.
+ */
+async function confirmNativeInPlaceRestart(opts: {
+  readonly opts: NativeProjectStartOptions;
+  readonly verifyInPlace: (() => Promise<void>) | undefined;
+  readonly signal: AbortSignal;
+}): Promise<void> {
+  try {
+    await opts.verifyInPlace?.();
+  } catch (error) {
+    if (opts.signal.aborted) {
+      throw error;
+    }
+    throw new NativeInPlaceRestartFailedError("unverified");
+  }
+  opts.opts.onInPlaceApplied?.();
+}
+
+/**
+ * Only the owner's explicit refusal before any effect permits a fallback; a
+ * request that was sent and not confirmed is reported, never as success or a
+ * fallback. A stop request keeps the start's own cancellation handling.
+ */
+function nativeInPlaceDispatchError(opts: {
+  readonly error: unknown;
+  readonly dispatched: boolean;
+  readonly aborted: boolean;
+}): Error | undefined {
+  const { error, dispatched, aborted } = opts;
+  if (aborted || error instanceof NativeInPlaceRestartFailedError) {
+    return;
+  }
+  if (
+    error instanceof NativeRuntimeRequestError &&
+    error.nativeCauseCode === NATIVE_IN_PLACE_RESTART_REFUSED
+  ) {
+    return new NativeInPlaceRestartIneligibleError();
+  }
+  return dispatched ? nativeInPlaceRestartFailure(error) : undefined;
+}
+
 async function extendNativeProjectGraph({
   opts,
   deps,
@@ -3588,6 +3819,7 @@ async function extendNativeProjectGraph({
   signal,
   forceSignal,
   admitted,
+  verifyInPlace,
 }: {
   readonly opts: NativeProjectStartOptions;
   readonly deps: Pick<Dependencies, "invoke" | "warn">;
@@ -3605,13 +3837,19 @@ async function extendNativeProjectGraph({
   readonly signal: AbortSignal;
   readonly forceSignal: AbortSignal;
   readonly admitted: (rollback: NativeAppendRollback) => void;
+  /** In-place restart: the strict readiness checks after the owner's reply. */
+  readonly verifyInPlace?: () => Promise<void>;
 }): Promise<number> {
   const run = extension.run.run;
   const services = [...nativeReviewedActiveServices(review.report.plan)].sort();
+  const inPlace = opts.inPlaceRestart !== undefined;
+  const request = nativeInPlaceRequest(inPlace);
+  let dispatched = false;
   const appendRollback = nativeAppendRollback({
     plan: review.report.plan,
     selected: services,
-    ready: extension.ready,
+    // An in-place restart stops every service, so a cancel may stop them all.
+    ready: request.ready ?? extension.ready,
     owned: extension.images,
   });
   const delivery = nativeEnvironmentDelivery({
@@ -3647,6 +3885,10 @@ async function extendNativeProjectGraph({
     requireActiveStartup(signal);
     progress({ phase: "services", services, appendRollback });
     admitted(appendRollback);
+    if (inPlace) {
+      dispatched = true;
+      opts.onInPlaceDispatch?.();
+    }
     const response = await deps.invoke({
       runtime: opts.runtime,
       cwd: opts.scope.projectRoot,
@@ -3668,10 +3910,13 @@ async function extendNativeProjectGraph({
         ...delivery.flags,
         "--timeout-seconds",
         String(budgetSeconds),
+        ...request.flags,
         "--json",
       ],
       privateInput: delivery.payload,
-      timeoutMs: budgetSeconds * 1000 + 15_000,
+      // An in-place restart's stop has its own allowance in the owner
+      // (`STOP_ALLOWANCE`, 45 s), as a full restart's stop has its own budget.
+      timeoutMs: budgetSeconds * 1000 + 15_000 + request.stopAllowanceMs,
       signal,
       appendCancellation: { waitMs: appendRollback.waitMs, forceSignal },
     });
@@ -3697,6 +3942,9 @@ async function extendNativeProjectGraph({
     ) {
       throw unconfirmed("the targeted start result");
     }
+    if (inPlace) {
+      await confirmNativeInPlaceRestart({ opts, verifyInPlace, signal });
+    }
     const readiness = response.receipt.readiness;
     const started = nativeExtensionServiceSet(response.started, services);
     const changed = nativeExtensionServiceSet(response.changed, services);
@@ -3715,12 +3963,23 @@ async function extendNativeProjectGraph({
         ...(warnings.length ? { warnings } : {}),
         readiness: "ready",
         warming: [],
+        ...request.result,
       },
       nativeClosingPortAddresses(review.report.plan)
     );
     progress({ phase: "ready", services, run, endpoints: [] });
     return 0;
   } catch (error) {
+    if (inPlace) {
+      const report = nativeInPlaceDispatchError({
+        error,
+        dispatched,
+        aborted: signal.aborted,
+      });
+      if (report) {
+        throw report;
+      }
+    }
     if (
       error instanceof NativeRuntimeRequestError &&
       error.nativeCauseCode === "graph_starting"
@@ -3803,6 +4062,7 @@ async function startNativeProjectAttempt(
       load: deps.load,
       invoke: deps.invoke,
       signal: opts.signal,
+      inPlaceRestart: opts.inPlaceRestart,
     });
   const {
     retained,
@@ -3999,7 +4259,9 @@ async function startNativeProjectAttempt(
     envName: selection.envName,
     profiles,
     targets: opts.targets,
-    existingImages: extension?.images,
+    // An in-place restart admits the whole, unprojected input that a fresh
+    // replacement start would deliver; the owner compares it with its own.
+    existingImages: opts.inPlaceRestart ? undefined : extension?.images,
     env: process.env,
   });
   // A down hook of an earlier generation with unknown completion blocks this
@@ -4020,7 +4282,10 @@ async function startNativeProjectAttempt(
   const environmentMarkers = requireRetainedEnvironment({
     retainedSelection:
       retained && !opts.restore ? selection.envName : undefined,
-    restore,
+    // An in-place restart checks its live run's recorded env files exactly as
+    // the full restart's replacement checks the run it restores; a change
+    // refuses here, before dispatch, so the full restart reports it.
+    restore: restore ?? opts.inPlaceRestart,
     input,
     scope: opts.scope,
   });
@@ -4460,15 +4725,19 @@ async function startNativeProjectAttempt(
       dependencies: hostDependencies,
       services: specs,
     });
-    const retainedImages = await deps.retainedImages({
-      runtime: opts.runtime,
-      projectRoot: opts.scope.projectRoot,
-      originalSha256: input.originalSha256,
-      amd64Emulation: input.amd64Emulation,
-      restore,
-      invoke: deps.invoke,
-      observed: resumed,
-    });
+    // Like a restore, an in-place restart pins the images its live run uses.
+    const retainedImages =
+      opts.inPlaceRestart && extension
+        ? extension.images
+        : await deps.retainedImages({
+            runtime: opts.runtime,
+            projectRoot: opts.scope.projectRoot,
+            originalSha256: input.originalSha256,
+            amd64Emulation: input.amd64Emulation,
+            restore,
+            invoke: deps.invoke,
+            observed: resumed,
+          });
     resolveTiming?.();
     progress({ phase: "images" });
     // A restore asks the runtime too: its image is reused only under an unchanged
@@ -4586,10 +4855,13 @@ async function startNativeProjectAttempt(
           specs,
           capacity: bridgeCapacity,
         });
-        // Refuse an occupied published host port before graph admission.
-        await checkNativeLoopbackPorts(
-          reviewedNativeLoopbackPorts(review.report.plan)
-        );
+        // Refuse an occupied published host port before graph admission. An
+        // in-place restart keeps the live run's own publications on them.
+        if (!opts.inPlaceRestart) {
+          await checkNativeLoopbackPorts(
+            reviewedNativeLoopbackPorts(review.report.plan)
+          );
+        }
         requireActiveStartup(controller.signal);
         const runSelection = await selectNativeProjectRestore({
           runtime: opts.runtime,
@@ -4615,19 +4887,23 @@ async function startNativeProjectAttempt(
           opts.startTimeoutSeconds
         );
         if (extension) {
-          const combined = await nativeCombinedExtensionInput({
-            start: opts,
-            deps,
-            pinned,
-            selection,
-            metadata: runtimeMetadata,
-            adaptationFile: selectedAdaptationFile,
-            dependencyFile: selectedDependencyFile,
-            profiles,
-            hostDependencies,
-            currentImages: extension.images,
-            specs,
-          });
+          // An in-place restart sends exactly the reviewed whole file; the
+          // owner compares it with its admitted input and adds nothing.
+          const combined = opts.inPlaceRestart
+            ? null
+            : await nativeCombinedExtensionInput({
+                start: opts,
+                deps,
+                pinned,
+                selection,
+                metadata: runtimeMetadata,
+                adaptationFile: selectedAdaptationFile,
+                dependencyFile: selectedDependencyFile,
+                profiles,
+                hostDependencies,
+                currentImages: extension.images,
+                specs,
+              });
           requireActiveStartup(controller.signal);
           return await extendNativeProjectGraph({
             opts,
@@ -4647,6 +4923,42 @@ async function startNativeProjectAttempt(
               appendRollback = rollback;
               servicesRequested = true;
             },
+            verifyInPlace: opts.inPlaceRestart
+              ? async () => {
+                  const verifiedFrom = performance.now();
+                  if (opts.https) {
+                    await verifyHttpsRoutes(
+                      await nativeInPlaceHttpsFrontend({
+                        runtime: opts.runtime,
+                        httpsPort: opts.https.httpsPort,
+                        invoke: deps.invoke,
+                      }),
+                      review.report.plan,
+                      routes.services
+                    );
+                  }
+                  const reached = await waitPublishedPortsForward({
+                    ports: reviewedNativeLoopbackPorts(review.report.plan),
+                    stopped: () => controller.signal.aborted,
+                    signal: controller.signal,
+                    deadlineMs: Math.max(
+                      0,
+                      verifiedFrom + budgetSeconds * 1000 - performance.now()
+                    ),
+                    probe: (port, probeSignal) =>
+                      deps.publishedPortReached({
+                        runtime: opts.runtime,
+                        invoke: deps.invoke,
+                        run: extension.run.run,
+                        port,
+                        signal: probeSignal,
+                      }),
+                  });
+                  if (!reached) {
+                    throw new Error("published ports not verified");
+                  }
+                }
+              : undefined,
           });
         }
         const directory =

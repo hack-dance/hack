@@ -18,6 +18,7 @@ import {
   cleanupOwnedScratch,
   createExclusivePrivateScratch,
   evaluateQualificationOutcome,
+  formatQualificationSummary,
   inspectTarArchiveEntries,
   OFFICIAL_LINUX_V4_PINS,
   parseQualificationArgs,
@@ -27,6 +28,7 @@ import {
   STAGED_V5_ARCHIVE_NAME,
   STAGED_V5_VERSION,
   shouldRunV4UpgradeQualification,
+  summarizeSafeUnrecognizedEvents,
   verifyUpgradeCheckCompanionsReport,
 } from "../scripts/linux-v4-upgrade-qualification.ts";
 import { isRecord } from "../src/lib/guards.ts";
@@ -209,27 +211,46 @@ test("inspectTarArchiveEntries accepts rooted regular trees and fails closed on 
   }
 });
 
-test("renderMockReleasePreloadScript enforces fail-closed GET/URL/preconnect rules, safe categories only, and scoped local daemon denial", () => {
+test("renderMockReleasePreloadScript enforces fail-closed GET/URL/preconnect rules with closed-enum diagnostics and scoped v4 WASM data-URI denial", () => {
   const v4Script = renderMockReleasePreloadScript({
     archiveName: STAGED_V5_ARCHIVE_NAME,
     tag: "v5.0.0",
     includeDigest: false,
-    allowLocalDaemonStatus: true,
+    allowEmbeddedWasmDataUri: true,
   });
   expect(v4Script).toContain('throw new Error("expected GET")');
   expect(v4Script).toContain('throw new Error("unrecognized test request")');
   expect(v4Script).toContain('throw new Error("unexpected preconnect")');
-  expect(v4Script).toContain('note("unrecognized-url")');
-  expect(v4Script).toContain('note("unrecognized-method")');
-  expect(v4Script).toContain('note("unrecognized-preconnect")');
-  expect(v4Script).toContain('note("local-daemon-status")');
-  expect(v4Script).toContain("QUALIFICATION_DAEMON_SOCK");
-  expect(v4Script).toContain('throw new Error("local daemon offline")');
+  expect(v4Script).toContain('address === metadata && sKind === "none"');
+  expect(v4Script).toContain(
+    'address === url && sKind === "none" && process.env.QUALIFICATION_ARCHIVE'
+  );
   expect(v4Script).toContain('"content-length": String(file.size)');
+  expect(v4Script).toContain('"github-api-release"');
+  expect(v4Script).toContain('"github-download"');
+  expect(v4Script).toContain('"localhost-status"');
+  expect(v4Script).toContain('"localhost-other"');
+  expect(v4Script).toContain('"loopback-other"');
+  expect(v4Script).toContain('"data-wasm"');
+  expect(v4Script).toContain('"data-other"');
+  expect(v4Script).toContain('"trial-daemon-sock"');
+  expect(v4Script).toContain('"other-unix"');
+  expect(v4Script).toContain("endpoint=preconnect,socket=none");
+  expect(v4Script).toContain(
+    'sKind === "none" && address.startsWith("data:application/octet-stream;base64,AGFzbQ")'
+  );
+  expect(v4Script).toContain('note("embedded-wasm-data-uri")');
+  expect(v4Script).toContain(
+    'throw new Error("embedded wasm data uri denied")'
+  );
   expect(v4Script).not.toContain("QUALIFICATION_DIGEST");
-  // Never interpolate arbitrary URLs or methods into event logs.
+  // No unproven daemon or URL allowances in the fail-closed seam.
+  expect(v4Script).not.toContain("local-daemon-status");
+  expect(v4Script).not.toContain("local daemon offline");
+  // Never interpolate arbitrary URLs, methods, or socket paths into event logs.
   expect(v4Script).not.toContain("${address}");
   expect(v4Script).not.toContain("${method}");
+  expect(v4Script).not.toContain("${unix");
 
   const v5Script = renderMockReleasePreloadScript({
     archiveName: STAGED_V5_ARCHIVE_NAME,
@@ -240,7 +261,28 @@ test("renderMockReleasePreloadScript enforces fail-closed GET/URL/preconnect rul
     'digest: "sha256:" + process.env.QUALIFICATION_DIGEST'
   );
   expect(v5Script).not.toContain("local-daemon-status");
-  expect(v5Script).not.toContain("QUALIFICATION_DAEMON_SOCK");
+  expect(v5Script).not.toContain("local daemon offline");
+  expect(v5Script).not.toContain("embedded-wasm-data-uri");
+  expect(v5Script).not.toContain("embedded wasm data uri denied");
+});
+
+test("summarizeSafeUnrecognizedEvents counts only validated closed-enum tokens and collapses arbitrary lines", () => {
+  const summary = summarizeSafeUnrecognizedEvents([
+    "ready",
+    "metadata",
+    "unrecognized:stage=check,method=GET,endpoint=localhost-status,socket=other-unix",
+    "unrecognized:stage=apply,method=other,endpoint=preconnect,socket=none",
+    "unrecognized:stage=check,method=GET,endpoint=localhost-status,socket=other-unix",
+    "unrecognized:https://secret.example/token=abc123",
+  ]);
+  expect(summary).toBe(
+    "unrecognized:invalid (x1); unrecognized:stage=apply,method=other,endpoint=preconnect,socket=none (x1); unrecognized:stage=check,method=GET,endpoint=localhost-status,socket=other-unix (x2)"
+  );
+  expect(summary).not.toContain("secret.example");
+  expect(summary).not.toContain("abc123");
+  expect(summarizeSafeUnrecognizedEvents(["ready", "metadata", "asset"])).toBe(
+    ""
+  );
 });
 
 test("verifyUpgradeCheckCompanionsReport validates blocker repair action and ok state", () => {
@@ -528,6 +570,59 @@ test("evaluateQualificationOutcome fails closed on incomplete versions, failed p
     failedSteps: 0,
     missingVersions: [],
   });
+});
+
+test("formatQualificationSummary never claims source-CLI repair ran when trials stopped early", () => {
+  const earlyFail = formatQualificationSummary({
+    outcome: {
+      ok: false,
+      failedSteps: 2,
+      missingVersions: ["4.3.0", "4.3.1"],
+      reason: "2 step(s) failed",
+    },
+    totalSteps: 32,
+    requestedVersions: ["4.3.0", "4.3.1"],
+    repairAttemptedVersions: new Set(),
+    repairedVersions: new Set(),
+  });
+  expect(earlyFail).toContain("FAIL: 32 steps, 2 failed (2 step(s) failed).");
+  expect(earlyFail).toContain(
+    "Staged v5 source-CLI repair did not run (stopped before repair for 4.3.0, 4.3.1);"
+  );
+  expect(earlyFail).not.toContain("Staged v5 repair ran");
+
+  const partialFail = formatQualificationSummary({
+    outcome: {
+      ok: false,
+      failedSteps: 1,
+      missingVersions: ["4.3.1"],
+      reason: "1 step(s) failed",
+    },
+    totalSteps: 40,
+    requestedVersions: ["4.3.0", "4.3.1"],
+    repairAttemptedVersions: new Set(["4.3.0"]),
+    repairedVersions: new Set(["4.3.0"]),
+  });
+  expect(partialFail).toContain(
+    "Staged v5 source-CLI repair attempted for [4.3.0] (completed for [4.3.0], did not run for [4.3.1]);"
+  );
+
+  const allPassed = formatQualificationSummary({
+    outcome: {
+      ok: true,
+      failedSteps: 0,
+      missingVersions: [],
+      reason: "all requested versions completed with zero failures",
+    },
+    totalSteps: 64,
+    requestedVersions: ["4.3.0", "4.3.1"],
+    repairAttemptedVersions: new Set(["4.3.0", "4.3.1"]),
+    repairedVersions: new Set(["4.3.0", "4.3.1"]),
+  });
+  expect(allPassed).toContain("PASS: 64 steps, 0 failed");
+  expect(allPassed).toContain(
+    "Staged v5 repair ran via current-source CLI against local staged archive digest for 4.3.0, 4.3.1"
+  );
 });
 
 test("preserveDistBinaries restores pre-existing dist binaries and removes newly created ones even on failure", async () => {

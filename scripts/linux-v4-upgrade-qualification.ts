@@ -254,31 +254,63 @@ export function inspectTarArchiveEntries(opts: {
   return { ok: true };
 }
 
+const SAFE_UNRECOGNIZED_EVENT_PATTERN =
+  /^unrecognized:stage=(?:check|apply|repair-version|repair-check|repair-1|repair-2|other),method=(?:GET|POST|HEAD|other),endpoint=(?:github-api-release|github-download|localhost-status|localhost-other|loopback-other|data-wasm|data-other|other-https|other-http|other-scheme|preconnect),socket=(?:none|trial-daemon-sock|other-unix)$/;
+
+/**
+ * Summarizes unrecognized fetch events using ONLY validated closed-enum tokens.
+ * Any unexpected/malformed line collapses to `unrecognized:invalid` so arbitrary
+ * URLs, paths, or values can never leak into logs or reports.
+ */
+export function summarizeSafeUnrecognizedEvents(
+  events: readonly string[]
+): string {
+  const counts = new Map<string, number>();
+  for (const raw of events) {
+    if (!raw.startsWith("unrecognized")) {
+      continue;
+    }
+    const token = SAFE_UNRECOGNIZED_EVENT_PATTERN.test(raw)
+      ? raw
+      : "unrecognized:invalid";
+    counts.set(token, (counts.get(token) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([token, count]) => `${token} (x${count})`)
+    .join("; ");
+}
+
 /**
  * Renders the fail-closed test-local fetch seam for either the legacy v4
- * updater (no out-of-archive digest, optional offline denial of the trial's
- * own local daemon Unix socket status probe) or the source v5 repair CLI (with
- * exact staged SHA-256 digest and no daemon probe allowance). Records safe
- * categories only (never arbitrary URLs), and fails closed on any unexpected
- * URL, method, or preconnect.
+ * updater (no out-of-archive digest) or the source v5 repair CLI (with exact
+ * staged SHA-256 digest). Records ONLY safe finite closed-enum categories for
+ * stage, method kind, endpoint kind, and socket kind (never URLs, paths,
+ * values, or arbitrary events) and fails closed on every unrecognized request.
+ *
+ * When `allowEmbeddedWasmDataUri` is enabled (legacy v4 updater only), the
+ * in-memory `data:application/octet-stream;base64,AGFzbQ...` WASM data URI
+ * fetched at startup by `v4.3.x`'s bundled `@opentui/core` / `yoga-layout`
+ * Emscripten loader (proven on `v4.3.1:bun.lock` and installed v4 binary) is
+ * still denied without touching network so Emscripten uses its sync base64
+ * fallback, and is accounted for separately as `embedded-wasm-data-uri`.
  */
 export function renderMockReleasePreloadScript(opts: {
   readonly archiveName: string;
   readonly tag: string;
   readonly includeDigest: boolean;
-  readonly allowLocalDaemonStatus?: boolean;
+  readonly allowEmbeddedWasmDataUri?: boolean;
 }): string {
   const metadataUrl = `https://api.github.com/repos/hack-dance/hack/releases/tags/${opts.tag}`;
   const downloadUrl = `https://github.com/hack-dance/hack/releases/download/${opts.tag}/${opts.archiveName}`;
   const assetExpr = opts.includeDigest
     ? '{ name, browser_download_url: url, digest: "sha256:" + process.env.QUALIFICATION_DIGEST }'
     : "{ name, browser_download_url: url }";
-  const daemonCheckLines = opts.allowLocalDaemonStatus
+  const embeddedWasmCheck = opts.allowEmbeddedWasmDataUri
     ? [
-        '    const unixSocket = init && typeof init === "object" && "unix" in init && typeof (init as { unix?: unknown }).unix === "string" ? (init as { unix: string }).unix : null;',
-        '    if (address === "http://localhost/v1/status" && unixSocket !== null && process.env.QUALIFICATION_DAEMON_SOCK && unixSocket === process.env.QUALIFICATION_DAEMON_SOCK) {',
-        '      note("local-daemon-status");',
-        '      throw new Error("local daemon offline");',
+        '    if (sKind === "none" && address.startsWith("data:application/octet-stream;base64,AGFzbQ")) {',
+        '      note("embedded-wasm-data-uri");',
+        '      throw new Error("embedded wasm data uri denied");',
         "    }",
       ]
     : [];
@@ -288,6 +320,67 @@ export function renderMockReleasePreloadScript(opts: {
     'import { appendFileSync } from "node:fs";',
     'const eventsPath = process.env.QUALIFICATION_EVENTS ?? "fixture-events";',
     "const note = (event: string) => appendFileSync(eventsPath, `${event}\\n`);",
+    "const stageKind = (): string => {",
+    "  switch (process.env.QUALIFICATION_STAGE) {",
+    '    case "check":',
+    '    case "apply":',
+    '    case "repair-version":',
+    '    case "repair-check":',
+    '    case "repair-1":',
+    '    case "repair-2":',
+    "      return process.env.QUALIFICATION_STAGE;",
+    "    default:",
+    '      return "other";',
+    "  }",
+    "};",
+    "const methodKind = (raw: string): string => {",
+    "  const upper = raw.toUpperCase();",
+    '  if (upper === "GET" || upper === "POST" || upper === "HEAD") {',
+    "    return upper;",
+    "  }",
+    '  return "other";',
+    "};",
+    "const socketKind = (init?: RequestInit): string => {",
+    '  const unix = init && typeof init === "object" && "unix" in init && typeof (init as { unix?: unknown }).unix === "string" ? (init as { unix: string }).unix : null;',
+    "  if (unix === null) {",
+    '    return "none";',
+    "  }",
+    "  return process.env.QUALIFICATION_DAEMON_SOCK && unix === process.env.QUALIFICATION_DAEMON_SOCK",
+    '    ? "trial-daemon-sock"',
+    '    : "other-unix";',
+    "};",
+    "const endpointKind = (rawUrl: string): string => {",
+    "  try {",
+    "    const parsed = new URL(rawUrl);",
+    '    if (parsed.protocol === "https:") {',
+    '      if (parsed.hostname === "api.github.com" && parsed.pathname.startsWith("/repos/hack-dance/hack/releases")) {',
+    '        return "github-api-release";',
+    "      }",
+    '      if (parsed.hostname === "github.com" || parsed.hostname === "objects.githubusercontent.com" || parsed.hostname === "release-assets.githubusercontent.com") {',
+    '        return "github-download";',
+    "      }",
+    '      if (parsed.hostname === "127.0.0.1" || parsed.hostname === "::1" || parsed.hostname === "[::1]") {',
+    '        return "loopback-other";',
+    "      }",
+    '      return "other-https";',
+    "    }",
+    '    if (parsed.protocol === "http:") {',
+    '      if (parsed.hostname === "localhost") {',
+    '        return parsed.pathname === "/v1/status" ? "localhost-status" : "localhost-other";',
+    "      }",
+    '      if (parsed.hostname === "127.0.0.1" || parsed.hostname === "::1" || parsed.hostname === "[::1]") {',
+    '        return "loopback-other";',
+    "      }",
+    '      return "other-http";',
+    "    }",
+    '    if (parsed.protocol === "data:") {',
+    '      return rawUrl.startsWith("data:application/octet-stream;base64,AGFzbQ") ? "data-wasm" : "data-other";',
+    "    }",
+    '    return "other-scheme";',
+    "  } catch {",
+    '    return "other-scheme";',
+    "  }",
+    "};",
     'note("ready");',
     `const name = ${JSON.stringify(opts.archiveName)};`,
     `const metadata = ${JSON.stringify(metadataUrl)};`,
@@ -296,26 +389,28 @@ export function renderMockReleasePreloadScript(opts: {
     "  async (ref: string | URL | Request, init?: RequestInit) => {",
     '    const address = typeof ref === "string" ? ref : ref instanceof URL ? ref.href : ref.url;',
     '    const method = init?.method ?? (ref instanceof Request ? ref.method : "GET");',
-    '    if (method !== "GET") {',
-    '      note("unrecognized-method");',
+    "    const mKind = methodKind(method);",
+    "    const sKind = socketKind(init);",
+    '    if (mKind !== "GET") {',
+    "      note(`unrecognized:stage=${stageKind()},method=${mKind},endpoint=${endpointKind(address)},socket=${sKind}`);",
     '      throw new Error("expected GET");',
     "    }",
-    ...daemonCheckLines,
-    "    if (address === metadata) {",
+    '    if (address === metadata && sKind === "none") {',
     '      note("metadata");',
     `      return Response.json({ tag_name: ${JSON.stringify(opts.tag)}, assets: [${assetExpr}] });`,
     "    }",
-    "    if (address === url && process.env.QUALIFICATION_ARCHIVE) {",
+    '    if (address === url && sKind === "none" && process.env.QUALIFICATION_ARCHIVE) {',
     '      note("asset");',
     "      const file = Bun.file(process.env.QUALIFICATION_ARCHIVE);",
     '      return new Response(file, { headers: { "content-length": String(file.size) } });',
     "    }",
-    '    note("unrecognized-url");',
+    ...embeddedWasmCheck,
+    "    note(`unrecognized:stage=${stageKind()},method=${mKind},endpoint=${endpointKind(address)},socket=${sKind}`);",
     '    throw new Error("unrecognized test request");',
     "  },",
     "  {",
     "    preconnect: () => {",
-    '      note("unrecognized-preconnect");',
+    "      note(`unrecognized:stage=${stageKind()},method=other,endpoint=preconnect,socket=none`);",
     '      throw new Error("unexpected preconnect");',
     "    },",
     "  }",
@@ -1125,6 +1220,44 @@ export function evaluateQualificationOutcome(opts: {
 }
 
 /**
+ * Formats the report summary accurately from observed execution state so an
+ * early return can never claim that source-CLI repair ran.
+ */
+export function formatQualificationSummary(opts: {
+  readonly outcome: ReturnType<typeof evaluateQualificationOutcome>;
+  readonly totalSteps: number;
+  readonly requestedVersions: readonly V4Version[];
+  readonly repairAttemptedVersions: ReadonlySet<V4Version>;
+  readonly repairedVersions: ReadonlySet<V4Version>;
+}): string {
+  const status = opts.outcome.ok ? "PASS" : "FAIL";
+  const prefix = `${status}: ${opts.totalSteps} steps, ${opts.outcome.failedSteps} failed (${opts.outcome.reason}).`;
+  const notAttempted = opts.requestedVersions.filter(
+    (version) => !opts.repairAttemptedVersions.has(version)
+  );
+  const attempted = opts.requestedVersions.filter((version) =>
+    opts.repairAttemptedVersions.has(version)
+  );
+  const repaired = opts.requestedVersions.filter((version) =>
+    opts.repairedVersions.has(version)
+  );
+
+  let repairNote: string;
+  if (
+    opts.outcome.ok &&
+    repaired.length === opts.requestedVersions.length &&
+    opts.requestedVersions.length > 0
+  ) {
+    repairNote = `Staged v5 repair ran via current-source CLI against local staged archive digest for ${repaired.join(", ")} (compiled v5 keeps bunfig autoload ban intact);`;
+  } else if (attempted.length === 0) {
+    repairNote = `Staged v5 source-CLI repair did not run (stopped before repair for ${opts.requestedVersions.join(", ")});`;
+  } else {
+    repairNote = `Staged v5 source-CLI repair attempted for [${attempted.join(", ")}] (completed for [${repaired.join(", ") || "none"}], did not run for [${notAttempted.join(", ") || "none"}]);`;
+  }
+  return `${prefix} ${repairNote} real published v5 channel and systemd --user remain outside this run.`;
+}
+
+/**
  * Snapshots any pre-existing `dist/{hack,hack-config-compiler,hack-lifecycle-supervisor}`
  * files before running `scripts/build-release.ts` and restores them (or removes
  * newly created files that did not exist before) in `finally`, verifying exact
@@ -1687,7 +1820,7 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
       archiveName: STAGED_V5_ARCHIVE_NAME,
       tag: `v${STAGED_V5_VERSION}`,
       includeDigest: false,
-      allowLocalDaemonStatus: true,
+      allowEmbeddedWasmDataUri: true,
     })
   );
 
@@ -1706,6 +1839,7 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
         QUALIFICATION_ARCHIVE: ctx.staged.archivePath,
         QUALIFICATION_DAEMON_SOCK: daemonSocketPath,
         QUALIFICATION_EVENTS: v4EventsPath,
+        QUALIFICATION_STAGE: "check",
       }),
     }
   );
@@ -1746,6 +1880,7 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
         QUALIFICATION_ARCHIVE: ctx.staged.archivePath,
         QUALIFICATION_DAEMON_SOCK: daemonSocketPath,
         QUALIFICATION_EVENTS: v4EventsPath,
+        QUALIFICATION_STAGE: "apply",
       }),
       timeoutMs: 180_000,
     }
@@ -1756,12 +1891,13 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
     .split("\n")
     .filter(Boolean);
   const assetFetches = v4Events.filter((line) => line === "asset").length;
-  const daemonProbes = v4Events.filter(
-    (line) => line === "local-daemon-status"
+  const embeddedWasmDataUris = v4Events.filter(
+    (line) => line === "embedded-wasm-data-uri"
   ).length;
   const unrecognized = v4Events.filter((line) =>
     line.startsWith("unrecognized")
   );
+  const unrecognizedSummary = summarizeSafeUnrecognizedEvents(v4Events);
   const binaryReplaced = (await readFile(ctx.binaryPath)).equals(
     await readFile(join(ctx.staged.releaseDir, "hack"))
   );
@@ -1792,8 +1928,8 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
       ran: applyRan,
       ok: applyOk,
       note: applyOk
-        ? `v5 CLI installed; both companions absent; 1 asset fetch, ${daemonProbes} offline local daemon probe(s), 0 unrecognized`
-        : `replaced=${binaryReplaced} missingHelpers=${compilerAbsent && supervisorAbsent} assetFetches=${assetFetches} daemonProbes=${daemonProbes} unexpected=${unrecognized.length}`,
+        ? `v5 CLI installed; both companions absent; 1 asset fetch, ${embeddedWasmDataUris} embedded WASM data URI(s) denied, 0 unrecognized`
+        : `replaced=${binaryReplaced} missingHelpers=${compilerAbsent && supervisorAbsent} assetFetches=${assetFetches} embeddedWasmDataUris=${embeddedWasmDataUris} unexpected=${unrecognized.length}${unrecognizedSummary ? ` [${unrecognizedSummary}]` : ""}`,
     })
   ) {
     return false;
@@ -1929,8 +2065,32 @@ async function verifyRepairedInstallation(opts: {
 }
 
 async function runSourceV5Repair(ctx: TrialContext): Promise<boolean> {
+  const daemonDir = join(ctx.hackHome, "daemon");
+  const daemonSockets = [
+    "hackd.sock",
+    "hackd.internal.sock",
+    "hackd.gateway-internal.sock",
+  ];
+  const presentSockets: string[] = [];
+  for (const sockName of daemonSockets) {
+    if ((await lstat(join(daemonDir, sockName)).catch(() => null)) !== null) {
+      presentSockets.push(sockName);
+    }
+  }
+  if (presentSockets.length > 0) {
+    ctx.run.record({
+      step: `${ctx.tag} [source CLI] verify no trial daemon socket present`,
+      command: "lstat <trial daemon sockets>",
+      exit: 1,
+      result: "fail",
+      note: `unexpected daemon socket(s) present: ${presentSockets.join(", ")}`,
+    });
+    return false;
+  }
+
   const v5MockPath = join(ctx.home, "mock-v5.ts");
   const v5EventsPath = join(ctx.home, "mock-v5-events");
+  const daemonSocketPath = join(daemonDir, "hackd.sock");
   await writeFile(
     v5MockPath,
     renderMockReleasePreloadScript({
@@ -1939,7 +2099,7 @@ async function runSourceV5Repair(ctx: TrialContext): Promise<boolean> {
       includeDigest: true,
     })
   );
-  const runSourceCli = async (args: readonly string[]) =>
+  const runSourceCli = async (args: readonly string[], stage: string) =>
     await ctx.run.sh(
       [
         process.execPath,
@@ -1955,14 +2115,16 @@ async function runSourceV5Repair(ctx: TrialContext): Promise<boolean> {
         cwd: ctx.home,
         env: ctx.trialEnv({
           QUALIFICATION_ARCHIVE: ctx.staged.archivePath,
+          QUALIFICATION_DAEMON_SOCK: daemonSocketPath,
           QUALIFICATION_DIGEST: ctx.staged.archiveSha256,
           QUALIFICATION_EVENTS: v5EventsPath,
+          QUALIFICATION_STAGE: stage,
         }),
         timeoutMs: 180_000,
       }
     );
 
-  const sourceVersion = await runSourceCli(["--version"]);
+  const sourceVersion = await runSourceCli(["--version"], "repair-version");
   if (
     !ctx.run.recordProcess({
       step: `${ctx.tag} [source CLI] verify repair runner version`,
@@ -1977,13 +2139,10 @@ async function runSourceV5Repair(ctx: TrialContext): Promise<boolean> {
     return false;
   }
 
-  const sourceCheck = await runSourceCli([
-    "update",
-    "--check",
-    "--tag",
-    `v${STAGED_V5_VERSION}`,
-    "--json",
-  ]);
+  const sourceCheck = await runSourceCli(
+    ["update", "--check", "--tag", `v${STAGED_V5_VERSION}`, "--json"],
+    "repair-check"
+  );
   const sourceCheckJson = safeJsonParse(sourceCheck.stdout);
   const missingList =
     isRecord(sourceCheckJson) &&
@@ -2012,12 +2171,10 @@ async function runSourceV5Repair(ctx: TrialContext): Promise<boolean> {
   }
 
   for (const attempt of [1, 2] as const) {
-    const repairRan = await runSourceCli([
-      "update",
-      "--repair",
-      "--yes",
-      "--json",
-    ]);
+    const repairRan = await runSourceCli(
+      ["update", "--repair", "--yes", "--json"],
+      `repair-${attempt}`
+    );
     const verdict =
       repairRan.exit === 0
         ? await verifyRepairedInstallation({
@@ -2045,6 +2202,7 @@ async function runSourceV5Repair(ctx: TrialContext): Promise<boolean> {
   const v5Unrecognized = v5Events.filter((line) =>
     line.startsWith("unrecognized")
   );
+  const v5Summary = summarizeSafeUnrecognizedEvents(v5Events);
   ctx.run.record({
     step: `${ctx.tag} [source CLI] mock fetch fence audit`,
     command: "inspect mock-v5-events",
@@ -2053,7 +2211,7 @@ async function runSourceV5Repair(ctx: TrialContext): Promise<boolean> {
     note:
       v5Unrecognized.length === 0
         ? `${v5Events.filter((line) => line === "asset").length} staged archive fetch(es), 0 unexpected`
-        : `unexpected fetches: ${v5Unrecognized.join(", ")}`,
+        : `unexpected=${v5Unrecognized.length} [${v5Summary}]`,
   });
   return v5Unrecognized.length === 0;
 }
@@ -2386,6 +2544,8 @@ async function runSingleVersionTrial(opts: {
   readonly v4ReleaseDir: string;
   readonly staged: StagedRelease;
   readonly mutagenStub: string;
+  readonly onRepairAttempted?: () => void;
+  readonly onRepaired?: () => void;
 }): Promise<boolean> {
   const { run, pin, v4ReleaseDir, staged, mutagenStub } = opts;
   const tag = `v${pin.version}`;
@@ -2399,11 +2559,12 @@ async function runSingleVersionTrial(opts: {
   const binDir = join(hackHome, "bin");
   const assetsDir = join(hackHome, "assets");
   const homeTmp = join(home, "tmp");
+  const homeRuntime = join(home, "runtime");
   const testDir = join(home, "test");
   const projectDir = join(run.opts.scratch, `project-${pin.version}`);
   const projectHackDir = join(projectDir, ".hack");
 
-  for (const dir of [home, homeTmp, testDir, projectHackDir]) {
+  for (const dir of [home, homeTmp, homeRuntime, testDir, projectHackDir]) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
   }
   await chmod(home, 0o700);
@@ -2444,6 +2605,7 @@ async function runSingleVersionTrial(opts: {
         HACK_INSTALL_ASSETS: assetsDir,
         HACK_MUTAGEN_PATH: mutagenStub,
         TMPDIR: homeTmp,
+        XDG_RUNTIME_DIR: homeRuntime,
         PATH: `${binDir}:${run.sanitizedPath}`,
         ...extra,
       }),
@@ -2458,9 +2620,11 @@ async function runSingleVersionTrial(opts: {
   if (!(await runPublishedV4Updater(ctx))) {
     return false;
   }
+  opts.onRepairAttempted?.();
   if (!(await runSourceV5Repair(ctx))) {
     return false;
   }
+  opts.onRepaired?.();
   if (!(await verifyInstalledV5StatusAndSecret(ctx))) {
     return false;
   }
@@ -2470,11 +2634,19 @@ async function runSingleVersionTrial(opts: {
 async function writeReport(
   run: QualificationRun,
   scratchIdentity: ScratchIdentity,
-  outcome: ReturnType<typeof evaluateQualificationOutcome>
+  outcome: ReturnType<typeof evaluateQualificationOutcome>,
+  repairAttemptedVersions: ReadonlySet<V4Version>,
+  repairedVersions: ReadonlySet<V4Version>
 ): Promise<number> {
   const table = redactText(renderStepTable(run.steps), run.secrets);
   const summary = redactText(
-    `${outcome.ok ? "PASS" : "FAIL"}: ${run.steps.length} steps, ${outcome.failedSteps} failed (${outcome.reason}). Staged v5 repair ran via current-source CLI against local staged archive digest (compiled v5 keeps bunfig autoload ban intact); real published v5 channel and systemd --user remain outside this run.`,
+    formatQualificationSummary({
+      outcome,
+      totalSteps: run.steps.length,
+      requestedVersions: run.opts.versions,
+      repairAttemptedVersions,
+      repairedVersions,
+    }),
     run.secrets
   );
   const appendix =
@@ -2530,6 +2702,8 @@ export async function main(argv: readonly string[]): Promise<number> {
   const run = new QualificationRun(opts, repoRoot);
   let passedPreflight = false;
   const completedVersions = new Set<V4Version>();
+  const repairAttemptedVersions = new Set<V4Version>();
+  const repairedVersions = new Set<V4Version>();
   try {
     passedPreflight = await preflight(run);
     if (passedPreflight) {
@@ -2556,6 +2730,12 @@ export async function main(argv: readonly string[]): Promise<number> {
           v4ReleaseDir: v4.releaseDir,
           staged,
           mutagenStub,
+          onRepairAttempted: () => {
+            repairAttemptedVersions.add(version);
+          },
+          onRepaired: () => {
+            repairedVersions.add(version);
+          },
         });
         if (trialOk) {
           completedVersions.add(version);
@@ -2626,7 +2806,13 @@ export async function main(argv: readonly string[]): Promise<number> {
     completedVersions,
     passedPreflight,
   });
-  return await writeReport(run, scratchIdentity, outcome);
+  return await writeReport(
+    run,
+    scratchIdentity,
+    outcome,
+    repairAttemptedVersions,
+    repairedVersions
+  );
 }
 
 if (import.meta.main) {

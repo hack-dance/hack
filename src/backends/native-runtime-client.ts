@@ -19,7 +19,10 @@ import {
 } from "../lib/candidate-launcher.ts";
 import { childEnvironment } from "../lib/child-environment.ts";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
-import { startupTimingSpawn } from "../lib/command-timings.ts";
+import {
+  beginServiceTimingRequest,
+  startupTimingSpawn,
+} from "../lib/command-timings.ts";
 import { nativePoolStopCommand } from "../lib/doctor-native-pool.ts";
 import { isRecord } from "../lib/guards.ts";
 import { normalizeHomeDir, readAbsolutePathOverride } from "../lib/home-dir.ts";
@@ -2050,6 +2053,7 @@ interface PooledServiceSession {
   readonly socket: Socket;
   readonly reader: ReturnType<typeof createFramedSocketReader>;
   readonly supportedOps: ReadonlySet<string>;
+  readonly supportsTimings: boolean;
   nextId: number;
   idleTimer: ReturnType<typeof setTimeout> | undefined;
   closed: boolean;
@@ -3900,6 +3904,7 @@ function encodeServiceFrame(
 interface ParsedServiceHello {
   readonly supportedOps: ReadonlySet<string>;
   readonly buildId: string;
+  readonly supportsTimings: boolean;
 }
 
 function parseServiceHello(reply: unknown): ParsedServiceHello | undefined {
@@ -3931,6 +3936,7 @@ function parseServiceHello(reply: unknown): ParsedServiceHello | undefined {
   return {
     supportedOps,
     buildId: reply.result.service.build_id,
+    supportsTimings: reply.result.timings === true,
   };
 }
 
@@ -4319,6 +4325,7 @@ async function openServiceSession(opts: {
     socket,
     reader,
     supportedOps: hello.supportedOps,
+    supportsTimings: hello.supportsTimings,
     nextId: 2,
     idleTimer: undefined,
     closed: false,
@@ -4359,14 +4366,30 @@ async function sendSessionRequest(opts: {
   const { session, request } = opts;
   const requestId = String(session.nextId);
   session.nextId += 1;
-  const requestFrame = encodeServiceFrame({
+  let timing = session.supportsTimings
+    ? beginServiceTimingRequest()
+    : undefined;
+  const basePayload = {
     v: 1,
     id: requestId,
     op: request.op,
     args: request.args,
     ...(request.privatePayload ? { private: request.privatePayload } : {}),
+  };
+  let requestFrame = encodeServiceFrame({
+    ...basePayload,
+    ...(timing
+      ? { timings: { trace: timing.trace, parent: timing.parent } }
+      : {}),
   });
+  if (!requestFrame && timing) {
+    // Diagnostic timings must never push a near-limit request over the frame cap.
+    timing.finish("error");
+    timing = undefined;
+    requestFrame = encodeServiceFrame(basePayload);
+  }
   if (!requestFrame) {
+    timing?.finish("error");
     return { kind: "protocol_fallback", keepSession: false };
   }
   const hasPrivatePayload = request.privatePayload !== undefined;
@@ -4379,6 +4402,7 @@ async function sendSessionRequest(opts: {
     if (hasPrivatePayload) {
       requestFrame.fill(0);
     }
+    timing?.finish("error");
     return { kind: "transport_fallback", keepSession: false };
   }
   const uncertainOnDisconnect = isUncertainOnPostWriteDisconnect(request.op);
@@ -4394,6 +4418,7 @@ async function sendSessionRequest(opts: {
     if (hasPrivatePayload) {
       requestFrame.fill(0);
     }
+    timing?.finish("error");
     return uncertainOnDisconnect
       ? { kind: "uncertain_disconnect", keepSession: false }
       : { kind: "transport_fallback", keepSession: false };
@@ -4408,12 +4433,14 @@ async function sendSessionRequest(opts: {
         : undefined,
   });
   if (reply.kind === "canceled") {
+    timing?.finish("error");
     throw new NativeRuntimeRequestError({
       message:
         "Native runtime request was canceled; its outcome may be uncertain. No request was replayed.",
     });
   }
   if (reply.kind === "timeout") {
+    timing?.finish("error");
     throw new NativeRuntimeRequestError({
       message:
         "Native runtime request timed out; inspect owned state before retrying.",
@@ -4421,14 +4448,31 @@ async function sendSessionRequest(opts: {
     });
   }
   if (reply.kind !== "frame") {
+    timing?.finish("error");
     return uncertainOnDisconnect
       ? { kind: "uncertain_disconnect", keepSession: false }
       : { kind: "transport_fallback", keepSession: false };
   }
-  return interpretServiceReply(reply.value, requestId, request, opts.args, {
-    binary: opts.session.binary,
-    home: opts.session.home,
-  });
+  if (
+    timing &&
+    isRecord(reply.value) &&
+    reply.value.id === requestId &&
+    Array.isArray(reply.value.timings)
+  ) {
+    timing.receive(reply.value.timings);
+  }
+  const result = interpretServiceReply(
+    reply.value,
+    requestId,
+    request,
+    opts.args,
+    {
+      binary: opts.session.binary,
+      home: opts.session.home,
+    }
+  );
+  timing?.finish(result.kind === "ok" ? "ok" : "error");
+  return result;
 }
 
 async function runOnSession(opts: {

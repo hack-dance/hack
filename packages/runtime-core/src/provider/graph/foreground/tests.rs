@@ -358,6 +358,7 @@ fn cross_process_status_waits_for_request_after_accept() {
                 remove_data: None,
                 restore: None,
                 job: None,
+                timings: None,
             },
             Duration::from_secs(2),
         )

@@ -5231,7 +5231,9 @@ fn cleanup_owned_impl(
     fence()?;
     #[cfg(test)]
     fault_pause(root, &receipt.run, "cleanup-before-publisher-stop")?;
-    bridges::release_run(candidate, engine, &receipt)?;
+    crate::timings::measure(crate::timings::Step::GraphCleanupBridges, None, |_| {
+        bridges::release_run(candidate, engine, &receipt)
+    })?;
     #[cfg(test)]
     if early_intent {
         fault_pause(root, &receipt.run, "absent-after-bridge-release")?;
@@ -5249,19 +5251,22 @@ fn cleanup_owned_impl(
         sleep::thaw_paused_for_cleanup_retry(engine, &receipt, &fence)?;
         fence()?;
     }
-    let stopped_containers = match shutdown::stop_owned(engine, &mut receipt, root, &fence) {
-        Ok(stopped) => stopped,
-        Err(err) => {
-            if !receipt.sleep_pending.is_empty()
-                && sleep::thaw_paused_for_cleanup_retry(engine, &receipt, &fence)?
-            {
-                fence()?;
-                shutdown::stop_owned(engine, &mut receipt, root, &fence)?
-            } else {
-                return Err(err);
+    let stopped_containers =
+        crate::timings::measure(crate::timings::Step::GraphCleanupStop, None, |_| {
+            match shutdown::stop_owned(engine, &mut receipt, root, &fence) {
+                Ok(stopped) => Ok(stopped),
+                Err(err) => {
+                    if !receipt.sleep_pending.is_empty()
+                        && sleep::thaw_paused_for_cleanup_retry(engine, &receipt, &fence)?
+                    {
+                        fence()?;
+                        shutdown::stop_owned(engine, &mut receipt, root, &fence)
+                    } else {
+                        Err(err)
+                    }
+                }
             }
-        }
-    };
+        })?;
     for kind in [Kind::Container, Kind::Network, Kind::Volume] {
         if kind == Kind::Volume && !remove_data {
             // A lost append create reply leaves a volume at create-intent.
@@ -5332,26 +5337,34 @@ fn cleanup_owned_impl(
             state::write(&root.join("state.json"), &receipt)?;
         }
         if !removable_keys.is_empty() {
+            let remove_step = match kind {
+                Kind::Container => crate::timings::Step::GraphCleanupRemoveContainers,
+                Kind::Network => crate::timings::Step::GraphCleanupRemoveNetworks,
+                Kind::Volume => crate::timings::Step::GraphCleanupRemoveVolumes,
+            };
             let resources: Vec<&Resource> = removable_keys
                 .iter()
                 .map(|key| &receipt.resources[key])
                 .collect();
-            if parallel_immutable_removal && kind != Kind::Volume {
-                let verified_containers = (!engine.is_thread_local_fixture()
-                    && kind == Kind::Container)
-                    .then_some(&stopped_containers);
-                remove_owned_resources_parallel_verified(
-                    engine,
-                    &receipt,
-                    &resources,
-                    verified_containers,
-                    &fence,
-                )?;
-            } else {
-                for &resource in &resources {
-                    remove_owned_resource(engine, &receipt, resource, &fence)?;
+            crate::timings::measure(remove_step, None, |_| {
+                if parallel_immutable_removal && kind != Kind::Volume {
+                    let verified_containers = (!engine.is_thread_local_fixture()
+                        && kind == Kind::Container)
+                        .then_some(&stopped_containers);
+                    remove_owned_resources_parallel_verified(
+                        engine,
+                        &receipt,
+                        &resources,
+                        verified_containers,
+                        &fence,
+                    )
+                } else {
+                    for &resource in &resources {
+                        remove_owned_resource(engine, &receipt, resource, &fence)?;
+                    }
+                    Ok(())
                 }
-            }
+            })?;
             for key in &removable_keys {
                 receipt.resources.get_mut(key).expect("resource").phase = "absent".into();
             }
@@ -5374,57 +5387,64 @@ fn cleanup_owned_impl(
         .relay_startup
         .as_ref()
         .is_some_and(|startup| startup.control_only);
-    if !parallel_immutable_removal {
-        // Explicit fenced recovery rechecks its independent host proof immediately before
-        // each destructive post-resource step and before each individual environment slot.
-        if has_startup {
-            fence()?;
-            let startup_receipt = startup_receipt.as_ref().expect("cloned startup receipt");
-            startup::cleanup_guest(engine, startup_receipt, true)?;
-            if !startup_control_only {
-                startup::verify_cleanup(engine, startup_receipt)?;
-            }
-        }
-        if has_probes {
-            fence()?;
-            probes::cleanup(engine, &mut receipt)?;
-        }
-        for slot in &environment_slots {
-            fence()?;
-            super::environment_recovery::retire(candidate, engine.guest(), slot, None)?;
-        }
-    } else {
-        run_post_resource_teardown(
-            has_startup,
-            has_probes,
-            has_env,
-            !engine.is_thread_local_fixture(),
-            || {
+    crate::timings::measure(crate::timings::Step::GraphCleanupPost, None, |_| {
+        if !parallel_immutable_removal {
+            // Explicit fenced recovery rechecks its independent host proof immediately before
+            // each destructive post-resource step and before each individual environment slot.
+            if has_startup {
+                fence()?;
                 let startup_receipt = startup_receipt.as_ref().expect("cloned startup receipt");
                 startup::cleanup_guest(engine, startup_receipt, true)?;
                 if !startup_control_only {
                     startup::verify_cleanup(engine, startup_receipt)?;
                 }
-                Ok(())
-            },
-            || probes::cleanup(engine, &mut receipt),
-            || {
-                super::environment_recovery::retire_slots_parallel(
-                    candidate,
-                    engine.guest(),
-                    &environment_slots,
-                    &fence,
-                )
-            },
-        )?;
-    }
+            }
+            if has_probes {
+                fence()?;
+                probes::cleanup(engine, &mut receipt)?;
+            }
+            for slot in &environment_slots {
+                fence()?;
+                super::environment_recovery::retire(candidate, engine.guest(), slot, None)?;
+            }
+            Ok(())
+        } else {
+            run_post_resource_teardown(
+                has_startup,
+                has_probes,
+                has_env,
+                !engine.is_thread_local_fixture(),
+                || {
+                    let startup_receipt = startup_receipt.as_ref().expect("cloned startup receipt");
+                    startup::cleanup_guest(engine, startup_receipt, true)?;
+                    if !startup_control_only {
+                        startup::verify_cleanup(engine, startup_receipt)?;
+                    }
+                    Ok(())
+                },
+                || probes::cleanup(engine, &mut receipt),
+                || {
+                    super::environment_recovery::retire_slots_parallel(
+                        candidate,
+                        engine.guest(),
+                        &environment_slots,
+                        &fence,
+                    )
+                },
+            )
+        }
+    })?;
     fence()?;
     // HACK-2719 / ForegroundLossRecovery.tla durability contract (audited in Wave 1-C):
     // `sync -f /storage` MUST remain here before host `state.json` records `stopped-data-retained`
     // or `removed`. Even on a `cleanup-intent` retry where all resources inspect absent, the prior
     // attempt may have failed before this flush confirmed, so skipping it could resurrect removed
     // containers on a subsequent VM kill.
-    storage_barrier(engine)?;
+    crate::timings::measure(
+        crate::timings::Step::GraphCleanupStorageBarrier,
+        None,
+        |_| storage_barrier(engine),
+    )?;
     fence()?;
     // Every owned container ID has now been removed and independently verified
     // absent (HTTP 404) and `/storage` has been flushed; any late in-flight

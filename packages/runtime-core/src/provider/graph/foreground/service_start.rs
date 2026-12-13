@@ -163,6 +163,7 @@ pub fn request(
             job: None,
             refresh_dependencies: None,
             extend: Some(extend),
+            timings: None,
         },
         Duration::from_secs(5),
     )?;

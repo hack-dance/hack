@@ -3645,6 +3645,25 @@ pub const DEFAULT_MACHINE_START_TIMEOUT: Duration = DEFAULT_BOOT_TIMEOUT;
 pub const DEFAULT_MACHINE_STOP_TIMEOUT: Duration = DEFAULT_SHUTDOWN_TIMEOUT;
 
 #[cfg(test)]
+pub(crate) fn release_test_worker_lock(holder: File, agent_sock: &Path) -> File {
+    // A parallel test can fork while the lock is held. Even a close-on-exec
+    // descriptor shares the lock until exec. Reproduce that interval without
+    // relying on the scheduler, then release the fixture's lock explicitly.
+    let inherited = holder.try_clone().expect("duplicate worker lock");
+    drop(holder);
+    assert!(probe_socket_lock_held(agent_sock).unwrap());
+    // SAFETY: the duplicate refers to this fixture's open file description.
+    let rc = unsafe { libc::flock(inherited.as_raw_fd(), libc::LOCK_UN) };
+    assert_eq!(
+        rc,
+        0,
+        "release test worker lock: {}",
+        io::Error::last_os_error()
+    );
+    inherited
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use hack_vm_agent::{
@@ -4718,7 +4737,7 @@ mod tests {
         assert!(machine_dir.join("state.json").is_file());
 
         // Once the holder releases `.agent.sock.lock`, status reads stopped and stop cleans up.
-        drop(lock_holder);
+        let _inherited = release_test_worker_lock(lock_holder, &agent_sock);
         let st_after = status_machine(&root, "z0").unwrap();
         assert!(!st_after.running);
         let stop_ok = stop_machine(&MachineStopOptions {

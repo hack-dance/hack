@@ -1095,17 +1095,28 @@ jobs:
           HACK_TEST_SELECTION: ${{ needs.changes.outputs.test_files }}
           HACK_TEST_DRAFT: ${{ needs.changes.outputs.draft }}
           HACK_TEST_DEFER_MACOS: ${{ needs.changes.outputs.defer_macos }}
-        # Only a scheduled Linux shard 8 can take over this fixed list. Its
-        # result is required by the test fan-in as part of the shard matrix.
+        # Transfer the fixed list only when Linux shard 8 is scheduled.
+        # All participating jobs belong to the required test matrix.
         run: >-
           bun scripts/test-shard.ts run --shard="$HACK_TEST_SHARD"
           --layout="$HACK_TEST_LAYOUT"
           --durations-out="$RUNNER_TEMP/test-shard-durations.json"
           ${{ runner.os == 'Linux' && contains(fromJSON(needs.changes.outputs.test_shards), 8) && '--route-symlink-temp=true' || '' }}
       - name: Tests (symlinked TMPDIR)
-        if: matrix.shard == 8 && runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.shard > 4 && contains(fromJSON(needs.changes.outputs.test_shards), 8)
         shell: bash
+        env:
+          SCHEDULED_SHARDS: ${{ needs.changes.outputs.test_shards }}
+          SHARD_ID: ${{ matrix.shard }}
         run: |
+          # Use the duration planner on the complete list, including for PR
+          # subsets. A partial matrix containing only shard 8 gets 1/1.
+          slice=$(jq -er --argjson id "$SHARD_ID" '
+            map(select(. > 4)) | sort |
+            if index(8) == null or index($id) == null or length != (unique | length)
+            then error("invalid Linux shard assignment")
+            else "\(index($id) + 1)/\(length)" end
+          ' <<< "$SCHEDULED_SHARDS")
           root=$(mktemp -d "$RUNNER_TEMP/symlink-tmp.XXXXXX")
           trap 'rm -rf -- "$root"' EXIT
           mkdir "$root/physical"
@@ -1114,7 +1125,8 @@ jobs:
           HACK_TEST_SELECTION=$(cat scripts/test-shard-symlink-temp-files.json)
           : "${HACK_TEST_SELECTION:?Missing symlinked TMPDIR test list}"
           export HACK_TEST_SELECTION
-          bun scripts/test-shard.ts run --shard=1/1 --layout=full
+          bun scripts/test-shard.ts run --shard="$slice" --layout=full \
+            --durations-out="$RUNNER_TEMP/test-shard-symlink-durations.json"
       - name: Preserve measured file durations
         # Per-file seconds only; refresh scripts/test-shard-durations.json with
         # `bun scripts/test-shard.ts update-durations`.
@@ -1122,7 +1134,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-shard-durations-${{ matrix.shard }}
-          path: ${{ runner.temp }}/test-shard-durations.json
+          path: |
+            ${{ runner.temp }}/test-shard-durations.json
+            ${{ runner.temp }}/test-shard-symlink-durations.json
           if-no-files-found: ignore
           retention-days: 7
       - name: Build CLI

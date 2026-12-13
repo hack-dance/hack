@@ -3041,18 +3041,15 @@ mod linux_runtime {
                 .ns_mount_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (pinned_root, erofs_mount_us, overlay_mount_us) = match mount_erofs_and_overlay(
-                &base_dir,
-                &input.erofs_devices,
-                rw_mode,
-                &mut guard,
-            ) {
-                Ok(mounted) => mounted,
-                Err(err) => {
-                    guard.cleanup_with_locked_mounts(&mut live_mounts);
-                    return Err(err);
-                }
-            };
+            let (pinned_root, erofs_mount_us, overlay_mount_us) =
+                match mount_erofs_and_overlay(&base_dir, &input.erofs_devices, rw_mode, &mut guard)
+                {
+                    Ok(mounted) => mounted,
+                    Err(err) => {
+                        guard.cleanup_with_locked_mounts(&mut live_mounts);
+                        return Err(err);
+                    }
+                };
             register_live_mounts(&mut live_mounts, &guard.mounts, Some(&rw_dir));
             let resolved_exec =
                 resolve_container_exec_path(&pinned_root.merged_dir, &input.argv[0], &input.env);
@@ -4705,10 +4702,8 @@ mod tests {
             return;
         }
 
-        let base = std::env::temp_dir().join(format!(
-            "hack-agent-sibling-overlay-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("hack-agent-sibling-overlay-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let db_lower = base.join("db-lower");
         let db_rw = base.join("rw-db");
@@ -4804,12 +4799,12 @@ mod tests {
 
         // Unmount `db`'s overlay synchronously while `api` stays alive, then remount reusing `upper`.
         let mut db_mounts = vec![db_merged_c];
-        let clean = linux_runtime::cleanup_mounts_and_dirs(
-            &mut db_mounts,
-            &base.join("ctr-db-1"),
-            None,
+        let clean =
+            linux_runtime::cleanup_mounts_and_dirs(&mut db_mounts, &base.join("ctr-db-1"), None);
+        assert!(
+            clean,
+            "db overlay must unmount synchronously while api lives"
         );
-        assert!(clean, "db overlay must unmount synchronously while api lives");
 
         let (upper2, work2) = prepare_overlay_rw_dirs(&db_rw, true).unwrap();
         let opts2 = CString::new(format!(

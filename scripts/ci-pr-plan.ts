@@ -21,6 +21,8 @@ export type PullRequestPlan = ReturnType<typeof scopeOutputs> & {
   readonly defer_macos: boolean;
   /** The guest-protocol job keeps its macOS leg even when the plan defers macOS. */
   readonly guest_macos: boolean;
+  /** The first Mac shard can cover native-authored tests on an otherwise light PR. */
+  readonly authored_macos: boolean;
   readonly build_smoke: boolean;
 };
 
@@ -80,6 +82,7 @@ export function fullPushPlan(
     resource_e2e: true,
     defer_macos: false,
     guest_macos: true,
+    authored_macos: false,
     build_smoke: true,
   };
 }
@@ -106,6 +109,13 @@ export function touchesMacGuestCrate(path: string): boolean {
   return (
     /^packages\/(?:hack-vmm|hack-image-store|hack-vm-protocol)\//.test(path) &&
     !path.endsWith(".md")
+  );
+}
+
+/** Match the workflow guard for the Mac-only native-authored tests. */
+export function touchesNativeAuthored(path: string): boolean {
+  return /^(?:src\/(?:backends|lib)|tests(?:\/(?:helpers|fixtures))?)\/native-authored-/.test(
+    path
   );
 }
 
@@ -165,6 +175,17 @@ function touchesResourceInventory(path: string): boolean {
   );
 }
 
+function macosTestShards(opts: {
+  readonly mac: boolean;
+  readonly hasMacFiles: boolean;
+  readonly authoredMacos: boolean;
+}): readonly number[] {
+  if (opts.mac && (opts.hasMacFiles || opts.authoredMacos)) {
+    return MACOS_TEST_SHARDS;
+  }
+  return opts.authoredMacos ? [1] : [];
+}
+
 export async function planPullRequest(opts: {
   readonly repoRoot: string;
   readonly changed: readonly string[] | null;
@@ -207,7 +228,14 @@ export async function planPullRequest(opts: {
   const e2e =
     !opts.draft &&
     (integration || (full && !dockerExempt) || opts.e2e === true);
-  const macos = mac && pools.macos.length > 0 ? MACOS_TEST_SHARDS : [];
+  const authoredMacos =
+    !(opts.draft || opts.full || stablePr || (integration && full)) &&
+    opts.changed?.some(touchesNativeAuthored) === true;
+  const macos = macosTestShards({
+    mac,
+    hasMacFiles: pools.macos.length > 0,
+    authoredMacos,
+  });
   const linux = LINUX_TEST_SHARDS;
   const allJobs = full;
   const compiler = selectedCompilerHosts({
@@ -241,6 +269,7 @@ export async function planPullRequest(opts: {
     docker_suite: e2e && coarse.suite,
     resource_e2e: full || opts.changed?.some(touchesResourceInventory) === true,
     defer_macos: !mac,
+    authored_macos: authoredMacos,
     guest_macos: keepsGuestMacos({
       mac,
       draft: opts.draft,

@@ -6,6 +6,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -346,11 +347,16 @@ for (const backend of ["compose", "native"]) {
       const source = join(root, "manager");
       writeFileSync(source, "manager bytes", { mode: 0o700 });
       let probeDuringExtraction = false;
-      const open = (command: string) =>
+      const open = (command: string, interrupt = false) =>
         new Channel(
           join(root, "channel"),
           source,
           {
+            checkpoint: (point) => {
+              if (interrupt && point === "version-published") {
+                throw new Error("interrupted before selection");
+              }
+            },
             signatures: () => {
               if (probeDuringExtraction) {
                 const result = Bun.spawnSync(
@@ -472,6 +478,47 @@ for (const backend of ["compose", "native"]) {
           "5.0.0-next.2:"
         );
         expect(await fresh.exited).toBe(0);
+        // Lose the selection write while predecessor leases are still live.
+        // A new writer must reclaim a dead writer's stage, not its version.
+        const target = "5.0.0-next.3";
+        const c = payload(target);
+        const interrupted = open("upgrade", true);
+        const releaseInterrupted = interrupted.lock();
+        try {
+          await expect(
+            interrupted.install(target, c.archive, c.checksum, true)
+          ).rejects.toThrow("interrupted before selection");
+        } finally {
+          releaseInterrupted();
+        }
+        const inodes = () =>
+          [".manager.lock", "bin", "versions", `versions/${target}`].map(
+            (name) => statSync(join(first.root, name)).ino
+          );
+        const before = inodes();
+        const stale = join(first.root, `.stage-${"a".repeat(32)}`);
+        mkdirSync(stale, { mode: 0o700 });
+        writeFileSync(join(stale, "partial"), "interrupted download");
+        const retry = open("upgrade");
+        const releaseRetry = retry.lock();
+        try {
+          expect(retry.state.selected).toBe("5.0.0-next.2");
+          expect(retry.state.installed[target]).toBeUndefined();
+          await retry.install(target, c.archive, c.checksum, true);
+          retry.validate();
+          expect(retry.state.selected).toBe(target);
+          expect(retry.state.previous).toBe("5.0.0-next.2");
+          expect(retry.nativeHome(target)).toBe(
+            first.nativeHome("5.0.0-next.1")
+          );
+          expect(inodes()).toEqual(before);
+          expect(
+            readdirSync(first.root).filter((name) => name.startsWith(".stage-"))
+          ).toEqual([]);
+          expect(running.every((child) => child.exitCode === null)).toBe(true);
+        } finally {
+          releaseRetry();
+        }
         for (const child of running) {
           child.stdin.write("done\n");
           child.stdin.end();

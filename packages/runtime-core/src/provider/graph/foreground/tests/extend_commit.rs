@@ -9,7 +9,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
@@ -183,6 +183,9 @@ fn extend_commit_case(change_web: bool) {
     }))
     .unwrap();
     let web_inspection = Rc::new(RefCell::new(Value::Null));
+    let startup_path = format!("/storage/hack-graph-startup/{run}");
+    let verified_share = Rc::new(Cell::new(false));
+    let observed_share = Rc::clone(&verified_share);
     let ((input, plan_id, contract), writes) = with_provider(
         &candidate,
         root.join("state.json"),
@@ -194,17 +197,14 @@ fn extend_commit_case(change_web: bool) {
         ),
         move |script, args, input| {
             assert!(input.is_none());
-            assert_eq!(args.len(), 1);
             if script.contains("startup-absent-v1") {
-                assert!(args[0].starts_with("/storage/hack-graph-startup/"));
+                assert_eq!(args, [startup_path.as_str()]);
                 "startup-absent-v1\n".into()
             } else {
-                if script.contains("realpath") {
-                    assert_eq!(args[0], guest_source);
-                } else {
-                    assert!(script.contains("virtiofs"));
-                    assert_eq!(args[0], guest_mount);
-                }
+                // Shared source verification batches the mount and web's only bind.
+                assert!(script.contains("virtiofs") && script.contains("realpath"));
+                assert_eq!(args, [guest_mount.as_str(), guest_source.as_str()]);
+                assert!(!observed_share.replace(true), "duplicate share check");
                 String::new()
             }
         },
@@ -342,6 +342,7 @@ fn extend_commit_case(change_web: bool) {
         },
     );
 
+    assert!(verified_share.get(), "missing share check");
     let (commit, prior) = writes.split_last().unwrap();
     let before: Vec<graph::Receipt> = prior
         .iter()

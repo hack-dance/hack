@@ -2,8 +2,10 @@
 
 > Contributor reference: this page documents internal project-qualification procedures for Hack contributors rather than general end-user CLI documentation.
 
-Stable v4.3.1 `hack` runs on Compose. The native backend is an opt-in preview on
-Apple Silicon macOS through the separate `hack-next` channel. Use it only for
+Stable v4.3.1 `hack` uses Compose. Test the native backend on Apple Silicon
+macOS through the separate `hack-next` channel.
+The [release qualification plan](v5-release-readiness.md)
+covers the intended stable default and its fallback. Use native only for
 projects you have qualified. Keep running other projects on stable `hack` until
 each project's actual workflow passes on native. Publishing a prerelease or passing hosted CI does not establish application
 compatibility, lower resource use or whole-product readiness.
@@ -16,8 +18,10 @@ projects, move volumes, enable DNS or trust, or start a VM. On the default nativ
 backend, prerelease homes and stable state are separate; an explicit Compose test
 uses your own Hack home. Do not alias `hack` to `hack-next` as a rollout step.
 
-Each prerelease upgrade starts fresh native and CLI homes. Retained bundles keep
-their original homes; selecting another version does not migrate application data.
+Current managers reuse the receipt-owned native and CLI homes on upgrade.
+Older installations can have separate homes. Check the selected home and
+verify data through the application on both versions. Selecting another
+version does not migrate application data.
 Returning to stable selects the existing stable environment, not a conversion of
 native disks into Docker volumes. Verify retained data through the owning version
 before calling a rollback successful.

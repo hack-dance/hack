@@ -12,6 +12,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  checkInstalledPrereleaseVmm,
+  checkVmmEvidence,
+  compareEvidence,
+  verifyDeveloperId,
+} from "../scripts/check-installed-prerelease-vmm.ts";
+import {
   extractArchive,
   verifySignatures,
 } from "../scripts/installer/bundle.ts";
@@ -44,6 +50,174 @@ const VMM_EXECUTABLES = new Set([
 
 const REVISION = "a".repeat(40);
 const NOOP_HOOKS = { signatures: () => {}, quiescence: () => {} };
+
+function releaseEvidence(
+  receipt = jsonBytes({ id: "submission", status: "Accepted" }),
+  replaceSigning?: (raw: Buffer) => Buffer
+) {
+  const cli = [
+    "hack-cli",
+    "hack-native",
+    "hack-config-compiler",
+    "hack-lifecycle-supervisor",
+  ];
+  const installed = Object.fromEntries(
+    [...cli, ...VMM_FILES].map((name) => [name, hash(Buffer.from(name))])
+  );
+  const native = VMM_FILES.map(
+    (name) => `${installed[name]}  assets/native/${name}`
+  );
+  const signed = [
+    ...cli.map((name) => `${installed[name]}  ${name}`),
+    ...native.filter((line) =>
+      /\/(hack-vmm|hack-image-store|.*\.dylib)$/.test(line)
+    ),
+  ];
+  const raw = Buffer.from(`${signed.join("\n")}\n`);
+  const signingChecksums = replaceSigning?.(raw) ?? raw;
+  const nativeChecksums = Buffer.from(
+    [
+      ...native,
+      `${hash(receipt)}  notarization.json`,
+      `${hash(signingChecksums)}  notarized-binaries.sha256`,
+      "",
+    ].join("\n")
+  );
+  return { installed, nativeChecksums, signingChecksums, receipt };
+}
+
+describe("installed VMM release evidence", () => {
+  test("requires the complete VMM group even for a valid legacy install", () => {
+    const proof = releaseEvidence();
+    expect(() => checkVmmEvidence(proof)).not.toThrow();
+    const legacy = Object.fromEntries(
+      Object.entries(proof.installed).filter(
+        ([name]) => !VMM_FILES.some((member) => member === name)
+      )
+    );
+    expect(() => checkVmmEvidence({ ...proof, installed: legacy })).toThrow(
+      "Missing installed VMM payload: hack-vmm"
+    );
+  });
+
+  test("rejects mismatches in signed helpers, guest data or native libraries", () => {
+    const proof = releaseEvidence();
+    for (const name of Object.keys(proof.installed)) {
+      const installed = { ...proof.installed, [name]: "f".repeat(64) };
+      expect(() => checkVmmEvidence({ ...proof, installed })).toThrow(
+        `Installed bytes differ from release evidence: ${name}`
+      );
+    }
+  });
+
+  test("binds the signing manifest and notarization record to the artifact", () => {
+    const proof = releaseEvidence();
+    for (const key of ["signingChecksums", "receipt"]) {
+      expect(() =>
+        checkVmmEvidence({ ...proof, [key]: Buffer.from("edited") })
+      ).toThrow("Notarization evidence differs");
+    }
+    const duplicate = releaseEvidence(undefined, (raw) =>
+      Buffer.concat([raw, raw])
+    );
+    expect(() => checkVmmEvidence(duplicate)).toThrow("duplicate");
+    const wrong = releaseEvidence(undefined, (raw) =>
+      Buffer.from(raw.toString().replace(/^[a-f0-9]{64}/, "0".repeat(64)))
+    );
+    expect(() => checkVmmEvidence(wrong)).toThrow("hack-cli");
+  });
+
+  test("refuses non-accepted or ambiguous receipts even with matching checksums", () => {
+    for (const receipt of [
+      jsonBytes({ id: "submission", status: "Rejected" }),
+      jsonBytes({ id: " ", status: "Accepted" }),
+      Buffer.from('{"id":"x","status":"Rejected","status":"Accepted"}'),
+      Buffer.from("{"),
+    ]) {
+      expect(() => checkVmmEvidence(releaseEvidence(receipt))).toThrow();
+    }
+  });
+
+  test("rejects revision and archive substitutions before reading signing evidence", () => {
+    const root = scratch();
+    const version = "5.0.0-next.38";
+    const original = buildArchive({
+      root,
+      name: "first",
+      version,
+      includeVmm: true,
+    });
+    const legacy = buildArchive({ root, name: "prior", version });
+    const check = (revision: string, archive: typeof original) =>
+      checkInstalledPrereleaseVmm([
+        "--version",
+        version,
+        "--bundle",
+        join(root, "bundle-first"),
+        "--archive",
+        archive.path,
+        "--sha256",
+        archive.sha256,
+        "--revision",
+        revision,
+        "--evidence",
+        join(root, "unused.zip"),
+        "--evidence-sha256",
+        "f".repeat(64),
+      ]);
+    expect(() => check("b".repeat(40), original)).toThrow(
+      "Installed revision differs"
+    );
+    expect(() => check(REVISION, legacy)).toThrow(
+      "Installed inventory differs"
+    );
+    expect(() =>
+      check(REVISION, { ...original, sha256: legacy.sha256 })
+    ).toThrow("Archive checksum");
+    expect(() => checkInstalledPrereleaseVmm([])).toThrow("Expected --archive");
+  });
+
+  test.skipIf(process.platform !== "darwin")(
+    "reads pinned ZIP records and rejects a substituted or incomplete artifact",
+    () => {
+      const proof = releaseEvidence();
+      const root = scratch();
+      const records = Object.entries({
+        SHA256SUMS: proof.nativeChecksums,
+        "notarized-binaries.sha256": proof.signingChecksums,
+        "notarization.json": proof.receipt,
+      }).map(([name, content]) => {
+        const path = join(root, name);
+        writeFileSync(path, content);
+        return path;
+      });
+      const pack = (name: string, files: string[]) => {
+        const zip = join(root, name);
+        const result = spawnSyncBounded(
+          ["/usr/bin/zip", "-jq", zip, ...files],
+          {
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
+          }
+        );
+        expect(result.exitCode).toBe(0);
+        return zip;
+      };
+      const full = pack("full.zip", records);
+      const partial = pack("partial.zip", records.slice(0, 2));
+      expect(() =>
+        compareEvidence(proof.installed, full, digest(full))
+      ).not.toThrow();
+      expect(() =>
+        compareEvidence(proof.installed, full, digest(partial))
+      ).toThrow("Archive checksum");
+      expect(() =>
+        compareEvidence(proof.installed, partial, digest(partial))
+      ).toThrow();
+    }
+  );
+});
 
 const roots: string[] = [];
 afterEach(() => {
@@ -298,6 +472,8 @@ describe("prerelease manager VMM payload group support", () => {
 
     // Complete ad-hoc signed bundle passes strict codesign verification (including hack-vm-agent as Linux ELF).
     expect(() => verifySignatures(bundle)).not.toThrow();
+    // A structurally valid ad-hoc signature must fail release qualification.
+    expect(() => verifyDeveloperId(bundle)).toThrow();
 
     // Tampering with libkrunfw.5.dylib breaks its signature and must fail verifySignatures.
     writeFileSync(join(bundle, "libkrunfw.5.dylib"), Buffer.from("tampered"), {

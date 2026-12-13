@@ -1779,6 +1779,9 @@ fn write_existing_kernel_knob(path: &Path, value: &str) {
 /// Never fails boot if a knob is absent or read-only:
 /// - `page_reporting_order = 2`: enables 16 KiB free-page reporting from boot (matching Apple
 ///   Silicon host page size instead of Linux's 2 MiB default).
+/// - `rcu_expedited = 1`: enables expedited RCU grace periods inside the isolated guest kernel so
+///   container/network/veth teardown (`synchronize_net`) avoids multi-tick RCU stalls without
+///   adding idle CPU work or touching the host.
 /// - `fs.inotify.max_user_watches = 655360`, `fs.inotify.max_user_instances = 1280`,
 ///   `vm.max_map_count = 262144`: matches container/dev workload limits (`smolvm` parity).
 /// - Optional `HACK_VM_IDLE_POLL_US`: when explicitly set to a valid microsecond value
@@ -1791,6 +1794,7 @@ fn apply_pid1_kernel_knobs(root: &Path, idle_poll_us: Option<&str>) {
             "sys/module/page_reporting/parameters/page_reporting_order",
             "2\n",
         ),
+        ("sys/kernel/rcu_expedited", "1\n"),
         ("proc/sys/fs/inotify/max_user_watches", "655360\n"),
         ("proc/sys/fs/inotify/max_user_instances", "1280\n"),
         ("proc/sys/vm/max_map_count", "262144\n"),
@@ -2188,12 +2192,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!("hva-knobs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let order = root.join("sys/module/page_reporting/parameters/page_reporting_order");
+        let rcu_expedited = root.join("sys/kernel/rcu_expedited");
         let watches = root.join("proc/sys/fs/inotify/max_user_watches");
         let instances = root.join("proc/sys/fs/inotify/max_user_instances");
         let map_count = root.join("proc/sys/vm/max_map_count");
         let idle_poll = root.join("proc/smolvm-idle-poll-us");
 
-        for path in [&order, &watches, &instances, &idle_poll] {
+        for path in [&order, &rcu_expedited, &watches, &instances, &idle_poll] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "initial\n").unwrap();
         }
@@ -2202,6 +2207,7 @@ mod tests {
         // and does not create absent files (`map_count` intentionally missing).
         apply_pid1_kernel_knobs(&root, None);
         assert_eq!(fs::read_to_string(&order).unwrap(), "2\n");
+        assert_eq!(fs::read_to_string(&rcu_expedited).unwrap(), "1\n");
         assert_eq!(fs::read_to_string(&watches).unwrap(), "655360\n");
         assert_eq!(fs::read_to_string(&instances).unwrap(), "1280\n");
         assert!(!map_count.exists());

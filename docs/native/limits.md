@@ -173,9 +173,8 @@ Details and the exact checks:
   UTF-8 regular file up to 64 KiB) to `.hack/hot-reload-ignore` in the project
   root, or pass up to 64 comma-separated rules in `HACK_NATIVE_HOT_RELOAD_SKIP`
   (applied on top of project files to every project in the pool at `hack up`).
-  These skip settings have no effect on the legacy SmolVM backend. A bare name
-  matches at any depth (`target`), a path with `/` matches only from the share
-  root (`/build`, `apps/web/dist`), and a leading `!` re-enables hot reload for
+  A bare name matches at any depth (`target`). A path with `/` matches only from
+  the share root (`/build`, `apps/web/dist`). A leading `!` re-enables hot reload for
   a matching path (`dist` followed by `!apps/web/dist`). Negation follows
   gitignore rules: it cannot re-include a path inside an ignored parent folder
   unless that parent is negated first (for example `!.cache` before

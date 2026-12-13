@@ -34,6 +34,7 @@ use super::{
     state::{self, Owner, io},
 };
 use crate::{Candidate, CandidateError, reject_aliased_state};
+pub(super) use memory_return::reclaim_after_cold_phase_if_idle;
 pub use memory_return::{
     StartHold, cancel_for_start as cancel_memory_return_for_start, run_memory_return_worker,
 };
@@ -670,6 +671,7 @@ pub(super) struct OwnedGuest<'a> {
     lease_root: (u64, u64),
     allocation_allowed: bool,
     had_live_runs_at_connect: bool,
+    had_zero_live_runs_at_connect: bool,
     guard: Option<operating_guard::OperatingGuard>,
 }
 
@@ -698,6 +700,7 @@ impl<'a> OwnedGuest<'a> {
             lease_root: (directory.dev(), directory.ino()),
             allocation_allowed: false,
             had_live_runs_at_connect: false,
+            had_zero_live_runs_at_connect: false,
             guard: None,
         })
     }
@@ -796,7 +799,17 @@ impl<'a> OwnedGuest<'a> {
     }
 
     pub(super) fn connect(candidate: &'a Candidate) -> Result<Self, CandidateError> {
-        Self::connect_mode(candidate, true, None)
+        Self::connect_mode_with(candidate, true, None, false)
+    }
+
+    /// Opportunistic background maintenance connection (`runtime retain-build-bases`):
+    /// enforces budget and `dispatched` reclaim fencing identically to [`connect`], while
+    /// preserving a same-boot scheduled `post_start_run` reclaim timer.
+    pub(super) fn connect_maintenance(
+        candidate: &'a Candidate,
+        deadline: Option<Instant>,
+    ) -> Result<Self, CandidateError> {
+        Self::connect_mode_with(candidate, true, deadline, true)
     }
 
     pub(super) fn connect_cleanup(candidate: &'a Candidate) -> Result<Self, CandidateError> {
@@ -822,6 +835,15 @@ impl<'a> OwnedGuest<'a> {
         candidate: &'a Candidate,
         enforce_budget: bool,
         deadline: Option<Instant>,
+    ) -> Result<Self, CandidateError> {
+        Self::connect_mode_with(candidate, enforce_budget, deadline, false)
+    }
+
+    fn connect_mode_with(
+        candidate: &'a Candidate,
+        enforce_budget: bool,
+        deadline: Option<Instant>,
+        preserve_post_start: bool,
     ) -> Result<Self, CandidateError> {
         // Load before acquiring a lock: a read/transfer must not initialize absent state.
         reject_aliased_state(&root(candidate))?;
@@ -864,11 +886,19 @@ impl<'a> OwnedGuest<'a> {
         // dispatch fence and cancel any pending `scheduled` debounce; read-only/cleanup
         // connections (`enforce_budget == false`, including `hack down`'s final
         // `graph inspect`) intentionally preserve a scheduled timer.
-        memory_return::on_connect(&root(candidate), &current, enforce_budget)?;
+        if preserve_post_start {
+            memory_return::on_connect_maintenance(&root(candidate), &current)?;
+        } else {
+            memory_return::on_connect(&root(candidate), &current, enforce_budget)?;
+        }
         let lease_root = fs::symlink_metadata(root(candidate)).map_err(io)?;
         let had_live_runs_at_connect = !enforce_budget
             && pool_users::live_graph_runs(&candidate.state_root)
                 .is_some_and(|runs| !runs.is_empty());
+        let had_zero_live_runs_at_connect = enforce_budget
+            && memory_return::post_start_reclaim_enabled()
+            && pool_users::live_graph_runs(&candidate.state_root)
+                .is_some_and(|runs| runs.is_empty());
         Ok(Self {
             candidate,
             owner: current,
@@ -876,6 +906,7 @@ impl<'a> OwnedGuest<'a> {
             lease_root: (lease_root.dev(), lease_root.ino()),
             allocation_allowed: enforce_budget,
             had_live_runs_at_connect,
+            had_zero_live_runs_at_connect,
             guard,
         })
     }
@@ -1039,24 +1070,38 @@ impl<'a> OwnedGuest<'a> {
 
 impl Drop for OwnedGuest<'_> {
     fn drop(&mut self) {
-        if !self.had_live_runs_at_connect || std::thread::panicking() {
+        if std::thread::panicking() {
             return;
         }
         #[cfg(all(test, target_os = "macos"))]
         if self.owner.process.is_none() || super::engine::fixture::active(self.candidate) {
             return;
         }
-        let now_idle = pool_users::require_idle(&self.candidate.state_root).is_ok()
-            && super::image_build::require_no_active_build(self.candidate).is_ok();
-        if !now_idle || self.verify().is_err() {
-            return;
+        if self.had_live_runs_at_connect {
+            let now_idle = pool_users::require_idle(&self.candidate.state_root).is_ok()
+                && super::image_build::require_no_active_build(self.candidate).is_ok();
+            if !now_idle || self.verify().is_err() {
+                return;
+            }
+            memory_return::schedule_if_idle(
+                self.candidate,
+                self.had_live_runs_at_connect,
+                now_idle,
+                &self.owner,
+            );
+        } else if self.allocation_allowed
+            && self.had_zero_live_runs_at_connect
+            && super::image_build::require_no_active_build(self.candidate).is_ok()
+            && self.verify().is_ok()
+        {
+            let sole_ready = pool_users::sole_ready_run(&self.candidate.state_root);
+            memory_return::schedule_if_sole_ready_experiment(
+                self.candidate,
+                self.had_zero_live_runs_at_connect,
+                sole_ready.as_deref(),
+                &self.owner,
+            );
         }
-        memory_return::schedule_if_idle(
-            self.candidate,
-            self.had_live_runs_at_connect,
-            now_idle,
-            &self.owner,
-        );
     }
 }
 /// The host's Rosetta 2 Linux runtime, which SmolVM shares into the guest for x86_64

@@ -792,7 +792,7 @@ async function commandRun(args: readonly string[]): Promise<number> {
   const transferred = target.files.length - files.length;
   if (transferred > 0) {
     console.log(
-      `${label} ${transferred} files run in shard 8's fixed symlinked TMPDIR step.`
+      `${label} ${transferred} files run in the Linux shards' symlinked TMPDIR steps.`
     );
   }
   const state: ShardState = {

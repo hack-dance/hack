@@ -72,6 +72,24 @@ Native `hack down` and `hack ps` collect records only with `--timings` or
 including `--json` output, unchanged. Without either flag the timing transport
 is not loaded and runtime requests receive no timing descriptor.
 
+Native `hack restart` collects the same way. A detached or `--json` restart
+also joins its owner's records, so one trace covers the restart preflight,
+the old run's stop and the new run's startup. A foreground restart writes its
+records when the command ends.
+
+Restart and down phases are frontend spans and can overlap runtime request
+spans. `cli.restart.preflight` covers source and image checks before anything
+stops. `cli.restart.down` covers the whole stop of the old run, and
+`cli.restart.finalize.wait` the wait for its frontend's finalizers.
+`cli.restart.start` runs from the replacement start until it reports ready.
+Inside a native stop, `cli.down.observe` covers run selection, inspection and
+owner selection; `cli.down.before` the down hook session, `down.before` hooks
+and the rechecks after them; `cli.down.cleanup` the owned stop request;
+`cli.down.verify` a stopped-receipt inspection when cleanup did not already
+confirm it; `cli.down.after` host process retirement and `down.after` hooks;
+and `cli.down.finalize.wait` the wait for frontend finalization. A phase that
+fails records no span.
+
 For image acquisition, `image.engine.preflight` measures the initial guest
 check and `image.tag.resolve` measures mutable tag resolution.
 `image.cache.inventory` measures receipt and archive metadata checks across
@@ -162,7 +180,10 @@ also records owner launch, acceptance and result preparation. These phases
 can overlap runtime request spans.
 
 The foreground graph owner emits `graph.owner.input` and, for normalized
-inputs, `graph.owner.configure` before entering the graph. It completes
+inputs, `graph.owner.configure` before entering the graph. Before starting
+service waves, a restore emits `graph.source.prepare` (shared-path verification
+and source-revision capture), `image.inspect` (image verification), and
+`graph.create.resources` (network/volume creation and probe preallocation). It completes
 `graph.owner.startup` on the timing descriptor before flushing the ready
 reply. This lets the launcher collect startup work while the owner remains
 alive. Between `services.ready` and that reply, `graph.ready.commit` covers

@@ -5275,8 +5275,8 @@ mod tests {
         });
 
         let mut manifest = sample_manifest();
+        manifest.services.retain(|s| s.id == "db");
         manifest.services[0].health_http_path = None;
-        manifest.services.truncate(1);
 
         // 1. Session with CAP_BOOTSTRAP | CAP_CONTAINER (no CAP_CONTAINER_PERSIST) still supports
         //    bootstrap but must refuse in-VM restart fail-closed before stopping any service.

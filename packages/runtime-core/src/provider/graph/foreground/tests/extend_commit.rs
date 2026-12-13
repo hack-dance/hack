@@ -183,6 +183,7 @@ fn extend_commit_case(change_web: bool) {
     }))
     .unwrap();
     let web_inspection = Rc::new(RefCell::new(Value::Null));
+    let startup_path = format!("/storage/hack-graph-startup/{run}");
     let verified_share = Rc::new(Cell::new(false));
     let observed_share = Rc::clone(&verified_share);
     let ((input, plan_id, contract), writes) = with_provider(
@@ -197,12 +198,10 @@ fn extend_commit_case(change_web: bool) {
         move |script, args, input| {
             assert!(input.is_none());
             if script.contains("startup-absent-v1") {
-                assert_eq!(args.len(), 1);
-                assert!(args[0].starts_with("/storage/hack-graph-startup/"));
+                assert_eq!(args, [startup_path.as_str()]);
                 "startup-absent-v1\n".into()
             } else {
-                // The cold web plan checks its mount and sole bind together.
-                // The Redis addition has no bind of its own.
+                // Shared source verification batches the mount and web's only bind.
                 assert!(script.contains("virtiofs") && script.contains("realpath"));
                 assert_eq!(args, [guest_mount.as_str(), guest_source.as_str()]);
                 assert!(!observed_share.replace(true), "duplicate share check");

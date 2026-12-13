@@ -1,0 +1,67 @@
+---
+title: MemoryReclaim · guest return
+---
+stateDiagram-v2
+    direction TB
+    classDef ok stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+
+    state "pool running · idle" as idle
+    state "cold-phase dispatched" as cold_disp
+    state "post-start scheduled" as ps_sched
+    state "post-start dispatched" as ps_disp
+    state "settled" as settled
+    state "uncertain fence" as uncertain
+    state "pool stopped" as stopped
+
+    [*] --> idle : boot = 1
+    idle --> cold_disp : ColdPhaseDispatch
+    cold_disp --> settled : ReclaimAck
+    cold_disp --> uncertain : timeout / disconnect
+    idle --> ps_sched : StartA [opt-in]
+    ps_sched --> ps_disp : PostStartDispatch
+    ps_sched --> settled : PostStartCancelSkipped
+    ps_disp --> settled : ReclaimAck [one-shot]
+    ps_disp --> uncertain : timeout / disconnect
+    uncertain --> stopped : PoolStop
+    stopped --> idle : PoolRestart [boot 2]
+
+    note right of cold_disp
+        Default ON after cold
+        import or build.
+        Requires IdlePool and
+        no same-boot fence.
+        No-sync drop_caches=1
+        + compact=1 (8 s).
+        INV ColdPhaseRequiresIdle,
+        NoCrossProjectReclaim.
+    end note
+    note right of ps_sched
+        Opt-in experiment:
+        0->1 sole ready run,
+        20 s, 128 MiB floor,
+        PSI = 0, no-sync
+        drop_caches=1.
+        StopA / StartB drops
+        at effect boundary.
+        INV PostStartAtMostOnce,
+        headroom & state guard.
+    end note
+    note left of uncertain
+        Same-boot admission
+        refuses with
+        memory_return_uncertain.
+        Cleanup stays allowed;
+        PoolStop clears fence.
+        INV
+        DispatchedFenceBlocksSameBoot.
+    end note
+
+    class idle ok
+    class settled ok
+    class stopped ok
+    class ps_sched wait
+    class cold_disp wait
+    class ps_disp wait
+    class uncertain fail

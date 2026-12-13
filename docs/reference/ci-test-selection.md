@@ -130,13 +130,15 @@ events queue behind it, and GitHub keeps at most one pending run per PR.
 
 Merge queue requests qualify GitHub’s combined commit with the full Linux
 unit pool, compiler hosts, candidate, Docker, build smoke, models and docs.
-macOS coverage stays with the PR and integration policies. Linux unit shard
-8 runs the fixed list in `scripts/test-shard-symlink-temp-files.json` with a
-symlinked `TMPDIR`. When Linux shard 8 is scheduled, Linux unit shards leave
-those files to that step. Otherwise Linux runs its regular assignment.
-macOS keeps its regular assignment in either case. Each shard prints one
-result per executed file, and the required `test` check requires the shard
-matrix to succeed. Duration updates affect only the normal assignment.
+macOS coverage stays with the PR and integration policies. When Linux shard 8
+is scheduled, the Linux jobs split the full list in
+`scripts/test-shard-symlink-temp-files.json` by estimated duration, even on
+PRs that select a subset of tests. Each listed file runs once on Linux with a
+symlinked `TMPDIR`. The regular Linux steps omit those files. If shard 8 is
+absent, Linux keeps its regular assignment. macOS keeps its regular assignment
+in either case. Each shard reports one result per executed file and saves
+separate timing files for its regular and symlinked runs. The required `test`
+check waits for the whole matrix.
 
 Config, lockfiles, manifests, workflows, scripts, fixtures, scenario/model data,
 Rust/guest inputs, unknown paths and deleted modules select the full unit set.
@@ -215,15 +217,15 @@ The two scanned parts are a record of the code. The other four are decisions:
 review a diff that moves a file out of a macOS part as a loss of macOS coverage
 for that file.
 
-On macOS the temp folder is behind a symlink; on Linux only the symlinked
-`TMPDIR` step of shard 8 gives a test one. When a file that asserts on a link, a
+On macOS the temp folder is behind a symlink. Linux uses a dedicated
+symlinked `TMPDIR` step for these cases. When a file that asserts on a link, a
 file mode or a path leaves the macOS pool, add it to
 `scripts/test-shard-symlink-temp-files.json`. The files that left the macOS pool
 when the table was introduced and make such an assertion are in that list.
 A file whose fixture resolves its temp root (`realpath`) before it builds any
-path may stay off that list; its `linux_stated` reason says so. The step runs
-after shard 8's own files and the planner does not balance it, so each file on
-the list lengthens shard 8.
+path may stay off that list. Its `linux_stated` reason says so. The planner
+balances the fixed list independently of the regular files. Shards 5 through 8
+normally share it. If only shard 8 runs on Linux, it runs the whole list.
 
 The candidate job follows its crate, its config-compiler path dependency, guest, launcher, helper/toolchain and CI
 inputs. The compiler's native host matrix follows its crate/build/toolchain/CI

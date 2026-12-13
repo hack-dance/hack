@@ -3331,7 +3331,7 @@ mod tests {
         assert!(state_dir.join("stack-state.json").is_file());
 
         // Once the holder releases `.agent.sock.lock`, ps reads stopped and stack_down cleans up.
-        drop(lock_holder);
+        let _inherited = crate::machine::release_test_worker_lock(lock_holder, &agent_sock);
         let ps_after = stack_ps(&state_dir).unwrap();
         assert!(!ps_after.running);
         let down_ok = stack_down(&StackDownOptions {

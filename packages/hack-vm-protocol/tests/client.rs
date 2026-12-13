@@ -740,9 +740,8 @@ fn persistent_container_and_tcp_forward_session_methods() {
         CAP_CONTAINER, CAP_CONTAINER_PERSIST, ContainerSummary,
         client::{
             ContainerExecResult, ContainerExecSpec, ContainerFreezeResult, ContainerStartSpec,
-            ContainerStarted, ContainerStopKeepStateOutcome, ContainerStopped,
-            ContainerThawResult, TcpForwardStarted,
-            TcpForwardStopped,
+            ContainerStarted, ContainerStopKeepStateOutcome, ContainerStopped, ContainerThawResult,
+            TcpForwardStarted, TcpForwardStopped,
         },
     };
 

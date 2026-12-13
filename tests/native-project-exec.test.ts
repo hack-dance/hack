@@ -605,13 +605,7 @@ test("HACK-2729: a lock held past the bound refuses clearly before anything ran,
   } catch (error) {
     failure = error;
   }
-  expect(calls).toEqual([
-    "status",
-    "refresh-dependencies",
-    "status",
-    "exec",
-    "status",
-  ]);
+  expect(calls).toEqual(["status", "refresh-dependencies", "status", "exec"]);
   // The refresh already ran, so only the command did not.
   expect((failure as Error).message).toBe(
     expected.replace("nothing ran.", "the command did not run.")

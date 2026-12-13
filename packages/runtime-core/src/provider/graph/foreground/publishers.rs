@@ -1422,45 +1422,50 @@ mod tests {
 
     #[test]
     fn await_batch_published_overlaps_readiness_and_skips_rechecking_ready_items() {
+        use std::cell::Cell;
+
         let items = [0usize, 1];
-        let mut round = 0usize;
+        let round = Cell::new(0usize);
         let mut sleeps = 0usize;
         let mut published_checks = [0usize; 2];
         await_batch_published(
             &items,
             || {
-                round += 1;
+                round.set(round.get() + 1);
                 Ok(())
             },
             |_| Ok(false),
             |&idx| {
                 published_checks[idx] += 1;
-                Ok((idx == 0 && round >= 2) || (idx == 1 && round >= 3))
+                let current = round.get();
+                Ok((idx == 0 && current >= 2) || (idx == 1 && current >= 3))
             },
             |_| sleeps += 1,
         )
         .unwrap();
-        assert_eq!(round, 3);
+        assert_eq!(round.get(), 3);
         assert_eq!(sleeps, 2);
         assert_eq!(published_checks, [2, 3]);
     }
 
     #[test]
     fn await_batch_published_catches_exit_of_already_ready_sibling() {
+        use std::cell::Cell;
+
         let items = [0usize, 1];
-        let mut round = 0usize;
+        let round = Cell::new(0usize);
         let err = await_batch_published(
             &items,
             || {
-                round += 1;
+                round.set(round.get() + 1);
                 Ok(())
             },
-            |&idx| Ok(idx == 0 && round >= 2),
+            |&idx| Ok(idx == 0 && round.get() >= 2),
             |&idx| Ok(idx == 0),
             |_| {},
         )
         .unwrap_err();
         assert_eq!(err.code, "graph_route_publisher");
-        assert_eq!(round, 2);
+        assert_eq!(round.get(), 2);
     }
 }

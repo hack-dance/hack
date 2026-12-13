@@ -38,14 +38,6 @@ const setupSpec = defineCommand({
       description: "Consent to the displayed pinned downloads",
     } as const),
     defineOption({
-      name: "archive",
-      type: "string",
-      long: "--archive",
-      valueHint: "<path>",
-      description:
-        "Offline pinned provider archive (requires the complete offline input set)",
-    } as const),
-    defineOption({
       name: "engineArchive",
       type: "string",
       long: "--engine-archive",
@@ -86,27 +78,18 @@ const setup = withHandler(setupSpec, async ({ ctx, args }) => {
       detail: { platform: process.platform, arch: process.arch },
     });
   }
-  const { archive, engineArchive, networkToolsDirectory, builder } =
-    args.options;
-  const hasOffline = [
-    archive,
-    engineArchive,
-    networkToolsDirectory,
-    builder,
-  ].some((value) => value !== undefined);
+  const { engineArchive, networkToolsDirectory, builder } = args.options;
+  const hasOffline = [engineArchive, networkToolsDirectory, builder].some(
+    (value) => value !== undefined
+  );
   if (
     hasOffline &&
-    !(
-      archive &&
-      engineArchive &&
-      networkToolsDirectory &&
-      !args.options.acceptDownloads
-    )
+    !(engineArchive && networkToolsDirectory && !args.options.acceptDownloads)
   ) {
     throw new HackCliError({
       code: "E_USAGE",
       message:
-        "Offline setup needs --archive, --engine-archive and --network-tools-directory together, without --accept-downloads; --builder adds the pinned image builder file to them.",
+        "Offline setup needs --engine-archive and --network-tools-directory together, without --accept-downloads; --builder adds the pinned image builder file to them.",
     });
   }
   const runtime = resolveNativeSetupSelection();
@@ -160,10 +143,8 @@ const setup = withHandler(setupSpec, async ({ ctx, args }) => {
     }
   }
   const offline =
-    archive && engineArchive && networkToolsDirectory
+    engineArchive && networkToolsDirectory
       ? [
-          "--archive",
-          archive,
           "--engine-archive",
           engineArchive,
           "--network-tools-directory",

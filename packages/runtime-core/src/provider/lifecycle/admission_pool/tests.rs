@@ -83,9 +83,9 @@ impl Pool {
             child: None,
         };
         let candidate = Candidate::discover(&directory).unwrap();
-        let provider = artifact::root(&candidate);
+        let provider = artifact::vmm_root(&candidate).join("bin");
         state::private_directory(&provider).unwrap();
-        let binary = provider.join("smolvm-bin");
+        let binary = provider.join("hack-vmm");
         crate::provider::test_executable::sleeping_executable(&binary);
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
 

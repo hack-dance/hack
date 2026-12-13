@@ -46,10 +46,12 @@ belong to their client adapters; shared behavior belongs to the canonical source
    gates while removing redundant confirmation and optional-warning completion gates.
 2. When canonical instruction sections change, update their SHA-256 content fingerprint
    in `src/agents/integration-revision.ts`: the first 12 hex characters of the SHA-256 of
-   `JSON.stringify(INSTRUCTION_SECTIONS)`. No test recomputes it today, so a stale value
-   passes CI; check it by hand. `hack upgrade check` compares it with the `Content revision`
-   marker in files that older releases wrote; ordinary `hack doctor` does not audit integration
-   freshness. CLI version alone is not a content revision.
+   `JSON.stringify(INSTRUCTION_SECTIONS)`. Run `bun test tests/agent-instruction-source.test.ts`.
+   The same test runs in CI. It prints the expected value when the two differ.
+   Update the constant and run `bun run generate:agent-plugins` to regenerate the bundle.
+   `hack upgrade check` compares the constant with the `Content revision` marker
+   in standalone files from older releases. Current plugin renders omit that
+   marker. Ordinary `hack doctor` leaves integration freshness to the upgrade check.
    Also append the new `hack-cli` skill and Cursor rule fingerprints to
    `KNOWN_RENDER_FINGERPRINTS` in `src/agents/integration-ownership.ts`;
    `tests/integration-ownership.test.ts` names the value to add.

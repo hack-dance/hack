@@ -321,6 +321,21 @@ pub struct ContainerStopped {
     pub stop_us: u64,
 }
 
+/// Outcome returned by `Session::container_stop_keep_state` (`CAP_CONTAINER | CAP_CONTAINER_PERSIST`).
+///
+/// Preserves the explicit distinction between an absent container (`Absent`) and a busy/discarded
+/// state-preserving stop (`Conflict`) so callers fail closed rather than treating `Conflict` as
+/// absence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContainerStopKeepStateOutcome {
+    /// Container stopped cleanly and its writable overlay upper layer was preserved.
+    Stopped(ContainerStopped),
+    /// Container was not registered on the guest agent.
+    Absent,
+    /// Stop could not preserve writable state (e.g. busy overlay unmount or concurrent lifecycle op).
+    Conflict,
+}
+
 /// Outcome returned by `Session::tcp_forward_start` (`CAP_SOCKETS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TcpForwardStarted {
@@ -919,6 +934,34 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Gracefully stop a persistent container while retaining its writable overlay upper layer
+    /// for the next [`Self::container_start`] of the same container ID
+    /// (`CAP_CONTAINER | CAP_CONTAINER_PERSIST`).
+    /// `grace_ms` must be in `0..=60_000`.
+    pub fn container_stop_keep_state(
+        &mut self,
+        id: impl Into<String>,
+        grace_ms: u32,
+    ) -> Result<ContainerStopKeepStateOutcome, Error> {
+        match self.execute(&Request::ContainerStopKeepState {
+            id: id.into(),
+            grace_ms,
+        })? {
+            Response::ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            } => Ok(ContainerStopKeepStateOutcome::Stopped(ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            })),
+            Response::Absent {} => Ok(ContainerStopKeepStateOutcome::Absent),
+            Response::Conflict {} => Ok(ContainerStopKeepStateOutcome::Conflict),
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// Start forwarding host connections on `AF_VSOCK` `vsock_port` (`1024..=65535`, `!= 5000`)
     /// to guest loopback `127.0.0.1:guest_port` (`1..=65535`) (`CAP_SOCKETS`).
     pub fn tcp_forward_start(
@@ -997,7 +1040,8 @@ impl GuestClient for Session<'_> {
             | Request::ContainerPs {}
             | Request::ContainerFreeze { .. }
             | Request::ContainerThaw { .. }
-            | Request::ContainerStop { .. } => None,
+            | Request::ContainerStop { .. }
+            | Request::ContainerStopKeepState { .. } => None,
         };
         if handle.is_some_and(|h| h.boot != self.boot || h.incarnation != self.incarnation) {
             return Err(Error::StaleHandle);

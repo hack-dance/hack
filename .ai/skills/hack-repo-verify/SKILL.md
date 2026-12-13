@@ -274,18 +274,25 @@ Match the `pull_request` CI workflow's `headSha` to the PR head and require `sta
 alongside every visible check and review thread; a queued or absent workflow leaves exact-head CI unverified.
 
 Hosted CI runs the `bun run test` file set on eight `test shard i/8` jobs;
-light PRs run only the four Linux shards and report selected macOS paths as
-deferred to the integration run. `ci:mac`/`ci:e2e` opt into selected tiers;
+light PRs run the four Linux shards and report deferred macOS paths.
+Ready changes to `native-authored-*` in `src/backends/`, `src/lib/`, `tests/`,
+`tests/helpers/` or `tests/fixtures/` keep the native-authored Mac tests on
+shard 1 when other Mac tests are deferred. `ci:mac`/`ci:e2e` opt into selected tiers;
 `ci:full` opts into all ordinary PR tiers. Ready CLI-source PRs (`src/`, `index.ts`, `packages/cli/`) retain Linux x64
 Config compiler and relocated acceptance, including refusal HOME/output contracts.
 The required test fan-in rejects selected compiler failures, cancellations and
-unexpected skips. This adds no default Mac minutes; the existing Linux lane also
+unexpected skips. The existing Linux lane also
 builds the release bundle. Ready Rust-input PRs retain Linux
 candidate/compiler checks while deferring macOS. Protected CI inputs retain full
-Linux/Docker/build tiers. Ready PRs defer macOS unless labeled `ci:mac` or
-`ci:full`, or targeting `main`; the latter retains Intel. Light PRs skip build smoke,
-macOS and Docker;
-ordinary `next` integrations defer Intel to explicit release qualification. Deferred
+Linux/Docker/build tiers. Apart from the native-authored tests and guest crate
+exception, ready PRs defer macOS unless labeled `ci:mac` or `ci:full` or targeting
+`main`, which retains Intel. Ready PRs that change env storage, init or
+the E2E harness run four Docker E2E shards. Global install inputs also select
+a Linux pass with Docker absent from `PATH` in `test focus`. The required
+`test` check waits for both when selected. On integration pushes and merge
+groups, `test` waits for the Docker shards and `docker-e2e` reports their
+result. Light PRs otherwise skip build smoke and Docker. Ordinary `next`
+integrations defer Intel to explicit release qualification. Deferred
 platform/Docker evidence comes from next pushes. Lead readiness requires green Linux jobs,
 clean persistent review and handled bot findings; list pending Mac/Docker jobs.
 The required `test` check is their fan-in. Every planned shard and the enabled

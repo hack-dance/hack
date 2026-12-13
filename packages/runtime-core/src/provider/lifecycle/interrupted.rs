@@ -135,8 +135,21 @@ fn recover_create(candidate: &Candidate, owner: &mut Owner) -> Result<(), Candid
         return Err(unrecoverable!("an interrupted create already has disks"));
     }
     provider_idle(candidate)?;
-    if config_audit::machine_recorded(candidate, owner)? {
-        SelectedLifecycleBackend::resolve(candidate, owner)?.delete_forced()?;
+    let has_vmm_machine = config_audit::hack_vmm_machine_path(candidate, &owner.machine)
+        .try_exists()
+        .map_err(io)?;
+    // Validate all provider records before removing even an empty owned directory.
+    // A foreign-state refusal promises that nothing was adopted or removed.
+    let recorded = config_audit::machine_recorded(candidate, owner)?;
+    if !has_vmm_machine {
+        super::backend::hack_vmm_cli::remove_incomplete_machine_directory(candidate, owner)?;
+    }
+    if recorded {
+        if has_vmm_machine {
+            SelectedLifecycleBackend::resolve(candidate, owner)?.delete_forced()?;
+        } else {
+            config_audit::delete_legacy_machine_record(candidate, owner)?;
+        }
         if config_audit::machine_recorded(candidate, owner)? {
             return Err(unrecoverable!(
                 "the provider still records this machine after deleting it"
@@ -529,6 +542,9 @@ mod refusal_tests {
     }
 }
 
+#[cfg(test)]
+mod portable_tests;
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::super::root;
@@ -796,7 +812,13 @@ mod tests {
             pool.disks(&owner, &["storage.raw", "overlay.raw", "vm.lock"]);
             let data = owner.real_data_dir(&pool.candidate).unwrap();
             fs::write(data.join("name"), "fixture\n").unwrap();
-            state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+            let templates = root(&pool.candidate).join("home/.smolvm");
+            state::private_directory(&templates).unwrap();
+            fs::write(
+                templates.join("overlay-template.ext4.zst"),
+                b"verified input",
+            )
+            .unwrap();
             let pending = root(&pool.candidate).join("untrusted-first-boot.pending");
             fs::write(&pending, b"{\"version\":1").unwrap();
             fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
@@ -890,7 +912,13 @@ mod tests {
         pool.disks(&owner, &["overlay.raw", "vm.lock", "elsewhere"]);
         let data = owner.real_data_dir(&pool.candidate).unwrap();
         std::os::unix::fs::symlink(data.join("elsewhere"), data.join("storage.raw")).unwrap();
-        state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+        let templates = root(&pool.candidate).join("home/.smolvm");
+        state::private_directory(&templates).unwrap();
+        fs::write(
+            templates.join("overlay-template.ext4.zst"),
+            b"verified input",
+        )
+        .unwrap();
         let error = pool.recover(&mut owner).unwrap_err();
         assert_eq!(error.code, "foreign_state");
         assert!(fs::symlink_metadata(data.join("storage.raw")).is_ok());
@@ -969,7 +997,13 @@ mod tests {
         pool.disks(&owner, &["storage.raw", "overlay.raw", "vm.lock"]);
         let data = owner.real_data_dir(&pool.candidate).unwrap();
         fs::write(data.join("name"), "fixture\n").unwrap();
-        state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+        let templates = root(&pool.candidate).join("home/.smolvm");
+        state::private_directory(&templates).unwrap();
+        fs::write(
+            templates.join("overlay-template.ext4.zst"),
+            b"verified input",
+        )
+        .unwrap();
         let lock = state::Lock::acquire(&root(&pool.candidate)).unwrap();
         assert!(set_aside_recorded(&pool.candidate, &mut owner, &lock).unwrap());
         assert_eq!(owner.phase, "stopped-before-engine");

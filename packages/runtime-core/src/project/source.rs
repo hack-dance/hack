@@ -28,6 +28,9 @@ pub struct SourceEntry {
 }
 
 pub(super) fn folded_name(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     text.chars().nfd().default_case_fold().nfd().collect()
 }
 
@@ -121,13 +124,26 @@ pub struct SourceSelection {
     pub exclusion_rules: Vec<String>,
 }
 
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text
+            .as_bytes()
+            .iter()
+            .zip(prefix.as_bytes())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len()
+        && text.as_bytes()[text.len() - suffix.len()..]
+            .iter()
+            .zip(suffix.as_bytes())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
 pub fn excluded(path: &Path) -> bool {
-    let parts: Vec<_> = path
-        .components()
-        .filter_map(|p| p.as_os_str().to_str())
-        .collect();
-    for (index, part) in parts.iter().enumerate() {
-        let lower = part.to_ascii_lowercase();
+    let mut previous: Option<&str> = None;
+    for part in path.components().filter_map(|p| p.as_os_str().to_str()) {
         if [
             ".git",
             ".worktrees",
@@ -152,28 +168,27 @@ pub fn excluded(path: &Path) -> bool {
             ".agents",
             "secrets",
             "credentials",
+            ".npmrc",
+            ".netrc",
+            ".pypirc",
+            "auth.json",
+            "credentials.json",
+            "service-account.json",
+            "id_rsa",
+            "id_ed25519",
         ]
-        .contains(&lower.as_str())
-            || lower.starts_with(".env")
-            || lower.starts_with("hack.env")
-            || [
-                ".npmrc",
-                ".netrc",
-                ".pypirc",
-                "auth.json",
-                "credentials.json",
-                "service-account.json",
-                "id_rsa",
-                "id_ed25519",
-            ]
-            .contains(&lower.as_str())
+        .iter()
+        .any(|name| part.eq_ignore_ascii_case(name))
+            || starts_with_ignore_ascii_case(part, ".env")
+            || starts_with_ignore_ascii_case(part, "hack.env")
             || [".pem", ".key", ".p12", ".pfx"]
                 .iter()
-                .any(|suffix| lower.ends_with(suffix))
-            || (index > 0 && generated_state_child(parts[index - 1].as_ref(), part.as_ref()))
+                .any(|suffix| ends_with_ignore_ascii_case(part, suffix))
+            || previous.is_some_and(|parent| generated_state_child(parent.as_ref(), part.as_ref()))
         {
             return true;
         }
+        previous = Some(part);
     }
     false
 }
@@ -417,8 +432,9 @@ pub fn inventory(
                     "Source names must be valid UTF-8.",
                 )
             })?;
-            let environment_file = environment_files.contains(&folded_name(text));
-            if environment_file && !excluded_environment_names.insert(folded_name(text)) {
+            let folded_key = folded_name(text);
+            let environment_file = environment_files.contains(&folded_key);
+            if environment_file && !excluded_environment_names.insert(folded_key.clone()) {
                 return Err(problem(
                     "source_case_collision",
                     "Environment input paths collide under Unicode canonical normalization and case folding.",
@@ -456,7 +472,7 @@ pub fn inventory(
                     "Source path inventory exceeds 2 MiB.",
                 ));
             }
-            if !folded.insert(folded_name(text)) {
+            if !folded.insert(folded_key) {
                 diagnostics.push(Diagnostic::error(
                     "source_case_collision",
                     "source",

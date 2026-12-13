@@ -327,9 +327,8 @@ impl DaemonRecovery {
     }
 }
 
-/// Native finite logs are a single-service snapshot (not ndjson), so the
-/// combined tail is not available for native projects in v0.
-pub const NATIVE_LOGS_NOTE: &str = "Native logs are read one service at a time and are not shown in this preview yet. In a terminal: HACK_RUNTIME_BACKEND=native hack logs <service> --no-follow --tail 200";
+/// A service name works for both native project formats. Authored projects require it.
+pub const NATIVE_LOGS_NOTE: &str = "Run in the project folder. Replace SERVICE with a service name.\nHACK_RUNTIME_BACKEND=native hack logs SERVICE --no-follow --tail 200";
 
 /// A running log stream: live `hack logs --json`, or canned events.
 pub trait LogFeed: Send {

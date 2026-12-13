@@ -220,7 +220,12 @@ export async function startNativePoolForAuthoredStart(opts: {
   const status = await invoke({
     runtime: opts.runtime,
     cwd: opts.projectRoot,
-    args: ["runtime", "status", "--json"],
+    // HACK-3457: the runtime returns guest memory 15 s after a project stops
+    // unless a start arrives, and it sees a start only once the start's graph
+    // owner has recorded the run, seconds from now. With `--start-hold` this
+    // first read cancels that pending memory return first, so it never runs
+    // under this start. It never waits for the runtime's lease.
+    args: ["runtime", "status", "--json", "--start-hold"],
     timeoutMs: Math.min(
       STATUS_TIMEOUT_MS,
       opts.statusTimeoutMs ?? STATUS_TIMEOUT_MS

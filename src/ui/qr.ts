@@ -1,5 +1,3 @@
-import qrcode from "qrcode";
-
 import { display } from "./display.ts";
 import { gumConfirm, isGumAvailable } from "./gum.ts";
 import { logger } from "./logger.ts";
@@ -105,6 +103,7 @@ async function renderQrWithQrcode(opts: {
 }): Promise<
   { readonly ok: true; readonly output: string } | { readonly ok: false }
 > {
+  const { default: qrcode } = await import("qrcode");
   try {
     const output = await qrcode.toString(opts.payload, {
       type: "utf8",

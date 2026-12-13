@@ -3,6 +3,12 @@
 Start here: **1. Install** → [2. First project](getting-started.md).
 Using v4? Follow [Upgrade from v4](upgrade.md) instead of a fresh install.
 
+For an opt-in `hack-next` channel, see [candidate installation](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md).
+The candidate manager can install and upgrade while MCP servers or host exec
+sessions run. Existing processes keep their version; new launches use the upgraded
+selection. `hack-next upgrade check` and `hack-next doctor` report observed processes
+still running older bundles.
+
 ## Before you install
 
 Hack runs your project's services with Docker Compose. You need a running

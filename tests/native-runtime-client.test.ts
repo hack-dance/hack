@@ -1,9 +1,17 @@
 import { afterEach, test as bunTest, expect, spyOn } from "bun:test";
-import { chmod, mkdtemp, readFile, rm } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   closeNativeServicePool,
+  hasInitializedNativePool,
   invokeNativeRuntime,
   isNativeRuntimeNotRunning,
   NATIVE_BUILD_RETENTION_TIMEOUT_MS,
@@ -2243,24 +2251,11 @@ test("the VM backend selector and path overrides reach runtime, graph and direct
     // Unset uses default hack-vmm with no overrides set.
     expect(await ask(up)).toEqual(none);
 
-    process.env.HACK_NATIVE_VMM = "smolvm";
+    // Explicit `hack-vmm` forwards selector + binary + libkrun overrides to
+    // runtime lifecycle and direct-vmm commands, not project plan.
+    process.env.HACK_NATIVE_VMM = "hack-vmm";
     process.env.HACK_VMM_BINARY = "/opt/hack/bin/hack-vmm";
     process.env.HACK_VMM_LIBKRUN = "/opt/hack/lib/libkrun.dylib";
-    expect(await ask(up)).toEqual({
-      vmm: "smolvm",
-      vmmBinary: null,
-      vmmLibkrun: null,
-    });
-    for (const cmd of poolRequests) {
-      expect(await ask(cmd)).toEqual({
-        vmm: "smolvm",
-        vmmBinary: null,
-        vmmLibkrun: null,
-      });
-    }
-    expect(await ask(projectPlan)).toEqual(none);
-
-    process.env.HACK_NATIVE_VMM = "hack-vmm";
     expect(await ask(up)).toEqual({
       vmm: "hack-vmm",
       vmmBinary: "/opt/hack/bin/hack-vmm",
@@ -2283,17 +2278,17 @@ test("the VM backend selector and path overrides reach runtime, graph and direct
       vmmLibkrun: "/opt/hack/lib/libkrun.dylib",
     });
 
-    // Invalid HACK_NATIVE_VMM values fail closed before spawning any subprocess.
+    // Invalid HACK_NATIVE_VMM values (including removed 'smolvm') fail closed before spawning any subprocess.
     const spawns = async () =>
       (await readFile(join(runtime.home, "vmm-backend-spawns"), "utf8")).length;
     const before = await spawns();
-    const bad = ["bogus", "HACK-VMM", " smolvm", "libkrun"];
+    const bad = ["bogus", "HACK-VMM", "smolvm", " smolvm", "libkrun"];
     for (const value of bad) {
       process.env.HACK_NATIVE_VMM = value;
       await expect(ask(up)).rejects.toMatchObject({
         code: "E_CONFIG_INVALID",
         message:
-          "HACK_NATIVE_VMM must be 'smolvm' or 'hack-vmm'; refusing silent fallback.",
+          "HACK_NATIVE_VMM must be 'hack-vmm' (or unset); 'smolvm' has been removed.",
       });
       await expect(
         ask(["graph", "status", "vmm-backend-probe"])
@@ -2909,6 +2904,7 @@ bunTest(
       "runtime.check_project_share",
       "runtime.managed_hostname_authority",
       "graph.inspect",
+      "graph.logs",
       "graph.retained_preflight",
       "graph.restore_selection",
       "graph.source_compatibility",
@@ -2920,6 +2916,7 @@ bunTest(
       "project.source_size",
     ];
     let forceLeaseFallback = false;
+    let loseLogReply = false;
     const server = createServer((socket) => {
       connections += 1;
       lastSocket = socket;
@@ -2950,6 +2947,10 @@ bunTest(
               })
             );
             continue;
+          }
+          if (loseLogReply && req.op === "graph.logs") {
+            socket.destroy();
+            return;
           }
           if (forceLeaseFallback && req.args?.report_lease_wait === true) {
             socket.write(
@@ -3034,6 +3035,52 @@ bunTest(
           args: ["graph", "inspect", "--run-id", runId, "--json"],
         })
       ).toEqual({ op: "graph.inspect", args: { run_id: runId } });
+
+      const logs = [
+        "graph",
+        "logs",
+        "--run-id",
+        runId,
+        "--service",
+        "web",
+        "--tail",
+        "50",
+        "--json",
+      ];
+      for (const tail of [1, 50, 1000]) {
+        const args = logs.with(7, String(tail));
+        expect(await invokeNativeRuntime({ runtime, cwd: home, args })).toEqual(
+          {
+            op: "graph.logs",
+            args: { run_id: runId, service: "web", tail },
+          }
+        );
+      }
+      for (const args of [
+        logs.with(1, "logs-follow"),
+        logs.with(3, "bad"),
+        logs.with(5, "../web"),
+        logs.with(7, "0"),
+        logs.with(7, "1001"),
+        logs.with(7, "1.0"),
+        logs.slice(0, -1),
+        [...logs, "--follow"],
+      ]) {
+        expect(await invokeNativeRuntime({ runtime, cwd: home, args })).toEqual(
+          {
+            via: "cli",
+          }
+        );
+      }
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: logs,
+          onLeaseWait: noopLeaseWait,
+        })
+      ).toEqual({ via: "cli" });
+      expect(seen.filter((entry) => entry.op === "graph.logs")).toHaveLength(3);
 
       // `--startup-wait` routes over `graph.inspect` with `startup_wait: true`,
       // and passes `report_lease_wait: true` when `onLeaseWait` is set.
@@ -3291,6 +3338,26 @@ bunTest(
       ).toEqual({ op: "runtime.managed_hostname_authority", args: {} });
       expect(connections).toBe(2);
       expect(seen.filter((entry) => entry.op === "hello")).toHaveLength(2);
+
+      // Once sent, do not silently select another container after a lost reply.
+      loseLogReply = true;
+      const failure = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        args: logs,
+      }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(NativeRuntimeRequestError);
+      expect((failure as NativeRuntimeRequestError).nativeCode).toBe(
+        "service_reply_uncertain"
+      );
+      expect(seen.filter((entry) => entry.op === "graph.logs")).toHaveLength(4);
+
+      // A service from the previous build does not advertise this operation.
+      advertisedOps.splice(advertisedOps.indexOf("graph.logs"), 1);
+      expect(
+        await invokeNativeRuntime({ runtime, cwd: home, args: logs })
+      ).toEqual({ via: "cli" });
+      expect(seen.filter((entry) => entry.op === "graph.logs")).toHaveLength(4);
     } finally {
       closeNativeServicePool(home);
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -3798,7 +3865,8 @@ bunTest(
         args: { run_id: graphRun },
       });
 
-      // The warm service cannot apply either request's explicit backend.
+      // Explicit HACK_NATIVE_VMM bypasses runtime.up_warm so one-shot CLI
+      // receives the explicit VMM env override directly.
       const seenBeforeVmm = seen.length;
       const previousVmm = process.env.HACK_NATIVE_VMM;
       process.env.HACK_NATIVE_VMM = "hack-vmm";
@@ -3810,10 +3878,9 @@ bunTest(
             args: ["runtime", "up", "--profile", "development", "--json"],
           })
         ).toEqual({ via: "cli", vmm: "hack-vmm" });
-        process.env.HACK_NATIVE_VMM = "smolvm";
         expect(await invokeNativeRuntime(graph)).toEqual({
           via: "cli",
-          vmm: "smolvm",
+          vmm: "hack-vmm",
         });
       } finally {
         if (previousVmm === undefined) {
@@ -4775,7 +4842,7 @@ bunTest(
 );
 
 bunTest(
-  "hack-runtime-service routes runtime.probe, graph.run_selection, graph.exec (including >128 KiB replies and processGroup=own), keeps graph.refresh_dependencies and >16 KiB argv on direct CLI, and refuses replay on disconnect",
+  "hack-runtime-service routes runtime.probe, graph.refresh_dependencies, graph.run_selection, graph.exec (including >128 KiB replies and processGroup=own), keeps >16 KiB argv on direct CLI, and refuses replay on disconnect",
   async () => {
     const { access, mkdir, rm, writeFile } = await import("node:fs/promises");
     const { createServer } = await import("node:net");
@@ -4837,6 +4904,7 @@ bunTest(
                     { name: "hello", versions: [1] },
                     { name: "runtime.probe", versions: [1] },
                     { name: "graph.inspect", versions: [1] },
+                    { name: "graph.refresh_dependencies", versions: [1] },
                     { name: "graph.run_selection", versions: [1] },
                     { name: "graph.exec", versions: [1] },
                   ],
@@ -5019,10 +5087,10 @@ bunTest(
       );
       await expect(access(cliInvokedMarker)).rejects.toThrow();
 
-      // 6. graph refresh-dependencies stays on direct CLI subprocess path
-      //    (preserves owner-socket disconnect cancellation).
+      // 6. graph refresh-dependencies routes through hack-runtime-service with
+      //    report_lease_wait and refuses replay on post-write disconnect.
       disconnectOp = null;
-      const recordedBeforeDirect = recorded.length;
+      const recordedBeforeRefresh = recorded.length;
       expect(
         await invokeNativeRuntime({
           runtime,
@@ -5030,12 +5098,36 @@ bunTest(
           args: ["graph", "refresh-dependencies", "--run-id", runId, "--json"],
           onLeaseWait: () => undefined,
         })
-      ).toEqual({ via: "cli" });
-      await expect(access(cliInvokedMarker)).resolves.toBeNull();
-      expect(recorded.length).toBe(recordedBeforeDirect);
+      ).toEqual({
+        via: "service",
+        op: "graph.refresh_dependencies",
+        args: { run_id: runId, report_lease_wait: true },
+      });
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+      expect(recorded.length).toBe(recordedBeforeRefresh + 1);
+      expect(recorded.at(-1)).toEqual({
+        op: "graph.refresh_dependencies",
+        args: { run_id: runId, report_lease_wait: true },
+      });
+
+      disconnectOp = "graph.refresh_dependencies";
+      const refreshDisconnectErr = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        args: ["graph", "refresh-dependencies", "--run-id", runId, "--json"],
+        onLeaseWait: () => undefined,
+      }).catch((failure: unknown) => failure);
+      expect(refreshDisconnectErr).toBeInstanceOf(NativeRuntimeRequestError);
+      expect(
+        (refreshDisconnectErr as NativeRuntimeRequestError).nativeCode
+      ).toBe("service_reply_uncertain");
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+      expect(recorded.length).toBe(recordedBeforeRefresh + 2);
 
       // 7. graph exec with a single argv item >16 KiB stays on direct CLI
       //    (aligned with Rust's 16 KiB per-arg limit).
+      disconnectOp = null;
+      const recordedBeforeDirect = recorded.length;
       await rm(cliInvokedMarker, { force: true });
       expect(
         await invokeNativeRuntime({
@@ -5239,5 +5331,33 @@ bunTest(
       closeNativeServicePool(home);
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  }
+);
+
+bunTest(
+  "hasInitializedNativePool detects run/smolvm/owner.json and run/service while ignoring setup_only run/smolvm",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "hack-native-pool-init-"));
+    roots.push(root);
+    const runDir = join(root, "run");
+    await mkdir(join(runDir, "smolvm"), { recursive: true, mode: 0o700 });
+    expect(hasInitializedNativePool(runDir)).toBe(false);
+
+    // Stale run/vmm/owner.json does not match the runtime-core state directory.
+    await mkdir(join(runDir, "vmm"), { recursive: true, mode: 0o700 });
+    await writeFile(join(runDir, "vmm", "owner.json"), "{}\n", { mode: 0o600 });
+    expect(hasInitializedNativePool(runDir)).toBe(false);
+
+    // Real runtime-core pool receipt at run/smolvm/owner.json enables auto-start.
+    await writeFile(join(runDir, "smolvm", "owner.json"), "{}\n", {
+      mode: 0o600,
+    });
+    expect(hasInitializedNativePool(runDir)).toBe(true);
+
+    // Removing owner.json falls back to checking run/service directory.
+    await rm(join(runDir, "smolvm", "owner.json"));
+    expect(hasInitializedNativePool(runDir)).toBe(false);
+    await mkdir(join(runDir, "service"), { mode: 0o700 });
+    expect(hasInitializedNativePool(runDir)).toBe(true);
   }
 );

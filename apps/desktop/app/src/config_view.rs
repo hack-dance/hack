@@ -3132,7 +3132,8 @@ impl HackApp {
         buffer.edit_all(ops).map_err(|_| {
             "Hack couldn't change hack.config.json this way. Nothing changed.".to_owned()
         })?;
-        if pane.file == file {
+        let sync_open = pane.file == file;
+        if sync_open {
             pane.refresh_issues();
             if shown {
                 // The edit reset the CLI answer; ask again, or Save would
@@ -3142,6 +3143,32 @@ impl HackApp {
                 // Parked behind Global config: the check runs on return.
                 pane.recheck = Some(false);
             }
+        }
+        // Record the project/checkout owner when Config hasn't opened this
+        // file yet (keep any existing Config owner intact), so Quit › Save all
+        // can show and save a draft created from Env › Declared by.
+        if !self.draft_owners.contains_key(file)
+            && let Some((root, native)) = self.selected_root()
+            && hack_desktop_core::env_usage::config_file(&root) == file
+        {
+            let key = self.model.selected_key();
+            let cli = self
+                .source
+                .cli_choice()
+                .and_then(|choice| choice.selected.map(|install| install.path));
+            let branch = key.as_ref().and_then(|k| k.branch.clone());
+            self.draft_owners.insert(
+                file.to_path_buf(),
+                DraftOwner::Project {
+                    key,
+                    selection: Selection {
+                        cli,
+                        root,
+                        branch,
+                        native,
+                    },
+                },
+            );
         }
         Ok(())
     }

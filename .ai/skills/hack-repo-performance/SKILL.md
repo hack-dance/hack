@@ -31,7 +31,7 @@ untracked experiment directory as canonical tooling.
    are not deletion authority. Prove ownership and retire only the experiment's
    artifacts. Record retained caches and allocated bytes after cleanup separately.
 
-Keep native SmolVM/Hypervisor behavior on the host being qualified. Portable tasks
+Keep native hack-vmm/Hypervisor behavior on the host being qualified. Portable tasks
 can use `hack run --profile toolchain toolchain -- exec <command>`; include that
 container's limits and outer runtime in interpretation. Do not nest Docker or mount
 the host socket into the developer toolchain merely to make a benchmark run.

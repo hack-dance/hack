@@ -389,6 +389,8 @@ const productionInspection: EmptyNativeHttpsOwnerInspection = {
   },
 };
 
+export const productionEmptyNativeHttpsOwnerInspection = productionInspection;
+
 async function observe(
   selection: EmptyNativeHttpsOwnerSelection,
   owner: NativeHttpsOwnerConfiguration,

@@ -105,6 +105,387 @@ struct StateReducerTests {
         // javascript: open_url rejected; falls back safely to https://billing-api.hack
         #expect(rows[1].openURL?.absoluteString == "https://billing-api.hack")
     }
+
+    private func makeProject(
+        id: String,
+        name: String? = nil,
+        state: ProjectVisualState,
+        subtitle: String? = nil,
+        repoRoot: String? = "/tmp/repo",
+        repoExists: Bool = true,
+        openURL: URL? = URL(string: "https://example.hack"),
+        backend: String? = "compose",
+        canAct: Bool = true
+    ) -> MenuProject {
+        let projectName = name ?? id
+        return MenuProject(
+            id: id,
+            name: projectName,
+            subtitle: subtitle ?? "\(projectName).hack",
+            state: state,
+            repoRoot: repoRoot,
+            repoExists: repoExists,
+            openURL: openURL,
+            backend: backend,
+            alwaysOn: false,
+            canAct: canAct
+        )
+    }
+
+    private func makeSnapshot(
+        daemon: DaemonVisualState = .running(version: "5.0.0"),
+        cliPath: String? = "/usr/local/bin/hack",
+        logPath: String? = "/tmp/hackd.log",
+        runtimeOk: Bool? = true,
+        projects: [MenuProject] = []
+    ) -> MenuSnapshot {
+        MenuSnapshot(
+            daemon: daemon,
+            cliPath: cliPath,
+            cliVersion: "5.0.0",
+            logPath: logPath,
+            runtimeOk: runtimeOk,
+            runtimeError: runtimeOk == false ? "Docker engine is not running." : nil,
+            projects: projects,
+            stateToken: "tok"
+        )
+    }
+
+    @Test("Preserves true idle for empty and stopped-only snapshots")
+    func preservesTrueIdle() {
+        let empty = makeSnapshot(projects: [])
+        #expect(empty.isTrueIdle)
+        #expect(empty.statusIcon == .idle)
+        #expect(empty.headerSummary == "No projects yet")
+        #expect(empty.statusItemPresentation.toolTip == "Hack — No projects yet")
+        #expect(empty.statusItemPresentation.accessibilityLabel == "Hack, No projects yet")
+        #expect(empty.projectSections.isEmpty)
+
+        let threeStopped = makeSnapshot(projects: [
+            makeProject(id: "a", state: .stopped),
+            makeProject(id: "b", state: .stopped),
+            makeProject(id: "c", state: .stopped),
+        ])
+        #expect(threeStopped.isTrueIdle)
+        #expect(threeStopped.statusIcon == .idle)
+        #expect(threeStopped.headerSummary == "Idle · 3 stopped")
+        #expect(threeStopped.statusItemPresentation.toolTip == "Hack — Idle · 3 stopped")
+        #expect(threeStopped.statusItemPresentation.accessibilityLabel == "Hack, Idle, 3 stopped")
+        #expect(threeStopped.projectSections.count == 1)
+        #expect(threeStopped.projectSections[0].kind == .stopped)
+        #expect(threeStopped.projectSections[0].title == "STOPPED")
+        #expect(threeStopped.projectSections[0].collapsible == false)
+
+        let sixStopped = makeSnapshot(projects: (1...6).map { makeProject(id: "s\($0)", state: .stopped) })
+        #expect(sixStopped.isTrueIdle)
+        #expect(sixStopped.statusIcon == .idle)
+        #expect(sixStopped.headerSummary == "Idle · 6 stopped")
+        #expect(sixStopped.projectSections.count == 1)
+        #expect(sixStopped.projectSections[0].title == "Stopped (6)")
+        #expect(sixStopped.projectSections[0].collapsible == true)
+    }
+
+    @Test("Transitions and unknown never report as idle or stopped")
+    func transitionsAndUnknownNeverReportIdle() {
+        let startingOnly = makeSnapshot(projects: [
+            makeProject(id: "api", state: .starting),
+            makeProject(id: "notes", state: .stopped),
+        ])
+        #expect(!startingOnly.isTrueIdle)
+        #expect(startingOnly.statusIcon == .transitioning)
+        #expect(startingOnly.headerSummary == "1 starting")
+        #expect(startingOnly.statusItemPresentation.accessibilityLabel == "Hack, 1 starting")
+        #expect(startingOnly.runningProjects.isEmpty)
+        #expect(startingOnly.transitioningProjects.map(\.id) == ["api"])
+        #expect(startingOnly.stoppedProjects.map(\.id) == ["notes"])
+        #expect(startingOnly.projectSections.map(\.title) == ["STARTING", "Stopped (1)"])
+        #expect(startingOnly.projectSections[1].collapsible == true)
+
+        let stoppingOnly = makeSnapshot(projects: [
+            makeProject(id: "api", state: .stopping),
+        ])
+        #expect(!stoppingOnly.isTrueIdle)
+        #expect(stoppingOnly.statusIcon == .transitioning)
+        #expect(stoppingOnly.headerSummary == "1 stopping")
+        #expect(stoppingOnly.projectSections.map(\.title) == ["STOPPING"])
+
+        let bothTransitions = makeSnapshot(projects: [
+            makeProject(id: "a", state: .starting),
+            makeProject(id: "b", state: .stopping),
+        ])
+        #expect(!bothTransitions.isTrueIdle)
+        #expect(bothTransitions.statusIcon == .transitioning)
+        #expect(bothTransitions.headerSummary == "1 starting · 1 stopping")
+        #expect(bothTransitions.projectSections.map(\.title) == ["IN PROGRESS"])
+
+        let unknownWithStopped = makeSnapshot(projects: [
+            makeProject(id: "mystery", state: .unknown),
+            makeProject(id: "notes", state: .stopped),
+        ])
+        #expect(!unknownWithStopped.isTrueIdle)
+        #expect(unknownWithStopped.statusIcon == .unknown)
+        #expect(unknownWithStopped.headerSummary == "1 unknown")
+        #expect(unknownWithStopped.statusItemPresentation.toolTip == "Hack — 1 unknown")
+        #expect(unknownWithStopped.statusItemPresentation.accessibilityLabel == "Hack, 1 unknown")
+        #expect(unknownWithStopped.unknownProjects.map(\.id) == ["mystery"])
+        #expect(unknownWithStopped.stoppedProjects.map(\.id) == ["notes"])
+        #expect(unknownWithStopped.projectSections.map(\.kind) == [.unknown, .stopped])
+        #expect(unknownWithStopped.projectSections[0].title == "UNKNOWN")
+        #expect(unknownWithStopped.projectSections[0].collapsible == false)
+        #expect(unknownWithStopped.projectSections[1].title == "Stopped (1)")
+        #expect(unknownWithStopped.projectSections[1].collapsible == true)
+    }
+
+    @Test("Degraded projects trigger attention state and mixed summaries align across all 7 states")
+    func degradedAndMixedCases() {
+        let degradedOnly = makeSnapshot(projects: [
+            makeProject(id: "web", state: .degraded, subtitle: "worker unhealthy"),
+            makeProject(id: "notes", state: .stopped),
+        ])
+        #expect(!degradedOnly.isTrueIdle)
+        #expect(degradedOnly.runningCount == 0)
+        #expect(degradedOnly.degradedCount == 1)
+        #expect(degradedOnly.statusIcon == .failure)
+        #expect(degradedOnly.headerSummary == "1 degraded")
+        #expect(degradedOnly.statusItemPresentation.accessibilityLabel == "Hack, 1 degraded")
+        #expect(degradedOnly.attentionProjects.map(\.id) == ["web"])
+
+        let runningAndStarting = makeSnapshot(projects: [
+            makeProject(id: "web", state: .running),
+            makeProject(id: "api", state: .starting),
+        ])
+        #expect(runningAndStarting.statusIcon == .running(1))
+        #expect(runningAndStarting.headerSummary == "1 running · 1 starting")
+        #expect(runningAndStarting.statusItemPresentation.toolTip == "Hack — 1 running · 1 starting")
+
+        let runningAndDegraded = makeSnapshot(projects: [
+            makeProject(id: "web", state: .running),
+            makeProject(id: "api", state: .degraded),
+        ])
+        #expect(runningAndDegraded.statusIcon == .failure)
+        #expect(runningAndDegraded.headerSummary == "1 running · 1 degraded")
+
+        let startingAndUnknown = makeSnapshot(projects: [
+            makeProject(id: "api", state: .starting),
+            makeProject(id: "mystery", state: .unknown),
+        ])
+        #expect(startingAndUnknown.statusIcon == .transitioning)
+        #expect(startingAndUnknown.headerSummary == "1 starting · 1 unknown")
+
+        let allSeven = makeSnapshot(projects: [
+            makeProject(id: "r", state: .running),
+            makeProject(id: "st", state: .starting),
+            makeProject(id: "sp", state: .stopping),
+            makeProject(id: "f", state: .failed),
+            makeProject(id: "d", state: .degraded),
+            makeProject(id: "u", state: .unknown),
+            makeProject(id: "x", state: .stopped),
+        ])
+        #expect(allSeven.statusIcon == .failure)
+        #expect(allSeven.headerSummary == "1 running · 1 starting · 1 stopping · 1 failed · 1 degraded · 1 unknown")
+        #expect(allSeven.projectSections.map(\.kind) == [.running, .transitioning, .attention, .unknown, .stopped])
+        let groupedCount = allSeven.projectSections.reduce(0) { $0 + $1.projects.count }
+        #expect(groupedCount == allSeven.projects.count)
+    }
+
+    @Test("Docker engine down reports cleanly and preserves native running visibility")
+    func dockerEngineDownWithNativeProject() {
+        let composeOnlyDown = makeSnapshot(
+            runtimeOk: false,
+            projects: [makeProject(id: "web", state: .unknown, backend: "compose", canAct: false)]
+        )
+        #expect(composeOnlyDown.statusIcon == .failure)
+        #expect(composeOnlyDown.headerSummary == "Docker engine down")
+
+        let nativeRunning = makeProject(id: "native-app", state: .running, backend: "native", canAct: true)
+        let composeUnknown = makeProject(id: "web", state: .unknown, backend: "compose", canAct: false)
+        let mixedDown = makeSnapshot(runtimeOk: false, projects: [nativeRunning, composeUnknown])
+        #expect(mixedDown.statusIcon == .failure)
+        #expect(mixedDown.headerSummary == "Docker engine down · 1 running")
+
+        let nativeActions = mixedDown.projectActions(for: nativeRunning, isProjectBusy: false, isDaemonBusy: false)
+        #expect(nativeActions.canOpen == true)
+        #expect(nativeActions.canViewLogs == true)
+        #expect(nativeActions.lifecycle == .stop(enabled: true, help: "Stop native-app"))
+
+        let composeActions = mixedDown.projectActions(for: composeUnknown, isProjectBusy: false, isDaemonBusy: false)
+        #expect(composeActions.canOpen == false)
+        #expect(composeActions.canViewLogs == false)
+        #expect(composeActions.lifecycle == .unavailable(help: "Docker engine is not running"))
+    }
+
+    @Test("Daemon actions never duplicate Start or Restart when daemon is unavailable")
+    func daemonActionsAvoidDuplicates() {
+        let off = makeSnapshot(daemon: .off(stale: false))
+        let offActions = off.daemonActions(isDaemonBusy: false)
+        #expect(offActions.bodyAction == .start(title: "Start daemon", enabled: true))
+        #expect(offActions.footerShowStart == false)
+        #expect(offActions.footerShowRestart == false)
+        #expect(offActions.footerShowStop == false)
+        #expect(offActions.footerShowLogs == true)
+        #expect(off.statusItemPresentation == StatusItemPresentation(
+            icon: .daemonOff,
+            toolTip: "Hack — hackd off",
+            accessibilityLabel: "Hack, hackd off"
+        ))
+
+        let offStaleBusy = makeSnapshot(daemon: .off(stale: true))
+        let offStaleActions = offStaleBusy.daemonActions(isDaemonBusy: true)
+        #expect(offStaleActions.bodyAction == .start(title: "Starting…", enabled: false))
+        #expect(offStaleActions.footerShowStart == false)
+        #expect(offStaleActions.footerShowsProgress == true)
+        #expect(offStaleBusy.headerSummary == "hackd stopped unexpectedly")
+
+        let mismatch = makeSnapshot(daemon: .mismatch(daemonVersion: "4.9.0", cliVersion: "5.0.0"))
+        let mismatchActions = mismatch.daemonActions(isDaemonBusy: false)
+        #expect(mismatchActions.bodyAction == .restart(title: "Restart daemon", enabled: true))
+        #expect(mismatchActions.footerShowRestart == false)
+        #expect(mismatchActions.footerShowStart == false)
+        #expect(mismatchActions.footerShowStop == false)
+        #expect(mismatch.statusIcon == .failure)
+
+        let errorSnap = makeSnapshot(daemon: .error("socket refused"))
+        let errorActions = errorSnap.daemonActions(isDaemonBusy: false, isRefreshing: false)
+        #expect(errorActions.bodyAction == .retry(title: "Retry", enabled: true))
+        #expect(errorActions.footerShowStart == false)
+        #expect(errorActions.footerShowRestart == false)
+        #expect(errorActions.footerShowStop == false)
+
+        let missingCli = makeSnapshot(daemon: .cliMissing, cliPath: nil, logPath: nil)
+        let missingActions = missingCli.daemonActions(isDaemonBusy: false)
+        #expect(missingActions.bodyAction == .none)
+        #expect(missingActions.footerShowLogs == false)
+        #expect(missingActions.footerShowStart == false)
+
+        let loading = makeSnapshot(daemon: .loading)
+        #expect(loading.statusIcon == .idle)
+        #expect(loading.statusItemPresentation.toolTip == "Hack — Checking status…")
+        let loadingActions = loading.daemonActions(isDaemonBusy: false)
+        #expect(loadingActions.bodyAction == .none)
+        #expect(loadingActions.footerShowStart == false)
+
+        let running = makeSnapshot(daemon: .running(version: "5.0.0"))
+        let runningActions = running.daemonActions(isDaemonBusy: false)
+        #expect(runningActions.bodyAction == .none)
+        #expect(runningActions.footerShowStart == false)
+        #expect(runningActions.footerShowRestart == true)
+        #expect(runningActions.footerShowStop == true)
+        #expect(runningActions.footerShowLogs == true)
+    }
+
+    @Test("Project action enablement and open labels respect state, missing checkout, and busy flags")
+    func projectActionEnablement() {
+        let degraded = makeProject(
+            id: "billing",
+            state: .degraded,
+            subtitle: "worker unhealthy",
+            openURL: URL(string: "https://billing.hack")
+        )
+        let missingCheckout = makeProject(
+            id: "gone",
+            state: .failed,
+            subtitle: "api exited (1)",
+            repoRoot: "/tmp/nonexistent",
+            repoExists: false,
+            canAct: false
+        )
+        let starting = makeProject(id: "booting", state: .starting, subtitle: "starting · booting.hack")
+        let stopping = makeProject(id: "halting", state: .stopping, subtitle: "stopping · halting.hack")
+        let unknown = makeProject(id: "mystery", state: .unknown, subtitle: "status unknown")
+        let stopped = makeProject(id: "notes", state: .stopped, subtitle: "notes.hack")
+
+        let snap = makeSnapshot(projects: [degraded, missingCheckout, starting, stopping, unknown, stopped])
+
+        // Degraded project opens its host URL (never its error subtitle), allows logs and Stop.
+        let degradedActions = snap.projectActions(for: degraded, isProjectBusy: false, isDaemonBusy: false)
+        #expect(degradedActions.canOpen == true)
+        #expect(degradedActions.openHelp == "Open billing.hack")
+        #expect(degradedActions.canViewLogs == true)
+        #expect(degradedActions.logsHelp == "View logs for billing")
+        #expect(degradedActions.lifecycle == .stop(enabled: true, help: "Stop billing"))
+
+        // Missing checkout disables both Start and Logs.
+        let missingActions = snap.projectActions(for: missingCheckout, isProjectBusy: false, isDaemonBusy: false)
+        #expect(missingActions.canOpen == false)
+        #expect(missingActions.canViewLogs == false)
+        #expect(missingActions.lifecycle == .start(enabled: false, help: "Checkout not found"))
+
+        // Starting allows Stop and Logs, does not allow Open yet.
+        let startingActions = snap.projectActions(for: starting, isProjectBusy: false, isDaemonBusy: false)
+        #expect(startingActions.canOpen == false)
+        #expect(startingActions.canViewLogs == true)
+        #expect(startingActions.lifecycle == .stop(enabled: true, help: "Stop booting"))
+
+        // Stopping is busy and disables Open/Logs/Stop.
+        let stoppingActions = snap.projectActions(for: stopping, isProjectBusy: false, isDaemonBusy: false)
+        #expect(stoppingActions.isBusy == true)
+        #expect(stoppingActions.canOpen == false)
+        #expect(stoppingActions.canViewLogs == false)
+        #expect(stoppingActions.lifecycle == .busy(help: "Stopping halting"))
+
+        // Unknown disables lifecycle Start/Stop.
+        let unknownActions = snap.projectActions(for: unknown, isProjectBusy: false, isDaemonBusy: false)
+        #expect(unknownActions.canOpen == false)
+        #expect(unknownActions.lifecycle == .unavailable(help: "Status unknown — actions disabled"))
+
+        // Stopped allows Start when idle, hides Logs, disables Start while daemon is busy.
+        let stoppedActions = snap.projectActions(for: stopped, isProjectBusy: false, isDaemonBusy: false)
+        #expect(stoppedActions.canOpen == false)
+        #expect(stoppedActions.canViewLogs == false)
+        #expect(stoppedActions.lifecycle == .start(enabled: true, help: "Start notes"))
+
+        let stoppedWhileDaemonBusy = snap.projectActions(for: stopped, isProjectBusy: false, isDaemonBusy: true)
+        #expect(stoppedWhileDaemonBusy.lifecycle == .start(enabled: false, help: "Waiting for hackd"))
+
+        let stoppedWhileProjectBusy = snap.projectActions(for: stopped, isProjectBusy: true, isDaemonBusy: false)
+        #expect(stoppedWhileProjectBusy.isBusy == true)
+        #expect(stoppedWhileProjectBusy.lifecycle == .busy(help: "Working on notes…"))
+    }
+
+    @Test("Services without state fall back to unknown instead of stopped and format transition subtitles")
+    func servicesFallbackAndSubtitles() throws {
+        let dir = try makePrivateTempDir(prefix: "hack-mb-sub")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let json = """
+        {
+          "runtime_ok": true,
+          "projects": [
+            {
+              "project_id": "p-nil-svc",
+              "name": "nil-svc",
+              "dev_host": "nil-svc.hack",
+              "repo_root": "\(dir.path)",
+              "services": [
+                { "name": "api" }
+              ]
+            },
+            {
+              "project_id": "p-start",
+              "name": "booting",
+              "dev_host": "booting.hack",
+              "repo_root": "\(dir.path)",
+              "state": "starting"
+            },
+            {
+              "project_id": "p-stop",
+              "name": "halting",
+              "repo_root": "\(dir.path)",
+              "state": "stopping"
+            }
+          ]
+        }
+        """
+        let payload = try JSONDecoder().decode(ProjectsPayload.self, from: Data(json.utf8))
+        let rows = StateReducer.projectRows(from: payload)
+        #expect(rows.map(\.name) == ["booting", "halting", "nil-svc"])
+        #expect(rows[0].state == .starting)
+        #expect(rows[0].subtitle == "starting · booting.hack")
+        #expect(rows[1].state == .stopping)
+        #expect(rows[1].subtitle == "stopping…")
+        #expect(rows[2].state == .unknown)
+        #expect(rows[2].subtitle == "status unknown · nil-svc.hack")
+    }
 }
 
 @Suite("CliDiscovery")
@@ -285,7 +666,7 @@ struct UnixHttpClientTests {
     }
 }
 
-@Suite("CliRunner")
+@Suite("CliRunner", .serialized)
 struct CliRunnerTests {
     @Test("Reads stopped daemon JSON even on exit code 1 and filters parent env")
     func daemonStatusAndAllowlistedEnv() throws {
@@ -320,5 +701,257 @@ struct CliRunnerTests {
 
         let version = try runner.cliVersion(timeoutSeconds: 3.0)
         #expect(version == "5.0.0")
+    }
+
+    @Test("Terminal logs script carries known backends, preserves inference for unknown, and quotes unsafe paths")
+    func terminalLogsScriptAndQuoting() {
+        #expect(CliRunner.normalizedRuntimeBackend("compose") == "compose")
+        #expect(CliRunner.normalizedRuntimeBackend("native") == "native")
+        #expect(CliRunner.normalizedRuntimeBackend(" Native \n") == "native")
+        #expect(CliRunner.normalizedRuntimeBackend("COMPOSE") == "compose")
+        #expect(CliRunner.normalizedRuntimeBackend(nil) == nil)
+        #expect(CliRunner.normalizedRuntimeBackend("") == nil)
+        #expect(CliRunner.normalizedRuntimeBackend("   ") == nil)
+        #expect(CliRunner.normalizedRuntimeBackend("unknown") == nil)
+        #expect(CliRunner.normalizedRuntimeBackend("native; rm -rf /") == nil)
+
+        #expect(CliRunner.projectActionEnvironment(backend: "compose") == [
+            "HACK_ORIGIN": "app",
+            "HACK_RUNTIME_BACKEND": "compose",
+        ])
+        #expect(CliRunner.projectActionEnvironment(backend: "native") == [
+            "HACK_ORIGIN": "app",
+            "HACK_RUNTIME_BACKEND": "native",
+        ])
+        #expect(CliRunner.projectActionEnvironment(backend: nil) == ["HACK_ORIGIN": "app"])
+        #expect(CliRunner.projectActionEnvironment(backend: "unknown") == ["HACK_ORIGIN": "app"])
+
+        let composeScript = CliRunner.terminalLogsCommandScript(
+            cliPath: "/usr/local/bin/hack",
+            repoRoot: "/tmp/storefront",
+            backend: "compose"
+        )
+        #expect(composeScript == [
+            "#!/bin/sh",
+            "rm -f \"$0\"",
+            "export HACK_RUNTIME_BACKEND='compose'",
+            "exec '/usr/local/bin/hack' logs --path '/tmp/storefront'",
+            "",
+        ].joined(separator: "\n"))
+
+        let nativeScript = CliRunner.terminalLogsCommandScript(
+            cliPath: "/usr/local/bin/hack",
+            repoRoot: "/tmp/native-app",
+            backend: " Native "
+        )
+        #expect(nativeScript == [
+            "#!/bin/sh",
+            "rm -f \"$0\"",
+            "export HACK_RUNTIME_BACKEND='native'",
+            "exec '/usr/local/bin/hack' logs --path '/tmp/native-app'",
+            "",
+        ].joined(separator: "\n"))
+
+        let unknownBackends: [String?] = [nil, "", "   ", "unknown", "native; rm -rf /"]
+        for unknownBackend in unknownBackends {
+            let inferredScript = CliRunner.terminalLogsCommandScript(
+                cliPath: "/usr/local/bin/hack",
+                repoRoot: "/tmp/inferred-app",
+                backend: unknownBackend
+            )
+            #expect(!inferredScript.contains("HACK_RUNTIME_BACKEND"))
+            #expect(inferredScript == [
+                "#!/bin/sh",
+                "rm -f \"$0\"",
+                "exec '/usr/local/bin/hack' logs --path '/tmp/inferred-app'",
+                "",
+            ].joined(separator: "\n"))
+        }
+
+        let trickyCli = #"/opt/Hack Tools/O'Brien's bin/hack"#
+        let trickyRepo = #"/tmp/My Projects/O'Brien's $HOME $(echo pwn) `uname` "q" \b; rm -rf /"#
+        let quotedScript = CliRunner.terminalLogsCommandScript(
+            cliPath: trickyCli,
+            repoRoot: trickyRepo,
+            backend: "native"
+        )
+        #expect(quotedScript == [
+            "#!/bin/sh",
+            "rm -f \"$0\"",
+            "export HACK_RUNTIME_BACKEND='native'",
+            #"exec '/opt/Hack Tools/O'\''Brien'\''s bin/hack' logs --path '/tmp/My Projects/O'\''Brien'\''s $HOME $(echo pwn) `uname` "q" \b; rm -rf /'"#,
+            "",
+        ].joined(separator: "\n"))
+    }
+
+    @Test("Start, stop, and logs routing agree on known and unknown backends without launching Terminal")
+    func startStopLogsBackendRoutingConsistency() throws {
+        let dir = try makePrivateTempDir(prefix: "hack-mb-route")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let binDir = dir.appendingPathComponent("Hack Tools", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fakeCli = binDir.appendingPathComponent("fake'hack")
+        let fakeCliBody = """
+        #!/bin/sh
+        printf 'origin=%s\\n' "${HACK_ORIGIN-unset}"
+        printf 'backend=%s\\n' "${HACK_RUNTIME_BACKEND-unset}"
+        for arg in "$@"; do
+          printf 'arg=%s\\n' "$arg"
+        done
+        """
+        try makeExecutable(at: fakeCli, body: fakeCliBody)
+
+        let trickyRepo = dir.path + #"/My Projects/O'Brien's $HOME $(echo pwn) `uname` "q" \b; echo injected"#
+
+        func runLogsScript(backend: String?, inheritedBackend: String?) throws -> [String] {
+            let scriptURL = dir.appendingPathComponent("logs-\(UUID().uuidString).command")
+            let body = CliRunner.terminalLogsCommandScript(
+                cliPath: fakeCli.path,
+                repoRoot: trickyRepo,
+                backend: backend
+            )
+            try body.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = [scriptURL.path]
+            var env = ProcessInfo.processInfo.environment
+            env.removeValue(forKey: "HACK_ORIGIN")
+            if let inheritedBackend {
+                env["HACK_RUNTIME_BACKEND"] = inheritedBackend
+            } else {
+                env.removeValue(forKey: "HACK_RUNTIME_BACKEND")
+            }
+            process.environment = env
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+            #expect(!FileManager.default.fileExists(atPath: scriptURL.path))
+
+            let stderr = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            #expect(stderr.isEmpty)
+            let stdout = String(data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return stdout.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n")
+        }
+
+        // Known backends override any opposite inherited HACK_RUNTIME_BACKEND and preserve exact paths.
+        #expect(try runLogsScript(backend: "compose", inheritedBackend: "native") == [
+            "origin=unset",
+            "backend=compose",
+            "arg=logs",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+        #expect(try runLogsScript(backend: "native", inheritedBackend: "compose") == [
+            "origin=unset",
+            "backend=native",
+            "arg=logs",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+        // Unknown backend adds no override so `hack logs` preserves normal CLI inference
+        // (leaving it unset when uninherited and preserving any explicit shell env).
+        #expect(try runLogsScript(backend: nil, inheritedBackend: nil) == [
+            "origin=unset",
+            "backend=unset",
+            "arg=logs",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+        #expect(try runLogsScript(backend: nil, inheritedBackend: "native") == [
+            "origin=unset",
+            "backend=native",
+            "arg=logs",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+        #expect(try runLogsScript(backend: "unknown", inheritedBackend: nil) == [
+            "origin=unset",
+            "backend=unset",
+            "arg=logs",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+
+        // Start and stop follow the exact same backend routing rules.
+        let previousBackend = ProcessInfo.processInfo.environment["HACK_RUNTIME_BACKEND"]
+        unsetenv("HACK_RUNTIME_BACKEND")
+        defer {
+            if let previousBackend {
+                setenv("HACK_RUNTIME_BACKEND", previousBackend, 1)
+            } else {
+                unsetenv("HACK_RUNTIME_BACKEND")
+            }
+        }
+
+        let runner = CliRunner(cliPath: fakeCli.path)
+
+        let startCompose = try runner.startProject(repoRoot: trickyRepo, backend: "compose", timeoutSeconds: 3.0)
+        #expect(startCompose.exitCode == 0)
+        #expect(startCompose.stdoutText.components(separatedBy: "\n") == [
+            "origin=app",
+            "backend=compose",
+            "arg=up",
+            "arg=-d",
+            "arg=--json",
+            "arg=--no-interactive",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+
+        let stopNative = try runner.stopProject(repoRoot: trickyRepo, backend: "native", timeoutSeconds: 3.0)
+        #expect(stopNative.exitCode == 0)
+        #expect(stopNative.stdoutText.components(separatedBy: "\n") == [
+            "origin=app",
+            "backend=native",
+            "arg=down",
+            "arg=--json",
+            "arg=--no-interactive",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+
+        let startUnknown = try runner.startProject(repoRoot: trickyRepo, backend: nil, timeoutSeconds: 3.0)
+        #expect(startUnknown.exitCode == 0)
+        #expect(startUnknown.stdoutText.components(separatedBy: "\n") == [
+            "origin=app",
+            "backend=unset",
+            "arg=up",
+            "arg=-d",
+            "arg=--json",
+            "arg=--no-interactive",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+
+        let stopUnknown = try runner.stopProject(repoRoot: trickyRepo, backend: "unknown", timeoutSeconds: 3.0)
+        #expect(stopUnknown.exitCode == 0)
+        #expect(stopUnknown.stdoutText.components(separatedBy: "\n") == [
+            "origin=app",
+            "backend=unset",
+            "arg=down",
+            "arg=--json",
+            "arg=--no-interactive",
+            "arg=--path",
+            "arg=\(trickyRepo)",
+        ])
+
+        // Known backend overrides an opposite inherited HACK_RUNTIME_BACKEND for start/stop too.
+        setenv("HACK_RUNTIME_BACKEND", "compose", 1)
+        let startNativeOverride = try runner.startProject(repoRoot: trickyRepo, backend: "native", timeoutSeconds: 3.0)
+        #expect(startNativeOverride.exitCode == 0)
+        #expect(Array(startNativeOverride.stdoutText.components(separatedBy: "\n").prefix(2)) == [
+            "origin=app",
+            "backend=native",
+        ])
     }
 }

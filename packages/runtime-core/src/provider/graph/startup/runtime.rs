@@ -1082,6 +1082,29 @@ impl HostRelayRuntime {
             failure.map_or(Ok(()), Err)
         })
     }
+
+    /// Whether a foreground `refresh-dependencies` request for `receipt` is
+    /// provably a no-op: no admitted host dependency bindings, no active
+    /// one-off jobs, no pending extension or dependency rebind, and the run
+    /// is in `ready-observed`. Callers that already verified the live owner
+    /// via `owner-status` / `status_with_owner` may reuse its generation
+    /// instead of taking a separate refresh roundtrip.
+    pub(in crate::provider::graph) fn dependency_refresh_noop(
+        &self,
+        receipt: &Receipt,
+        root: &Path,
+    ) -> bool {
+        self.job_targets.is_empty()
+            && self.dependencies.is_empty()
+            && receipt.phase == "ready-observed"
+            && receipt.extending.is_empty()
+            && receipt
+                .relay_startup
+                .as_ref()
+                .is_some_and(|startup| startup.services.is_empty())
+            && matches!(root.join("one-off.json").try_exists(), Ok(false))
+            && require_dependency_rebind_complete(root, receipt).is_ok()
+    }
 }
 /// The foreground owner's `graph_foreground_started` line, newline-terminated and
 /// flushed, written only with `--report-started` (`enabled`); otherwise nothing.
@@ -3452,6 +3475,102 @@ mod sleep_cleanup_tests {
         assert_eq!(
             *recorded,
             vec!["unpause", "stop_relay_listener", "stop", "delete"]
+        );
+    }
+
+    #[test]
+    fn dependency_refresh_noop_checks_every_precondition() {
+        let env = TestEnv::new("hack-relay-noop");
+        let run = "f".repeat(32);
+        let web_id = "2".repeat(64);
+        let root = env.candidate.state_root.join("run/graphs").join(&run);
+
+        let _ = with_provider(
+            &env.candidate,
+            root.join("state.json"),
+            |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_reply());
+                }
+                panic!("unexpected request {method} {path}");
+            },
+            |_, _, _| panic!("dependency_refresh_noop must not execute guest work"),
+            || {
+                let (mut runtime, mut receipt, root) =
+                    make_sleeping_relay_setup(&env, &run, &web_id);
+                receipt.phase = "ready-observed".into();
+                receipt.relay_startup.as_mut().unwrap().services.clear();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 1. Active one-off job targets
+                runtime.job_targets.insert("job".into(), Vec::new());
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                runtime.job_targets.clear();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 2. Admitted host dependencies
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let endpoint = HostEndpoint::capture(
+                    std::process::id() as i32,
+                    listener.local_addr().unwrap().port(),
+                )
+                .unwrap();
+                runtime.dependencies.insert(
+                    ("web".into(), "host-db".into()),
+                    Dependency {
+                        service: "web".into(),
+                        binding: "host-db".into(),
+                        slot: 0,
+                        port: 5432,
+                        aliases: Vec::new(),
+                        endpoint,
+                        refresh: None,
+                    },
+                );
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                runtime.dependencies.clear();
+                drop(listener);
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 3. Non-ready phase
+                receipt.phase = "sleeping".into();
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                receipt.phase = "ready-observed".into();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 4. Extending in progress
+                receipt.extending.insert("api".into());
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                receipt.extending.clear();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 5. Admitted relay startup service bindings
+                attach_host_dependency_service(&mut receipt);
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                receipt.relay_startup.as_mut().unwrap().services.clear();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 6. Pending one-off.json record
+                let one_off = root.join("one-off.json");
+                fs::write(&one_off, b"{}").unwrap();
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                fs::remove_file(&one_off).unwrap();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 7. Incomplete dependency-rebind.json journal
+                let rebind_journal = root.join("dependency-rebind.json");
+                fs::write(&rebind_journal, b"{\"phase\":\"intent\"}").unwrap();
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                fs::remove_file(&rebind_journal).unwrap();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 8. Pending dependency-rebind.pending journal
+                let rebind_pending = root.join("dependency-rebind.pending");
+                fs::write(&rebind_pending, b"{}").unwrap();
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                fs::remove_file(&rebind_pending).unwrap();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+            },
         );
     }
 }

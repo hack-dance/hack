@@ -11,7 +11,7 @@ description: >
 
 ## Native engine (preview)
 
-- The native engine is an opt-in preview on Apple Silicon macOS. It runs services in Hack's own Linux VM, needs no Docker, and ships in the standard Apple Silicon install. Compose stays the default everywhere; on Linux and Intel macOS the native engine is unavailable.
+- The native engine is an opt-in preview on Apple Silicon macOS powered by Hack's bundled Hack VMM (`hack-vmm` with `libkrun`). It runs services in a Linux VM without Docker. Hack v4 stable releases run Compose only; the native engine ships today in the opt-in `hack-next` v5 candidate channel (`5.0.0-next.N`) and will bundle in standard Apple Silicon v5 builds once v5 promotes. Compose stays the default everywhere; on Linux and Intel macOS the native engine is unavailable.
 - Select it with `hack config set runtime.engine native` (this project) or `hack config set --global runtime.engine native` (machine default; a project setting wins). `HACK_RUNTIME_BACKEND=compose` or `HACK_RUNTIME_BACKEND=native` overrides both for one command. `hack config get runtime.engine --json` shows the configured and active engine.
 - Stop a running project on its current engine before changing the setting. Native and Compose keep separate volumes and images; switching moves no data.
 - `hack native setup` prepares the pinned runtime once per machine home and starts no VM. It shows the downloads and asks for consent; a non-interactive run needs `--accept-downloads`, which is the user's consent to give.

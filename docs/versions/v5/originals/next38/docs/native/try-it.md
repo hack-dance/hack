@@ -4,6 +4,10 @@ This page takes one project to the native backend and back. You need an Apple
 Silicon Mac. Read [what works and known limits](limits.md) first, and use a project
 you can afford to break.
 
+Linux developers can separately exercise the owned v5.1 KVM runtime using the
+[Linux development runbook](linux-kvm.md). That component path is not yet the
+installed native CLI workflow described here.
+
 Nothing here changes your stable Hack. Stable `hack`, `~/.hack` and your Compose
 projects keep working the whole time.
 
@@ -15,7 +19,7 @@ it, then run it:
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.36/hack-next-install.sh \
   --output hack-next-install.sh
 less hack-next-install.sh
 sh hack-next-install.sh
@@ -43,7 +47,7 @@ A `hack-next` install keeps each version in its own folder. The paths below
 support the manual alternatives. Set `V` to your installed version:
 
 ```sh
-V=5.0.0-next.34   # the version you installed; `hack-next --manager status` shows it
+V=5.0.0-next.36   # the version you installed; `hack-next --manager status` shows it
 NATIVE="$HOME/.hack-next/versions/$V/bundle/hack-native"
 NATIVE_HOME=$("$HOME/.hack-next/bin/hack-next" --manager status | jq -r '.native_home // empty')
 # Older managers keep private homes per version.
@@ -55,7 +59,7 @@ NATIVE_HOME=${NATIVE_HOME:-"$HOME/.hack-next/versions/$V/native-home"}
 ```
 
 Setup lists each file, its exact compressed byte length, source host, pinned SHA-256 and
-destination, then asks once. It downloads the pinned SmolVM, engine, guest
+destination, then asks once. It verifies the pinned VM provider and downloads the engine, guest
 packages and image builder, verifies every hash before preparation, and ends with the development
 profile probe. It needs no administrator password or keychain access. Rerun after
 an interrupted download to resume or restart safely. A complete matching install
@@ -104,7 +108,6 @@ With all inputs already on disk, setup can run without any network access:
 
 ```sh
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime setup \
-  --archive /absolute/smolvm-archive.tar.gz \
   --engine-archive /absolute/docker-archive.tgz \
   --network-tools-directory /absolute/private/pinned-apks
 ```
@@ -112,7 +115,6 @@ With all inputs already on disk, setup can run without any network access:
 The individual manual commands also keep working:
 
 ```sh
-"$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare --archive /absolute/smolvm-archive.tar.gz
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare-engine --archive /absolute/docker-archive.tgz
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare-network-tools --directory /absolute/private/pinned-apks
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime probe --profile development --json

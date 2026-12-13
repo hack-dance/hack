@@ -8,13 +8,14 @@ sign-in you forgot. Every branch gets its own running copy. One config, any
 machine. Docker optional." Both live in `site/lib/home.ts`, which the home page
 and the site metadata share.
 
-The home page (`site/app/page.tsx`) describes Hack 5.0 as it is being built. It is
-reviewed against the product before the 5.0 release. Its install commands are the
-real ones: the pinned v5 prerelease installer and the stable v4 Homebrew command.
-Every performance and resource figure it shows is recorded in
-`site/lib/home-numbers.ts` with whether it has been measured. No figure about
-another product is published without a measurement: the comparisons on the home
-page stay off until `COMPARISONS_MEASURED` in that file is set.
+The home page (`site/app/page.tsx`) keeps published stable (`v4.3.1`) and the
+current v5 candidate (`v5.0.0-next.38`) distinct. Its install block shows the
+stable Homebrew command and links to the v5 install, native preview, and upgrade
+guides. Every performance and resource figure is recorded in
+`site/lib/home-numbers.ts` with whether it has been measured. No unmeasured
+speed, resource, or comparison figure is rendered on the home page: both
+`NUMBERS_MEASURED` and `COMPARISONS_MEASURED` stay `false` until reproducible
+measurements tied to a public build replace them.
 
 The rest of this section is about the root `README.md` and the documentation
 pages. They share the home page's headline and open with one sentence: "Hack

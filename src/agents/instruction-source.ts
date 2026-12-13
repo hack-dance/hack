@@ -126,7 +126,7 @@ export const INSTRUCTION_SECTIONS: readonly InstructionSection[] = [
     title: "Native engine (preview)",
     surfaces: [],
     bullets: [
-      "The native engine is an opt-in preview on Apple Silicon macOS. It runs services in Hack's own Linux VM, needs no Docker, and ships in the standard Apple Silicon install. Compose stays the default everywhere; on Linux and Intel macOS the native engine is unavailable.",
+      "The native engine is an opt-in preview on Apple Silicon macOS powered by Hack's bundled Hack VMM (`hack-vmm` with `libkrun`). It runs services in a Linux VM without Docker. Hack v4 stable releases run Compose only; the native engine ships today in the opt-in `hack-next` v5 candidate channel (`5.0.0-next.N`) and will bundle in standard Apple Silicon v5 builds once v5 promotes. Compose stays the default everywhere; on Linux and Intel macOS the native engine is unavailable.",
       "Select it with `hack config set runtime.engine native` (this project) or `hack config set --global runtime.engine native` (machine default; a project setting wins). `HACK_RUNTIME_BACKEND=compose` or `HACK_RUNTIME_BACKEND=native` overrides both for one command. `hack config get runtime.engine --json` shows the configured and active engine.",
       "Stop a running project on its current engine before changing the setting. Native and Compose keep separate volumes and images; switching moves no data.",
       "`hack native setup` prepares the pinned runtime once per machine home and starts no VM. It shows the downloads and asks for consent; a non-interactive run needs `--accept-downloads`, which is the user's consent to give.",
@@ -411,8 +411,8 @@ export const INSTRUCTION_SECTIONS: readonly InstructionSection[] = [
     title: "Hack documentation",
     surfaces: ["docs", "skill"],
     bullets: [
-      "Pages: `https://hack.foo/docs/v5/<page>` (for example `/docs/v5/install`, `/docs/v5/env`, `/docs/v5/reference/cli`).",
-      "As plain text: `https://hack.foo/v5/llms.txt` lists every v5 page and `https://hack.foo/v5/llms-full.txt` holds them all in one file.",
+      "Pages: `https://hack.foo/docs/v5/<page>` (for example `/docs/v5/install`, `/docs/v5/env`, `/docs/v5/reference/cli`). Append `.md` to any page URL for raw Markdown (for example `https://hack.foo/docs/v5/install.md`).",
+      "As plain text: `https://hack.foo/v5/llms.txt` lists every v5 page with `.md` links and `https://hack.foo/v5/llms-full.txt` holds them all in one file.",
       "`hack <command> --help` is the authority for the installed version's flags.",
     ],
   },

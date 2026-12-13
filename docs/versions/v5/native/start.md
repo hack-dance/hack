@@ -3,9 +3,14 @@
 Start here: [1. Install](../install.md) · [2. First project](../getting-started.md) ·
 [3. Upgrade](../upgrade.md) · **4. Try native**.
 
-Native is an opt-in preview for Apple Silicon Macs. It runs services in Hack's
-Linux VM instead of Docker. Use a disposable project with synthetic data. Native
-does not move Compose volumes or support every Compose feature. Read
+Native is an opt-in preview for Apple Silicon Macs using bundled **Hack VMM**
+(`hack-vmm` with `libkrun`). Published stable Hack (`v4.3.1`) runs Docker
+Compose only; the native preview ships today through the separate `hack-next` v5
+candidate channel (`v5.0.0-next.38`) and will bundle in standard Apple Silicon
+v5 releases once v5 promotes. Use a disposable project with synthetic data. Native
+does not move Compose/Docker volumes or support every Compose feature. Project
+config format (`.hack/hack.config.json` vs `.hack/docker-compose.yml`) and
+`runtime.engine` (`compose` vs `native`) are separate choices. Read
 [the limits](limits.md) first.
 
 ```mermaid
@@ -28,8 +33,10 @@ stateDiagram-v2
 
 ## Prepare the runtime
 
-From your project, choose native and prepare the runtime bundled with your
-[standard Hack install](../install.md#turn-on-the-native-engine-preview).
+From your project, choose native and prepare the bundled Hack VMM runtime (via
+`hack-next` on the current `v5.0.0-next.38` candidate channel, or standard Apple
+Silicon v5 builds once promoted; see
+[Turn on the native engine (preview)](../install.md#turn-on-the-native-engine-preview)):
 
 ```sh
 hack config set runtime.engine native
@@ -516,8 +523,8 @@ Multi-service Compose-format projects start independent services in parallel
 dependency waves (respecting `depends_on` ordering) and stop containers in
 parallel during `hack down`. After `hack down` stops a project, the native pool
 VM stays warm for the next `hack up` while automatically returning freed guest
-memory to macOS; run `hack runtime down` when you want to stop the pool VM
-itself.
+memory to macOS; to stop the pool VM itself, run the native executor's
+`runtime down` command against that native home.
 
 ### Opt-in fast project sleep and wake (`HACK_NATIVE_SLEEP=1`)
 
@@ -539,7 +546,8 @@ HACK_NATIVE_SLEEP=1 hack up --detach --path /absolute/project
   memory and running normal teardown.
 
 While a project is sleeping, its paused containers remain in guest memory until
-you stop it with plain `hack down` or stop the pool VM with `hack runtime down`.
+you stop it with plain `hack down` or stop the pool VM via the native executor's
+`runtime down` command.
 
 ## Back to Compose
 

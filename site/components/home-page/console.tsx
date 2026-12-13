@@ -2,7 +2,6 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { sample } from "@/lib/home-numbers";
 import {
   createScene,
   hash01,
@@ -53,7 +52,7 @@ interface Copy {
   readonly pos: readonly [x: number, z: number];
   /** Whether this copy's database points at the remote one. */
   remote: boolean;
-  state: "none" | "up" | "asleep";
+  state: "none" | "up" | "stopped";
   /** Height each service is growing or shrinking towards. */
   t: number[];
   readonly tone: Tone;
@@ -75,7 +74,7 @@ const API = 1;
 const JOBS = 2;
 const DB = 3;
 const HEIGHTS = [1.7, 2.0, 0.95, 1.05];
-const ASLEEP_HEIGHT = 0.12;
+const STOPPED_HEIGHT = 0.12;
 /** Where each service stands inside a copy's pad. */
 const SLOTS = [
   [0.55, 0.5],
@@ -88,61 +87,54 @@ const MAX_LINES = 80;
 const NAME_WIDTH = 8;
 const DETAIL_WIDTH = 14;
 const BRANCH_WIDTH = 18;
-const STATE_WIDTH = 8;
-/** A later copy starts faster: the engine is up and the images are cached. */
-const LATER_COPY_FACTOR = 0.6;
+const STATE_WIDTH = 9;
 const INSTALL_PAGE = "/docs/v5/install";
 
 const KEYS = [
-  { label: "hack up", run: "hack up" },
+  { label: "hack up -d", run: "hack up -d" },
   { label: "new worktree", run: "worktree" },
   { label: "status", run: "hack status" },
-  { label: "timings", run: "hack up --timings" },
+  { label: "v5 timings", run: "hack-next up -d --timings" },
   { label: "hack use db=qa", run: "remote" },
-  { label: "hack sleep", run: "hack sleep" },
+  { label: "hack down", run: "hack down" },
 ];
 
-const TIMING_BARS = [
-  `engine  ███                    ${sample.engineReady.value}`,
-  "plan    ░░                  skipped",
-  "images  ░░                  skipped",
-  `db         █████               ${sample.db.value}`,
-  `api             ███████        ${sample.api.value}`,
-  `jobs            ██████         ${sample.jobs.value}`,
-  `web                    ██████  ${sample.web.value}`,
-  "routes  ░░                  skipped",
+const TIMING_NOTES = [
+  "On the v5 native engine (hack-next), hack-next up -d --timings prints per-stage spans on stderr.",
+  "On v5, pass -d --wait when a script needs services ready (Compose requires -d with --wait).",
+  "Add --timings-file PATH on native to save hack.timings/1 JSONL for your own machine.",
 ];
-const BAR_MARKS = /(█+|░+|skipped)/;
 
 const HELP = [
-  "hack up            start this copy",
-  "hack up --timings  show where the time went",
-  "hack status        list running copies",
-  "hack use db=qa     point db at the remote one (or db=local)",
-  "hack sleep         put this copy to sleep",
-  "worktree           add a branch and start a copy of it",
+  "hack up -d                start this copy in the background",
+  "hack-next up -d --timings show v5 native timing flags",
+  "hack status               list running copies",
+  "hack use db=qa            point db at the remote one (or db=local)",
+  "hack down                 stop this copy (keeps data)",
+  "worktree                  add a branch and start a copy of it",
   "clear",
 ];
 
 const USE_DB = /^hack use db[= ](qa|remote|local)$/;
-const HACK_UP = /^hack up\b/;
+const HACK_UP = /^hack(?:-next)? up\b/;
+const HACK_DOWN = /^hack(?:-next)? down\b/;
 const GIT_WORKTREE_ADD = /^git worktree add\b/;
-const ANY_HACK = /^hack\b/;
+const ANY_HACK = /^hack(?:-next)?\b/;
 
 /** What the terminal shows when the page runs without JavaScript. */
-const TRANSCRIPT = `<f>~/code/myapp $</f> <u>hack up</u>
-<c0>✓</c0> engine  <d>ready         </d><f>${sample.engineReady.value}</f>
-<c0>✓</c0> db      <d>postgres:17   </d><f>${sample.db.value}</f>
-<c0>✓</c0> api     <d>healthy       </d><f>${sample.api.value}</f>
-<c0>✓</c0> jobs    <d>running       </d><f>${sample.jobs.value}</f>
-<c0>✓</c0> web     <d>healthy       </d><f>${sample.web.value}</f>
-<c0>https://myapp.hack.local</c0>  <f>up in ${sample.warmStart.value} · hack engine</f>
+const TRANSCRIPT = `<f>~/code/myapp $</f> <u>hack up -d</u>
+<c0>✓</c0> runtime <d>ready         </d><f>compose (default) or v5 hack-vmm preview</f>
+<c0>✓</c0> db      <d>postgres:17   </d><f>ready</f>
+<c0>✓</c0> api     <d>healthy       </d><f>ready</f>
+<c0>✓</c0> jobs    <d>running       </d><f>ready</f>
+<c0>✓</c0> web     <d>healthy       </d><f>ready</f>
+<c0>https://myapp.hack.local</c0>  <f>up · illustrative demo</f>
 <f>~/code/myapp $</f> <u>hack status</u>
-<f>BRANCH            STATE   ADDRESS</f>
-<c0>main              </c0>up      https://myapp.hack.local
-<c1>fix-login         </c1>up      https://fix-login.myapp.hack.local  <f>db → remote</f>
-<c2>agent/onboarding  </c2>up      https://agent-onboarding.myapp.hack.local
-<c3>agent/checkout    </c3><f>asleep  </f>https://agent-checkout.myapp.hack.local`;
+<f>BRANCH            STATE    ADDRESS</f>
+<c0>main              </c0>up       https://myapp.hack.local
+<c1>fix-login         </c1>up       https://fix-login.myapp.hack.local  <f>db → remote</f>
+<c2>agent/onboarding  </c2>up       https://agent-onboarding.myapp.hack.local
+<c3>agent/checkout    </c3><f>stopped  </f>https://agent-checkout.myapp.hack.local`;
 
 function makeCopies(): Copy[] {
   const copy = (
@@ -201,10 +193,10 @@ function addressOf(copy: Copy, service: number): string {
 }
 
 function stateOf(copy: Copy, far: boolean): string {
-  if (copy.state === "asleep") {
-    return "asleep · memory returned";
+  if (copy.state === "stopped") {
+    return "stopped · data retained";
   }
-  return far ? `tunnel up · ${sample.tunnelLatency.value}` : "healthy";
+  return far ? "tunnel up" : "healthy";
 }
 
 function infoFor(copy: Copy, service: number): NodeInfo {
@@ -213,7 +205,10 @@ function infoFor(copy: Copy, service: number): NodeInfo {
   return {
     rows: [
       ["kind", what],
-      ["runs", far ? "remote · managed postgres" : "local · hack engine"],
+      [
+        "runs",
+        far ? "remote · managed postgres" : "local · compose or hack-vmm",
+      ],
       ["address", far ? "db (same name) → tunnel" : addressOf(copy, service)],
       ["from", far ? "$REMOTE_DB_HOST, aws-ssm tunnel" : src],
       ["state", stateOf(copy, far)],
@@ -258,21 +253,21 @@ function collect(copies: readonly Copy[]): SceneData {
     if (copy.state === "none") {
       continue;
     }
-    const asleep = copy.state === "asleep";
+    const stopped = copy.state === "stopped";
     pads.push({
       color: copy.color,
-      dim: asleep,
-      label: copy.name + (asleep ? "  asleep" : ""),
+      dim: stopped,
+      label: copy.name + (stopped ? "  stopped" : ""),
       s: 3.3,
       x: copy.pos[0] - 0.35,
       z: copy.pos[1] - 0.35,
     });
     for (const [service, slot] of SLOTS.entries()) {
-      const far = copy.remote && service === DB && !asleep;
+      const far = copy.remote && service === DB && !stopped;
       const x = copy.pos[0] + slot[0];
       const z = copy.pos[1] + slot[1];
       nodes.push({
-        asleep,
+        asleep: stopped,
         color: far ? null : copy.color,
         ghost: far,
         h: copy.h[service],
@@ -453,14 +448,11 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
 
   function coldStart(copy: Copy, done?: () => void): void {
     const first = !engine;
-    const factor = first ? 1 : LATER_COPY_FACTOR;
-    const took = (figure: { value: string }): string =>
-      `${(Number.parseFloat(figure.value) * factor).toFixed(1)}s`;
     const services: readonly [string, number, string, string][] = [
-      ["db", DB, "postgres:17", took(sample.db)],
-      ["api", API, "healthy", took(sample.api)],
-      ["jobs", JOBS, "running", took(sample.jobs)],
-      ["web", WEB, "healthy", took(sample.web)],
+      ["db", DB, "postgres:17", "ready"],
+      ["api", API, "healthy", "ready"],
+      ["jobs", JOBS, "running", "ready"],
+      ["web", WEB, "healthy", "ready"],
     ];
     copy.state = "up";
     legend();
@@ -470,35 +462,25 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
             260,
             () => {
               engine = true;
-              report(copy, "engine", "ready", sample.engineReady.value);
+              report(copy, "runtime", "ready", "started");
             },
           ]
-        : [
-            120,
-            () =>
-              report(
-                copy,
-                "engine",
-                "already up",
-                sample.engineAlreadyUp.value
-              ),
-          ],
+        : [120, () => report(copy, "runtime", "already up", "reused")],
       ...services.map(
-        ([name, service, detail, time]): Step => [
+        ([name, service, detail, statusLabel]): Step => [
           first ? 300 : 190,
           () => {
             copy.t[service] = HEIGHTS[service];
-            report(copy, name, detail, time);
+            report(copy, name, detail, statusLabel);
           },
         ]
       ),
       [
         200,
         () => {
-          const total = first ? sample.warmStart : sample.secondCopy;
           say([copy.tone, `https://${copy.host}`], "  ", [
             "f",
-            `up in ${total.value} · hack engine`,
+            "up · illustrative demo",
           ]);
         },
       ],
@@ -513,9 +495,9 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
           [
             220,
             () =>
-              say([copy.tone, "✓"], " nothing changed ", [
+              say([copy.tone, "✓"], " already running ", [
                 "f",
-                `· 5 steps skipped · ${sample.nothingChanged.value}`,
+                "· services unchanged",
               ]),
           ],
         ],
@@ -523,7 +505,7 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
       );
       return;
     }
-    if (copy.state === "asleep") {
+    if (copy.state === "stopped") {
       sequence(
         [
           [
@@ -531,7 +513,10 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
             () => {
               copy.state = "up";
               copy.t = [...HEIGHTS];
-              say([copy.tone, "✓"], " awake ", ["f", `· ${sample.wake.value}`]);
+              say([copy.tone, "✓"], " started ", [
+                "f",
+                "· retained data reattached",
+              ]);
               say([copy.tone, `https://${copy.host}`]);
             },
           ],
@@ -554,35 +539,20 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
         [copy.tone, copy.name.padEnd(BRANCH_WIDTH)],
         copy.state === "up"
           ? "up".padEnd(STATE_WIDTH)
-          : ["f", "asleep".padEnd(STATE_WIDTH)],
+          : ["f", "stopped".padEnd(STATE_WIDTH)],
         `https://${copy.host}`,
         ...(copy.remote ? (["  ", ["f", "db → remote"]] as const) : [])
       );
     }
     if (running.length === 0) {
-      say(["f", "nothing running. try: hack up"]);
+      say(["f", "nothing running. try: hack up -d"]);
     }
   }
 
   function timings(): void {
-    const tone = copies[here].tone;
-    for (const row of TIMING_BARS) {
-      say(
-        ...row
-          .split(BAR_MARKS)
-          .filter((text) => text !== "")
-          .map((text): Piece => {
-            if (text.startsWith("█")) {
-              return [tone, text];
-            }
-            return BAR_MARKS.test(text) ? ["f", text] : text;
-          })
-      );
+    for (const note of TIMING_NOTES) {
+      say(["f", note]);
     }
-    say([
-      "f",
-      `        ├─────────┼─────────┤  ${sample.warmStart.value} · 3 skipped · 2 together`,
-    ]);
   }
 
   function worktree(done?: () => void): void {
@@ -592,14 +562,14 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
       say([
         "f",
         next
-          ? "start main first: hack up"
+          ? "start main first: hack up -d"
           : "four copies is enough for a demo. try: hack status",
       ]);
       done?.();
       return;
     }
     echo(
-      `git worktree add ../${next.dir} -b ${next.name} && cd ../${next.dir} && hack up`
+      `git worktree add ../${next.dir} -b ${next.name} && cd ../${next.dir} && hack up -d`
     );
     here = copies.indexOf(next);
     up(next, done);
@@ -615,30 +585,24 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
         "· saved for this checkout · applies on the next up",
       ]);
     } else if (to === "qa") {
-      say([copy.tone, "✓"], " db → qa ", [
-        "f",
-        `· tunnel up · api restarted · ${sample.useRemote.value}`,
-      ]);
+      say([copy.tone, "✓"], " db → qa ", ["f", "· tunnel up · api restarted"]);
     } else {
       say([copy.tone, "✓"], " db → local ", [
         "f",
-        `· tunnel closed · api restarted · ${sample.useLocal.value}`,
+        "· tunnel closed · api restarted",
       ]);
     }
   }
 
-  function sleep(): void {
+  function stopCopy(): void {
     const copy = copies[here];
     if (copy.state !== "up") {
       say(["f", "this copy is not running"]);
       return;
     }
-    copy.state = "asleep";
-    copy.t = copy.t.map(() => ASLEEP_HEIGHT);
-    say([copy.tone, "✓"], " asleep ", [
-      "f",
-      `· ${sample.sleep.value} · memory returned`,
-    ]);
+    copy.state = "stopped";
+    copy.t = copy.t.map(() => STOPPED_HEIGHT);
+    say([copy.tone, "✓"], " stopped ", ["f", "· data retained"]);
   }
 
   /** Commands that answer at once. Returns false for one it does not know. */
@@ -654,8 +618,8 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
       status();
     } else if (use) {
       switchDb(use[1]);
-    } else if (command === "hack sleep") {
-      sleep();
+    } else if (HACK_DOWN.test(command)) {
+      stopCopy();
     } else {
       return false;
     }
@@ -690,16 +654,14 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
         ? `hack use db=${copies[here].remote ? "local" : "qa"}`
         : typed;
     echo(command);
-    if (command === "hack up --timings") {
-      if (copies[here].state === "up") {
-        timings();
-        done?.();
-      } else {
-        up(copies[here], () => {
-          timings();
-          done?.();
-        });
-      }
+    if (
+      command === "hack up --timings" ||
+      command === "hack up --detach --timings" ||
+      command === "hack-next up -d --timings" ||
+      command === "hack-next up --detach --timings"
+    ) {
+      timings();
+      done?.();
       return;
     }
     if (HACK_UP.test(command)) {
@@ -740,7 +702,7 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
   }
 
   function intro(): void {
-    const script = ["hack up", "worktree", "remote"];
+    const script = ["hack up -d", "worktree", "remote"];
     const pauses = [1100, 1300];
     const play = (position: number): void => {
       if (!auto) {
@@ -764,7 +726,7 @@ function startConsole(dom: ConsoleDom, ui: ConsoleUi): ConsoleHandle {
   if (auto) {
     intro();
   } else {
-    say(["f", "a pretend terminal. try hack up, or the keys below."]);
+    say(["f", "a pretend terminal. try hack up -d, or the keys below."]);
   }
 
   return {
@@ -845,7 +807,7 @@ export function HomeConsole() {
     <div className="console">
       {/* biome-ignore lint/a11y/useSemanticElements: a labelled group of a canvas and its captions, not a form fieldset */}
       <div
-        aria-label="A 3D view of one project: each running copy is a cluster of four towers, one per service. Run commands below to start, add and sleep copies. Drag to rotate."
+        aria-label="A 3D view of one project: each running copy is a cluster of four towers, one per service. Run commands below to start, add and stop copies. Drag to rotate."
         className="scene"
         ref={sceneRef}
         role="group"

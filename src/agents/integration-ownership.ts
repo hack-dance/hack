@@ -134,6 +134,7 @@ const KNOWN_RENDER_FINGERPRINTS: Readonly<
     "517b14897a2130d0ef589e12", // HACK-3259: do not read generated env/override files; use hack env explain
     "c40c0a442b298c6cf9ad3a70", // HACK-3252: up -d plus bounded readiness wait
     "6a2ce5f13d734adb01d976a6", // HACK-3252: accept successful one-shot readiness
+    "9f4801b1cc386fba17d50b2a", // HACK-3540: raw Markdown .md docs entry paths and Hack VMM preview wording
   ]),
   "hack-init-skill": new Set([
     "cd15fb6d8ed8e25071d05e75", // v3.1.0..v4.0.3

@@ -1,23 +1,31 @@
 # Prepare the native runtime
 
-The native backend is an opt-in preview for Apple Silicon Macs. Prepare its
-runtime with `hack native setup`. Setup success does not prove that a VM
-or your application works. Use a disposable project and synthetic data. Read
-[the limits](limits.md) first.
+The native backend is an opt-in preview for Apple Silicon Macs using bundled
+**Hack VMM** (`hack-vmm`). Published stable Hack (`v4.3.1`) runs Docker Compose
+only; today the native preview ships through the opt-in `hack-next` v5 candidate
+channel (`v5.0.0-next.38`) and will bundle in standard Apple Silicon v5 releases
+once v5 promotes. Prepare its runtime with `hack native setup` (or
+`hack-next native setup` on the candidate channel). Native setup and full
+real-VM acceptance remain **under verification**: setup success does not prove
+that a VM or your application works. Use a disposable project and synthetic
+data. Read [the limits](limits.md) first.
 
-The [standard Apple Silicon installation](../install.md#turn-on-the-native-engine-preview)
-includes the native executor and VM provider. Run `hack native setup` to
-prepare your native runtime home.
+Apple Silicon v5 builds (`hack-next` candidate bundles today, and `assets/native/`
+in standard Apple Silicon v5 releases once promoted) include the native executor
+and bundled `hack-vmm` provider files. See
+[Turn on the native engine (preview)](../install.md#turn-on-the-native-engine-preview)
+for engine selection, then run `hack native setup` to prepare your native
+runtime home.
 
-Apple Silicon release and candidate builds automatically assemble and verify the
-standalone `hack-vmm` provider archive (`scripts/prepare-vmm-provider-archive.ts`)
-from the pinned `provider-smolvm-1.35.4-hack.1` base archive and the freshly built
-`hack-vm-agent`, then stage `libkrun.dylib`, `libkrunfw.5.dylib`,
-`storage-template.ext4.zst`, `overlay-template.ext4.zst`, and `agent-rootfs.tar.gz`
-as flat regular files beside `hack-vmm` (`assets/native/` in stable bundles and
-the top-level bundle directory in `hack-next` prereleases). Release workflows sign
-and notarize the `libkrun`/`libkrunfw` dylibs alongside `hack-vmm` and
-`hack-image-store`; `hack native setup` and `hack native up` unpack
+Apple Silicon candidate and release builds assemble and verify the standalone
+`hack-vmm` provider archive (`scripts/prepare-vmm-provider-archive.ts`) from
+Hack's pinned `libkrun`/`libkrunfw` base archive (derived from
+`provider-smolvm-1.35.4-hack.1`; no legacy SmolVM binary is copied or staged)
+and the freshly built `hack-vm-agent`, then stage `libkrun.dylib`,
+`libkrunfw.5.dylib`, `storage-template.ext4.zst`, `overlay-template.ext4.zst`,
+and `agent-rootfs.tar.gz` as flat regular files beside `hack-vmm`. Release
+workflows sign and notarize the `libkrun`/`libkrunfw` dylibs alongside `hack-vmm`
+and `hack-image-store`; `hack native setup` and `hack native up` unpack
 `agent-rootfs.tar.gz` atomically into `.hack-local/providers/hack-vmm/agent-rootfs`.
 Local builds can still override the staged archive explicitly with
 `HACK_VMM_PROVIDER_ARCHIVE` and `HACK_VMM_PROVIDER_SHA256`, or pass a pre-verified
@@ -162,14 +170,12 @@ move receipts, disks or project data. Keep each home with its matching executor.
 
 ## Older setup-only homes
 
-This applies only to a `hack-next` home from next.16. If you ran next.16's `runtime setup` and never started a project, finish setup,
-run `up` then `down` with that same next.16 launcher, and confirm its runtime is
-`stopped` before upgrading or uninstalling. Older executors cannot prove
-setup-only quiescence; do not delete receipts to bypass a refusal. See the
+If an older `hack-next` home ran setup before the `hack native setup` frontend
+command existed and never started a project, finish setup, run `up` then `down`
+with that same launcher, and confirm its runtime is `stopped` before upgrading
+or uninstalling. Older executors cannot prove setup-only quiescence; do not
+delete receipts to bypass a refusal. See the
 [upgrade and recovery reference](full-reference.md#manual-candidate-upgrade-and-rollback).
-
-The frontend command above needs next.17 or later; an installed next.16 keeps
-the [older setup procedure](https://github.com/hack-dance/hack/blob/b21c3b189841c1a3cbb8af2b76414fa347dc7057/docs/native/try-it.md).
 
 After preparation, continue with [Check before starting](start.md#check-before-starting).
 Setup success is not proof that the project starts, retains data or switches

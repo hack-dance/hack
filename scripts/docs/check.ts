@@ -477,6 +477,7 @@ for (const text of [
   "releases/download/unexpected/hack-next-manager-darwin-arm64)",
   "releases/download/v5.0.0-next.1/INSTALLER-SHA256SUMS",
   "V=5.0.0-next.1 # installed version",
+  "hack_version=5.0.0-next.1",
 ]) {
   let rejected = false;
   try {
@@ -536,7 +537,11 @@ if (
   pinnedBootstrapText(
     "V=5.0.0-next.1 # installed version",
     `v5 (next.${prerelease})`
-  ) !== `V=5.0.0-next.${prerelease} # installed version`
+  ) !== `V=5.0.0-next.${prerelease} # installed version` ||
+  pinnedBootstrapText(
+    "hack_version=5.0.0-next.1",
+    `v5 (next.${prerelease})`
+  ) !== `hack_version=5.0.0-next.${prerelease}`
 ) {
   throw new Error("Installer version-variable pinning failed");
 }
@@ -586,7 +591,15 @@ for (const [file, facts] of [
   ["reference/cli.md", ["--native-preflight"]],
   ["native/preflight.md", ["runtime_review.status", "ready: false"]],
   ["guides/proxy-network-repair.md", ["hack global up", "ok: null"]],
-  ["native/setup.md", ["under verification", "runtime setup", "next.16"]],
+  [
+    "native/setup.md",
+    [
+      "under verification",
+      "hack-vmm",
+      "hack native setup",
+      "--accept-downloads",
+    ],
+  ],
   [
     "native/log-follow.md",
     ["under verification", "--follow", "native_log_stopped_idle"],

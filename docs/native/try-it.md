@@ -1,15 +1,18 @@
 # Try the native backend (beta)
 
-This page takes one project to the native backend and back. You need an Apple
-Silicon Mac. Read [what works and known limits](limits.md) first, and use a project
-you can afford to break.
+This page takes one project to the native backend (Hack VMM on Apple Silicon
+macOS) and back. You need an Apple Silicon Mac. Read
+[what works and known limits](limits.md) first, and use a project you can afford
+to break.
 
 Linux developers can separately exercise the owned v5.1 KVM runtime using the
 [Linux development runbook](linux-kvm.md). That component path is not yet the
 installed native CLI workflow described here.
 
-Nothing here changes your stable Hack. Stable `hack`, `~/.hack` and your Compose
-projects keep working the whole time.
+Published stable Hack (`v4.3.1`, installed as `hack`) runs Docker Compose only.
+Nothing here changes your stable Hack: `hack`, `~/.hack`, and your Compose/Docker
+volumes keep working the whole time. The native preview ships today through the
+opt-in `hack-next` v5 candidate channel (`v5.0.0-next.38`).
 
 ## 1. Install the candidate
 
@@ -19,7 +22,7 @@ it, then run it:
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.36/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
   --output hack-next-install.sh
 less hack-next-install.sh
 sh hack-next-install.sh
@@ -47,7 +50,7 @@ A `hack-next` install keeps each version in its own folder. The paths below
 support the manual alternatives. Set `V` to your installed version:
 
 ```sh
-V=5.0.0-next.36   # the version you installed; `hack-next --manager status` shows it
+V=5.0.0-next.38   # the version you installed; `hack-next --manager status` shows it
 NATIVE="$HOME/.hack-next/versions/$V/bundle/hack-native"
 NATIVE_HOME=$("$HOME/.hack-next/bin/hack-next" --manager status | jq -r '.native_home // empty')
 # Older managers keep private homes per version.
@@ -59,7 +62,8 @@ NATIVE_HOME=${NATIVE_HOME:-"$HOME/.hack-next/versions/$V/native-home"}
 ```
 
 Setup lists each file, its exact compressed byte length, source host, pinned SHA-256 and
-destination, then asks once. It verifies the pinned VM provider and downloads the engine, guest
+destination, then asks once. It verifies the bundled Hack VMM (`hack-vmm`, `libkrun`,
+`libkrunfw.5.dylib`, guest rootfs, and disk templates) and downloads the engine, guest
 packages and image builder, verifies every hash before preparation, and ends with the development
 profile probe. It needs no administrator password or keychain access. Rerun after
 an interrupted download to resume or restart safely. A complete matching install
@@ -133,8 +137,11 @@ Ask Hack whether the project can run on native before you start it:
 "$HOME/.hack-next/bin/hack-next" doctor --path /absolute/project
 ```
 
-Compose is the default for stable v5. On Apple Silicon macOS, `hack-next`
-selects native. If the project uses a Compose
+Compose is the default for stable Hack (`v4.3.1`) and across platforms. On Apple
+Silicon macOS, the `hack-next` candidate channel selects native (`hack-vmm`). Project
+file format (native-format `.hack/hack.config.json` with `schema_version` vs Compose
+`.hack/docker-compose.yml`) and runtime engine (`compose` vs `native`) are separate
+choices. If a Compose project uses a Compose
 feature that native does not support, `doctor` names it. Starting the project would
 refuse with `E_NATIVE_PROJECT_UNSUPPORTED` and change nothing. Both print the
 command that runs it on Compose instead, with the full `hack-next` path. See
@@ -147,7 +154,10 @@ command that runs it on Compose instead, with the full `hack-next` path. See
 ```
 
 Native `up` runs in the foreground and holds the project until you stop it. Add
-`-d` to run it in the background instead. From a second terminal, or after `up -d`:
+`-d` (`--detach`) to return once every container has started while health checks and
+routes finish warming; add `--wait` (`hack-next up --wait --path /absolute/project`)
+when a script or hook must wait until every service is ready and every route answers.
+From a second terminal, or after `up -d`:
 
 ```sh
 "$HOME/.hack-next/bin/hack-next" ps --path /absolute/project

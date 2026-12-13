@@ -933,8 +933,11 @@ Such a plist is never replaced automatically; `start` reports it and
   this home's socket and reports this CLI's version. A pid and a socket are
   not enough. If it does not, the replacement failed: `start` exits 1 with
   `E_DAEMON_SERVICE` and action `none`, never `restarted`, and the update
-  result records `daemon.status: "failed"`. Ordinary starts with no running
-  daemon to replace keep starting the `hack` they always did.
+  result records `daemon.status: "failed"`. Ordinary detached starts also run
+  this CLI's executable, or the same Bun runtime and entry script for a source
+  invocation, regardless of `PATH` or `HACK_MCP_COMMAND`. They keep the caller's
+  environment and require the API to report this CLI's version; a failed start
+  names the launched command, and a version mismatch names both versions.
 
   The fallback covers an early refusal (before the manager was asked to start
   anything), a failed start, and a start that throws. It never starts a second

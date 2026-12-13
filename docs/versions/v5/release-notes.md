@@ -2,8 +2,10 @@
 
 Hack 5 keeps the v4 project model. Your `.hack/` folder, your encrypted env
 values, branch instances and lifecycle processes carry over. Compose is the
-default backend on every platform. Native is an opt-in preview on Apple Silicon
-macOS, included in the standard install.
+default backend on every platform (published stable `v4.3.1` runs Compose only).
+Native (powered by bundled Hack VMM on Apple Silicon macOS) is an opt-in preview
+currently published in the `hack-next` v5 candidate channel (`v5.0.0-next.38`),
+and will bundle in standard Apple Silicon v5 releases once v5 promotes.
 
 In short:
 

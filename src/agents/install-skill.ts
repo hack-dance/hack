@@ -35,9 +35,12 @@ and follow its documented verification. Do not guess asset names or run an
 unreviewed download through a shell. Managed containers use the slim path in
 \`hack-remote\`; slim mode does not provision a full container runtime.
 
-Stable runs projects on Compose by default. The standard Apple Silicon macOS
-install also carries the native engine as an opt-in preview: no prerelease is
-needed to try it. Selecting and preparing it is the \`hack-native\` skill.
+Stable runs projects on Compose by default. Hack v4 stable releases run Docker
+Compose only and do not include v5's native engine. On Apple Silicon macOS, the
+opt-in native engine preview (Hack VMM, \`hack-vmm\`) ships today in the
+\`hack-next\` v5 candidate channel (\`5.0.0-next.N\`) and will bundle in standard
+Apple Silicon v5 builds once v5 promotes. Selecting and preparing it is the
+\`hack-native\` skill.
 
 ## Update stable
 
@@ -196,10 +199,11 @@ browser access is a separate check from a successful CLI HTTPS request.
 
 ## Further reading
 
-- [Install](https://hack.foo/docs/v5/install)
+- [Install](https://hack.foo/docs/v5/install) (raw Markdown: \`https://hack.foo/docs/v5/install.md\`)
 - [Upgrade from v4](https://hack.foo/docs/v5/upgrade)
 - [Install the hack-next prerelease](https://hack.foo/docs/v5/native/install): the Python-free \`hack-next-install.sh\` guide. Verify actual release asset availability as described above.
 - [Prerelease platforms and artifacts](https://hack.foo/docs/v5/guides/prereleases)
+- [Docs index for agents](https://hack.foo/v5/llms.txt)
 - [Hack releases](https://github.com/hack-dance/hack/releases)
 `;
 }

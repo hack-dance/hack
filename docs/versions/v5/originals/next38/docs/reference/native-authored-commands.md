@@ -209,7 +209,7 @@ Each startup compiler call is bounded by the time the startup budget has left,
 capped at 60 seconds, rather than by a fixed 10-second clock. Compiler calls outside
 startup (the down hooks' input check after Ctrl-C or a stop request, and checks after
 ready) have no startup budget and take the 60-second cap, so a slow host does not
-fail a graceful stop (HACK-1458). A start that fails or is cancelled after host
+fail a graceful stop. A start that fails or is cancelled after host
 processes began and before its startup intent exists stops those processes, or ends
 the launch it had begun through its own session token, before it returns. A
 teardown it cannot prove keeps the host process records retained. If the graph fails
@@ -412,7 +412,7 @@ with `hack down` before `hack up --refresh-images`.
 
 A start can fail once the native VM runs and its images are resolved: the
 runtime's graph owner refuses the run or ends it before it is ready. `up` then
-reports what the start left and the cause the owner named (HACK-3012):
+reports what the start left and the cause the owner named:
 
 ```text
 Native authored startup failed (<code>); stage runtime; <what the start left>. Values omitted.
@@ -472,7 +472,7 @@ project runs. For the one route shape the native engine serves, the address is
 `https://<project hostname>` with the native HTTPS port unless that is 443: the
 value `ps` shows as `address` and `up -d` prints in its closing line for a ready
 run. `--json` prints `{ "url": "<address>" }`. With `--branch <name>` it is the
-branch instance's own address, `https://<name>.<project>.<domain>` (HACK-3048).
+branch instance's own address, `https://<name>.<project>.<domain>`.
 
 | Case | Result |
 | --- | --- |
@@ -522,7 +522,7 @@ covers a start that is still in progress and a failed start whose reserved inten
 retained as evidence; Hack does not guess which, because only the owner's cleanup proof
 may retire that intent. When no startup is running, `down --recover` can retire the
 attempt if it never reserved runtime state (see below). When a
-Ready generation is saved but the candidate runtime is stopped (native code
+Ready generation is saved but the native runtime is stopped (native code
 `runtime_not_running`, or the authenticated `native_graph_foreground` control code
 with that exact cause), `ps` exits 0 and reports `runtime_not_running` with the
 saved `data.run`, a null `data.phase` and no items; text output prints
@@ -731,8 +731,8 @@ restarted. Each half uses the configured `HACK_COMPOSE_STARTUP_TIMEOUT_MS` budge
 separately; neither renews the other.
 
 `restart --json` runs the same stop and start as a detached restart through the
-launcher, as `up --detach --json` does, and reports one JSON lifecycle result
-(HACK-2927). Service subsets, `--target` and the frontend recovery options refuse
+launcher, as `up --detach --json` does, and reports one JSON lifecycle result.
+Service subsets, `--target` and the frontend recovery options refuse
 with `E_NATIVE_PROJECT_UNSUPPORTED` before input acquisition or any stop request.
 `--detach` and malformed option values refuse earlier with `E_USAGE`, as on every
 backend. Portable stand-in controls cover the stop-then-start ordering,
@@ -1093,7 +1093,7 @@ retains evidence and requires separate resolution; no automatic hook replay or
 inferred completion is supplied.
 
 Portable controls and synthetic runtime acceptance are distinct from live provider
-acceptance. Full NC05 corpus acceptance is still required.
+acceptance.
 
 ## Supervised host processes
 
@@ -1120,8 +1120,8 @@ context, or to an explicit external hostname. Workload/guest, routed and TCP
 references remain unsupported until their delivery owners are integrated.
 
 After the foreground frontend is lost while its graph owner still serves a
-hook or host-process project, plain `hack down` takes over that frontend's stop
-(HACK-2780). It proves the frontend gone, from the exact owner incarnation in
+hook or host-process project, plain `hack down` takes over that frontend's stop.
+It proves the frontend gone, from the exact owner incarnation in
 the graph-child record (version 2) or, for a version 1 record, from the
 frontend's interrupted admission lock and the owner's authenticated status for
 this run and native home. It holds the recovery and mutation locks, reacquires
@@ -1144,5 +1144,5 @@ saved complete process metadata and current controller token to stop only the
 captured groups. A missing session requires those groups already absent; a PID
 alone never authorizes a signal. Changed metadata, foreign tokens or an interrupted
 launch without a complete ready/state pair retain evidence and cannot replay the
-process or hooks. Portable real-child controls do not qualify the retained Event
-Agent's tunnels, guest access or routing; live corpus acceptance remains open.
+process or hooks. These checks run real child processes; they do not cover
+tunnels, guest access or routing.

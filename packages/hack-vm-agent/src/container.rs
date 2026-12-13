@@ -978,9 +978,34 @@ mod linux_runtime {
     pub(super) struct ContainerRegistryState {
         pub(super) slots: BTreeMap<String, ContainerSlot>,
         pub(super) preserved_rw: BTreeMap<String, PathBuf>,
+        pub(super) quarantined_rw: BTreeMap<String, PathBuf>,
         pub(super) admission_closed: bool,
         pub(super) in_flight_starts: usize,
         pub(super) in_flight_runs: usize,
+    }
+
+    impl ContainerRegistryState {
+        /// Finalize a `keep_state` stop by preserving `rw_dir` on a clean unmount, quarantining
+        /// it when the overlay was still busy (blocking retry/restart until an explicit
+        /// destructive stop), or returning it for immediate cleanup once shutdown closes admission.
+        pub(super) fn record_keep_state_stop(
+            &mut self,
+            id: &str,
+            rw_dir: PathBuf,
+            clean_unmount: bool,
+        ) -> Option<PathBuf> {
+            let discard = if self.admission_closed {
+                Some(rw_dir)
+            } else if clean_unmount {
+                self.preserved_rw.insert(id.to_owned(), rw_dir)
+            } else {
+                self.quarantined_rw.insert(id.to_owned(), rw_dir)
+            };
+            if matches!(self.slots.get(id), Some(ContainerSlot::Stopping { .. })) {
+                self.slots.remove(id);
+            }
+            discard
+        }
     }
 
     #[derive(Debug)]
@@ -2579,14 +2604,7 @@ mod linux_runtime {
                         .state
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let discard = if state.admission_closed || !clean_unmount {
-                        Some(ctr.rw_dir)
-                    } else {
-                        state.preserved_rw.insert(id.to_owned(), ctr.rw_dir)
-                    };
-                    if matches!(state.slots.get(id), Some(ContainerSlot::Stopping { .. })) {
-                        state.slots.remove(id);
-                    }
+                    let discard = state.record_keep_state_stop(id, ctr.rw_dir, clean_unmount);
                     self.changed.notify_all();
                     discard
                 };
@@ -2597,7 +2615,7 @@ mod linux_runtime {
                 if !clean_unmount {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
-                        "overlay busy during keep-state stop; writable state discarded",
+                        "overlay busy during keep-state stop; writable state quarantined until destructive stop",
                     ));
                 }
             } else {
@@ -2956,9 +2974,16 @@ mod linux_runtime {
                 if state.slots.contains_key(&input.id) {
                     return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                 }
+                if state.quarantined_rw.contains_key(&input.id) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "container writable state is quarantined after failed keep-state stop; destructive stop required",
+                    ));
+                }
                 let reusing = state.preserved_rw.contains_key(&input.id);
                 if !reusing
-                    && state.slots.len() + state.preserved_rw.len() >= MAX_PERSISTENT_CONTAINERS
+                    && state.slots.len() + state.preserved_rw.len() + state.quarantined_rw.len()
+                        >= MAX_PERSISTENT_CONTAINERS
                 {
                     return Err(io::Error::from(io::ErrorKind::OutOfMemory));
                 }
@@ -3626,18 +3651,24 @@ mod linux_runtime {
         }
 
         fn stop_container(&self, id: &str, grace_ms: u32) -> io::Result<ContainerStopOutcome> {
-            let (ctr, had_stopping_slot, stale_preserved_rw) = {
+            let (ctr, had_stopping_slot, stale_preserved_rw, quarantined_rw) = {
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match state.slots.get(id) {
-                    None => (None, false, state.preserved_rw.remove(id)),
+                    None => (
+                        None,
+                        false,
+                        state.preserved_rw.remove(id),
+                        state.quarantined_rw.remove(id),
+                    ),
                     Some(ContainerSlot::Starting | ContainerSlot::Stopping { .. }) => {
                         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                     }
                     Some(ContainerSlot::Active(_)) => {
                         let stale = state.preserved_rw.remove(id);
+                        let quarantined = state.quarantined_rw.remove(id);
                         let Some(ContainerSlot::Active(ctr)) = state.slots.remove(id) else {
                             return Err(io::Error::from(io::ErrorKind::NotFound));
                         };
@@ -3652,14 +3683,28 @@ mod linux_runtime {
                         } else {
                             false
                         };
-                        (Some(ctr), had_stopping, stale)
+                        (Some(ctr), had_stopping, stale, quarantined)
                     }
                 }
             };
             if let Some(old_rw) = stale_preserved_rw {
                 cleanup_rw_dir(&old_rw);
+                unregister_live_mounts(&self.ns_mount_lock, &[], Some(&old_rw));
             }
+            let cleared_quarantine = if let Some(q_rw) = quarantined_rw {
+                cleanup_rw_dir(&q_rw);
+                unregister_live_mounts(&self.ns_mount_lock, &[], Some(&q_rw));
+                true
+            } else {
+                false
+            };
             let Some(ctr) = ctr else {
+                if cleared_quarantine {
+                    return Ok(ContainerStopOutcome {
+                        exit_code: 0,
+                        stop_us: 0,
+                    });
+                }
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             };
             self.finish_stop_container(id, ctr, had_stopping_slot, grace_ms, false)
@@ -3676,7 +3721,15 @@ mod linux_runtime {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match state.slots.get(id) {
-                    None => return Err(io::Error::from(io::ErrorKind::NotFound)),
+                    None => {
+                        if state.quarantined_rw.contains_key(id) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "container writable state is quarantined after failed keep-state stop; destructive stop required",
+                            ));
+                        }
+                        return Err(io::Error::from(io::ErrorKind::NotFound));
+                    }
                     Some(ContainerSlot::Starting | ContainerSlot::Stopping { .. }) => {
                         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                     }
@@ -3745,10 +3798,11 @@ mod linux_runtime {
                             out.push((key, ctr, had_stopping));
                         }
                     }
-                    let preserved: Vec<PathBuf> = std::mem::take(&mut state.preserved_rw)
+                    let mut retained_rw: Vec<PathBuf> = std::mem::take(&mut state.preserved_rw)
                         .into_values()
                         .collect();
-                    (out, preserved)
+                    retained_rw.extend(std::mem::take(&mut state.quarantined_rw).into_values());
+                    (out, retained_rw)
                 };
 
                 for (id, ctr, had_stopping) in drained {
@@ -3767,7 +3821,9 @@ mod linux_runtime {
                     .slots
                     .values()
                     .any(|slot| matches!(slot, ContainerSlot::Active(_)));
-                if has_active || !state.preserved_rw.is_empty() {
+                let has_retained_rw =
+                    !state.preserved_rw.is_empty() || !state.quarantined_rw.is_empty();
+                if has_active || has_retained_rw {
                     continue;
                 }
                 if state.in_flight_starts == 0
@@ -4856,6 +4912,81 @@ mod tests {
             let _ = libc::umount2(db_merged2_c.as_ptr(), libc::MNT_DETACH);
             let _ = libc::umount2(db_rw_c.as_ptr(), libc::MNT_DETACH);
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_keep_state_stop_quarantines_container_across_retries_until_destructive_stop() {
+        let base =
+            std::env::temp_dir().join(format!("hack-agent-quarantine-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let rw_dir = base.join("rw-db");
+        let rw_shutdown = base.join("rw-cache");
+        fs::create_dir_all(&rw_dir).unwrap();
+        fs::create_dir_all(&rw_shutdown).unwrap();
+
+        let runtime = OsContainerRuntime::default();
+        {
+            let mut state = runtime.state.lock().unwrap();
+            state.slots.insert(
+                "db".to_owned(),
+                linux_runtime::ContainerSlot::Stopping { active_execs: 0 },
+            );
+            let discard = state.record_keep_state_stop("db", rw_dir.clone(), false);
+            assert!(discard.is_none());
+            assert!(!state.slots.contains_key("db"));
+            assert!(!state.preserved_rw.contains_key("db"));
+            assert_eq!(state.quarantined_rw.get("db"), Some(&rw_dir));
+        }
+
+        // Retrying keep-state stop or starting the quarantined ID must fail closed with Conflict
+        // rather than reporting Absent and silently recreating a fresh writable layer.
+        assert_eq!(
+            handle_container_stop_keep_state(&runtime, "db".to_owned(), 100),
+            Response::Conflict {}
+        );
+        assert_eq!(
+            handle_container_start(
+                &runtime,
+                ContainerStartInput {
+                    id: "db".to_owned(),
+                    erofs_devices: vec!["/dev/vdb".to_owned()],
+                    argv: vec!["/bin/true".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: 0,
+                },
+            ),
+            Response::Conflict {}
+        );
+        assert!(rw_dir.exists());
+
+        // An explicit destructive stop clears the quarantine and removes the retained rw_dir.
+        assert_eq!(
+            handle_container_stop(&runtime, "db".to_owned(), 100),
+            Response::ContainerStopped {
+                id: "db".to_owned(),
+                exit_code: 0,
+                stop_us: 0,
+            }
+        );
+        assert!(!rw_dir.exists());
+        assert_eq!(
+            handle_container_stop_keep_state(&runtime, "db".to_owned(), 100),
+            Response::Absent {}
+        );
+
+        // Agent shutdown must also drain and clean up any remaining quarantined rw_dir.
+        {
+            let mut state = runtime.state.lock().unwrap();
+            let discard = state.record_keep_state_stop("cache", rw_shutdown.clone(), false);
+            assert!(discard.is_none());
+        }
+        assert!(runtime.stop_all_containers());
+        assert!(!rw_shutdown.exists());
+        assert!(runtime.state.lock().unwrap().quarantined_rw.is_empty());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

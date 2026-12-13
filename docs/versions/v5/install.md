@@ -9,6 +9,12 @@ sessions run. Existing processes keep their version; new launches use the upgrad
 selection. `hack-next upgrade check` and `hack-next doctor` report observed processes
 still running older bundles.
 
+If a candidate install stops before the new version is selected, check
+`"$HOME/.hack-next/bin/hack-next" --manager status` and keep both versions.
+Follow the [candidate recovery steps](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md)
+for your manager version. Deleting an older version can also remove the
+data a newer version uses.
+
 ## Before you install
 
 Hack runs your project's services with Docker Compose. You need a running

@@ -443,6 +443,17 @@ Selection changes commit by one atomic receipt replacement. A failed download,
 checksum, signature or pre-publication quiescence check preserves the previous
 selection. An interruption during receipt publication can leave either selection;
 if durability is reported as unknown, inspect the on-disk status before retrying.
+
+If the manager stopped after publishing a version but before recording it,
+check `"$HOME/.hack-next/bin/hack-next" --manager status`. Retry the same
+`install` or `upgrade` with the same version and archive. The development
+manager verifies a fresh copy against the retained bundle, signatures and
+original home identity. A match lets it finish without replacing the bundle
+or homes. It refuses a different archive, a different home owner or an
+unregistered independent home that already contains data. Older managers,
+including next.38, can refuse the retry. Keep the directory intact and use
+the reviewed manager upgrade procedure above when a fixed manager ships.
+
 Retained bundles and homes are preserved. Old or foreign roots refuse; do not delete or rewrite a
 root to bypass ownership checks. If you previously exported native selectors in
 your shell, unset `HACK_RUNTIME_BACKEND`, `HACK_NATIVE_BINARY`, `HACK_NATIVE_HOME`,

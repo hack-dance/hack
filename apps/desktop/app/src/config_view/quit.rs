@@ -845,6 +845,7 @@ mod tests {
                             let fixture = Fixture::Running;
                             let mut a =
                                 HackApp::new(Arc::new(FixtureSource(fixture)), false, window, cx);
+                            a.select("storefront");
                             let mut snapshot = a.model.snapshot().unwrap().clone();
                             snapshot
                                 .projects
@@ -855,7 +856,6 @@ mod tests {
                                 .repo_root = Some(root_for_init.to_string_lossy().into_owned());
                             let token = a.model.begin_refresh();
                             assert!(a.apply_refresh(token, Ok(snapshot), cx));
-                            a.select("storefront");
                             a.watch_window(window, cx);
                             a.tab = 2; // Env tab; Config tab has never been opened.
                             a.live = true;
@@ -879,7 +879,7 @@ mod tests {
                     )
                     .expect("patch draft");
                     assert_eq!(a.draft_label(&file).as_ref(), "storefront");
-                    assert_eq!(a.dirty_drafts(), [file.clone()]);
+                    assert_eq!(a.dirty_drafts(), std::slice::from_ref(&file));
                 });
             });
 

@@ -2796,14 +2796,17 @@ impl Drop for HostTcpVsockProxy {
 }
 
 fn splice_tcp_to_uds(tcp: TcpStream, vsock_socket: &Path) -> io::Result<()> {
+    // Darwin can inherit O_NONBLOCK from the listener. Both io::copy loops
+    // need blocking I/O or a quiet client can see EOF before its first write.
+    tcp.set_nonblocking(false)?;
     let io_timeout = Some(Duration::from_secs(5));
     let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(io_timeout);
-    let _ = tcp.set_write_timeout(io_timeout);
+    tcp.set_read_timeout(io_timeout)?;
+    tcp.set_write_timeout(io_timeout)?;
 
     let uds = UnixStream::connect(vsock_socket)?;
-    let _ = uds.set_read_timeout(io_timeout);
-    let _ = uds.set_write_timeout(io_timeout);
+    uds.set_read_timeout(io_timeout)?;
+    uds.set_write_timeout(io_timeout)?;
 
     let mut tcp_read = tcp.try_clone()?;
     let mut uds_write = uds.try_clone()?;
@@ -4935,6 +4938,51 @@ mod tests {
         let chosen = select_control_bridge(&cfg).unwrap();
         assert_eq!(chosen.port, 5000);
         assert_eq!(chosen.host_socket_path, PathBuf::from("/tmp/ctl.sock"));
+    }
+
+    #[test]
+    fn bench_proxy_accepts_a_request_after_the_backend_connects() {
+        let dir = temp_test_dir("hvm-bench-proxy");
+        let path = dir.join("vsock.sock");
+        let backend = UnixListener::bind(&path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        // Force the inherited listener mode even on systems that clear it.
+        accepted.set_nonblocking(true).unwrap();
+        let witness = accepted.try_clone().unwrap();
+        let splice = thread::spawn(move || splice_tcp_to_uds(accepted, &path));
+        let mut pending = libc::pollfd {
+            fd: backend.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the listener and poll entry are live until the call returns.
+        let ready = unsafe { libc::poll(&mut pending, 1, 5000) };
+        assert_eq!(ready, 1, "proxy did not connect to the guest");
+        let (mut guest, _) = backend.accept().unwrap();
+        let timeout = Some(Duration::from_secs(5));
+        client.set_read_timeout(timeout).unwrap();
+        guest.set_read_timeout(timeout).unwrap();
+
+        // The duplicate sees the same file status flags. Check these before
+        // sending bytes so a lucky scheduling order cannot hide WouldBlock.
+        // SAFETY: witness owns a valid descriptor for the duration of fcntl.
+        let flags = unsafe { libc::fcntl(witness.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        client.write_all(b"ping").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut request = String::new();
+        guest.read_to_string(&mut request).unwrap();
+        assert_eq!(request, "ping");
+        guest.write_all(b"pong").unwrap();
+        guest.shutdown(Shutdown::Write).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert_eq!(response, "pong");
+        splice.join().unwrap().unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

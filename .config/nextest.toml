@@ -1,3 +1,5 @@
+experimental = ["wrapper-scripts"]
+
 # Both CI hosts use a separate process for every Rust test. Keep ignored fixtures
 # ignored: their parent tests invoke them explicitly with the stock test binary.
 [profile.default]
@@ -23,3 +25,21 @@ test-group = 'host-disk-probes'
 [[profile.ci.overrides]]
 filter = 'test(provider::lifecycle::admission_pool::tests::)'
 test-group = 'host-disk-probes'
+
+# Candidate CI gives each process-census fixture its own PID namespace and /proc.
+# Match by test name because the config compiler reads this file in its own
+# Cargo workspace, where a runtime-core package predicate would be invalid.
+[scripts.wrapper.linux-process-census]
+command = { command-line = "tests/linux-census.sh", relative-to = "workspace-root" }
+target-runner = "overrides-wrapper"
+
+[[profile.ci.scripts]]
+platform = { host = 'cfg(target_os = "linux")', target = 'cfg(target_os = "linux")' }
+filter = '''
+      test(provider::lifecycle::interrupted::portable_tests::)
+    | test(=runtime_cli_handles_next36_creating_and_recovered_initializing_homes)
+    | test(=provider::identity::linux::tests::missing_provider_still_scans_for_unlinked_executables)
+    | test(=provider::identity::linux::tests::executable_running_does_not_report_false_absence_for_nondumpable_owned_child)
+    | test(=provider::identity::linux::tests::zombie_leader_with_live_worker_is_not_gone_or_skipped)
+'''
+run-wrapper = 'linux-process-census'

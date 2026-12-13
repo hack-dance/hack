@@ -381,6 +381,16 @@ foreground `up`, owner-mediated `down` and `down --recover`, saved-run `ps`,
 single-service `logs --follow`, finite `logs --no-follow` and noninteractive `exec`; installed live provider
 acceptance remains the gate.
 
+Finite `graph logs` reads can reuse the selected build's runtime service when
+it advertises `graph.logs`. Each request opens one observer and checks the
+container ID, start time, guest boot and graph generation around the read.
+A pending journal or dependency rebind refuses the snapshot. For multiple
+services the CLI joins up to two reads at a time and prints in name order
+after checking the final selection. The service keeps no snapshot between
+requests. The one-shot command uses the same reader when the service lacks
+this operation. If a reply is lost after dispatch, the client reports the
+uncertain read so a second selection cannot silently return another container's logs.
+
 Live logs use a separate `graph logs-follow` reader over the existing Engine relay.
 It pins the admitted container and start generation through `ObservedGuest`, without
 a mutation lease or the serial foreground control loop. A stdin lifetime pipe ends
@@ -651,6 +661,17 @@ another test's spawned child to inherit a socket and delay EOF. Retries are zero
 The admission-pool test group retains the old mutex's serialization of whole-host
 disk-handle scans. Ignored helpers remain ignored and their owning tests still invoke
 them explicitly; `cargo test --doc` runs separately because nextest omits doctests.
+
+On Linux, Candidate core sets `HACK_LINUX_CENSUS_ISOLATION=1` to run each
+interrupted-create and process-census fixture in a separate Docker PID namespace
+with its own `/proc`. A same-user process with an unreadable or deleted executable
+can otherwise make an absence check inconclusive, even with one process per test.
+The wrapper mounts the Cargo build profile read-only at its original path so
+the installed-candidate test invokes the compiled `hack-native`. Docker failures
+fail the test. Local runs use the host by default. To reproduce CI isolation
+on Ubuntu with Docker and the pinned nextest, set the same variable and
+`HACK_RUST_TEST_RUNNER=nextest` when running `bun run test:local`.
+
 Use the existing `run_isolated` helper for a fixture that asserts a closed
 descriptor number is invalid or waits for EOF on a macOS socket pair. This
 also isolates those assertions when stock Cargo runs tests in one process.
@@ -1839,26 +1860,64 @@ memory-reclamation policy.
 Managed pools set `SMOLVM_IDLE_RECLAIM=0` even for old receipts with an idle
 threshold. The VMM also refuses to start its CPU-idle monitor on machines labeled
 `hack-local.owner`. Quiet CPU does not prove the absence of a live run, session,
-or pending start. The provider's post-down memory-return worker checks those
-conditions under its lease and honors start cancellation.
+or pending start. All managed-pool guest memory release stays behind the
+provider's lease-fenced `memory_return` coordinator (`operation.lock` + durable
+boot-bound `memory-return.json` dispatch fence) and uses the zero-fork
+`CAP_MEMORY` `Request::MemoryReclaim` RPC (falling back to the verified shell
+script only when an older guest agent lacks `CAP_MEMORY`).
+
+Managed pools run two bounded lease-fenced release paths by default, plus one
+opt-in experiment:
+
+- **Post-down idle reclaim (default ON)**: when a cleanup connection transitions
+  the pool from live runs to idle, `memory_return` schedules a 15-second
+  debounced `drop_caches=3` + `compact=1` release, cancelled by any new work
+  admission (`StartHold` / `OwnedGuest::connect_mode(..., true)`).
+- **Quiescent cold-phase release (default ON)**: immediately after a cold image
+  import (`image_load.rs` / `image_ensure.rs`) or a non-reused BuildKit build
+  (`image_build.rs`, when not canceled) drops its image/build fence,
+  `reclaim_after_cold_phase_if_idle` takes a non-blocking `operation.lock`,
+  verifies zero live runs, zero pending recoveries, zero open exec sessions,
+  and zero active builds, persists a durable `phase = "dispatched"` fence, and
+  releases already-clean cold import/build page cache without `sync(2)`
+  (`sync_first = false`, `drop_caches = 1`, `compact = true`, 8-second budget)
+  so dentry/inode slab caches remain warm for the imminent container start and
+  dirty-page flushes cannot stall admission. Already-present image imports and
+  build receipt reuse skip this path completely.
+- **Opt-in single-project post-start experiment (`HACK_NATIVE_POST_START_RECLAIM=1`,
+  default OFF)**: when a work-admitting `OwnedGuest` transitions a pool from
+  zero live runs to exactly one `ready-observed` run, `OwnedGuest::drop`
+  schedules a strictly one-shot 20-second delayed release bound to that run ID
+  and VM boot. At dispatch time it re-checks `pool_users::sole_ready_run`, zero
+  active builds, and read-only verified `MemoryStats` requiring zero guest
+  memory PSI (`psi_some_avg10_x100 == 0` and `psi_full_avg10_x100 == 0`) and at
+  least 128 MiB of reclaimable page cache (`cached + buffers`), then releases
+  clean unmapped page cache only without `sync(2)` (`sync_first = false`,
+  `drop_caches = 1`, `compact = true`) while keeping dentry/inode slab caches,
+  mapped binaries, and anonymous memory intact. Note: on guest kernels without
+  `/proc/pressure/memory`, `hack-vm-agent` reports `(0, 0)` for PSI.
 
 Only standalone, unlabeled `hack-vmm` machines can opt in to the unleased monitor.
 It is off by default. `SMOLVM_IDLE_RECLAIM` is measured in whole minutes (`2` is
 120 seconds); `HACK_VMM_IDLE_RECLAIM_SECS` overrides it in seconds. A zero
-threshold or `SMOLVM_BALLOON_RECLAIM=0` disables the monitor. It can drop caches
-and compact memory during quiet workloads, so use it only in isolated experiments.
+threshold or `SMOLVM_BALLOON_RECLAIM=0` disables the monitor. Even on standalone
+unlabeled VMs, the monitor skips reclaim when guest `/proc/pressure/memory`
+reports non-zero memory pressure (guests without PSI report `(0, 0)`). It can
+still drop caches and compact memory during quiet workloads, so use it only in
+isolated experiments.
 
 A fresh boot also starts one best-effort job in the guest
 ([`guest-memory-return.sh`](src/provider/guest-memory-return.sh)), in the agent's
 background mode, after the engine answers and before the pool is recorded as running. It
 does two things. It sets the guest kernel's free page reporting to 16 KiB blocks (order
 2) instead of the default 2 MiB, so freed memory in smaller pieces is handed back to the
-host. And it compacts guest memory after the guest has been quiet for seven 10-second
-windows in a row (70 s, each under 15% of one CPU busy), giving up on a busy cycle after
-10 minutes, then sleeps in 60-second idle-watch intervals and re-arms compaction after
-later activity settles back into quiet windows. The 70 s wait is longer than both the
-provider agent's own page-cache trim (one quiet minute) and the 15-second post-down
-cache-drop debounce, so compaction comes after them.
+host. And it compacts guest memory (without dropping caches) after the guest has been
+quiet for three 10-second windows in a row (30 s, each under 15% of one CPU busy), giving
+up on a busy cycle after 10 minutes, then sleeps in 60-second idle-watch intervals and
+re-arms compaction after later activity settles back into quiet windows. The 30 s wait
+is nominally longer than both the 15-second post-down cache-drop debounce and the
+20-second opt-in post-start settle window (the guest quiet clock and host timers run
+independently), returning freed fragments promptly once activity settles.
 Neither setting returns memory alone on this runtime; together they do. Boot does
 not wait for the job and ignores its result: a guest kernel without either setting, a
 refused write or a guest that never goes quiet is recorded and nothing fails. It runs at
@@ -1866,7 +1925,7 @@ most once per boot (a marker under `/run/hack-local`), checks the pool's owner t
 boot ID before it does anything, and writes nothing under `/storage`. The warm start of a
 pool that is already running does not boot and does not start it. To see what it did,
 read `/run/hack-local/memory-return.status` in the guest: one line such as
-`memory-return-v1 order=2 compaction=done windows=9`.
+`memory-return-v1 order=2 compaction=done windows=5`.
 
 ### Guest memory peak (a record only)
 
@@ -2230,6 +2289,13 @@ retained preflight, accept a tree whose metadata digest and content anchor are u
 times, symlink targets) and prove it by content again on any difference. A stopped pool, a
 new boot and `runtime repair-provider-tree` always prove by content. Warm starts now also
 check the guest rootfs copy, which the running path never did.
+
+Before reusing a cached metadata digest, Hack lists every directory and compares
+the names and entry metadata with the snapshot. Adding a file can leave the parent
+directory's size, link count and timestamps unchanged within one clock tick. The
+comparison includes the readiness marker so a new or replaced marker must pass
+validation before Hack excludes it from the digest. A cache hit skips hashing and
+reading symlink targets.
 
 Two limits on when the witness is used (decided for HACK-2092; the owner can revisit them):
 

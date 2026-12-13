@@ -1,5 +1,13 @@
 # Troubleshooting
 
+If the lifecycle supervisor cannot confirm shutdown, Hack keeps ownership and
+dependencies so `hack down` can retry. A recoverable `unknown` stop reply, or a
+`stopped` reply whose final census is still uncertain, is retried
+within the original 40-second confirmation budget, including the supervisor's
+stop work. Hack releases ownership only after confirming that no live or unknown
+process remains. Permanent refusal reasons fail promptly. See the
+[supervisor contract](https://github.com/hack-dance/hack/blob/next/docs/lifecycle-supervisor.md).
+
 Run `hack doctor` using the **same CLI, backend and home** as the command that
 failed. Check the reported engine and its source. Read the named finding before using `--fix`;
 some problems need a decision or an original key, not an automatic repair.
@@ -100,6 +108,15 @@ Use `hack doctor --disk` to report allocated and logical file bytes for the sele
 | Native project on Compose with a route: `up` or `restart` fails with `E_GLOBAL_INFRA_DOWN` “This project joins Hack's shared network hack-dev, which does not exist …”, “This project routes through Hack's global proxy, which is not installed …” or “Global proxy is stopped (caddy) …” | The project has a route, and Hack's global proxy or its `hack-dev` network is not on this Docker engine (`hack global install` has not run yet, for example on a new machine) or is stopped. Nothing was started and no hostname was claimed. `--json` gives the code in its error envelope; `error.detail.next` names the command for a missing network or proxy. | Run `hack global install` once (or `hack global up` when the message says the proxy is stopped), then retry. |
 | Native project on Compose with a route: `up` or `restart` fails with “Native Compose routing admission or verification failed; routing claims and owned state are preserved as required.” | Hack could not prove that the project’s hostnames are free and routed to it. One cause is another container on the same Docker engine that claims one of the hostnames. Containers of other projects that only start and stop during the check are not a cause: when a listed container disappears, the check lists again, up to eight times. | Run `hack ps --json`. With `pending: false` nothing is left to recover and the command can be repeated. If it fails every time, stop the other project that uses the same hostname or give this project another one. |
 | Native `up`: `E_RECOVERY_REQUIRED` “This project's last native run has no confirmed shutdown …” | A recovery stopped the run with data kept but did not finish its shutdown, usually the shared HTTPS lease after the pool was stopped under a running project; or another start of this instance replaced it. | Run `hack down --recover`. It starts a stopped native runtime when it needs to, finishes the shutdown with data kept, and leaves the runtime running (run `runtime down` to stop it). Then run `hack up`. |
+
+If the native preview's first runtime create was interrupted, use `hack native
+recover` before retrying. An interrupted next.36 legacy create can also recover
+automatically on runtime up or down when its own legacy record is verified and
+no disks or provider process remain. Recovery removes an empty incomplete
+machine directory. A directory containing files, or a symlink, is retained and
+the command refuses with inspection guidance; check those files before removing
+anything. A never-created runtime already in `initializing` can be stopped
+without an installed provider.
 
 If native shutdown was interrupted during guest relay removal, repeat the same
 shutdown or recovery command. An empty relay allocation can be removed on retry

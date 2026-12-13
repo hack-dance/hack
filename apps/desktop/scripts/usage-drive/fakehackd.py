@@ -1,29 +1,81 @@
-# Fake hackd for the usage drive: answers GET /v1/status and /v1/projects
-# with one running Compose project, "demo" (api and db). Nothing else.
+# Fake hackd for the usage drives (visible and hidden): answers GET /v1/status
+# and /v1/projects with two running Compose projects:
+#   - "demo" (api and db) plus a running branch instance "preview" (demo--preview)
+#   - "partial" (api and db) used as the missing-sample negative control
+# Nothing else.
 import json, os, socket, sys
 
-sock_path, repo_root, version = sys.argv[1], sys.argv[2], sys.argv[3]
+sock_path = sys.argv[1]
+demo_root = sys.argv[2]
+if len(sys.argv) >= 5:
+    partial_root, version = sys.argv[3], sys.argv[4]
+else:
+    partial_root, version = None, sys.argv[3]
+
 os.makedirs(os.path.dirname(sock_path), mode=0o700, exist_ok=True)
 try:
     os.unlink(sock_path)
 except FileNotFoundError:
     pass
+
+projects = [{
+    "name": "demo",
+    "status": "running",
+    "repo_root": demo_root,
+    "defined_services": ["api", "db"],
+    "runtime": {
+        "project": "demo",
+        "working_dir": demo_root,
+        "services": [
+            {"service": "api", "containers": [
+                {"id": "demo-api-0001", "state": "running", "status": "Up 1 minute", "working_dir": demo_root}]},
+            {"service": "db", "containers": [
+                {"id": "demo-db-0001", "state": "running", "status": "Up 1 minute", "working_dir": demo_root}]},
+        ],
+    },
+    "branch_runtime": [{
+        "branch": "preview",
+        "compose_project": "demo--preview",
+        "checkout_verified": True,
+        "runtime": {
+            "project": "demo--preview",
+            "working_dir": demo_root,
+            "services": [
+                {"service": "api", "containers": [
+                    {"id": "demo-prev-api1", "state": "running", "status": "Up 1 minute", "working_dir": demo_root}]},
+                {"service": "db", "containers": [
+                    {"id": "demo-prev-db01", "state": "running", "status": "Up 1 minute", "working_dir": demo_root}]},
+            ],
+        },
+    }],
+}]
+
+if partial_root:
+    projects.append({
+        "name": "partial",
+        "status": "running",
+        "repo_root": partial_root,
+        "defined_services": ["api", "db"],
+        "runtime": {
+            "project": "partial",
+            "working_dir": partial_root,
+            "services": [
+                {"service": "api", "containers": [
+                    {"id": "part-api-0001", "state": "running", "status": "Up 1 minute", "working_dir": partial_root}]},
+                {"service": "db", "containers": [
+                    {"id": "part-db-0001", "state": "running", "status": "Up 1 minute", "working_dir": partial_root}]},
+            ],
+        },
+    })
+
 bodies = {
     "/v1/status": {"status": "running", "version": version, "pid": os.getpid()},
     "/v1/projects": {
         "runtime_ok": True,
-        "projects": [{
-            "name": "demo", "status": "running", "repo_root": repo_root,
-            "defined_services": ["api", "db"],
-            "runtime": {"project": "demo", "working_dir": repo_root + "/.hack",
-                        "services": [
-                            {"service": "api", "containers": [
-                                {"state": "running", "status": "Up 1 minute"}]},
-                            {"service": "db", "containers": [
-                                {"state": "running", "status": "Up 1 minute"}]}]},
-        }],
+        "projects": projects,
     },
 }
+
 s = socket.socket(socket.AF_UNIX)
 s.bind(sock_path)
 s.listen(8)

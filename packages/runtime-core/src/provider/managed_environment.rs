@@ -518,6 +518,18 @@ pub(crate) fn receive_interactive_bytes(
     run: &str,
     started: Instant,
 ) -> Result<Managed, CandidateError> {
+    receive_service_exec_bytes(bytes, expected_plan, run, started)
+}
+
+/// Bounded noninteractive `graph.exec_private` over the warm runtime service
+/// delivers the same version-1 envelope bytes without a subprocess stdin pipe.
+/// Keep the exact same closed codec, scope checks, and no-files restriction.
+pub(crate) fn receive_service_exec_bytes(
+    bytes: &[u8],
+    expected_plan: &str,
+    run: &str,
+    started: Instant,
+) -> Result<Managed, CandidateError> {
     if !cfg!(feature = "environment-launcher") {
         return Err(refused());
     }

@@ -131,7 +131,7 @@ impl DirectVmmRuntime {
                 format!("Failed creating stack state directory: {e}"),
             )
         })?;
-        let manifest_path = state_dir.join("stack-manifest.json");
+        let manifest_path = state_dir.join("stack-request-manifest.json");
         let json_bytes = serde_json::to_vec_pretty(manifest).map_err(|e| {
             CandidateError::new(
                 "direct_vmm_manifest_encode",
@@ -139,6 +139,8 @@ impl DirectVmmRuntime {
             )
         })?;
         write_atomic(&manifest_path, &json_bytes)?;
+        // Clean up legacy world-readable `stack-manifest.json` written by earlier versions.
+        let _ = std::fs::remove_file(state_dir.join("stack-manifest.json"));
 
         let mut args = vec![
             "stack".to_owned(),
@@ -255,6 +257,31 @@ impl DirectVmmRuntime {
         self.invoke_json(&args)
     }
 
+    /// Restart one or all services in-place inside a running direct-vmm microVM without rebooting.
+    pub fn restart(
+        &self,
+        candidate: &Candidate,
+        project_id: &str,
+        service: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<serde_json::Value, CandidateError> {
+        let state_dir = project_stack_dir(candidate, project_id)?;
+        let mut args = vec![
+            "stack".to_owned(),
+            "restart".to_owned(),
+            "--state-dir".to_owned(),
+            state_dir.display().to_string(),
+            "--timeout-ms".to_owned(),
+            timeout_ms.to_string(),
+            "--json".to_owned(),
+        ];
+        if let Some(svc) = service {
+            args.push("--service".to_owned());
+            args.push(svc.to_owned());
+        }
+        self.invoke_json(&args)
+    }
+
     /// Stop all services and shut down the per-project microVM cleanly (returning host RAM to 0 MiB).
     pub fn down(
         &self,
@@ -307,13 +334,30 @@ impl DirectVmmRuntime {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CandidateError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| {
-        CandidateError::new(
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .map_err(|e| {
+            CandidateError::new(
+                "direct_vmm_state_io",
+                format!("Failed creating temp manifest {}: {e}", tmp.display()),
+            )
+        })?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CandidateError::new(
             "direct_vmm_state_io",
             format!("Failed writing temp manifest {}: {e}", tmp.display()),
-        )
-    })?;
+        ));
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         CandidateError::new(

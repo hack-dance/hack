@@ -488,6 +488,28 @@ Not modelled, although `start_pool_observed` does it between its first line and
   `unverified_templates_never_move_adopted_or_foreign_files` in
   `lifecycle/interrupted.rs`, and the source order test above requires only that
   the call comes after the tree recheck.
+- `recover_interrupted_create_for_up` (`lifecycle.rs`, under the startup lease,
+  after `admission_pool::restart_only` and before the phase gate and
+  `prepare_rootfs`). Strictly for a pre-Phase-3 (`next.36`) pool left in
+  `creating` (`!owner.created`, `owner.process.is_none()`, absent `hack-vmm`
+  `machine.json`, absent disks, and an exact verified `smolvm.db` `vms` row for
+  `owner.machine` with no foreign rows), `up` runs `interrupted::recover` to
+  delete the legacy row and transition `creating -> initializing` before
+  proceeding into fresh `hack-vmm` creation. Non-legacy `hack-vmm` interrupted
+  creates (no `smolvm.db` row, including a second interrupted create after
+  legacy recovery leaves an emptied `smolvm.db`), foreign `smolvm.db` rows
+  (`unaudited_provider_config`), and interrupted creates with disks
+  (`recovery_required`) are not auto-recovered and still refuse under
+  `RefuseOther` (`RefusalIsClean`: no VM, lease returned). A crash between the
+  SQLite row delete and `owner.save` leaves `creating` with an empty
+  `smolvm.db`, which falls back to explicit `runtime recover`. This transition
+  is checked separately by [interrupted-pool-create](../interrupted-pool-create/COVERAGE.md),
+  including both executable censuses when binaries are missing, empty-directory
+  cleanup, the row-delete/owner-save crash window and explicit retry. It remains
+  outside PoolStart's admission abstraction. Portable implementation regressions
+  live in `interrupted/portable_tests.rs`; forced-delete and compiled CLI coverage
+  and their proof limits are listed in that model's coverage map.
+
 
 ## What a proof before the lease relies on
 
@@ -520,6 +542,14 @@ with what the proof returned:
 requires the same digest after it, so the digest the recheck compares describes
 the tree on both sides of the hash. The boot's tree witness
 (`tree_witness::record_boot`) records the proofs the recheck left.
+
+The model treats a changed tree or root as an input. It does not model directory
+timestamps or the metadata cache. `tree_witness::validate_cached_tree` compares
+live names and stats before reusing a digest. The regression
+`matching_directory_stats_cannot_hide_new_names_or_an_unsafe_marker` holds the
+directory stats equal while adding a hidden file or a symlink at the marker name.
+`a_new_unsafe_marker_invalidates_both_rootfs_comparisons` exercises the earlier
+proof and the comparison at use under the same qualification as `RecheckRoot`.
 
 The model keeps one bit for both trees, `treeOk`: the content is what the record
 names. `TreesStillProven` is the recheck's outcome on that bit. A change that

@@ -49,6 +49,11 @@ type Item = {
   /** Included only for callers that need the receipt's retained readiness goal. */
   readiness?: "started" | "healthy" | "completed";
 };
+export type NativeOwnerExecProof = {
+  readonly mapping: NativeProjectRun;
+  readonly generation: string;
+  readonly dependencyRefreshNoop: boolean;
+};
 type Options = {
   readonly signal?: AbortSignal;
   readonly runtime: NativeRuntimeSelection;
@@ -56,6 +61,8 @@ type Options = {
   readonly invoke?: typeof invokeNativeRuntime;
   /** Internal admission callers need completion roles; ordinary ps output is unchanged. */
   readonly includeReadiness?: boolean;
+  /** Internal exec caller hook for verified owner-status proof; never added to ps output. */
+  readonly onOwnerExecProof?: (proof: NativeOwnerExecProof) => void;
 };
 function refused(): Error {
   return new ClosedCliError(
@@ -116,6 +123,7 @@ function inspected(
   phase: string;
   foreground: boolean;
   ports: NativePublishedPort[];
+  ownerStatus?: EmbeddedOwnerStatus;
   failure?: NativeFailureAfterStarted;
 } {
   if (
@@ -167,6 +175,7 @@ function inspected(
   const observedPorts = Array.isArray(value.startup_observed_ports)
     ? new Set(value.startup_observed_ports)
     : new Set();
+  const ownerStatus = parseEmbeddedOwnerStatus(value.owner_status);
   return {
     items,
     ports: nativeDeclaredPorts(receipt.resources).map((port) =>
@@ -180,9 +189,29 @@ function inspected(
     phase: receipt.phase,
     foreground:
       receipt.relay_startup !== null && receipt.relay_startup !== undefined,
+    ...(ownerStatus ? { ownerStatus } : {}),
     // Its own file next to the receipt, reported beside it by `graph status`.
     ...failureAfterStarted(value.failed_after_started),
   };
+}
+
+type EmbeddedOwnerStatus =
+  | { readonly kind: "value"; readonly value: unknown }
+  | { readonly kind: "error" };
+
+function parseEmbeddedOwnerStatus(
+  value: unknown
+): EmbeddedOwnerStatus | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  if (value.kind === "error") {
+    return { kind: "error" };
+  }
+  if (value.kind === "value" && "value" in value) {
+    return { kind: "value", value: value.value };
+  }
+  return undefined;
 }
 
 /**
@@ -335,7 +364,8 @@ function containerItem(
 async function inspect(
   opts: Options,
   run: NativeStartupRun & { readonly owner?: string },
-  statusOnly = false
+  statusOnly = false,
+  includeOwnerStatus = false
 ) {
   return inspected(
     statusOnly
@@ -343,6 +373,7 @@ async function inspect(
           runtime: opts.runtime,
           cwd: opts.scope.projectRoot,
           args: ["graph", "status", "--run-id", run.run, "--json"],
+          ...(includeOwnerStatus ? { includeOwnerStatus: true } : {}),
           timeoutMs: 30_000,
           signal: opts.signal,
         })
@@ -490,7 +521,7 @@ export async function nativeProjectPs(
   }
   let snapshot: Awaited<ReturnType<typeof inspect>>;
   try {
-    snapshot = await inspect(opts, run, true);
+    snapshot = await inspect(opts, run, true, true);
   } catch (error: unknown) {
     return await unobservedProject(opts, run, error);
   }
@@ -506,42 +537,61 @@ export async function nativeProjectPs(
     (snapshot.phase === "ready-observed" ||
       isSleepingReceiptPhase(snapshot.phase))
   ) {
-    try {
-      const owner = await (opts.invoke ?? invokeNativeRuntime)({
-        runtime: opts.runtime,
-        cwd: opts.scope.projectRoot,
-        args: ["graph", "owner-status", "--run-id", run.run, "--json"],
-        timeoutMs: 15_000,
-        signal: opts.signal,
-      });
-      if (ownerJournalChanged(owner)) {
-        return {
-          backend: "native",
-          status: "runtime_busy",
-          run: run.run,
-          phase: null,
-          items: [],
-        };
-      }
-      if (
-        !isRecord(owner) ||
-        owner.ok !== true ||
-        owner.run !== run.run ||
-        owner.plan !== run.planId ||
-        owner.phase !== snapshot.phase ||
-        owner.foreground_alive !== true ||
-        typeof owner.runtime_verified !== "boolean"
-      ) {
-        status = "owner_unconfirmed";
-      } else if (!owner.runtime_verified) {
-        status = "runtime_degraded";
-      }
-      if (status !== "owner_unconfirmed" && isRecord(owner)) {
-        ports = nativeObservedPorts(ports, owner.publisher_ports);
-      }
-    } catch {
+    if (snapshot.ownerStatus?.kind === "error") {
       // Keep current container observations, but never call a stale ready receipt healthy.
       status = "owner_unconfirmed";
+    } else {
+      try {
+        const owner =
+          snapshot.ownerStatus?.kind === "value"
+            ? snapshot.ownerStatus.value
+            : await (opts.invoke ?? invokeNativeRuntime)({
+                runtime: opts.runtime,
+                cwd: opts.scope.projectRoot,
+                args: ["graph", "owner-status", "--run-id", run.run, "--json"],
+                timeoutMs: 15_000,
+                signal: opts.signal,
+              });
+        if (ownerJournalChanged(owner)) {
+          return {
+            backend: "native",
+            status: "runtime_busy",
+            run: run.run,
+            phase: null,
+            items: [],
+          };
+        }
+        if (
+          !isRecord(owner) ||
+          owner.ok !== true ||
+          owner.run !== run.run ||
+          owner.plan !== run.planId ||
+          owner.phase !== snapshot.phase ||
+          owner.foreground_alive !== true ||
+          typeof owner.runtime_verified !== "boolean"
+        ) {
+          status = "owner_unconfirmed";
+        } else if (!owner.runtime_verified) {
+          status = "runtime_degraded";
+        }
+        if (status !== "owner_unconfirmed" && isRecord(owner)) {
+          ports = nativeObservedPorts(ports, owner.publisher_ports);
+          if (
+            status === "observed" &&
+            typeof owner.generation === "string" &&
+            owner.dependency_refresh_noop === true
+          ) {
+            opts.onOwnerExecProof?.({
+              mapping: run,
+              generation: owner.generation,
+              dependencyRefreshNoop: true,
+            });
+          }
+        }
+      } catch {
+        // Keep current container observations, but never call a stale ready receipt healthy.
+        status = "owner_unconfirmed";
+      }
     }
   }
   const readiness = liveReadiness(snapshot.phase);
@@ -719,15 +769,31 @@ export async function nativeProjectAllLogs(
     { readonly service: string } & Awaited<ReturnType<typeof readServiceLogs>>
   > = [];
   const skipped: string[] = [];
-  for (const item of items) {
-    if (!item.container) {
-      skipped.push(item.service);
-      continue;
+  // Limit concurrent one-shot fallbacks as well as warm service sessions.
+  // Join both reads before reporting the first failure in service order.
+  const selected: { service: string; container: string }[] = [];
+  for (const { service, container } of items) {
+    if (container) {
+      selected.push({ service, container });
+    } else {
+      skipped.push(service);
     }
-    services.push({
-      service: item.service,
-      ...(await readServiceLogs(opts, run, item.service, item.container)),
-    });
+  }
+  const batchSize = 2;
+  for (let index = 0; index < selected.length; index += batchSize) {
+    const batch = selected.slice(index, index + batchSize);
+    const results = await Promise.allSettled(
+      batch.map(async ({ service, container }) => ({
+        service,
+        ...(await readServiceLogs(opts, run, service, container)),
+      }))
+    );
+    for (const result of results) {
+      if (result.status === "rejected") {
+        throw result.reason;
+      }
+      services.push(result.value);
+    }
   }
   const after = await inspect(opts, run, true);
   for (const entry of services) {

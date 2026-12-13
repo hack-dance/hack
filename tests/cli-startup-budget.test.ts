@@ -99,10 +99,10 @@ async function medianCpuMs(argv: string[], runs: number): Promise<number> {
 }
 
 beforeAll(async () => {
+  root = await realpath(await mkdtemp(join(tmpdir(), "hack-startup-budget-")));
   if (!calibrated) {
     return;
   }
-  root = await realpath(await mkdtemp(join(tmpdir(), "hack-startup-budget-")));
   binary = join(root, "hack");
   const child = Bun.spawn(
     [
@@ -137,6 +137,45 @@ afterAll(async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("registering commands leaves the MCP server and QR renderers unloaded", async () => {
+  // Use a fresh loader. Other tests in this process may already use these modules.
+  // Explicit imports are the positive control for Bun's module cache.
+  const probe = `
+    const targets = ["./src/mcp/serve.ts", "./src/mcp/bundle.ts", "qrcode", "qrcode-terminal"];
+    const loaded = () => targets.filter(path => require.cache[require.resolve(path)]);
+    const { runCli } = await import("./packages/cli/index.ts");
+    process.exitCode = await runCli(["--version"]);
+    const before = loaded();
+    for (const target of targets) await import(target);
+    process.stdout.write(JSON.stringify({ before, after: loaded() }) + "\\n");
+  `;
+  const child = Bun.spawn([process.execPath, "--no-env-file", "-e", probe], {
+    cwd: repository,
+    env: privateCliEnv({ root }),
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 10_000,
+  });
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+  const [version, result] = stdout.trim().split("\n");
+  expect(version).toStartWith("hack v");
+  expect(JSON.parse(result ?? "")).toEqual({
+    before: [],
+    after: [
+      "./src/mcp/serve.ts",
+      "./src/mcp/bundle.ts",
+      "qrcode",
+      "qrcode-terminal",
+    ],
+  });
+}, 15_000);
 
 test.skipIf(!calibrated)(
   "hack --version stays inside its startup CPU budget",

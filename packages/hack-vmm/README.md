@@ -68,6 +68,10 @@ After each service starts, its TCP forwards are enabled and its optional
 startup before dependents start. Services without a probe require only startup.
 Readiness waiting keeps the agent control session alive across its idle deadline.
 
+The `bench-stack` HTTP proxy accepts connections on a nonblocking listener.
+Each accepted TCP connection uses blocking I/O with a five-second timeout so
+the client can send its first request after the guest bridge connects.
+
 Tests never spawn a real VM or hypervisor process:
 
 ```bash

@@ -57,7 +57,19 @@ export function admitNativeHttpProbe(
   ) {
     return;
   }
-  const probe = spec.healthcheck["x-hack-http"];
+  const field = invalidNativeHttpProbeField(spec.healthcheck["x-hack-http"]);
+  if (field !== undefined) {
+    throw new HackCliError({
+      code: "E_CONFIG_INVALID",
+      message: `Native HTTP probe refused for ${SERVICE.test(service) ? `service ${service}` : "a service"} field healthcheck.x-hack-http${field ? `.${field}` : ""}: invalid configuration; values omitted.`,
+    });
+  }
+}
+
+/** Shared with read-only import previews. An empty field means invalid shape. */
+export function invalidNativeHttpProbeField(
+  probe: unknown
+): string | undefined {
   let field: string | undefined;
   if (isRecord(probe)) {
     const checks: Readonly<Record<string, boolean>> = {
@@ -87,10 +99,5 @@ export function admitNativeHttpProbe(
   } else {
     field = "";
   }
-  if (field !== undefined) {
-    throw new HackCliError({
-      code: "E_CONFIG_INVALID",
-      message: `Native HTTP probe refused for ${SERVICE.test(service) ? `service ${service}` : "a service"} field healthcheck.x-hack-http${field ? `.${field}` : ""}: invalid configuration; values omitted.`,
-    });
-  }
+  return field;
 }

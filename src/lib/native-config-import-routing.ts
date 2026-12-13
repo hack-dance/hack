@@ -1,3 +1,4 @@
+import { invalidNativeHttpProbeField } from "../backends/native-http-probe-admission.ts";
 import { DEFAULT_INGRESS_NETWORK } from "../constants.ts";
 import { isRecord } from "./guards.ts";
 import { importPointer } from "./native-config-import-parser.ts";
@@ -105,6 +106,86 @@ function network(source: unknown): boolean {
     (!Object.hasOwn(source, "default") ||
       local === null ||
       (isRecord(local) && Object.keys(local).length === 0))
+  );
+}
+
+/**
+ * Recognize the single routed checkout written by init --compose. Reuse the
+ * retained route parser for host, alias, TLS and attachment checks, but never
+ * issue a retained resource binding. The caller still reviews the original
+ * healthcheck and must refuse the isolated bridge extension independently.
+ */
+export function previewCheckoutRouting(opts: {
+  readonly config: Record<string, unknown>;
+  readonly compose: Record<string, unknown>;
+}) {
+  const { config, compose } = opts;
+  if (
+    typeof config.name !== "string" ||
+    compose.name !== config.name ||
+    !isRecord(compose.networks) ||
+    Object.keys(compose.networks).length !== 1 ||
+    !isRecord(compose.services) ||
+    Object.keys(compose.services).length !== 1
+  ) {
+    return;
+  }
+  const name = Object.keys(compose.services)[0];
+  const service = name && compose.services[name];
+  const ingress = compose.networks[DEFAULT_INGRESS_NETWORK];
+  if (
+    !(name && isRecord(service)) ||
+    service.working_dir !== "/app" ||
+    !Array.isArray(service.volumes) ||
+    service.volumes.length !== 1 ||
+    service.volumes[0] !== "..:/app" ||
+    !isRecord(ingress) ||
+    ingress.external !== true ||
+    !exact(ingress, ["external", "x-hack-isolated"]) ||
+    (Object.hasOwn(ingress, "x-hack-isolated") &&
+      ingress["x-hack-isolated"] !== true)
+  ) {
+    return;
+  }
+  const { healthcheck, ...routed } = service;
+  if (healthcheck !== undefined && !checkoutHttpProbe(healthcheck)) {
+    return;
+  }
+  const routing = mapLegacyComposeRouting({
+    config,
+    compose: {
+      services: { [name]: routed },
+      networks: { [DEFAULT_INGRESS_NETWORK]: { external: true } },
+    },
+  });
+  if (
+    !routing ||
+    routing.candidate.dev_host !== config.dev_host ||
+    (routing.intent.aliasHost !== null &&
+      numericLastLabel(routing.intent.aliasHost))
+  ) {
+    return;
+  }
+  return {
+    name,
+    candidate: routing.candidate,
+    pointers: routing.pointers,
+    httpProbe: healthcheck !== undefined,
+    isolated: ingress["x-hack-isolated"] === true,
+  };
+}
+
+// Only attribute the entire subtree to the HTTP contract when it has no
+// unrelated options. Edited health checks keep their own refusal rows.
+function checkoutHttpProbe(healthcheck: unknown): boolean {
+  if (!(isRecord(healthcheck) && exact(healthcheck, ["x-hack-http"]))) {
+    return false;
+  }
+  const probe = healthcheck["x-hack-http"];
+  return (
+    isRecord(probe) &&
+    !Object.hasOwn(probe, "start_interval_ms") &&
+    invalidNativeHttpProbeField(probe) === undefined
   );
 }
 

@@ -63,7 +63,7 @@ test.skipIf(process.platform !== "linux")(
     };
 
     const expected = new Set(plan(["--shard=1/1", "--layout=full"], fixed));
-    const actual = [...expected];
+    const actual: string[] = [];
     for (const shard of [5, 6, 7, 8]) {
       const args = [`--shard=${shard}/8`, "--layout=pooled"];
       const normal = plan(args);
@@ -71,6 +71,7 @@ test.skipIf(process.platform !== "linux")(
         expected.add(file);
       }
       actual.push(...plan([...args, "--route-symlink-temp=true"]));
+      actual.push(...plan([`--shard=${shard - 4}/4`, "--layout=full"], fixed));
     }
     expect(actual).toContain("tests/ci-symlink-temp.test.ts");
     expect(actual.sort()).toEqual([...expected].sort());
@@ -108,8 +109,13 @@ test("the Linux variant runs the fixed list behind a real temp symlink and clean
   const step = steps?.find(
     (entry) => entry.name === "Tests (symlinked TMPDIR)"
   );
-  expect(step?.if).toBe("matrix.shard == 8 && runner.os == 'Linux'");
-  expect(step?.env).toBeUndefined();
+  expect(step?.if).toBe(
+    "runner.os == 'Linux' && matrix.shard > 4 && contains(fromJSON(needs.changes.outputs.test_shards), 8)"
+  );
+  expect(step?.env).toEqual({
+    SCHEDULED_SHARDS: "${{ needs.changes.outputs.test_shards }}",
+    SHARD_ID: "${{ matrix.shard }}",
+  });
   if (!step?.run) {
     throw new Error("Missing symlink temp variant");
   }
@@ -131,13 +137,16 @@ process.exit(Number(process.env.STUB_EXIT));
 `
     );
     await chmod(join(bin, "bun"), 0o700);
-    for (const exit of [0, 7]) {
-      const result = Bun.spawnSync(["bash", "-e", "-u", "-c", step.run], {
+    const script = step.run;
+    function run(scheduled: number[], id: number, exit = 0) {
+      return Bun.spawnSync(["bash", "-e", "-u", "-c", script], {
         cwd: repository,
         env: {
           ...isolatedShardEnv(),
           PATH: `${bin}:${process.env.PATH}`,
           RUNNER_TEMP: runner,
+          SCHEDULED_SHARDS: JSON.stringify(scheduled),
+          SHARD_ID: String(id),
           STUB_EXIT: String(exit),
           TMPDIR: runner,
         },
@@ -145,13 +154,39 @@ process.exit(Number(process.env.STUB_EXIT));
         stderr: "pipe",
         timeout: 5000,
       });
-      expect(result.exitCode, result.stderr.toString()).toBe(exit);
-      expect(JSON.parse(result.stdout.toString())).toEqual({
-        args: ["scripts/test-shard.ts", "run", "--shard=1/1", "--layout=full"],
-        selection: (
-          await Bun.file(resolve(repository, listPath)).text()
-        ).trimEnd(),
-      });
+    }
+    const selection = (
+      await Bun.file(resolve(repository, listPath)).text()
+    ).trimEnd();
+    for (const scheduled of [
+      [1, 2, 3, 4, 5, 6, 7, 8],
+      [5, 6, 7, 8],
+      [8, 6],
+      [8],
+    ]) {
+      const linux = scheduled.filter((id) => id > 4).sort((a, b) => a - b);
+      for (const [index, id] of linux.entries()) {
+        const result = run(scheduled, id);
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+        expect(JSON.parse(result.stdout.toString())).toEqual({
+          args: [
+            "scripts/test-shard.ts",
+            "run",
+            `--shard=${index + 1}/${linux.length}`,
+            "--layout=full",
+            `--durations-out=${runner}/test-shard-symlink-durations.json`,
+          ],
+          selection,
+        });
+      }
+    }
+    expect(run([5, 6, 7, 8], 6, 7).exitCode).toBe(7);
+    for (const scheduled of [[5, 6], [6, 6, 8], [8]]) {
+      const rejected = run(scheduled, 6);
+      expect(rejected.exitCode).not.toBe(0);
+      expect(rejected.stderr.toString()).toContain(
+        "invalid Linux shard assignment"
+      );
       expect(await readdir(runner)).toEqual([]);
     }
   } finally {

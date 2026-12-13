@@ -281,8 +281,24 @@ fn prepare_packages(
     })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SKIP_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only thread-local bypass for pinned Alpine APK verification when driving `start_pool`
+/// in unit tests without downloaded network-tools archives.
+#[cfg(test)]
+pub(super) fn set_test_skip_verify(enabled: bool) {
+    TEST_SKIP_VERIFY.with(|flag| flag.set(enabled));
+}
+
 /// Refuse missing or invalid setup before VM creation/start; guest provisioning rechecks bytes.
 pub(super) fn verify(candidate: &Candidate) -> Result<(), CandidateError> {
+    #[cfg(test)]
+    if TEST_SKIP_VERIFY.with(std::cell::Cell::get) {
+        return Ok(());
+    }
     let dir = candidate.state_root.join("providers/network-tools");
     for (name, hash) in PACKAGES {
         verify_archive_cached(&dir.join(name), hash)

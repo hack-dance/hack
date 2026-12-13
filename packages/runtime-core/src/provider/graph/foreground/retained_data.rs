@@ -328,11 +328,11 @@ pub(super) fn remove_recovered(
     run: &str,
     guard: transport::DeadOwner,
 ) -> Result<Value, CandidateError> {
-    remove_guarded(candidate, run, Guard::Recovered(guard))
+    remove_guarded(candidate, run, Guard::Recovered(Box::new(guard)))
 }
 enum Guard {
     Retired(transport::Retired),
-    Recovered(transport::DeadOwner),
+    Recovered(Box<transport::DeadOwner>),
 }
 impl Guard {
     fn verify(&self) -> Result<(), CandidateError> {

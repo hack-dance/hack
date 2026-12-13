@@ -53,11 +53,11 @@ test("the benchmark fixture runs the same health checks on both lanes", async ()
 test("the version 1 fixture is reported as not like for like", async () => {
   const compose = await fixtureCompose("legacy/docker-compose.v1.yml");
   // api's command check runs on Compose only, and db and cache leave the start
-  // settings to the backend: native fills in 250ms and 60s, Compose none.
+  // settings to the backend: native fills in 50ms and 60s, Compose none.
   expect(unevenHealthChecks(compose)).toEqual(["api", "cache", "db"]);
   expect(laneHealthChecks({ compose, lane: "native" }).db).toMatchObject({
     kind: "engine-command",
-    startInterval: "250ms",
+    startInterval: "50ms",
     startPeriod: "60s",
   });
   expect(laneHealthChecks({ compose, lane: "compose" }).db).toMatchObject({

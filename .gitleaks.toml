@@ -64,3 +64,10 @@ condition = "AND"
 paths = ['''^packages/runtime-core/tests/fixtures/native-bare-env-engine\.json$''']
 regexTarget = "line"
 regexes = ['''^\s*"GPG_KEY=7169605F62C751356D054A26A821E680E5FA6305",?\s*$''']
+
+[[rules.allowlists]]
+description = "VMM initramfs ownership test uses a fixed synthetic test token, not a credential"
+condition = "AND"
+paths = ['''^packages/hack-vmm/tests/end_to_end_agent_v2\.rs$''']
+regexTarget = "line"
+regexes = ['''^\s*let expected_token = "initramfs-owner-secret-b25";\s*$''']

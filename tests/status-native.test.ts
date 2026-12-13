@@ -12,6 +12,7 @@ import {
 } from "../src/lib/autostart-view.ts";
 import { ProjectInputSelectionError } from "../src/lib/project-input-selection.ts";
 import { getDefaultAutostartGlobal } from "../src/lib/projects-registry.ts";
+import { runFixtureGit } from "./helpers/fixture-git.ts";
 
 const { runNativeStatus } = __testOnlyProjectsCommand;
 const roots: string[] = [];
@@ -272,4 +273,371 @@ test("hack status under native selection dispatches a native-authored project li
       ps: async () => observed,
     })
   ).rejects.toBeInstanceOf(ProjectInputSelectionError);
+});
+
+test("HACK-3249: hack status --branch on native targets the requested branch instance", async () => {
+  const { root, nativeHome } = await projectFixture();
+  const native = { binary: "/opt/candidate/hack-native", home: nativeHome };
+  const scopes: Array<{ readonly branch: string | null }> = [];
+  const out = await captureStdout(async () => {
+    const code = await runNativeStatus({
+      serviceReady: async () => false,
+      readRegistry: async () => ({ version: 1, projects: [] }),
+      cwd: root,
+      native,
+      projectOpt: undefined,
+      branchOpt: "feature/demo",
+      json: true,
+      authored: async () => null,
+      ps: async (opts) => {
+        scopes.push({ branch: opts.scope.branch });
+        return observed;
+      },
+    });
+    expect(code).toBe(0);
+  });
+  expect(scopes).toEqual([{ branch: "feature-demo" }]);
+  const parsed = JSON.parse(out) as { ok: boolean; data: { engine: string } };
+  expect(parsed.ok).toBe(true);
+  expect(parsed.data.engine).toBe("native");
+});
+
+test("HACK-3242: hack status on native lists base and branch instances in a detached linked worktree", async () => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "hack-status-native-detached-"))
+  );
+  roots.push(root);
+  const primary = join(root, "primary");
+  const detached = join(root, "detached");
+  const nativeHome = join(root, "native-home");
+  await mkdir(join(primary, ".hack"), { recursive: true, mode: 0o700 });
+  await mkdir(nativeHome, { recursive: true, mode: 0o700 });
+  await Bun.write(
+    join(primary, ".hack", "docker-compose.yml"),
+    "services:\n  web:\n    image: example/web:1\n"
+  );
+  await Bun.write(
+    join(primary, ".hack", "hack.config.json"),
+    JSON.stringify({ name: "native-demo", worktree: { auto_branch: true } })
+  );
+  await Bun.write(
+    join(primary, ".hack", "hack.branches.json"),
+    JSON.stringify({
+      version: 1,
+      branches: [
+        {
+          name: "feat-1",
+          slug: "feat-1",
+          created_at: "2026-01-01T00:00:00Z",
+          last_used_at: "2026-01-01T00:00:00Z",
+        },
+      ],
+    })
+  );
+  const runGit = async (args: readonly string[], cwd: string) => {
+    const result = await runFixtureGit({ args, cwd });
+    expect(result.exitCode).toBe(0);
+  };
+  await runGit(["init", "-b", "main"], primary);
+  await runGit(["add", "."], primary);
+  await runGit(
+    [
+      "-c",
+      "user.name=Hack Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "init",
+    ],
+    primary
+  );
+  await runGit(["worktree", "add", "--detach", detached, "HEAD"], primary);
+
+  const resolvedDetached = await realpath(detached);
+  const resolvedPrimary = await realpath(primary);
+  const detachedNativeRuns = join(
+    resolvedDetached,
+    ".hack",
+    ".internal",
+    "native-runs"
+  );
+  await mkdir(detachedNativeRuns, { recursive: true, mode: 0o700 });
+  await Bun.write(
+    join(detachedNativeRuns, `${"b".repeat(64)}.json`),
+    JSON.stringify({ version: 1, scope: { branch: "feat-live" } })
+  );
+
+  const native = { binary: "/opt/candidate/hack-native", home: nativeHome };
+  const observedScopes: Array<{
+    readonly branch: string | null;
+    readonly projectRoot: string;
+  }> = [];
+  const out = await captureStdout(async () => {
+    const code = await runNativeStatus({
+      serviceReady: async () => false,
+      readRegistry: async () => ({
+        version: 1,
+        projects: [
+          {
+            id: "native-demo-id",
+            name: "native-demo",
+            repoRoot: resolvedPrimary,
+            projectDir: join(resolvedPrimary, ".hack"),
+            projectDirName: ".hack",
+            createdAt: "2026-01-01T00:00:00Z",
+            worktrees: [
+              {
+                path: resolvedDetached,
+                branch: null,
+                lastSeenAt: "2026-01-01T00:00:00Z",
+              },
+            ],
+          },
+        ],
+      }),
+      cwd: resolvedDetached,
+      native,
+      projectOpt: undefined,
+      json: true,
+      authored: async () => null,
+      ps: async (opts) => {
+        observedScopes.push({
+          branch: opts.scope.branch,
+          projectRoot: opts.scope.projectRoot,
+        });
+        return observed;
+      },
+    });
+    expect(code).toBe(0);
+  });
+  // `feat-1` comes only from branches.json with no runtime record in any known
+  // checkout, so it must NOT be observed against the detached checkout.
+  expect(observedScopes).toEqual([
+    { branch: null, projectRoot: resolvedPrimary },
+    { branch: "feat-live", projectRoot: resolvedDetached },
+  ]);
+  const parsed = JSON.parse(out) as {
+    ok: boolean;
+    data: {
+      detachedWorktree: boolean;
+      mappedBranch: string | null;
+      mappedToCheckout: boolean;
+      engine: string;
+      instances: readonly {
+        readonly branch: string | null;
+        readonly currentCheckout: boolean;
+        readonly checkoutRoot: string | null;
+        readonly observation: unknown;
+        readonly observationStatus: string;
+      }[];
+    };
+  };
+  expect(parsed.ok).toBe(true);
+  expect(parsed.data.detachedWorktree).toBe(true);
+  expect(parsed.data.mappedToCheckout).toBe(true);
+  expect(parsed.data.mappedBranch).toBe("feat-live");
+  expect(parsed.data.engine).toBe("native");
+  expect(
+    parsed.data.instances.map((entry) => ({
+      branch: entry.branch,
+      currentCheckout: entry.currentCheckout,
+      checkoutRoot: entry.checkoutRoot,
+      observationStatus: entry.observationStatus,
+      hasObservation: entry.observation !== null,
+    }))
+  ).toEqual([
+    {
+      branch: null,
+      currentCheckout: false,
+      checkoutRoot: resolvedPrimary,
+      observationStatus: "observed",
+      hasObservation: true,
+    },
+    {
+      branch: "feat-1",
+      currentCheckout: false,
+      checkoutRoot: null,
+      observationStatus: "checkout_unknown",
+      hasObservation: false,
+    },
+    {
+      branch: "feat-live",
+      currentCheckout: true,
+      checkoutRoot: resolvedDetached,
+      observationStatus: "observed",
+      hasObservation: true,
+    },
+  ]);
+});
+
+test("detached linked worktree native status preserves separate instances owned by different checkouts for the same branch slug", async () => {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "hack-status-native-shared-"))
+  );
+  roots.push(root);
+  const primary = join(root, "primary");
+  const detached = join(root, "detached");
+  const nativeHome = join(root, "native-home");
+  await mkdir(join(primary, ".hack"), { recursive: true, mode: 0o700 });
+  await mkdir(nativeHome, { recursive: true, mode: 0o700 });
+  await Bun.write(
+    join(primary, ".hack", "hack.config.json"),
+    JSON.stringify({
+      name: "native-shared",
+      dev_host: "native-shared.hack",
+      worktree: { auto_branch: true },
+    })
+  );
+  await Bun.write(
+    join(primary, ".hack", "docker-compose.yml"),
+    "services:\n  api:\n    image: alpine:3.20\n"
+  );
+
+  const runGit = async (args: readonly string[], cwd: string) => {
+    const result = await runFixtureGit({ args, cwd });
+    expect(result.exitCode).toBe(0);
+  };
+  await runGit(["init", "-b", "main"], primary);
+  await runGit(["add", "."], primary);
+  await runGit(
+    [
+      "-c",
+      "user.name=Hack Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "init",
+    ],
+    primary
+  );
+  await runGit(["worktree", "add", "--detach", detached, "HEAD"], primary);
+
+  const resolvedPrimary = await realpath(primary);
+  const resolvedDetached = await realpath(detached);
+  const primaryRuns = join(
+    resolvedPrimary,
+    ".hack",
+    ".internal",
+    "native-runs"
+  );
+  const detachedRuns = join(
+    resolvedDetached,
+    ".hack",
+    ".internal",
+    "native-runs"
+  );
+  await mkdir(primaryRuns, { recursive: true, mode: 0o700 });
+  await mkdir(detachedRuns, { recursive: true, mode: 0o700 });
+  // Both checkouts own a base (branch: null) instance AND a `feat-shared` instance.
+  await Bun.write(
+    join(primaryRuns, `${"1".repeat(64)}.json`),
+    JSON.stringify({ version: 1, scope: { branch: null } })
+  );
+  await Bun.write(
+    join(primaryRuns, `${"2".repeat(64)}.json`),
+    JSON.stringify({ version: 1, scope: { branch: "feat-shared" } })
+  );
+  await Bun.write(
+    join(detachedRuns, `${"3".repeat(64)}.json`),
+    JSON.stringify({ version: 1, scope: { branch: null } })
+  );
+  await Bun.write(
+    join(detachedRuns, `${"4".repeat(64)}.json`),
+    JSON.stringify({ version: 1, scope: { branch: "feat-shared" } })
+  );
+
+  const observedScopes: Array<{
+    readonly branch: string | null;
+    readonly projectRoot: string;
+  }> = [];
+  const out = await captureStdout(async () => {
+    const code = await runNativeStatus({
+      serviceReady: async () => false,
+      readRegistry: async () => ({
+        version: 1,
+        projects: [
+          {
+            id: "native-shared-id",
+            name: "native-shared",
+            repoRoot: resolvedPrimary,
+            projectDir: join(resolvedPrimary, ".hack"),
+            projectDirName: ".hack",
+            createdAt: "2026-01-01T00:00:00Z",
+            worktrees: [
+              {
+                path: resolvedDetached,
+                branch: null,
+                lastSeenAt: "2026-01-01T00:00:00Z",
+              },
+            ],
+          },
+        ],
+      }),
+      cwd: resolvedDetached,
+      native: { binary: "/opt/candidate/hack-native", home: nativeHome },
+      projectOpt: undefined,
+      json: true,
+      authored: async () => null,
+      ps: async (opts) => {
+        observedScopes.push({
+          branch: opts.scope.branch,
+          projectRoot: opts.scope.projectRoot,
+        });
+        return observed;
+      },
+    });
+    expect(code).toBe(0);
+  });
+
+  // Both checkouts' base and feat-shared instances must be observed and listed.
+  expect(observedScopes).toEqual([
+    { branch: null, projectRoot: resolvedDetached },
+    { branch: null, projectRoot: resolvedPrimary },
+    { branch: "feat-shared", projectRoot: resolvedDetached },
+    { branch: "feat-shared", projectRoot: resolvedPrimary },
+  ]);
+  const parsed = JSON.parse(out) as {
+    ok: boolean;
+    data: {
+      mappedToCheckout: boolean;
+      mappedBranch: string | null;
+      instances: readonly {
+        readonly branch: string | null;
+        readonly currentCheckout: boolean;
+        readonly checkoutRoot: string | null;
+        readonly observationStatus: string;
+      }[];
+    };
+  };
+  expect(parsed.ok).toBe(true);
+  expect(parsed.data.mappedToCheckout).toBe(true);
+  expect(parsed.data.mappedBranch).toBeNull();
+  expect(parsed.data.instances).toEqual([
+    expect.objectContaining({
+      branch: null,
+      currentCheckout: true,
+      checkoutRoot: resolvedDetached,
+      observationStatus: "observed",
+    }),
+    expect.objectContaining({
+      branch: null,
+      currentCheckout: false,
+      checkoutRoot: resolvedPrimary,
+      observationStatus: "observed",
+    }),
+    expect.objectContaining({
+      branch: "feat-shared",
+      currentCheckout: true,
+      checkoutRoot: resolvedDetached,
+      observationStatus: "observed",
+    }),
+    expect.objectContaining({
+      branch: "feat-shared",
+      currentCheckout: false,
+      checkoutRoot: resolvedPrimary,
+      observationStatus: "observed",
+    }),
+  ]);
 });

@@ -1,5 +1,8 @@
 import { DAEMON_CLI_VERSION, probeDaemonApi } from "../daemon/client.ts";
-import type { DaemonPaths } from "../daemon/paths.ts";
+import {
+  type DaemonPaths,
+  resolveActiveDaemonSocketPath,
+} from "../daemon/paths.ts";
 import {
   buildDaemonCommandData,
   createDaemonCommandTrace,
@@ -72,7 +75,7 @@ async function observeDaemon(opts: {
     return { running: status.running, pid: status.pid, version: null };
   }
   const probe = await probeDaemonApi({
-    socketPath: opts.paths.socketPath,
+    socketPath: resolveActiveDaemonSocketPath({ paths: opts.paths }),
     timeoutMs: 1000,
   });
   return {

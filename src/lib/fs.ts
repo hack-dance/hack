@@ -456,6 +456,15 @@ export async function writeTextFileAtomicIfChanged(
      * rename, never written through.
      */
     readonly noFollowTarget?: boolean;
+    /**
+     * Where to stage the replacement file before rename. Defaults to
+     * `"ignored"` (self-ignoring `.hack-staging/`) when `tightenExisting` is
+     * true and `"sibling"` otherwise. Callers writing into an already-ignored
+     * runtime directory (such as `.hack/.internal/` or `.hack/.branch/`) can
+     * set `"sibling"` to keep `tightenExisting` without creating a nested
+     * staging subdirectory.
+     */
+    readonly staging?: "ignored" | "sibling";
   } = {}
 ): Promise<{ readonly changed: boolean }> {
   await options.validatePath?.(absolutePath);
@@ -495,7 +504,10 @@ export async function writeTextFileAtomicIfChanged(
   const prepared = await stagingForAtomicWrite({
     target,
     path: absolutePath,
-    private: options.tightenExisting === true,
+    private:
+      options.staging !== undefined
+        ? options.staging === "ignored"
+        : options.tightenExisting === true,
   });
   const staging = prepared.path;
   const file = await openAtomicWriteStaging({

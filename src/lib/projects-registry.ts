@@ -1,8 +1,9 @@
 import { Buffer } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { type FileHandle, open, realpath } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, resolve, sep } from "node:path";
 import { GLOBAL_PROJECTS_REGISTRY_FILENAME } from "../constants.ts";
 import { assertAutostartFileAclsTrusted } from "./autostart-path-acl.ts";
 import { releasesAutostartClaim } from "./autostart-refusal.ts";
@@ -1646,6 +1647,363 @@ export async function findDeadProjectRegistrations(opts: {
   return opts.projects
     .filter((_, index) => checks[index])
     .map((project) => ({ project, reason: "missing repo root" as const }));
+}
+
+function normalizeTempRootPath(path: string): string {
+  const resolved = resolve(path);
+  return resolved.length > 1 && resolved.endsWith(sep)
+    ? resolved.slice(0, -1)
+    : resolved;
+}
+
+const UNSAFE_DYNAMIC_TEMP_ROOTS = new Set([
+  "/",
+  "/Users",
+  "/home",
+  "/var",
+  "/private",
+  "/private/var",
+  "/Volumes",
+  "/mnt",
+  "/opt",
+  "/usr",
+  "/etc",
+  "/System",
+  "/srv",
+  "/root",
+]);
+
+function resolveHomeRoots(): readonly string[] {
+  const homes: string[] = [];
+  try {
+    const rawHome = homedir();
+    if (rawHome.length > 0) {
+      const normalized = normalizeTempRootPath(rawHome);
+      homes.push(normalized);
+      try {
+        const real = normalizeTempRootPath(realpathSync(rawHome));
+        if (real !== normalized) {
+          homes.push(real);
+        }
+      } catch {
+        // Ignore if homedir cannot be realpath-resolved.
+      }
+    }
+  } catch {
+    // Ignore if OS homedir is unavailable.
+  }
+  return homes;
+}
+
+function isSafeDynamicTempRoot(
+  candidate: string,
+  homes: readonly string[]
+): boolean {
+  if (candidate === sep || UNSAFE_DYNAMIC_TEMP_ROOTS.has(candidate)) {
+    return false;
+  }
+  for (const home of homes) {
+    if (candidate === home || home.startsWith(`${candidate}${sep}`)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveTempRoots(extraRoots?: readonly string[]): readonly string[] {
+  const roots = new Set<string>([
+    "/tmp",
+    "/private/tmp",
+    "/var/tmp",
+    "/private/var/tmp",
+    "/var/folders",
+    "/private/var/folders",
+  ]);
+  const sysTmp = tmpdir();
+  if (sysTmp.length > 0) {
+    const homes = resolveHomeRoots();
+    const normalizedSysTmp = normalizeTempRootPath(sysTmp);
+    let normalizedRealSysTmp: string | null = null;
+    try {
+      normalizedRealSysTmp = normalizeTempRootPath(realpathSync(sysTmp));
+    } catch {
+      // Ignore if os.tmpdir() cannot be resolved.
+    }
+    const sysTmpSafe = isSafeDynamicTempRoot(normalizedSysTmp, homes);
+    const realTmpSafe =
+      normalizedRealSysTmp === null ||
+      isSafeDynamicTempRoot(normalizedRealSysTmp, homes);
+    if (sysTmpSafe && realTmpSafe) {
+      roots.add(normalizedSysTmp);
+      if (normalizedRealSysTmp !== null) {
+        roots.add(normalizedRealSysTmp);
+      }
+    }
+  }
+  for (const extra of extraRoots ?? []) {
+    if (extra.length > 0) {
+      const normalizedExtra = normalizeTempRootPath(extra);
+      if (normalizedExtra !== sep) {
+        roots.add(normalizedExtra);
+      }
+    }
+  }
+  return [...roots];
+}
+
+function resolveCanonicalPrefix(rawPath: string): string {
+  const normalized = normalizeTempRootPath(rawPath);
+  const missingSegments: string[] = [];
+  let cursor = normalized;
+  while (true) {
+    try {
+      const real = normalizeTempRootPath(realpathSync(cursor));
+      return missingSegments.length === 0
+        ? real
+        : normalizeTempRootPath(resolve(real, ...missingSegments));
+    } catch {
+      const parent = dirname(cursor);
+      if (parent === cursor) {
+        return normalized;
+      }
+      const segment = cursor.slice(
+        parent.endsWith(sep) ? parent.length : parent.length + 1
+      );
+      if (segment.length > 0) {
+        missingSegments.unshift(segment);
+      }
+      cursor = parent;
+    }
+  }
+}
+
+function collectNormalizedAndCanonical(rawPath: string): readonly string[] {
+  if (rawPath.length === 0) {
+    return [];
+  }
+  const normalized = normalizeTempRootPath(rawPath);
+  const canonical = resolveCanonicalPrefix(normalized);
+  return canonical === normalized ? [normalized] : [normalized, canonical];
+}
+
+function resolveHackHomeRoots(): readonly string[] {
+  try {
+    return collectNormalizedAndCanonical(resolveGlobalHackDir());
+  } catch {
+    return [];
+  }
+}
+
+function resolveCommonAncestor(a: string, b: string): string | null {
+  const aParts = normalizeTempRootPath(a).split(sep).filter(Boolean);
+  const bParts = normalizeTempRootPath(b).split(sep).filter(Boolean);
+  const shared: string[] = [];
+  const limit = Math.min(aParts.length, bParts.length);
+  for (let index = 0; index < limit; index++) {
+    if (aParts[index] !== bParts[index]) {
+      break;
+    }
+    const part = aParts[index];
+    if (part) {
+      shared.push(part);
+    }
+  }
+  if (shared.length === 0) {
+    return null;
+  }
+  return `${sep}${shared.join(sep)}`;
+}
+
+function isStrictTempSubdir(
+  candidate: string,
+  tempRoots: readonly string[]
+): boolean {
+  let insideTempRoot = false;
+  for (const root of tempRoots) {
+    if (candidate === root || root.startsWith(`${candidate}${sep}`)) {
+      return false;
+    }
+    if (candidate.startsWith(`${root}${sep}`)) {
+      insideTempRoot = true;
+    }
+  }
+  return insideTempRoot;
+}
+
+/**
+ * Resolves temp-rooted sandbox boundaries owned by the active `HOME` and
+ * `HACK_HOME` (for example an isolated test fixture root containing both
+ * `<root>/user-home` and `<root>/state`). Entries inside the active sandbox
+ * represent that sandbox's own checkouts rather than leaked external temp
+ * fixtures and are not auto-pruned.
+ */
+function resolveProtectedTempSandboxRoots(
+  tempRoots: readonly string[]
+): readonly string[] {
+  const homes = resolveHomeRoots();
+  const hackHomes = resolveHackHomeRoots();
+  const protectedRoots = new Set<string>();
+  const maybeAdd = (candidate: string): void => {
+    for (const variant of collectNormalizedAndCanonical(candidate)) {
+      if (isStrictTempSubdir(variant, tempRoots)) {
+        protectedRoots.add(variant);
+      }
+    }
+  };
+  for (const home of homes) {
+    maybeAdd(home);
+  }
+  for (const hackHome of hackHomes) {
+    maybeAdd(hackHome);
+  }
+  for (const home of homes) {
+    for (const hackHome of hackHomes) {
+      const ancestor = resolveCommonAncestor(home, hackHome);
+      if (ancestor !== null) {
+        maybeAdd(ancestor);
+      }
+    }
+  }
+  return [...protectedRoots];
+}
+
+function isPathInsideAnyRoot(
+  projectPath: string,
+  roots: readonly string[]
+): boolean {
+  if (roots.length === 0) {
+    return false;
+  }
+  for (const candidate of collectNormalizedAndCanonical(projectPath)) {
+    for (const root of roots) {
+      if (candidate === root || candidate.startsWith(`${root}${sep}`)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isAutoPrunableTempProjectPath(opts: {
+  readonly projectPath: string;
+  readonly tempRoots: readonly string[];
+  readonly protectedSandboxRoots: readonly string[];
+}): boolean {
+  const normalized = normalizeTempRootPath(opts.projectPath);
+  const inTempRoot = opts.tempRoots.some((root) =>
+    normalized.startsWith(`${root}${sep}`)
+  );
+  if (!inTempRoot) {
+    return false;
+  }
+  return !isPathInsideAnyRoot(normalized, opts.protectedSandboxRoots);
+}
+
+/**
+ * True when `projectPath` lies strictly inside an OS temporary root (`/tmp`,
+ * `/private/tmp`, `/var/tmp`, `/private/var/tmp`, macOS `/var/folders`, or
+ * `os.tmpdir()`). Used to drop vanished temp-fixture registrations without
+ * touching real checkouts under home or workspace directories (HACK-3245).
+ */
+export function isTempRootedProjectPath(
+  projectPath: string,
+  opts?: { readonly extraTempRoots?: readonly string[] }
+): boolean {
+  const normalized = normalizeTempRootPath(projectPath);
+  for (const root of resolveTempRoots(opts?.extraTempRoots)) {
+    if (normalized.startsWith(`${root}${sep}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Automatically drops registry entries rooted under an OS temp directory whose
+ * `repoRoot` is confirmed missing on disk (`ENOENT`/`ENOTDIR`). Checkouts
+ * outside temp roots — and checkouts inside an isolated temp sandbox that also
+ * owns the active `HOME` and `HACK_HOME` — are never removed here.
+ *
+ * Fast path: if no entry is an eligible temp-rooted project (or every such
+ * entry still exists), returns the observed registry without acquiring the
+ * lock or writing. Best effort on mutation failure (for example a read-only
+ * registry or lock contention): returns the observed registry so listing and
+ * daemon startup still succeed.
+ */
+export async function pruneMissingTempRootProjects(opts?: {
+  readonly signal?: AbortSignal;
+  readonly extraTempRoots?: readonly string[];
+}): Promise<{
+  readonly registry: ProjectsRegistry;
+  readonly removed: readonly RegisteredProject[];
+}> {
+  const observed = await readProjectsRegistry();
+  const tempRoots = resolveTempRoots(opts?.extraTempRoots);
+  const protectedSandboxRoots = resolveProtectedTempSandboxRoots(tempRoots);
+  const tempProjects = observed.projects.filter((project) =>
+    isAutoPrunableTempProjectPath({
+      projectPath: project.repoRoot,
+      tempRoots,
+      protectedSandboxRoots,
+    })
+  );
+  if (tempProjects.length === 0) {
+    return { registry: observed, removed: [] };
+  }
+  const deadObserved = await findDeadProjectRegistrations({
+    projects: tempProjects,
+  });
+  if (deadObserved.length === 0) {
+    return { registry: observed, removed: [] };
+  }
+
+  try {
+    return await withRegistryLock(
+      async () => {
+        const current = await readProjectsRegistryForMutation();
+        const missingFlags = await Promise.all(
+          current.projects.map(async (project) =>
+            isAutoPrunableTempProjectPath({
+              projectPath: project.repoRoot,
+              tempRoots,
+              protectedSandboxRoots,
+            })
+              ? await pathIsMissing(project.repoRoot)
+              : false
+          )
+        );
+        const removed: RegisteredProject[] = [];
+        const kept: RegisteredProject[] = [];
+        for (let index = 0; index < current.projects.length; index++) {
+          const project = current.projects[index];
+          if (!project) {
+            continue;
+          }
+          if (missingFlags[index]) {
+            removed.push(project);
+          } else {
+            kept.push(project);
+          }
+        }
+        if (removed.length === 0) {
+          return { registry: current, removed: [] };
+        }
+        const nextRegistry: ProjectsRegistry = {
+          ...current,
+          projects: kept,
+        };
+        await writeRegistryAtomic(
+          getRegistryPath(),
+          nextRegistry,
+          opts?.signal
+        );
+        return { registry: nextRegistry, removed };
+      },
+      { waitForLock: false, signal: opts?.signal }
+    );
+  } catch {
+    return { registry: observed, removed: [] };
+  }
 }
 
 function parseRegistry(value: unknown): ProjectsRegistry | null {

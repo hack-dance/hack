@@ -54,12 +54,20 @@ pub(super) fn resolve(
     resolve_identity(container, network, port, &EndpointIdentity::from(scope))
 }
 
-fn resolve_identity(
-    container: &Value,
-    network: &Value,
+struct ValidatedAttachment<'a> {
+    container_id: &'a str,
+    network_id: &'a str,
+    endpoint_id: &'a str,
+    address: Ipv4Addr,
+    started: &'a str,
+}
+
+fn validate_attachment_identity<'a>(
+    container: &'a Value,
+    attachment: &'a Value,
+    network: &'a Value,
     port: u16,
-    identity: &EndpointIdentity<'_>,
-) -> Result<GuestEndpoint, CandidateError> {
+) -> Result<ValidatedAttachment<'a>, CandidateError> {
     let invalid = || {
         error(
             "graph_endpoint_identity",
@@ -74,14 +82,9 @@ fn resolve_identity(
         .as_str()
         .filter(|id| hex(id, 64))
         .ok_or_else(invalid)?;
-    let name = network["Name"].as_str().ok_or_else(invalid)?;
-    let attachments = container["NetworkSettings"]["Networks"]
-        .as_object()
-        .ok_or_else(invalid)?;
-    if attachments.len() != 1 || port == 0 {
+    if port == 0 {
         return Err(invalid());
     }
-    let attachment = attachments.get(name).ok_or_else(invalid)?;
     let address = attachment["IPAddress"]
         .as_str()
         .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
@@ -112,6 +115,26 @@ fn resolve_identity(
     if container["State"]["Running"] != true {
         return Err(invalid());
     }
+    Ok(ValidatedAttachment {
+        container_id,
+        network_id,
+        endpoint_id,
+        address,
+        started,
+    })
+}
+
+fn build_guest_endpoint(
+    validated: &ValidatedAttachment<'_>,
+    port: u16,
+    identity: &EndpointIdentity<'_>,
+) -> Result<GuestEndpoint, CandidateError> {
+    let invalid = || {
+        error(
+            "graph_endpoint_identity",
+            "Guest endpoint attachments differ from the verified owned network.",
+        )
+    };
     let generation = format!(
         "{:x}",
         crate::Hex(Sha256::digest(
@@ -122,25 +145,71 @@ fn resolve_identity(
                 identity.review,
                 identity.boot,
                 identity.service,
-                container_id,
-                network_id,
-                endpoint_id,
-                address,
+                validated.container_id,
+                validated.network_id,
+                validated.endpoint_id,
+                validated.address,
                 port,
-                started
+                validated.started
             ]))
             .map_err(|_| invalid())?
         ))
     );
     Ok(GuestEndpoint {
         generation,
-        container_id: container_id.into(),
-        network_id: network_id.into(),
-        address,
+        container_id: validated.container_id.into(),
+        network_id: validated.network_id.into(),
+        address: validated.address,
         port,
         scope: "guest-only",
         reachability: "not-probed; container health does not prove interface reachability",
     })
+}
+
+#[cfg(test)]
+fn resolve_identity(
+    container: &Value,
+    network: &Value,
+    port: u16,
+    identity: &EndpointIdentity<'_>,
+) -> Result<GuestEndpoint, CandidateError> {
+    let invalid = || {
+        error(
+            "graph_endpoint_identity",
+            "Guest endpoint attachments differ from the verified owned network.",
+        )
+    };
+    let name = network["Name"].as_str().ok_or_else(invalid)?;
+    let attachments = container["NetworkSettings"]["Networks"]
+        .as_object()
+        .ok_or_else(invalid)?;
+    if attachments.len() != 1 {
+        return Err(invalid());
+    }
+    let attachment = attachments.get(name).ok_or_else(invalid)?;
+    let validated = validate_attachment_identity(container, attachment, network, port)?;
+    build_guest_endpoint(&validated, port, identity)
+}
+
+/// Validate the complete recorded attachment set for a service without computing
+/// a `GuestEndpoint` generation. Shares all fail-closed checks with `resolve_attached`.
+pub(super) fn verify_attached(
+    container: &Value,
+    networks: &BTreeMap<String, Option<Value>>,
+    port: u16,
+    receipt: &Receipt,
+    service: &str,
+) -> Result<(), CandidateError> {
+    let _ = check_owned_attached(
+        container,
+        networks,
+        port,
+        &receipt.resources,
+        service,
+        None,
+        |resource| expected_labels(receipt, resource),
+    )?;
+    Ok(())
 }
 
 /// Resolve a publishable primary endpoint only after checking the complete
@@ -171,6 +240,32 @@ pub(super) fn resolve_owned_attached(
     identity: &EndpointIdentity<'_>,
     expected: impl Fn(&Resource) -> Value,
 ) -> Result<GuestEndpoint, CandidateError> {
+    check_owned_attached(
+        container,
+        networks,
+        port,
+        resources,
+        identity.service,
+        Some(identity),
+        expected,
+    )?
+    .ok_or_else(|| {
+        error(
+            "graph_endpoint_identity",
+            "Declared graph network attachments are missing, foreign or inconsistent.",
+        )
+    })
+}
+
+fn check_owned_attached(
+    container: &Value,
+    networks: &BTreeMap<String, Option<Value>>,
+    port: u16,
+    resources: &BTreeMap<String, Resource>,
+    service: &str,
+    identity: Option<&EndpointIdentity<'_>>,
+    expected: impl Fn(&Resource) -> Value,
+) -> Result<Option<GuestEndpoint>, CandidateError> {
     let invalid = || {
         error(
             "graph_endpoint_identity",
@@ -178,7 +273,7 @@ pub(super) fn resolve_owned_attached(
         )
     };
     let resource = resources
-        .get(&format!("container:{}", identity.service))
+        .get(&format!("container:{service}"))
         .ok_or_else(invalid)?;
     let container_id = resource
         .id
@@ -186,7 +281,7 @@ pub(super) fn resolve_owned_attached(
         .filter(|id| hex(id, 64))
         .ok_or_else(invalid)?;
     if resource.kind != Kind::Container
-        || resource.key != identity.service
+        || resource.key != service
         || Some(container_id) != container["Id"].as_str()
     {
         return Err(invalid());
@@ -227,11 +322,14 @@ pub(super) fn resolve_owned_attached(
         return Err(invalid());
     }
     let mut identities = BTreeMap::new();
+    let mut seen_logical = std::collections::BTreeSet::new();
     let mut actual_names = std::collections::BTreeSet::new();
     let mut actual_ids = std::collections::BTreeSet::new();
     let mut primary = None;
-    let mut view = container.clone();
     for (index, logical) in declared.iter().enumerate() {
+        if !seen_logical.insert(logical.as_str()) {
+            return Err(invalid());
+        }
         let key = format!("network:{logical}");
         let owned = resources.get(&key).ok_or_else(invalid)?;
         let network = networks
@@ -256,27 +354,26 @@ pub(super) fn resolve_owned_attached(
             return Err(invalid());
         }
         let attachment = attachments.get(&owned.name).ok_or_else(invalid)?;
-        view["NetworkSettings"]["Networks"] = json!({owned.name.clone():attachment});
-        let endpoint = resolve_identity(&view, network, port, identity)?;
-        let member = &network["Containers"][&endpoint.container_id];
-        if identities
-            .insert(
+        let validated = validate_attachment_identity(container, attachment, network, port)?;
+        if let Some(identity) = identity {
+            let member = &network["Containers"][validated.container_id];
+            identities.insert(
                 logical.clone(),
                 json!([
                     owned.name,
                     id,
                     attachment["EndpointID"],
-                    endpoint.address,
+                    validated.address,
                     member["IPv4Address"]
                 ]),
-            )
-            .is_some()
-        {
-            return Err(invalid());
+            );
+            if index == 0 {
+                primary = Some(build_guest_endpoint(&validated, port, identity)?);
+            }
         }
-        if index == 0 {
-            primary = Some(endpoint);
-        }
+    }
+    if identity.is_none() {
+        return Ok(None);
     }
     let mut endpoint = primary.ok_or_else(invalid)?;
     if identities.len() > 1 {
@@ -292,7 +389,7 @@ pub(super) fn resolve_owned_attached(
             ))
         );
     }
-    Ok(endpoint)
+    Ok(Some(endpoint))
 }
 
 #[cfg(test)]

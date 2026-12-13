@@ -137,7 +137,7 @@ test("a candidate picks the newest same-major next release and its manager upgra
       { tag_name: "nightly", draft: false },
       // Hack's provider builds share the release list and are never updates.
       {
-        tag_name: "provider-smolvm-1.35.4-hack.1",
+        tag_name: "provider-hack-vmm-0.1.0",
         draft: false,
         prerelease: true,
       },

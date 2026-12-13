@@ -17,6 +17,7 @@ mod native_test;
 pub(in crate::provider::graph) mod publishers;
 pub(in crate::provider::graph) mod redelivery;
 pub use dependency_refresh::request as refresh_dependencies_request;
+pub use dependency_refresh::request_checked as refresh_dependencies_request_checked;
 #[cfg(all(test, feature = "native-config-plan"))]
 mod frontend_watch_tests;
 #[cfg(all(test, feature = "native-stream-relay"))]
@@ -219,6 +220,7 @@ pub fn serve_with_routes(
         deadline,
         route_slots,
         None,
+        None,
     )
 }
 
@@ -241,6 +243,30 @@ pub fn serve_normalized_with_routes(
         deadline,
         route_slots,
         Some((options.compose, None)),
+        None,
+    )
+}
+
+/// Same as [`serve_normalized_with_routes`], reusing already-compiled normalized inputs
+/// so the foreground owner does not parse and plan the same Compose payload twice.
+pub fn serve_normalized_with_routes_compiled(
+    candidate: &Candidate,
+    options: super::NormalizedRunOptions<'_>,
+    compiled: crate::project::inputs::ScopedExecutionInputs,
+    runtime: HostRelayRuntime,
+    managed: super::ManagedInput<'_>,
+    deadline: Instant,
+    route_slots: &BTreeMap<String, super::RouteSlot>,
+) -> Result<Receipt, CandidateError> {
+    serve_input(
+        candidate,
+        options.run,
+        runtime,
+        managed,
+        deadline,
+        route_slots,
+        Some((options.compose, None)),
+        Some(compiled),
     )
 }
 
@@ -262,6 +288,32 @@ pub fn serve_restore_normalized_with_routes(
         deadline,
         route_slots,
         Some((options.compose, Some(generation))),
+        None,
+    )
+}
+
+/// Same as [`serve_restore_normalized_with_routes`], reusing already-compiled normalized
+/// inputs so the foreground owner does not parse and plan the same Compose payload twice.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_restore_normalized_with_routes_compiled(
+    candidate: &Candidate,
+    options: super::NormalizedRunOptions<'_>,
+    compiled: crate::project::inputs::ScopedExecutionInputs,
+    runtime: HostRelayRuntime,
+    managed: super::ManagedInput<'_>,
+    deadline: Instant,
+    route_slots: &BTreeMap<String, super::RouteSlot>,
+    generation: &str,
+) -> Result<Receipt, CandidateError> {
+    serve_input(
+        candidate,
+        options.run,
+        runtime,
+        managed,
+        deadline,
+        route_slots,
+        Some((options.compose, Some(generation))),
+        Some(compiled),
     )
 }
 /// Read-only selection requires an explicitly retired owner and acknowledged data retention.
@@ -273,31 +325,82 @@ pub fn restore_selection(candidate: &Candidate, run: &str) -> Result<Value, Cand
         return Err(refused());
     }
     super::cleanup_enrollment::retention(&root, &receipt)?;
-    for resource in receipt.resources.values() {
-        let observed = super::inspect_resource(&engine, &receipt, resource)?;
-        if resource.kind == super::Kind::Volume {
-            // A never-created (`reserved`) volume must be absent; settled data present.
-            // A not-yet-selected shared dependency cache may already exist.
-            let retained = super::plan_reconcile::retained_volume(resource);
-            if (retained && observed.is_none())
-                || (!retained && resource.cache.is_none() && observed.is_some())
-            {
-                return Err(refused());
+    let resources: Vec<&super::Resource> = receipt.resources.values().collect();
+    let check_resources = || -> Result<(), CandidateError> {
+        for chunk in resources.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+            let inspected: Vec<Result<Option<Value>, CandidateError>> =
+                if chunk.len() == 1 || engine.is_thread_local_fixture() {
+                    chunk
+                        .iter()
+                        .map(|resource| super::inspect_resource(&engine, &receipt, resource))
+                        .collect()
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|resource| {
+                                scope.spawn(|| super::inspect_resource(&engine, &receipt, resource))
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| handle.join().unwrap_or_else(|_| Err(refused())))
+                            .collect()
+                    })
+                };
+            for (resource, outcome) in chunk.iter().zip(inspected) {
+                let observed = outcome?;
+                if resource.kind == super::Kind::Volume {
+                    // A never-created (`reserved`) volume must be absent; settled data present.
+                    // A not-yet-selected shared dependency cache may already exist.
+                    let retained = super::plan_reconcile::retained_volume(resource);
+                    if (retained && observed.is_none())
+                        || (!retained && resource.cache.is_none() && observed.is_some())
+                    {
+                        return Err(refused());
+                    }
+                } else if resource.phase != "absent" || observed.is_some() {
+                    return Err(refused());
+                }
             }
-        } else if resource.phase != "absent" || observed.is_some() {
-            return Err(refused());
         }
-    }
-    #[cfg(target_os = "macos")]
-    let source_rebind = super::source_device_rebind::select(&engine, &receipt, &root)?;
-    #[cfg(target_os = "macos")]
-    let generation = super::restore::restore_generation_with_source_rebind(
-        &engine,
-        &receipt,
-        source_rebind.as_ref(),
-    )?;
-    #[cfg(not(target_os = "macos"))]
-    let generation = super::restore::restore_generation(&engine, &receipt)?;
+        Ok(())
+    };
+    let compute_generation = || -> Result<String, CandidateError> {
+        #[cfg(target_os = "macos")]
+        {
+            let source_rebind = super::source_device_rebind::select(&engine, &receipt, &root)?;
+            super::restore::restore_generation_with_source_rebind(
+                &engine,
+                &receipt,
+                source_rebind.as_ref(),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            super::restore::restore_generation(&engine, &receipt)
+        }
+    };
+    // Overlap read-only resource inspection with read-only rebind/volume-generation
+    // observation under the same lease, preserving exact resource-first error precedence.
+    let (resources_res, generation_res) = if engine.is_thread_local_fixture() {
+        let r = check_resources();
+        let g = if r.is_ok() {
+            compute_generation()
+        } else {
+            Err(refused())
+        };
+        (r, g)
+    } else {
+        std::thread::scope(|scope| {
+            let gen_handle = scope.spawn(compute_generation);
+            let r = check_resources();
+            let g = gen_handle.join().unwrap_or_else(|_| Err(refused()));
+            (r, g)
+        })
+    };
+    resources_res?;
+    let generation = generation_res?;
     retired.verify()?;
     Ok(
         json!({"run":receipt.run,"owner":receipt.owner,"namespace":receipt.namespace,"plan":receipt.plan_id,
@@ -305,6 +408,7 @@ pub fn restore_selection(candidate: &Candidate, run: &str) -> Result<Value, Cand
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_input<'a>(
     candidate: &Candidate,
     options: RunOptions<'a>,
@@ -313,22 +417,27 @@ fn serve_input<'a>(
     deadline: Instant,
     route_slots: &BTreeMap<String, super::RouteSlot>,
     normalized: Option<(crate::project::NormalizedComposeOptions<'a>, Option<&str>)>,
+    precompiled: Option<crate::project::inputs::ScopedExecutionInputs>,
 ) -> Result<Receipt, CandidateError> {
     let startup = timings::start(Step::GraphOwnerStartup, None);
     if options.routing_enrolled != !route_slots.is_empty() {
         return Err(refused());
     }
-    let input = managed;
-    let (managed, files) = (input.values, input.files);
-    if let Some((compose, _)) = normalized {
-        let compiled = super::compile_normalized_inputs(
-            candidate,
-            &super::NormalizedRunOptions {
-                run: redelivery::options(&options),
-                compose,
-            },
-            managed,
-        )?;
+    // Keyed, process-local and value-free: only an in-place restart compares it.
+    runtime.managed_digest = Some(super::restart_in_place::ManagedDigest::new(managed)?);
+    let (managed, files) = (managed.values, managed.files);
+    let compiled_normalized = if let Some((compose, _)) = normalized {
+        let compiled = match precompiled {
+            Some(compiled) => compiled,
+            None => super::compile_normalized_inputs(
+                candidate,
+                &super::NormalizedRunOptions {
+                    run: redelivery::options(&options),
+                    compose,
+                },
+                managed,
+            )?,
+        };
         if !files.is_empty() {
             super::pending_environments(&compiled, files, deadline)?;
         }
@@ -336,11 +445,15 @@ fn serve_input<'a>(
         // verified the actual input and its binding to the source file.
         runtime.extension_input =
             super::extend::Input::read(compose, &compiled.executable.review.plan).ok();
-    } else if !managed.is_empty() || !files.is_empty() {
-        // Refuse invalid scoped ownership or payload before publishing an owner.
-        // Runtime admission compiles again to detect intervening project changes.
-        super::compile_environment_inputs_until(candidate, &options, managed, files, deadline)?;
-    }
+        Some(compiled)
+    } else {
+        if !managed.is_empty() || !files.is_empty() {
+            // Refuse invalid scoped ownership or payload before publishing an owner.
+            // Runtime admission compiles again to detect intervening project changes.
+            super::compile_environment_inputs_until(candidate, &options, managed, files, deadline)?;
+        }
+        None
+    };
     let run_id = options.run_id.to_owned();
     let fresh_generation = normalized.and_then(|(_, generation)| generation);
     let mut publication = if fresh_generation.is_some() {
@@ -387,40 +500,43 @@ fn serve_input<'a>(
         runtime.early_publications =
             Some(publishers::EarlyPublications::new(route_slots, deadline));
     }
-    let attempt = if let Some((compose, Some(generation))) = normalized {
-        super::restore::restore_normalized_foreground(
-            candidate,
-            super::NormalizedRunOptions {
-                run: redelivery::options(&options),
-                compose,
-            },
-            input,
-            deadline,
-            &mut runtime,
-            generation,
-            &|| publication.verify(),
-        )
-    } else if let Some((compose, _)) = normalized {
-        super::run_normalized_with_host_dependencies_until(
-            candidate,
-            super::NormalizedRunOptions {
-                run: redelivery::options(&options),
-                compose,
-            },
-            &mut runtime,
-            managed,
-            files,
-            deadline,
-        )
-    } else {
-        super::run_with_host_dependencies_until(
+    let attempt = match (normalized, compiled_normalized) {
+        (Some((compose, Some(generation))), Some(compiled)) => {
+            super::restore::restore_normalized_foreground_compiled(
+                candidate,
+                super::NormalizedRunOptions {
+                    run: redelivery::options(&options),
+                    compose,
+                },
+                compiled,
+                files,
+                deadline,
+                &mut runtime,
+                generation,
+                &|| publication.verify(),
+            )
+        }
+        (Some((compose, None)), Some(compiled)) => {
+            super::normalized::run_normalized_with_host_dependencies_compiled(
+                candidate,
+                super::NormalizedRunOptions {
+                    run: redelivery::options(&options),
+                    compose,
+                },
+                compiled,
+                &mut runtime,
+                files,
+                deadline,
+            )
+        }
+        _ => super::run_with_host_dependencies_until(
             candidate,
             redelivery::options(&options),
             &mut runtime,
             managed,
             files,
             deadline,
-        )
+        ),
     };
     runtime.set_startup_cancellation(None);
     runtime.set_startup_requests(None);
@@ -555,7 +671,11 @@ fn serve_input<'a>(
             if publishers.has_pending_reap() {
                 publishers.reap_exited(candidate)?;
             }
-            if queued.is_none() && supervise_restarts && restart_poll.is_due(Instant::now()) {
+            if queued.is_none()
+                && supervise_restarts
+                && restart_poll.is_due(Instant::now())
+                && !super::sleep::is_run_sleeping(candidate, &receipt.run)
+            {
                 publication.verify()?;
                 let activity = publishers.supervise_restarts(candidate, &receipt.run, &signals)?;
                 restart_poll.record_tick(Instant::now(), activity);
@@ -564,7 +684,10 @@ fn serve_input<'a>(
                 // Authenticated traffic reports drift once; there is no idle scan.
                 automatic.stale(Instant::now());
             }
-            if queued.is_none() && automatic.take_due(Instant::now()) {
+            if queued.is_none()
+                && !super::sleep::is_run_sleeping(candidate, &receipt.run)
+                && automatic.take_due(Instant::now())
+            {
                 // One attempt at a time. A refusal preserves the graph and leaves
                 // changed grants closed; only a pre-effect refusal is retried,
                 // after a bounded backoff, and an unconfirmed rebind never is.
@@ -602,7 +725,8 @@ fn serve_input<'a>(
                 continue;
             }
             if let Some(extend) = request.extend {
-                let has_routes = extend.has_routes();
+                // An in-place restart adds no route: the frontend keeps its ingress.
+                let has_routes = extend.has_routes() && !extend.restarts_in_place();
                 let stop = std::rc::Rc::new(std::cell::RefCell::new(None));
                 let serve = (|| {
                     Ok::<_, CandidateError>(StartupServer {
@@ -659,6 +783,7 @@ fn serve_input<'a>(
                             job: None,
                             refresh_dependencies: None,
                             extend: None,
+                            timings: None,
                         },
                     ));
                 }
@@ -749,29 +874,67 @@ fn serve_input<'a>(
             }
             if let Some(remove_data) = request.remove_data {
                 lifecycle.cleanup_attempted = true;
-                match publishers.cleanup(candidate, &mut runtime, remove_data) {
+                let capture = request.timings.as_ref().and_then(|ctx| {
+                    timings::capture_collector(&ctx.trace, &ctx.parent, timings::Role::Owner)
+                });
+                let mut run_cleanup = || -> Result<Receipt, (bool, CandidateError)> {
+                    let cleaned = publishers
+                        .cleanup(candidate, &mut runtime, remove_data)
+                        .map_err(|err| (false, err))?;
+                    // Explicit, unlike this owner's own cleanup after a failure.
+                    if let Ok(root) = super::directory(candidate, &cleaned.run) {
+                        super::explicit_cleanup_done(&root);
+                    }
+                    timings::measure(Step::GraphCleanupReap, None, |_| {
+                        publishers
+                            .reap_after_cleanup(&signals, Instant::now() + Duration::from_secs(5))
+                    })
+                    .map_err(|err| (true, err))?;
+                    Ok(cleaned)
+                };
+                let outcome = match &capture {
+                    Some((collector, _)) => {
+                        timings::observe(Some(collector), Step::GraphCleanup, None, |_| {
+                            run_cleanup()
+                        })
+                    }
+                    None => run_cleanup(),
+                };
+                let timing_lines = capture
+                    .as_ref()
+                    .map(|(_, sink)| sink.take_lines())
+                    .filter(|lines| !lines.is_empty());
+                match outcome {
                     Ok(cleaned) => {
-                        // Explicit, unlike this owner's own cleanup after a failure.
-                        if let Ok(root) = super::directory(candidate, &cleaned.run) {
-                            super::explicit_cleanup_done(&root);
-                        }
-                        publishers.reap_after_cleanup(
-                            &signals,
-                            Instant::now() + Duration::from_secs(5),
-                        )?;
                         // A lost reply cannot undo cleanup; completion is also returned to
                         // the foreground caller and retained in the graph journal.
-                        let _ = transport::write(
-                            &mut stream,
-                            &json!({"ok":true,"run":cleaned.run,"phase":cleaned.phase,"receipt":cleaned}),
-                            Duration::from_secs(5),
-                        );
+                        let mut reply = json!({"ok":true,"run":cleaned.run,"phase":cleaned.phase,"receipt":cleaned});
+                        if let Some(lines) = timing_lines {
+                            let mut with_timings = reply.clone();
+                            with_timings["timings"] = json!(lines);
+                            if serde_json::to_vec(&with_timings)
+                                .is_ok_and(|bytes| bytes.len() <= 256 * 1024)
+                            {
+                                reply = with_timings;
+                            }
+                        }
+                        let _ = transport::write(&mut stream, &reply, Duration::from_secs(5));
                         return Ok(cleaned);
                     }
-                    Err(error) => {
+                    Err((true, error)) => return Err(error),
+                    Err((false, error)) => {
                         let mut reply = json!({"ok":false,"run":receipt.run,"code":error.code});
                         if let Some(detail) = error.stop_failures {
                             reply["stop_failures"] = json!(detail);
+                        }
+                        if let Some(lines) = timing_lines {
+                            let mut with_timings = reply.clone();
+                            with_timings["timings"] = json!(lines);
+                            if serde_json::to_vec(&with_timings)
+                                .is_ok_and(|bytes| bytes.len() <= 256 * 1024)
+                            {
+                                reply = with_timings;
+                            }
                         }
                         let _ = transport::write(&mut stream, &reply, Duration::from_secs(5));
                         continue;
@@ -792,26 +955,30 @@ fn serve_input<'a>(
                 }
                 let observer = crate::provider::engine::Observer::connect(candidate)?;
                 let root = super::directory(candidate, &receipt.run)?;
-                let (snapshot, checked) = super::status::stable(&root, || {
-                    let snapshot = super::inspect_using(candidate, &observer, &receipt.run)?;
-                    let checked = runtime.check_readonly(&observer, &snapshot.receipt, &root);
-                    Ok((snapshot, checked))
-                })?;
-                let images = snapshot
-                    .receipt
+                let (loaded_receipt, journal_incomplete, checked) =
+                    super::status::stable(&root, || {
+                        let verified =
+                            super::verify_graph_using(candidate, &observer, &receipt.run)?;
+                        let checked =
+                            runtime.check_readonly(&observer, &verified.receipt, &verified.root);
+                        Ok((verified.receipt, verified.journal_incomplete, checked))
+                    })?;
+                let images = loaded_receipt
                     .resources
                     .values()
                     .filter_map(|resource| {
                         resource.image.as_ref().map(|image| (&resource.key, image))
                     })
                     .collect::<BTreeMap<_, _>>();
-                let runtime_error = if snapshot.receipt.extending.is_empty() {
+                let runtime_error = if loaded_receipt.extending.is_empty() {
                     checked.err().map(|error| error.code)
                 } else {
                     Some("graph_extend_incomplete")
                 };
+                let dependency_refresh_noop = runtime_error.is_none()
+                    && runtime.dependency_refresh_noop(&loaded_receipt, &root);
                 Ok::<_, CandidateError>(
-                    json!({"ok":true,"run":snapshot.receipt.run,"phase":snapshot.receipt.phase,"plan":snapshot.receipt.plan_id,"generation":redelivery::generation(&snapshot.receipt)?,"foreground_alive":true,"runtime_verified":runtime_error.is_none(),"runtime_error":runtime_error,"publisher_ports":publishers.port_status(),"service_images":images}),
+                    json!({"ok":true,"run":loaded_receipt.run,"phase":loaded_receipt.phase,"plan":loaded_receipt.plan_id,"generation":redelivery::generation(&loaded_receipt)?,"foreground_alive":true,"journal_incomplete":journal_incomplete,"runtime_verified":runtime_error.is_none(),"runtime_error":runtime_error,"dependency_refresh_noop":dependency_refresh_noop,"publisher_ports":publishers.port_status(),"service_images":images}),
                 )
             })();
             let value = match status {
@@ -894,25 +1061,42 @@ pub fn request(
     run: &str,
     remove_data: Option<bool>,
 ) -> Result<Value, CandidateError> {
-    request_with_append_guard(candidate, run, remove_data, false)
+    request_with_append_guard_timeout(candidate, run, remove_data, false, Duration::from_secs(570))
+}
+
+/// Bounded read-only owner status query for `graph.status_with_owner`, matching
+/// the CLI's 15 s owner-status bound instead of the 570 s cleanup bound.
+pub(super) fn request_status_bounded(
+    candidate: &Candidate,
+    run: &str,
+    read_timeout: Duration,
+) -> Result<Value, CandidateError> {
+    request_with_append_guard_timeout(candidate, run, None, false, read_timeout)
 }
 
 /// Hold a retaining stop only while the live owner is appending services.
 /// The frontend can then perform its independently fenced data-only removal.
 pub fn cancel_append_request(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
-    request_with_append_guard(candidate, run, Some(false), true)
+    request_with_append_guard_timeout(candidate, run, Some(false), true, Duration::from_secs(570))
 }
 
-fn request_with_append_guard(
+fn request_with_append_guard_timeout(
     candidate: &Candidate,
     run: &str,
     remove_data: Option<bool>,
     cancel_append: bool,
+    read_timeout: Duration,
 ) -> Result<Value, CandidateError> {
     let pin = transport::Pin::load(candidate, run)?;
     // A cleanup diagnostic may name only services in this pinned run's receipt.
     // Retain its identity before the effect and compare again after the reply.
     let selected = remove_data.and_then(|_| admitted_services(candidate, run));
+    let timings = if remove_data.is_some() && pin.same_current_executable() {
+        timings::current_context()
+            .map(|(trace, parent)| transport::TimingsRequest { trace, parent })
+    } else {
+        None
+    };
     let mut stream = pin.connect()?;
     transport::write(
         &mut stream,
@@ -925,10 +1109,18 @@ fn request_with_append_guard(
             remove_data,
             restore: None,
             job: None,
+            timings,
         },
         Duration::from_secs(5),
     )?;
-    let response: Value = transport::read(&mut stream, Duration::from_secs(570), 256 * 1024)?;
+    let mut response: Value = transport::read(&mut stream, read_timeout, 256 * 1024)?;
+    if let Some(lines) = response
+        .as_object_mut()
+        .and_then(|map| map.remove("timings"))
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+    {
+        timings::emit_forwarded_lines(&lines);
+    }
     let current = response
         .get("stop_failures")
         .and_then(|_| admitted_services(candidate, run));
@@ -1104,6 +1296,7 @@ pub fn restore_request(
             generation: expected_generation.into(),
             environment: transport::PrivateText::from_bytes(&bytes)?,
         }),
+        timings: None,
     };
     let pin = transport::Pin::load(candidate, run)?;
     let mut stream = pin.connect()?;

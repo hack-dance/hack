@@ -44,6 +44,8 @@ export async function withNativeProviderBusyWait<T>(opts: {
   readonly deadline: number;
   readonly signal?: AbortSignal;
 }): Promise<T> {
+  const busyScheduleMs = [5, 10, 20, 50] as const;
+  let busyStep = 0;
   for (;;) {
     try {
       return await opts.request();
@@ -55,7 +57,12 @@ export async function withNativeProviderBusyWait<T>(opts: {
       ) {
         throw error;
       }
-      await Bun.sleep(50);
+      const delayMs =
+        busyScheduleMs[Math.min(busyStep, busyScheduleMs.length - 1)] ?? 50;
+      busyStep += 1;
+      await Bun.sleep(
+        Math.min(delayMs, Math.max(1, opts.deadline - performance.now()))
+      );
     }
   }
 }

@@ -2101,6 +2101,10 @@ export const NATIVE_AUTHORED_COMMAND_ENV_KEYS = [
   "HACK_NATIVE_ALLOW_HOSTS",
   "HACK_NATIVE_PREPARED_BASE",
   "HACK_NATIVE_PREPARED_BASE_STORE",
+  // Stage 1 opt-in VM backend selector and explicit binary/libkrun overrides.
+  "HACK_NATIVE_VMM",
+  "HACK_VMM_BINARY",
+  "HACK_VMM_LIBKRUN",
 ] as const;
 
 type NativeAuthoredCommandEnvKey =

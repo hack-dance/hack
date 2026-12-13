@@ -1228,6 +1228,27 @@ describe("test shard per-file bun test process", () => {
     expect(failed.stopped).toBe(false);
   }, 30_000);
 
+  test("an early process exit fails the native-authored test file", async () => {
+    const root = await bunFixture();
+    const file = "tests/native-authored-exit.test.ts";
+    const runFile = bunTestFile({
+      repoRoot: root,
+      suites: FIXTURE_SUITES,
+      quiet: true,
+    });
+    for (const code of [1, 0]) {
+      await writeFile(
+        join(root, file),
+        `import { test } from "bun:test";\ntest("exit", () => process.exit(${code}));\n`
+      );
+      const run = await runFile({ file, signal: new AbortController().signal });
+      expect(run.exitCode).toBe(code);
+      expect(classifyFileRun({ run, stopReason: null })).toBe(
+        code === 0 ? "file-count" : "fail"
+      );
+    }
+  }, 30_000);
+
   test("stops a hung file when its signal aborts", async () => {
     const root = await bunFixture();
     const controller = new AbortController();
@@ -1314,6 +1335,73 @@ describe("hosted test CI fan-in", () => {
     );
     expect(wrong.exitCode).toBe(2);
   }, 30_000);
+  test("a ready native-authored PR runs that Mac family and reports only the other deferrals", async () => {
+    const selected = "tests/native-authored-project-start-recovery.test.ts";
+    const linux = "packages/db/tests/smoke.test.ts";
+    const other = "tests/local-network-hint.test.ts";
+    const env = {
+      ...process.env,
+      GITHUB_STEP_SUMMARY: "",
+      HACK_TEST_DRAFT: "false",
+      HACK_TEST_DEFER_MACOS: "true",
+      HACK_TEST_AUTHORED_MACOS: "true",
+      HACK_TEST_SELECTION: JSON.stringify([selected, linux, other]),
+    };
+    const target = (index: number, extra: Record<string, string> = {}) =>
+      Bun.spawnSync(
+        [
+          process.execPath,
+          "scripts/test-shard.ts",
+          "plan",
+          `--shard=${index}/8`,
+          "--layout=pooled",
+        ],
+        {
+          cwd: repoRoot,
+          env: { ...env, ...extra },
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 15_000,
+        }
+      );
+    const first = target(1);
+    const macos = await buildVerifiedPlan({
+      repoRoot,
+      count: 1,
+      pool: "macos",
+    });
+    const files = first.stdout.toString().trim().split("\n");
+    expect(first.exitCode, first.stderr.toString()).toBe(0);
+    expect(files.sort()).toEqual(
+      macos.scope
+        .filter((file) => file.startsWith("tests/native-authored-"))
+        .sort()
+    );
+    expect(files).toContain(selected);
+    expect(files).toContain("tests/native-authored-project-start.test.ts");
+    expect(target(2).exitCode).toBe(2);
+    expect(target(1, { HACK_TEST_DRAFT: "true" }).exitCode).toBe(2);
+    expect(
+      target(1, { HACK_TEST_SELECTION: JSON.stringify([selected, selected]) })
+        .exitCode
+    ).toBe(2);
+    const macTier: string[] = [];
+    for (let index = 1; index <= POOLED_MACOS_SHARDS; index++) {
+      const shard = target(index, { HACK_TEST_DEFER_MACOS: "false" });
+      expect(shard.exitCode, shard.stderr.toString()).toBe(0);
+      macTier.push(
+        ...shard.stdout.toString().trim().split("\n").filter(Boolean)
+      );
+    }
+    expect(macTier.sort()).toEqual([...files, other].sort());
+    const report = Bun.spawnSync(
+      [process.execPath, "scripts/test-shard.ts", "report-deferred"],
+      { cwd: repoRoot, env, stdout: "pipe", stderr: "pipe", timeout: 15_000 }
+    );
+    expect(report.exitCode, report.stderr.toString()).toBe(0);
+    expect(report.stdout.toString()).toContain(other);
+    expect(report.stdout.toString()).not.toContain(selected);
+  }, 30_000);
   test("the shard matrix covers 1..n, keeps the suite setup and runs its own slice", async () => {
     const shardJob = (await ciWorkflow()).jobs["test-shard"];
     expect(shardJob?.strategy?.matrix?.shard).toBe(
@@ -1350,6 +1438,14 @@ describe("hosted test CI fan-in", () => {
       );
     }
     const run = steps.find((step) => step.name === "Tests (shard)");
+    for (const step of [run, steps[reportIndex]]) {
+      expect(step?.env?.HACK_TEST_AUTHORED_MACOS).toBe(
+        "${{ needs.changes.outputs.authored_macos }}"
+      );
+      expect(step?.env?.HACK_TEST_DRAFT).toBe(
+        "${{ needs.changes.outputs.draft }}"
+      );
+    }
     expect(run?.env?.HACK_TEST_SHARD).toBe(`\${{ matrix.shard }}/${count}`);
     expect(run?.env?.HACK_TEST_LAYOUT).toBe(
       "${{ needs.changes.outputs.test_layout }}"

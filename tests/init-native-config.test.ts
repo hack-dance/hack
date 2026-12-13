@@ -9,6 +9,12 @@ import {
   type NativeInitConfigInput,
   renderNativeProjectConfigJson,
 } from "../src/init/native-config.ts";
+import { nativeAuthoredImageReferences } from "../src/lib/native-authored-image-references.ts";
+import {
+  nativeStartPreview,
+  nativeStartRefusals,
+} from "../src/lib/native-authored-start-admission.ts";
+import { renderNativeCompose } from "../src/lib/native-compose-renderer.ts";
 import {
   NativeComposeRoutingError,
   planNativeComposeRouting,
@@ -25,7 +31,16 @@ import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
 
 const binary = requireTestConfigCompiler();
 const COMPILER_TEST_TIMEOUT_MS = 60_000;
-const CHECKOUT_MOUNT = { source: ".", target: "/app", access: "read-write" };
+const COMPOSE_CHECKOUT_MOUNT = {
+  source: ".",
+  target: "/app",
+  access: "read-write",
+};
+const NATIVE_CHECKOUT_MOUNT = {
+  source: ".",
+  target: "/app",
+  access: "read-only",
+};
 
 /** `hack init --auto` in a repo with one package and a `dev` script. */
 const SINGLE_APP: NativeInitConfigInput = {
@@ -144,14 +159,12 @@ test("a single app renders the whole project in one native-format file", () => {
     schema_version: 1,
     name: "acme-web",
     dev_host: "acme-web.hack.local",
-    oauth: { enabled: false, tld: "gy" },
-    open: { prefer: "auto" },
     services: {
       www: {
         image: INIT_DEFAULT_SERVICE_IMAGE,
         working_directory: "/app",
         command: { shell: "bun run dev -- --port 3000 --host 0.0.0.0" },
-        mounts: [CHECKOUT_MOUNT],
+        mounts: [COMPOSE_CHECKOUT_MOUNT],
       },
     },
     routes: {
@@ -163,19 +176,19 @@ test("a single app renders the whole project in one native-format file", () => {
     "schema_version",
     "name",
     "dev_host",
-    "oauth",
-    "open",
     "services",
     "routes",
   ]);
 });
 
-test("the file leaves out what the native format refuses or does not apply", () => {
+test("the file leaves out what the native format or engines refuse or default", () => {
   for (const input of [SINGLE_APP, WORKSPACE, MANUAL_PLACEHOLDER]) {
     const config = rendered(input);
-    // `$schema` is an unknown field to the compiler; `logs` and `internal`
-    // are accepted but not applied and print a line on every start.
-    for (const key of ["$schema", "logs", "internal"]) {
+    // `$schema` is an unknown field to the compiler; `open` defaults to `auto`
+    // and is refused by the native engine when set explicitly; disabled `oauth`
+    // defaults to disabled; `logs` and `internal` are accepted but not applied
+    // and print a line on every start.
+    for (const key of ["$schema", "open", "oauth", "logs", "internal"]) {
       expect(Object.hasOwn(config, key)).toBe(false);
     }
     // The Compose backend refuses http and tcp readiness, so none is written.
@@ -184,27 +197,82 @@ test("the file leaves out what the native format refuses or does not apply", () 
 });
 
 test(
-  "the compiler accepts a single app and serves it at the dev host",
+  "the Compose default keeps /app writable when lowered, and the native backend emits read-only mounts admitted by native start",
   async () => {
-    const result = await compiled(SINGLE_APP);
+    const composeResult = await compiled(SINGLE_APP);
 
-    expect(result.declared_workloads).toEqual({ www: "service" });
-    expect(result.plan).toMatchObject({
+    expect(composeResult.declared_workloads).toEqual({ www: "service" });
+    expect(composeResult.plan).toMatchObject({
       dev_host: "acme-web.hack.local",
       services: {
         www: {
           working_directory: "/app",
           command: { shell: "bun run dev -- --port 3000 --host 0.0.0.0" },
-          mounts: [CHECKOUT_MOUNT],
+          mounts: [COMPOSE_CHECKOUT_MOUNT],
         },
       },
     });
-    expect(result.routing_resolution?.project_origin).toBe(
+    expect(composeResult.routing_resolution?.project_origin).toBe(
       "https://acme-web.hack.local"
     );
-    expect(routeOrigins(result)).toEqual({
+    expect(routeOrigins(composeResult)).toEqual({
       www: "https://acme-web.hack.local",
     });
+    const lowered = renderNativeCompose({
+      plan: composeResult.plan,
+      environmentPlan: {
+        plan_version: 1,
+        overlay: null,
+        overlay_exists: false,
+        complete: true,
+        workloads: { www: {} },
+        warnings: [],
+        diagnostics: [],
+      },
+      projectRoot: "/verified/checkout",
+      runtimeIdentity: "nc03-acme-web-a",
+      ownerToken: "c".repeat(32),
+      generationIdentity: "a".repeat(32),
+      routingResolution: composeResult.routing_resolution,
+      declaredWorkloads: composeResult.declared_workloads,
+      managedValues: { www: {} },
+    });
+    expect(lowered.document.services.www?.volumes).toEqual([
+      expect.objectContaining({
+        type: "bind",
+        source: "/verified/checkout",
+        target: "/app",
+        read_only: false,
+      }),
+    ]);
+
+    const nativeResult = await compiled({
+      ...SINGLE_APP,
+      backend: "native",
+    });
+    expect(nativeResult.plan).toMatchObject({
+      dev_host: "acme-web.hack.local",
+      services: {
+        www: {
+          working_directory: "/app",
+          command: { shell: "bun run dev -- --port 3000 --host 0.0.0.0" },
+          mounts: [NATIVE_CHECKOUT_MOUNT],
+        },
+      },
+    });
+    expect(
+      nativeStartRefusals(nativeResult.plan, nativeResult.routing_resolution, {
+        https: true,
+      })
+    ).toEqual([]);
+    expect(
+      nativeStartPreview(nativeResult.plan, nativeResult.routing_resolution, {
+        https: true,
+      })
+    ).toBeUndefined();
+    expect(nativeAuthoredImageReferences(nativeResult.plan).refused).toEqual(
+      []
+    );
   },
   COMPILER_TEST_TIMEOUT_MS
 );
@@ -296,10 +364,11 @@ test(
 );
 
 test(
-  "an enabled OAuth alias compiles and a blank tld falls back to the default",
+  "an enabled OAuth alias compiles, passes native start admission, and a blank tld falls back to the default",
   async () => {
     const result = await compiled({
       ...SINGLE_APP,
+      backend: "native",
       oauth: { enabled: true, tld: "  " },
     });
 
@@ -307,6 +376,16 @@ test(
     expect(result.routing_resolution?.derived_oauth_alias).toBe(
       "https://acme-web.hack.gy"
     );
+    expect(
+      nativeStartRefusals(result.plan, result.routing_resolution, {
+        https: true,
+      })
+    ).toEqual([]);
+    expect(
+      nativeStartPreview(result.plan, result.routing_resolution, {
+        https: true,
+      })
+    ).toBeUndefined();
   },
   COMPILER_TEST_TIMEOUT_MS
 );

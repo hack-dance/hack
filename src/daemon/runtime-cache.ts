@@ -15,6 +15,7 @@ import {
 } from "../lib/project-views.ts";
 import {
   getDefaultAutostartGlobal,
+  pruneMissingTempRootProjects,
   readProjectsRegistry,
 } from "../lib/projects-registry.ts";
 import type { RuntimeProject } from "../lib/runtime-projects.ts";
@@ -168,6 +169,7 @@ export function createRuntimeCache(opts: {
   readonly onRefresh?: (snapshot: RuntimeSnapshot) => void;
   readonly deps?: {
     readonly readProjectsRegistry?: typeof readProjectsRegistry;
+    readonly pruneMissingTempRootProjects?: typeof pruneMissingTempRootProjects;
     readonly readAutostartServiceReady?: typeof readAutostartServiceReady;
     readonly buildProjectViews?: typeof buildProjectViews;
     readonly serializeProjectView?: typeof serializeProjectView;
@@ -179,6 +181,11 @@ export function createRuntimeCache(opts: {
       opts.deps?.readAutostartServiceReady ?? readAutostartServiceReady,
     readProjectsRegistry:
       opts.deps?.readProjectsRegistry ?? readProjectsRegistry,
+    pruneMissingTempRootProjects:
+      opts.deps?.pruneMissingTempRootProjects ??
+      (opts.deps?.readProjectsRegistry
+        ? undefined
+        : pruneMissingTempRootProjects),
     buildProjectViews: opts.deps?.buildProjectViews ?? buildProjectViews,
     serializeProjectView:
       opts.deps?.serializeProjectView ?? serializeProjectView,
@@ -260,6 +267,12 @@ export function createRuntimeCache(opts: {
     const startedAtMs = Date.now();
     const profiler = createOperationTimings();
     try {
+      const pruneTempProjects = deps.pruneMissingTempRootProjects;
+      if (reason === "startup" && pruneTempProjects) {
+        await profiler.measure("prune_temp_registry_ms", () =>
+          pruneTempProjects().catch(() => undefined)
+        );
+      }
       const checkedAtMs = Date.now();
       const previousSnapshot = snapshot;
       const runtimeResult = await readRuntimeProjects({
@@ -339,9 +352,10 @@ export function createRuntimeCache(opts: {
     if (!snapshot) {
       await refresh({ reason: "projects" });
     }
-    const registry = await profiler.measure(
-      "registry_ms",
-      deps.readProjectsRegistry
+    const registry = await profiler.measure("registry_ms", async () =>
+      deps.pruneMissingTempRootProjects
+        ? (await deps.pruneMissingTempRootProjects()).registry
+        : await deps.readProjectsRegistry()
     );
     const runtime = filterRuntimeProjects({
       runtime: snapshot?.runtime ?? [],

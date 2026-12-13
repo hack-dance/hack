@@ -1,6 +1,8 @@
 # Linux isolated-home preflight: blocked
 
-HACK-2070 step 1, 2026-11-16 UTC. This is a **blocked preflight**, not a Linux
+> Contributor reference: this page records a contributor qualification preflight rather than an end-user setup guide.
+
+Step 1 of the Linux isolated-home qualification, 2026-11-16 UTC. This is a **blocked preflight**, not a Linux
 qualification pass. No real-host installation, DNS, trust, systemd, Caddy,
 network recreation or reboot was performed. Steps 2–4 remain outside this run.
 
@@ -9,16 +11,15 @@ network recreation or reboot was performed. Steps 2–4 remain outside this run.
 - Fetched `origin/next` and built commit
   `52f2c5688f3acb32b3b58c02fd371d3b9ebcb6e2`.
 - Pinned Bun 1.4.4; dependency installation and `bun run build` exited 0.
-- The scratch-only executable printed `hack v4.3.0`. This is the actual source
+- The temporary source build printed `hack v4.3.0`. This is the actual source
   build output, not evidence that a published v5 prerelease was installed.
 - The [qualification runbook](../guides/linux-host-qualification.md) was
   unchanged from `bb6a7d17`.
 - The read-only preflight exited **3** because the existing Docker engine
   already had the `hack-dev-proxy` Compose project. The revised gate rerun is
-  recorded in private `evidence/preflight-round-2.txt`.
+  kept with the private evidence described below.
 
-Raw snapshots, build/dependency logs, command ledger and reviewer receipts are
-retained with the private [HACK-2070 issue](https://linear.app/hackdance/issue/HACK-2070).
+Raw snapshots, build/dependency logs and the command ledger are kept privately.
 They contain host details and are deliberately not committed here.
 
 ## Why an isolated home cannot protect this stack
@@ -50,9 +51,9 @@ No dangerous command was executed to demonstrate a collision.
 | `daemon start`, `init`, `up`, `ps`, `logs`, `down`, `doctor` | Not run after the required stop; no project created |
 | Daemon autostart / service management | Disabled in the gate environment; isolated-home allow overrides unset |
 | Packages, linger, DNS/resolver/udev, trust, network recreation, reboot | Skipped by scope |
-| HACK-2055 | Bind setting confirmed in source; runtime bind/conflict message skipped |
-| HACK-2064 | Corefile update and AAAA latency skipped; live DNS is not candidate evidence |
-| HACK-2068 | Socket-permission `ps --json` check skipped |
+| DNS bind address | Bind setting confirmed in source; runtime bind/conflict message skipped |
+| DNS Corefile | Corefile update and AAAA latency skipped; live DNS is not candidate evidence |
+| Socket permissions | Socket-permission `ps --json` check skipped |
 
 No P1–P7, R1–R3 or B1–B4 pass is claimed. Before/after snapshots match except
 for UTC time over **22:29:04Z–22:29:43Z**; this window does not include dependency

@@ -116,7 +116,7 @@ function captureOptions(
 
 function validSelection(opts: NativeAuthoredProjectRestartOptions): boolean {
   return (
-    process.platform === "darwin" &&
+    (process.platform === "darwin" || process.platform === "linux") &&
     isAbsolute(opts.runtime.binary) &&
     opts.runtime.home === opts.scope.nativeHome &&
     RUN.test(opts.run) &&

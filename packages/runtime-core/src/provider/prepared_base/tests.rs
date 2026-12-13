@@ -265,9 +265,8 @@ fn binding_requires_the_pool_capacity_and_every_pin() {
         base.bind(&development).unwrap_err().code,
         "prepared_base_capacity"
     );
-    let cases: [fn(&mut Pins); 6] = [
-        |p| p.smolvm_version = "1.14.4".into(),
-        |p| p.smolvm_archive_sha256 = "d".repeat(64),
+    let cases: [fn(&mut Pins); 5] = [
+        |p| p.vmm_version = "0.0.0".into(),
         |p| p.agent_rootfs_sha256 = "d".repeat(64),
         |p| p.engine_version = "0".into(),
         |p| p.engine_sha256 = "d".repeat(64),

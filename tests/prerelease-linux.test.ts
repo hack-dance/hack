@@ -57,6 +57,7 @@ import {
 import { packageNativeStorageTool } from "../scripts/package-native-storage-tool.ts";
 import {
   createPrereleasePlan,
+  PAYLOAD_MODES,
   PRERELEASE_LINUX_PLATFORMS,
   PRERELEASE_PAYLOAD,
   packageLinuxPrerelease,
@@ -66,6 +67,7 @@ import {
   releaseAssets,
   renderChecksums,
   requireLinuxManagerElf,
+  VMM_PAYLOAD,
   verifyReleaseAssets as verifyReleaseAssetsActual,
   writeRehearsalInstaller,
 } from "../scripts/prerelease-plan.ts";
@@ -291,9 +293,17 @@ async function nativeBundle(root: string) {
     directory: bundle,
     sourceRevision: revision,
   });
+  for (const name of VMM_PAYLOAD) {
+    const mode = PAYLOAD_MODES[name] ?? 0o600;
+    writeFileSync(join(bundle, name), `fixture ${name}\n`, { mode });
+    chmodSync(join(bundle, name), mode);
+  }
   writeFileSync(
     join(bundle, "SHA256SUMS"),
-    await renderChecksums({ root: bundle, names: PRERELEASE_PAYLOAD })
+    await renderChecksums({
+      root: bundle,
+      names: [...PRERELEASE_PAYLOAD, ...VMM_PAYLOAD],
+    })
   );
   return bundle;
 }
@@ -1467,6 +1477,48 @@ test("Linux pins are separate, so the macOS pins stay the reviewed pairs", () =>
           "a11036a7742335069e24c0ec0189dc559782902d21ac22d467136efd427a0432",
         archive:
           "8b5976784f95c360ddb69d140eda872b03d7cee499723196aa7c76ce9a4322db",
+      },
+    },
+    "5.0.0-next.36": {
+      "linux-x86_64": {
+        manager:
+          "00b2b47405beee1d4572c98cdb2b99540c76f1c5bae15ca22585fc6ca5bd6092",
+        archive:
+          "bfe694d97bacb4e3cdda913acc1cf30a735f3627dac520c1d5d0bcc7c5765661",
+      },
+      "linux-arm64": {
+        manager:
+          "45e4cfd1b1d13bf321e14ad0f4a2657faa6d0a5e89b23edddca9aee20dc60c0e",
+        archive:
+          "423e42ba71f8938a45966236e2b6234be02cb7430728080708751af3a022dde4",
+      },
+    },
+    "5.0.0-next.37": {
+      "linux-x86_64": {
+        manager:
+          "8f8a6d8403fc502dc8582a176ae1975709fd2bcc2af7055ec1d2a3c1c1f3d8d8",
+        archive:
+          "fea931ab4b89fc1f7a73268c285452f3293bfe945f30e09ceb2185827ac463fe",
+      },
+      "linux-arm64": {
+        manager:
+          "314aa3ba57505f37f0d836246000b2ba8706ef85e1486ced1ed211483b83e67c",
+        archive:
+          "500e72202401460627f0cc4c59837ffeb56c729175243e7c5c63a2649f96c208",
+      },
+    },
+    "5.0.0-next.38": {
+      "linux-x86_64": {
+        manager:
+          "c7ee706ece6768f50279ce5737fb75309ad1906a0364fd3071bee6ed0a63827e",
+        archive:
+          "5df3743f413bd0ef6df33ae5adb4fac7915c06b4bbe8c298294bb646580b248c",
+      },
+      "linux-arm64": {
+        manager:
+          "fa4add6117cde2369f7d9ec2801c310bc7ceecdca1524c6293578dd00900e4b7",
+        archive:
+          "95b80ff01e1d7c050a22f22b523b5050d856f4a82040d2821d6d19c7d3375061",
       },
     },
   });

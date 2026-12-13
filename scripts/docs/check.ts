@@ -1535,7 +1535,7 @@ for (const [route, invalidMarkdown, expectedError] of [
 
 // Positive controls: plural "backends" satisfies "runtime backends",
 // supported commands remain accepted even when another token on the page is marked unsupported
-// (e.g. `hack mcp install` on Integrations, `hack help` on CLI, `hackdance/hack:slim` on Env),
+// (e.g. `hack mcp install` on Integrations, `hack help` on CLI, `hack env materialize` on Env),
 // unsupported wording inside code/HTML comments does not taint a supported token,
 // and prose limitations pass without naming an unsupported token in backticks.
 assertLlmsDescriptionMatchesPage({
@@ -1559,7 +1559,7 @@ assertLlmsDescriptionMatchesPage({
 assertLlmsDescriptionMatchesPage({
   version: "v5",
   slug: "env",
-  description: "Use `hackdance/hack:slim` in managed containers.",
+  description: "Materialize compatibility files with `hack env materialize`.",
   pageText: markdownContents.get("/docs/v5/env.md") ?? "",
 });
 const unsupportedCommandPage = [

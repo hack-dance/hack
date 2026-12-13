@@ -7,6 +7,7 @@ import { registerPrivateTmuxRoot } from "../../helpers/tmux-socket-guard.ts";
 
 import { createMonorepoFixture } from "../fixture.ts";
 import { expect, expectExit, runCommand, type Scenario } from "../harness.ts";
+import { expectLifecycleGroupRetired } from "../lifecycle-assertions.ts";
 import { downBestEffort, requireDockerPreconditions } from "./docker-shared.ts";
 
 const UP_TIMEOUT_MS = 420_000;
@@ -258,6 +259,15 @@ export const lifecycleHostProcessScenario: Scenario = {
         message: "legacy recovery should write current ownership metadata",
         result: recoveredUp,
       });
+      const recoveredGroupId =
+        recoveredState.entries[0]?.processes?.find(
+          (process) => process.name === "e2e-sleeper"
+        )?.processGroupId ?? 0;
+      expect({
+        that: Number.isInteger(recoveredGroupId) && recoveredGroupId > 1,
+        message: "legacy recovery should record the replacement command group",
+        result: recoveredUp,
+      });
 
       const down = await cli({
         args: ["down"],
@@ -278,17 +288,13 @@ export const lifecycleHostProcessScenario: Scenario = {
         message: "lifecycle session survived hack down",
         result: sessionAfterDown,
       });
-      let commandGroupStillExists = true;
-      try {
-        process.kill(-processGroupId, 0);
-      } catch {
-        commandGroupStillExists = false;
+      for (const group of new Set([processGroupId, recoveredGroupId])) {
+        await expectLifecycleGroupRetired({
+          processGroupId: group,
+          message: "hack down left the lifecycle command process group alive",
+          result: down,
+        });
       }
-      expect({
-        that: !commandGroupStillExists,
-        message: "hack down left the lifecycle command process group alive",
-        result: down,
-      });
 
       const failingFixture = await createMonorepoFixture({
         parentDir: ctx.tempRoot,
@@ -401,15 +407,15 @@ async function runSupervisorHostProcess(opts: {
       result: up,
     });
     const first = (await readLifecycleState({ path: statePath })).entries[0];
-    const guard = first?.processes?.find(
-      (process) => process.name === "e2e-sleeper"
-    )?.processGroupId;
+    const guard =
+      first?.processes?.find((process) => process.name === "e2e-sleeper")
+        ?.processGroupId ?? 0;
     expect({
       that:
         first?.backend === "supervisor" &&
         Boolean(first.ownershipToken) &&
         Number.isInteger(guard) &&
-        (guard ?? 0) > 1,
+        guard > 1,
       message: "native lifecycle state lost owner/session identity",
       result: up,
     });
@@ -455,19 +461,11 @@ async function runSupervisorHostProcess(opts: {
       message: "native down retained stopped state",
       result: down,
     });
-    if (guard && guard > 1) {
-      let alive = true;
-      try {
-        process.kill(guard, 0);
-      } catch {
-        alive = false;
-      }
-      expect({
-        that: !alive,
-        message: "native guard survived confirmed down",
-        result: down,
-      });
-    }
+    await expectLifecycleGroupRetired({
+      processGroupId: guard,
+      message: "native guard group survived confirmed down",
+      result: down,
+    });
     const failing = await createMonorepoFixture({
       parentDir: opts.ctx.tempRoot,
       withHackConfig: true,

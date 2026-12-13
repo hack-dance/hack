@@ -238,6 +238,22 @@ const startGraphBad = (...flags: readonly StartGraphFlag[]): string =>
     .join(", ")}]`;
 const contracts: readonly ModelContract[] = [
   {
+    name: "candidate-selection",
+    module: "CandidateSelection",
+    states: 72,
+    invariant: "PinnedRetained",
+    fields: ["bundles = {2}", "selected = 1", 'writer = "published"'],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "cleanup-negative",
+        negative: true,
+        invariant: "ListedStageRetained",
+        fields: ["staged = FALSE", "listed = TRUE", 'snapshot = "launch"'],
+      },
+    ],
+  },
+  {
     name: "native-upgrade-home",
     module: "UpgradeHome",
     states: 92,
@@ -251,6 +267,75 @@ const contracts: readonly ModelContract[] = [
     states: 38,
     invariant: "LayoutPreserved",
     fields: ['owner = "legacy"', 'initial = "compact"', "refused = TRUE"],
+  },
+  {
+    name: "interrupted-pool-create",
+    module: "InterruptedCreate",
+    states: 8164,
+    invariant: "NoRecoverUnderProcess",
+    fields: ["recovered = TRUE", "activeBinary = FALSE"],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "cleanup-before-foreign-check",
+        negative: true,
+        invariant: "NoForeignCleanup",
+        fields: [
+          'originalRow = "foreign"',
+          'originalDirectory = "empty"',
+          'directory = "absent"',
+        ],
+        workers: 1,
+      },
+      {
+        name: "recovered-down-reachable",
+        negative: true,
+        invariant: "NoRecoveredDown",
+        fields: ['pc = "stopped"', "recovered = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "fresh-up-reachable",
+        negative: true,
+        invariant: "NoFreshCreate",
+        fields: ['pc = "create"', "recovered = FALSE", 'originalRow = "none"'],
+        workers: 1,
+      },
+      {
+        name: "legacy-census-gated",
+        negative: true,
+        fields: ['proc = "legacy"', "legacyBinary = FALSE", "recovered = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "auto-recover-non-legacy",
+        negative: true,
+        invariant: "NoAutoRecoverNonLegacy",
+        fields: [
+          'originalRow = "none"',
+          "automatic = TRUE",
+          "recovered = TRUE",
+        ],
+        workers: 1,
+      },
+      {
+        name: "recover-ignores-machine-dir",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: ['pc = "committed"', 'directory = "empty"'],
+        workers: 1,
+      },
+      {
+        name: "delete-forced-nonempty",
+        negative: true,
+        invariant: "NoDataLoss",
+        fields: ['originalDirectory = "partial"', 'directory = "absent"'],
+        alternativeWitnesses: [
+          ['originalDirectory = "symlink"', 'directory = "absent"'],
+        ],
+        workers: 1,
+      },
+    ],
   },
   {
     name: "project-remote-selection",
@@ -2267,6 +2352,67 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // HACK-3478, experimental in-place restart. The negative control lets the
+    // owner report a failure after effects as the pre-effect refusal, so the
+    // CLI falls back over a changed graph.
+    name: "native-restart-in-place",
+    module: "RestartInPlace",
+    states: 214,
+    invariant: "FallbackOnlyWithoutEffects",
+    negativeWorkers: 1,
+    fields: [
+      'cli = "fallback"',
+      "effects = TRUE",
+      'reply = "refused"',
+      'containers = "stopped"',
+    ],
+    additionalControls: [
+      {
+        // Stopping before the `extending` journal is durable leaves a window
+        // where services are down with nothing recorded for down or status.
+        name: "stop-before-journal",
+        negative: true,
+        workers: 1,
+        invariant: "StoppedWindowJournaled",
+        fields: [
+          'owner = "resuming"',
+          'containers = "stopped"',
+          'journal = "clear"',
+        ],
+      },
+      {
+        // The exit monitor without the settled observation: it ends the run
+        // on the restart's own stopped window (review finding, round 1).
+        name: "unsettled-monitor",
+        negative: true,
+        workers: 1,
+        invariant: "NoVerdictMidRequest",
+        fields: [
+          'verdict = "midrequest"',
+          'journal = "extending"',
+          'containers = "stopped"',
+        ],
+      },
+      {
+        // A fallback that starts its replacement before the old owner retired.
+        name: "early-replacement",
+        negative: true,
+        workers: 1,
+        invariant: "SingleOwner",
+        fields: ["owners = 2", "fullStarted = TRUE", 'cli = "fallback"'],
+      },
+      {
+        // Naming `hack up` at once after a settled rollback, while the
+        // original frontend may still be stopping the run (review round 4).
+        name: "settle-late",
+        negative: true,
+        workers: 1,
+        invariant: "AdvertiseAfterStop",
+        fields: ['cli = "failed"', 'reply = "rolledback"', 'owner = "serving"'],
+      },
+    ],
+  },
+  {
     name: "native-start-lock-wait",
     module: "LeaseWait",
     states: 31,
@@ -2426,6 +2572,10 @@ const contracts: readonly ModelContract[] = [
           "sigAt = 0",
           "elapsed = 1",
         ],
+        // With two workers TLC may report a longer violation first (the signal
+        // at elapsed 1, held to elapsed 2; hosted CI, PR #1563). One worker
+        // reports this control's own shortest trace.
+        workers: 1,
       },
       {
         // Without the check, a signal that arrived during the wait could
@@ -4647,6 +4797,49 @@ const contracts: readonly ModelContract[] = [
         invariant: "NoRestartOverLiveRun",
         fields: ["stoppedLive = TRUE", 'pool = "stopped"', 'run = "ready"'],
       },
+      // PR #1378: after `hack down` leaves the pool idle, a detached worker waits
+      // 15 s before reclaiming guest memory (`sync`, `drop_caches=1`,
+      // `compact_memory=1`). Dispatch and guest completion are modeled as separate
+      // steps: rechecking idleness and boot identity under the host provider lease
+      // before dispatch, plus persisting a boot-bound `dispatched` fence that
+      // blocks same-boot admission until confirmed settlement or boot end, keeps
+      // reclaim from executing underneath a live run.
+      // HACK-3457: the start's frontend runs before its receipt, when the
+      // worker's idle recheck cannot see it; the start's first step cancels a
+      // scheduled reclaim. Without that cancel the reclaim is dispatched under
+      // the start.
+      { name: "delayed-reclaim", negative: false, states: 1029 },
+      {
+        name: "delayed-reclaim-no-start-cancel",
+        negative: true,
+        invariant: "NoReclaimOverLiveRun",
+        workers: 1,
+        fields: [
+          "reclaimedLive = TRUE",
+          "starting = TRUE",
+          'reclaim = "dispatched"',
+          'run = "none"',
+        ],
+      },
+      {
+        name: "delayed-reclaim-no-recheck",
+        negative: true,
+        invariant: "NoReclaimOverLiveRun",
+        workers: 1,
+        fields: ["reclaimedLive = TRUE", 'pool = "running"', 'run = "ready"'],
+      },
+      {
+        name: "delayed-reclaim-no-fence",
+        negative: true,
+        invariant: "NoReclaimOverLiveRun",
+        workers: 1,
+        fields: [
+          "reclaimedLive = TRUE",
+          'reclaim = "dispatched"',
+          'pool = "running"',
+          'run = "ready"',
+        ],
+      },
       // HACK-2477: a plain `runtime down` refuses while a run is live; only
       // `--force` stops the pool under it. Without the refusal the plain down
       // stops the pool under a ready run.
@@ -6022,6 +6215,241 @@ const contracts: readonly ModelContract[] = [
           pairOf("report", me, '"unknown"', '"none"'),
           pairOf("world", me, '"started"', '"none"'),
         ]),
+      },
+    ],
+  },
+  {
+    // Opt-in Compose project sleep/wake and cleanup thaw protocol
+    // (provider/graph/sleep.rs and provider/graph/startup/runtime.rs).
+    name: "native-project-sleep",
+    module: "ProjectSleep",
+    states: 226,
+    invariant: "NoStopWhilePaused",
+    negativeWorkers: 1,
+    fields: [
+      'phase = "stopped"',
+      'container = "absent"',
+      "lockedOut = FALSE",
+      "thawed = FALSE",
+      "stoppedWhilePaused = TRUE",
+    ],
+    additionalControls: [
+      {
+        // Wake commits ready-observed without settling sleep_pending first.
+        name: "no-pending-fence",
+        negative: true,
+        workers: 1,
+        invariant: "ReadyImpliesNotPaused",
+        fields: [
+          'phase = "ready-observed"',
+          "sleepPending = TRUE",
+          "wokeOnce = TRUE",
+        ],
+      },
+      {
+        // Clearing settled sleep_pending in cleanup-intent before
+        // verify_none_paused, then crashing while the container is still
+        // paused, lets the next retry skip thaw_for_cleanup and stop it.
+        name: "early-cleanup-clear",
+        negative: true,
+        workers: 1,
+        invariant: "NoStopWhilePaused",
+        fields: [
+          'phase = "stopped"',
+          "lockedOut = TRUE",
+          "sleepPending = FALSE",
+          "thawed = FALSE",
+          "stoppedWhilePaused = TRUE",
+        ],
+      },
+      {
+        // Cleanup overrides ambiguous pending without committing
+        // reconciled-cleanup-only, letting sleep/wake resume later.
+        name: "no-ambiguous-lockout",
+        negative: true,
+        workers: 1,
+        invariant: "CleanupOnlyLocksOutSleepWake",
+        fields: [
+          'phase = "wake-intent"',
+          "lockedOut = TRUE",
+          "unsafeLockoutReuse = TRUE",
+        ],
+      },
+      {
+        // Sleep/wake allowed after the foreground owner exited.
+        name: "dead-owner-wake",
+        negative: true,
+        workers: 1,
+        invariant: "DeadOwnerBlocksSleepWake",
+        fields: [
+          'owner = "dead"',
+          'phase = "sleep-intent"',
+          "unsafeDeadOwnerOp = TRUE",
+        ],
+      },
+      {
+        // Reachability: full sleep -> wake cycle returns to ready-observed.
+        name: "reach-sleep-wake",
+        negative: true,
+        workers: 1,
+        invariant: "NeverSleptAndWoke",
+        fields: [
+          'phase = "ready-observed"',
+          'container = "running"',
+          "sleptOnce = TRUE",
+          "wokeOnce = TRUE",
+          "thawed = FALSE",
+        ],
+      },
+      {
+        // Reachability: crash-ambiguous sleep-intent recovers cleanly via
+        // reconciled-cleanup-only -> cleanup-intent -> stopped.
+        name: "reach-ambiguous-cleanup",
+        negative: true,
+        workers: 1,
+        invariant: "NeverRecoveredAmbiguousCleanup",
+        fields: [
+          'phase = "stopped"',
+          "lockedOut = TRUE",
+          "recoveredAmbiguous = TRUE",
+          "stoppedWhilePaused = FALSE",
+        ],
+      },
+      {
+        // Reachability: sleeping run whose VM boot ended settles pending
+        // markers and reaches stopped on the replacement boot.
+        name: "reach-cross-boot-cleanup",
+        negative: true,
+        workers: 1,
+        invariant: "NeverCrossBootCleaned",
+        fields: [
+          "boot = 2",
+          'owner = "dead"',
+          'phase = "stopped"',
+          "sleptOnce = TRUE",
+          "sleepPending = FALSE",
+          "wakePending = FALSE",
+        ],
+      },
+    ],
+  },
+  {
+    name: "native-memory-reclaim",
+    module: "MemoryReclaim",
+    states: 1132,
+    invariant: "ColdPhaseRequiresIdle",
+    negativeWorkers: 1,
+    fields: [
+      'pool = "running"',
+      "buildActive = TRUE",
+      "coldCount = 1",
+      'fence = "dispatched"',
+      "inFlight = TRUE",
+      "unsafeColdOverLive = TRUE",
+    ],
+    additionalControls: [
+      {
+        name: "poststart-cross-project",
+        negative: true,
+        workers: 1,
+        invariant: "NoCrossProjectReclaim",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "ready"',
+          "postCount = 1",
+          'fence = "dispatched"',
+          "inFlight = TRUE",
+          "unsafeCrossProject = TRUE",
+        ],
+      },
+      {
+        name: "poststart-over-pressure",
+        negative: true,
+        workers: 1,
+        invariant: "PostStartRespectsHeadroomAndState",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "none"',
+          "guestPsiHigh = TRUE",
+          "postCount = 1",
+          'fence = "dispatched"',
+          "inFlight = TRUE",
+          "unsafePostStart = TRUE",
+        ],
+      },
+      {
+        name: "no-dispatch-fence",
+        negative: true,
+        workers: 1,
+        invariant: "DispatchedFenceBlocksSameBoot",
+        fields: [
+          "boot = 1",
+          'pool = "running"',
+          'runA = "ready"',
+          'fence = "dispatched"',
+          "fenceBoot = 1",
+          "inFlight = TRUE",
+          "unsafeSameBootAdmit = TRUE",
+        ],
+      },
+      {
+        name: "poststart-repeats",
+        negative: true,
+        workers: 1,
+        invariant: "PostStartAtMostOnce",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "none"',
+          "postCount = 2",
+          'fence = "dispatched"',
+          "inFlight = TRUE",
+          "unsafeRepeat = TRUE",
+        ],
+      },
+      {
+        name: "reach-cold-reclaim",
+        negative: true,
+        workers: 1,
+        invariant: "NeverColdReclaimed",
+        fields: [
+          'pool = "running"',
+          'runA = "none"',
+          'runB = "none"',
+          "coldCount = 1",
+          'fence = "none"',
+          "inFlight = FALSE",
+          "recoveredUncertain = FALSE",
+        ],
+      },
+      {
+        name: "reach-poststart-reclaim",
+        negative: true,
+        workers: 1,
+        invariant: "NeverPostStartReclaimed",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "none"',
+          "postCount = 1",
+          'fence = "none"',
+          "inFlight = FALSE",
+        ],
+      },
+      {
+        name: "reach-uncertain-recovery",
+        negative: true,
+        workers: 1,
+        invariant: "NeverRecoveredUncertainFence",
+        fields: [
+          "boot = 2",
+          'pool = "running"',
+          'fence = "none"',
+          "recoveredUncertain = TRUE",
+          "inFlight = FALSE",
+        ],
       },
     ],
   },

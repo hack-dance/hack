@@ -61,6 +61,8 @@ const dots = Doto({
 
 const GITHUB = "https://github.com/hack-dance/hack";
 const CHANGELOG = `${GITHUB}/releases`;
+/** The desktop app downloads guide. */
+const DESKTOP_DOWNLOAD = "/docs/v5/guides/install-desktop";
 
 /** The native preview release the v5 install page is pinned to. */
 const nextTag = prereleaseTag(versions.v5.label);
@@ -147,6 +149,10 @@ function InstallAndDoors() {
         <Link className="door" href="/docs">
           <span className="micro">read</span>
           <span>Docs</span>
+        </Link>
+        <Link className="door" href={DESKTOP_DOWNLOAD}>
+          <span className="micro">macOS · Linux</span>
+          <span>Desktop app</span>
         </Link>
         <a className="door" href={GITHUB}>
           <span className="micro">source</span>

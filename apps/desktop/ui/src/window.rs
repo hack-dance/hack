@@ -98,10 +98,11 @@ impl WindowData {
 /// of Doctor's canonical classification (`MACHINE_AREAS` in
 /// `src/lib/doctor-metadata.ts`), without optional tool probes. The CLI
 /// Doctor contract test checks this list and the prefixes below.
-const ROUTING_CHECKS: [&str; 13] = [
+const ROUTING_CHECKS: [&str; 14] = [
     "caddy local ca",
     "coredns forwarding",
     "global files",
+    "host ca bundle",
     "host tls trust",
     "linux dns route",
     "local ca trust",

@@ -10,16 +10,20 @@ import { isRecord } from "../lib/guards.ts";
  */
 
 /**
- * Graph phases in which an exited foreground owner is recovered: ready, or every
+ * Graph phases in which an exited foreground owner is recovered: ready, every
  * service started with some goal still unmet (`started-observed`, written only
- * under `--report-started`; a started return of a restore is one). Only a run
- * with a saved mapping gets here. A fresh start saves its mapping only at ready
- * today, so in the started phase this is a restored run; PR B saves the mapping
- * at started.
+ * under `--report-started`; a started return of a restore is one), cgroup-sleep
+ * phases (`sleep-intent`, `sleeping`, `wake-intent`), or a pre-cleanup
+ * reconciled lockout (`reconciled-cleanup-only`). Only a run with a saved
+ * mapping gets here. A fresh start saves its mapping only at ready today, so in
+ * the started phase this is a restored run; PR B saves the mapping at started.
  */
 export const NATIVE_RECOVERABLE_LIVE_PHASES: ReadonlySet<string> = new Set([
   "ready-observed",
   "started-observed",
+  "sleep-intent",
+  "sleeping",
+  "wake-intent",
   "reconciled-cleanup-only",
 ]);
 

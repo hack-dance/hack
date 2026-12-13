@@ -34,12 +34,7 @@ test("download manifest and user docs retain the manual trust pins", async () =>
   ).text();
   const guide = await Bun.file("docs/guides/native-candidate.md").text();
   const tryIt = await Bun.file("docs/native/try-it.md").text();
-  for (const pin of [
-    pins.smolvm,
-    pins.docker,
-    ...pins.network_tools,
-    pins.buildx,
-  ]) {
+  for (const pin of [pins.docker, ...pins.network_tools, pins.buildx]) {
     expect(pin.url).toStartWith("https://");
     expect(pin.archive_sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(pin.max_bytes).toBeGreaterThan(0);
@@ -51,7 +46,6 @@ test("download manifest and user docs retain the manual trust pins", async () =>
   for (const page of [guide, tryIt]) {
     expect(page).toContain("runtime setup");
     expect(page).toContain("--accept-downloads");
-    expect(page).toContain("runtime prepare --archive");
     expect(page).toContain("runtime prepare-engine --archive");
     expect(page).toContain("runtime prepare-network-tools --directory");
   }

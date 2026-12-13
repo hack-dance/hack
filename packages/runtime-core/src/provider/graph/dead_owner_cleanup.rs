@@ -56,10 +56,19 @@ fn selected(receipt: &Receipt) -> Result<String, CandidateError> {
         &serde_json::to_vec_pretty(receipt).map_err(|_| refused())?,
     ))
 }
-/// A graph whose start completed: ready, or (with `--report-started`) every service
-/// started. Both are live runs a dead owner may leave behind across a boot.
-fn live(phase: &str) -> bool {
-    matches!(phase, "ready-observed" | STARTED_OBSERVED)
+/// A graph whose start completed: ready, sleeping (or mid sleep/wake intent), or
+/// (with `--report-started`) every service started. All are live runs a dead owner
+/// may leave behind across a boot.
+pub(super) fn live(phase: &str) -> bool {
+    matches!(
+        phase,
+        "ready-observed"
+            | STARTED_OBSERVED
+            | SLEEP_INTENT
+            | SLEEPING
+            | WAKE_INTENT
+            | "reconciled-cleanup-only"
+    )
 }
 
 /// A start whose owner died before it was ready, recovered across a boot
@@ -1426,10 +1435,11 @@ fn execute(candidate: &Candidate, run: &str, expected: &str) -> Result<Value, Ca
         Ok(())
     };
     crate::provider::publication::retire_run(candidate, &receipt.owner, run, &fence)?;
-    let cleaned = cleanup_owned_fenced(candidate, &engine, receipt, &root, false, false, || {
-        fence()?;
-        crate::provider::publication::require_run_absent(candidate, &intent.original.owner, run)
-    })?;
+    let cleaned =
+        cleanup_owned_fenced_cross_boot(candidate, &engine, receipt, &root, false, false, || {
+            fence()?;
+            crate::provider::publication::require_run_absent(candidate, &intent.original.owner, run)
+        })?;
     #[cfg(test)]
     fault_pause(&root, run, "dead-owner-after-stop")?;
     host_relay::inspect_cleanup_recovery(
@@ -3560,5 +3570,158 @@ mod tests {
             &receipt,
             &owner
         ));
+    }
+
+    #[test]
+    fn cross_boot_recovery_interrupted_after_clearing_sleep_pending_retries_to_completion() {
+        let fixture = super::super::retained_startup::tests::Fixture::new();
+        let mut owner = Owner::load(&fixture.candidate).unwrap();
+        let old_boot = owner.guest_boot_id.clone().unwrap();
+        let new_boot = "44444444-4444-4444-4444-444444444444".to_owned();
+        owner.previous_guest_boot_id = Some(old_boot.clone());
+        owner.guest_boot_id = Some(new_boot.clone());
+        owner.phase = "running".into();
+        owner.save(&fixture.candidate).unwrap();
+
+        let root = fixture.graph();
+        let mut original = fixture.receipt();
+        let web_id = original.resources["container:web"]
+            .id
+            .clone()
+            .expect("fixture web container id");
+        original.phase = "sleep-intent".into();
+        original.sleep_pending.insert(web_id.clone());
+        state::write(&root.join("state.json"), &original).unwrap();
+
+        let original_sha = selected(&original).unwrap();
+        let saved_intent = Intent {
+            version: 1,
+            original_sha256: original_sha.clone(),
+            owner_sha256: "2".repeat(64),
+            old_boot,
+            new_boot: Some(new_boot),
+            original: original.clone(),
+            environment: None,
+            bridges: None,
+            prior_bridges: None,
+            complete_sha256: None,
+            one_off_sha256: None,
+            enrollment: None,
+        };
+        state::write(&root.join(FILE), &saved_intent).unwrap();
+
+        // Step 1: Run cross-boot cleanup and interrupt IMMEDIATELY after `thaw_for_cleanup`
+        // clears old-boot `sleep_pending` on disk (before `cleanup-intent` or stop).
+        let web_id_req = web_id.clone();
+        let (err, _) = crate::provider::engine::fixture::with_provider(
+            &fixture.candidate,
+            root.join("state.json"),
+            move |method, path, _| {
+                if method == reqwest::Method::GET && path == "/version" {
+                    return Ok(json!({
+                        "Version": crate::provider::artifact::ENGINE_VERSION,
+                        "Os": "linux",
+                        "Arch": "arm64",
+                        "ApiVersion": "1.53",
+                    }));
+                }
+                if method == reqwest::Method::GET
+                    && path == format!("/v1.53/containers/{web_id_req}/json")
+                {
+                    return Err(error("engine_not_found", "absent"));
+                }
+                panic!("unexpected interrupted cross-boot request {method} {path}");
+            },
+            |_, _, _| String::new(),
+            || {
+                let engine = Engine::connect_cleanup(&fixture.candidate).unwrap();
+                super::sleep::with_sleep_fault("thaw-after-cross-boot-clear", || {
+                    cleanup_owned_fenced_cross_boot(
+                        &fixture.candidate,
+                        &engine,
+                        original.clone(),
+                        &root,
+                        false,
+                        false,
+                        || Ok(()),
+                    )
+                    .unwrap_err()
+                })
+            },
+        );
+        assert_eq!(err.code, "graph_fault_injected");
+
+        // On disk: sleep_pending is now empty while intent.original still holds the old-boot entry.
+        let after_interrupt: Receipt = state::read(&root.join("state.json")).unwrap();
+        assert!(after_interrupt.sleep_pending.is_empty());
+        assert_eq!(after_interrupt.phase, "wake-intent");
+
+        // Step 2: Retry selection and intent validation MUST accept our own cross-boot progress!
+        assert_eq!(
+            recovery_selection(&fixture.candidate, &root, &after_interrupt, &owner, true).unwrap(),
+            Some(original_sha.clone())
+        );
+        validate(
+            &saved_intent,
+            &after_interrupt,
+            &saved_intent.original_sha256,
+            &saved_intent.owner_sha256,
+        )
+        .unwrap();
+
+        // Step 3: Retry cross-boot cleanup to completion and confirm stopped-data-retained.
+        let (cleaned, _) = crate::provider::engine::fixture::with_provider(
+            &fixture.candidate,
+            root.join("state.json"),
+            move |method, path, _| {
+                if method == reqwest::Method::GET && path == "/version" {
+                    return Ok(json!({
+                        "Version": crate::provider::artifact::ENGINE_VERSION,
+                        "Os": "linux",
+                        "Arch": "arm64",
+                        "ApiVersion": "1.53",
+                    }));
+                }
+                if method == reqwest::Method::GET && path.ends_with("/json") {
+                    return Err(error("engine_not_found", "absent"));
+                }
+                if method == reqwest::Method::GET && path.starts_with("/v1.53/networks/") {
+                    return Err(error("engine_not_found", "absent"));
+                }
+                if method == reqwest::Method::GET && path.starts_with("/v1.53/volumes/") {
+                    return Err(error("engine_not_found", "absent"));
+                }
+                panic!("unexpected retry cross-boot request {method} {path}");
+            },
+            |script, _, _| {
+                if script == super::STORAGE_BARRIER {
+                    super::STORAGE_BARRIER_DONE.to_owned()
+                } else {
+                    String::new()
+                }
+            },
+            || {
+                let engine = Engine::connect_cleanup(&fixture.candidate).unwrap();
+                cleanup_owned_fenced_cross_boot(
+                    &fixture.candidate,
+                    &engine,
+                    after_interrupt.clone(),
+                    &root,
+                    false,
+                    false,
+                    || Ok(()),
+                )
+                .unwrap()
+            },
+        );
+        assert_eq!(cleaned.phase, "stopped-data-retained");
+        assert!(cleaned.sleep_pending.is_empty());
+        validate(
+            &saved_intent,
+            &cleaned,
+            &saved_intent.original_sha256,
+            &saved_intent.owner_sha256,
+        )
+        .unwrap();
     }
 }

@@ -40,15 +40,14 @@ memory, and qualify native separately on its own engine.
 
 ## CI tiering
 
-Only the `test` job is a required status check on `next` and `main`. It is the
-fan-in of four `test shard i/4` jobs, which run the unit test files in parallel.
-Shard 1 also runs typecheck, lint and the build. `test` passes only when every
-shard succeeded (`scripts/test-shard-plan.ts`). `docker-e2e`, `Config compiler`, `Candidate core`,
-`Runtime state models`, `secret-scan`, `runtime-images` and
-`linux-process-lifetime` run on every push and pull request but are optional
-checks: a red result is a signal to triage, not a merge block. "Registered in
-Docker CI" below therefore means the optional `docker-e2e` job. Every job has a
-`timeout-minutes` budget so a hung engine or runner cannot hold a slot open.
+The required `test` check on `next` and `main` verifies the selected jobs in
+`.github/workflows/ci.yml`. A full pooled run schedules eight Bun shards.
+Shards 1–4 run platform-sensitive tests on macOS and 5–8 run on Linux.
+Shard 8 also runs typecheck, privacy and quality checks, and the build smoke
+test when selected. When Linux shard 8 runs, the scheduled Linux shards
+share the symlinked TMPDIR tests. Pull requests run the selected shards
+alongside the `test focus` checks. The aggregate also checks whether
+the compiler, guest, process lifetime and resource jobs ran as planned.
 
 `docker-e2e` is a fan-in job. The scenarios run on four parallel
 `docker-e2e shard i/4` runners, each with `bun tests/e2e/run.ts --shard=i/4`.
@@ -59,9 +58,12 @@ duration hints. Every scenario runs in exactly one shard, and
 qualification runs as three parts (`native-config-networks-lifecycle`,
 `-policy`, `-ingress`), each with its own three-checkout startup and cleanup, so
 the parts land on separate shards; `native-config-compose` and `-routing` share
-the fourth. The slowest shard sets the wall time. `docker-e2e` always
-runs and passes only when every shard succeeded. The prerelease exact-head gate
-also requires each shard job by name. To reproduce one CI shard locally, run
+the fourth. Shard 4 also runs `lifecycle-host-process` and
+`lifecycle-session-recovery` a second time with the supervisor. The
+`docker-e2e` aggregate requires all four shards when the suite is selected.
+An out-of-scope skip is valid on a ready pull request or a scoped push
+to `next`. The prerelease check requires each shard by name. To reproduce
+one shard locally, run
 `bun tests/e2e/run.ts --list --shard=i/4`, then rerun its names with `--only`.
 `--shard` and `--only` cannot be combined.
 
@@ -760,7 +762,9 @@ start a daemon as part of the command. `tests/gateway-e2e.test.ts` needs
   `lifecycle-host-process`, `worktree-parallel-up`. When docker or the network
   is missing these SKIP with a reason instead of failing. Lifecycle host
   processes only start via `hack up` (no standalone lifecycle command), which
-  is why that scenario is tier 2.
+  is why that scenario is tier 2. After `down`, the lifecycle scenarios
+  check for live members of the recorded process groups. An exited process
+  can still answer a signal-zero probe while its parent is reaping it.
 
 ## Agent surface freeze
 
@@ -772,7 +776,7 @@ sentinel client config (`~/.claude/settings.json`, `~/.claude.json`,
 `hack-cli` copies). It also commits customized `AGENTS.md`, `CLAUDE.md`,
 `.cursor/rules/hack.mdc`, `.codex/skills/hack-cli/SKILL.md`,
 `.claude/settings.local.json` and `.mcp.json` into two fixtures. It then runs
-`init --auto`, `init --auto --with codex`, `agent prime`,
+`init --auto`, `init --auto --compose --with codex`, `agent prime`,
 `agent prime --check`, `agent onboard`, `agent patterns`, `doctor --json`,
 `doctor --fix --no-interactive`, `setup sync --check`, refresh-only
 `setup sync --all-scopes`, the read-only `setup migrate --all-scopes` preview,

@@ -46,6 +46,10 @@ release installer, Compose everywhere, and native as an opt-in preview through
 `guides/upgrade-from-v4` was folded into it. Editorial pages may link to a
 version's root page (`/docs/v4`) for the single "Using v4?" pointer.
 
+The pin then refreshed to next.36 (`8536fad8c20db2c75f387ee1677c7a384631cbd3`)
+with the same page allowlist and editorial pages, updating the 45 snapshots and
+pinned installer tags to match the latest published v5 prerelease.
+
 Editorial pages state their own provenance: the pinned revision by default, or an
 explicit `sourceRevision` and `sourceLabel` when a page was written against a
 different source, as the next.5 field audits were.

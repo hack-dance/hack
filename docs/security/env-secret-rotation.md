@@ -1,9 +1,10 @@
 # Proposed paired key/store rotation protocol
 
-Status: design and executable ordering model, 2026-10-17, HACK-1127. This is not a
-production rotation command. No key, ciphertext, crypto format or default reader
-was changed. The bounded implementation in PR326 protects individual key writes;
-it cannot make two independent replacements a transaction.
+This document describes a proposed design and executable ordering model, not a
+production rotation command. No key, ciphertext, crypto format, or default reader
+has been changed. Individual key writes are protected atomically, but two
+independent file replacements cannot form a transaction without a journaled
+rotation protocol.
 
 ## Compatibility decision
 
@@ -100,7 +101,7 @@ production implementation, filesystem durability, cooperative-lock integration,
 cryptographic strength or cross-process ownership. Physical file identity races,
 malformed/oversized journals, multiple stores/worktrees, crashes during real fsync/
 rename, old-version writers, stale handles, native credentials and backup recovery
-still need implementation-level controls and independent review. Do not expose a
-production command until those gates pass. HACK-1127 remains open.
+still need implementation-level controls and independent review. A production
+rotation command will not be exposed until those gates pass.
 
 See [the security decision](env-secrets.md) and [current env behavior](../env.md).

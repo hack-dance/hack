@@ -27,11 +27,11 @@ envKey appears only on the env key check (id: env key), and remains omitted if i
 
 ## Host telemetry interpretation
 
-All HostCommandObservation fields are emitted, including explicit nulls. Stored status is running/exited/cancelled/timed_out; the observer preserves completed statuses and can replace running with unknown/orphaned/interrupted. unknown means snapshot or wrapper birth identity unavailable. running requires the original wrapper identity; orphaned means wrapper absent but original child identified; interrupted means neither identified while an unfinished record remains.
+All HostCommandObservation fields are emitted, including explicit nulls. Stored status is running/exited/cancelled/timed_out/interrupted; when a running record is read or retention runs and both wrapper and child identities are confirmed absent from the process snapshot, it is persisted as interrupted (with interruptedAt recorded and finishedAt kept null) and expires after the same retention window as finished records. The observer preserves stored terminal statuses and can replace running with unknown/orphaned/interrupted. unknown means snapshot or wrapper birth identity unavailable. running requires the original wrapper identity; orphaned means wrapper absent but original child identified; interrupted means neither identified while an unfinished record remains.
 
 Identity is PID plus birth/start time, not PID alone. observedPids includes the observed child tree and proven owned-group members. unverifiedGroupPids is populated only when child identity is unavailable but matching numeric group members exist; it confers no signaling authority. Group-members attention takes precedence over wrapper-loss attention. Persistent orphaned commands use persistent_wrapper_lost; other orphaned commands use wrapper_lost; interrupted uses completion_unknown.
 
-elapsedMs on command rows is wall time from stored start to finish/now, clamped at zero. cpuTimeMs/maxRssBytes are stored child-completion metrics; liveCpuTimeMs/liveRssBytes sum current proven members or are null without child identity. cpuAccounting labels stored-finish versus live-snapshot mode; it does not make absent metrics non-null.
+elapsedMs on command rows is wall time from stored start to finish/interruptedAt/now, clamped at zero. cpuTimeMs/maxRssBytes are stored child-completion metrics; liveCpuTimeMs/liveRssBytes sum current proven members or are null without child identity. cpuAccounting labels stored-finish versus live-snapshot mode; it does not make absent metrics non-null.
 
 Lifecycle rows come from registered projects/worktrees with persisted sessions. owned-healthy/owned-stale/legacy-owned allow proven group selection; absent/foreign/unknown do not. Unknown can mean missing backend or failed inspection. With owned state and an available snapshot, an empty member set gives live CPU/RSS 0, while elapsedMs is null. Without owned state/snapshot, live CPU/RSS are null. Absent sessions add session_absent_review_state; foreign adds ownership_unverified; other attention is null. Definition source is persisted, not proof current definitions were compared successfully. No private state-file/ownership-token schema is published. Millisecond metrics are durations/CPU time; RSS fields are bytes.
 
@@ -292,6 +292,7 @@ Source: `src/lib/host-command-observation.ts` (observeHostCommand).
 | `timeoutMs` | `positive number \| null` | required |
 | `startedAt` | `string (ISO timestamp)` | required |
 | `finishedAt` | `string (ISO timestamp) \| null` | required |
+| `interruptedAt` | `string (ISO timestamp) \| null` | required |
 | `status` | `"running" \| "exited" \| "cancelled" \| "timed_out" \| "unknown" \| "orphaned" \| "interrupted"` | required |
 | `exitCode` | `integer \| null` | required |
 | `cpuTimeMs` | `nonnegative number \| null` | required |

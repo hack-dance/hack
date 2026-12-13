@@ -1,9 +1,12 @@
 import { mkdir, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { isRecord } from "../../../src/lib/guards.ts";
 import { openNativeComposeGenerationStore } from "../../../src/lib/native-compose-generation.ts";
 import { gitInitAndCommit, randomProjectName } from "../fixture.ts";
 import {
+  buildCliEnv,
   type CliResult,
   expect,
   expectExit,
@@ -24,6 +27,144 @@ type Runtime = {
   readonly composeProject: string;
   readonly ownerToken: string;
 };
+
+// The SDK starts closing in the background on a failed handshake. Wait for
+// that same shutdown before the fixture starts recovering its containers.
+class InitTransport extends StdioClientTransport {
+  private closing?: Promise<void>;
+
+  override close(): Promise<void> {
+    this.closing ??= super.close();
+    return this.closing;
+  }
+}
+
+/** Exercise the initialized checkout through the compiled MCP server and CLI. */
+async function checkMcpRoundTrip(opts: {
+  readonly root: string;
+  readonly hackHome: string;
+  readonly name: string;
+  readonly service: string;
+  readonly marker: string;
+  readonly log: (message: string) => void;
+  readonly composeProject: string;
+}): Promise<void> {
+  const [command, ...args] = resolveCliSpawnArgs(["mcp", "serve"]);
+  if (!command) {
+    throw new Error("Expected a compiled CLI for MCP");
+  }
+  const client = new Client({ name: "hack-e2e-init", version: "1" });
+  const transport = new InitTransport({
+    command,
+    args,
+    cwd: opts.root,
+    env: buildCliEnv({
+      hackHome: opts.hackHome,
+      extra: {
+        HACK_MCP_COMMAND: command,
+        HACK_RUNTIME_BACKEND: "compose",
+        HACK_DAEMON_DISABLE_DOCKER_EVENTS: "1",
+      },
+    }),
+    stderr: "ignore",
+  });
+  const call = async (tool: string, input: Record<string, unknown>) => {
+    const result = await client.callTool(
+      { name: `hack.project.${tool}`, arguments: input },
+      undefined,
+      { timeout: TIMEOUT }
+    );
+    const payload = result.structuredContent;
+    if (result.isError || !isRecord(payload) || payload.ok !== true) {
+      const exit =
+        isRecord(payload) && typeof payload.exitCode === "number"
+          ? payload.exitCode
+          : "unavailable";
+      throw new Error(
+        `MCP project ${tool} failed on the initialized checkout (exit ${exit})`
+      );
+    }
+    return payload;
+  };
+  await runWithOwnedCleanup({
+    run: async () => {
+      await client.connect(transport);
+      // The earlier CLI down left no running service. MCP must start it again.
+      await call("up", {});
+      const status = await call("status", { projectName: opts.name });
+      const ps =
+        isRecord(status.data) && status.data.ok === true
+          ? status.data.data
+          : null;
+      expect({
+        that:
+          isRecord(ps) &&
+          ps.composeProject === opts.composeProject &&
+          ps.stopped === false &&
+          ps.pending === false &&
+          Array.isArray(ps.services) &&
+          ps.services.length === 1 &&
+          isRecord(ps.services[0]) &&
+          ps.services[0].service === opts.service &&
+          ps.services[0].status === "running",
+        message: "MCP status by registered name must find the same instance",
+      });
+
+      // Follow first so the service can finish starting before the finite read.
+      const tail = await call("logs.tail", {
+        repoRoot: opts.root,
+        service: opts.service,
+        tail: 1,
+        maxEvents: 4,
+        maxMs: 30_000,
+      });
+      const snapshot = await call("logs.snapshot", {
+        path: join(opts.root, ".hack"),
+        service: opts.service,
+        tail: 10,
+      });
+      for (const payload of [tail, snapshot]) {
+        const data = payload.data;
+        expect({
+          that:
+            isRecord(data) &&
+            Array.isArray(data.events) &&
+            data.events.some(
+              (event: unknown) =>
+                isRecord(event) &&
+                event.type === "log" &&
+                isRecord(event.entry) &&
+                event.entry.source === "compose" &&
+                event.entry.project === opts.composeProject &&
+                event.entry.service === opts.service &&
+                event.entry.message === opts.marker
+            ),
+          message: "MCP must return the initialized service's own log marker",
+        });
+      }
+      expect({
+        that:
+          isRecord(tail.data) &&
+          tail.data.stop_reason === "max_events" &&
+          isRecord(tail.data.cutoff) &&
+          tail.data.cutoff.bound === "events" &&
+          tail.data.cutoff.limit === 4 &&
+          Array.isArray(tail.data.events) &&
+          tail.data.events.filter(
+            (event: unknown) => isRecord(event) && event.type === "log"
+          ).length === 4 &&
+          isRecord(snapshot.data) &&
+          snapshot.data.cutoff === null &&
+          snapshot.exitCode === 0,
+        message: "MCP tail must reach its event limit and snapshot must finish",
+      });
+    },
+    cleanup: async () => {
+      await Promise.all([client.close(), transport.close()]);
+    },
+    secondaryFailure: () => opts.log("MCP transport cleanup also failed"),
+  });
+}
 
 function envelope(result: CliResult): Record<string, unknown> {
   const value = extractJsonObject({ text: result.stdout });
@@ -50,18 +191,17 @@ function listedProject(opts: {
 }
 
 /**
- * `hack init --auto --native` (HACK-2854): a fresh repository gets one
- * native-format `.hack/hack.config.json` and no Compose file, the file passes
- * `hack config validate` as written, the project is registered, and the
- * project then starts, reports and stops on the Compose backend with the
- * commands init prints.
+ * `hack init --auto` (HACK-2854 / HACK-3074): a fresh repository gets one
+ * native-format `.hack/hack.config.json` and no Compose file by default, the
+ * file passes `hack config validate` as written, the project is registered,
+ * and the project then starts, reports and stops on the Compose backend with
+ * the commands init prints.
  *
  * What this does not prove: the file is edited before `up` for the hosted
  * runner. The image becomes the cached `oven/bun:1.4.4-slim` content ID with
  * `pull_policy: never` (the default init image is not cached and this
- * scenario never pulls), and the route and the `open` preference are removed
- * (the runner has no global proxy, which a routed native-format start needs,
- * and `open` without a route is refused at start). The result is the file
+ * scenario never pulls), and the route is removed (the runner has no global
+ * proxy, which a routed native-format start needs). The result is the file
  * init writes for a project with no routed service. The services, commands,
  * working directory and source mount are the ones init wrote. A start of the
  * unedited file with its route is not covered here.
@@ -70,12 +210,12 @@ export const initNativeComposeBackendScenario: Scenario = {
   name: "init-native-compose-backend",
   tier: "docker",
   summary:
-    "hack init --auto --native writes a native-format project that validates, starts, lists and stops on the Compose backend",
+    "hack init --auto writes a native-format project by default that validates, starts, lists and stops on the Compose backend",
   run: async (ctx) => {
     expect({
       that: resolveCliSpawnArgs([]).length === 1,
       message:
-        "init --native qualification requires HACK_E2E_CLI_BIN selecting the current compiled CLI and companion compiler",
+        "init-native qualification requires HACK_E2E_CLI_BIN selecting the current compiled CLI and companion compiler",
     });
     const docker = async (args: readonly string[]): Promise<string> => {
       const result = await runCommand({
@@ -92,7 +232,7 @@ export const initNativeComposeBackendScenario: Scenario = {
     };
     expect({
       that: (await docker(["info", "--format", "{{.OSType}}"])) === "linux",
-      message: "init --native fixture requires a Linux Docker daemon",
+      message: "init-native fixture requires a Linux Docker daemon",
     });
     const image = await docker([
       "image",
@@ -140,13 +280,13 @@ export const initNativeComposeBackendScenario: Scenario = {
       expectExit({
         result,
         codes: [0],
-        message: `hack ${args.join(" ")} must succeed for a project written by init --native`,
+        message: `hack ${args.join(" ")} must succeed for a project written by default init`,
       });
       return result;
     };
 
-    // 1. init writes the native file, no Compose file, and prints the steps.
-    const init = await cli(["init", "--auto", "--native", "--name", name]);
+    // 1. Default init writes the native file, no Compose file, and prints the steps.
+    const init = await cli(["init", "--auto", "--name", name]);
     const written = await Bun.file(configPath).text();
     const config: unknown = JSON.parse(written);
     expect({
@@ -162,7 +302,7 @@ export const initNativeComposeBackendScenario: Scenario = {
           (route) => isRecord(route) && route.hostname === "project"
         ),
       message:
-        "init --native must write one native-format project file with the discovered service routed at the dev host",
+        "default init must write one native-format project file with the discovered service routed at the dev host",
       result: init,
     });
     const entries = await readdir(hackDir);
@@ -174,15 +314,14 @@ export const initNativeComposeBackendScenario: Scenario = {
         ) &&
         entries.includes("README.md") &&
         entries.includes(".gitignore"),
-      message:
-        "init --native must write no Compose file or second project file",
+      message: "default init must write no Compose file or second project file",
       result: init,
     });
     const output = `${init.stdout}\n${init.stderr}`;
     for (const step of ["config validate", "up --detach", "open"]) {
       expect({
         that: output.includes(step),
-        message: `init --native next steps must name "${step}"`,
+        message: `default init next steps must name "${step}"`,
         result: init,
       });
     }
@@ -191,12 +330,12 @@ export const initNativeComposeBackendScenario: Scenario = {
     await cli(["config", "validate"]);
 
     // 3. A second init refuses and changes nothing.
-    const rerun = await raw(["init", "--auto", "--native", "--name", name]);
+    const rerun = await raw(["init", "--auto", "--name", name]);
     expect({
       that:
         rerun.exitCode !== 0 && (await Bun.file(configPath).text()) === written,
       message:
-        "a second init --native must refuse and leave the project file unchanged",
+        "a second default init must refuse and leave the project file unchanged",
       result: rerun,
     });
 
@@ -204,15 +343,14 @@ export const initNativeComposeBackendScenario: Scenario = {
     const before = await cli(["projects", "--json"]);
     expect({
       that: listedProject({ result: before, name }) !== null,
-      message: "hack projects must list the project init --native registered",
+      message: "hack projects must list the project default init registered",
       result: before,
     });
 
     // Hosted-runner edits, described in the scenario comment: cached image
-    // content ID, no pull, no route and no open preference. Everything else
-    // stays as init wrote it.
+    // content ID, no pull, and no route. Everything else stays as init wrote it.
     if (!(isRecord(config) && isRecord(config.services))) {
-      throw new Error("init --native project file has no services");
+      throw new Error("default init project file has no services");
     }
     const services: Record<string, unknown> = {};
     for (const [service, definition] of Object.entries(config.services)) {
@@ -222,7 +360,7 @@ export const initNativeComposeBackendScenario: Scenario = {
         pull_policy: "never",
       };
     }
-    const { routes: _routes, open: _open, ...unrouted } = config;
+    const { routes: _routes, ...unrouted } = config;
     const startable = `${JSON.stringify({ ...unrouted, services }, null, 2)}\n`;
     await Bun.write(configPath, startable);
     await cli(["config", "validate"]);
@@ -385,11 +523,49 @@ export const initNativeComposeBackendScenario: Scenario = {
         expect({
           that:
             down.status === "stopped" &&
-            (await owned("container", false)).length === 0,
+            (await owned("container", true)).length === 0,
           message: "hack down must stop the init --native project's containers",
         });
+        if (!service) {
+          throw new Error("Missing initialized service");
+        }
+        const composeProject = runtime.composeProject;
+        // Only the second boot can emit this marker, after opening the listener.
+        const marker = `mcp-${name}`;
+        await Bun.write(
+          join(root, "index.ts"),
+          'Bun.serve({ hostname: "0.0.0.0", port: 3000, fetch: () => new Response("ok") });\n' +
+            `const log = () => console.log(${JSON.stringify(marker)});\n` +
+            "log();\nsetInterval(log, 500);\n"
+        );
+        runtime = null;
+        await checkMcpRoundTrip({
+          root,
+          hackHome: ctx.hackHome,
+          name,
+          service,
+          marker,
+          log: ctx.log,
+          composeProject,
+        });
+        runtime = await readRuntime();
+        expect({
+          that:
+            runtime.composeProject === composeProject &&
+            (await owned("container", false)).length === 1 &&
+            !(await readdir(hackDir)).includes("docker-compose.yml") &&
+            (await Bun.file(configPath).text()) === startable,
+          message: "MCP must start exactly the initialized service on Compose",
+        });
+        const stopped = envelope(await cli(["down", "--json"]));
+        expect({
+          that:
+            stopped.status === "stopped" &&
+            (await owned("container", true)).length === 0,
+          message: "CLI down must stop the MCP-started service",
+        });
         ctx.log(
-          "init --native project ran on the Compose backend: config validate, up --detach, ps, projects, down"
+          "Default init on Compose passed CLI validation, up, ps, projects and down, then MCP up, status, log tail and snapshot"
         );
       },
       cleanup: async () => {

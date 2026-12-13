@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { probeDaemonApi } from "../daemon/client.ts";
 import { getLaunchdServiceStatus } from "../daemon/launchd.ts";
-import { type DaemonPaths, resolveDaemonPaths } from "../daemon/paths.ts";
+import {
+  type DaemonPaths,
+  resolveActiveDaemonSocketPath,
+  resolveDaemonPaths,
+} from "../daemon/paths.ts";
 import {
   DAEMON_COMMAND_SCHEMAS,
   DAEMON_RECONCILE_ONLY_ENV,
@@ -268,7 +272,7 @@ export async function observePostUpdateDaemon(
     return { serviceInstalled, daemonRunning: false };
   }
   const probe = await probeDaemonApi({
-    socketPath: paths.socketPath,
+    socketPath: resolveActiveDaemonSocketPath({ paths }),
     timeoutMs: 1000,
   });
   return { serviceInstalled, daemonRunning: probe.reachable };

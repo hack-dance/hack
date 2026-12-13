@@ -129,6 +129,7 @@ async function runInteractiveInit(
     INTERACTIVE_INIT_RUNNER,
     fixture.repo,
     withValue,
+    "compose",
   ]);
 }
 
@@ -279,11 +280,12 @@ test("every entry point renders the same discovery-first core for the same repo"
   };
   expect(parityIssues({ core: freshCore, outputs: fresh })).toEqual([]);
 
-  // `hack init --with` always runs after the scaffold exists.
+  // `hack init --compose --with` always runs after the scaffold exists.
   const created = extractInitPrompt(
     await runCli(fixture, [
       "init",
       "--auto",
+      "--compose",
       "--with",
       "claude",
       "--path",
@@ -294,6 +296,7 @@ test("every entry point renders the same discovery-first core for the same repo"
     await runCli(fixture, [
       "init",
       "--auto",
+      "--compose",
       "--with",
       "codex",
       "--path",

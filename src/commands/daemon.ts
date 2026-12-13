@@ -29,7 +29,12 @@ import {
   uninstallLaunchdService,
 } from "../daemon/launchd.ts";
 import { isLoginServiceAutostart } from "../daemon/login-autostart.ts";
-import { type DaemonPaths, resolveDaemonPaths } from "../daemon/paths.ts";
+import {
+  type DaemonPaths,
+  daemonRuntimeSocketDir,
+  resolveActiveDaemonSocketPath,
+  resolveDaemonPaths,
+} from "../daemon/paths.ts";
 import {
   type DaemonProcessRefusal,
   type DaemonTermination,
@@ -55,7 +60,10 @@ import {
   serviceSummaryJson,
   summarizeLaunchdService,
 } from "../daemon/service-summary.ts";
-import { diagnoseDaemonDirectory } from "../daemon/socket-permissions.ts";
+import {
+  diagnoseDaemonPaths,
+  diagnoseDaemonSocketPathLengths,
+} from "../daemon/socket-permissions.ts";
 import { spawnDetachedDaemon } from "../daemon/spawn.ts";
 import { waitForDetachedDaemonStart } from "../daemon/start-wait.ts";
 import {
@@ -71,7 +79,6 @@ import {
 import { HackCliError } from "../lib/cli-result.ts";
 import { updateGlobalConfig } from "../lib/config.ts";
 import { readTextFile } from "../lib/fs.ts";
-import { resolveHackInvocation } from "../lib/hack-cli.ts";
 import { resolveUserHomeDir } from "../lib/home-dir.ts";
 import { readProjectsRegistry } from "../lib/projects-registry.ts";
 import {
@@ -478,6 +485,11 @@ async function startStoppedDaemon(opts: {
   readonly replacement?: boolean;
 }): Promise<ReplacementStartOutcome> {
   const { paths, trace } = opts;
+  const socketPathLengthError = diagnoseDaemonSocketPathLengths({ paths });
+  if (socketPathLengthError !== null) {
+    logger.error({ message: `hackd cannot start: ${socketPathLengthError}` });
+    return { kind: "direct-attempted", exitCode: 1, manager: null };
+  }
   const candidate = isCandidateRun();
   const sweep = await sweepOrphanDaemons({
     trackedPid: opts.trackedPid,
@@ -524,9 +536,14 @@ async function startStoppedDaemon(opts: {
     return { kind: "direct-attempted", exitCode: raced, manager: null };
   }
 
+  // After clearing any stale hackd.socket-path record, re-resolve runtime
+  // socket placement so the new daemon uses the current environment.
+  const activePaths =
+    daemonRuntimeSocketDir(paths) === null ? paths : resolveDaemonPaths({});
+
   if (opts.foreground) {
     await reportManualAutostartSkip();
-    await runDaemon({ paths, foreground: true });
+    await runDaemon({ paths: activePaths, foreground: true });
     return { kind: "direct-attempted", exitCode: 0, manager: null };
   }
 
@@ -534,9 +551,10 @@ async function startStoppedDaemon(opts: {
   const viaLaunchd = candidate
     ? null
     : await startViaLaunchdIfLoaded({
-        paths,
+        paths: activePaths,
         trace,
-        waitForReady: (timeoutMs) => waitForDaemonStart({ paths, timeoutMs }),
+        waitForReady: (timeoutMs) =>
+          waitForDaemonStart({ paths: activePaths, timeoutMs }),
         onStartRequested: () => {
           requested = true;
         },
@@ -556,8 +574,8 @@ async function startStoppedDaemon(opts: {
   // A candidate always starts its own bundle (startDaemonDetached).
   const started =
     opts.replacement === true && !candidate
-      ? await startReplacementDirectly({ paths })
-      : await startDaemonDetached({ paths });
+      ? await startReplacementDirectly({ paths: activePaths })
+      : await startDaemonDetached({ paths: activePaths });
   trace.manager = "none";
   trace.action = started === 0 ? "started" : trace.action;
   return { kind: "direct-attempted", exitCode: started, manager: null };
@@ -581,6 +599,8 @@ async function reportUnprovenStop(opts: {
       socketPath: opts.paths.socketPath,
       observedPid: opts.pid,
       observedPidIsDaemon: false,
+      socketPathRecordPath: opts.paths.socketPathRecordPath,
+      runtimeSocketDir: daemonRuntimeSocketDir(opts.paths),
     });
     logger.info({
       message: `Removed a stale hackd pid file (pid ${opts.pid} is not hackd); that process was left running`,
@@ -693,6 +713,8 @@ export async function stopProvenDaemon(opts: {
     pidPath: opts.paths.pidPath,
     socketPath: opts.paths.socketPath,
     observedPid: opts.proof.pid,
+    socketPathRecordPath: opts.paths.socketPathRecordPath,
+    runtimeSocketDir: daemonRuntimeSocketDir(opts.paths),
   });
   return true;
 }
@@ -835,6 +857,8 @@ async function clearStaleDaemonFilesBeforeStart(opts: {
     observedPidIsDaemon: !(
       opts.stalePid !== null && observedPid === opts.stalePid
     ),
+    socketPathRecordPath: paths.socketPathRecordPath,
+    runtimeSocketDir: daemonRuntimeSocketDir(paths),
   });
   if (!cleanup.newerOwner) {
     return null;
@@ -912,23 +936,22 @@ export function detachedStartFailureMessage(opts: {
 async function startDaemonDetached(opts: {
   readonly paths: DaemonPaths;
   /**
-   * What to run. Defaults to the `hack` this CLI resolves (an ordinary
-   * start); a replacement passes {@link executingDaemonArgv}, this CLI
-   * itself (HACK-2216).
+   * What to run. Defaults to this CLI (or its candidate bundle launcher);
+   * a replacement passes {@link executingDaemonArgv} (HACK-2216).
    */
   readonly argv?: readonly string[];
   /** Replaces the caller's PATH (a replacement; see startReplacementDirectly). */
   readonly path?: string;
 }): Promise<number> {
   const { paths } = opts;
-  const argv = opts.argv ?? (await resolveDaemonStartArgv());
+  const argv = opts.argv ?? resolveDaemonStartArgv();
   if (typeof argv === "string") {
     logger.error({ message: argv });
     return 1;
   }
   // A detached hackd's output is discarded and it refuses before opening its
   // log, so name the refusal here instead of a bare "not ready" (HACK-2329).
-  const refusal = diagnoseDaemonDirectory({ root: paths.root });
+  const refusal = diagnoseDaemonPaths({ paths });
   if (refusal !== null) {
     logger.error({ message: `hackd cannot start: ${refusal}` });
     return 1;
@@ -950,24 +973,24 @@ async function startDaemonDetached(opts: {
     daemonAlive: async () => (await readDaemonStatus({ paths })).running,
   });
   if (outcome.kind !== "ready") {
-    const late = diagnoseDaemonDirectory({ root: paths.root });
+    const late = diagnoseDaemonPaths({ paths });
     logger.warn({
-      message: detachedStartFailureMessage({
+      message: `${detachedStartFailureMessage({
         outcome: outcome.kind,
         directoryRefusal: late,
         exitCode: spawned.exitCode(),
-      }),
+      })} | Launched: ${JSON.stringify(argv)}`,
     });
     return 1;
   }
-  // "started" needs positive evidence (HACK-2263): the program started may
-  // not be this CLI, so its API must answer with this CLI's version.
+  // "started" needs positive evidence (HACK-2263): the executable or source
+  // may have changed on disk, so its API must answer with this CLI's version.
   const api = await waitForDaemonApi({ paths });
   if (!(api.reachable && api.compatible)) {
     logger.error({
       message: api.reachable
-        ? `Started hackd, but it reports version ${api.version ?? "unknown"}, not this CLI's ${DAEMON_CLI_VERSION}; it is not this Hack's hackd | Check: hack daemon status`
-        : "Started hackd, but its API did not answer, so its version is unknown | Check: hack daemon status",
+        ? `Started hackd, but it reports version ${api.version ?? "unknown"}, not this CLI's ${DAEMON_CLI_VERSION}; it is not this Hack's hackd | Launched: ${JSON.stringify(argv)} | Check: hack daemon status`
+        : `Started hackd, but its API did not answer, so its version is unknown | Launched: ${JSON.stringify(argv)} | Check: hack daemon status`,
     });
     return 1;
   }
@@ -978,26 +1001,16 @@ async function startDaemonDetached(opts: {
 
 /**
  * The argv of an ordinary detached start ({@link resolveDaemonLaunch}): the
- * `hack` this CLI resolves, or in a candidate run its own bundle's
+ * running CLI itself, or in a candidate run its own bundle's
  * launcher. A string is the refusal when a candidate run cannot prove what
  * it would start.
  */
-async function resolveDaemonStartArgv(): Promise<readonly string[] | string> {
+function resolveDaemonStartArgv(): readonly string[] | string {
   const launch = resolveDaemonLaunch();
   if (launch.kind === "refused") {
     return launch.message;
   }
-  if (launch.kind === "candidate") {
-    return launch.argv;
-  }
-  const invocation = await resolveHackInvocation();
-  return [
-    invocation.bin,
-    ...invocation.args,
-    "daemon",
-    "start",
-    "--foreground",
-  ];
+  return launch.argv;
 }
 
 async function handleDaemonStop({
@@ -1098,6 +1111,8 @@ async function stopDaemonSteps(opts: {
       pidPath: paths.pidPath,
       socketPath: paths.socketPath,
       observedPid: status.pid,
+      socketPathRecordPath: paths.socketPathRecordPath,
+      runtimeSocketDir: daemonRuntimeSocketDir(paths),
     });
     logger.info({
       message: viaSystemd.handled
@@ -1163,9 +1178,7 @@ async function handleDaemonStatus({
   const dockerStatus = await buildDockerStatusProbe();
   // Why a start would be refused, read-only; only meaningful while stopped.
   const startRefusal =
-    report.status === "running"
-      ? null
-      : diagnoseDaemonDirectory({ root: paths.root });
+    report.status === "running" ? null : diagnoseDaemonPaths({ paths });
 
   if (args.options.json) {
     outputDaemonStatusJson({
@@ -1201,7 +1214,7 @@ async function checkDaemonApi(opts: {
     return { reachable: false, compatible: false, version: null };
   }
   const probe = await probeDaemonApi({
-    socketPath: opts.paths.socketPath,
+    socketPath: resolveActiveDaemonSocketPath({ paths: opts.paths }),
     timeoutMs: 500,
   });
   return {
@@ -1246,7 +1259,7 @@ function outputDaemonStatusJson(opts: {
     next_step: opts.report.nextStep,
     start_refusal: opts.startRefusal,
     pid: opts.report.pid,
-    socket_path: opts.paths.socketPath,
+    socket_path: resolveActiveDaemonSocketPath({ paths: opts.paths }),
     socket_exists: opts.report.socketExists,
     log_path: opts.paths.logPath,
     log_exists: opts.report.logExists,
@@ -1427,6 +1440,8 @@ async function handleDaemonClear({
     pidPath: paths.pidPath,
     socketPath: paths.socketPath,
     observedPid: status.pid,
+    socketPathRecordPath: paths.socketPathRecordPath,
+    runtimeSocketDir: daemonRuntimeSocketDir(paths),
   });
   if (cleanup.newerOwner) {
     logger.warn({

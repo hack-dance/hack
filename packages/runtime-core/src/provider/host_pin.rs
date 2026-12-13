@@ -26,6 +26,7 @@ impl DeviceRebind {
         host_boot_micros: u64,
     ) -> Result<(), CandidateError> {
         if host_boot_micros == 0
+            || process.has_linux_identity()
             || process.start_micros == 0
             || process.start_micros >= host_boot_micros
             || identity::alive(process.pid)?

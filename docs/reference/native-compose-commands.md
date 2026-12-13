@@ -157,7 +157,7 @@ Each inventory check makes two passes. A pass lists every container on the engin
 and inspects the site labels of all of them. Containers of other projects may be
 created between the passes without effect. One that is removed between a list and
 its inspect makes Docker fail the whole inspect; the pass then lists again and
-inspects that new list, up to eight inspects for one pass (HACK-3029). A pass is
+inspects that new list, up to eight inspects for one pass. A pass is
 complete only after one whole inspect of one list, so a foreign container that
 claims a selected hostname and stays present is still read and refused. A failed
 inspect while every listed container is still present refuses at once, and so does
@@ -635,7 +635,7 @@ job of a real pseudo-terminal, types Ctrl-C there and expects the same result.
 
 Container checks do not establish normal browser routing, native trust, host
 lifecycle recovery, persistent host ownership, or interactive TTY acceptance.
-Those remain separate NC03 gates.
+Those are qualified separately.
 
 The registered `native-config-down-hooks` Docker scenario requires the current
 compiled CLI and a cached exact Bun image. It checks finite before/after order and

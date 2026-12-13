@@ -186,8 +186,8 @@ export function renderOnboardingFrame(opts: {
       return {
         before:
           entryPoint.scaffold === "created"
-            ? "Handoff from `hack init --with`: this run scaffolded `.hack/`. Treat the generated config as a starting point and refine it instead of re-running `hack init`.\n\n"
-            : "Handoff from `hack init --with`: `.hack/` already existed, so init was skipped and nothing was scaffolded.\n\n",
+            ? "Handoff from `hack init --compose --with`: this run scaffolded `.hack/`. Treat the generated config as a starting point and refine it instead of re-running `hack init`.\n\n"
+            : "Handoff from `hack init --compose --with`: `.hack/` already existed, so init was skipped and nothing was scaffolded.\n\n",
         after: "",
       };
     case "agent-init":
@@ -312,7 +312,7 @@ function renderSetupPhase(opts: {
     (opts.mode === "new-project" ? "<project>.hack.local" : "<dev_host>");
   const bootstrap =
     opts.mode === "new-project"
-      ? "- Scaffold config: run `hack init --auto` (add `--name <slug>` / `--dev-host <host>` when the defaults are wrong). If `.hack/` already exists, edit the config instead of re-running init."
+      ? "- Scaffold config: run `hack init --auto --compose` (add `--name <slug>` / `--dev-host <host>` when the defaults are wrong; this onboarding prompt covers the Compose format). If `.hack/` already exists, edit the config instead of re-running init."
       : "- `.hack/` already exists: review `.hack/hack.config.json` and `.hack/docker-compose.yml` and refine them; do not re-run `hack init` unless the user asks for a reset.";
 
   return [

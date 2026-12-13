@@ -1,6 +1,7 @@
 use super::transport::{Pin, Publication};
 use super::*;
 mod extend_commit;
+mod restart_in_place;
 use crate::owned_tmp_root::OwnedTmpRoot;
 use std::{
     fs,
@@ -357,6 +358,7 @@ fn cross_process_status_waits_for_request_after_accept() {
                 remove_data: None,
                 restore: None,
                 job: None,
+                timings: None,
             },
             Duration::from_secs(2),
         )

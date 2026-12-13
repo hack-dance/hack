@@ -1,6 +1,6 @@
 # HACK-P01 example: one-shot dependency and generated-artifact bootstrap
 
-Minimal project for catalogue card HACK-P01 (tracked in HACK-1145). It shows the
+Minimal project for catalogue card HACK-P01. It shows the
 part of the pattern Hack supports today. The card's disposition is **partial**;
 see "What this example does not prove" below.
 
@@ -57,8 +57,7 @@ If an initializer attempt fails or is interrupted, find the cause, then incremen
   writers.
 - Installers that need credentials or environment values. `locked-v1` refuses
   explicit `environment` and `env_file` on the initializer.
-- Automatic reclamation of failed or superseded generations. Those runtime gates
-  belong to WU07/WU11.
+- Automatic reclamation of failed or superseded generations.
 
 ## How this example is checked
 

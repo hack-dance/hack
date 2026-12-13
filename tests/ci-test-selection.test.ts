@@ -7,6 +7,7 @@ import {
   planPullRequest,
   touchesCandidate,
   touchesCompilerHost,
+  touchesMacGuestCrate,
   touchesRustInput,
 } from "../scripts/ci-pr-plan.ts";
 import {
@@ -464,6 +465,73 @@ describe("PR matrix policy", () => {
       []
     );
   }, 30_000);
+  test("ordinary PRs touching native-authored code retain one Mac shard", async () => {
+    const opts = {
+      repoRoot,
+      changed: ["src/backends/native-authored-project-start.ts"],
+      selection: { mode: "selected", reason: "fixture", files: [] },
+      draft: false,
+      full: false,
+    } as const;
+    expect(await planPullRequest(opts)).toMatchObject({
+      authored_macos: true,
+      test_shards: "[1,5,6,7,8]",
+      defer_macos: true,
+      guest_macos: false,
+    });
+    expect(await planPullRequest({ ...opts, draft: true })).toMatchObject({
+      authored_macos: false,
+      test_shards: "[5,6,7,8]",
+    });
+    expect(await planPullRequest({ ...opts, mac: true })).toMatchObject({
+      defer_macos: false,
+      test_shards: "[1,2,3,4,5,6,7,8]",
+    });
+    for (const path of [
+      "src/lib/native-authored-open.ts",
+      "tests/helpers/native-authored-start-fixture.ts",
+      "tests/fixtures/native-authored-exec-output-worker.ts",
+    ]) {
+      expect(await planPullRequest({ ...opts, changed: [path] })).toMatchObject(
+        {
+          authored_macos: true,
+          test_shards: "[1,5,6,7,8]",
+        }
+      );
+    }
+    expect(
+      await planPullRequest({ ...opts, pullRequest: false })
+    ).toMatchObject({
+      authored_macos: true,
+      test_shards: "[1,2,3,4,5,6,7,8]",
+    });
+    for (const tier of [{ full: true }, { baseRef: "main" }]) {
+      expect(
+        await planPullRequest({
+          ...opts,
+          ...tier,
+          selection: {
+            mode: "full",
+            reason: "fixture",
+            files: ["tests/native-authored-project-start.test.ts"],
+          },
+        })
+      ).toMatchObject({
+        authored_macos: false,
+        defer_macos: false,
+        test_shards: "[1,2,3,4,5,6,7,8]",
+      });
+    }
+    expect(
+      await planPullRequest({
+        ...opts,
+        changed: ["tests/native-project-start.test.ts"],
+      })
+    ).toMatchObject({
+      authored_macos: false,
+      test_shards: "[5,6,7,8]",
+    });
+  });
   test("ordinary light PRs defer platform and Docker inputs until opt-in or integration", async () => {
     const selection = {
       mode: "selected",
@@ -560,6 +628,42 @@ describe("PR matrix policy", () => {
       compiler_hosts: "[]",
       defer_macos: true,
     });
+  });
+  test.each([
+    "packages/hack-vmm/src/lib.rs",
+    "packages/hack-image-store/src/index.rs",
+    "packages/hack-vm-protocol/src/lib.rs",
+  ])("guest crate change keeps macOS guest-protocol without a label: %s", async (path) => {
+    // HACK-3131: Stack B merged into next without the macOS guest leg.
+    expect(touchesMacGuestCrate(path)).toBe(true);
+    const input = { repoRoot, changed: [path], draft: false, full: false };
+    expect(await planPullRequest(input)).toMatchObject({
+      runtime_core: true,
+      defer_macos: true,
+      guest_macos: true,
+      test_shards: "[5,6,7,8]",
+    });
+    expect(await planPullRequest({ ...input, draft: true })).toMatchObject({
+      defer_macos: true,
+      guest_macos: false,
+    });
+  });
+  test("only non-Markdown guest crate inputs keep macOS guest-protocol", async () => {
+    for (const path of [
+      "packages/hack-vmm/README.md",
+      "packages/hack-vm-agent/src/main.rs",
+      "packages/runtime-core/src/provider/setup.rs",
+    ]) {
+      expect(touchesMacGuestCrate(path), path).toBe(false);
+      const plan = await planPullRequest({
+        repoRoot,
+        changed: [path],
+        draft: false,
+        full: false,
+      });
+      expect(plan.guest_macos, path).toBe(false);
+    }
+    expect(fullPushPlan().guest_macos).toBe(true);
   });
   test("a PR changing refused lifecycle HOME writes gets relocated acceptance on Linux", async () => {
     for (const path of [
@@ -752,6 +856,10 @@ describe("PR matrix policy", () => {
       true
     );
     expect(touchesRustInput("packages/hack-vm-agent/src/jobs.rs")).toBe(true);
+    expect(touchesRustInput("packages/hack-vmm/src/lib.rs")).toBe(true);
+    expect(touchesCandidate("packages/hack-vmm/src/lib.rs")).toBe(true);
+    expect(touchesRustInput("packages/hack-image-store/src/lib.rs")).toBe(true);
+    expect(touchesCandidate("packages/hack-image-store/src/lib.rs")).toBe(true);
     expect(touchesCandidate("packages/config-compiler/src/lib.rs")).toBe(true);
     expect(touchesCandidate("packages/runtime-core/src/main.rs")).toBe(true);
     expect(touchesCompilerHost("packages/config-compiler/src/lib.rs")).toBe(

@@ -8,8 +8,10 @@ use crate::{Candidate, CandidateError};
 use reqwest::{Method, blocking::Client};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(in crate::provider) mod changes;
@@ -24,6 +26,7 @@ pub(in crate::provider) mod inspection;
 pub(in crate::provider) mod interactive_exec;
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::provider) mod log_follow;
+pub(in crate::provider) mod pause;
 #[cfg(any(all(target_os = "macos", feature = "environment-launcher"), test))]
 mod private_service_exec;
 #[cfg(any(target_os = "macos", test))]
@@ -46,29 +49,255 @@ pub(in crate::provider) use stop::with_test_stop_socket;
 
 const MAX_BODY: u64 = 4 * 1024 * 1024;
 
+/// Validate an engine RFC 3339 timestamp syntax across all targets.
+pub(in crate::provider) fn valid_timestamp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let date = if let Some(date) = text.strip_suffix('Z') {
+        date.as_bytes()
+    } else if bytes.len() >= 25 {
+        let offset = &bytes[bytes.len() - 6..];
+        if !matches!(offset[0], b'+' | b'-')
+            || offset[3] != b':'
+            || ![offset[1], offset[2], offset[4], offset[5]]
+                .iter()
+                .all(u8::is_ascii_digit)
+        {
+            return false;
+        }
+        &bytes[..bytes.len() - 6]
+    } else {
+        return false;
+    };
+    if !(date.len() == 19 || (21..=29).contains(&date.len())) {
+        return false;
+    }
+    date.iter().enumerate().all(|(i, ch)| match i {
+        4 | 7 => *ch == b'-',
+        10 => *ch == b'T',
+        13 | 16 => *ch == b':',
+        19 => *ch == b'.',
+        _ => ch.is_ascii_digit(),
+    })
+}
+const ENGINE_CACHE_CAPACITY: usize = 8;
+/// Keep mutating HTTP requests (`POST`/`PUT`/`DELETE` or requests with a body)
+/// off the idle connection pool: `Client` uses `retry::never()` so a half-closed
+/// UDS connection dropped by `dockerd` or the VM relay can never fail a mutation
+/// as uncertain. Read-only `GET` requests use a separate bounded keep-alive pool
+/// (`ENGINE_READ_POOL_MAX_IDLE_PER_HOST`) so high-frequency inspections reuse
+/// warm host->vsock->guest->dockerd connections instead of dialing a fresh vsock
+/// bridge per call. Hyper's pool evicts idle sockets that have received EOF
+/// before checkout; any transport error after dispatch still fails closed and
+/// evicts the cache entry without replaying.
+const ENGINE_POOL_MAX_IDLE_PER_HOST: usize = 0;
+const ENGINE_READ_POOL_MAX_IDLE_PER_HOST: usize = 4;
+const ENGINE_READ_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct EngineCacheKey {
+    socket: PathBuf,
+    socket_dev: u64,
+    socket_ino: u64,
+    boot_id: String,
+    incarnation: String,
+}
+
+impl EngineCacheKey {
+    fn for_socket(socket: PathBuf, boot_id: String, incarnation: String) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&socket).ok()?;
+        Some(Self {
+            socket,
+            socket_dev: meta.dev(),
+            socket_ino: meta.ino(),
+            boot_id,
+            incarnation,
+        })
+    }
+
+    fn socket_matches_disk(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(&self.socket)
+            .is_ok_and(|meta| meta.dev() == self.socket_dev && meta.ino() == self.socket_ino)
+    }
+}
+
+struct CachedEngine {
+    client: Client,
+    read_client: Client,
+    info: Option<EngineInfo>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct EngineCache {
+    entries: HashMap<EngineCacheKey, CachedEngine>,
+    clock: u64,
+}
+
+impl EngineCache {
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get_or_insert_clients(
+        &mut self,
+        key: &EngineCacheKey,
+        build: impl FnOnce() -> Result<(Client, Client), CandidateError>,
+    ) -> Result<(Client, Client), CandidateError> {
+        let tick = self.next_tick();
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_used = tick;
+            return Ok((entry.client.clone(), entry.read_client.clone()));
+        }
+        let (client, read_client) = build()?;
+        if self.entries.len() >= ENGINE_CACHE_CAPACITY
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key.clone(),
+            CachedEngine {
+                client: client.clone(),
+                read_client: read_client.clone(),
+                info: None,
+                last_used: tick,
+            },
+        );
+        Ok((client, read_client))
+    }
+
+    fn get_info(&mut self, key: &EngineCacheKey) -> Option<EngineInfo> {
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        entry.info.clone()
+    }
+
+    fn set_info(&mut self, key: &EngineCacheKey, info: &EngineInfo) {
+        let tick = self.next_tick();
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_used = tick;
+            entry.info = Some(info.clone());
+        }
+    }
+
+    fn evict(&mut self, key: &EngineCacheKey) {
+        self.entries.remove(key);
+    }
+}
+
+fn engine_cache() -> &'static Mutex<EngineCache> {
+    static CACHE: OnceLock<Mutex<EngineCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(EngineCache::default()))
+}
+
+fn cached_engine_info(key: Option<&EngineCacheKey>) -> Option<EngineInfo> {
+    let key = key?;
+    if !key.socket_matches_disk() {
+        evict_engine_cache(Some(key));
+        return None;
+    }
+    engine_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_info(key)
+}
+
+fn store_engine_info(key: Option<&EngineCacheKey>, info: &EngineInfo) {
+    if let Some(key) = key {
+        if !key.socket_matches_disk() {
+            evict_engine_cache(Some(key));
+            return;
+        }
+        engine_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_info(key, info);
+    }
+}
+
+fn evict_engine_cache(key: Option<&EngineCacheKey>) {
+    if let Some(key) = key {
+        engine_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict(key);
+    }
+}
+
+fn build_uds_client(
+    socket: &Path,
+    timeout: Duration,
+    max_idle_per_host: usize,
+    idle_timeout: Option<Duration>,
+) -> Result<Client, CandidateError> {
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .unix_socket(socket.to_owned())
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(3))
+        .pool_max_idle_per_host(max_idle_per_host);
+    if let Some(idle) = idle_timeout {
+        builder = builder.pool_idle_timeout(idle);
+    }
+    builder
+        .build()
+        .map_err(|_| failure("Cannot initialize the private engine transport."))
+}
+
 struct Transport {
     client: Client,
+    read_client: Option<Client>,
     timeout: Duration,
     admission_deadline: Option<Instant>,
     observation_deadline: Option<Instant>,
+    cache_key: Option<EngineCacheKey>,
 }
 
 impl Transport {
     fn new(socket: &Path, timeout: Duration) -> Result<Self, CandidateError> {
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .unix_socket(socket.to_owned())
-            .timeout(timeout)
-            .connect_timeout(Duration::from_secs(3))
-            .build()
-            .map_err(|_| failure("Cannot initialize the private engine transport."))?;
+        let client = build_uds_client(socket, timeout, ENGINE_POOL_MAX_IDLE_PER_HOST, None)?;
         Ok(Self {
             client,
+            read_client: None,
             timeout,
             admission_deadline: None,
             observation_deadline: None,
+            cache_key: None,
+        })
+    }
+
+    fn cached(key: EngineCacheKey, timeout: Duration) -> Result<Self, CandidateError> {
+        let (client, read_client) = engine_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_clients(&key, || {
+                let mutation =
+                    build_uds_client(&key.socket, timeout, ENGINE_POOL_MAX_IDLE_PER_HOST, None)?;
+                let read = build_uds_client(
+                    &key.socket,
+                    timeout,
+                    ENGINE_READ_POOL_MAX_IDLE_PER_HOST,
+                    Some(ENGINE_READ_POOL_IDLE_TIMEOUT),
+                )?;
+                Ok((mutation, read))
+            })?;
+        Ok(Self {
+            client,
+            read_client: Some(read_client),
+            timeout,
+            admission_deadline: None,
+            observation_deadline: None,
+            cache_key: Some(key),
         })
     }
 
@@ -84,6 +313,32 @@ impl Transport {
         }
         serde_json::from_slice(&bytes)
             .map_err(|_| failure("Malformed engine response; source values omitted."))
+    }
+
+    fn request_settled(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> SettledTransportResult {
+        match self.request_bytes_until_classified(method, path, body, None) {
+            Ok(bytes) => {
+                if bytes.is_empty() {
+                    return SettledTransportResult::Ok;
+                }
+                match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(_) => SettledTransportResult::Ok,
+                    Err(_) => SettledTransportResult::Uncertain(failure(
+                        "Malformed engine response; source values omitted.",
+                    )),
+                }
+            }
+            Err((error, true)) => SettledTransportResult::PreSendRefused(error),
+            Err((error, false)) if matches!(error.code, "engine_rejected" | "engine_not_found") => {
+                SettledTransportResult::HttpRejected(error)
+            }
+            Err((error, false)) => SettledTransportResult::Uncertain(error),
+        }
     }
 
     fn request_bytes(
@@ -102,45 +357,180 @@ impl Transport {
         body: Option<&Value>,
         deadline: Option<Instant>,
     ) -> Result<Vec<u8>, CandidateError> {
+        self.request_bytes_until_classified(method, path, body, deadline)
+            .map_err(|(error, _)| error)
+    }
+
+    /// Dispatch a request reusing this transport's cached client(s) while using
+    /// the caller's exact `deadline` (without clamping to `self.timeout`), for
+    /// operations like `service_exec` and `service_one_off` that carry their own
+    /// explicit command timeout budget.
+    fn request_bytes_with_explicit_deadline(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, CandidateError> {
+        self.request_bytes_inner(method, path, body, Some(deadline), true)
+            .map_err(|(error, _)| error)
+    }
+
+    fn request_bytes_until_classified(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<u8>, (CandidateError, bool)> {
+        self.request_bytes_inner(method, path, body, deadline, false)
+    }
+
+    fn request_bytes_inner(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        deadline: Option<Instant>,
+        explicit_deadline_only: bool,
+    ) -> Result<Vec<u8>, (CandidateError, bool)> {
         if !path.starts_with('/')
             || path.starts_with("//")
             || path.contains('#')
             || path.bytes().any(|b| b.is_ascii_control())
         {
-            return Err(failure("Invalid private engine request path."));
+            return Err((failure("Invalid private engine request path."), true));
         }
-        require_owned_network(&method, path, body)?;
+        require_owned_network(&method, path, body).map_err(|error| (error, true))?;
         let requires_admission = ![Method::GET, Method::HEAD, Method::DELETE].contains(&method);
-        let mut request = self
-            .client
-            .request(method, format!("http://hack-local{path}"));
-        if let Some(body) = body {
-            let encoded =
-                serde_json::to_vec(body).map_err(|_| failure("Cannot encode engine request."))?;
-            if encoded.len() as u64 > MAX_BODY {
-                return Err(failure("Engine request exceeds 4 MiB."));
+        let encoded = match body {
+            Some(body) => {
+                let encoded = serde_json::to_vec(body)
+                    .map_err(|_| (failure("Cannot encode engine request."), true))?;
+                if encoded.len() as u64 > MAX_BODY {
+                    return Err((failure("Engine request exceeds 4 MiB."), true));
+                }
+                Some(encoded)
             }
-            request = request
-                .header("Content-Type", "application/json")
-                .body(encoded);
+            None => None,
+        };
+        // On macOS, a burst of concurrent AF_UNIX `connect(2)` calls against libkrun's
+        // host vsock listener can transiently return `ECONNREFUSED` (errno 61) when the
+        // listener backlog saturates. `err.is_connect()` proves the handshake failed
+        // before any HTTP bytes were transmitted, so bounded pre-send backoff never
+        // replays a request and strictly respects the caller's original deadlines.
+        const CONNECT_BACKOFFS: [Duration; 4] = [
+            Duration::from_millis(5),
+            Duration::from_millis(15),
+            Duration::from_millis(35),
+            Duration::from_millis(75),
+        ];
+        // Idempotent read-only GET requests reuse warm keep-alive connections via
+        // `read_client` (hyper's pool automatically drops idle sockets that have
+        // received EOF before checkout). Mutations never use `read_client` and
+        // never pool idle sockets.
+        let use_read_pool = method == Method::GET && body.is_none() && self.read_client.is_some();
+        let mut attempt = 0usize;
+        let response = loop {
+            // This runs after guest/admission verification and encoding, immediately
+            // before dispatch. A connection wait cannot extend the original budget.
+            // Cleanup observations and deletion remain possible after expiry; owned
+            // stop has its separate cleanup-only batch transport and deadline.
+            let default_timeout = if explicit_deadline_only {
+                Duration::MAX
+            } else {
+                self.timeout
+            };
+            let timeout = request_timeout(
+                default_timeout,
+                requires_admission
+                    .then_some(self.admission_deadline)
+                    .flatten(),
+                match (deadline, self.observation_deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                },
+            )
+            .map_err(|error| (error, true))?;
+            let active_client = if use_read_pool {
+                self.read_client.as_ref().expect("checked read_client")
+            } else {
+                &self.client
+            };
+            let mut request = active_client
+                .request(method.clone(), format!("http://hack-local{path}"))
+                .timeout(timeout);
+            if let Some(encoded) = &encoded {
+                request = request
+                    .header("Content-Type", "application/json")
+                    .body(encoded.clone());
+            }
+            match request.send() {
+                Ok(response) => break response,
+                Err(err) => {
+                    if let Some(&backoff) = CONNECT_BACKOFFS.get(attempt)
+                        && is_transient_connect_refusal(&err)
+                        && timeout > backoff
+                    {
+                        attempt += 1;
+                        std::thread::sleep(backoff);
+                        continue;
+                    }
+                    evict_engine_cache(self.cache_key.as_ref());
+                    if err.is_connect() {
+                        return Err((
+                            failure(
+                                "Engine connection failed before request dispatch; no request was sent.",
+                            ),
+                            true,
+                        ));
+                    }
+                    return Err((
+                        failure(
+                            "Engine request failed or timed out; its effect may be uncertain. No request was replayed.",
+                        ),
+                        false,
+                    ));
+                }
+            }
+        };
+        let bytes = response_bytes(response);
+        if let Err(error) = &bytes
+            && error.code == "engine_protocol"
+        {
+            evict_engine_cache(self.cache_key.as_ref());
         }
-        // This runs after guest/admission verification and encoding, immediately
-        // before dispatch. A connection wait cannot extend the original budget.
-        // Cleanup observations and deletion remain possible after expiry; owned
-        // stop has its separate cleanup-only batch transport and deadline.
-        request = request.timeout(request_timeout(
-            self.timeout,
-            requires_admission
-                .then_some(self.admission_deadline)
-                .flatten(),
-            match (deadline, self.observation_deadline) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            },
-        )?);
-        let response = request.send().map_err(|_| failure("Engine request failed or timed out; its effect may be uncertain. No request was replayed."))?;
-        response_bytes(response)
+        bytes.map_err(|error| (error, false))
     }
+}
+
+fn is_transient_connect_refusal(err: &reqwest::Error) -> bool {
+    if !err.is_connect() {
+        return false;
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::WouldBlock
+            )
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
+enum SettledTransportResult {
+    Ok,
+    /// Proven not sent over the socket (pre-send validation/budget or `is_connect()`).
+    PreSendRefused(CandidateError),
+    /// Engine returned an HTTP 4xx/5xx reply, proving the handler finished.
+    HttpRejected(CandidateError),
+    /// Request may have reached the engine (post-connect timeout, EOF, read/write error).
+    Uncertain(CandidateError),
 }
 
 /// Every container Hack creates names its network explicitly: an owned network, `none`
@@ -279,7 +669,7 @@ pub(in crate::provider) fn acquisition_cancelled() -> CandidateError {
     )
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EngineInfo {
     pub version: String,
     pub api_version: String,
@@ -382,7 +772,7 @@ impl<'a> Engine<'a> {
         }
         self.guest.verify()?;
         self.guest.before_effect()?;
-        let response = self
+        let response = match self
             .transport
             .client
             .post("http://hack-local/v1.53/images/load?quiet=true")
@@ -390,10 +780,24 @@ impl<'a> Engine<'a> {
             .timeout(timeout)
             .body(archive)
             .send()
-            .map_err(|_| {
-                failure("Image load reply was lost or timed out; no request was replayed.")
-            })?;
-        let bytes = response_bytes(response)?;
+        {
+            Ok(response) => response,
+            Err(_) => {
+                evict_engine_cache(self.transport.cache_key.as_ref());
+                return Err(failure(
+                    "Image load reply was lost or timed out; no request was replayed.",
+                ));
+            }
+        };
+        let bytes = match response_bytes(response) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                if error.code == "engine_protocol" {
+                    evict_engine_cache(self.transport.cache_key.as_ref());
+                }
+                return Err(error);
+            }
+        };
         for line in bytes.split(|b| *b == b'\n').filter(|b| !b.is_empty()) {
             let value: Value = serde_json::from_slice(line)
                 .map_err(|_| failure("Malformed image-load response."))?;
@@ -679,6 +1083,10 @@ impl<'a> Engine<'a> {
 
     #[cfg(target_os = "macos")]
     pub(super) fn connect_cleanup_wait(candidate: &'a Candidate) -> Result<Self, CandidateError> {
+        #[cfg(test)]
+        if fixture::active(candidate) {
+            return Self::connect_mode(candidate, true);
+        }
         Self::from_guest(OwnedGuest::connect_cleanup_wait(candidate)?, true)
     }
 
@@ -696,6 +1104,18 @@ impl<'a> Engine<'a> {
         return Self::connect_cleanup_wait(candidate);
         #[cfg(not(target_os = "macos"))]
         Self::connect_cleanup(candidate)
+    }
+
+    pub(super) fn connect_maintenance(
+        candidate: &'a Candidate,
+        deadline: Option<Instant>,
+    ) -> Result<Self, CandidateError> {
+        #[cfg(test)]
+        if fixture::active(candidate) {
+            let _ = deadline;
+            return Self::connect_mode(candidate, false);
+        }
+        Self::from_guest(OwnedGuest::connect_maintenance(candidate, deadline)?, false)
     }
 
     fn connect_mode(candidate: &'a Candidate, cleanup_only: bool) -> Result<Self, CandidateError> {
@@ -723,7 +1143,24 @@ impl<'a> Engine<'a> {
         cleanup_only: bool,
         deadline: Option<Instant>,
     ) -> Result<Self, CandidateError> {
-        let mut transport = Transport::new(&guest.engine_socket()?, Duration::from_secs(40))?;
+        let socket = guest.engine_socket()?;
+        #[cfg(test)]
+        let use_cache = !fixture::active(guest.candidate());
+        #[cfg(not(test))]
+        let use_cache = true;
+        let cache_key = use_cache
+            .then(|| {
+                EngineCacheKey::for_socket(
+                    socket.clone(),
+                    guest.boot_id().to_owned(),
+                    guest.incarnation().to_owned(),
+                )
+            })
+            .flatten();
+        let mut transport = match cache_key {
+            Some(key) => Transport::cached(key, Duration::from_secs(40))?,
+            None => Transport::new(&socket, Duration::from_secs(40))?,
+        };
         transport.observation_deadline = deadline;
         let engine = Self {
             guest,
@@ -734,6 +1171,28 @@ impl<'a> Engine<'a> {
         };
         engine.info()?;
         Ok(engine)
+    }
+
+    pub(in crate::provider) fn is_fixture_active(&self) -> bool {
+        #[cfg(test)]
+        {
+            fixture::active(self.guest.candidate())
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn is_thread_local_fixture(&self) -> bool {
+        #[cfg(test)]
+        {
+            fixture::thread_local_active(self.guest.candidate())
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     /// Carry the private request's original admission deadline to dispatch. This
@@ -766,7 +1225,16 @@ impl<'a> Engine<'a> {
     }
 
     fn info(&self) -> Result<EngineInfo, CandidateError> {
-        decode_info(self.request(Method::GET, "/version", None)?)
+        self.guest.verify()?;
+        if let Some(deadline) = self.transport.observation_deadline {
+            super::managed_environment::remaining_until(deadline)?;
+        }
+        if let Some(info) = cached_engine_info(self.transport.cache_key.as_ref()) {
+            return Ok(info);
+        }
+        let info = decode_info(self.request(Method::GET, "/version", None)?)?;
+        store_engine_info(self.transport.cache_key.as_ref(), &info);
+        Ok(info)
     }
 }
 
@@ -777,8 +1245,35 @@ pub(super) fn require_container_absent(
     name: &str,
 ) -> Result<(), CandidateError> {
     guest.verify()?;
-    let transport = Transport::new(&guest.engine_socket()?, Duration::from_secs(10))?;
-    let result = transport.request(Method::GET, &format!("/v1.53/containers/{name}/json"), None);
+    let path = format!("/v1.53/containers/{name}/json");
+    #[cfg(test)]
+    let result = if fixture::active(guest.candidate()) {
+        fixture::request(guest.candidate(), Method::GET, &path, None)
+    } else {
+        let socket = guest.engine_socket()?;
+        let transport = match EngineCacheKey::for_socket(
+            socket.clone(),
+            guest.boot_id().to_owned(),
+            guest.incarnation().to_owned(),
+        ) {
+            Some(key) => Transport::cached(key, Duration::from_secs(10))?,
+            None => Transport::new(&socket, Duration::from_secs(10))?,
+        };
+        transport.request(Method::GET, &path, None)
+    };
+    #[cfg(not(test))]
+    let result = {
+        let socket = guest.engine_socket()?;
+        let transport = match EngineCacheKey::for_socket(
+            socket.clone(),
+            guest.boot_id().to_owned(),
+            guest.incarnation().to_owned(),
+        ) {
+            Some(key) => Transport::cached(key, Duration::from_secs(10))?,
+            None => Transport::new(&socket, Duration::from_secs(10))?,
+        };
+        transport.request(Method::GET, &path, None)
+    };
     guest.verify()?;
     match result {
         Err(e) if e.code == "engine_not_found" => Ok(()),
@@ -800,7 +1295,17 @@ impl<'a> Observer<'a> {
     }
     pub(super) fn connect(candidate: &'a Candidate) -> Result<Self, CandidateError> {
         let guest = ObservedGuest::connect(candidate)?;
-        let transport = Transport::new(&guest.engine_socket()?, Duration::from_secs(10))?;
+        let socket = guest.engine_socket()?;
+        let transport = match guest.boot_id().ok().and_then(|boot_id| {
+            EngineCacheKey::for_socket(
+                socket.clone(),
+                boot_id.to_owned(),
+                guest.incarnation().to_owned(),
+            )
+        }) {
+            Some(key) => Transport::cached(key, Duration::from_secs(10))?,
+            None => Transport::new(&socket, Duration::from_secs(10))?,
+        };
         Ok(Self { guest, transport })
     }
 
@@ -877,9 +1382,14 @@ impl<'a> Observer<'a> {
 
     pub(super) fn info(&self) -> Result<EngineInfo, CandidateError> {
         self.guest.verify()?;
+        if let Some(info) = cached_engine_info(self.transport.cache_key.as_ref()) {
+            return Ok(info);
+        }
         let value = self.transport.request(Method::GET, "/version", None)?;
         self.guest.verify()?;
-        decode_info(value)
+        let info = decode_info(value)?;
+        store_engine_info(self.transport.cache_key.as_ref(), &info);
+        Ok(info)
     }
 }
 
@@ -1339,6 +1849,34 @@ mod tests {
     }
 
     #[test]
+    fn finite_logs_with_escaped_text_fit_the_runtime_control_frame() {
+        // A snapshot includes the ordered lines and a second copy split by stream.
+        // Escaped control characters expand up to sixfold in the JSON reply.
+        for byte in [0, b'"', b'\\', b'x'] {
+            let payload = vec![byte; 64 * 1024];
+            let mut frame = vec![2, 0, 0, 0];
+            frame.extend((payload.len() as u32).to_be_bytes());
+            frame.extend(payload);
+            let tail = decode_log_lines(&frame).unwrap();
+            assert!(tail.truncated);
+            let (stdout, stderr) = tail.split();
+            let result = crate::provider::graph::ServiceLogResult {
+                container: "a".repeat(64),
+                stdout,
+                stderr,
+                lines: tail.lines,
+                truncated: tail.truncated,
+            };
+            let response = serde_json::json!({
+                "v": 1, "id": "x".repeat(64), "ok": true,
+                "result": { "ok": true, "value": result }
+            });
+            let length = serde_json::to_vec(&response).unwrap().len();
+            assert!(length <= crate::service::CONTROL_FRAME_LIMIT, "{length}");
+        }
+    }
+
+    #[test]
     fn log_tails_interleave_by_engine_order_and_keep_whole_newest_lines() {
         let frame = |stream: u8, payload: &[u8]| {
             let mut bytes = vec![stream, 0, 0, 0];
@@ -1519,6 +2057,382 @@ mod tests {
         );
         assert!(exchange(b"HTTP/1.1 200 OK\r\nContent-Length: 4194305\r\n\r\n").is_err());
         assert!(exchange(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"x\":").is_err());
+    }
+
+    #[test]
+    fn engine_cache_hits_on_same_identity_and_evicts_on_boot_incarnation_or_transport_error() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let path = std::env::temp_dir().join(format!(
+            "hc-cache-{}-{}.sock",
+            std::process::id(),
+            crate::node::now()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let version_hits = Arc::new(AtomicUsize::new(0));
+        let drop_next = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let hits_clone = Arc::clone(&version_hits);
+        let drop_clone = Arc::clone(&drop_next);
+        let stop_clone = Arc::clone(&stop);
+        let version_body = serde_json::json!({
+            "Version": artifact::ENGINE_VERSION,
+            "ApiVersion": "1.53",
+            "Os": "linux",
+            "Arch": "arm64",
+        })
+        .to_string();
+
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut workers = Vec::new();
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let hits = Arc::clone(&hits_clone);
+                        let drop_flag = Arc::clone(&drop_clone);
+                        let stop_flag = Arc::clone(&stop_clone);
+                        let body = version_body.clone();
+                        workers.push(std::thread::spawn(move || {
+                            let _ = socket.set_nonblocking(false);
+                            let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
+                            let mut buf = [0_u8; 4096];
+                            while !stop_flag.load(Ordering::Relaxed) {
+                                match socket.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if drop_flag.swap(false, Ordering::SeqCst) {
+                                            break;
+                                        }
+                                        let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                                        if req.starts_with("GET /version ") {
+                                            hits.fetch_add(1, Ordering::SeqCst);
+                                            let resp = format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                                body.len(),
+                                                body
+                                            );
+                                            if socket.write_all(resp.as_bytes()).is_err() {
+                                                break;
+                                            }
+                                        } else if req.starts_with("GET /ping ") {
+                                            let resp =
+                                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                                            if socket.write_all(resp).is_err() {
+                                                break;
+                                            }
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    Err(err)
+                                        if err.kind() == std::io::ErrorKind::WouldBlock
+                                            || err.kind() == std::io::ErrorKind::TimedOut => {}
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        let fetch_info = |key: &EngineCacheKey| -> Result<EngineInfo, CandidateError> {
+            let transport = Transport::cached(key.clone(), Duration::from_millis(500))?;
+            if let Some(info) = cached_engine_info(transport.cache_key.as_ref()) {
+                return Ok(info);
+            }
+            let info = decode_info(transport.request(Method::GET, "/version", None)?)?;
+            store_engine_info(transport.cache_key.as_ref(), &info);
+            Ok(info)
+        };
+
+        let key1 = EngineCacheKey::for_socket(path.clone(), "boot-a".into(), "inc-1".into())
+            .expect("socket key");
+        let info1 = fetch_info(&key1).unwrap();
+        assert_eq!(info1.version, artifact::ENGINE_VERSION);
+        assert_eq!(version_hits.load(Ordering::SeqCst), 1);
+
+        // Second connect with identical key skips GET /version.
+        let info2 = fetch_info(&key1).unwrap();
+        assert_eq!(info2, info1);
+        assert_eq!(version_hits.load(Ordering::SeqCst), 1);
+
+        // Changing boot_id misses cache and re-fetches /version.
+        let key_boot = EngineCacheKey::for_socket(path.clone(), "boot-b".into(), "inc-1".into())
+            .expect("socket key");
+        assert_eq!(fetch_info(&key_boot).unwrap(), info1);
+        assert_eq!(version_hits.load(Ordering::SeqCst), 2);
+
+        // Changing incarnation misses cache and re-fetches /version.
+        let key_inc = EngineCacheKey::for_socket(path.clone(), "boot-a".into(), "inc-2".into())
+            .expect("socket key");
+        assert_eq!(fetch_info(&key_inc).unwrap(), info1);
+        assert_eq!(version_hits.load(Ordering::SeqCst), 3);
+
+        // Transport error immediately evicts the cached entry so the next connect re-fetches /version.
+        drop_next.store(true, Ordering::SeqCst);
+        let transport = Transport::cached(key1.clone(), Duration::from_millis(500)).unwrap();
+        assert!(transport.request(Method::GET, "/ping", None).is_err());
+        assert!(cached_engine_info(Some(&key1)).is_none());
+        assert_eq!(fetch_info(&key1).unwrap(), info1);
+        assert_eq!(version_hits.load(Ordering::SeqCst), 4);
+
+        // Same-boot socket replacement at the identical path with identical boot_id and
+        // incarnation invalidates the cached /version observation (both for stale keys
+        // and fresh connects) and rejects a mismatched replacement version.
+        let replacement_path = path.with_extension("s2");
+        let _ = std::fs::remove_file(&replacement_path);
+        let replacement_listener = UnixListener::bind(&replacement_path).unwrap();
+        std::fs::rename(&replacement_path, &path).unwrap();
+        let stop_rep = Arc::new(AtomicBool::new(false));
+        let stop_rep_clone = Arc::clone(&stop_rep);
+        let rep_hits = Arc::new(AtomicUsize::new(0));
+        let rep_hits_clone = Arc::clone(&rep_hits);
+        let bad_version_body = serde_json::json!({
+            "Version": "99.99.99-unpinned",
+            "ApiVersion": "1.53",
+            "Os": "linux",
+            "Arch": "arm64",
+        })
+        .to_string();
+        let rep_server = std::thread::spawn(move || {
+            replacement_listener.set_nonblocking(true).unwrap();
+            let mut workers = Vec::new();
+            while !stop_rep_clone.load(Ordering::Relaxed) {
+                match replacement_listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let hits = Arc::clone(&rep_hits_clone);
+                        let body = bad_version_body.clone();
+                        workers.push(std::thread::spawn(move || {
+                            let _ = socket.set_nonblocking(false);
+                            let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+                            let mut buf = [0_u8; 4096];
+                            if let Ok(n) = socket.read(&mut buf)
+                                && n > 0
+                                && std::str::from_utf8(&buf[..n])
+                                    .unwrap_or("")
+                                    .starts_with("GET /version ")
+                            {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = socket.write_all(resp.as_bytes());
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        assert!(cached_engine_info(Some(&key1)).is_none());
+        let replaced_key =
+            EngineCacheKey::for_socket(path.clone(), "boot-a".into(), "inc-1".into())
+                .expect("replaced socket key");
+        assert_ne!(replaced_key.socket_ino, key1.socket_ino);
+        let err = fetch_info(&replaced_key).unwrap_err();
+        assert_eq!(err.code, "engine_protocol");
+        assert_eq!(rep_hits.load(Ordering::SeqCst), 1);
+
+        // Bounded capacity: inserting more than ENGINE_CACHE_CAPACITY keys never exceeds the cap.
+        for i in 0..(ENGINE_CACHE_CAPACITY + 4) {
+            let k =
+                EngineCacheKey::for_socket(path.clone(), format!("boot-cap-{i}"), "inc-cap".into())
+                    .expect("cap socket key");
+            let _ = Transport::cached(k, Duration::from_millis(500)).unwrap();
+        }
+        assert!(
+            engine_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len()
+                <= ENGINE_CACHE_CAPACITY
+        );
+
+        stop_rep.store(true, Ordering::SeqCst);
+        rep_server.join().unwrap();
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn transient_connect_refusal_retries_pre_send_and_bounds_dead_socket() {
+        let suffix = format!("{}-{}", std::process::id(), crate::node::now());
+        let dead_path = std::env::temp_dir().join(format!("hc-dead-{suffix}.sock"));
+        let _ = std::fs::remove_file(&dead_path);
+        drop(UnixListener::bind(&dead_path).unwrap());
+
+        let dead_transport = Transport::new(&dead_path, Duration::from_secs(2)).unwrap();
+        let (err, pre_send) = dead_transport
+            .request_bytes_until_classified(Method::GET, "/_ping", None, None)
+            .expect_err("permanently refused socket must fail after bounded retries");
+        assert!(pre_send, "connect refusal must remain classified pre-send");
+        assert_eq!(err.code, "engine_protocol");
+        assert!(err.message.contains("no request was sent"));
+        let _ = std::fs::remove_file(&dead_path);
+
+        let transient_path = std::env::temp_dir().join(format!("hc-retry-{suffix}.sock"));
+        let replacement_path = std::env::temp_dir().join(format!("hc-retry-rep-{suffix}.sock"));
+        let _ = std::fs::remove_file(&transient_path);
+        let _ = std::fs::remove_file(&replacement_path);
+        // Bind and drop so connect(2) returns ECONNREFUSED until the atomic rename swaps in
+        // a live listener with no ENOENT window.
+        drop(UnixListener::bind(&transient_path).unwrap());
+
+        let transient_for_thread = transient_path.clone();
+        let replacement_for_thread = replacement_path.clone();
+        let server = std::thread::spawn(move || {
+            let listener = UnixListener::bind(&replacement_for_thread).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::rename(&replacement_for_thread, &transient_for_thread).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = socket.read(&mut buf);
+            let body = "OK";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes());
+        });
+
+        let transport = Transport::new(&transient_path, Duration::from_secs(2)).unwrap();
+        let bytes = transport
+            .request_bytes_until(Method::GET, "/_ping", None, None)
+            .expect("transient ECONNREFUSED must recover within pre-send backoff");
+        assert_eq!(bytes, b"OK");
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&transient_path);
+        let _ = std::fs::remove_file(&replacement_path);
+    }
+
+    #[test]
+    fn cached_read_pool_reuses_get_connections_evicts_closed_idle_and_isolates_mutations() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let suffix = format!("{}-{}", std::process::id(), crate::node::now());
+        let sock_path = std::env::temp_dir().join(format!("hc-keepalive-{suffix}.sock"));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_for_thread = Arc::clone(&accepts);
+        let conn1_closed = Arc::new(AtomicBool::new(false));
+        let conn1_closed_for_thread = Arc::clone(&conn1_closed);
+
+        // Connection 1: serves 3 keep-alive GET requests then closes after the 3rd reply.
+        // Connection 2: serves 1 GET request after hyper's pool discards closed conn 1.
+        // Connection 3: receives 1 POST request and closes without replying -> must fail closed, zero retry.
+        let server = std::thread::spawn(move || {
+            let write_ok = |socket: &mut std::os::unix::net::UnixStream, close: bool| {
+                let body = "OK";
+                let conn = if close { "close" } else { "keep-alive" };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).unwrap();
+            };
+
+            // Conn 1: serve 3 GETs over one keep-alive connection, then drop cleanly.
+            let (mut s1, _) = listener.accept().unwrap();
+            accepts_for_thread.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 4096];
+            for _ in 0..3 {
+                let n = s1.read(&mut buf).unwrap();
+                assert!(n > 0);
+                write_ok(&mut s1, false);
+            }
+            drop(s1);
+            conn1_closed_for_thread.store(true, Ordering::SeqCst);
+
+            // Conn 2: fresh GET after conn 1 EOF was observed by hyper's pool.
+            let (mut s2, _) = listener.accept().unwrap();
+            accepts_for_thread.fetch_add(1, Ordering::SeqCst);
+            let n = s2.read(&mut buf).unwrap();
+            assert!(n > 0);
+            write_ok(&mut s2, true);
+            drop(s2);
+
+            // Conn 3: POST request -> read request and drop without replying.
+            let (mut s3, _) = listener.accept().unwrap();
+            accepts_for_thread.fetch_add(1, Ordering::SeqCst);
+            let n = s3.read(&mut buf).unwrap();
+            assert!(n > 0);
+            drop(s3);
+        });
+
+        let key = EngineCacheKey::for_socket(sock_path.clone(), "boot-ka".into(), "inc-ka".into())
+            .expect("keepalive socket key");
+        let transport = Transport::cached(key.clone(), Duration::from_secs(2)).unwrap();
+
+        // 3 sequential GETs reuse 1 connection.
+        for _ in 0..3 {
+            let bytes = transport
+                .request_bytes(Method::GET, "/_ping", None)
+                .unwrap();
+            assert_eq!(bytes, b"OK");
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Wait until the server thread has closed conn 1, then poll until hyper's
+        // background task observes EOF and opens fresh conn 2 without a fixed sleep.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !conn1_closed.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
+        assert!(conn1_closed.load(Ordering::SeqCst));
+        let mut bytes = None;
+        while Instant::now() < wait_deadline {
+            match transport.request_bytes(Method::GET, "/_ping", None) {
+                Ok(reply) => {
+                    bytes = Some(reply);
+                    break;
+                }
+                Err(_) if accepts.load(Ordering::SeqCst) == 1 => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("unexpected 4th GET error: {err:?}"),
+            }
+        }
+        assert_eq!(bytes.expect("4th GET must succeed on conn 2"), b"OK");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        // Mutation (POST) uses fresh non-pooled conn 3 and must fail closed without retrying.
+        let (err, pre_send) = transport
+            .request_bytes_until_classified(Method::POST, "/v1.53/images/prune", None, None)
+            .expect_err("dropped POST must fail closed as uncertain");
+        assert!(!pre_send);
+        assert_eq!(err.code, "engine_protocol");
+        assert_eq!(accepts.load(Ordering::SeqCst), 3);
+
+        evict_engine_cache(Some(&key));
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }
 

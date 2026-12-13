@@ -10,6 +10,10 @@ services:
     cpus: 2
     mem_limit: 6g
     volumes:
+      # The home page imports the root manifest for the stable version. Its
+      # `workspaces` field also makes Next root Turbopack at /app; without it the
+      # root is /app/site and no import that leaves the site resolves.
+      - ../package.json:/app/package.json:ro
       - ../docs:/app/docs:ro
       - ../scripts/docs:/app/scripts/docs:ro
       - ../site/app:/app/site/app:ro

@@ -1,11 +1,27 @@
 import { constants, lstatSync } from "node:fs";
-import { chmod, type FileHandle, lstat, open, readdir } from "node:fs/promises";
+import {
+  chmod,
+  type FileHandle,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  rename,
+  unlink,
+} from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
+import { GLOBAL_DAEMON_SOCKET_PATH_RECORD_FILENAME } from "../constants.ts";
 import {
   checkReplaceableChain,
   walkReplaceableChain,
 } from "../lib/path-trust.ts";
+import {
+  type DaemonPaths,
+  daemonRuntimeSocketDir,
+  getDaemonSocketFallbackError,
+  maxUnixSocketPathBytes,
+} from "./paths.ts";
 
 /**
  * hackd's local API is unauthenticated: whoever can connect to its Unix
@@ -153,6 +169,236 @@ export function diagnoseDaemonDirectory(opts: {
 }
 
 /**
+ * Ensures a short per-user runtime socket directory (`<base>/hack-<uid>/<hash>`)
+ * exists as a private (`0700`) directory owned by this user beneath a safe
+ * runtime base, with no planted entries inside it (HACK-3077).
+ */
+export async function secureRuntimeSocketDirectory(opts: {
+  readonly socketDir: string;
+}): Promise<void> {
+  const uid = process.getuid?.() ?? -1;
+  const userDir = dirname(opts.socketDir);
+  const baseDir = dirname(userDir);
+  const chain = checkReplaceableChain({
+    path: baseDir,
+    uid,
+    hackHome: null,
+  });
+  if (chain !== null) {
+    throw new Error(
+      `hackd runtime socket directory ${opts.socketDir} is not safe from other users: ${chain}`
+    );
+  }
+  await createAndSecurePrivateDirectory({
+    dir: userDir,
+    label: "hackd runtime socket directory",
+    uid,
+  });
+  await createAndSecurePrivateDirectory({
+    dir: opts.socketDir,
+    label: "hackd runtime socket directory",
+    uid,
+  });
+  const planted = await findPlantedEntry({
+    root: opts.socketDir,
+    uid,
+    depth: 0,
+  });
+  if (planted !== null) {
+    throw new Error(
+      `hackd runtime socket directory ${opts.socketDir} holds ${planted}. Review and remove it, then start hackd again`
+    );
+  }
+}
+
+async function createAndSecurePrivateDirectory(opts: {
+  readonly dir: string;
+  readonly label: string;
+  readonly uid: number;
+}): Promise<void> {
+  try {
+    await mkdir(opts.dir, { mode: 0o700 });
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `${opts.label} ${opts.dir} could not be created (${detail})`
+      );
+    }
+  }
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      opts.dir,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW
+    );
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `${opts.label} ${opts.dir} is not a plain directory (${detail}); remove or rename it and start hackd again`
+    );
+  }
+  try {
+    const info = await handle.stat();
+    if (opts.uid >= 0 && info.uid !== opts.uid) {
+      throw new Error(
+        `${opts.label} ${opts.dir} is owned by another user (uid ${info.uid}); remove or rename it and start hackd again`
+      );
+    }
+    if ((info.mode & 0o077) !== 0) {
+      try {
+        await handle.chmod(0o700);
+      } catch {
+        // Checked below.
+      }
+    }
+    const mode = (await handle.stat()).mode & 0o777;
+    if ((mode & 0o077) !== 0) {
+      throw new Error(
+        `${opts.label} ${opts.dir} is accessible to other users (mode ${mode.toString(8)}) and could not be made owner-only; fix its permissions (chmod 700 ${opts.dir}) and start hackd again`
+      );
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Atomically records the redirected API socket path under the owner-only
+ * daemon directory with mode `0600`, so later CLI commands in environments
+ * with different or unset `XDG_RUNTIME_DIR` still locate the running socket.
+ */
+export async function writeSocketPathRecord(opts: {
+  readonly recordPath: string;
+  readonly socketPath: string;
+}): Promise<void> {
+  const tempPath = `${opts.recordPath}.${process.pid}.${Date.now()}.tmp`;
+  let handle: FileHandle | null = null;
+  try {
+    handle = await open(
+      tempPath,
+      constants.O_WRONLY |
+        constants.O_CREAT |
+        constants.O_EXCL |
+        constants.O_NOFOLLOW,
+      0o600
+    );
+    await handle.writeFile(`${opts.socketPath}\n`, "utf8");
+    await handle.chmod(0o600);
+    await handle.close();
+    handle = null;
+    await rename(tempPath, opts.recordPath);
+  } catch (error: unknown) {
+    if (handle !== null) {
+      await handle.close().catch(() => undefined);
+    }
+    await unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Checks whether every Unix socket hackd creates fits within the OS
+ * `sockaddr_un.sun_path` byte limit (107 on Linux, 103 on macOS).
+ *
+ * Returns a plain-language refusal naming the exact byte limit when any
+ * socket path cannot fit (for example when no safe short runtime directory
+ * was available for a long `HACK_HOME`), or null when all paths fit.
+ */
+export function diagnoseDaemonSocketPathLengths(opts: {
+  readonly paths: DaemonPaths;
+  readonly platform?: NodeJS.Platform;
+}): string | null {
+  const platform = opts.platform ?? process.platform;
+  const limit = maxUnixSocketPathBytes(platform);
+  let platformLabel: string = platform;
+  if (platform === "darwin") {
+    platformLabel = "macOS";
+  } else if (platform === "linux") {
+    platformLabel = "Linux";
+  }
+  const candidates = [
+    opts.paths.socketPath,
+    opts.paths.daemonInternalSocketPath,
+    opts.paths.gatewayInternalSocketPath,
+  ];
+  let longestPath: string | null = null;
+  let longestBytes = limit;
+  for (const candidate of candidates) {
+    const bytes = Buffer.byteLength(candidate);
+    if (bytes > longestBytes) {
+      longestPath = candidate;
+      longestBytes = bytes;
+    }
+  }
+  if (longestPath === null) {
+    return null;
+  }
+  const fallbackError = getDaemonSocketFallbackError(opts.paths);
+  const fallbackNote = fallbackError
+    ? ` Short runtime socket directory could not be used (${fallbackError}).`
+    : "";
+  return `hackd Unix socket path ${longestPath} is ${longestBytes} bytes, exceeding the ${limit}-byte ${platformLabel} limit.${fallbackNote} Use a shorter HACK_HOME or set XDG_RUNTIME_DIR to a short private (0700) directory.`;
+}
+
+function diagnoseRuntimeSocketDirectory(opts: {
+  readonly socketDir: string;
+}): string | null {
+  const uid = process.getuid?.() ?? -1;
+  const userDir = dirname(opts.socketDir);
+  const baseDir = dirname(userDir);
+  const walk = walkReplaceableChain({
+    path: baseDir,
+    uid,
+    hackHome: null,
+    observeOnly: true,
+  });
+  if ("error" in walk) {
+    return `hackd runtime socket directory ${opts.socketDir} is not safe from other users: ${walk.error}`;
+  }
+  for (const dir of [userDir, opts.socketDir]) {
+    let info: ReturnType<typeof lstatSync>;
+    try {
+      info = lstatSync(dir);
+    } catch {
+      continue;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      return `hackd runtime socket directory ${dir} is not a plain directory; review it, remove or rename it, and start hackd again`;
+    }
+    if (uid >= 0 && info.uid !== uid) {
+      return `hackd runtime socket directory ${dir} is owned by another user (uid ${info.uid}); remove or rename it and start hackd again`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Combined read-only preflight for `hack daemon start`, `hack daemon status`,
+ * and `hack doctor`: checks state directory safety, Unix socket path byte
+ * limits, and (when sockets are redirected for a long `HACK_HOME`) runtime
+ * socket directory safety.
+ */
+export function diagnoseDaemonPaths(opts: {
+  readonly paths: DaemonPaths;
+  readonly platform?: NodeJS.Platform;
+}): string | null {
+  const runtimeSocketDir = daemonRuntimeSocketDir(opts.paths);
+  return (
+    diagnoseDaemonDirectory({ root: opts.paths.root }) ??
+    diagnoseDaemonSocketPathLengths({
+      paths: opts.paths,
+      platform: opts.platform,
+    }) ??
+    (runtimeSocketDir === null
+      ? null
+      : diagnoseRuntimeSocketDirectory({
+          socketDir: runtimeSocketDir,
+        }))
+  );
+}
+
+/**
  * An entry in the daemon directory hackd would not have created: another
  * account's, a symlink, or a regular file with other hard links (a link to
  * a file elsewhere). hackd also writes one level down (`gateway/`), so each
@@ -221,8 +467,8 @@ const TRUSTED_CONTENT_FILES = new Set([join("gateway", "tokens.json")]);
  * file are created with the process umask (`0664` under `0002`); their
  * contents decide nothing (a pid is proven before any signal), so write
  * access is removed through a handle that does not follow a link. A file
- * in {@link TRUSTED_CONTENT_FILES} is left alone for its reader to refuse.
- * Null when fine.
+ * in {@link TRUSTED_CONTENT_FILES} (or the socket-path record file) is left
+ * alone for its reader to refuse. Null when fine.
  */
 async function checkWritableFile(opts: {
   readonly path: string;
@@ -231,8 +477,12 @@ async function checkWritableFile(opts: {
   if (!opts.info.isFile() || (Number(opts.info.mode) & 0o022) === 0) {
     return null;
   }
-  const relativePath = join(basename(dirname(opts.path)), basename(opts.path));
-  if (TRUSTED_CONTENT_FILES.has(relativePath)) {
+  const baseName = basename(opts.path);
+  const relativePath = join(basename(dirname(opts.path)), baseName);
+  if (
+    TRUSTED_CONTENT_FILES.has(relativePath) ||
+    baseName === GLOBAL_DAEMON_SOCKET_PATH_RECORD_FILENAME
+  ) {
     return null;
   }
   let handle: FileHandle;

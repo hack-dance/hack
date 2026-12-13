@@ -13,7 +13,13 @@ Open the URL in the JSON output. In the main checkout you can omit `--branch`
 from all three commands. Local HTTPS needs Hack's local routing setup.
 Next.js reloads site changes and restages editorial edits under `docs/versions/`.
 Run the same `up` command again after editing site dependencies or top-level
-site configuration. To delete the docs dependency and build volumes, add
+site configuration. The container also mounts the root `package.json` read-only:
+the home page imports its version, and its `workspaces` field makes Next resolve
+imports that leave `site/`. Mount any other file the site imports from outside
+`site/` in the `docs` service too; `tests/runtime-routing-config.test.ts` fails
+otherwise. After a checkout or release that replaces the root `package.json`, run
+`hack restart docs` (with the same `--branch`): a second `up` keeps the old file.
+To delete the docs dependency and build volumes, add
 `--prune-caches --yes` **when stopping the running instance**. After a plain
 `down`, a second `down` can no longer discover those volumes.
 
@@ -98,7 +104,7 @@ The test task preserves `TMPDIR` and `HACK_SYSTEMD_DISABLE` through Turbo. For
 host checks, choose an owned fixture root with no ancestor `.hack` directory:
 private `HOME` alone does not stop project discovery walking above a fixture.
 
-Use host-native qualification for macOS Hypervisor/SmolVM/libkrun behavior, routing
+Use host-native qualification for macOS Hypervisor/hack-vmm/libkrun behavior, routing
 and trust, idle reclamation, and full-runtime resource measurements. A Linux unit
 suite or container benchmark does not establish those properties. Portable benchmark
 commands can run through `toolchain exec`; record the image, architecture, CPU/memory

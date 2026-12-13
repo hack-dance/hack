@@ -2,6 +2,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath, rename } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
+import {
+  HACK_ERROR_CODES,
+  HackCliError,
+  type HackErrorCode,
+  registerCliResultErrorObserver,
+} from "./cli-result.ts";
 import { resolveGlobalHackDir } from "./config-paths.ts";
 import { isRecord } from "./guards.ts";
 import { normalizeProjectName } from "./project-name.ts";
@@ -15,9 +21,9 @@ import {
 } from "./projects-registry-lock.ts";
 
 /**
- * The activity log (HACK-2218): `<hack home>/activity.jsonl`, one JSON line
- * per project lifecycle action, appended by every `hack up`, `down` and
- * `restart` whatever the backend, and read by `hack activity`.
+ * The activity log (HACK-2218, HACK-3243): `<hack home>/activity.jsonl`, one
+ * JSON line per project lifecycle action, appended by every `hack up`, `down`
+ * and `restart` whatever the backend, and read by `hack activity`.
  *
  * Contract:
  * - Append-only. Each record is one `write(2)` of a whole line on a file
@@ -29,8 +35,9 @@ import {
  * - Bounded: when the file would pass {@link ACTIVITY_ROTATE_BYTES} it is
  *   renamed to `activity.jsonl.1` (replacing the previous generation) under
  *   a short lock; one generation is kept.
- * - Names only: the project's registered name, a branch slug, service names
- *   and fixed enums. Never a value, an env value, a command line or a path.
+ * - Names only: the project's registered name, a branch slug, service names,
+ *   hook/phase tokens and fixed enums. Never a value, an env value, a command
+ *   line or a path.
  * - Best effort: a failure to record is swallowed and never changes the
  *   command's result or exit code.
  */
@@ -51,9 +58,39 @@ const APPEND_LOCK_WAIT_MS = 2000;
 export const ACTIVITY_ACTIONS = ["up", "down", "restart", "autostart"] as const;
 export type ActivityAction = (typeof ACTIVITY_ACTIONS)[number];
 
-/** Who asked for the action; from `HACK_ORIGIN`, `cli` when unset or unknown. */
+/**
+ * Who asked for the action: explicit `HACK_ORIGIN`, otherwise `agent` when
+ * running in a known coding-agent shell, otherwise `cli`.
+ */
 export const ACTIVITY_ORIGINS = ["cli", "app", "autostart", "agent"] as const;
 export type ActivityOrigin = (typeof ACTIVITY_ORIGINS)[number];
+
+/** Runtime backend that handled the lifecycle action. */
+export const ACTIVITY_BACKENDS = ["compose", "native"] as const;
+export type ActivityBackend = (typeof ACTIVITY_BACKENDS)[number];
+
+/**
+ * Environment variables set by known coding-agent shells. Presence with a
+ * truthy non-empty value (not `0` or `false`) marks `origin: "agent"` when
+ * `HACK_ORIGIN` is unset or empty.
+ */
+export const AGENT_ORIGIN_ENV_KEYS = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "CLAUDE_CODE_SESSION_ID",
+  "CODEX_CI",
+  "CODEX_THREAD_ID",
+  "CODEX_SANDBOX",
+  "CODEX_MANAGED_BY_NPM",
+  "CURSOR_AGENT",
+  "ANTIGRAVITY_AGENT",
+  "OPENCODE",
+  "AIDER",
+  "WINDSURF_AGENT",
+  "CLINE_TASK_ID",
+  "AMP_CURRENT_THREAD_ID",
+  "GEMINI_CLI",
+] as const;
 
 /**
  * `ok`: exit 0. `interrupted`: the command returned 130 (SIGINT) or 143
@@ -73,7 +110,12 @@ export type ActivityRecord = {
   readonly branch: string | null;
   readonly action: ActivityAction;
   readonly origin: ActivityOrigin;
+  readonly backend: ActivityBackend | null;
   readonly outcome: ActivityOutcome;
+  /** Stable CLI error code when the action failed; null on success or unknown. */
+  readonly error_code: HackErrorCode | null;
+  /** Failing lifecycle phase token (e.g. `up.before:preflight`, `compose.up`); null on success or unknown. */
+  readonly phase: string | null;
   /** Names of services that failed to start, when known. Sorted, unique. */
   readonly failed_services: readonly string[];
   readonly duration_ms: number;
@@ -81,15 +123,35 @@ export type ActivityRecord = {
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
+const PHASE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const FAILED_SERVICES_LIMIT = 32;
+const HACK_ERROR_CODE_SET: ReadonlySet<string> = new Set(HACK_ERROR_CODES);
+
+function isTruthyAgentEnvValue(value: string | undefined): boolean {
+  if (value === undefined) {
+    return false;
+  }
+  const normalized = value.trim().toLowerCase();
+  return normalized.length > 0 && normalized !== "0" && normalized !== "false";
+}
+
+export function isAgentShellEnvironment(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): boolean {
+  return AGENT_ORIGIN_ENV_KEYS.some((key) => isTruthyAgentEnvValue(env[key]));
+}
 
 export function resolveActivityOrigin(
-  raw: string | undefined = process.env.HACK_ORIGIN
+  raw: string | undefined = process.env.HACK_ORIGIN,
+  env: Readonly<Record<string, string | undefined>> = process.env
 ): ActivityOrigin {
   const value = (raw ?? "").trim();
-  return (ACTIVITY_ORIGINS as readonly string[]).includes(value)
-    ? (value as ActivityOrigin)
-    : "cli";
+  if (value.length > 0) {
+    return (ACTIVITY_ORIGINS as readonly string[]).includes(value)
+      ? (value as ActivityOrigin)
+      : "cli";
+  }
+  return isAgentShellEnvironment(env) ? "agent" : "cli";
 }
 
 export function resolveActivityPath(): string {
@@ -97,14 +159,17 @@ export function resolveActivityPath(): string {
 }
 
 // ---------------------------------------------------------------------------
-// What a running action learns about itself. Lifecycle code notes the branch
-// and failed services where it finds them; outside a recorded action these
-// notes do nothing.
+// What a running action learns about itself. Lifecycle code notes the branch,
+// backend, phase, error code and failed services where it finds them; outside
+// a recorded action these notes do nothing.
 // ---------------------------------------------------------------------------
 
 type ActivityNotes = {
   /** Undefined: nothing noted. Null: the base instance. */
   branch?: string | null;
+  backend?: ActivityBackend | null;
+  errorCode?: HackErrorCode | null;
+  phase?: string | null;
   failedServices: Set<string>;
 };
 
@@ -133,6 +198,70 @@ export function noteActivityBranch(branch: string | null): void {
   }
 }
 
+/** Note the runtime backend handling the running action (`compose` or `native`). */
+export function noteActivityBackend(backend: ActivityBackend | null): void {
+  const current = notes.getStore();
+  if (current) {
+    current.backend =
+      backend && (ACTIVITY_BACKENDS as readonly string[]).includes(backend)
+        ? backend
+        : null;
+  }
+}
+
+/** Note the stable CLI error code for the running action. */
+export function noteActivityErrorCode(code: HackErrorCode | null): void {
+  const current = notes.getStore();
+  if (current) {
+    current.errorCode = code && HACK_ERROR_CODE_SET.has(code) ? code : null;
+  }
+}
+
+/**
+ * Note the lifecycle phase token currently executing (e.g.
+ * `up.before:preflight`, `compose.up`, `native.down`). Only plain phase tokens
+ * are stored; unsafe strings are ignored.
+ */
+export function noteActivityPhase(phase: string | null): void {
+  const current = notes.getStore();
+  if (current) {
+    current.phase = phase && PHASE.test(phase) ? phase : null;
+  }
+}
+
+const LIFECYCLE_TITLE_PHASE_MAP: Readonly<Record<string, string>> = {
+  "Lifecycle (up before)": "up.before",
+  "Lifecycle (native up before)": "up.before",
+  "Lifecycle (up after)": "up.after",
+  "Lifecycle (native up after)": "up.after",
+  "Lifecycle (down before)": "down.before",
+  "Lifecycle (native down before)": "down.before",
+  "Lifecycle (down after)": "down.after",
+  "Lifecycle (native down after)": "down.after",
+  "Lifecycle (restart down before)": "restart.down.before",
+  "Lifecycle (restart down after)": "restart.down.after",
+  "Lifecycle (restart up before)": "restart.up.before",
+  "Lifecycle (restart up after)": "restart.up.after",
+};
+
+/**
+ * Build a sanitized activity phase token for a lifecycle hook
+ * (e.g. `up.before:preflight` or `up.before:hook-1`). Unsafe hook names fall
+ * back to `hook-<1-based index>` so paths or command text never reach the log.
+ */
+export function formatLifecycleHookPhase(opts: {
+  readonly title: string;
+  readonly serviceName: string;
+  readonly index: number;
+}): string {
+  const stage = LIFECYCLE_TITLE_PHASE_MAP[opts.title] ?? "lifecycle";
+  const safeHook = NAME.test(opts.serviceName)
+    ? opts.serviceName
+    : `hook-${opts.index + 1}`;
+  const candidate = `${stage}:${safeHook}`;
+  return PHASE.test(candidate) ? candidate : `${stage}:hook-${opts.index + 1}`;
+}
+
 /** Note services that failed to start in the running action (names only). */
 export function noteActivityFailedServices(
   services: readonly (string | undefined)[]
@@ -148,6 +277,31 @@ export function noteActivityFailedServices(
   }
 }
 
+registerCliResultErrorObserver((code) => {
+  noteActivityErrorCode(code);
+});
+
+function inferActivityErrorCode(error: unknown): HackErrorCode {
+  if (error instanceof HackCliError) {
+    return error.code;
+  }
+  if (error instanceof Error) {
+    switch (error.name) {
+      case "CliUsageError":
+        return "E_USAGE";
+      case "MissingProjectContextError":
+        return "E_PROJECT_NOT_FOUND";
+      case "ProjectEnvKeyMissingError":
+      case "SecretStoreKeyUnavailableError":
+      case "RegistryCredentialPreflightError":
+        return "E_ENV_KEY_MISSING";
+      default:
+        break;
+    }
+  }
+  return "E_UNEXPECTED";
+}
+
 /**
  * Run a lifecycle action and append its record afterwards. The result (or
  * error) of `run` is returned (or thrown) unchanged; recording never fails
@@ -159,6 +313,8 @@ export async function recordActivity(opts: {
   readonly project: () => Promise<string | null>;
   /** An explicit `--branch`, used when the action noted none. */
   readonly branch?: string;
+  /** Initial runtime backend, used when the action noted none. */
+  readonly backend?: ActivityBackend;
   readonly run: () => Promise<number>;
   readonly now?: () => number;
 }): Promise<number> {
@@ -167,11 +323,21 @@ export async function recordActivity(opts: {
   }
   const now = opts.now ?? Date.now;
   const started = now();
-  const current: ActivityNotes = { failedServices: new Set() };
+  const current: ActivityNotes = {
+    backend: opts.backend,
+    failedServices: new Set(),
+  };
   let exitCode = 1;
   try {
     exitCode = await notes.run(current, opts.run);
     return exitCode;
+  } catch (error: unknown) {
+    if (error instanceof HackCliError) {
+      current.errorCode = error.code;
+    } else if (!current.errorCode) {
+      current.errorCode = inferActivityErrorCode(error);
+    }
+    throw error;
   } finally {
     try {
       const record = buildActivityRecord({
@@ -181,7 +347,10 @@ export async function recordActivity(opts: {
         project: await opts.project().catch(() => null),
         branch:
           current.branch === undefined ? (opts.branch ?? null) : current.branch,
+        backend: current.backend ?? null,
         exitCode,
+        errorCode: current.errorCode ?? null,
+        phase: current.phase ?? null,
         failedServices: [...current.failedServices],
       });
       await appendActivityRecord({ record });
@@ -200,6 +369,9 @@ export function buildActivityRecord(opts: {
   readonly exitCode: number;
   readonly failedServices: readonly string[];
   readonly origin?: ActivityOrigin;
+  readonly backend?: ActivityBackend | null;
+  readonly errorCode?: HackErrorCode | null;
+  readonly phase?: string | null;
 }): ActivityRecord {
   let outcome: ActivityOutcome = "failed";
   if (opts.exitCode === 0) {
@@ -207,6 +379,21 @@ export function buildActivityRecord(opts: {
   } else if (opts.exitCode === 130 || opts.exitCode === 143) {
     outcome = "interrupted";
   }
+  const backend =
+    opts.backend &&
+    (ACTIVITY_BACKENDS as readonly string[]).includes(opts.backend)
+      ? opts.backend
+      : null;
+  const errorCode =
+    outcome !== "ok" &&
+    opts.errorCode &&
+    HACK_ERROR_CODE_SET.has(opts.errorCode)
+      ? opts.errorCode
+      : null;
+  const phase =
+    outcome !== "ok" && opts.phase && PHASE.test(opts.phase)
+      ? opts.phase
+      : null;
   return {
     v: ACTIVITY_SCHEMA_VERSION,
     ts: new Date(opts.startedAt).toISOString(),
@@ -214,7 +401,10 @@ export function buildActivityRecord(opts: {
     branch: opts.branch && NAME.test(opts.branch) ? opts.branch : null,
     action: opts.action,
     origin: opts.origin ?? resolveActivityOrigin(),
+    backend,
     outcome,
+    error_code: errorCode,
+    phase,
     failed_services: [...new Set(opts.failedServices)]
       .filter((name) => SERVICE.test(name))
       .sort()
@@ -563,13 +753,44 @@ export function parseActivityText(text: string): ActivityRecord[] {
         branch: parsed.branch,
         action: parsed.action,
         origin: parsed.origin,
+        backend: parsed.backend ?? null,
         outcome: parsed.outcome,
+        error_code: parsed.error_code ?? null,
+        phase: parsed.phase ?? null,
         failed_services: [...parsed.failed_services],
         duration_ms: parsed.duration_ms,
       });
     }
   }
   return records;
+}
+
+function isOptionalBackend(
+  value: unknown
+): value is ActivityBackend | null | undefined {
+  return (
+    value === undefined ||
+    value === null ||
+    (ACTIVITY_BACKENDS as readonly unknown[]).includes(value)
+  );
+}
+
+function isOptionalErrorCode(
+  value: unknown
+): value is HackErrorCode | null | undefined {
+  return (
+    value === undefined ||
+    value === null ||
+    (typeof value === "string" && HACK_ERROR_CODE_SET.has(value))
+  );
+}
+
+function isOptionalPhase(value: unknown): value is string | null | undefined {
+  return (
+    value === undefined ||
+    value === null ||
+    (typeof value === "string" && PHASE.test(value))
+  );
 }
 
 function isActivityRecord(value: unknown): value is ActivityRecord {
@@ -584,7 +805,10 @@ function isActivityRecord(value: unknown): value is ActivityRecord {
       (typeof value.branch === "string" && NAME.test(value.branch))) &&
     (ACTIVITY_ACTIONS as readonly unknown[]).includes(value.action) &&
     (ACTIVITY_ORIGINS as readonly unknown[]).includes(value.origin) &&
+    isOptionalBackend(value.backend) &&
     (ACTIVITY_OUTCOMES as readonly unknown[]).includes(value.outcome) &&
+    isOptionalErrorCode(value.error_code) &&
+    isOptionalPhase(value.phase) &&
     Array.isArray(value.failed_services) &&
     value.failed_services.length <= FAILED_SERVICES_LIMIT &&
     value.failed_services.every(

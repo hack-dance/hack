@@ -1,6 +1,8 @@
 # AX target and result contract (provisional)
 
-Status: **provisional decision record** (HACK-1144, WU31). Every command name,
+> Contributor reference: this provisional decision record documents internal agent-experience (AX) contracts for Hack contributors rather than a stable end-user interface.
+
+Status: **provisional decision record**. Every command name,
 tool name, field, reason and retry value on this page can still change in the
 agent-experience (AX) compatibility review. It is not a stable interface
 promise. Fields and codes that the review must confirm are marked
@@ -201,8 +203,8 @@ it returns `data: null` for any other.
 
 ## Result semantics for future operations
 
-These rules are recorded for the operations that will consume targets (WU20,
-WU21). The inspector itself only produces snapshots.
+These rules are recorded for the future operations that will consume targets.
+The inspector itself only produces snapshots.
 
 - Separate **accepted work**, **terminal result** and **bounded observation**.
   Work that failed but was observed successfully is not task success.
@@ -260,4 +262,4 @@ The fixtures live in `tests/project-target-inspect.test.ts`.
   rule that critical blockers survive pagination applies to later list
   operations.
 - **Capability-limited clients and unknown provenance.** Not modeled.
-- WU20, WU21 and WU28 runtime and AX gates remain open.
+- Runtime and broader AX compatibility gates remain open.

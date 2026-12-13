@@ -277,6 +277,30 @@ async function fixture(withEnvironment = true) {
       if (opts.args[1] === "check-project-share") {
         return { source_admitted: true, pool_initialized: false };
       }
+      if (opts.args[1] === "admit-images") {
+        const references = JSON.parse(
+          new TextDecoder().decode(opts.privateInput)
+        ) as string[];
+        const policyFlags = opts.args.slice(3);
+        const results: unknown[] = [];
+        for (const reference of references) {
+          results.push(
+            await dependencies.invoke!({
+              ...opts,
+              args: [
+                "runtime",
+                "admit-image",
+                "--reference",
+                reference,
+                "--json",
+                ...policyFlags,
+              ],
+              privateInput: undefined,
+            })
+          );
+        }
+        return results;
+      }
       if (opts.args[1] === "admit-image") {
         return { reference: opts.args[3], kind: "docker_hub" };
       }

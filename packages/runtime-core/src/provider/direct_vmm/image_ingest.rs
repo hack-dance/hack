@@ -1,0 +1,219 @@
+//! Bridge between `runtime-core`'s authenticated OCI registry fetcher and `hack-image-store`.
+//!
+//! Converts OCI image archives into content-addressed, read-only EROFS layers, plans
+//! deduplicated multi-image virtio-blk disk layouts (`plan-stack`), and enforces
+//! pinned-safe storage budgets (`gc`).
+
+use crate::provider::process;
+use crate::{Candidate, CandidateError};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const IMAGE_STORE_BINARY_ENV: &str = "HACK_IMAGE_STORE_BINARY";
+const IMAGE_STORE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default EROFS store root under the candidate's state root.
+pub fn default_store_root(candidate: &Candidate) -> PathBuf {
+    candidate.state_root.join("cache/erofs-store")
+}
+
+/// Disk entry emitted by `hack-image-store plan-stack`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlannedErofsDisk {
+    pub id: String,
+    pub path: String,
+    pub format: String,
+    pub read_only: bool,
+    pub guest_device: String,
+    pub diff_id: String,
+    pub erofs_sha256: String,
+    pub erofs_bytes: u64,
+}
+
+/// Per-image EROFS device stack emitted by `hack-image-store plan-stack`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlannedStackImage {
+    pub image_ref: String,
+    pub erofs_devices: Vec<String>,
+}
+
+/// Deduplicated multi-image EROFS disk plan for a per-project microVM.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StackImagePlan {
+    pub block_size: String,
+    pub unique_layer_count: usize,
+    pub total_layer_references: usize,
+    pub deduplicated_layers_saved: usize,
+    pub total_erofs_bytes: u64,
+    pub deduplicated_bytes_saved: u64,
+    pub disks: Vec<PlannedErofsDisk>,
+    pub images: Vec<PlannedStackImage>,
+}
+
+/// Typed CLI wrapper for `hack-image-store`.
+#[derive(Debug, Clone)]
+pub struct ImageStoreCli {
+    binary: PathBuf,
+}
+
+impl ImageStoreCli {
+    /// Resolve `hack-image-store` from `HACK_IMAGE_STORE_BINARY`, sibling of `hack-vmm`,
+    /// or `assets/native/hack-image-store`.
+    pub fn resolve(candidate: &Candidate, vmm_binary: &Path) -> Result<Self, CandidateError> {
+        if let Ok(raw) = std::env::var(IMAGE_STORE_BINARY_ENV) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if !path.is_absolute() || !path.is_file() {
+                    return Err(CandidateError::new(
+                        "hack_image_store_invalid",
+                        format!(
+                            "{IMAGE_STORE_BINARY_ENV} must point to an existing executable file."
+                        ),
+                    ));
+                }
+                return Ok(Self { binary: path });
+            }
+        }
+        let mut search = Vec::new();
+        if let Some(dir) = vmm_binary.parent() {
+            search.push(dir.join("hack-image-store"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                search.push(dir.join("hack-image-store"));
+            }
+        }
+        search.push(
+            candidate
+                .state_root
+                .join("providers/hack-vmm/bin/hack-image-store"),
+        );
+        for path in search {
+            if path.is_file() {
+                return Ok(Self { binary: path });
+            }
+        }
+        Err(CandidateError::new(
+            "hack_image_store_missing",
+            "hack-image-store binary not found beside hack-vmm; run candidate bundle build or set HACK_IMAGE_STORE_BINARY.",
+        ))
+    }
+
+    pub fn from_binary(binary: PathBuf) -> Self {
+        Self { binary }
+    }
+
+    pub fn binary(&self) -> &Path {
+        &self.binary
+    }
+
+    /// Ingest an OCI archive tarball (such as output from `registry_image::acquire`) into the EROFS store.
+    pub fn ingest_oci_archive(
+        &self,
+        store_dir: &Path,
+        archive_path: &Path,
+        image_ref: &str,
+        platform: &str,
+    ) -> Result<serde_json::Value, CandidateError> {
+        self.invoke_json(&[
+            "ingest-oci-archive".to_owned(),
+            "--store".to_owned(),
+            store_dir.display().to_string(),
+            "--archive".to_owned(),
+            archive_path.display().to_string(),
+            "--ref".to_owned(),
+            image_ref.to_owned(),
+            "--platform".to_owned(),
+            platform.to_owned(),
+            "--block-size".to_owned(),
+            "4k".to_owned(),
+            "--json".to_owned(),
+        ])
+    }
+
+    /// Produce a deduplicated multi-image EROFS virtio-blk disk plan for all images in a project.
+    pub fn plan_stack(
+        &self,
+        store_dir: &Path,
+        image_refs: &[String],
+    ) -> Result<StackImagePlan, CandidateError> {
+        if image_refs.is_empty() {
+            return Err(CandidateError::new(
+                "empty_stack_images",
+                "Cannot plan direct-vmm EROFS stack with zero images.",
+            ));
+        }
+        let mut args = vec![
+            "plan-stack".to_owned(),
+            "--store".to_owned(),
+            store_dir.display().to_string(),
+            "--block-size".to_owned(),
+            "4k".to_owned(),
+            "--json".to_owned(),
+        ];
+        for r in image_refs {
+            args.push("--ref".to_owned());
+            args.push(r.clone());
+        }
+        let value = self.invoke_json(&args)?;
+        serde_json::from_value(value).map_err(|e| {
+            CandidateError::new(
+                "hack_image_store_protocol",
+                format!("Invalid plan-stack JSON from hack-image-store: {e}"),
+            )
+        })
+    }
+
+    /// Run pinned-safe garbage collection enforcing `max_bytes` while protecting active `pinned_refs`.
+    pub fn gc(
+        &self,
+        store_dir: &Path,
+        max_bytes: Option<u64>,
+        pinned_refs: &[String],
+        dry_run: bool,
+    ) -> Result<serde_json::Value, CandidateError> {
+        let mut args = vec![
+            "gc".to_owned(),
+            "--store".to_owned(),
+            store_dir.display().to_string(),
+            "--json".to_owned(),
+        ];
+        if let Some(limit) = max_bytes {
+            args.push("--max-bytes".to_owned());
+            args.push(limit.to_string());
+        }
+        for pinned in pinned_refs {
+            args.push("--pin-ref".to_owned());
+            args.push(pinned.clone());
+        }
+        if dry_run {
+            args.push("--dry-run".to_owned());
+        }
+        self.invoke_json(&args)
+    }
+
+    fn invoke_json(&self, args: &[String]) -> Result<serde_json::Value, CandidateError> {
+        let mut cmd = process::clean_command(&self.binary);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = process::capture(cmd.args(&arg_refs), IMAGE_STORE_TIMEOUT)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(8192)]);
+            return Err(CandidateError::new(
+                "hack_image_store_failed",
+                format!(
+                    "hack-image-store exited {}: {}",
+                    output.status,
+                    stderr.trim()
+                ),
+            ));
+        }
+        serde_json::from_slice(&output.stdout).map_err(|e| {
+            CandidateError::new(
+                "hack_image_store_protocol",
+                format!("Invalid JSON output from hack-image-store: {e}"),
+            )
+        })
+    }
+}

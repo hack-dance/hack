@@ -105,6 +105,23 @@ test("global proxy.bind_address is validated before writing (HACK-2055)", async 
   );
 });
 
+test("global containers.host_ca_bundle accepts off, auto or an absolute path", async () => {
+  const { runCli } = await import("../src/cli/run.ts");
+  const path = process.env.HACK_GLOBAL_CONFIG_PATH ?? "";
+  const key = "containers.host_ca_bundle";
+  const stored = async () =>
+    JSON.parse(await readFile(path, "utf8")).containers.host_ca_bundle;
+  for (const value of ["auto", "/etc/ssl/corp-bundle.pem", "off"]) {
+    expect(await runCli(["config", "set", "--global", key, value])).toBe(0);
+    expect(await stored()).toBe(value);
+  }
+  // A relative path would mean a different file from each directory.
+  for (const bad of ["certs/ca.pem", ""]) {
+    expect(await runCli(["config", "set", "--global", key, bad])).not.toBe(0);
+  }
+  expect(await stored()).toBe("off");
+});
+
 test("project config rejects the global-only default_domain key", async () => {
   const repoRoot = join(
     requireFixtureRoot(tempDir, "config-command fixture"),

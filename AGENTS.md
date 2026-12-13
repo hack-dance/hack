@@ -102,6 +102,9 @@ or unresolved concern. Do not skip a required gate or weaken an assertion to get
   provides portable `rust`/`rust-check` tasks; native effects require native tests.
 - Use `tests/e2e/` for CLI workflows. Run runtime tests in isolated fixtures; do not
   overlap stateful tests against the same checkout, daemon, ports, or containers.
+- Before source CLI tests, assert fixture daemon sockets under `HACK_HOME`/`HOME` fit `sun_path` (macOS ~104 bytes, Linux ~108, including NUL; leave margin).
+  Long fixture `HOME` can silently route the client away from the fake under `HACK_HOME`; keep sockets inside the fixture.
+  Verify calls reach the fake; a provider label alone cannot prove a Docker fake answered if another engine returns the same label.
 
 For release-critical lifecycle or concurrency changes, use the TLA+ guide and
 maintain [the model coverage map](docs/reference/v5-model-coverage.md): invariant,

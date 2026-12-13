@@ -1,21 +1,26 @@
 # Qualify a project on the native preview
 
-Stable v5 `hack` runs on Compose. The native backend is an opt-in preview on
-Apple Silicon macOS through the separate `hack-next` channel. Use it only for
+> Contributor reference: this page documents internal project-qualification procedures for Hack contributors rather than general end-user CLI documentation.
+
+Test the native backend on Apple Silicon macOS through the separate
+`hack-next` channel. The [release qualification plan](v5-release-readiness.md)
+covers the intended stable default and its fallback. Use native only for
 projects you have qualified. Keep running other projects on stable `hack` until
 each project's actual workflow passes on native. Publishing a prerelease or passing hosted CI does not establish application
 compatibility, lower resource use or whole-product readiness.
 
 ## No forced migration
 
-The [version-pinned candidate installer](candidate-install.md) provides `hack-next`
+The [version-pinned prerelease installer](candidate-install.md) provides `hack-next`
 next to stable `hack`. It does not replace your stable `hack`, edit PATH, convert
 projects, move volumes, enable DNS or trust, or start a VM. On the default native
-backend, candidate homes and stable state are separate; an explicit Compose test
+backend, prerelease homes and stable state are separate; an explicit Compose test
 uses your own Hack home. Do not alias `hack` to `hack-next` as a rollout step.
 
-Each candidate upgrade starts fresh native and CLI homes. Retained bundles keep
-their original homes; selecting another version does not migrate application data.
+Current managers reuse the receipt-owned native and CLI homes on upgrade.
+Older installations can have separate homes. Check the selected home and
+verify data through the application on both versions. Selecting another
+version does not migrate application data.
 Returning to stable selects the existing stable environment, not a conversion of
 native disks into Docker volumes. Verify retained data through the owning version
 before calling a rollback successful.
@@ -30,15 +35,15 @@ These commands do not establish that an arbitrary project can run natively.
 
 ## Expand one project at a time
 
-1. Install an explicit published version in a separate candidate root. Verify its
+1. Install an explicit published version in a separate prerelease root. Verify its
    source revision, checksums and signatures using the installer. Record version,
    source, host, selected home and project; keep secret values out of the receipt.
 2. Use a disposable project with synthetic data first. Prepare its provider through
-   the [candidate guide](native-candidate.md), with admitted storage and an explicitly
+   the [native preview guide](native-candidate.md), with admitted storage and an explicitly
    approved source share and network policy. A refused guard is a result to inspect,
    not permission to change host security, erase evidence or raise resource limits.
    Test the backend the project will use. On Apple Silicon macOS, `hack-next` defaults to native.
-   `HACK_RUNTIME_BACKEND=compose hack-next` runs the same candidate on Compose with
+   `HACK_RUNTIME_BACKEND=compose hack-next` runs the same prerelease on Compose with
    your own Hack home, so global routing, DNS and CA trust are checked too. See
    [Test both backends](candidate-install.md#test-both-backends), including why
    stable `hack` must not run against the same home at the same time. For a Compose
@@ -65,9 +70,9 @@ These commands do not establish that an arbitrary project can run natively.
 
 ## Know the current boundaries
 
-| Surface | Dogfooding rule |
+| Surface | Qualification rule |
 | --- | --- |
-| Apple Silicon macOS | Supported candidate host; provider and app acceptance remain separate |
+| Apple Silicon macOS | Supported native preview host; provider and app acceptance remain separate |
 | Authored native commands | Foreground `up`/`restart`, owner-mediated `down`, saved `ps`, finite logs and noninteractive exec; bounded one-off run refuses mounted members. See the [exact contract](../reference/native-authored-commands.md) |
 | Compose-file native frontend | Has a separate [integration contract](native-candidate.md#frontend-integration-status); do not infer parity between frontends |
 | Environment changes | Do not assume changing a target, profile or overlay updates an already admitted graph |
@@ -78,5 +83,5 @@ These commands do not establish that an arbitrary project can run natively.
 
 An unresolved required application failure keeps that project on Compose. Record a
 value-free refusal and preserve its owned state for diagnosis. Use ordinary owned
-stop commands; do not prune, reset receipts or copy an old candidate's state into
+stop commands; do not prune, reset receipts or copy an old prerelease's state into
 a new version to make a test pass.

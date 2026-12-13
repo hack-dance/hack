@@ -82,7 +82,7 @@ mod tests {
 
     #[test]
     fn both_layouts_charge_their_encoded_paths() {
-        assert_eq!(crate::provider::artifact::UPSTREAM_VERSION, "1.35.4");
+        assert_eq!(crate::provider::artifact::VMM_PROVIDER_VERSION, "0.1.0");
         for (layout, bridges, dependencies, reserved) in [
             (PoolLayout::Legacy, 2, 1, 2040),
             (PoolLayout::CompactV1, 16, 8, 1973),

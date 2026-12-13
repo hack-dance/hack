@@ -498,11 +498,12 @@ fn service_exec_inner(
     }
     let has_foreground_owner = receipt.relay_startup.is_some();
     let run_id = receipt.run.clone();
+    let expected_generation = options.expected_generation.to_owned();
     drop(engine);
     let post_verified = if !has_foreground_owner {
         true
     } else {
-        post_exec_owner_verified(candidate, &run_id, options.expected_generation)
+        post_exec_owner_verified(candidate, &run_id, &expected_generation)
     };
     Ok(ServiceExecResult {
         exit_code: result.exit_code,
@@ -1150,7 +1151,11 @@ mod tests {
                 "code": "graph_owner_unavailable",
             }),
         ] {
-            assert!(!owner_status_confirms_post_exec(&degraded, &run, &generation));
+            assert!(!owner_status_confirms_post_exec(
+                &degraded,
+                &run,
+                &generation
+            ));
         }
     }
 }

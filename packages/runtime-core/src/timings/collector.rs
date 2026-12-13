@@ -13,6 +13,64 @@ pub trait Sink: Send + Sync {
         4096
     }
 }
+
+struct MemorySinkState {
+    lines: Vec<String>,
+    bytes: usize,
+}
+
+/// Bounded in-memory sink for forwarding span records across long-lived RPC boundaries.
+pub struct MemorySink {
+    max_lines: usize,
+    max_bytes: usize,
+    state: Mutex<MemorySinkState>,
+}
+
+impl MemorySink {
+    pub fn bounded(max_lines: usize, max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_lines,
+            max_bytes,
+            state: Mutex::new(MemorySinkState {
+                lines: Vec::new(),
+                bytes: 0,
+            }),
+        })
+    }
+
+    pub fn take_lines(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|mut state| {
+                state.bytes = 0;
+                std::mem::take(&mut state.lines)
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Sink for MemorySink {
+    fn write_line(&self, line: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(line) else {
+            return false;
+        };
+        let trimmed = text.trim_end_matches('\n');
+        if trimmed.is_empty() || trimmed.len() > LINE_LIMIT {
+            return false;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.lines.len() >= self.max_lines
+            || state.bytes.saturating_add(trimmed.len()) > self.max_bytes
+        {
+            return false;
+        }
+        state.bytes += trimmed.len();
+        state.lines.push(trimmed.to_owned());
+        true
+    }
+}
 #[derive(Clone)]
 /// Capture this handle for work on another thread; never infer parentage from arrival order.
 pub struct Parent {
@@ -188,6 +246,14 @@ impl Collector {
                 dropped: 0,
             }),
         }))
+    }
+    pub(crate) fn forward_line(&self, line: &str) {
+        let Some(record) = Record::parse_line(line) else {
+            return;
+        };
+        if record.valid() && record.trace == self.config.trace && record.parent.is_some() {
+            self.emit(record);
+        }
     }
     fn emit(&self, record: Record) {
         let Ok(mut state) = self.state.lock() else {

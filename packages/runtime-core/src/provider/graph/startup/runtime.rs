@@ -3480,74 +3480,97 @@ mod sleep_cleanup_tests {
 
     #[test]
     fn dependency_refresh_noop_checks_every_precondition() {
-        let env = TestEnv::new("hack-relay-dependency-refresh-noop");
-        let run = "f".repeat(64);
+        let env = TestEnv::new("hack-relay-noop");
+        let run = "f".repeat(32);
         let web_id = "2".repeat(64);
-        let (mut runtime, mut receipt, root) = make_sleeping_relay_setup(&env, &run, &web_id);
-        receipt.phase = "ready-observed".into();
-        receipt.relay_startup.as_mut().unwrap().services.clear();
-        assert!(runtime.dependency_refresh_noop(&receipt, &root));
+        let root = env.candidate.state_root.join("run/graphs").join(&run);
 
-        // 1. Active one-off job targets
-        runtime.job_targets.insert("job".into(), Vec::new());
-        assert!(!runtime.dependency_refresh_noop(&receipt, &root));
-        runtime.job_targets.clear();
-        assert!(runtime.dependency_refresh_noop(&receipt, &root));
+        let _ = with_provider(
+            &env.candidate,
+            root.join("state.json"),
+            |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_reply());
+                }
+                panic!("unexpected request {method} {path}");
+            },
+            |_, _, _| panic!("dependency_refresh_noop must not execute guest work"),
+            || {
+                let (mut runtime, mut receipt, root) =
+                    make_sleeping_relay_setup(&env, &run, &web_id);
+                receipt.phase = "ready-observed".into();
+                receipt.relay_startup.as_mut().unwrap().services.clear();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
 
-        // 2. Admitted host dependencies
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = HostEndpoint::capture(
-            std::process::id() as i32,
-            listener.local_addr().unwrap().port(),
-        )
-        .unwrap();
-        runtime.dependencies.insert(
-            ("web".into(), "host-db".into()),
-            Dependency {
-                service: "web".into(),
-                binding: "host-db".into(),
-                slot: 0,
-                port: 5432,
-                aliases: Vec::new(),
-                endpoint,
-                refresh: None,
+                // 1. Active one-off job targets
+                runtime.job_targets.insert("job".into(), Vec::new());
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                runtime.job_targets.clear();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 2. Admitted host dependencies
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let endpoint = HostEndpoint::capture(
+                    std::process::id() as i32,
+                    listener.local_addr().unwrap().port(),
+                )
+                .unwrap();
+                runtime.dependencies.insert(
+                    ("web".into(), "host-db".into()),
+                    Dependency {
+                        service: "web".into(),
+                        binding: "host-db".into(),
+                        slot: 0,
+                        port: 5432,
+                        aliases: Vec::new(),
+                        endpoint,
+                        refresh: None,
+                    },
+                );
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                runtime.dependencies.clear();
+                drop(listener);
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 3. Non-ready phase
+                receipt.phase = "sleeping".into();
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                receipt.phase = "ready-observed".into();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 4. Extending in progress
+                receipt.extending.insert("api".into());
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                receipt.extending.clear();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 5. Admitted relay startup service bindings
+                attach_host_dependency_service(&mut receipt);
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                receipt.relay_startup.as_mut().unwrap().services.clear();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 6. Pending one-off.json record
+                let one_off = root.join("one-off.json");
+                fs::write(&one_off, b"{}").unwrap();
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                fs::remove_file(&one_off).unwrap();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 7. Incomplete dependency-rebind.json journal
+                let rebind_journal = root.join("dependency-rebind.json");
+                fs::write(&rebind_journal, b"{\"phase\":\"intent\"}").unwrap();
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                fs::remove_file(&rebind_journal).unwrap();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
+
+                // 8. Pending dependency-rebind.pending journal
+                let rebind_pending = root.join("dependency-rebind.pending");
+                fs::write(&rebind_pending, b"{}").unwrap();
+                assert!(!runtime.dependency_refresh_noop(&receipt, &root));
+                fs::remove_file(&rebind_pending).unwrap();
+                assert!(runtime.dependency_refresh_noop(&receipt, &root));
             },
         );
-        assert!(!runtime.dependency_refresh_noop(&receipt, &root));
-        runtime.dependencies.clear();
-        drop(listener);
-        assert!(runtime.dependency_refresh_noop(&receipt, &root));
-
-        // 3. Non-ready phase
-        receipt.phase = "sleeping".into();
-        assert!(!runtime.dependency_refresh_noop(&receipt, &root));
-        receipt.phase = "ready-observed".into();
-        assert!(runtime.dependency_refresh_noop(&receipt, &root));
-
-        // 4. Extending in progress
-        receipt.extending.insert("api".into());
-        assert!(!runtime.dependency_refresh_noop(&receipt, &root));
-        receipt.extending.clear();
-        assert!(runtime.dependency_refresh_noop(&receipt, &root));
-
-        // 5. Admitted relay startup service bindings
-        attach_host_dependency_service(&mut receipt);
-        assert!(!runtime.dependency_refresh_noop(&receipt, &root));
-        receipt.relay_startup.as_mut().unwrap().services.clear();
-        assert!(runtime.dependency_refresh_noop(&receipt, &root));
-
-        // 6. Pending one-off.json record
-        let one_off = root.join("one-off.json");
-        fs::write(&one_off, b"{}").unwrap();
-        assert!(!runtime.dependency_refresh_noop(&receipt, &root));
-        fs::remove_file(&one_off).unwrap();
-        assert!(runtime.dependency_refresh_noop(&receipt, &root));
-
-        // 7. Incomplete dependency-rebind.json journal
-        let rebind_journal = root.join("dependency-rebind.json");
-        fs::write(&rebind_journal, b"{\"phase\":\"intent\"}").unwrap();
-        assert!(!runtime.dependency_refresh_noop(&receipt, &root));
-        fs::remove_file(&rebind_journal).unwrap();
-        assert!(runtime.dependency_refresh_noop(&receipt, &root));
     }
 }

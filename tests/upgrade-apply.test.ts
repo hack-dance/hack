@@ -1955,3 +1955,69 @@ test("permission repair selects only weak candidates and preserves owner bits", 
     expect(await tree(linked)).toEqual(before);
   }
 }, 60_000);
+
+test("interrupted apply resume refuses selection overrides (--only, --project, --snapshot-root) without mutating files", async () => {
+  const a = await project("app-a");
+  const b = await project("app-b");
+  await writeRegistry([a, b]);
+  let interrupted = false;
+  await expect(
+    runUpgradeApply({
+      report: await check(),
+      home,
+      dryRun: false,
+      only: ["ignore-rules"],
+      collect: collectUpgradeSnapshotTargets,
+      checkpoint: async (boundary) => {
+        if (boundary === "target-started" && !interrupted) {
+          interrupted = true;
+          throw new Error("fixture interruption during selection");
+        }
+      },
+    })
+  ).rejects.toThrow("fixture interruption during selection");
+
+  const snapshots = await listUpgradeSnapshots({});
+  expect(snapshots.length).toBe(1);
+  const manifestPath = snapshots[0]?.manifestPath;
+  if (!manifestPath) {
+    throw new Error("Expected snapshot manifest from interrupted apply");
+  }
+  const beforeRefusal = await tree(root);
+
+  for (const override of [
+    { only: ["ignore-rules"] as const },
+    { project: "app-b" },
+    { snapshotRoot: join(root, "alt-snapshots") },
+  ]) {
+    const refused = await runUpgradeApply({
+      report: await check(),
+      home,
+      dryRun: false,
+      resumeManifest: manifestPath,
+      collect: collectUpgradeSnapshotTargets,
+      ...override,
+    });
+    expect(refused.status).toBe("refused");
+    if (refused.status === "refused") {
+      expect(refused.message).toContain("do not combine --resume");
+    }
+  }
+  expect(await tree(root)).toEqual(beforeRefusal);
+
+  // Plain resume without overrides completes the saved selection cleanly.
+  const resumed = await runUpgradeApply({
+    report: await check(),
+    home,
+    dryRun: false,
+    resumeManifest: manifestPath,
+    collect: collectUpgradeSnapshotTargets,
+  });
+  expect(resumed.status).toBe("applied");
+  if (resumed.status === "applied") {
+    expect(resumed.targets.map((entry) => entry.scope).sort()).toEqual([
+      "app-a",
+      "app-b",
+    ]);
+  }
+}, 60_000);

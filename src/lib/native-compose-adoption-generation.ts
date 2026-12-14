@@ -21,7 +21,7 @@ import {
 } from "./native-compose-adoption-branch.ts";
 import { assertSavedLegacyComposeBuildSource } from "./native-compose-adoption-build.ts";
 import { inspectLegacyComposeRetainedBuildImages } from "./native-compose-adoption-build-images.ts";
-import { acquireLegacyComposeAdoptionCheckout } from "./native-compose-adoption-checkout.ts";
+import { holdLegacyComposeAdoptionProject } from "./native-compose-adoption-checkout.ts";
 import { admitLegacyComposeCandidate } from "./native-compose-adoption-compiler.ts";
 import {
   legacyComposeAdoptionCandidateSupported,
@@ -99,7 +99,6 @@ import {
   type HeldDirectory,
   hasCode,
   holdDirectory,
-  holdProjectDirectory,
   isDirectoryModeRefusal,
   keys,
   markDirectoryModeRefusal,
@@ -2166,23 +2165,47 @@ async function requireFirstSliceLayout(ctx: Context, input: PrivateInputs) {
 }
 async function requireStopped(
   ctx: Context,
-  binding: LegacyComposeVerifiedBinding
+  binding: LegacyComposeVerifiedBinding,
+  rollback?: ActiveCandidate["kind"]
 ) {
   const states = await inspectLegacyComposeContainerStates({
     binding,
     signal: ctx.signal,
     timeoutMs: ctx.timeoutMs,
   });
+  const active = states.filter(
+    (state) =>
+      state.running ||
+      state.paused ||
+      !["created", "exited"].includes(state.status)
+  );
+  if (active.length === 0) {
+    return;
+  }
+  // Only ordinary running containers on an active publication can be
+  // stopped this way. Keep recovery and other states on the original path.
   if (
-    states.some(
-      (state) =>
-        state.running ||
-        state.paused ||
-        !["created", "exited"].includes(state.status)
+    !rollback ||
+    active.some(
+      (state) => !state.running || state.paused || state.status !== "running"
     )
   ) {
     refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
   }
+  // Rollback deliberately releases overrides. Never read them here to
+  // predict whether the stricter adopted down command would accept them.
+  const error = new LegacyComposeAdoptedGenerationError(
+    "E_LEGACY_ADOPTION_UNSUPPORTED"
+  );
+  const stop =
+    "stop only this project's original containers in Docker without removing them.";
+  const retry =
+    "Then retry 'hack config adopt --rollback' for the same project and branch.";
+  error.message =
+    rollback === "edited"
+      ? `The converted project is still running and its file has changed. To keep your edits, ${stop} ${retry}`
+      : `The converted project is still running. Run 'hack down' on the Compose backend for the same project and branch. If an override changed or the command refuses, ${stop} ${retry}`;
+  throw error;
 }
 async function admitCandidate(
   ctx: Context,
@@ -2468,7 +2491,7 @@ async function repinActiveCandidate(
  * Requires the published candidate. A changed file refuses with the closed
  * `E_LEGACY_ADOPTION_EDITED` sentence unless rollback asks to archive it;
  * identity drift with identical bytes refuses unless the caller accepts it
- * (lock-free reads) because locked callers re-pin first.
+ * for a lock-free read or a check before re-pinning.
  */
 async function requireActiveCandidate(
   ctx: Context,
@@ -2497,6 +2520,7 @@ async function requireActiveCandidate(
       refuse("E_LEGACY_ADOPTION_CHANGED");
     }
   }
+  return active.kind;
 }
 async function installCandidate(
   ctx: Context,
@@ -3989,14 +4013,11 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
       capturedRoute = route(),
       routingRoot = join(resolveGlobalHackDir(), "compose-routing");
     cancelled(signal);
-    for (const path of [root, join(root, ".hack")]) {
-      directories.push(await holdProjectDirectory(path));
-    }
-    const gitCheckout = await acquireLegacyComposeAdoptionCheckout({
+    const gitCheckout = await holdLegacyComposeAdoptionProject({
       projectRoot: root,
       signal,
+      directories,
     });
-    directories.push(...gitCheckout.directories);
     const rootInfo = directories[0]?.info,
       projectInfo = directories[1]?.info;
     if (!(rootInfo && projectInfo)) {
@@ -4297,24 +4318,32 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
             if (prior.publication?.phase !== "active") {
               refuse();
             }
-            const state = await repinActiveCandidate(ctx, prior);
-            if (state.publication?.phase !== "active") {
-              refuse();
-            }
             const loaded = await readInputs(
               ctx,
-              state.publication.generation,
+              prior.publication.generation,
               false,
               "saved",
               "released"
             );
+            const kind = await requireActiveCandidate(
+              ctx,
+              prior.publication,
+              loaded.inputs,
+              { edited: true, drift: true }
+            );
+            await requireStopped(ctx, loaded.inputs.binding, kind);
+            // An editor can replace the file with identical bytes. Wait to
+            // update the receipt until the running-project refusal is past.
+            const state = await repinActiveCandidate(ctx, prior);
+            if (state.publication?.phase !== "active") {
+              refuse();
+            }
             await requireActiveCandidate(
               ctx,
               state.publication,
               loaded.inputs,
               { edited: true }
             );
-            await requireStopped(ctx, loaded.inputs.binding);
             const next: Receipt = {
               ...state,
               publication: { ...state.publication, phase: "rolling-back" },

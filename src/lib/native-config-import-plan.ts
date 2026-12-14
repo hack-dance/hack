@@ -44,6 +44,11 @@ const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RESTART = /^on-failure(?::([1-9]\d*))?$/;
 const OVERLAY_INPUT = /^[A-Za-z0-9]+(?:[-_ ][A-Za-z0-9]+)*$/;
+export const UNROUTED_STORAGE_CODE =
+  "dev_host_with_storage_requires_retained_route";
+export const UNROUTED_STORAGE_ADVICE =
+  "To keep dev_host and named volumes together, Hack needs a matching Compose route it can retain. Keep your existing files and volumes.";
+
 export type NativeImportReport = {
   readonly report_version: 1;
   readonly complete: boolean;
@@ -361,7 +366,56 @@ function mapLegacyNativeInput(opts: {
     freezeImportValue(policies);
     retainedFilePolicies.set(candidate, policies);
   }
+  if (
+    opts.purpose === "preview" ||
+    opts.purpose === "adoption-baseline" ||
+    opts.purpose === "completed-job-adoption"
+  ) {
+    explainUnroutedStorage({
+      config: config.value,
+      compose: compose.value,
+      fields,
+      preview: opts.purpose === "preview",
+    });
+  }
   return nativeImportResult({ fields, candidate });
+}
+
+/**
+ * File import maps the host but cannot take the volumes. Ordinary adoption
+ * can retain the volumes but needs a route to keep the host. Refine only an
+ * existing refusal, without changing either mapper's admission decision.
+ */
+function explainUnroutedStorage(opts: {
+  readonly config: Record<string, unknown>;
+  readonly compose: Record<string, unknown>;
+  readonly fields: ImportField[];
+  readonly preview: boolean;
+}) {
+  const { config, compose, fields, preview } = opts;
+  if (
+    typeof config.dev_host !== "string" ||
+    !config.dev_host ||
+    Object.hasOwn(config, "worktree") ||
+    !Object.hasOwn(compose, "volumes")
+  ) {
+    return;
+  }
+  const index = fields.findIndex(
+    (field) =>
+      field.document === (preview ? "compose" : "config") &&
+      field.pointer === (preview ? "/volumes" : "/dev_host") &&
+      field.status === "refused" &&
+      field.code === "unsupported_field"
+  );
+  const field = fields[index];
+  if (
+    field &&
+    mapLegacyComposeStorage({ config, compose })?.intent.volumes.length &&
+    !mapLegacyComposeRouting({ config, compose })
+  ) {
+    fields[index] = { ...field, code: UNROUTED_STORAGE_CODE };
+  }
 }
 
 /** Map declarations only. The original containers, networks and files are untouched. */

@@ -638,7 +638,7 @@ describe("standalone manager ownership and atomic state", () => {
     }
   );
   fixtureTest(
-    "renamed but uncommitted version stays retained and unselected after interruption",
+    "an interrupted first install resumes only from the verified original archive",
     async () => {
       const { root, channel, source } = fixture({
         checkpoint: (point) => {
@@ -660,10 +660,132 @@ describe("standalone manager ownership and atomic state", () => {
       expect(
         existsSync(join(channel.root, "versions/5.0.0-next.1/.receipt.json"))
       ).toBe(true);
+      const version = "5.0.0-next.1";
+      const path = join(channel.root, "versions", version);
+      const before = lstatSync(path);
+      const home = join(path, "native-home");
+      const receipt = digest(join(path, ".receipt.json"));
+      const originalHome = lstatSync(home).ino;
+      const other = fixtureArchive(scratch(), version, "different native");
       await expect(
-        recovered.install("5.0.0-next.1", input.archive, input.checksum)
-      ).rejects.toThrow("overwrite");
+        recovered.install(version, other.archive, other.checksum)
+      ).rejects.toThrow("retained");
+      // Even a self-consistent retained bundle cannot vouch for which
+      // archive it came from. Compare the actual payload against the stage.
+      const receiptPath = join(path, ".receipt.json");
+      const original = readFileSync(receiptPath);
+      writeFileSync(
+        receiptPath,
+        jsonBytes({ ...parseJson(original), archive_sha256: other.checksum })
+      );
+      await expect(
+        recovered.install(version, other.archive, other.checksum)
+      ).rejects.toThrow("retained");
+      writeFileSync(receiptPath, original);
+      recovered.validate();
       expect(recovered.state.selected).toBeNull();
+      expect(recovered.state.installed).toEqual({});
+      await recovered.install(version, input.archive, input.checksum);
+      recovered.validate();
+      expect(recovered.state.selected).toBe(version);
+      expect(recovered.state.previous).toBeNull();
+      expect(recovered.state.installed[version]).toBe(receipt);
+      expect(lstatSync(path).ino).toBe(before.ino);
+      expect(lstatSync(home).ino).toBe(originalHome);
+      expect(
+        readdirSync(channel.root).some((name) => name.startsWith(".stage-"))
+      ).toBe(false);
+    }
+  );
+  fixtureTest(
+    "retry keeps an independent populated home, rechecks signatures and finishes the directory sync",
+    async () => {
+      const version = "5.0.0-next.1";
+      let failSync = true;
+      let rejectRetained = false;
+      const { root, channel } = fixture({
+        signatures: (bundle) => {
+          if (
+            rejectRetained &&
+            bundle.endsWith(`/versions/${version}/bundle`)
+          ) {
+            throw new Error("retained signature refused");
+          }
+        },
+        checkpoint: (point) => {
+          if (failSync && point === "sync:version") {
+            throw new Error("sync failed");
+          }
+        },
+      });
+      const input = fixtureArchive(root, version);
+      const install = () =>
+        channel.install(version, input.archive, input.checksum);
+      await expect(install()).rejects.toThrow("durability is uncertain");
+      const marker = join(
+        channel.root,
+        "versions",
+        version,
+        "cli-home",
+        "marker"
+      );
+      writeFileSync(marker, "fixture data");
+      await expect(install()).rejects.toThrow("populated unregistered");
+      expect(readFileSync(marker, "utf8")).toBe("fixture data");
+      renameSync(marker, join(root, "saved"));
+      rejectRetained = true;
+      await expect(install()).rejects.toThrow("retained signature refused");
+      rejectRetained = false;
+      await expect(install()).rejects.toThrow("durability is uncertain");
+      channel.validate();
+      expect(channel.state.selected).toBeNull();
+      expect(channel.state.installed).toEqual({});
+      failSync = false;
+      await install();
+      channel.validate();
+      expect(channel.state.selected).toBe(version);
+    }
+  );
+  fixtureTest(
+    "an interrupted forward upgrade must retain the same home and rollback target",
+    async () => {
+      const { root, channel, source } = await installed();
+      const prior = "5.0.0-next.1";
+      const version = "5.0.0-next.2";
+      const input = fixtureArchive(root, version);
+      const marker = join(channel.nativeHome(prior), "marker");
+      writeFileSync(marker, "retained");
+      const interrupted = new Channel(channel.root, source, {
+        signatures: () => {},
+        checkpoint: (point) => {
+          if (point === "version-published") {
+            throw new Error("fixture interruption");
+          }
+        },
+      });
+      interrupted.validate();
+      await expect(
+        interrupted.install(version, input.archive, input.checksum, true)
+      ).rejects.toThrow("fixture interruption");
+      channel.validate();
+      expect(channel.state.selected).toBe(prior);
+      const destination = join(channel.root, "versions", version);
+      const inode = lstatSync(destination).ino;
+      channel.select(null);
+      await expect(
+        channel.install(version, input.archive, input.checksum)
+      ).rejects.toThrow("home owner");
+      channel.validate();
+      expect(channel.state.selected).toBeNull();
+      channel.select(prior);
+      await channel.install(version, input.archive, input.checksum, true);
+      channel.validate();
+      expect(channel.state.selected).toBe(version);
+      expect(channel.state.previous).toBe(prior);
+      expect(channel.nativeHome(version)).toBe(channel.nativeHome(prior));
+      expect(lstatSync(destination).ino).toBe(inode);
+      channel.select(prior);
+      expect(readFileSync(marker, "utf8")).toBe("retained");
     }
   );
   for (const point of [

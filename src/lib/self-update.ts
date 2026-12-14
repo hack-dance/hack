@@ -404,6 +404,11 @@ export type InstallReleaseResult =
         readonly ino: number;
         readonly sha256: string;
       };
+      /** Old backup directories skipped during best-effort reclamation, if any. */
+      readonly backupCleanupWarnings?: readonly {
+        readonly dir: string;
+        readonly reason: string;
+      }[];
     }
   | { readonly ok: false; readonly error: string };
 

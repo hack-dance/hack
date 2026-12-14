@@ -2697,9 +2697,18 @@ hack update [options]
 
 Downloads and installs the latest stable hack release from GitHub.
 
+Refusals (installation left unchanged):
+- Refuses Homebrew installs (`brew upgrade hack-dance/tap/hack` or `brew reinstall hack-dance/tap/hack`), symlinks, local-dev wrappers, candidate launchers (`hack-next` / `hack-v5`), and non-writable binaries or directories.
+- Refuses downgrades via `--tag` (use `hack-install.sh` with `HACK_INSTALL_TAG`), missing platform assets, missing out-of-archive SHA-256 digests, checksum/version/companion handshake mismatches, and non-regular installation targets.
+
+Backups & retention:
+- Backups are written to private 0700 `.hack-update-backup-*` directories beside the assets directory (default `~/.hack/`, or `dirname(HACK_ASSETS_DIR)`), each with a 0600 `manifest.json`.
+- Keeps the 2 newest completed backups and all completed backups younger than 7 days; older completed backups beyond the newest 2, and incomplete backups (`staging`, `assets-published`, or already-recovered `assets-displaced`) older than 24 hours while the live assets directory exists, are reclaimed best-effort on subsequent updates.
+- Safety limits: never adopts or deletes legacy backups created before phase/identity tracking, `rollback-uncertain` backups, `assets-displaced` backups holding displaced assets, unrecognized/non-private/symlinked directories, or any backup holding `assets/` while the live assets directory is absent.
+
 Notes:
-- Refuses to self-update when running from a Homebrew install, local dev wrapper, or symlink install.
-- Updates the current hack binary and refreshes assets.
+- Updates the current hack binary, companion helpers (`hack-config-compiler`, `hack-lifecycle-supervisor`), and assets.
+- `--repair` reinstalls the current (or `--tag`) release from verified archive bytes to restore missing or mismatched helpers and asset modes (v5 standalone installs only).
 - `--check --json --observe` only reports: current, latest, availability, install kind and the upgrade command for this install.
 
 ### Options
@@ -2710,6 +2719,7 @@ Notes:
 | `--yes` | Apply update without prompting |
 | `--tag <tag>` | Update to a specific release tag (e.g. v1.4.0) |
 | `--observe` | With --check --json, report updates for any install kind without installing or refusing (one release read) |
+| `--repair` | Reinstall verified release binaries and assets to repair missing or mismatched helpers |
 | `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
@@ -3520,7 +3530,7 @@ hack env <subcommand> [options]
 | `hack env fix-perms` | Tighten permissions on project env files to 0600 |
 | `hack env get <key>` | Print one resolved env value without an added newline |
 | `hack env explain <key>` | Explain a resolved env value without revealing it |
-| `hack env apply` | Recreate one service with its resolved env |
+| `hack env apply` | Recreate services with their resolved env |
 | `hack env add [key] [value]` | Add or update an env value |
 | `hack env set [key] [value]` | Alias for env add |
 | `hack env hydrate` | Import many values into the machine-local env layer at once |
@@ -3710,7 +3720,7 @@ hack env explain <key> [options]
 
 ## `hack env apply`
 
-Recreate one service with its resolved env
+Recreate services with their resolved env
 
 ### Usage
 
@@ -3724,6 +3734,7 @@ hack env apply [options]
 | --- | --- |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
+| `--branch <name>` | Run against a branch-specific instance (compose name + hostnames) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--json` | Output JSON (machine-readable) |
 | `--service <global|service>` | Target scope (global or a discovered service name) |

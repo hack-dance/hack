@@ -62,6 +62,7 @@ import {
   NativeComposeOwnershipError,
   nativeComposeProbeFailure,
 } from "./native-compose-ownership.ts";
+import { isDirectoryModeRefusal } from "./native-compose-private-state.ts";
 import {
   acquireLegacyAdoptionSourceInputs,
   type NativeConfigImportSourceIdentity,
@@ -74,6 +75,7 @@ import {
   mapLegacyNativeRetainedRouting,
   mapLegacyNativeRetainedSourceBind,
   mapLegacyNativeStorageAdoption,
+  UNROUTED_STORAGE_CODE,
 } from "./native-config-import-plan.ts";
 import type { LegacyComposeSourceBindIntent } from "./native-config-import-storage.ts";
 
@@ -153,7 +155,13 @@ type Code =
 /** Fixed redacted failures never retain authored source, daemon output or abort reasons. */
 export class LegacyComposeAdoptionBindingError extends Error {
   readonly code: Code;
-  constructor(code: Code) {
+  readonly previewReason?:
+    | typeof UNROUTED_STORAGE_CODE
+    | "unsafe_adoption_directory_mode";
+  constructor(
+    code: Code,
+    previewReason?: LegacyComposeAdoptionBindingError["previewReason"]
+  ) {
     super(
       {
         E_LEGACY_COMPOSE_BINDING_INPUT:
@@ -174,6 +182,9 @@ export class LegacyComposeAdoptionBindingError extends Error {
     );
     this.name = "LegacyComposeAdoptionBindingError";
     this.code = code;
+    if (previewReason) {
+      this.previewReason = previewReason;
+    }
   }
 }
 function refuse(code: Code = "E_LEGACY_COMPOSE_BINDING_IDENTITY"): never {
@@ -223,7 +234,8 @@ function absolute(value: unknown): value is string {
 function routing() {
   return ROUTING.map((key) => process.env[key]);
 }
-function selection(value: unknown) {
+/** Validate before any checkout reads. An empty root must never select cwd. */
+export function selectLegacyComposeAdoption(value: unknown) {
   if (!isRecord(value)) {
     refuse("E_LEGACY_COMPOSE_BINDING_INPUT");
   }
@@ -1514,6 +1526,12 @@ function translate(error: unknown, signal?: AbortSignal): never {
   if (error instanceof LegacyComposeAdoptionBindingError) {
     throw error;
   }
+  if (isDirectoryModeRefusal(error)) {
+    throw new LegacyComposeAdoptionBindingError(
+      "E_LEGACY_COMPOSE_BINDING_INPUT",
+      "unsafe_adoption_directory_mode"
+    );
+  }
   if (nativeComposeProbeFailure(error) === "timeout") {
     refuse("E_LEGACY_COMPOSE_BINDING_TIMEOUT");
   }
@@ -1625,7 +1643,7 @@ async function acquireBinding(
 ): Promise<LegacyComposeAdoptionBinding> {
   let signal: AbortSignal | undefined;
   try {
-    const selected = selection(input);
+    const selected = selectLegacyComposeAdoption(input);
     const root = selected.root;
     signal = selected.signal;
     const timeoutMs = input.timeoutMs;
@@ -1704,6 +1722,20 @@ async function acquireBinding(
     }
     const intent = planned.intent;
     if (!intent) {
+      // No binding family matched. Reuse the original refusal without
+      // reading the checkout again or including any of the source text.
+      if (
+        purpose === "preparation" &&
+        !branch &&
+        ordinary.report.fields.some(
+          (field) => field.code === UNROUTED_STORAGE_CODE
+        )
+      ) {
+        throw new LegacyComposeAdoptionBindingError(
+          "E_LEGACY_COMPOSE_BINDING_UNSUPPORTED",
+          UNROUTED_STORAGE_CODE
+        );
+      }
       refuse("E_LEGACY_COMPOSE_BINDING_UNSUPPORTED");
     }
     const buildSource = basic
@@ -1920,7 +1952,7 @@ async function acquireBinding(
     ) => {
       let currentSignal = signal;
       try {
-        const selectedCurrent = selection(current);
+        const selectedCurrent = selectLegacyComposeAdoption(current);
         const currentRoot = selectedCurrent.root;
         const suppliedSignal = selectedCurrent.signal;
         currentSignal =

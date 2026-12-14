@@ -35,7 +35,13 @@ fn for_step(step: Step, report: &Report, remedy: &Remedy) -> Option<CommandContr
         }
         _ => return None,
     };
-    let label = format!("hack {}", args.join(" "));
+    // The short label names the selected channel. Run and Copy still use
+    // the checked absolute path and context, never a PATH lookup.
+    let launcher = match report.cli_program.as_deref() {
+        Some(path) if std::path::Path::new(path).ends_with("hack-next") => "hack-next",
+        _ => "hack",
+    };
+    let label = format!("{launcher} {}", args.join(" "));
     let mut bound_args = args;
     if cfg!(hack_terminal) && *remedy == Remedy::Run(SafeAction::StartDaemon) {
         bound_args.push("--no-interactive".into());
@@ -315,4 +321,36 @@ fn render_fallback(
                 }),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_names_the_selected_launcher_and_binds_its_exact_path() {
+        let mut report = hack_desktop_core::setup_fixtures::load("ready").unwrap();
+        let remedy = Remedy::Admin(vec!["global".into(), "install".into()]);
+        for (path, label) in [
+            ("/work/hack-next/bin/hack", "hack global install"),
+            ("/work/a user/bin/hack-next", "hack-next global install"),
+        ] {
+            report.cli_program = Some(path.into());
+            let control = for_step(Step::Domains, &report, &remedy).unwrap();
+            assert_eq!(control.label, label);
+            let CommandAvailability::Ready(spec) = control.availability else {
+                panic!("expected a runnable command for {path}");
+            };
+            assert_eq!(spec.program, "/usr/bin/env");
+            assert!(
+                spec.args
+                    .ends_with(&[path.into(), "global".into(), "install".into()])
+            );
+            assert!(
+                spec.display()
+                    .unwrap()
+                    .ends_with(&format!("'{path}' 'global' 'install'"))
+            );
+        }
+    }
 }

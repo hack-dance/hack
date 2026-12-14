@@ -237,8 +237,12 @@ impl EarlyPublications {
                 } else {
                     Vec::new()
                 };
+                // Revalidate the host bridge store, live container target/boot_id, and
+                // upstream socket path right before authorizing the publisher child,
+                // without repeating the guest `relay::operate("inspect")` exec that
+                // `admit_ready_service` just proved under the same exclusive lease.
                 let upstream = || {
-                    graph::bridges::publication_upstream(
+                    graph::bridges::publication_upstream_admitted(
                         engine,
                         run,
                         slot,

@@ -576,38 +576,49 @@ impl ReleaseGuest for Release {
     }
 }
 
+fn release_assignment(
+    reservation: char,
+    phase: &str,
+    boot: &str,
+    run: &str,
+    serial: u64,
+) -> Assignment {
+    Assignment {
+        reservation: reservation.to_string().repeat(32),
+        run: run.into(),
+        service: format!("svc-{reservation}"),
+        generation: "c".repeat(64),
+        container_id: "d".repeat(64),
+        network_id: "e".repeat(64),
+        boot_id: boot.into(),
+        phase: phase.into(),
+        relay: (phase != "reserved").then(|| relay::Relay {
+            transport: relay::Transport::ReservationV1,
+            launch_serial: serial,
+            binary_sha256: "9".repeat(64),
+            target_pid: 42,
+            target_start: 7,
+            port: 3000,
+        }),
+        loopback_port: None,
+    }
+}
+
 fn release_store(candidate: &Candidate) -> Store {
     initialize_registry(candidate, OWNER, 8).unwrap();
     let mut store = read_owner_registry(candidate, OWNER, 8, false).unwrap();
-    let assignment =
-        |reservation: char, phase: &str, boot: &str, run: &str, serial: u64| Assignment {
-            reservation: reservation.to_string().repeat(32),
-            run: run.into(),
-            service: format!("svc-{reservation}"),
-            generation: "c".repeat(64),
-            container_id: "d".repeat(64),
-            network_id: "e".repeat(64),
-            boot_id: boot.into(),
-            phase: phase.into(),
-            relay: (phase != "reserved").then(|| relay::Relay {
-                transport: relay::Transport::ReservationV1,
-                launch_serial: serial,
-                binary_sha256: "9".repeat(64),
-                target_pid: 42,
-                target_start: 7,
-                port: 3000,
-            }),
-            loopback_port: None,
-        };
     let earlier = "87654321-4321-4321-4321-cba987654321";
     store.next_launch_serial = 5;
     store.slots = BTreeMap::from([
-        (0, assignment('0', "running", BOOT, RUN, 1)),
-        (1, assignment('1', "starting", BOOT, RUN, 2)),
-        (2, assignment('2', "stopped", BOOT, RUN, 3)),
-        (3, assignment('3', "running", earlier, RUN, 4)),
-        (4, assignment('4', "reserved", BOOT, RUN, 0)),
-        (5, assignment('5', "running", BOOT, &"e".repeat(32), 5)),
+        (0, release_assignment('0', "running", BOOT, RUN, 1)),
+        (1, release_assignment('1', "starting", BOOT, RUN, 2)),
+        (2, release_assignment('2', "stopped", BOOT, RUN, 3)),
+        (3, release_assignment('3', "running", earlier, RUN, 4)),
+        (4, release_assignment('4', "reserved", BOOT, RUN, 0)),
+        (
+            5,
+            release_assignment('5', "running", BOOT, &"e".repeat(32), 5),
+        ),
     ]);
     save(candidate, &store).unwrap();
     store
@@ -710,4 +721,103 @@ fn initial_targets_reuses_pre_start_inspection_and_keeps_post_effect_fences() {
     assert_eq!(started.len(), 2);
     // Only the two post-effect fences (after target_starts and after start_relays) ran.
     assert_eq!(guest.gets.get(), 2 * gets_per_inspect);
+}
+
+#[test]
+fn split_release_retires_publications_and_persists_stopping_before_guest_teardown() {
+    let fixture = super::super::tests::Fixture::new();
+    let candidate = Candidate::discover(&fixture.0).unwrap();
+    let mut store = release_store(&candidate);
+    let guest = Release {
+        candidate: Candidate::discover(&fixture.0).unwrap(),
+        calls: RefCell::default(),
+        fail_stop: Cell::new(false),
+    };
+    let selected = owned_slots(&store, RUN);
+    let plan = begin_release_slots_in_place(&candidate, &guest, &mut store, RUN, selected)
+        .unwrap()
+        .expect("same-boot relays need deferred guest teardown");
+    assert_eq!(plan.stopping, vec![0, 1]);
+    assert_eq!(plan.removing, vec![0, 1, 2]);
+
+    // Phase 1 retires host publications and persists durable `stopping` without any guest RPC.
+    assert_eq!(
+        *guest.calls.borrow(),
+        ["publications 5 [0=running,1=starting,2=stopped,3=running,4=reserved,5=running]"]
+    );
+    assert_eq!(
+        guest.phases(),
+        "0=stopping,1=stopping,2=stopped,3=stopped,4=reserved,5=running"
+    );
+
+    // Simulating crash/retry after Phase 1: a fresh `release_selected` from disk resumes cleanly.
+    let mut resumed_store = read_owner_registry(&candidate, OWNER, 8, false).unwrap();
+    let resume_guest = Release {
+        candidate: Candidate::discover(&fixture.0).unwrap(),
+        calls: RefCell::default(),
+        fail_stop: Cell::new(false),
+    };
+    release_selected(&candidate, &resume_guest, &mut resumed_store, RUN).unwrap();
+    assert_eq!(resume_guest.phases(), "5=running");
+
+    // Re-seed in a fresh fixture and verify Phase 1 -> Phase 2 completes identically to serial `release_selected`.
+    let fixture2 = super::super::tests::Fixture::new();
+    let candidate2 = Candidate::discover(&fixture2.0).unwrap();
+    let mut store = release_store(&candidate2);
+    let guest2 = Release {
+        candidate: Candidate::discover(&fixture2.0).unwrap(),
+        calls: RefCell::default(),
+        fail_stop: Cell::new(false),
+    };
+    let selected = owned_slots(&store, RUN);
+    let plan = begin_release_slots_in_place(&candidate2, &guest2, &mut store, RUN, selected)
+        .unwrap()
+        .unwrap();
+    finish_release_slots_in_place(&candidate2, &guest2, &mut store, &plan).unwrap();
+    assert_eq!(
+        *guest2.calls.borrow(),
+        [
+            "publications 5 [0=running,1=starting,2=stopped,3=running,4=reserved,5=running]",
+            "stop 0 1 [0=stopping,1=stopping,2=stopped,3=stopped,4=reserved,5=running]",
+            "remove 0 1 2 [0=stopped,1=stopped,2=stopped,3=stopped,4=reserved,5=running]",
+        ]
+    );
+    assert_eq!(guest2.phases(), "5=running");
+    assert_eq!(plan.stopping, vec![0, 1]);
+    assert_eq!(plan.removing, vec![0, 1, 2]);
+}
+
+#[test]
+fn split_release_drops_host_only_slots_without_deferred_guest_work() {
+    let fixture = super::super::tests::Fixture::new();
+    let candidate = Candidate::discover(&fixture.0).unwrap();
+    initialize_registry(&candidate, OWNER, 8).unwrap();
+    let earlier = "87654321-4321-4321-4321-cba987654321";
+    let mut store = Store {
+        version: 1,
+        owner: OWNER.into(),
+        next_launch_serial: 5,
+        slots: BTreeMap::from([
+            (3, release_assignment('3', "running", earlier, RUN, 3)),
+            (4, release_assignment('4', "reserved", BOOT, RUN, 0)),
+            (
+                5,
+                release_assignment('5', "running", BOOT, &"e".repeat(32), 5),
+            ),
+        ]),
+    };
+    save(&candidate, &store).unwrap();
+    let guest = Release {
+        candidate: Candidate::discover(&fixture.0).unwrap(),
+        calls: RefCell::default(),
+        fail_stop: Cell::new(false),
+    };
+    let selected = owned_slots(&store, RUN);
+    let plan = begin_release_slots_in_place(&candidate, &guest, &mut store, RUN, selected).unwrap();
+    assert!(plan.is_none());
+    assert_eq!(
+        *guest.calls.borrow(),
+        ["publications 2 [3=running,4=reserved,5=running]"]
+    );
+    assert_eq!(guest.phases(), "5=running");
 }

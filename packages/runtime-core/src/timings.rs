@@ -1,6 +1,7 @@
 //! Opt-in span observations. Writers use reviewed constants; readers are additive.
 mod collector;
 mod transport;
+pub(crate) use collector::current;
 pub use collector::{Collector, Config, MemorySink, Parent, Sink, Span, TimeSource, observe};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

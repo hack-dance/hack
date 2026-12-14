@@ -480,6 +480,12 @@ import {
   withEncryptedEnvOmitted,
 } from "../lib/env-encrypted-omission.ts";
 import {
+  formatStaleEnvSummary,
+  inspectComposeInstanceEnvFreshness,
+  inspectNativeInstanceEnvFreshness,
+  serializePsEnvFreshness,
+} from "../lib/env-freshness.ts";
+import {
   isSlimExecutionMode,
   renderSlimModeUnavailableMessage,
 } from "../lib/execution-mode.ts";
@@ -8294,9 +8300,14 @@ async function handleNativeUp({
       aliasHost: resolveBranchAliasHost({ devHost, cfg }),
       projectName,
     },
-    onEnvironmentReady: async ({ run, fingerprint }) =>
+    onEnvironmentReady: async ({ run, fingerprint, overlay }) =>
       await envFingerprints.record(
-        createNativeEnvFingerprintEntry({ owner: "image", run, fingerprint })
+        createNativeEnvFingerprintEntry({
+          owner: "image",
+          run,
+          fingerprint,
+          selection: overlay === undefined ? {} : { overlay },
+        })
       ),
     onReady: (services, addresses) => {
       const resultTiming = beginUpTiming("cli.result.prepare");
@@ -16001,12 +16012,41 @@ async function handlePsSelected({
             composeFile: project.composeFile,
           })
         : [];
+    const nativeRunningServices = [
+      ...new Set(
+        result.items.flatMap((item) =>
+          item.state === "running" ? [item.service] : []
+        )
+      ),
+    ];
+    const nativeEnvFreshness =
+      result.run && nativeRunningServices.length > 0
+        ? await inspectNativeInstanceEnvFreshness({
+            projectRoot: project.projectRoot,
+            projectDir: project.projectDir,
+            composeFile: project.composeFile,
+            owner: "image",
+            branch,
+            run: result.run,
+            projectName: cfg.name,
+            commandPath: args.options.path ?? null,
+            commandProject: args.options.project ?? null,
+            runningServices: nativeRunningServices,
+          }).catch(() => null)
+        : null;
     await displayNativePs(
-      imageTags.length ? { ...result, imageTags } : result,
+      {
+        ...result,
+        ...(imageTags.length ? { imageTags } : {}),
+        ...(nativeEnvFreshness
+          ? { env: serializePsEnvFreshness(nativeEnvFreshness) }
+          : {}),
+      },
       json,
       {
         addresses,
         wide: args.options.wide,
+        envFreshness: nativeEnvFreshness,
         recoveryCommand: scopedHackCommand("down", {
           path: args.options.path,
           project: args.options.project,
@@ -16095,6 +16135,28 @@ async function handlePsSelected({
     cfg.prerequisites?.config?.selected,
     await observedRemoteChoices(project, cfg, composeProjectName, entries)
   );
+  const runningServices = [
+    ...new Set(
+      entries.flatMap((entry) =>
+        typeof entry.Service === "string" &&
+        typeof entry.State === "string" &&
+        entry.State.toLowerCase() === "running"
+          ? [entry.Service]
+          : []
+      )
+    ),
+  ];
+  const envFreshness = await inspectComposeInstanceEnvFreshness({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    composeFile: project.composeFile,
+    composeProject: composeProjectName ?? baseProjectName,
+    branch,
+    projectName: cfg.name ?? baseProjectName,
+    commandPath: args.options.path ?? null,
+    commandProject: args.options.project ?? null,
+    runningServices,
+  }).catch(() => null);
   if (json) {
     const payload = {
       project: baseProjectName,
@@ -16103,6 +16165,7 @@ async function handlePsSelected({
       items: await annotateEmulatedPsItems({ items: entries }),
       waiting,
       ...(remotes.length > 0 ? { remotes } : {}),
+      ...(envFreshness ? { env: serializePsEnvFreshness(envFreshness) } : {}),
     };
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     return 0;
@@ -16114,6 +16177,12 @@ async function handlePsSelected({
     remotes,
     wide: args.options.wide === true,
   });
+  if (envFreshness?.stale && envFreshness.applyCommand) {
+    createTextOutput().hint({
+      text: `${formatStaleEnvSummary(envFreshness)}. apply with:`,
+      command: envFreshness.applyCommand,
+    });
+  }
   return 0;
 }
 

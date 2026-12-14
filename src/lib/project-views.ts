@@ -59,6 +59,7 @@ import { isRecord } from "./guards.ts";
 import { nativeComposeListingRuntime } from "./native-compose-listing.ts";
 import { withProcessDeadline } from "./process-deadline.ts";
 import {
+  findProjectContextAtRoot,
   type ProjectConfig,
   type ProjectLifecycleCommand,
   type ProjectLifecycleProcess,
@@ -1231,6 +1232,36 @@ async function readableCheckoutConfig(
     // A native, conflicting or unreadable checkout cannot supply a Compose target.
     return null;
   }
+}
+
+/** A cached worktree row can outlive its Compose owner or auto-branch setting.
+ * Resolve the current target of `--path` before suggesting a base restart. */
+export async function currentWorktreeBaseServices(opts: {
+  readonly projectRoot: string;
+  readonly projectDir: string;
+  readonly composeProject: string;
+  readonly deadline: number;
+}): Promise<readonly string[] | null> {
+  const project = await findProjectContextAtRoot(opts);
+  if (!project || canonicalPath(project.projectDir) !== opts.projectDir) {
+    return null;
+  }
+  const cfg = await readableCheckoutConfig(project);
+  if (!cfg || resolveWorktreeAutoBranch(cfg)) {
+    return null;
+  }
+  const compose = await readComposeServices(project);
+  if (!compose) {
+    return null;
+  }
+  const owner = await withProcessDeadline(opts.deadline, () =>
+    resolveDesktopComposeProjectName({
+      project,
+      cfg,
+      composeName: compose.name,
+    })
+  );
+  return owner === opts.composeProject ? compose.names : null;
 }
 
 /**

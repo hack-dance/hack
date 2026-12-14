@@ -463,14 +463,40 @@ fn guard(request: GuardLaunch) -> Result<()> {
         thread::sleep(GRACE);
         loop {
             let _ = os::session_signal(pid, libc::SIGKILL);
-            let _ = os::reap();
+            let _ = reap_children(&mut state);
             if matches!(os::live_group(pid, Some(pid)), Ok(false)) {
+                // A child can become a zombie between waitpid and the census.
+                // Keep the command lock through the final wait and publication.
+                // The guard still fails even when it can publish the result.
+                let _ = reap_children(&mut state);
+                if matches!(state.phase.as_str(), "stopping" | "kill-pending")
+                    && state.signal == Some(libc::SIGKILL)
+                    && state.exit_code.is_none()
+                {
+                    state.phase = "killed".into();
+                    root.save(&state)?;
+                }
                 break;
             }
             thread::sleep(TICK);
         }
     }
     outcome
+}
+
+fn direct_exited(state: &State) -> bool {
+    state.exit_code.is_some() || state.signal.is_some()
+}
+
+fn reap_children(state: &mut State) -> Result<()> {
+    os::reap(|pid, status| {
+        // Linux may also return adopted descendants. Once we have waited
+        // for the command, even a later reuse of its PID cannot replace it.
+        if Some(pid) == state.command_pid && !direct_exited(state) {
+            state.exit_code = status.code();
+            state.signal = status.signal();
+        }
+    })
 }
 
 /// Only qualification builds can pause at these instruction boundaries. The
@@ -538,7 +564,6 @@ fn guard_command(
     let mut err = Lines::default();
     let mut stopping = None;
     let mut killed = false;
-    let mut direct_exited = false;
     let mut drained_after_exit = None;
     let mut last_census = Instant::now() - IDLE_TICK;
     let mut live = true;
@@ -552,27 +577,19 @@ fn guard_command(
         if stderr_open {
             stderr_open = err.drain(&mut stderr, log, &log_name, "stderr")?;
         }
-        let was_exited = direct_exited;
-        if !direct_exited && let Some(status) = child.try_wait()? {
-            direct_exited = true;
+        let was_exited = direct_exited(state);
+        if !was_exited && let Some(status) = child.try_wait()? {
             state.exit_code = status.code();
             state.signal = status.signal();
         }
         // Linux's subreaper may adopt exited grandchildren while the direct
         // command remains alive. Reap continuously, retaining the direct child's
         // wait status if it exits between try_wait and this raw waitpid census.
-        for (pid, status) in os::reap()? {
-            if pid == child.id() as i32 {
-                direct_exited = true;
-                state.exit_code = status.code();
-                state.signal = status.signal();
-            }
-        }
+        reap_children(state)?;
+        let exited = direct_exited(state);
         // A live direct child already proves work remains. Census is needed
-        // only after that child exits (descendants may remain), or during stop.
-        if (direct_exited && (last_census.elapsed() >= IDLE_TICK || !was_exited))
-            || stopping.is_some()
-        {
+        // after its exit for descendants. Each signal still takes a fresh census.
+        if exited && (!was_exited || stopping.is_some() || last_census.elapsed() >= IDLE_TICK) {
             live = os::live_group(state.process_group_id, Some(state.guard_pid))?;
             last_census = Instant::now();
         }
@@ -581,8 +598,22 @@ fn guard_command(
             root.save(state)?;
             stopping = Some(Instant::now());
             os::session_signal(state.guard_pid, libc::SIGTERM)?;
+            #[cfg(feature = "test-hooks")]
+            if process
+                .env
+                .get("SUPERVISOR_TEST_CHECKPOINT")
+                .map(String::as_str)
+                == Some("after-stop-term")
+            {
+                writeln!(
+                    log,
+                    "{}\t{log_name}\tmeta\ttest-hook: error after stop TERM",
+                    os::timestamp()?
+                )?;
+                return Err(refused());
+            }
         }
-        if !live && direct_exited {
+        if !live && exited {
             let since = *drained_after_exit.get_or_insert_with(Instant::now);
             // Never wait on EOF: foreign fork/exec activity can transiently
             // inherit a pipe on Darwin. Drain a bounded final interval instead.

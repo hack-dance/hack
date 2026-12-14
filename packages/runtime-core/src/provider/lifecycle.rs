@@ -979,13 +979,28 @@ impl<'a> OwnedGuest<'a> {
         deadline: Instant,
         allocation: bool,
     ) -> Result<String, CandidateError> {
+        self.execute_tracked_until(script, arguments, input, deadline, allocation)
+            .map_err(agent::ExecFailure::cause)
+    }
+
+    #[cfg(feature = "native-config-plan")]
+    pub(in crate::provider) fn execute_tracked_until(
+        &self,
+        script: &str,
+        arguments: &[&str],
+        input: Option<&str>,
+        deadline: Instant,
+        allocation: bool,
+    ) -> Result<String, agent::ExecFailure> {
         self.verify()?;
         if allocation {
-            self.before_effect()?;
+            self.before_effect()
+                .map_err(agent::ExecFailure::BeforeStart)?;
         }
         #[cfg(test)]
         if super::engine::fixture::active(self.candidate) {
-            return super::engine::fixture::execute(self.candidate, script, arguments, input);
+            return super::engine::fixture::execute(self.candidate, script, arguments, input)
+                .map_err(agent::ExecFailure::Unconfirmed);
         }
         let script = format!(
             "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{script}"
@@ -993,10 +1008,7 @@ impl<'a> OwnedGuest<'a> {
         let mut args = vec![self.boot_id(), self.incarnation()];
         args.extend_from_slice(arguments);
         let path = socket(self.candidate, &self.owner, "agent.sock")?;
-        let result = match input {
-            Some(input) => agent::exec_input_until(&path, &script, &args, Some(input), deadline),
-            None => agent::exec_until(&path, &script, &args, deadline),
-        };
+        let result = agent::exec_input_until(&path, &script, &args, input, deadline);
         self.verify()?;
         result
     }

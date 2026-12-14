@@ -110,6 +110,16 @@ implementation checks. Hardlink archive interruption remains a retained refusal
 and is omitted. No fairness, unlimited-crash recovery, provider effects, old-format
 compatibility, data deletion or whole NC05 acceptance is claimed.
 
+## Interruption during native storage checks
+
+[StorageCall](native-storage-call/COVERAGE.md) follows one pending operation on a
+single provider lease. The caller may relinquish its own pending record after
+an interruption before dispatch or after a confirmed read. It must still
+prove the owner, receipt, lease and pending record match. An unknown result,
+an incomplete seed or a crash keeps the record. The positive run covers 45
+distinct states. Four fault controls and two reachability checks distinguish
+safe reopening from replaying an uncertain operation.
+
 ## Native storage witness enrollment and read-only resume
 
 `native-storage-witness/Witness.tla` checks a proposed storage continuity protocol.

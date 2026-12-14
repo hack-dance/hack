@@ -1,3 +1,4 @@
+import { currentLauncherCommand } from "../lib/candidate-launcher.ts";
 import { isRecord } from "../lib/guards.ts";
 import {
   NATIVE_IMAGE_CONTENT_ID,
@@ -14,6 +15,8 @@ export const NATIVE_GRAPH_IMAGE_NOT_LOADED = "graph_image_not_loaded";
  * Every field has already passed the runtime reply decoder.
  */
 export type NativeAuthoredOwnerFailure = {
+  /** A startup deadline requested the first stop of the live graph owner. */
+  readonly startupTimedOut?: boolean;
   readonly nativeCode?: string;
   readonly nativeCauseCode?: string;
   readonly nativeMessage?: string;
@@ -113,6 +116,7 @@ function imageNotLoaded(opts: {
 }
 
 /**
+ * A deadline that stopped startup explains an otherwise silent exit.
  * The cause of a start its graph owner ended, in the owner's words
  * (HACK-3012), or undefined when the owner named none. An image that is not
  * loaded is named with the service's own reference; a pool without capacity
@@ -127,10 +131,16 @@ export function nativeAuthoredStartCause(opts: {
   readonly pins?: NativeAuthoredImagePins;
 }): NativeAuthoredStartCause | undefined {
   const code = opts.failure?.nativeCode;
-  if (opts.failure === undefined || code === undefined) {
+  if (opts.failure === undefined) {
     return;
   }
-  if (SILENT_CODES.has(code)) {
+  if (code === undefined || SILENT_CODES.has(code)) {
+    if (opts.failure.startupTimedOut) {
+      return nativeAuthoredStartCauseOf({
+        code: "native_startup_timeout",
+        reason: `The startup deadline expired before Hack confirmed readiness. Check the project with ${currentLauncherCommand(["ps"])}. For a slow start, check native.startTimeoutSeconds and HACK_COMPOSE_STARTUP_TIMEOUT_MS, which takes precedence.`,
+      });
+    }
     return;
   }
   const { nativeMessage: message, nativeService: service } = opts.failure;

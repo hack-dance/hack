@@ -21,10 +21,15 @@ export function curateChannelGuide(slug: string, source: string): string {
         "Stable v4.3.1 uses Compose only. On Apple Silicon, the v5 candidate\nincludes Hack VMM. See"
       );
     case "native/full-reference":
-      return source.replace(
-        "Stable v5 runs projects on the Compose backend through `hack`.",
-        "Stable v4.3.1 runs projects through Compose."
-      );
+      return source
+        .replace(
+          "Stable v5 runs projects on the Compose backend through `hack`.",
+          "Stable v4.3.1 runs projects through Compose."
+        )
+        .replace(
+          "an executor pins a different release, every start and `runtime prepare` in that home\nrefuses with `provider_pin_changed` and names both versions. Nothing in the home is",
+          "an executor pins an incompatible release, starting a project in that home fails\nwith `provider_pin_changed` and names both versions. Nothing in the home is"
+        );
     case "native/install":
       return source
         .replace(

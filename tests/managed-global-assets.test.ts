@@ -113,20 +113,13 @@ const OLDER_ALLOY_V1 = [
   "",
 ].join("\n");
 
-const OLDER_CONFIG_SCHEMA = `${JSON.stringify(
-  {
-    $schema: "https://json-schema.org/draft/2020-12/schema",
-    title: "hack.config.json",
-    type: "object",
-    additionalProperties: true,
-    properties: {
-      name: { type: "string" },
-      dev_host: { type: "string" },
-    },
-  },
-  null,
-  2
-)}\n`;
+// Keep released schema bytes in .txt fixtures so formatters cannot rewrite them.
+const OLDER_CONFIG_SCHEMA = await Bun.file(
+  join(
+    import.meta.dir,
+    "fixtures/managed-schemas/v4.2.6/hack.config.schema.json.txt"
+  )
+).text();
 
 test("classifyGlobalManagedAsset distinguishes missing, unchanged, older-hack, and hand-edited files", () => {
   expect(
@@ -278,7 +271,7 @@ test("classifyGlobalManagedAsset distinguishes missing, unchanged, older-hack, a
     })
   ).toBe("hand-edited");
 
-  // All other schema kinds recognize stripped older versions as older-hack.
+  // A familiar header with arbitrary constraints is not a released schema.
   for (const [kind, title, current] of [
     ["env-schema", "hack.env.json", renderProjectEnvSchemaJson()],
     [
@@ -305,7 +298,129 @@ test("classifyGlobalManagedAsset distinguishes missing, unchanged, older-hack, a
     )}\n`;
     expect(
       classifyGlobalManagedAsset({ kind, existing: older, content: current })
-    ).toBe("older-hack");
+    ).toBe("hand-edited");
+  }
+});
+
+test("current generated schemas are recognized when a later template differs", () => {
+  for (const [kind, render] of [
+    ["config-schema", renderProjectConfigSchemaJson],
+    ["env-schema", renderProjectEnvSchemaJson],
+    ["managed-env-schema", renderProjectManagedEnvSchemaJson],
+    ["branches-schema", renderProjectBranchesSchemaJson],
+  ] as const) {
+    const existing = render();
+    const content = existing.replace(
+      "{",
+      '{\n  "description": "Next release",'
+    );
+    expect(content).not.toBe(existing);
+    expect(classifyGlobalManagedAsset({ kind, existing, content }), kind).toBe(
+      "older-hack"
+    );
+  }
+});
+
+test("schema recognition preserves constraints and requires the matching release file", async () => {
+  const env = renderProjectEnvSchemaJson();
+  const edited = [
+    env.replace(
+      '"additionalProperties": true',
+      '"additionalProperties": false'
+    ),
+    env.replace(
+      '        "additionalProperties": true',
+      '        "additionalProperties": false'
+    ),
+    env.replace('"plain_env",\n              "keychain"', '"plain_env"'),
+    env.replace('"minLength": 1', '"minLength": 2'),
+    env.replace('"key"\n        ]', '"key",\n          "source"\n        ]'),
+  ];
+  for (const existing of edited) {
+    expect(existing).not.toBe(env);
+    expect(
+      classifyGlobalManagedAsset({ kind: "env-schema", existing, content: env })
+    ).toBe("hand-edited");
+  }
+  const branches = await Bun.file(
+    join(
+      import.meta.dir,
+      "fixtures/managed-schemas/v4.2.6/hack.branches.schema.json.txt"
+    )
+  ).text();
+  const content = renderProjectBranchesSchemaJson();
+  expect(
+    classifyGlobalManagedAsset({
+      kind: "branches-schema",
+      existing: branches.replaceAll("\n", "\r\n"),
+      content,
+    })
+  ).toBe("older-hack");
+  expect(
+    classifyGlobalManagedAsset({
+      kind: "branches-schema",
+      existing: branches.replace(
+        '"additionalProperties": false',
+        '"additionalProperties": true'
+      ),
+      content,
+    })
+  ).toBe("hand-edited");
+  expect(
+    classifyGlobalManagedAsset({
+      kind: "config-schema",
+      existing: branches,
+      content: renderProjectConfigSchemaJson(),
+    })
+  ).toBe("hand-edited");
+});
+
+test("an edited env schema stays out of the default-yes batch and remains intact", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hack-schema-prompts-"));
+  try {
+    const generated = join(dir, "hack.config.schema.json");
+    const edited = join(dir, "hack.env.schema.json");
+    const content = renderProjectEnvSchemaJson();
+    const strict = content.replace(
+      '"additionalProperties": true',
+      '"additionalProperties": false'
+    );
+    expect(strict).not.toBe(content);
+    await writeFile(generated, OLDER_CONFIG_SCHEMA);
+    await writeFile(edited, strict);
+    const prompts: {
+      readonly message: string;
+      readonly initialValue?: boolean;
+    }[] = [];
+    const result = await writeGlobalManagedAssets({
+      assets: [
+        { kind: "env-schema", path: edited, content },
+        {
+          kind: "config-schema",
+          path: generated,
+          content: renderProjectConfigSchemaJson(),
+        },
+      ],
+      confirm: async (prompt) => {
+        prompts.push(prompt);
+        return prompt.initialValue === true;
+      },
+    });
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]?.initialValue).toBe(true);
+    expect(prompts[0]?.message).toContain(generated);
+    expect(prompts[0]?.message).not.toContain(edited);
+    expect(prompts[1]?.initialValue).toBe(false);
+    expect(prompts[1]?.message).toContain(edited);
+    expect(result.kept).toEqual([edited]);
+    expect(result.written).toEqual([generated]);
+    expect(result.backups.map(({ path }) => path)).toEqual([generated]);
+    expect(await readFile(edited, "utf8")).toBe(strict);
+    expect(await readFile(generated, "utf8")).toBe(
+      renderProjectConfigSchemaJson()
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
 

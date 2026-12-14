@@ -8,14 +8,11 @@
  * Files that appear hand-edited still ask individually (defaulting to keep)
  * and are also backed up before replacement if confirmed.
  */
+import { createHash } from "node:crypto";
 import { DEFAULT_CADDY_IP } from "../constants.ts";
 import {
   renderGlobalAlloyConfig,
   renderGlobalLokiConfigYaml,
-  renderProjectBranchesSchemaJson,
-  renderProjectConfigSchemaJson,
-  renderProjectEnvSchemaJson,
-  renderProjectManagedEnvSchemaJson,
 } from "../templates.ts";
 import { logger } from "../ui/logger.ts";
 import { readTextFile, writeTextFileIfChanged } from "./fs.ts";
@@ -54,24 +51,6 @@ export type GlobalManagedAssetsWriteResult = {
   }[];
   readonly kept: readonly string[];
 };
-
-const SCHEMA_DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema";
-
-const ALLOWED_SCHEMA_TOP_KEYS: ReadonlySet<string> = new Set([
-  "$schema",
-  "title",
-  "type",
-  "additionalProperties",
-  "required",
-  "properties",
-  "$defs",
-  "description",
-]);
-
-/** Retired top-level keys that older Hack config schemas included. */
-const RETIRED_CONFIG_SCHEMA_PROPERTIES: ReadonlySet<string> = new Set([
-  "tickets",
-]);
 
 const COREFILE_ANSWER_PATTERN =
   /^answer\s+"\{\{\s*\.Name\s*\}\}\s+(?:30|60)\s+IN\s+A\s+([0-9.]+)"$/;
@@ -158,10 +137,6 @@ const LOKI_INGESTER_BLOCK = [
 
 function normalizeTrailingNewline(text: string): string {
   return text.replace(/\r\n/g, "\n").trimEnd();
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 const LINE_SPLIT_PATTERN = /\r?\n/;
@@ -337,337 +312,48 @@ function isOlderHackLokiConfig(existing: string): boolean {
   );
 }
 
-const ALLOWED_SCHEMA_NODE_KEYS: ReadonlySet<string> = new Set([
-  "$schema",
-  "$defs",
-  "$ref",
-  "title",
-  "description",
-  "type",
-  "const",
-  "enum",
-  "properties",
-  "required",
-  "additionalProperties",
-  "items",
-  "minItems",
-  "minimum",
-  "maximum",
-  "minLength",
-  "pattern",
-  "anyOf",
-  "oneOf",
-  "patternProperties",
-  "default",
-  "examples",
-]);
-
-const EXACT_SCHEMA_SCALAR_KEYS = [
-  "type",
-  "const",
-  "minimum",
-  "maximum",
-  "minLength",
-  "minItems",
-  "pattern",
-] as const;
-
-function jsonValuesEqual(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
-function isSubsetEnum(existing: unknown, current: unknown): boolean {
-  if (!(Array.isArray(existing) && Array.isArray(current))) {
-    return false;
-  }
-  return existing.every((item) =>
-    current.some((candidate) => jsonValuesEqual(item, candidate))
-  );
-}
-
-function isValidRequiredList(opts: {
-  readonly required: unknown;
-  readonly currentProps: Record<string, unknown> | null;
-  readonly retiredKeys: ReadonlySet<string>;
-}): boolean {
-  if (!Array.isArray(opts.required)) {
-    return false;
-  }
-  return opts.required.every(
-    (entry) =>
-      typeof entry === "string" &&
-      (opts.retiredKeys.has(entry) ||
-        (opts.currentProps !== null && Object.hasOwn(opts.currentProps, entry)))
-  );
-}
-
-function getSchemaBranches(current: Record<string, unknown>): unknown[] | null {
-  if (Array.isArray(current.anyOf)) {
-    return current.anyOf;
-  }
-  if (Array.isArray(current.oneOf)) {
-    return current.oneOf;
-  }
-  return null;
-}
-
-function matchesAnyCurrentBranch(
-  existing: Record<string, unknown>,
-  current: Record<string, unknown>,
-  retiredKeys: ReadonlySet<string>
-): boolean {
-  const branches = getSchemaBranches(current);
-  if (!branches) {
-    return false;
-  }
-  return branches.some(
-    (branch) =>
-      isPlainRecord(branch) && isOlderSchemaNode(existing, branch, retiredKeys)
-  );
-}
-
-function validateSchemaAdditionalProperties(
-  existing: unknown,
-  current: unknown
-): boolean {
-  if (typeof existing === "boolean") {
-    return current === undefined || typeof current === "boolean";
-  }
-  if (isPlainRecord(existing) && isPlainRecord(current)) {
-    return isOlderSchemaNode(existing, current, new Set());
-  }
-  return false;
-}
-
-function validateSchemaPropertiesMap(opts: {
-  readonly existingProps: Record<string, unknown>;
-  readonly currentProps: Record<string, unknown>;
-  readonly retiredKeys: ReadonlySet<string>;
-}): boolean {
-  for (const [key, value] of Object.entries(opts.existingProps)) {
-    if (opts.retiredKeys.has(key)) {
-      if (!isPlainRecord(value)) {
-        return false;
-      }
-      continue;
-    }
-    const currentChild = opts.currentProps[key];
-    if (!(isPlainRecord(value) && isPlainRecord(currentChild))) {
-      return false;
-    }
-    if (!isOlderSchemaNode(value, currentChild, new Set())) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function validateSchemaBranchArray(
-  existing: unknown,
-  current: Record<string, unknown>
-): boolean {
-  if (!Array.isArray(existing)) {
-    return false;
-  }
-  return existing.every(
-    (branch) =>
-      isPlainRecord(branch) &&
-      (isOlderSchemaNode(branch, current, new Set()) ||
-        matchesAnyCurrentBranch(branch, current, new Set()))
-  );
-}
-
-function validateSchemaScalarConstraints(
-  existing: Record<string, unknown>,
-  current: Record<string, unknown>
-): boolean {
-  for (const key of EXACT_SCHEMA_SCALAR_KEYS) {
-    if (
-      existing[key] !== undefined &&
-      !jsonValuesEqual(existing[key], current[key])
-    ) {
-      return false;
-    }
-  }
-  if (
-    existing.enum !== undefined &&
-    !isSubsetEnum(existing.enum, current.enum)
-  ) {
-    return false;
-  }
-  if (
-    existing.additionalProperties !== undefined &&
-    !validateSchemaAdditionalProperties(
-      existing.additionalProperties,
-      current.additionalProperties
-    )
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function validateSchemaNestedStructures(
-  existing: Record<string, unknown>,
-  current: Record<string, unknown>,
-  retiredKeys: ReadonlySet<string>
-): boolean {
-  const currentProps = isPlainRecord(current.properties)
-    ? current.properties
-    : null;
-  if (
-    existing.required !== undefined &&
-    !isValidRequiredList({
-      required: existing.required,
-      currentProps,
-      retiredKeys,
-    })
-  ) {
-    return false;
-  }
-  if (existing.properties !== undefined) {
-    if (!(isPlainRecord(existing.properties) && currentProps !== null)) {
-      return false;
-    }
-    if (
-      !validateSchemaPropertiesMap({
-        existingProps: existing.properties,
-        currentProps,
-        retiredKeys,
-      })
-    ) {
-      return false;
-    }
-  }
-  if (existing.items !== undefined) {
-    if (!(isPlainRecord(existing.items) && isPlainRecord(current.items))) {
-      return false;
-    }
-    if (!isOlderSchemaNode(existing.items, current.items, new Set())) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isOlderSchemaNode(
-  existing: Record<string, unknown>,
-  current: Record<string, unknown>,
-  retiredKeys: ReadonlySet<string>
-): boolean {
-  for (const key of Object.keys(existing)) {
-    if (!ALLOWED_SCHEMA_NODE_KEYS.has(key)) {
-      return false;
-    }
-  }
-
-  const currentHasBranches = getSchemaBranches(current) !== null;
-  const existingHasBranches = getSchemaBranches(existing) !== null;
-  if (currentHasBranches && !existingHasBranches) {
-    return matchesAnyCurrentBranch(existing, current, retiredKeys);
-  }
-
-  if (!validateSchemaScalarConstraints(existing, current)) {
-    return false;
-  }
-  if (!validateSchemaNestedStructures(existing, current, retiredKeys)) {
-    return false;
-  }
-  if (
-    existing.anyOf !== undefined &&
-    !validateSchemaBranchArray(existing.anyOf, current)
-  ) {
-    return false;
-  }
-  if (
-    existing.oneOf !== undefined &&
-    !validateSchemaBranchArray(existing.oneOf, current)
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function expectedSchemaInfo(kind: GlobalManagedAssetKind): {
-  readonly title: string;
-  readonly current: Record<string, unknown>;
-  readonly retiredKeys: ReadonlySet<string>;
-} | null {
-  let rendered: string;
-  let title: string;
-  let retiredKeys: ReadonlySet<string> = new Set();
-
-  switch (kind) {
-    case "config-schema":
-      rendered = renderProjectConfigSchemaJson();
-      title = "hack.config.json";
-      retiredKeys = RETIRED_CONFIG_SCHEMA_PROPERTIES;
-      break;
-    case "env-schema":
-      rendered = renderProjectEnvSchemaJson();
-      title = "hack.env.json";
-      break;
-    case "managed-env-schema":
-      rendered = renderProjectManagedEnvSchemaJson();
-      title = "hack.env.managed.json";
-      break;
-    case "branches-schema":
-      rendered = renderProjectBranchesSchemaJson();
-      title = "hack.branches.json";
-      break;
-    default:
-      return null;
-  }
-
-  const parsed: unknown = JSON.parse(rendered);
-  if (!isPlainRecord(parsed)) {
-    return null;
-  }
-  return {
-    title,
-    current: parsed,
-    retiredKeys,
-  };
-}
+// A subset of the current schema can also be a user's stricter schema.
+// Match only complete renderings of the same kind. Each comment names a
+// release that produced those bytes. To add a released version, run its
+// renderProject*SchemaJson in src/templates.ts and hash the UTF-8 result
+// after normalizeTrailingNewline. Unknown versions get a separate prompt.
+const RELEASED_SCHEMAS = {
+  "config-schema": new Set([
+    "a4aecbc79f59632097ae80992ad7305df60d96ec7f7a6d6f903a8828d59aaa87", // v3.0.0
+    "490bfd9f8ea79f9e17b59039a65ef67b199a42445ba100eb5182feb0eb849fb2", // v3.1.0
+    "300cae158c2cb863ab93f1c543c113a5adc50460fa5f1c215b165956ed5619be", // v3.5.0
+    "21c45528be64be9ffd48d6ffaf14cdb4c97f8fc183f9c6cbc7b3ded1b8995c4b", // v4.0.0
+    "84faf677e1f96c92dca120031b2279145a3a193c75be5f02e664944dd1c47ca1", // v4.2.6
+    "f94a33651eaab940d9dd877270abebd48adb46d5588e8fe34db9f426b696daee", // v5.0.0-next.9
+    "40f9fb81413d4a935debe5ba3c78857f21814e3784ab87fcfd09973c2adf9b9f", // v5.0.0-next.13
+    "d051ac0107b681cdf2c3f16c88a048f1a88f39947d16f9dd8a03b88b9d1285d0", // v5.0.0-next.17
+    "8ede3fab44136875bfda663d7b59f580a76253b62997cc213bb7265d63bda108", // v5.0.0-next.18
+    "8cde8c69349be79137986863dd27f5b6e34c544e467a61c7cff8e59ff1feedd9", // v5.0.0-next.19
+    "052cd68d141aa87adc24c7a3bb9acc38ed1fdfa723140928024ddfe0023a045e", // v5.0.0-next.21
+    "9e0f2afba11cdc58e30aa2a5301f506cede4ae29ed92c6285cef2d91bf2b80bd", // v5.0.0-next.23
+    "f399e1504f7090fc26ac99a34d1dcb450dfaa9e627a4493f9de340d978c3ed27", // v5.0.0-next.25
+    "9c1c449c9cfe0cdba709d59dfcb28d6b7bb6702639ff36d3b59b91826cf204e8", // v5.0.0-next.36
+  ]),
+  "branches-schema": new Set([
+    "2efe4bdb0a95ecefaa886e816988e780720b7cdeac2a0bfd6b26812112deb851", // v3.0.0
+    "4414adba60b12b3dd7f13ce00250f668d87e2d3f21f765c33d18f525e0928a42", // v4.2.7
+  ]),
+  "env-schema": new Set([
+    "be2bae381a7e1c9cd92ac05c4d7099d2f4707cdb0feea099719892601632d687", // v3.0.0
+  ]),
+  "managed-env-schema": new Set([
+    "590817d8af803679107deea84ac29060c502f6ca3b2ef35192e8ed3d10a9bfcd", // v3.0.0
+  ]),
+} as const;
 
 function isOlderHackSchema(
   existing: string,
-  kind: GlobalManagedAssetKind
+  kind: keyof typeof RELEASED_SCHEMAS
 ): boolean {
-  const expected = expectedSchemaInfo(kind);
-  if (!expected) {
-    return false;
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(existing);
-  } catch {
-    return false;
-  }
-
-  if (!isPlainRecord(parsed)) {
-    return false;
-  }
-  if (
-    parsed.$schema !== SCHEMA_DRAFT_2020_12 ||
-    parsed.title !== expected.title ||
-    parsed.type !== "object" ||
-    !isPlainRecord(parsed.properties)
-  ) {
-    return false;
-  }
-
-  for (const key of Object.keys(parsed)) {
-    if (!ALLOWED_SCHEMA_TOP_KEYS.has(key)) {
-      return false;
-    }
-  }
-  if (!isOlderSchemaNode(parsed, expected.current, expected.retiredKeys)) {
-    return false;
-  }
-
-  return normalizeTrailingNewline(existing) === JSON.stringify(parsed, null, 2);
+  const digest = createHash("sha256")
+    .update(normalizeTrailingNewline(existing))
+    .digest("hex");
+  return RELEASED_SCHEMAS[kind].has(digest);
 }
 
 export function isOlderHackManagedAsset(opts: {

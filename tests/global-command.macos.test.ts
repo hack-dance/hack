@@ -2010,35 +2010,23 @@ test("global install re-run batches older Hack-rendered files into one confirmat
     "}",
     "",
   ].join("\n");
-  const olderConfigSchema = `${JSON.stringify(
-    {
-      $schema: "https://json-schema.org/draft/2020-12/schema",
-      title: "hack.config.json",
-      type: "object",
-      additionalProperties: true,
-      properties: { name: { type: "string" } },
-    },
-    null,
-    2
-  )}\n`;
-  const olderEnvSchema = `${JSON.stringify(
-    {
-      $schema: "https://json-schema.org/draft/2020-12/schema",
-      title: "hack.env.json",
-      type: "object",
-      additionalProperties: true,
-      properties: {},
-    },
-    null,
-    2
-  )}\n`;
+  const released = join(import.meta.dir, "fixtures/managed-schemas/v4.2.6");
+  const olderConfigSchema = await Bun.file(
+    join(released, "hack.config.schema.json.txt")
+  ).text();
+  const olderBranchesSchema = await Bun.file(
+    join(released, "hack.branches.schema.json.txt")
+  ).text();
 
   await writeFile(join(caddyDir, GLOBAL_COREDNS_FILENAME), olderCorefile);
   await writeFile(
     join(schemasDir, "hack.config.schema.json"),
     olderConfigSchema
   );
-  await writeFile(join(schemasDir, "hack.env.schema.json"), olderEnvSchema);
+  await writeFile(
+    join(schemasDir, "hack.branches.schema.json"),
+    olderBranchesSchema
+  );
 
   // Skip resolver/recovery prompts by pre-populating resolvers and helper/sudoers,
   // and decline keychain/launchd prompts so we can count prompts cleanly.
@@ -2098,7 +2086,9 @@ test("global install re-run batches older Hack-rendered files into one confirmat
     )
   ).toBe(true);
   expect(
-    schemaEntries.some((name) => name.startsWith("hack.env.schema.json.bak-"))
+    schemaEntries.some((name) =>
+      name.startsWith("hack.branches.schema.json.bak-")
+    )
   ).toBe(true);
 
   // Confirm count: 1 batched older-hack prompt + 3 resolver prompts = 4

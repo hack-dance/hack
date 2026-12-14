@@ -1,4 +1,4 @@
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
 import { resolveNativeStatusHttpsPort } from "../backends/native-project-settings.ts";
@@ -710,6 +710,11 @@ async function runNativeStatus(opts: {
       branch,
     },
   });
+  const routes = await inspectNativeStatusRoutes({
+    project,
+    branch,
+    result,
+  });
   const imageTags = opts.ps
     ? []
     : await nativeImageTagStatuses({
@@ -731,11 +736,6 @@ async function runNativeStatus(opts: {
   const autostart = projectAutostartFromGlobal({
     project: registration,
     global,
-  });
-  const routes = await inspectNativeStatusRoutes({
-    project,
-    branch,
-    result,
   });
   if (opts.json) {
     emitCliResult({
@@ -834,7 +834,7 @@ async function runProjects(opts: {
   }
   const registry = await profiler.measure("registry_ms", readProjectsRegistry);
 
-  const rawViews = await profiler.measure("project_views_ms", () =>
+  const views = await profiler.measure("project_views_ms", () =>
     buildProjectViews({
       observeNative: !opts.observe || opts.observeRuntime === true,
       registryProjects: registry.projects,
@@ -844,28 +844,30 @@ async function runProjects(opts: {
       includeUnregistered: opts.includeUnregistered,
     })
   );
-  const statusCaddyIp = opts.status ? await resolveGlobalCaddyIp() : null;
-  const views: readonly ProjectView[] = opts.status
-    ? await profiler.measure("routes_ms", async () => {
-        const lookup = createRouteDnsLookupPool({ concurrency: 4 });
-        return await Promise.all(
-          rawViews.map(async (view) => ({
-            ...view,
-            routes: await inspectProjectViewRoutes({
-              view,
-              runtimeOk: runtime.ok,
-              caddyIp: statusCaddyIp,
-              lookup,
-            }),
-          }))
-        );
-      })
-    : rawViews;
   const metaByName = opts.meta
     ? await profiler.measure("metadata_ms", () =>
         buildMetaByProjectName({ views })
       )
     : new Map<string, ProjectMeta>();
+  const statusCaddyIp =
+    opts.status && !opts.summary ? await resolveGlobalCaddyIp() : null;
+  if (opts.status && !opts.summary) {
+    await profiler.measure("routes_ms", async () => {
+      const lookup = createRouteDnsLookupPool({ concurrency: 4 });
+      await Promise.all(
+        views.map(async (view) => {
+          const routes = await inspectProjectViewRoutes({
+            view,
+            runtimeOk: runtime.ok,
+            caddyIp: statusCaddyIp,
+            lookup,
+          });
+          // Keep each result on the same project view used by the status maps.
+          Object.assign(view, { routes });
+        })
+      );
+    });
+  }
   const global = serializeAutostartGlobal(
     registry.autostartGlobal ?? getDefaultAutostartGlobal(),
     await readAutostartServiceReady()
@@ -1096,7 +1098,7 @@ async function outputDaemonProjects({
     ) {
       return false;
     }
-    const payload = overlayAutostartPolicy({
+    const raw = overlayAutostartPolicy({
       cached,
       projects: registry.projects,
       global: serializeAutostartGlobal(
@@ -1104,16 +1106,14 @@ async function outputDaemonProjects({
         await readAutostartServiceReady()
       ),
     });
-    const composeProvider =
-      opts.status || hasComposeRow(payload.projects) ? await provider() : null;
     const caddyIp = opts.status ? await resolveGlobalCaddyIp() : null;
     const enrichRows = async () => {
       const lookup = opts.status
         ? createRouteDnsLookupPool({ concurrency: 4 })
         : undefined;
-      return Array.isArray(payload.projects)
+      return Array.isArray(raw.projects)
         ? await Promise.all(
-            payload.projects.map(async (row: unknown) => {
+            raw.projects.map(async (row: unknown) => {
               if (!isRecord(row)) {
                 return row;
               }
@@ -1126,23 +1126,34 @@ async function outputDaemonProjects({
                 : undefined;
               return {
                 ...row,
-                provider: row.engine === "compose" ? composeProvider : null,
                 ...(routes ? { routes } : {}),
               };
             })
           )
-        : payload.projects;
+        : raw.projects;
     };
     const enrichedProjects = opts.status
       ? await profiler.measure("routes_ms", enrichRows)
       : await enrichRows();
+    const payload = { ...raw, projects: enrichedProjects };
+    const composeProvider =
+      opts.status || hasComposeRow(payload.projects) ? await provider() : null;
     writeProfiledProjects({
       payload: {
         ...payload,
         ...(opts.status
           ? { ...activeRuntimeEngine(), provider: composeProvider }
           : {}),
-        projects: enrichedProjects,
+        projects: Array.isArray(payload.projects)
+          ? payload.projects.map((row: unknown) =>
+              isRecord(row)
+                ? {
+                    ...row,
+                    provider: row.engine === "compose" ? composeProvider : null,
+                  }
+                : row
+            )
+          : payload.projects,
       },
       profiler,
       started,
@@ -1853,7 +1864,8 @@ async function inspectProjectViewRoutes(opts: {
     backend,
     projectName: view.composeProject ?? view.name,
     projectRoot:
-      view.repoRoot ?? (view.projectDir ? dirname(view.projectDir) : null),
+      view.repoRoot ??
+      (view.projectDir ? resolve(view.projectDir, "..") : null),
     nativeHttpsPort: opts.nativeHttpsPort,
   });
   const { serviceUrls: composeServiceUrls, upstreams } =
@@ -2061,7 +2073,7 @@ async function inspectSerializedStatusRowRoutes(opts: {
   if (typeof opts.row.repo_root === "string") {
     projectRoot = opts.row.repo_root;
   } else if (projectDir) {
-    projectRoot = dirname(projectDir);
+    projectRoot = resolve(projectDir, "..");
   }
   const httpsPort = await resolveGlobalNativeHttpsPort({
     backend,

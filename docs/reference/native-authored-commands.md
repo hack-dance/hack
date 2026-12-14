@@ -712,15 +712,18 @@ nothing and retains the selected state.
 
 A project with nothing running and nothing retained has no generation to stop,
 so `restart` is then the start half alone, as `restart` of a stopped project is
-on the Compose engine (HACK-3004). Two facts together select this path: the
-stop owner found no owner to ask and sent no request, and the read-only check
-`down` uses finds no saved Ready mapping, startup intent, recovery intent or
-owner record for the selection. The command prints "Nothing is running for this
-project, so there is nothing to stop. Starting it." and continues with the start
-half below. This covers a project that was never started and one that was
-stopped. With anything retained (a pending start, an unfinished recovery, a
-live-stop or hook owner record), or when the check cannot be completed, the
-refusal above stands; run `down` first.
+on the Compose engine (HACK-3004). The stop owner must have sent no request.
+Hack also verifies that the selection has no saved Ready mapping, startup or
+recovery intent, owner record or pending HTTPS lease. In the foreground it
+prints "Nothing is running for this project, so there is nothing to stop.
+Starting it." This covers both a first start and a clean stop. If any evidence
+remains or the check fails, run `hack down` first.
+
+Before stopping a run or launching a detached owner, the CLI checks native
+setup as it does for `hack up`. Interactive setup asks for download consent.
+If setup needs consent, `--json` returns `E_NATIVE_SETUP_REQUIRED` without
+launching an owner. A new VM uses the selected project’s machine settings,
+including its allowed hosts. Image resolution uses the same policy as `up`.
 
 ![What hack restart does when nothing is running](../diagrams/native-restart-nothing-running.svg)
 

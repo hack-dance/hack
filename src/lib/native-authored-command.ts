@@ -99,6 +99,7 @@ import {
   nativeCodesReportRuntimeNotRunning,
   resolveNativeRuntimeSelection,
 } from "../backends/native-runtime-client.ts";
+import { requireNativeSetup } from "../backends/native-runtime-setup.ts";
 import { CliUsageError } from "../cli/command.ts";
 import { display } from "../ui/display.ts";
 import { writeLifecycleStopped } from "../ui/lifecycle-closing.ts";
@@ -979,6 +980,7 @@ function captureCommandOptions(
 type Seams = {
   /** Execution seam for command-selection controls; the CLI always uses the real owner. */
   readonly serve?: typeof serveNativeAuthoredProject;
+  readonly setup?: typeof requireNativeSetup;
   readonly recover?: typeof recoverNativeAuthoredProject;
   /** Pending-start selection and unreserved retirement seams (HACK-1272). */
   readonly unreservedSelected?: typeof nativeAuthoredUnreservedStartSelected;
@@ -1852,6 +1854,7 @@ async function runRestart(input: LifecycleInput): Promise<number> {
         stop: input.seams.stop,
         serve: input.seams.serve,
         nothingRetained: input.seams.nothingToRecover,
+        leaseRecordsPending: input.seams.leaseRecordsPending,
       },
     });
   } finally {
@@ -2204,6 +2207,18 @@ export async function tryNativeAuthoredCommand(
       branch: options.instance ?? null,
       authored: true,
     };
+    // The launcher owns setup consent, including when there is no home yet.
+    // Check before stopping a running project or spawning an owner that
+    // cannot prompt. The owner still needs fresh admission to start.
+    const setup = await (opts.setup ?? requireNativeSetup)({
+      action: "restart",
+      runtime,
+      cwd: options.cwd,
+      json: options.json === true,
+    });
+    if (setup !== 0) {
+      return setup;
+    }
     // `--json` restarts detached, as for an image project: the launcher
     // reports the result as one JSON value (HACK-2927).
     if (

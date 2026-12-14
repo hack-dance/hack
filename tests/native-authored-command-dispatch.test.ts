@@ -10,6 +10,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { withNativeAuthoredProjectAdmission } from "../src/backends/native-authored-project-run.ts";
 import { nativeBetaNotice } from "../src/backends/native-beta.ts";
 import {
   NATIVE_EXEC_SELECTION_REFUSAL,
@@ -42,13 +43,15 @@ afterEach(async () => {
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))
   );
 });
-async function fixture() {
+async function fixture(setup: "ready" | "not_set_up" = "ready") {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), "native-authored-dispatch-"))
   );
   roots.push(root);
   await mkdir(join(root, ".hack"), { mode: 0o700 });
-  await mkdir(join(root, "candidate"), { mode: 0o700 });
+  if (setup === "ready") {
+    await mkdir(join(root, "candidate"), { mode: 0o700 });
+  }
   await Bun.write(
     join(root, ".hack/hack.project.json"),
     "{malformed authored input"
@@ -57,7 +60,7 @@ async function fixture() {
   await Bun.write(
     native,
     `#!${process.execPath}
-${nativeSetupScriptReply()}
+${nativeSetupScriptReply(setup)}
 await Bun.write(${JSON.stringify(join(root, "runtime-called"))}, "unexpected-runtime-call");
 process.exit(2);
 `
@@ -73,7 +76,7 @@ else console.log(JSON.stringify({transport_version:1,ok:false,diagnostics:[{code
 `
   );
   await chmod(compiler, 0o700);
-  return { root, native, compiler };
+  return { root, native, compiler, setup };
 }
 test("timed setup inspection leaves the runtime effect marker absent", async () => {
   const selected = await fixture();
@@ -192,7 +195,11 @@ async function invokeSourceCli(opts: Invocation, controller: AbortController) {
     expect(stdout.length + stderr.length).toBeLessThan(64 * 1024);
     expect(stdout + stderr).not.toContain(PRIVATE);
     expect(await Bun.file(join(root, "runtime-called")).exists()).toBe(false);
-    expect(await readdir(join(root, "candidate"))).toEqual([]);
+    if (opts.selected.setup === "ready") {
+      expect(await readdir(join(root, "candidate"))).toEqual([]);
+    } else {
+      expect(await readdir(root)).not.toContain("candidate");
+    }
     signal.throwIfAborted();
     return { stdout, stderr, code };
   } finally {
@@ -538,6 +545,66 @@ test("ordinary source CLI down in a project that was never started says nothing 
     "hack.project.json",
   ]);
 });
+
+test.each([
+  false,
+  true,
+])("restart with no native home requires consent before a start or detached launch (json=%s)", async (json) => {
+  const selected = await fixture("not_set_up");
+  const result = await invoke({
+    selected,
+    args: json ? ["restart", "--json"] : ["restart"],
+    backend: "native",
+    platform: "darwin",
+  });
+  expect(result.code).toBe(1);
+  if (json) {
+    expect(JSON.parse(result.stdout).error).toMatchObject({
+      code: "E_NATIVE_SETUP_REQUIRED",
+      detail: { runtime_setup: "not_set_up" },
+    });
+  } else {
+    expect(result.stdout + result.stderr).toContain("hack native setup");
+  }
+  for (const marker of ["compiler-called", "runtime-called"]) {
+    expect(await Bun.file(join(selected.root, marker)).exists()).toBe(false);
+  }
+});
+
+// The malformed project trips a marker in the start's real compiler path.
+// A refusal from the stop half or launcher cannot satisfy that assertion.
+macTest.each(["new", "retired"] as const)(
+  "restart --json reaches startup from a %s run store and prints one result",
+  async (state) => {
+    const selected = await fixture();
+    if (state === "retired") {
+      // Leave the same empty store as a clean stop, through normal admission.
+      await withNativeAuthoredProjectAdmission(
+        {
+          projectRoot: selected.root,
+          projectDir: join(selected.root, ".hack"),
+          nativeHome: join(selected.root, "candidate"),
+          branch: null,
+        },
+        () => Promise.resolve()
+      );
+    }
+    const reply = await invoke({
+      selected,
+      args: ["restart", "--json"],
+      backend: "native",
+    });
+    expect(reply.code).toBe(1);
+    expect(JSON.parse(reply.stdout).error.code).toBe("E_STARTUP_INCOMPLETE");
+    expect(reply.stdout + reply.stderr).not.toContain(PRIVATE);
+    expect(await Bun.file(join(selected.root, "compiler-called")).text()).toBe(
+      "pure-compiler-call"
+    );
+    expect(await Bun.file(join(selected.root, "runtime-called")).exists()).toBe(
+      false
+    );
+  }
+);
 
 // HACK-3004: this project was never started, so `restart` has nothing to stop
 // and starts it. With this fixture's malformed project file the start fails,

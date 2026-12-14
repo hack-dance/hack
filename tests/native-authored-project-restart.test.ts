@@ -476,13 +476,11 @@ test("HACK-2715: the troubleshooting page quotes the line hack up prints when it
   expect(page).toContain(NATIVE_AUTHORED_POOL_ENDED_EXIT);
 });
 
-const idleRestartTest = process.platform === "darwin" ? test : test.skip;
-
 // HACK-3004: a selection that was never started has no generation to stop. The
 // real stop owner sends no request, the real retained-state check finds
 // nothing, and the restart is the start half alone. The stop half and the check
 // leave the native home empty.
-idleRestartTest(
+nativeHostTest(
   "restart of a never-started selection starts it and its stop half leaves the project and the native home empty",
   async () => {
     const root = await realpath(
@@ -532,7 +530,7 @@ idleRestartTest(
   }
 );
 
-idleRestartTest.each([
+nativeHostTest.each([
   {
     name: "state is retained",
     nothingRetained: () => Promise.resolve(false),
@@ -565,7 +563,7 @@ idleRestartTest.each([
   }
 );
 
-idleRestartTest(
+nativeHostTest(
   "only an unavailable stop owner asks the retained-state check; any other stop refusal starts nothing",
   async () => {
     const seams = recorder();
@@ -588,7 +586,7 @@ idleRestartTest(
   }
 );
 
-idleRestartTest.each(["signal", "forceSignal"] as const)(
+nativeHostTest.each(["signal", "forceSignal"] as const)(
   "%s cancellation while the stop owner is unavailable starts nothing",
   async (name) => {
     const seams = recorder();
@@ -613,5 +611,50 @@ idleRestartTest.each(["signal", "forceSignal"] as const)(
     expect(error).toHaveProperty("phase", "stop");
     expect(asked).toBe(0);
     expect(seams.events).toEqual([]);
+  }
+);
+
+nativeHostTest.each([
+  ["signal", "run"],
+  ["forceSignal", "run"],
+  ["signal", "lease"],
+  ["forceSignal", "lease"],
+] as const)(
+  "%s cancellation during the empty %s check does not claim a successful stop",
+  async (name, stage) => {
+    const controller = new AbortController();
+    const { events, serve } = recorder();
+    const error = await restartNativeAuthoredProject(
+      selection({
+        [name]: controller.signal,
+        onNothingRunning: () => {
+          events.push("empty");
+          return undefined;
+        },
+        dependencies: {
+          stop: () => Promise.reject(new NativeAuthoredStopUnavailableError()),
+          nothingRetained: async () => {
+            events.push("run");
+            if (stage === "run") {
+              controller.abort();
+            }
+            return true;
+          },
+          leaseRecordsPending: async () => {
+            events.push("lease");
+            if (stage === "lease") {
+              controller.abort();
+            }
+            return false;
+          },
+          serve,
+        },
+      })
+    ).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(NativeAuthoredProjectRestartError);
+    expect(error).toHaveProperty("phase", "stop");
+    expect(error).toHaveProperty("canceled", true);
+    expect(String(error)).not.toContain("after the proven stop");
+    expect(events).toEqual(stage === "run" ? ["run"] : ["run", "lease"]);
   }
 );

@@ -86,6 +86,7 @@ async function run(opts: {
           HACK_NATIVE_HOME: join(root, "candidate"),
           HACK_COMPOSE_STARTUP_TIMEOUT_MS: "1500",
         },
+        setup: () => Promise.resolve(0),
         recover: () => {
           throw new Error("A restart must not recover.");
         },
@@ -198,6 +199,23 @@ test("restart keeps its refusal when the retained-state check itself fails", asy
     seams: {
       stop: noOwner,
       nothingToRecover: () => Promise.reject(new Error("check failed")),
+    },
+  });
+  expectStopRefusal(result);
+  expect(starts).toHaveLength(0);
+});
+
+test.each([
+  "pending",
+  "unreadable",
+] as const)("a %s shared HTTPS lease keeps the restart from starting", async (state) => {
+  const { result, starts } = await run({
+    seams: {
+      stop: noOwner,
+      leaseRecordsPending: () =>
+        state === "pending"
+          ? Promise.resolve(true)
+          : Promise.reject(new Error("unreadable lease")),
     },
   });
   expectStopRefusal(result);

@@ -361,15 +361,15 @@ test.each([
 }, 45_000);
 
 // HACK-2927: `restart --json` is a supported form. On macOS it passes the
-// unsupported-form checks and dispatches to the detached restart, which this
-// fixture (no saved generation, `/bin/false` runtime) ends as an incomplete
-// startup. Off macOS the platform gate refuses every native-engine form, this
+// form checks, but this fixture's `/bin/false` runtime cannot verify setup.
+// The launcher refuses before spawning an owner. Off macOS the platform
+// gate refuses every native-engine form, this
 // one included, as unsupported (HACK-2950: #1422 listed it in the table above).
 // The darwin child fakes only the platform check, so on this host it pins that
-// the argv passes macOS's form checks and reaches the detached restart.
+// the argv passes macOS's form checks and reaches setup inspection.
 test.each(
   PLATFORMS
-)("authored restart --json is supported: on %s it gives macOS's detached-restart outcome", async (platform) => {
+)("authored restart --json is supported: on %s it reaches macOS's setup check", async (platform) => {
   const darwin = platform === "darwin" || process.platform === "darwin";
   expect(await refusalCode(["restart", "--json"], platform)).toBe(
     darwin ? "E_STARTUP_INCOMPLETE" : "E_NATIVE_PROJECT_UNSUPPORTED"

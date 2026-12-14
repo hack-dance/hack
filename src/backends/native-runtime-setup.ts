@@ -520,6 +520,7 @@ export async function requireNativeSetup(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly cwd: string;
   readonly json: boolean;
+  readonly action?: "up" | "restart";
   /** Test seam; defaults to whether this process is the detached owner. */
   readonly detachedOwner?: boolean;
   /** Test seam for the inspection request. */
@@ -543,7 +544,7 @@ export async function requireNativeSetup(opts: {
   }
   previewNativeSetup({ ...opts, inspection });
   const accepted = await confirmSafe({
-    message: "Download and prepare these pinned files, then continue hack up?",
+    message: `Download and prepare these pinned files, then continue hack ${opts.action ?? "up"}?`,
     initialValue: false,
     nonInteractive: "decline",
   });

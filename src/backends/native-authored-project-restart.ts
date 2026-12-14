@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import {
   type NativeAuthoredProjectRunScope,
+  nativeAuthoredLeaseRecordsPending,
   nativeAuthoredProjectNothingToRecover,
   stopNativeAuthoredProject,
 } from "./native-authored-project-run.ts";
@@ -64,6 +65,7 @@ type Dependencies = {
   readonly serve: typeof serveNativeAuthoredProject;
   /** True only when the selection retains nothing a stop or recovery could act on. */
   readonly nothingRetained: typeof nativeAuthoredProjectNothingToRecover;
+  readonly leaseRecordsPending: typeof nativeAuthoredLeaseRecordsPending;
 };
 
 export type NativeAuthoredProjectRestartOptions = {
@@ -77,6 +79,9 @@ export type NativeAuthoredProjectRestartOptions = {
   readonly httpsPort?: ServeOptions["httpsPort"];
   /** The native HTTPS frontend the start half serves a routed project through (HACK-2908). */
   readonly https?: ServeOptions["https"];
+  /** Use the same VM settings, image policy and launcher progress as up. */
+  readonly pool?: ServeOptions["pool"];
+  readonly images?: ServeOptions["images"];
   /** How the start half ends when its graph owner is lost under a ready run. */
   readonly exitOnOwnerLost?: ServeOptions["exitOnOwnerLost"];
   /** How the start half ends when its pool boot ends under a ready run. */
@@ -105,6 +110,19 @@ export type NativeAuthoredProjectRestartOptions = {
   /** Execution seam for sequencing controls; the CLI always uses the real owners. */
   readonly dependencies?: Partial<Dependencies>;
 };
+
+function restartDependencies(
+  overrides: Partial<Dependencies> | undefined
+): Dependencies {
+  return {
+    stop: overrides?.stop ?? stopNativeAuthoredProject,
+    serve: overrides?.serve ?? serveNativeAuthoredProject,
+    nothingRetained:
+      overrides?.nothingRetained ?? nativeAuthoredProjectNothingToRecover,
+    leaseRecordsPending:
+      overrides?.leaseRecordsPending ?? nativeAuthoredLeaseRecordsPending,
+  };
+}
 
 function captureOptions(
   input: NativeAuthoredProjectRestartOptions
@@ -152,15 +170,18 @@ async function nothingToStop(
   opts: NativeAuthoredProjectRestartOptions,
   deps: Dependencies
 ): Promise<boolean> {
-  if (
-    !(error instanceof NativeAuthoredStopUnavailableError) ||
-    opts.signal?.aborted ||
-    opts.forceSignal?.aborted
-  ) {
+  const canceled = () =>
+    opts.signal?.aborted === true || opts.forceSignal?.aborted === true;
+  if (!(error instanceof NativeAuthoredStopUnavailableError) || canceled()) {
     return false;
   }
   try {
-    return await deps.nothingRetained(opts.scope);
+    // A failed HTTPS release can outlive the run. Only down should
+    // settle it when the previous owner did not confirm the stop.
+    if (!(await deps.nothingRetained(opts.scope)) || canceled()) {
+      return false;
+    }
+    return !((await deps.leaseRecordsPending(opts.scope)) || canceled());
   } catch {
     return false;
   }
@@ -190,7 +211,8 @@ async function stopGeneration(
     }
     throw new NativeAuthoredProjectRestartError({
       phase: "stop",
-      canceled: opts.signal?.aborted === true,
+      canceled:
+        opts.signal?.aborted === true || opts.forceSignal?.aborted === true,
     });
   }
 }
@@ -213,13 +235,7 @@ async function stopGeneration(
 export async function restartNativeAuthoredProject(
   input: NativeAuthoredProjectRestartOptions
 ): Promise<number> {
-  const deps: Dependencies = {
-    stop: input.dependencies?.stop ?? stopNativeAuthoredProject,
-    serve: input.dependencies?.serve ?? serveNativeAuthoredProject,
-    nothingRetained:
-      input.dependencies?.nothingRetained ??
-      nativeAuthoredProjectNothingToRecover,
-  };
+  const deps = restartDependencies(input.dependencies);
   const opts = captureOptions(input);
   if (!validSelection(opts)) {
     throw new NativeAuthoredProjectRestartError({
@@ -236,7 +252,7 @@ export async function restartNativeAuthoredProject(
     // Only a settled stop proves authenticated Removed; a cancellation here starts nothing.
     if (opts.signal?.aborted || opts.forceSignal?.aborted) {
       throw new NativeAuthoredProjectRestartError({
-        phase: "start",
+        phase: stopped ? "start" : "stop",
         canceled: true,
       });
     }
@@ -253,6 +269,8 @@ export async function restartNativeAuthoredProject(
         profiles: opts.profiles,
         overlay: opts.overlay,
         httpsPort: opts.httpsPort,
+        pool: opts.pool,
+        images: opts.images,
         ...(opts.https === undefined ? {} : { https: opts.https }),
         ...(opts.exitOnOwnerLost === undefined
           ? {}

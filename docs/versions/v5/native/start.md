@@ -341,12 +341,15 @@ project has no HTTP route, so it has no address to open." and exits 1. A route
 the native engine does not serve yet, or a machine without native HTTPS, is
 refused with the reason `hack up` gives.
 
-`hack restart` in a native-format project that has nothing running starts the
-project. It prints "Nothing is running for this project, so there is nothing to
-stop. Starting it." and then does what `hack up` does. That covers a project
-that was never started and one that was stopped with `hack down`. When an
-earlier run left state behind, for example after an interrupted start or stop,
-`hack restart` still refuses and starts nothing; run `hack down` first.
+If you’ve never started a native-format project or you stopped it cleanly with
+`hack down`, `hack restart` starts it with the same checks and machine settings
+as `hack up`. Hack asks before downloading runtime files. With `--json`, Hack
+runs the project in the background and prints one result. If setup still needs
+your consent, run `hack native setup` first.
+
+If Hack can’t verify that the previous run stopped, or an interrupted run left
+a pending start or HTTPS lease, `hack restart` refuses to start another copy.
+Run `hack down` to finish cleanup.
 
 `hack down` in a native-format project that has nothing running and nothing
 retained prints "Nothing to recover: no native project state is retained for

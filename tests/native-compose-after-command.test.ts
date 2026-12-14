@@ -43,7 +43,12 @@ test("nonzero after hook preserves exit 17, skips later hooks and retains an exp
     beforeHooksPending: false,
     hostHookPhase: null,
     stopped: true,
+    services: [{ service: "web", status: "running" }],
   });
+  const plain = await invoke(root, ["down", "--json"]);
+  expect(plain.code).toBe(1);
+  expect(JSON.parse(plain.stdout).error.code).toBe("E_RECOVERY_REQUIRED");
+  expect(await Bun.file(join(root, "engine")).exists()).toBe(true);
   const down = await invoke(root, ["down", "--recover", "--json"]);
   expect(down.code).toBe(0);
   expect(JSON.parse(down.stdout)).toMatchObject({
@@ -81,6 +86,46 @@ test("failed engine startup never runs after hooks", async () => {
   expect(await Bun.file(join(root, "after-ran")).exists()).toBe(false);
   expect(await Bun.file(join(root, "order")).text()).toBe("before\n");
 }, 20_000);
+
+test("a pending first start needs explicit recovery even when no service started", async () => {
+  const root = await fixture("", true, { noHooks: true });
+  const start = await invoke(root);
+  expect(JSON.parse(start.stdout).error.code).toBe("E_STARTUP_INCOMPLETE");
+  expect(await state(root)).toMatchObject({ pending: true, services: [] });
+  const calls = () => Bun.file(join(root, "requests")).text();
+  const before = await calls();
+  const compiler = await Bun.file(join(root, "compiler-requests")).text();
+  for (const args of [
+    ["down", "--json"],
+    ["down", "--remove-data", "--yes", "--json"],
+  ]) {
+    const result = await invoke(root, args);
+    expect(result.code, result.stdout).toBe(1);
+    const { error } = JSON.parse(result.stdout);
+    expect(error).toMatchObject({
+      code: "E_RECOVERY_REQUIRED",
+      detail: { reason: "pending_operation", operation: "up" },
+    });
+    expect(error.message).toContain("down --recover");
+    expect(result.stdout).not.toContain(root);
+    if (args.includes("--remove-data")) {
+      expect(error.message).toContain("--remove-data removed nothing");
+    }
+  }
+  for (const args of [["down"], ["exec", "web", "--", "true"]]) {
+    const text = await invoke(root, args);
+    expect(text.code).toBe(1);
+    expect(text.stderr).toContain(`hack ps --path=${root} --json`);
+    expect(text.stderr).toContain(`hack down --path=${root} --recover`);
+    expect(text.stderr).not.toContain("Nothing is running");
+  }
+  expect(await calls()).toBe(before);
+  expect(await Bun.file(join(root, "compiler-requests")).text()).toBe(compiler);
+  expect(await state(root)).toMatchObject({ pending: true, services: [] });
+  const recovered = await invoke(root, ["down", "--recover", "--json"]);
+  expect(recovered.code, recovered.stdout).toBe(0);
+  expect(await state(root)).toMatchObject({ pending: false, stopped: true });
+}, 30_000);
 
 test("text output shows one scoped blocker for incomplete engine startup and its recovery stop", async () => {
   const root = await fixture('await Bun.write("after-ran","unexpected")', true);

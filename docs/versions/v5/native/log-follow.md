@@ -1,6 +1,6 @@
-# Follow native service logs (under verification)
+# Follow native service logs
 
-Native live logs, part of the native preview, are **under verification**:
+Native live logs, part of the Apple Silicon native preview, are **under verification**:
 real-VM acceptance for authored and adopted projects is still pending. Use a
 disposable project. This page describes the command contract, not a confirmed
 application result.

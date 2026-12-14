@@ -69,7 +69,8 @@ fn profile_for(pins: &Pins) -> Result<Profile, CandidateError> {
 }
 
 fn current_pins(candidate: &Candidate, profile: Profile) -> Result<Pins, CandidateError> {
-    let rootfs = artifact::rootfs_digest(&artifact::root(candidate).join("agent-rootfs"), None)?;
+    let agent_rootfs = artifact::resolve_agent_rootfs(candidate)?;
+    let rootfs = artifact::rootfs_digest(&agent_rootfs, None)?;
     Ok(Pins::current(profile, &rootfs))
 }
 
@@ -511,7 +512,7 @@ fn inspect(
     if !admission.admitted {
         return Err(super::super::admission::rejected(&admission));
     }
-    artifact::verify(verifier)?;
+    artifact::verify_vmm(verifier)?;
     let mut owner = Owner::create_with_project_share(
         verifier,
         profile,
@@ -560,7 +561,8 @@ fn inspect(
     owner.created = true;
     owner.phase = "verifying".into();
     owner.save(verifier)?;
-    SelectedLifecycleBackend::resolve(verifier, &owner)?.start(permit)?;
+    let agent = super::boot_agent::verify(verifier, &owner)?;
+    SelectedLifecycleBackend::resolve(verifier, &owner)?.start(permit, agent)?;
     let observed = recorded_process(verifier, &owner)?;
     // SAFETY: geteuid has no preconditions and cannot fail.
     identity::verify(

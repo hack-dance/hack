@@ -18,6 +18,8 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+#[cfg(any(target_os = "linux", test))]
+use std::{collections::VecDeque, sync::Condvar, thread, time::Duration};
 
 static NEXT_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -289,6 +291,202 @@ impl SocketManager {
 #[derive(Debug, Default)]
 pub struct OsSocketOps;
 
+#[cfg(any(target_os = "linux", test))]
+const RELAY_BUF_SIZE: usize = 65_536;
+
+/// Stack size for socket relay worker threads (`256 KiB` instead of the OS default `2-8 MiB`).
+#[cfg(any(target_os = "linux", test))]
+const RELAY_WORKER_STACK_BYTES: usize = 256 * 1024;
+
+/// How long an idle relay worker stays warm to reuse its thread and buffers across bursty
+/// short-lived connections (such as Docker API requests over `docker.sock`) before exiting.
+#[cfg(any(target_os = "linux", test))]
+const RELAY_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Reusable bidirectional relay scratch buffers owned by a pooled worker thread.
+#[cfg(any(target_os = "linux", test))]
+struct RelayBuffers {
+    a_to_b: Box<[u8]>,
+    b_to_a: Box<[u8]>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl RelayBuffers {
+    fn new() -> Self {
+        Self {
+            a_to_b: vec![0u8; RELAY_BUF_SIZE].into_boxed_slice(),
+            b_to_a: vec![0u8; RELAY_BUF_SIZE].into_boxed_slice(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct RelayPoolState<T> {
+    queue: VecDeque<T>,
+    workers: usize,
+    idle: usize,
+    active_jobs: usize,
+    closed: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+type RelayHandler<T> = Arc<dyn Fn(T, &mut RelayBuffers) + Send + Sync>;
+
+/// Bounded worker thread pool for socket bridge peers.
+///
+/// Reuses warm worker threads and their `2 x 64 KiB` relay buffers across bursty short-lived
+/// connections (avoiding per-request `pthread_create` + `128 KiB` heap churn on `docker.sock`),
+/// caps total in-flight + queued peers at `max_workers`, and expires idle threads after
+/// `idle_timeout` so idle guest memory returns to zero overhead.
+#[cfg(any(target_os = "linux", test))]
+struct RelayPool<T: Send + 'static> {
+    inner: Arc<(Mutex<RelayPoolState<T>>, Condvar)>,
+    handler: RelayHandler<T>,
+    max_workers: usize,
+    idle_timeout: Duration,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<T: Send + 'static> RelayPool<T> {
+    fn new<F>(max_workers: usize, idle_timeout: Duration, handler: F) -> Self
+    where
+        F: Fn(T, &mut RelayBuffers) + Send + Sync + 'static,
+    {
+        Self {
+            inner: Arc::new((
+                Mutex::new(RelayPoolState {
+                    queue: VecDeque::new(),
+                    workers: 0,
+                    idle: 0,
+                    active_jobs: 0,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            handler: Arc::new(handler),
+            max_workers,
+            idle_timeout,
+        }
+    }
+
+    fn submit(&self, job: T) -> bool {
+        let mut state = self.inner.0.lock().unwrap_or_else(|p| p.into_inner());
+        self.submit_locked(&mut state, job, Self::spawn_worker)
+    }
+
+    fn submit_locked(
+        &self,
+        state: &mut RelayPoolState<T>,
+        job: T,
+        spawn: impl FnOnce(&Self) -> bool,
+    ) -> bool {
+        if state.closed || state.active_jobs + state.queue.len() >= self.max_workers {
+            return false;
+        }
+        if state.queue.len() < state.idle {
+            self.inner.1.notify_one();
+        } else if state.workers < self.max_workers {
+            if !spawn(self) {
+                return false;
+            }
+            state.workers += 1;
+        }
+        state.queue.push_back(job);
+        true
+    }
+
+    fn spawn_worker(&self) -> bool {
+        let inner = Arc::clone(&self.inner);
+        let handler = Arc::clone(&self.handler);
+        let idle_timeout = self.idle_timeout;
+        thread::Builder::new()
+            .stack_size(RELAY_WORKER_STACK_BYTES)
+            .spawn(move || {
+                let mut buffers = RelayBuffers::new();
+                let (lock, cv) = &*inner;
+                loop {
+                    let job = {
+                        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        while state.queue.is_empty() && !state.closed {
+                            state.idle += 1;
+                            let (next_state, wait_res) = cv
+                                .wait_timeout(state, idle_timeout)
+                                .unwrap_or_else(|p| p.into_inner());
+                            state = next_state;
+                            state.idle = state.idle.saturating_sub(1);
+                            if state.queue.is_empty() && (state.closed || wait_res.timed_out()) {
+                                state.workers = state.workers.saturating_sub(1);
+                                return;
+                            }
+                        }
+                        if state.closed {
+                            state.workers = state.workers.saturating_sub(1);
+                            return;
+                        }
+                        let Some(job) = state.queue.pop_front() else {
+                            continue;
+                        };
+                        state.active_jobs += 1;
+                        job
+                    };
+                    (handler)(job, &mut buffers);
+                    let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    state.active_jobs = state.active_jobs.saturating_sub(1);
+                }
+            })
+            .is_ok()
+    }
+
+    fn shutdown(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        state.queue.clear();
+        cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn wait_for_idle_worker(&self) -> std::sync::MutexGuard<'_, RelayPoolState<T>> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = self.inner.0.lock().unwrap();
+            if state.idle == 1 && state.active_jobs == 0 && state.queue.is_empty() {
+                return state;
+            }
+            drop(state);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker never went idle"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[cfg(test)]
+    fn worker_count(&self) -> usize {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .workers
+    }
+}
+
+/// Returns true iff poll readiness warrants driving the `src -> dst` relay direction:
+/// either `src` is readable/hung up/errored, or `dst` is writable/errored while bytes are buffered.
+#[cfg(any(target_os = "linux", test))]
+const fn should_step_direction(
+    src_revents: libc::c_short,
+    dst_revents: libc::c_short,
+    has_buffered: bool,
+) -> bool {
+    let src_ready =
+        (src_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
+    let dst_ready = has_buffered
+        && (dst_revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
+    src_ready || dst_ready
+}
+
 #[cfg(target_os = "linux")]
 mod linux_vsock {
     use super::*;
@@ -297,7 +495,7 @@ mod linux_vsock {
             fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
             unix::net::UnixStream,
         },
-        sync::atomic::{AtomicBool, AtomicUsize},
+        sync::atomic::AtomicBool,
         thread::{self, JoinHandle},
     };
 
@@ -395,6 +593,7 @@ mod linux_vsock {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
+        set_nonblocking(fd.as_raw_fd())?;
         Ok(fd)
     }
 
@@ -435,21 +634,26 @@ mod linux_vsock {
         Ok(fd)
     }
 
-    fn relay_fds(a: OwnedFd, b: OwnedFd, stop: &AtomicBool, wake: &WakeFd) {
-        if set_nonblocking(a.as_raw_fd()).is_err() || set_nonblocking(b.as_raw_fd()).is_err() {
-            return;
-        }
-        struct Half {
-            buf: [u8; 8192],
+    /// Bidirectional nonblocking relay between `a` and `b` using caller-provided scratch buffers.
+    /// Callers provide descriptors already marked `O_NONBLOCK` (e.g. via `accept4(SOCK_NONBLOCK)`).
+    fn relay_fds(
+        a: OwnedFd,
+        b: OwnedFd,
+        stop: &AtomicBool,
+        wake: &WakeFd,
+        buffers: &mut RelayBuffers,
+    ) {
+        struct Half<'a> {
+            buf: &'a mut [u8],
             start: usize,
             end: usize,
             eof: bool,
             shut: bool,
         }
-        impl Half {
-            fn new() -> Self {
+        impl<'a> Half<'a> {
+            fn new(buf: &'a mut [u8]) -> Self {
                 Self {
-                    buf: [0; 8192],
+                    buf,
                     start: 0,
                     end: 0,
                     eof: false,
@@ -461,27 +665,30 @@ mod linux_vsock {
             }
         }
 
-        let mut a_to_b = Half::new();
-        let mut b_to_a = Half::new();
+        let mut a_to_b = Half::new(&mut buffers.a_to_b);
+        let mut b_to_a = Half::new(&mut buffers.b_to_a);
 
         while !stop.load(Ordering::Acquire) && !(a_to_b.shut && b_to_a.shut) {
+            let a_events = (if !a_to_b.eof && !a_to_b.has_data() {
+                libc::POLLIN
+            } else {
+                0
+            }) | (if b_to_a.has_data() { libc::POLLOUT } else { 0 });
+            let b_events = (if !b_to_a.eof && !b_to_a.has_data() {
+                libc::POLLIN
+            } else {
+                0
+            }) | (if a_to_b.has_data() { libc::POLLOUT } else { 0 });
+
             let mut pfds = [
                 libc::pollfd {
-                    fd: a.as_raw_fd(),
-                    events: (if !a_to_b.eof && !a_to_b.has_data() {
-                        libc::POLLIN
-                    } else {
-                        0
-                    }) | (if b_to_a.has_data() { libc::POLLOUT } else { 0 }),
+                    fd: if a_events == 0 { -1 } else { a.as_raw_fd() },
+                    events: a_events,
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: b.as_raw_fd(),
-                    events: (if !b_to_a.eof && !b_to_a.has_data() {
-                        libc::POLLIN
-                    } else {
-                        0
-                    }) | (if a_to_b.has_data() { libc::POLLOUT } else { 0 }),
+                    fd: if b_events == 0 { -1 } else { b.as_raw_fd() },
+                    events: b_events,
                     revents: 0,
                 },
                 libc::pollfd {
@@ -490,7 +697,7 @@ mod linux_vsock {
                     revents: 0,
                 },
             ];
-            // SAFETY: All three descriptors are owned by `a`, `b`, and `wake` across `poll`.
+            // SAFETY: All live descriptors are owned by `a`, `b`, and `wake` across `poll`.
             let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 3, -1) };
             if rc < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -502,7 +709,7 @@ mod linux_vsock {
                 continue;
             }
 
-            let step = |src: RawFd, dst: RawFd, h: &mut Half| -> bool {
+            let step = |src: RawFd, dst: RawFd, h: &mut Half<'_>| -> bool {
                 if !h.eof && !h.has_data() {
                     // SAFETY: `h.buf` is a valid writable buffer; `src` is a live socket fd.
                     let n = unsafe {
@@ -559,8 +766,13 @@ mod linux_vsock {
                 true
             };
 
-            if !step(a.as_raw_fd(), b.as_raw_fd(), &mut a_to_b)
-                || !step(b.as_raw_fd(), a.as_raw_fd(), &mut b_to_a)
+            let step_a_to_b =
+                should_step_direction(pfds[0].revents, pfds[1].revents, a_to_b.has_data());
+            let step_b_to_a =
+                should_step_direction(pfds[1].revents, pfds[0].revents, b_to_a.has_data());
+
+            if (step_a_to_b && !step(a.as_raw_fd(), b.as_raw_fd(), &mut a_to_b))
+                || (step_b_to_a && !step(b.as_raw_fd(), a.as_raw_fd(), &mut b_to_a))
             {
                 break;
             }
@@ -578,7 +790,17 @@ mod linux_vsock {
         let stop_loop = stop.clone();
         let wake = Arc::new(WakeFd::new()?);
         let wake_loop = wake.clone();
-        let active = Arc::new(AtomicUsize::new(0));
+        let worker_stop = stop.clone();
+        let worker_wake = wake.clone();
+        let pool = RelayPool::new(
+            MAX_BRIDGE_PEERS,
+            RELAY_WORKER_IDLE_TIMEOUT,
+            move |client_fd: OwnedFd, buffers: &mut RelayBuffers| {
+                if let Ok(upstream) = connect_vsock_host(vsock_port) {
+                    relay_fds(client_fd, upstream, &worker_stop, &worker_wake, buffers);
+                }
+            },
+        );
         let handle = thread::Builder::new().spawn(move || {
             while !stop_loop.load(Ordering::Acquire) {
                 let mut pfds = [
@@ -599,34 +821,28 @@ mod linux_vsock {
                     continue;
                 }
                 while !stop_loop.load(Ordering::Acquire) {
-                    let client = match listener.accept() {
-                        Ok((client, _)) => client,
-                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+                    // SAFETY: `listener` is a live nonblocking listening socket; null peer addr is valid.
+                    let raw = unsafe {
+                        libc::accept4(
+                            listener.as_raw_fd(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                        )
                     };
-                    if active.load(Ordering::Relaxed) >= MAX_BRIDGE_PEERS {
-                        continue;
+                    if raw < 0 {
+                        let kind = io::Error::last_os_error().kind();
+                        if kind == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
                     }
-                    // SAFETY: `into_raw_fd` transfers exclusive ownership to `OwnedFd`.
-                    let client_fd = unsafe { OwnedFd::from_raw_fd(client.into_raw_fd()) };
-                    active.fetch_add(1, Ordering::Relaxed);
-                    let peers = active.clone();
-                    let worker_stop = stop_loop.clone();
-                    let worker_wake = wake_loop.clone();
-                    if thread::Builder::new()
-                        .spawn(move || {
-                            if let Ok(upstream) = connect_vsock_host(vsock_port) {
-                                relay_fds(client_fd, upstream, &worker_stop, &worker_wake);
-                            }
-                            peers.fetch_sub(1, Ordering::Relaxed);
-                        })
-                        .is_err()
-                    {
-                        active.fetch_sub(1, Ordering::Relaxed);
-                    }
+                    // SAFETY: `raw` is a newly accepted valid fd owned exclusively here.
+                    let client_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+                    let _ = pool.submit(client_fd);
                 }
             }
+            pool.shutdown();
         })?;
         Ok(Box::new(ThreadBridge {
             stop,
@@ -659,7 +875,22 @@ mod linux_vsock {
         let stop_loop = stop.clone();
         let wake = Arc::new(WakeFd::new()?);
         let wake_loop = wake.clone();
-        let active = Arc::new(AtomicUsize::new(0));
+        let worker_stop = stop.clone();
+        let worker_wake = wake.clone();
+        let worker_target = Arc::clone(&target);
+        let pool = RelayPool::new(
+            MAX_BRIDGE_PEERS,
+            RELAY_WORKER_IDLE_TIMEOUT,
+            move |vsock_fd: OwnedFd, buffers: &mut RelayBuffers| {
+                if let Ok(unix_stream) = UnixStream::connect(worker_target.as_path())
+                    && unix_stream.set_nonblocking(true).is_ok()
+                {
+                    // SAFETY: `into_raw_fd` transfers exclusive ownership to `OwnedFd`.
+                    let unix_fd = unsafe { OwnedFd::from_raw_fd(unix_stream.into_raw_fd()) };
+                    relay_fds(vsock_fd, unix_fd, &worker_stop, &worker_wake, buffers);
+                }
+            },
+        );
         let handle = thread::Builder::new().spawn(move || {
             while !stop_loop.load(Ordering::Acquire) {
                 let mut pfds = [
@@ -686,7 +917,7 @@ mod linux_vsock {
                             listener.as_raw_fd(),
                             std::ptr::null_mut(),
                             std::ptr::null_mut(),
-                            libc::SOCK_CLOEXEC,
+                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
                         )
                     };
                     if raw < 0 {
@@ -698,30 +929,10 @@ mod linux_vsock {
                     }
                     // SAFETY: `raw` is a newly accepted valid fd owned exclusively here.
                     let vsock_fd = unsafe { OwnedFd::from_raw_fd(raw) };
-                    if active.load(Ordering::Relaxed) >= MAX_BRIDGE_PEERS {
-                        continue;
-                    }
-                    active.fetch_add(1, Ordering::Relaxed);
-                    let peers = active.clone();
-                    let worker_stop = stop_loop.clone();
-                    let worker_wake = wake_loop.clone();
-                    let worker_target = Arc::clone(&target);
-                    if thread::Builder::new()
-                        .spawn(move || {
-                            if let Ok(unix_stream) = UnixStream::connect(worker_target.as_path()) {
-                                // SAFETY: `into_raw_fd` transfers exclusive ownership to `OwnedFd`.
-                                let unix_fd =
-                                    unsafe { OwnedFd::from_raw_fd(unix_stream.into_raw_fd()) };
-                                relay_fds(vsock_fd, unix_fd, &worker_stop, &worker_wake);
-                            }
-                            peers.fetch_sub(1, Ordering::Relaxed);
-                        })
-                        .is_err()
-                    {
-                        active.fetch_sub(1, Ordering::Relaxed);
-                    }
+                    let _ = pool.submit(vsock_fd);
                 }
             }
+            pool.shutdown();
         })?;
         Ok(Box::new(ThreadBridge {
             stop,
@@ -821,5 +1032,137 @@ mod tests {
         assert_eq!(fs::read_to_string(&regular).unwrap(), "keep");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_direction_predicate_skips_idle_direction() {
+        assert_eq!(RELAY_BUF_SIZE, 65_536);
+        // Idle direction with no revents is skipped (avoids failing MSG_DONTWAIT recv).
+        assert!(!should_step_direction(0, 0, false));
+        // Writable destination alone does not trigger a step unless bytes are buffered.
+        assert!(!should_step_direction(0, libc::POLLOUT, false));
+        assert!(should_step_direction(0, libc::POLLOUT, true));
+        // Readable/hangup/error source always triggers a step.
+        assert!(should_step_direction(libc::POLLIN, 0, false));
+        assert!(should_step_direction(libc::POLLHUP, 0, false));
+        assert!(should_step_direction(libc::POLLERR, 0, false));
+        // Destination error triggers flush/teardown when buffered bytes are pending.
+        assert!(should_step_direction(0, libc::POLLERR, true));
+        assert!(!should_step_direction(0, libc::POLLERR, false));
+    }
+
+    #[test]
+    fn relay_pool_starts_both_long_lived_peers_with_one_idle_worker() {
+        use std::sync::mpsc;
+
+        let timeout = Duration::from_secs(3);
+        let (started, starts) = mpsc::channel();
+        let pool = RelayPool::new(
+            2,
+            Duration::from_secs(30),
+            move |release: mpsc::Receiver<()>, _| {
+                let _ = started.send(thread::current().id());
+                let _ = release.recv();
+            },
+        );
+        let (warm, warm_job) = mpsc::channel();
+        assert!(pool.submit(warm_job));
+        let worker = starts.recv_timeout(timeout).unwrap();
+        drop(warm);
+
+        let (first, first_job) = mpsc::channel();
+        let (second, second_job) = mpsc::channel();
+        {
+            let mut state = pool.wait_for_idle_worker();
+            assert!(pool.submit_locked(&mut state, first_job, RelayPool::spawn_worker));
+            assert!(pool.submit_locked(&mut state, second_job, RelayPool::spawn_worker));
+        }
+        let peers = [
+            starts.recv_timeout(timeout).unwrap(),
+            starts.recv_timeout(timeout).unwrap(),
+        ];
+        assert!(peers.contains(&worker));
+        assert_ne!(peers[0], peers[1]);
+        pool.shutdown();
+        drop((first, second));
+    }
+
+    #[test]
+    fn relay_pool_rejects_peer_when_extra_worker_cannot_start() {
+        let pool = RelayPool::new(2, Duration::from_secs(30), |_: usize, _| {});
+        let mut state = pool.inner.0.lock().unwrap();
+        state.workers = 1;
+        state.active_jobs = 1;
+        assert!(!pool.submit_locked(&mut state, 2, |_| false));
+        assert_eq!(state.workers, 1);
+        assert_eq!(state.active_jobs, 1);
+        assert!(state.queue.is_empty());
+    }
+
+    #[test]
+    fn relay_pool_reuses_worker_buffers_caps_concurrency_and_expires_idle_threads() {
+        use std::sync::mpsc;
+
+        assert_eq!(RELAY_WORKER_IDLE_TIMEOUT, Duration::from_secs(5));
+        // 1. Sequential bursts reuse one warm worker and its exact buffer allocation.
+        let (tx, rx) = mpsc::channel::<(thread::ThreadId, usize)>();
+        let pool = RelayPool::new(4, RELAY_WORKER_IDLE_TIMEOUT, move |seq: usize, bufs| {
+            assert_eq!(bufs.a_to_b.len(), RELAY_BUF_SIZE);
+            assert_eq!(bufs.b_to_a.len(), RELAY_BUF_SIZE);
+            bufs.a_to_b[0] = (seq & 0xff) as u8;
+            tx.send((thread::current().id(), bufs.a_to_b.as_ptr() as usize))
+                .unwrap();
+        });
+        assert!(pool.submit(0));
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        for seq in 1..8 {
+            {
+                let mut state = pool.wait_for_idle_worker();
+                assert!(pool.submit_locked(&mut state, seq, RelayPool::spawn_worker));
+            }
+            let res = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(res, first, "sequential jobs should reuse worker + buffers");
+        }
+        assert_eq!(pool.wait_for_idle_worker().workers, 1);
+        pool.shutdown();
+        assert!(!pool.submit(99));
+
+        // 2. Idle workers expire cleanly after idle_timeout so idle overhead returns to 0.
+        let expiring = RelayPool::new(1, Duration::from_millis(80), |(), _| {});
+        {
+            let mut state = expiring.inner.0.lock().unwrap();
+            assert!(expiring.submit_locked(&mut state, (), RelayPool::spawn_worker));
+            assert_eq!(state.workers, 1);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while expiring.worker_count() > 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(expiring.worker_count(), 0);
+        expiring.shutdown();
+
+        // 3. Concurrency cap rejects excess jobs when max_workers slots are occupied.
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_worker = Arc::clone(&release);
+        let bounded = RelayPool::new(2, Duration::from_millis(50), move |_: usize, _| {
+            let _ = entered_tx.send(());
+            let (lock, cv) = &*release_worker;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        });
+        assert!(bounded.submit(1));
+        assert!(bounded.submit(2));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!bounded.submit(3));
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        bounded.shutdown();
     }
 }

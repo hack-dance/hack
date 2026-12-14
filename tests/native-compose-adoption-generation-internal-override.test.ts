@@ -165,6 +165,34 @@ test("a project started by hack up is adopted with its internal override bound, 
   expect(await readFile(internal, "utf8")).toBe(INTERNAL);
 });
 
+test("running rollback gives a stop path when a changed override blocks down", async () => {
+  const { internal } = await publishedUpAdoption();
+  const before = await readReceipt();
+  await writeFile(internal, CANARY);
+  context.fixture.running = true;
+  await context.save();
+  const saved = await openLegacyComposeAdoptedGenerationStore({
+    projectRoot: context.projectRoot,
+    mode: "saved",
+  });
+  try {
+    await refusal(saved.loadActive(), "E_LEGACY_ADOPTION_INTERNAL_OVERRIDE");
+    const rollback = saved.rollback();
+    await refusal(rollback, "E_LEGACY_ADOPTION_UNSUPPORTED");
+    await expect(rollback).rejects.toThrow("override changed");
+    await expect(rollback).rejects.toThrow("without removing them");
+    expect(await readReceipt()).toEqual(before);
+    expect(await context.mutationCommands()).toEqual([]);
+    context.fixture.running = false;
+    await context.save();
+    await saved.rollback();
+    expect(await readFile(internal, "utf8")).toBe(CANARY);
+    expect((await readReceipt()).publication.phase).toBe("rolled-back");
+  } finally {
+    await saved.close();
+  }
+});
+
 for (const kind of ["rewritten", "replaced", "removed"] as const) {
   test(`an internal override ${kind} after adoption is refused as changed by name, and rollback still restores the originals`, async () => {
     const { files, internal } = await publishedUpAdoption();

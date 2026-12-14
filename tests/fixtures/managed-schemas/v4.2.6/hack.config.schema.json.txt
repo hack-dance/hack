@@ -1,0 +1,652 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "hack.config.json",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "dev_host": {
+      "type": "string"
+    },
+    "defaultEnvConfig": {
+      "type": "string"
+    },
+    "default_env_config": {
+      "type": "string"
+    },
+    "logs": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "follow_backend": {
+          "type": "string",
+          "enum": [
+            "compose",
+            "loki"
+          ]
+        },
+        "snapshot_backend": {
+          "type": "string",
+          "enum": [
+            "compose",
+            "loki"
+          ]
+        },
+        "clear_on_down": {
+          "type": "boolean"
+        },
+        "retention_period": {
+          "type": "string"
+        }
+      }
+    },
+    "internal": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "dns": {
+          "type": "boolean"
+        },
+        "tls": {
+          "type": "boolean"
+        },
+        "extra_hosts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "oauth": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "tld": {
+          "type": "string"
+        }
+      }
+    },
+    "open": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "prefer": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "alias",
+            "dev"
+          ]
+        }
+      }
+    },
+    "worktree": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "auto_branch": {
+          "type": "boolean"
+        },
+        "inherit_local": {
+          "type": "boolean"
+        }
+      }
+    },
+    "sessions": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "mux": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "tmux",
+            "zellij",
+            "none"
+          ]
+        }
+      }
+    },
+    "startup": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "run": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "persistent": {
+                "type": "boolean"
+              },
+              "singleton": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "ports": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  },
+                  "onConflict": {
+                    "type": "string",
+                    "enum": [
+                      "adopt",
+                      "fail"
+                    ]
+                  }
+                },
+                "required": [
+                  "ports"
+                ]
+              }
+            },
+            "anyOf": [
+              {
+                "required": [
+                  "run"
+                ]
+              },
+              {
+                "required": [
+                  "command"
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "lifecycle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "up": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "before": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "command"
+                    ],
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "command": {
+                        "type": "string"
+                      },
+                      "cwd": {
+                        "type": "string"
+                      },
+                      "persistent": {
+                        "type": "boolean"
+                      },
+                      "singleton": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "ports": {
+                            "type": "array",
+                            "minItems": 1,
+                            "uniqueItems": true,
+                            "items": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "onConflict": {
+                            "type": "string",
+                            "enum": [
+                              "adopt",
+                              "fail"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "ports"
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "after": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "command"
+                    ],
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "command": {
+                        "type": "string"
+                      },
+                      "cwd": {
+                        "type": "string"
+                      },
+                      "persistent": {
+                        "type": "boolean"
+                      },
+                      "singleton": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "ports": {
+                            "type": "array",
+                            "minItems": 1,
+                            "uniqueItems": true,
+                            "items": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "onConflict": {
+                            "type": "string",
+                            "enum": [
+                              "adopt",
+                              "fail"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "ports"
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "down": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "before": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "command"
+                    ],
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "command": {
+                        "type": "string"
+                      },
+                      "cwd": {
+                        "type": "string"
+                      },
+                      "persistent": {
+                        "type": "boolean"
+                      },
+                      "singleton": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "ports": {
+                            "type": "array",
+                            "minItems": 1,
+                            "uniqueItems": true,
+                            "items": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "onConflict": {
+                            "type": "string",
+                            "enum": [
+                              "adopt",
+                              "fail"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "ports"
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "after": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "command"
+                    ],
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "command": {
+                        "type": "string"
+                      },
+                      "cwd": {
+                        "type": "string"
+                      },
+                      "persistent": {
+                        "type": "boolean"
+                      },
+                      "singleton": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "ports": {
+                            "type": "array",
+                            "minItems": 1,
+                            "uniqueItems": true,
+                            "items": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "onConflict": {
+                            "type": "string",
+                            "enum": [
+                              "adopt",
+                              "fail"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "ports"
+                        ]
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "processes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "command"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "singleton": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "ports": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  },
+                  "onConflict": {
+                    "type": "string",
+                    "enum": [
+                      "adopt",
+                      "fail"
+                    ]
+                  }
+                },
+                "required": [
+                  "ports"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "controlPlane": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "extensions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "cliNamespace": {
+                "type": "string"
+              },
+              "config": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "supervisor": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "maxConcurrentJobs": {
+              "type": "number"
+            },
+            "logsMaxBytes": {
+              "type": "number"
+            }
+          }
+        },
+        "tui": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "logs": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "maxEntries": {
+                  "type": "number"
+                },
+                "maxLines": {
+                  "type": "number"
+                },
+                "historyTailStep": {
+                  "type": "number"
+                }
+              }
+            }
+          }
+        },
+        "usage": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "watchIntervalMs": {
+              "type": "number"
+            },
+            "historySize": {
+              "type": "number"
+            }
+          }
+        },
+        "daemon": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "autoStart": {
+              "type": "boolean"
+            }
+          }
+        },
+        "gateway": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "bind": {
+              "type": "string"
+            },
+            "port": {
+              "type": "number"
+            },
+            "allowWrites": {
+              "type": "boolean"
+            }
+          }
+        },
+        "cluster": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "defaultNodeId": {
+              "type": "string"
+            },
+            "staleAfterMs": {
+              "type": "number"
+            },
+            "offlineAfterMs": {
+              "type": "number"
+            }
+          }
+        },
+        "secrets": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "backend": {
+              "type": "string",
+              "enum": [
+                "keychain",
+                "encrypted_file",
+                "cloud"
+              ]
+            },
+            "allowEnvAuthRefs": {
+              "type": "boolean"
+            },
+            "storePlaintextInBackend": {
+              "type": "boolean"
+            },
+            "encryptedFile": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "keyPath": {
+                  "type": "string"
+                }
+              }
+            },
+            "cloud": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "provider": {
+                  "type": "string",
+                  "enum": [
+                    "aws",
+                    "gcp",
+                    "azure",
+                    "vault"
+                  ]
+                },
+                "project": {
+                  "type": "string"
+                },
+                "secretPrefix": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "nodeId": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "required": [
+    "name",
+    "dev_host"
+  ]
+}

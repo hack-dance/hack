@@ -655,9 +655,19 @@ export function extractMarkdownProseBlocks(content: string): string[] {
 export function renderMarkdownDocument(input: MarkdownDocumentInput): string {
   const rewritten = trimBlankLines(rewriteMarkdownExportLinks(input.text));
   const body = normalizeMarkdownTitle(rewritten, input.title);
-  const sourceFile = input.source.explicit ? input.source.file : input.file;
+  return `${body}\n\n---\n\n${sourceFooter(input)}\n`;
+}
+
+/** Both forms of a guide cite the same source. The v4 pin predates its editorial pages. */
+export function sourceFooter(
+  input: Pick<MarkdownDocumentInput, "file" | "source">
+): string {
+  const sourceFile =
+    !input.source.explicit && input.source.file === "README.md"
+      ? input.file
+      : input.source.file;
   const sourceUrl = `https://github.com/hack-dance/hack/blob/${input.source.revision}/${input.source.file}`;
-  return `${body}\n\n---\n\nSource: [${input.source.label} · ${sourceFile}](${sourceUrl}).\n`;
+  return `Source: [${input.source.label} · ${sourceFile}](${sourceUrl}).`;
 }
 
 /** Shared curated one-line descriptions for `llms.txt` entries whose content matches across versions. */
@@ -767,7 +777,7 @@ const sharedSlugDescriptions: Readonly<Record<string, string>> = {
   "native/preflight":
     "Run `--native-preflight` to inspect Compose compatibility blockers.",
   "native/setup":
-    "Prepare native runtime assets and prerequisites on Apple Silicon.",
+    "Prepare bundled `hack-vmm` and pinned native runtime prerequisites on Apple Silicon.",
   "native/log-follow":
     "Follow live native service logs and understand idle-stop behavior.",
   "native/limits":

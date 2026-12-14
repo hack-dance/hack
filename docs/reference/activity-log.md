@@ -30,7 +30,7 @@ One JSON object per line, in `<hack home>/activity.jsonl` (`~/.hack` unless
 `HACK_HOME` is set):
 
 ```json
-{"v":1,"ts":"2026-11-14T12:00:00.000Z","project":"shop","branch":null,"action":"up","origin":"app","outcome":"failed","failed_services":["worker"],"duration_ms":8412}
+{"v":1,"ts":"2026-11-14T12:00:00.000Z","project":"shop","branch":null,"action":"up","origin":"app","backend":"compose","outcome":"failed","error_code":"E_STARTUP_INCOMPLETE","phase":"compose.up","failed_services":["worker"],"duration_ms":8412}
 ```
 
 | Field | Meaning |
@@ -40,14 +40,26 @@ One JSON object per line, in `<hack home>/activity.jsonl` (`~/.hack` unless
 | `project` | The project's registered name, or `null` when the target is not a registered project. Resolved from `--project` with the same canonical-name rules the command uses (`My_App` records `my-app`), or from the registered checkout, `.hack` directory or linked worktree containing `--path` or the working directory. Never a path. |
 | `branch` | The branch instance the command acted on (`--branch`, or the linked worktree's instance; for an implicit `down` the running instance it was reconciled to), or `null` for the base instance. |
 | `action` | `up`, `down`, `restart`; `autostart` is reserved for always-on starts. |
-| `origin` | Who asked: `cli`, `app`, `autostart` or `agent`, from `HACK_ORIGIN`. |
+| `origin` | Who asked: `cli`, `app`, `autostart` or `agent`, from `HACK_ORIGIN` or auto-detected from known coding-agent shell environment markers. |
+| `backend` | Runtime backend that handled the command: `compose`, `native`, or `null` when unavailable (such as older v1 entries). |
 | `outcome` | `ok` (exit 0), `interrupted` (exit 130 or 143, such as Ctrl-C on a foreground `up`), or `failed`. |
+| `error_code` | Stable CLI error code (for example `E_LIFECYCLE_FAILED`, `E_STARTUP_INCOMPLETE`) when `outcome` is not `ok`, or `null` on success or when unknown. |
+| `phase` | Lifecycle phase token where a failure or interruption happened (for example `up.before:preflight`, `compose.up`, `native.down`), or `null` on success or when unknown. |
 | `failed_services` | Service names that did not start, when known (sorted, at most 32). |
 | `duration_ms` | Wall time of the command. |
 
-`HACK_ORIGIN` takes one of the four origins. Unset, empty or any other value
-records `cli`. The desktop app sets `app`; Hack's MCP server sets `agent` for
-the commands it runs unless its own environment already names an origin.
+`HACK_ORIGIN` takes one of the four origins and always takes precedence when
+set. When `HACK_ORIGIN` is unset or empty, Hack makes a best-effort guess from
+known coding-agent shell environment markers (`CLAUDECODE`,
+`CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ID`, `CODEX_CI`,
+`CODEX_THREAD_ID`, `CODEX_SANDBOX`, `CODEX_MANAGED_BY_NPM`, `CURSOR_AGENT`,
+`ANTIGRAVITY_AGENT`, `OPENCODE`, `AIDER`, `WINDSURF_AGENT`, `CLINE_TASK_ID`,
+`AMP_CURRENT_THREAD_ID`, and `GEMINI_CLI`) and records `agent` when any is set
+to a non-empty, non-false value (note that a human typing inside a terminal
+spawned by a coding agent may inherit these markers); otherwise it records
+`cli`. An unrecognized `HACK_ORIGIN` value falls back to `cli`. The desktop app
+sets `app`; Hack's MCP server sets `agent` for the commands it runs unless its
+own environment already names an origin.
 
 A record is written when the command returns. A foreground `hack up` that
 keeps running is recorded when it stops, so its duration is the whole time it
@@ -58,10 +70,11 @@ detached owner process does not.
 ## What is never recorded
 
 The log holds names and fixed values only: the project's registered name, a
-branch slug, service names and the enums above. It never contains an env
-value, a secret, a key name, a command line, a host name or a filesystem path.
-A name that is not a plain name (letters, digits, `.`, `_`, `-`) is dropped
-rather than written.
+branch slug, service names, lifecycle phase/hook tokens and the enums above. It
+never contains an env value, a secret, a key name, a command line, a host name
+or a filesystem path. A name that is not a plain name (letters, digits, `.`,
+`_`, `-`) is dropped rather than written; an unsafe hook name falls back to its
+positional `hook-<n>` name.
 
 ## Durability and concurrency
 

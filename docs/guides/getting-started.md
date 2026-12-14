@@ -78,6 +78,7 @@ hack down
 
 ## Native backend preview
 
-Compose is the default everywhere. On Apple Silicon Macs you can opt in to the
-native backend preview through the separate `hack-next` channel: see
+Stable v4.3.1 uses Compose. The separate v5 prerelease uses Hack VMM on
+Apple Silicon Macs unless you select Compose with `HACK_RUNTIME_BACKEND=compose`.
+On Linux, the prerelease runs Compose only. Start with
 [Try native on Apple Silicon](../versions/v5/native/start.md).

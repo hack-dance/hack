@@ -1,6 +1,6 @@
 # HACK-P02 example: portable toolchain without an always-on application
 
-Minimal project for catalogue card HACK-P02 (tracked in HACK-1146). It shows the
+Minimal project for catalogue card HACK-P02. It shows the
 part of the pattern Hack supports today. The card's disposition is **partial**;
 see "What this example does not prove" below.
 
@@ -35,9 +35,9 @@ output through a filter that can hide a failed check.
 The service is one-shot, so there is nothing to keep running. `hack down` keeps
 the named cache volumes.
 
-### Native runtime candidate
+### Native runtime
 
-With the native runtime candidate (`HACK_RUNTIME_BACKEND=native`), the run
+With the native runtime (`HACK_RUNTIME_BACKEND=native`), the run
 commands above work only against a started project. Start it with the same
 profile first. Native `up` stays in the foreground, so run it in its own terminal:
 
@@ -57,7 +57,7 @@ restarts the project to change the selection.
 - Cache reuse across worktrees with bounded eviction.
 - A source receipt for linked worktrees, whose `.git` entry is a pointer file
   rather than a directory.
-- Owned cache accounting. Those runtime gates belong to WU11.
+- Owned cache accounting.
 
 A test-only source identity override must never reach release evidence.
 

@@ -57,19 +57,8 @@ impl Home {
         state::private_directory(&candidate.state_root.join("providers")).unwrap();
         state::private_directory(&root(&candidate)).unwrap();
         tree(
-            &artifact::root(&candidate),
-            &[("smolvm-bin", b"provider"), ("lib/libkrun.dylib", b"vmm")],
-        );
-        tree(
             &artifact::engine_root(&candidate),
             &[("dockerd", b"engine"), ("runc", b"runtime")],
-        );
-        record(
-            &candidate,
-            "smolvm.json",
-            artifact::VERSION,
-            artifact::ARCHIVE_SHA256,
-            &artifact::root(&candidate),
         );
         record(
             &candidate,
@@ -84,18 +73,12 @@ impl Home {
         }
     }
 
-    /// The content proofs `start_pool` takes before the lease.
+    /// The content proof `start_pool` takes before the lease.
     fn prove(&self) -> Proofs {
-        BTreeMap::from([
-            (
-                tree_witness::SMOLVM.to_owned(),
-                artifact::verify_witnessed(&self.candidate, &artifact::SMOLVM).unwrap(),
-            ),
-            (
-                tree_witness::ENGINE.to_owned(),
-                artifact::verify_witnessed(&self.candidate, &artifact::ENGINE).unwrap(),
-            ),
-        ])
+        BTreeMap::from([(
+            tree_witness::ENGINE.to_owned(),
+            artifact::verify_witnessed(&self.candidate, &artifact::ENGINE).unwrap(),
+        )])
     }
 
     /// `start_pool` from the lease to its first effect: the startup lease, the recheck and
@@ -132,7 +115,7 @@ fn unchanged_trees_keep_their_proofs_and_hash_nothing_under_the_lease() {
     let before = proven.clone();
     let (result, proofs) = home.lease_and_recheck(&mut proven);
     result.unwrap();
-    assert_eq!(proofs, 0, "two metadata walks, no content hash");
+    assert_eq!(proofs, 0, "metadata walk, no content hash");
     assert_eq!(proven, before);
     assert!(home.owner().exists(), "the start continues");
     // The lease is the caller's: it is free again once the caller lets go of it.
@@ -141,30 +124,17 @@ fn unchanged_trees_keep_their_proofs_and_hash_nothing_under_the_lease() {
 
 #[test]
 fn a_tree_changed_between_its_proof_and_the_lease_refuses_before_any_effect() {
-    for label in ["provider", "engine"] {
-        let home = Home::new("changed");
-        let mut proven = home.prove();
-        let file = if label == "provider" {
-            artifact::root(&home.candidate).join("lib/libkrun.dylib")
-        } else {
-            artifact::engine_root(&home.candidate).join("runc")
-        };
-        tick();
-        fs::write(file, b"tampered").unwrap();
-        let (result, proofs) = home.lease_and_recheck(&mut proven);
-        assert_eq!(
-            result.unwrap_err().code,
-            "artifact_digest_mismatch",
-            "{label}"
-        );
-        assert_eq!(proofs, 1, "{label}: only the changed tree is hashed again");
-        // Nothing after the recheck ran, and the refusal returned the lease.
-        assert!(!home.owner().exists(), "{label}");
-        assert!(
-            state::Lock::acquire(&root(&home.candidate)).is_ok(),
-            "{label}"
-        );
-    }
+    let home = Home::new("changed");
+    let mut proven = home.prove();
+    let file = artifact::engine_root(&home.candidate).join("runc");
+    tick();
+    fs::write(file, b"tampered").unwrap();
+    let (result, proofs) = home.lease_and_recheck(&mut proven);
+    assert_eq!(result.unwrap_err().code, "artifact_digest_mismatch");
+    assert_eq!(proofs, 1, "changed tree is hashed again");
+    // Nothing after the recheck ran, and the refusal returned the lease.
+    assert!(!home.owner().exists());
+    assert!(state::Lock::acquire(&root(&home.candidate)).is_ok());
 }
 
 #[test]
@@ -172,16 +142,14 @@ fn a_tree_whose_metadata_changed_but_whose_bytes_did_not_is_proven_again_and_con
     let home = Home::new("touched");
     let mut proven = home.prove();
     let before = proven.clone();
-    home.touch(&artifact::root(&home.candidate).join("smolvm-bin"));
+    home.touch(&artifact::engine_root(&home.candidate).join("dockerd"));
     let (result, proofs) = home.lease_and_recheck(&mut proven);
     result.unwrap();
-    // Only the touched tree is hashed again.
     assert_eq!(proofs, 1);
-    assert_eq!(proven[tree_witness::ENGINE], before[tree_witness::ENGINE]);
-    let (after, earlier) = (&proven[tree_witness::SMOLVM], &before[tree_witness::SMOLVM]);
+    let (after, earlier) = (&proven[tree_witness::ENGINE], &before[tree_witness::ENGINE]);
     assert_ne!(after.metadata, earlier.metadata);
     assert_eq!(after.content, earlier.content);
-    assert_eq!(after.metadata, home.metadata(&artifact::SMOLVM));
+    assert_eq!(after.metadata, home.metadata(&artifact::ENGINE));
     assert!(home.owner().exists(), "the start continues");
 }
 
@@ -209,8 +177,8 @@ fn a_tree_reinstalled_with_its_recorded_content_is_proven_again_and_continues() 
 fn the_recorded_witness_names_what_was_verified_under_the_lease() {
     let home = Home::new("witness");
     let mut proven = home.prove();
-    let before_lease = proven[tree_witness::SMOLVM].metadata.clone();
-    home.touch(&artifact::root(&home.candidate).join("lib/libkrun.dylib"));
+    let before_lease = proven[tree_witness::ENGINE].metadata.clone();
+    home.touch(&artifact::engine_root(&home.candidate).join("runc"));
     let lease = startup_lease(&root(&home.candidate), Duration::from_secs(2)).unwrap();
     recheck(&home.candidate, &lease, &mut proven).unwrap();
     let process = identity::ProcessIdentity {
@@ -220,44 +188,33 @@ fn the_recorded_witness_names_what_was_verified_under_the_lease() {
         pid: 4242,
         start_micros: 1_700_000_000_000_000,
         uid: unsafe { libc::geteuid() },
-        executable: PathBuf::from("/fixture/smolvm-bin"),
+        executable: PathBuf::from("/fixture/hack-vmm"),
     };
     // As `start_pool` records a successful boot: the rechecked proofs, under the same lease.
     tree_witness::record_boot(&home.candidate, &lease, true, Some(&process), proven);
-    for (name, pin) in [
-        (tree_witness::SMOLVM, &artifact::SMOLVM),
-        (tree_witness::ENGINE, &artifact::ENGINE),
-    ] {
-        let anchor = artifact::verify_record(&home.candidate, pin)
-            .unwrap()
-            .tree_sha256;
-        // The next command's cheap check accepts exactly the trees as they are now.
-        assert!(
-            tree_witness::matches(
-                &home.candidate,
-                &process,
-                name,
-                &home.metadata(pin),
-                &anchor
-            ),
-            "{name}"
-        );
-    }
-    // The metadata the proof before the lease saw is not what the witness names.
-    let anchor = artifact::verify_record(&home.candidate, &artifact::SMOLVM)
+    let anchor = artifact::verify_record(&home.candidate, &artifact::ENGINE)
         .unwrap()
         .tree_sha256;
+    // The next command's cheap check accepts exactly the tree as it is now.
+    assert!(tree_witness::matches(
+        &home.candidate,
+        &process,
+        tree_witness::ENGINE,
+        &home.metadata(&artifact::ENGINE),
+        &anchor
+    ));
+    // The metadata the proof before the lease saw is not what the witness names.
     assert!(!tree_witness::matches(
         &home.candidate,
         &process,
-        tree_witness::SMOLVM,
+        tree_witness::ENGINE,
         &before_lease,
         &anchor
     ));
 }
 
 #[test]
-fn off_a_qualified_filesystem_both_trees_are_proven_again_under_the_lease() {
+fn off_a_qualified_filesystem_the_engine_tree_is_proven_again_under_the_lease() {
     let home = Home::new("unqualified");
     let mut proven = home.prove();
     for name in [Some("nfs"), Some("msdos")] {
@@ -265,7 +222,7 @@ fn off_a_qualified_filesystem_both_trees_are_proven_again_under_the_lease() {
         let _ = fs::remove_file(home.owner());
         let (result, proofs) = home.lease_and_recheck(&mut proven);
         result.unwrap();
-        assert_eq!(proofs, 2, "{name:?}");
+        assert_eq!(proofs, 1, "{name:?}");
     }
     // A changed tree is still refused there, by the content proof.
     tick();
@@ -286,7 +243,7 @@ fn a_rewritten_record_or_an_aliased_tree_is_refused_under_the_lease() {
     // does not match the new anchor.
     let home = Home::new("anchor");
     let mut proven = home.prove();
-    let path = home.candidate.state_root.join("providers/smolvm.json");
+    let path = home.candidate.state_root.join("providers/docker.json");
     let mut rewritten: artifact::Artifact = state::read(&path).unwrap();
     rewritten.tree_sha256 = "0".repeat(64);
     fs::remove_file(&path).unwrap();
@@ -312,7 +269,7 @@ fn a_rewritten_record_or_an_aliased_tree_is_refused_under_the_lease() {
     // The tree became an alias: refused without following it.
     let home = Home::new("alias");
     let mut proven = home.prove();
-    let tree = artifact::tree_root(&home.candidate, &artifact::SMOLVM);
+    let tree = artifact::tree_root(&home.candidate, &artifact::ENGINE);
     let moved = tree.with_extension("original");
     fs::rename(&tree, &moved).unwrap();
     std::os::unix::fs::symlink(&moved, &tree).unwrap();

@@ -6,7 +6,10 @@ import { NATIVE_BETA_DOCS_URL } from "../backends/native-beta.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
 import { isNativeForeignHomeRefusal } from "../backends/native-project-run.ts";
 import { resolveNativeRuntimeSelection } from "../backends/native-runtime-client.ts";
-import { parseProjectSelectorOption } from "../cli/project-selector.ts";
+import {
+  commandRegistrations,
+  parseProjectSelectorOption,
+} from "../cli/project-selector.ts";
 import { HACK_PROJECT_DIR_PRIMARY } from "../constants.ts";
 import {
   type BranchInstanceCheckout,
@@ -295,7 +298,14 @@ async function selectCopies(opts: CopiesOptions) {
     isRecord(configured) && typeof configured.name === "string"
       ? configured.name
       : undefined;
-  const { projects } = await readProjectsRegistry();
+  const selectedName =
+    opts.project === undefined
+      ? null
+      : parseProjectSelectorOption({ projectOpt: opts.project }).name;
+  const projects = commandRegistrations(
+    (await readProjectsRegistry()).projects,
+    selectedName
+  );
   const entries = await Promise.all(
     projects.map(async (project) => ({
       project,
@@ -304,11 +314,8 @@ async function selectCopies(opts: CopiesOptions) {
   );
   const exact = entries.find((entry) => entry.root === root)?.project;
   const registered =
-    opts.project !== undefined
-      ? selectRegisteredProjectByName({
-          projects,
-          name: parseProjectSelectorOption({ projectOpt: opts.project }).name,
-        })
+    selectedName !== null
+      ? selectRegisteredProjectByName({ projects, name: selectedName })
       : (exact ??
         entries.find(({ project }) =>
           project.worktrees?.some((item) => resolve(item.path) === root)

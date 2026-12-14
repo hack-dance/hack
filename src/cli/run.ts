@@ -23,6 +23,7 @@ import { nativeDetachedUpFailure } from "../lib/native-detached-up.ts";
 import { canPrintPathSelector } from "../lib/printed-shell-command.ts";
 import { ProjectEnvValueDecryptError } from "../lib/project-env-decrypt-error.ts";
 import {
+  ENGINE_CONFIG_KEY,
   type EngineSelection,
   runtimeEngineScope,
 } from "../lib/runtime-engine.ts";
@@ -31,6 +32,11 @@ import {
   startRefusalBlocker,
   writeStartBlocker,
 } from "../ui/start-refusal-output.ts";
+import {
+  activateCandidate,
+  candidateScope,
+  takeCandidate,
+} from "./candidate-engine.ts";
 import {
   type AnyCommandSpec,
   CliUsageError,
@@ -56,6 +62,10 @@ import {
   resolveCliEngine,
   selectEngineProject,
 } from "./runtime-engine-selection.ts";
+import {
+  type SelectedRegistration,
+  selectedRegistration,
+} from "./selected-checkout.ts";
 import { CLI_SPEC } from "./spec.ts";
 
 function isTruthyEnv(value: string | undefined): boolean {
@@ -158,7 +168,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     beginComposeBuildWarnings(opts.json === true);
     const handler = resolved.command.handler;
     const cwd = process.cwd();
-    engine = await resolveInvocationEngine({ handlerPath, cwd, opts });
+    const selection = await prepareInvocation(
+      { handlerPath, cwd, opts },
+      pos.key
+    );
+    engine = selection.engine;
     const invoke = () =>
       handler({
         ctx: { cwd, cli },
@@ -168,7 +182,14 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           raw: { argv, positionals: resolved.remainingPositionals },
         },
       });
-    return await (engine ? runtimeEngineScope.run(engine, invoke) : invoke());
+    if (selection.settings) {
+      return await candidateScope.run(selection.settings, invoke);
+    }
+    const dispatch = () =>
+      engine ? runtimeEngineScope.run(engine, invoke) : invoke();
+    return await (selection.registration
+      ? selectedRegistration.run(selection.registration, dispatch)
+      : dispatch());
   } catch (error: unknown) {
     const sensitiveError = resolveSensitiveOutputError(argv);
     if (sensitiveError !== undefined) {
@@ -210,23 +231,98 @@ const PROJECT_ENGINE_COMMANDS = new Set([
   "config adopt",
 ]);
 
-/** Discover project settings only for commands that own runtime selection. */
-async function resolveInvocationEngine(input: {
+type Invocation = {
   readonly handlerPath: readonly string[];
   readonly cwd: string;
   readonly opts: Readonly<Record<string, unknown>>;
-}): Promise<EngineSelection | undefined> {
+  readonly onRegistration?: (selection: SelectedRegistration) => void;
+};
+
+async function prepareInvocation(input: Invocation, configKey: unknown) {
+  const { handlerPath } = input;
+  // As with the exact stdio fast path, leave selection to each tool's CLI.
+  if (handlerPath.join(" ") === "mcp serve") {
+    return { engine: undefined, settings: undefined };
+  }
+  const candidate = takeCandidate();
+  // The engine setting selects the home, so it must be readable before
+  // binding. Other global settings belong to the home that consumes them.
+  if (
+    candidate &&
+    handlerPath[0] === "config" &&
+    (handlerPath[1] === "validate" ||
+      stringOption(configKey)?.trim() === ENGINE_CONFIG_KEY)
+  ) {
+    return { settings: candidate, engine: undefined };
+  }
+  let registration: SelectedRegistration | undefined;
+  const engine = await (candidate
+    ? candidateScope.run(candidate, () =>
+        resolveInvocationEngine({
+          ...input,
+          onRegistration: (selection) => {
+            registration = selection;
+          },
+        })
+      )
+    : resolveInvocationEngine(input));
+  if (candidate) {
+    await activateCandidate(candidate, engine?.engine ?? "native");
+  }
+  // Keep the usual registry and daemon path when the selected home
+  // already knows this checkout.
+  return {
+    engine,
+    registration:
+      registration?.missingFrom === engine?.engine ? registration : undefined,
+    settings: undefined,
+  };
+}
+
+function selectsCandidateProject(command: string, opts: Invocation["opts"]) {
+  if (!candidateScope.getStore()) {
+    return false;
+  }
+  // A machine-wide listing has no single project. Offline observation must
+  // never connect to Docker, even for a named project.
+  return (
+    command === "init" ||
+    (command === "projects" &&
+      (opts.project !== undefined || opts.branch !== undefined) &&
+      (opts.observe !== true || opts.runtime === true))
+  );
+}
+
+function stringOption(value: unknown) {
+  return typeof value === "string" ? value : undefined;
+}
+
+/** Discover project settings only for commands that own runtime selection. */
+async function resolveInvocationEngine(
+  input: Invocation
+): Promise<EngineSelection | undefined> {
   const { handlerPath, cwd, opts } = input;
   const command = handlerPath.join(" ");
   const root = handlerPath[0] ?? "";
   if (
     (PROJECT_ENGINE_COMMANDS.has(command) ||
+      selectsCandidateProject(command, opts) ||
       root === "files" ||
       root === "data") &&
     opts.disk !== true
   ) {
     const recovery = command === "config adopt" && opts.recover === true;
     return await resolveCliEngine({
+      defaultEngine:
+        command === "config adopt" || opts.expectComposeProject !== undefined
+          ? "compose"
+          : undefined,
+      options: {
+        branch: stringOption(opts.branch),
+        env: stringOption(opts.env),
+        target: stringOption(opts.target),
+        expectComposeProject: stringOption(opts.expectComposeProject),
+      },
       selectProject:
         opts.machine === true || recovery
           ? undefined
@@ -234,9 +330,9 @@ async function resolveInvocationEngine(input: {
               try {
                 return await selectEngineProject({
                   cwd,
-                  path: typeof opts.path === "string" ? opts.path : undefined,
-                  project:
-                    typeof opts.project === "string" ? opts.project : undefined,
+                  path: stringOption(opts.path),
+                  project: stringOption(opts.project),
+                  onRegistration: input.onRegistration,
                 });
               } catch (error: unknown) {
                 // Doctor and config adopt own pending-adoption diagnostics
@@ -253,7 +349,11 @@ async function resolveInvocationEngine(input: {
             },
     });
   }
-  if (["global", "init", "projects"].includes(handlerPath[0] ?? "")) {
+  if (
+    ["global", "init", "projects"].includes(root) ||
+    (candidateScope.getStore() &&
+      ["config get", "config set"].includes(command))
+  ) {
     return await resolveCliEngine({});
   }
   return undefined;

@@ -72,6 +72,8 @@ export const HACK_ERROR_CODES = [
   "E_STARTUP_TIMEOUT",
   "E_CANCELLED",
   "E_LIFECYCLE_FAILED",
+  // A lifecycle hook exited with the reserved human-action exit code (80) (HACK-3244).
+  "E_LIFECYCLE_HUMAN_REQUIRED",
   "E_ENV_KEY_MISSING",
   // A winning env entry is an external secret reference that this command
   // cannot resolve (HACK-2882).
@@ -154,6 +156,20 @@ export function renderCliResult(opts: {
   return `${JSON.stringify(opts.result, null, opts.compact ? undefined : 2)}\n`;
 }
 
+type CliResultErrorObserver = (code: HackErrorCode) => void;
+let cliResultErrorObserver: CliResultErrorObserver | null = null;
+
+/**
+ * Register a process-wide observer called whenever {@link emitCliResult}
+ * writes an error envelope. Used by the activity log to record the stable
+ * error code without introducing a circular dependency.
+ */
+export function registerCliResultErrorObserver(
+  observer: CliResultErrorObserver | null
+): void {
+  cliResultErrorObserver = observer;
+}
+
 /**
  * Print an envelope to stdout. This is the ONLY thing a `--json` code path
  * should write to stdout.
@@ -161,6 +177,9 @@ export function renderCliResult(opts: {
 export function emitCliResult(opts: {
   readonly result: CliResult<unknown>;
 }): void {
+  if (!opts.result.ok) {
+    cliResultErrorObserver?.(opts.result.error.code);
+  }
   process.stdout.write(renderCliResult(opts));
 }
 

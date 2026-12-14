@@ -69,7 +69,9 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         "install-path"
         | "install-capabilities"
         | "install-home-version"
-        | "install-global-stack" => (Engine, Machine),
+        | "install-global-stack"
+        | "hack binaries"
+        | "mcp config" => (Engine, Machine),
         "install-daemon-version" | "install-shared-home" | "install-leftovers" => (Daemon, Machine),
         "docker"
         | "docker compose"
@@ -129,7 +131,8 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         | "secret integrity"
         | "secrets hygiene"
         | "compose env at rest"
-        | "env override coverage" => (EnvSecrets, Project),
+        | "env override coverage"
+        | "env freshness" => (EnvSecrets, Project),
         "project registry" => (ProjectFiles, Machine),
         "project"
         | "runtime hygiene"

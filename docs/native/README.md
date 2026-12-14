@@ -1,8 +1,10 @@
 # Native backend (beta)
 
-The native backend is a second way for Hack to run your project. It is a beta for
-Apple Silicon Macs. Stable `hack` uses Compose. The separate `hack-next` preview
-channel selects native on Apple Silicon macOS.
+The native backend is a second way for Hack to run your project. It is an opt-in
+preview for Apple Silicon Macs powered by bundled **Hack VMM** (`hack-vmm` with
+`libkrun`). Published stable `hack` (`v4.3.1`) uses Docker Compose only. The
+separate `hack-next` v5 candidate channel (`v5.0.0-next.38`) selects native on
+Apple Silicon macOS.
 
 ## What it is
 
@@ -10,20 +12,24 @@ Hack needs something to run your services in. Today that is Docker Compose, whic
 needs a Docker app running on your machine.
 
 With the native backend, Hack runs admitted project workloads as containers in a
-provider-managed Linux virtual machine. You do not need Docker Desktop or OrbStack
-on the Mac. The pool runs its pinned Docker Engine inside the VM; it does not use
-your host's Docker app. Preparing that provider pool is still a separate step.
+Linux virtual machine launched by Hack's own bundled **Hack VMM** (`hack-vmm`
+with `libkrun`/`libkrunfw`). You do not need Docker Desktop or OrbStack on the
+Mac. The pool runs its pinned Docker Engine inside the VM; it does not use your
+host's Docker app. Preparing that runtime home is still a separate step.
 
 It is not a different container format. Your images and your Compose file are the
 same. Projects the pool was started with share its VM resources. A running pool refuses
 a start from an unshared project root.
 
 Your project stays the same. The `.hack/` folder, the commands (`hack up`,
-`hack down`, `hack logs`) and your env and secrets are the same on both backends.
+`hack down`, `hack logs`), and your env and secrets work on both backends.
+Project file format (native-format `.hack/hack.config.json` with
+`"schema_version": 1` vs legacy `.hack/docker-compose.yml`) and engine choice
+(`runtime.engine`: `compose` or `native`) are separate decisions.
 
 ## What it is not
 
-- **Backend selection.** Compose is the stable v5 default. On Apple Silicon,
+- **Backend selection.** Stable v4.3.1 uses Compose. On Apple Silicon,
   `hack-next` selects native. Set `HACK_RUNTIME_BACKEND=compose` to run project
   commands through that launcher on Compose.
 - **Not in stable Hack.** It ships only through the separate `hack-next` channel.
@@ -74,9 +80,15 @@ The compiler does not carry application traffic. This picture covers published
 TCP ports, not every routing mode or the authored frontend's separate capability
 limits; see the [reference](reference.md) before selecting a workload.
 
-The VM provider is a pinned third-party release today. Setup lists it, with its
-hash and source, before it downloads anything; see [try it](try-it.md). Hack's
-own VM launcher is planned to replace it.
+The VM launcher is Hack's own bundled **Hack VMM** (`hack-vmm`, with
+`libkrun.dylib`, `libkrunfw.5.dylib`, guest rootfs, and disk templates staged
+directly in Apple Silicon v5 bundles). Setup verifies those bundled files and
+lists the pinned engine, guest packages, image builder, and Caddy archives with
+their hashes and sources before downloading anything; see [try it](try-it.md).
+
+Native `hack up` returns once every container has started while health checks
+and routes finish warming; pass `hack up --wait` when a script or hook must wait
+until every service is ready and every route answers.
 
 ## Why try it
 

@@ -3,9 +3,22 @@
 Start here: [1. Install](../install.md) · [2. First project](../getting-started.md) ·
 [3. Upgrade](../upgrade.md) · **4. Try native**.
 
-Native is an opt-in preview for Apple Silicon Macs. It runs services in Hack's
-Linux VM instead of Docker. Use a disposable project with synthetic data. Native
-does not move Compose volumes or support every Compose feature. Read
+Native is a preview for Apple Silicon Macs using bundled **Hack VMM**
+(`hack-vmm` with `libkrun`). Published stable Hack (`v4.3.1`) uses Docker
+Compose only. Today, the native preview ships through the separate `hack-next`
+v5 candidate channel (`v5.0.0-next.38`), installed under `~/.hack-next` without
+editing `PATH`. On Apple Silicon macOS, invoking
+`"$HOME/.hack-next/bin/hack-next"` (abbreviated `hack-next` in prose below)
+selects **native unless overridden** with its receipt-owned homes — pass
+`HACK_RUNTIME_BACKEND=compose` to run the same candidate on Compose (shares
+`~/.hack` with stable; stop stable `hackd` first). On Linux, `hack-next` uses
+Compose only. Existing Compose users can keep Compose and their existing data,
+and the future stable v5 default on Apple Silicon remains conditional on
+qualification. Use a disposable project with synthetic data. Native does not
+move Compose/Docker volumes or support every Compose feature. Project config
+format (`.hack/hack.config.json` vs `.hack/docker-compose.yml`) and
+`runtime.engine` (`compose` vs `native`) are separate choices; do not run
+`hack config set runtime.engine native` with stable `v4.3.1`. Read
 [the limits](limits.md) first.
 
 ```mermaid
@@ -28,14 +41,23 @@ stateDiagram-v2
 
 ## Prepare the runtime
 
-From your project, choose native and prepare the runtime bundled with your
-[standard Hack install](../install.md#turn-on-the-native-engine-preview).
+Install the `v5.0.0-next.38` candidate first ([Install a Hack prerelease](install.md)).
+Because `hack-next-install.sh` does not edit `PATH`, invoke the candidate
+launcher directly as `"$HOME/.hack-next/bin/hack-next"` (prose shorthand
+`hack-next` below refers to this path). On Apple Silicon macOS, that launcher
+selects the native engine unless overridden (`HACK_RUNTIME_BACKEND=compose`)
+with its receipt-owned homes, so you do not need to edit `runtime.engine` (and
+must not write `runtime.engine` using stable `v4.3.1`). For future stable v5
+builds, engine selection via `runtime.engine` remains separate while the Apple
+Silicon default stays conditional on qualification ([Turn on the native engine
+(preview)](../install.md#turn-on-the-native-engine-preview)).
+
+Prepare the bundled Hack VMM runtime once for this candidate home:
 
 ```sh
-hack config set runtime.engine native
-hack native setup
+"$HOME/.hack-next/bin/hack-next" native setup
 # Noninteractive downloads need explicit consent:
-hack native setup --accept-downloads --json
+"$HOME/.hack-next/bin/hack-next" native setup --accept-downloads --json
 ```
 
 Setup shows file sizes, download hosts, hashes and locations, then asks once for
@@ -53,16 +75,23 @@ download, use [setup and recovery details](setup.md).
 
 ## Check before starting
 
-`hack upgrade check` reviews a project's native configuration, but not runtime
-setup or runtime admission, so a clean result there is not permission to start. Run setup above and the full preflight below.
+Check which project file you have. For a native-format file with
+`schema_version` in `.hack/hack.config.json`, run
+`"$HOME/.hack-next/bin/hack-next" config validate` in the checkout and follow
+[the native-format commands](authored-commands.md). Validation alone cannot
+confirm runtime setup or start the VM.
+
+The preflight below is for a project with a Compose file. Run setup first.
+`hack upgrade check` reviews configuration but cannot establish runtime readiness.
 
 A first start also needs 58 GiB of free disk and 10 GiB of available memory
 ([what the native engine needs](../install.md#what-the-native-engine-needs)).
-`hack doctor` reports whether the Mac has that room now, as
-`native start capacity`.
+The same disk check can apply after an upgrade, rollback or interrupted
+stop. `hack doctor` estimates the requirement under `native start capacity`.
+`hack up` checks the VM again before using the smaller 16 GiB reserve.
 
 ```sh
-hack doctor --native-preflight --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project
 ```
 
 Native `hack up` selects Compose profiles as Compose does: `--profile`, else
@@ -90,13 +119,10 @@ env files native reads, which declarations refuse and how to fix them.
 ## Start, check and stop
 
 ```sh
-hack up --detach --path /absolute/project
-hack ps --path /absolute/project
-hack logs api --no-follow --tail 50 --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" up --detach --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" ps --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" logs api --no-follow --tail 50 --path /absolute/project
 ```
-
-If you explicitly select the legacy provider with `HACK_NATIVE_VMM=smolvm`, keep
-that setting for subsequent commands that inspect or control the same pool.
 
 Replace `api` with a service in your project. Start still checks images, source
 sharing, credentials, ownership and readiness. Preflight does not prove these.
@@ -113,11 +139,16 @@ runtime has no VM yet; creating and starting it for this project. The first
 start takes longer." or "The native runtime is not running; starting it for this
 project."), and `up -d` reports `Pool: ready` once the VM is up.
 
-A native-format project's first start creates the VM for what that project
-needs: room for its one route when it has a route, and the project's source
-share when a service mounts project source and this Mac grants source sharing.
-A VM that already exists is started unchanged; Hack does not resize or re-share
-it for a start. If the VM cannot be started, nothing of the project is started
+A native-format project's first start in a home without a VM creates the VM
+with at least 16 application bridge sockets and eight host dependency sockets
+even when the project has no route (see [other limits](limits.md#other-limits)).
+It attaches the project's source share only when a service or job mounts
+project source and this Mac grants source sharing (unlike a Compose-format
+start, which can restart an idle pool to add a missing share; see
+[HTTPS routes and source sharing](setup.md#https-routes-and-source-sharing)).
+An existing VM is started unchanged for native-format starts; Hack keeps the
+existing VM size and shares and does not resize or re-share it for a start. If
+the VM cannot be started, nothing of the project is started
 and `up` fails with `E_STARTUP_INCOMPLETE`: "The native runtime could not be
 started (<code>), so this project was not started.", then the runtime's reason
 when it gave one, and `hack doctor` as the next command. `up -d` and
@@ -191,15 +222,16 @@ output, so run `hack up` without `-d` in a terminal to see them.
 
 If the Mac is short of free disk or memory, `up` is refused before the VM
 starts and says why with the numbers, for example "Free disk is 55.7 GiB; the
-first native start needs 58 GiB free". Nothing was started, so there is nothing
-to stop or recover: free the space or memory and run the command again.
-`hack doctor` shows the same numbers under `native start capacity`, and
+first native start needs 58 GiB free". Free the space or memory in the
+message and retry. Keep the VM files and receipts. Hack can still reuse
+existing disks even when it asks for the full 58 GiB.
+`hack doctor` reports `native start capacity`, and
 [What the native engine needs](../install.md#what-the-native-engine-needs)
 lists the requirements. With `--json`, `error.detail.nativeCode` is
 `admission_rejected` and `error.detail.admission.reasons` lists each reason:
 its `kind` (`disk`, `memory`, `memory_pressure`, `thermal`, `swap`, `load` or
 `host`) and, for disk and memory, the byte counts (`freeBytes` or
-`availableBytes`, `requiredBytes`, and for a first start
+`availableBytes`, `requiredBytes`, and for the full disk check
 `existingPoolRequiredBytes`).
 
 For a native project backed by a Compose file, use `hack up redis` or pass
@@ -344,6 +376,18 @@ project has no HTTP route, so it has no address to open." and exits 1. A route
 the native engine does not serve yet, or a machine without native HTTPS, is
 refused with the reason `hack up` gives.
 
+If you’ve never started a native-format project or you stopped it cleanly with
+`hack down`, `hack restart` starts it with the same checks and machine settings
+as `hack up`. Hack asks before downloading runtime files. With `--json`, Hack
+runs the project in the background and prints one result. If setup still needs
+your consent, run `hack native setup` first. When the new start reports a
+failure, the JSON result includes the reason. If the background process exits
+without a report, run `hack ps` to check the project before trying again.
+
+If Hack can’t verify that the previous run stopped, or an interrupted run left
+a pending start or HTTPS lease, `hack restart` refuses to start another copy.
+Run `hack down` to finish cleanup.
+
 `hack down` in a native-format project that has nothing running and nothing
 retained prints "Nothing to recover: no native project state is retained for
 this selection; nothing was changed." and exits 0. That is the answer for a
@@ -353,6 +397,14 @@ machine that selected the native engine but has no native home yet (`hack native
 setup` never ran), for a project with no native run state; `hack down` does not
 create the home. It still fails when a stop could not be confirmed or the run's
 ownership changed.
+
+If `up` or `restart` stops a running startup process because its deadline expires
+before Hack confirms readiness, the JSON error can include
+`error.detail.cause.code: "native_startup_timeout"`. A specific runtime or
+route error takes priority. Check `hack ps` and the reported startup outcome.
+For slow starts, check `native.startTimeoutSeconds` (60–300 seconds).
+`HACK_COMPOSE_STARTUP_TIMEOUT_MS` overrides this setting for the invocation.
+A longer timeout cannot resolve a storage operation whose result is unknown.
 
 If a native pool stop reports `guest_identity_mismatch`, Hack retains the
 current stop phase and refuses to stop the provider. Check runtime status
@@ -457,6 +509,13 @@ If a native-authored project's recovery was interrupted and its pool stopped,
 is empty. Run the printed `down --recover` command to resume the selected
 project and branch. Reading status leaves the pool stopped.
 
+If startup stops during a storage check, Hack can release the pending record
+when it can verify that the command never started or a read finished, and
+that the same run still owns the storage. If Hack cannot confirm the result,
+or a write still needs verification, it keeps the record to prevent a second
+write. Keep the original project and native home. Do not delete pending
+records or edit the storage files.
+
 If the foreground owner exited during startup, run the same `down --recover`
 while the original pool is still running. Recovery retains project data and
 requires matching records for this run. If it refuses, run `hack ps --json`:
@@ -519,8 +578,8 @@ Multi-service Compose-format projects start independent services in parallel
 dependency waves (respecting `depends_on` ordering) and stop containers in
 parallel during `hack down`. After `hack down` stops a project, the native pool
 VM stays warm for the next `hack up` while automatically returning freed guest
-memory to macOS; run `hack runtime down` when you want to stop the pool VM
-itself.
+memory to macOS; to stop the pool VM itself, run the native executor's
+`runtime down` command against that native home.
 
 ### Opt-in fast project sleep and wake (`HACK_NATIVE_SLEEP=1`)
 
@@ -528,8 +587,8 @@ For Compose-format native projects, set `HACK_NATIVE_SLEEP=1` to pause a
 running project instead of stopping and removing its containers:
 
 ```sh
-HACK_NATIVE_SLEEP=1 hack down --path /absolute/project
-HACK_NATIVE_SLEEP=1 hack up --detach --path /absolute/project
+HACK_NATIVE_SLEEP=1 "$HOME/.hack-next/bin/hack-next" down --path /absolute/project
+HACK_NATIVE_SLEEP=1 "$HOME/.hack-next/bin/hack-next" up --detach --path /absolute/project
 ```
 
 - `HACK_NATIVE_SLEEP=1 hack down` pauses the project's containers in place
@@ -542,16 +601,32 @@ HACK_NATIVE_SLEEP=1 hack up --detach --path /absolute/project
   memory and running normal teardown.
 
 While a project is sleeping, its paused containers remain in guest memory until
-you stop it with plain `hack down` or stop the pool VM with `hack runtime down`.
+you stop it with plain `hack down` or stop the pool VM via the native executor's
+`runtime down` command.
 
 ## Back to Compose
 
-After `hack down` confirms the native project has stopped, switch its setting:
+After `"$HOME/.hack-next/bin/hack-next" down --path /absolute/project` confirms
+the native project has stopped, return to Compose with your stable `hack`
+install (`hack up --detach --path /absolute/project`), or run the same candidate
+on Compose with `HACK_RUNTIME_BACKEND=compose`:
 
 ```sh
-hack config set --path /absolute/project runtime.engine compose
+"$HOME/.hack-next/bin/hack-next" down --path /absolute/project
+# Return on stable Hack:
 hack up --detach --path /absolute/project
+# Or test Compose with the candidate (shares ~/.hack; stop stable hackd first):
+HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --detach --path /absolute/project
 ```
+
+Candidate Compose mode uses your ordinary `~/.hack` home rather than the
+private native home, so stop stable `hackd` before running `hack-next` on
+Compose (see [stop stable hackd before a Compose run](install.md#stop-stable-hackd-before-a-compose-run)).
+Under `hack-next`, `runtime.engine` is ignored because the launcher always
+exports `HACK_RUNTIME_BACKEND`. On a v5 build where `runtime.engine` selects
+the backend, choose Compose explicitly with
+`hack config set --path /absolute/project runtime.engine compose` and
+`hack up --detach --path /absolute/project`.
 
 Native data stays in the native home. Compose uses its own volumes and images.
 

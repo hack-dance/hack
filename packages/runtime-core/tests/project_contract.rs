@@ -220,8 +220,37 @@ fn replaced_route_probe_still_does_not_satisfy_compose_healthy_dependencies() {
         .iter()
         .find(|d| d.code == "missing_healthcheck")
         .unwrap();
+    assert_eq!(refusal.field, "services.web.healthcheck");
     assert!(refusal.message.contains("service_started"));
     assert!(refusal.message.contains("x-hack-http"));
+}
+
+#[test]
+fn missing_healthcheck_names_the_unhealthy_dependency_and_deduplicates() {
+    let document = "\
+services:
+  db:
+    image: postgres:16
+  api:
+    image: alpine:3.21
+    depends_on:
+      db:
+        condition: service_healthy
+  worker:
+    image: alpine:3.21
+    depends_on:
+      db:
+        condition: service_healthy
+";
+    let report = Fixture::new(document).plan();
+    let refusals: Vec<_> = report
+        .plan
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "missing_healthcheck")
+        .collect();
+    assert_eq!(refusals.len(), 1);
+    assert_eq!(refusals[0].field, "services.db.healthcheck");
 }
 
 #[test]

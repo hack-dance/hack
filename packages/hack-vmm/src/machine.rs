@@ -29,11 +29,11 @@ use crate::{
     live_boot::{
         DEFAULT_BOOT_TIMEOUT, DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_POLL_INTERVAL,
         DEFAULT_SHUTDOWN_TIMEOUT, GuestFactsSummary, build_library_search_path, run_vmm_worker,
-        sample_process_footprint, stage_minimal_rootfs,
+        sample_process_footprint, stage_verified_rootfs,
     },
 };
 use hack_vm_protocol::{
-    CAP_BOOTSTRAP, CAP_POWER, CAP_SOCKETS, Error as ProtoError, Request, Response,
+    CAP_BOOTSTRAP, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, Error as ProtoError, Request, Response,
     client::{GuestClient, Session},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -53,10 +53,10 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -80,6 +80,12 @@ const DEFAULT_EGRESS_DNS_RESOLVERS: &[&str] = &["1.1.1.1", "8.8.8.8"];
 pub const OWNER_TOKEN_LABEL: &str = "hack-local.owner";
 /// Required Unix permission bits for bridged Unix sockets (`CAP_SOCKETS`).
 pub const BRIDGED_SOCKET_MODE: u32 = 0o600;
+/// Default guest `RLIMIT_NOFILE` passed to `krun_set_rlimits` (`"<linux_rlimit_id>=<soft>:<hard>"`).
+///
+/// Linux `RLIMIT_NOFILE` is resource ID `7` (note: distinct from macOS's `8`).
+/// Raising the guest soft/hard limit to 65536 prevents `EMFILE` during concurrent
+/// `bun install`, build, and dev-server file-descriptor bursts.
+pub const DEFAULT_GUEST_NOFILE_RLIMIT: &str = "7=65536:65536";
 
 /// Maximum machine name length in ASCII characters.
 pub const MAX_MACHINE_NAME_LEN: usize = 64;
@@ -338,6 +344,19 @@ pub struct MachineState {
     pub control_sock: PathBuf,
     /// Resolved `libkrun` shared library path used to boot this machine.
     pub libkrun_path: PathBuf,
+    /// True while `machine start` is still waiting for readiness/bootstrap;
+    /// cleared atomically when startup completes.
+    #[serde(default)]
+    pub provisional: bool,
+}
+
+impl MachineState {
+    /// Return true when this persisted state represents an unfinished startup
+    /// (either marked `provisional` or written by an older build with an empty
+    /// `boot_uuid`).
+    pub(crate) fn is_provisional(&self) -> bool {
+        self.provisional || self.boot_uuid.is_empty()
+    }
 }
 
 /// Summary of bootstrap RPCs executed during `machine start`.
@@ -389,9 +408,18 @@ pub struct AgentConfigFile {
     pub forkable: bool,
 }
 
+/// A single boot's inputs, pinned by the runtime that audited this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootAgent {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub machine_sha256: String,
+}
+
 /// Options for [`start_machine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineStartOptions {
+    pub boot_agent: Option<BootAgent>,
     pub root: PathBuf,
     pub name: String,
     pub libkrun_path: PathBuf,
@@ -955,6 +983,38 @@ impl MachineSpec {
         for cidr in &self.allow_cidrs {
             validate_allow_cidr(cidr)?;
         }
+        match self.net_mode {
+            NetworkMode::Isolated | NetworkMode::Internet => {
+                if !self.allow_hosts.is_empty() || !self.allow_cidrs.is_empty() {
+                    return Err(VmmError::invalid_input(
+                        "net_mode",
+                        "allow_hosts and allow_cidrs are only valid for host-gateway or approved-hosts network modes",
+                    ));
+                }
+            }
+            NetworkMode::HostGateway => {
+                if !self.allow_hosts.is_empty() {
+                    return Err(VmmError::invalid_input(
+                        "allow_hosts",
+                        "host-gateway network mode does not accept allow_hosts; use approved-hosts instead",
+                    ));
+                }
+                if self.allow_cidrs.is_empty() {
+                    return Err(VmmError::invalid_input(
+                        "allow_cidrs",
+                        "host-gateway network mode requires at least one allow_cidr",
+                    ));
+                }
+            }
+            NetworkMode::ApprovedHosts => {
+                if self.allow_hosts.is_empty() && self.allow_cidrs.is_empty() {
+                    return Err(VmmError::invalid_input(
+                        "allow_hosts",
+                        "approved-hosts network mode requires at least one allow_host or allow_cidr",
+                    ));
+                }
+            }
+        }
 
         Ok(())
     }
@@ -1258,13 +1318,80 @@ pub(crate) fn write_atomic_json_file<T: Serialize>(
     write_atomic_bytes_file(target, &bytes, mode)
 }
 
+/// Atomically write `bytes` to `target` with `mode` only when `target` is absent,
+/// not a regular file, has different permission bits, or has different contents.
+///
+/// Avoids redundant `fsync` stalls on macOS APFS during repeated machine boots
+/// while preserving identical on-disk state and security boundaries (symlinks
+/// are never trusted as matching).
+pub(crate) fn write_atomic_bytes_file_if_changed(
+    target: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), VmmError> {
+    if let Ok(meta) = fs::symlink_metadata(target)
+        && meta.file_type().is_file()
+        && meta.len() == bytes.len() as u64
+        && (meta.permissions().mode() & 0o777) == (mode & 0o777)
+        && let Ok(existing) = fs::read(target)
+        && existing == bytes
+    {
+        return Ok(());
+    }
+    write_atomic_bytes_file(target, bytes, mode)
+}
+
+/// Atomically serialize `value` as pretty JSON to `target` with `mode` only when
+/// the file on disk differs in content, permissions, or file type.
+pub(crate) fn write_atomic_json_file_if_changed<T: Serialize>(
+    target: &Path,
+    value: &T,
+    mode: u32,
+) -> Result<(), VmmError> {
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(|err| VmmError::Json {
+        context: "serializing persistent JSON state",
+        reason: err.to_string(),
+    })?;
+    bytes.push(b'\n');
+    write_atomic_bytes_file_if_changed(target, &bytes, mode)
+}
+
 /// Read and deserialize a bounded JSON file from disk.
 pub(crate) fn read_bounded_json_file<T: DeserializeOwned>(
     path: &Path,
     max_bytes: u64,
     context: &'static str,
 ) -> Result<T, VmmError> {
-    let file = File::open(path).map_err(|source| VmmError::Io { context, source })?;
+    read_pinned_json_file(path, max_bytes, context, None)
+}
+
+fn read_pinned_json_file<T: DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+    context: &'static str,
+    pin: Option<&str>,
+) -> Result<T, VmmError> {
+    let mut open = OpenOptions::new();
+    open.read(true);
+    if pin.is_some() {
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open
+        .open(path)
+        .map_err(|source| VmmError::Io { context, source })?;
+    if pin.is_some() {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file
+            .metadata()
+            .map_err(|source| VmmError::Io { context, source })?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.mode() & 0o7777 != 0o600
+            || meta.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(VmmError::invalid_input("machine", "unsafe machine record"));
+        }
+    }
     let mut bytes = Vec::new();
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
@@ -1273,6 +1400,12 @@ pub(crate) fn read_bounded_json_file<T: DeserializeOwned>(
         return Err(VmmError::invalid_input(
             "json_file",
             format!("file '{}' exceeds {max_bytes} bytes", path.display()),
+        ));
+    }
+    if pin.is_some_and(|digest| crate::initramfs::sha256_hex(&bytes) != digest) {
+        return Err(VmmError::invalid_input(
+            "machine",
+            "machine record changed before boot",
         ));
     }
     let text = String::from_utf8(bytes)
@@ -1375,6 +1508,87 @@ pub(crate) fn verify_process_alive(pid: u32, expected_token: u64) -> bool {
     process_start_token(pid) == Some(expected_token)
 }
 
+/// Non-blocking probe for whether a live worker currently holds the sibling
+/// `.<name>.lock` advisory `flock(2)` beside `socket_path`.
+pub(crate) fn probe_socket_lock_held(socket_path: &Path) -> Result<bool, VmmError> {
+    let Some(file_name) = socket_path.file_name() else {
+        return Ok(false);
+    };
+    let Some(parent) = socket_path.parent() else {
+        return Ok(false);
+    };
+    let mut lock_name = OsString::from(".");
+    lock_name.push(file_name);
+    lock_name.push(".lock");
+    let lock_path = parent.join(lock_name);
+    let lock_file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(VmmError::Io {
+                context: "checking sibling socket ownership lock",
+                source,
+            });
+        }
+    };
+    // SAFETY: `lock_file` is an open descriptor owned by this scope.
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(false);
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
+    ) {
+        return Ok(true);
+    }
+    Err(VmmError::Io {
+        context: "probing sibling socket ownership lock",
+        source: err,
+    })
+}
+
+/// Check whether a persisted worker is still live.
+///
+/// When `start_token != 0`, verifies exact kernel process identity via
+/// [`verify_process_alive`]. When a legacy or corrupted state file carries
+/// `start_token == 0`, falls back to owned socket-lock / agent-socket probes
+/// rather than misclassifying a live worker as dead (and never uses raw
+/// `kill(pid, 0)`).
+pub(crate) fn is_worker_live(pid: u32, start_token: u64, agent_sock: &Path) -> bool {
+    if start_token != 0 {
+        return verify_process_alive(pid, start_token);
+    }
+    probe_socket_lock_held(agent_sock).unwrap_or(false)
+        || connect_ready_agent(agent_sock, Duration::from_millis(100)).is_ok()
+}
+
+/// Wait up to `timeout` for a zero-token worker (detected via owned socket lock
+/// or responsive `agent.sock`) to exit after a graceful shutdown request.
+///
+/// Never signals `pid` without a verified kernel start token; returns `true`
+/// once the worker is no longer live.
+pub(crate) fn wait_for_unverified_worker_exit(
+    pid: u32,
+    agent_sock: &Path,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    while is_worker_live(pid, 0, agent_sock) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(DEFAULT_POLL_INTERVAL);
+    }
+    true
+}
+
 /// Send `signal` to `pid` ONLY after re-verifying that its kernel start token
 /// still equals `expected_token`.
 fn signal_verified_process(pid: u32, expected_token: u64, signal: libc::c_int) -> bool {
@@ -1457,6 +1671,10 @@ impl DetachedStartupGuard {
 
     pub(crate) const fn start_token(&self) -> u64 {
         self.start_token
+    }
+
+    fn set_start_token(&mut self, start_token: u64) {
+        self.start_token = start_token;
     }
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -1603,6 +1821,43 @@ pub(crate) fn library_path_env_var() -> &'static str {
     }
 }
 
+/// Resolve a verified non-zero kernel start token for a freshly spawned direct child.
+///
+/// Fails closed if the child exits before its token can be read or if the kernel
+/// cannot supply a non-zero token within the bounded retry window, allowing the
+/// caller's [`DetachedStartupGuard`] to reap the child instead of persisting `0`.
+fn resolve_spawned_start_token(guard: &mut DetachedStartupGuard) -> Result<u64, VmmError> {
+    let pid = guard.pid();
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        if let Some(status) = guard.try_wait().map_err(|source| VmmError::Io {
+            context: "checking freshly spawned worker exit status",
+            source,
+        })? {
+            return Err(VmmError::supervisor(
+                "spawn_detached_worker",
+                format!(
+                    "detached worker pid {pid} exited early ({status}) before start token could be verified"
+                ),
+            ));
+        }
+        if let Some(token) = process_start_token(pid)
+            && token != 0
+        {
+            return Ok(token);
+        }
+        if Instant::now() >= deadline {
+            return Err(VmmError::supervisor(
+                "spawn_detached_worker",
+                format!(
+                    "failed to obtain verified non-zero kernel start token for detached worker pid {pid}"
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Spawn a detached background subprocess (`setsid()`, stdin `/dev/null`, stdout & stderr
 /// redirected to `log_path`) and return a [`DetachedStartupGuard`] armed until disarmed.
 pub(crate) fn spawn_detached_worker(
@@ -1643,9 +1898,10 @@ pub(crate) fn spawn_detached_worker(
         context: "spawning detached hack-vmm worker subprocess",
         source,
     })?;
-    let pid = child.id();
-    let token = process_start_token(pid).unwrap_or(0);
-    Ok(DetachedStartupGuard::new(child, token))
+    let mut guard = DetachedStartupGuard::new(child, 0);
+    let token = resolve_spawned_start_token(&mut guard)?;
+    guard.set_start_token(token);
+    Ok(guard)
 }
 
 /// Poll `agent_sock` until `hack-vm-protocol` `Hello` + `Facts` completes, watching
@@ -1866,6 +2122,12 @@ pub fn build_vm_config(
             host_path: vol.host_path.clone(),
         })
         .collect();
+    let mut read_only_share_tags: Vec<String> = spec
+        .volumes
+        .iter()
+        .filter(|vol| vol.readonly)
+        .map(|vol| vol.tag.clone())
+        .collect();
     if spec.rosetta
         && Path::new(HOST_ROSETTA_DIR).is_dir()
         && !shares.iter().any(|share| share.tag == "rosetta")
@@ -1874,6 +2136,7 @@ pub fn build_vm_config(
             tag: "rosetta".to_owned(),
             host_path: PathBuf::from(HOST_ROSETTA_DIR),
         });
+        read_only_share_tags.push("rosetta".to_owned());
     }
 
     let data_dir = spec.effective_data_dir(machine_dir);
@@ -1911,26 +2174,38 @@ pub fn build_vm_config(
     };
     let egress_policy = match spec.net_mode {
         NetworkMode::Isolated | NetworkMode::Internet => None,
-        NetworkMode::HostGateway => (!spec.allow_cidrs.is_empty()).then(|| EgressPolicySpec {
-            cidrs: spec.allow_cidrs.clone(),
-            egress_hosts: Vec::new(),
-            dns_resolvers: Vec::new(),
-        }),
+        NetworkMode::HostGateway => {
+            if spec.allow_cidrs.is_empty() {
+                return Err(VmmError::invalid_input(
+                    "allow_cidrs",
+                    "host-gateway network mode requires at least one allow_cidr",
+                ));
+            }
+            Some(EgressPolicySpec {
+                cidrs: spec.allow_cidrs.clone(),
+                egress_hosts: Vec::new(),
+                dns_resolvers: Vec::new(),
+            })
+        }
         NetworkMode::ApprovedHosts => {
-            (!spec.allow_cidrs.is_empty() || !spec.allow_hosts.is_empty()).then(|| {
-                let dns_resolvers = if spec.allow_hosts.is_empty() {
-                    Vec::new()
-                } else {
-                    DEFAULT_EGRESS_DNS_RESOLVERS
-                        .iter()
-                        .map(|addr| (*addr).to_owned())
-                        .collect()
-                };
-                EgressPolicySpec {
-                    cidrs: spec.allow_cidrs.clone(),
-                    egress_hosts: spec.allow_hosts.clone(),
-                    dns_resolvers,
-                }
+            if spec.allow_cidrs.is_empty() && spec.allow_hosts.is_empty() {
+                return Err(VmmError::invalid_input(
+                    "allow_hosts",
+                    "approved-hosts network mode requires at least one allow_host or allow_cidr",
+                ));
+            }
+            let dns_resolvers = if spec.allow_hosts.is_empty() {
+                Vec::new()
+            } else {
+                DEFAULT_EGRESS_DNS_RESOLVERS
+                    .iter()
+                    .map(|addr| (*addr).to_owned())
+                    .collect()
+            };
+            Some(EgressPolicySpec {
+                cidrs: spec.allow_cidrs.clone(),
+                egress_hosts: spec.allow_hosts.clone(),
+                dns_resolvers,
             })
         }
     };
@@ -1943,6 +2218,7 @@ pub fn build_vm_config(
         root_dir: Some(effective_rootfs_dir.to_path_buf()),
         disks,
         shares,
+        read_only_share_tags,
         share_umask: DEFAULT_SHARE_UMASK,
         vsock_bridges,
         tsi_features,
@@ -1956,7 +2232,7 @@ pub fn build_vm_config(
             ],
             env: Vec::new(),
             workdir: "/".to_owned(),
-            rlimits: Vec::new(),
+            rlimits: vec![DEFAULT_GUEST_NOFILE_RLIMIT.to_owned()],
         },
         control_socket: Some(control_sock),
         disable_implicit_init: true,
@@ -2316,13 +2592,21 @@ fn resolve_approved_host_cidrs(hosts: &[String]) -> Result<Vec<String>, VmmError
 
 fn write_machine_name_marker(data_dir: &Path, name: &str) -> Result<(), VmmError> {
     let body = format!("{name}\n");
-    write_atomic_bytes_file(&data_dir.join("name"), body.as_bytes(), 0o600)
+    write_atomic_bytes_file_if_changed(&data_dir.join("name"), body.as_bytes(), 0o600)
 }
 
 fn load_machine_spec(machine_dir: &Path) -> Result<MachineSpec, VmmError> {
+    load_start_spec(machine_dir, None)
+}
+
+fn load_start_spec(machine_dir: &Path, boot: Option<&BootAgent>) -> Result<MachineSpec, VmmError> {
     let spec_path = machine_dir.join("machine.json");
-    let spec: MachineSpec =
-        read_bounded_json_file(&spec_path, MAX_PERSISTED_JSON_BYTES, "reading machine.json")?;
+    let spec: MachineSpec = read_pinned_json_file(
+        &spec_path,
+        MAX_PERSISTED_JSON_BYTES,
+        "reading machine.json",
+        boot.map(|b| b.machine_sha256.as_str()),
+    )?;
     spec.validate(machine_dir)?;
     Ok(spec)
 }
@@ -2399,7 +2683,7 @@ pub fn build_agent_config_file(spec: &MachineSpec) -> AgentConfigFile {
 /// Atomically write `<data_dir>/agent.config.json` with mode `0o600`.
 pub fn write_agent_config_file(data_dir: &Path, spec: &MachineSpec) -> Result<(), VmmError> {
     let config = build_agent_config_file(spec);
-    write_atomic_json_file(&data_dir.join("agent.config.json"), &config, 0o600)
+    write_atomic_json_file_if_changed(&data_dir.join("agent.config.json"), &config, 0o600)
 }
 
 /// Atomically create empty `0o600` formatted-disk markers (`storage.formatted` / `overlay.formatted`)
@@ -2409,10 +2693,10 @@ pub fn write_disk_formatted_markers(
     bootstrap: &MachineBootstrapReport,
 ) -> Result<(), VmmError> {
     if bootstrap.storage_mounted {
-        write_atomic_bytes_file(&data_dir.join("storage.formatted"), b"", 0o600)?;
+        write_atomic_bytes_file_if_changed(&data_dir.join("storage.formatted"), b"", 0o600)?;
     }
     if bootstrap.overlay_mounted {
-        write_atomic_bytes_file(&data_dir.join("overlay.formatted"), b"", 0o600)?;
+        write_atomic_bytes_file_if_changed(&data_dir.join("overlay.formatted"), b"", 0o600)?;
     }
     Ok(())
 }
@@ -2423,8 +2707,8 @@ fn write_agent_runtime_markers(
     worker_start_token: u64,
 ) -> Result<(), VmmError> {
     let pid_text = format!("{worker_pid}\n{worker_start_token}\n");
-    write_atomic_bytes_file(&data_dir.join("agent.pid"), pid_text.as_bytes(), 0o600)?;
-    write_atomic_bytes_file(&data_dir.join("agent.protocol"), b"v2\n", 0o600)?;
+    write_atomic_bytes_file_if_changed(&data_dir.join("agent.pid"), pid_text.as_bytes(), 0o600)?;
+    write_atomic_bytes_file_if_changed(&data_dir.join("agent.protocol"), b"v2\n", 0o600)?;
     Ok(())
 }
 
@@ -2480,9 +2764,31 @@ fn copy_dir_tree_preserving_links(src: &Path, dst: &Path) -> Result<(), VmmError
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn try_clonefile_dir(src: &Path, dst: &Path) -> bool {
+    /// `CLONE_NOFOLLOW` from `<sys/clonefile.h>` — preserves internal symlinks and
+    /// refuses to dereference `src` itself if it is a symlink.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let Ok(src_c) = std::ffi::CString::new(src.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    let Ok(dst_c) = std::ffi::CString::new(dst.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings for the duration
+    // of the syscall, and `clonefile` retains neither pointer.
+    unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) == 0 }
+}
+
 fn clone_rootfs_tree(src: &Path, dst: &Path) -> Result<(), VmmError> {
     #[cfg(target_os = "macos")]
     {
+        // Fast path: APFS directory `clonefile(2)` clones the full rootfs tree in one
+        // CoW syscall (~15-20 ms vs ~750 ms for `/bin/cp -cRPp`) with zero duplicate blocks.
+        if try_clonefile_dir(src, dst) {
+            return Ok(());
+        }
+        let _ = fs::remove_dir_all(dst);
         if let Ok(status) = Command::new("/bin/cp")
             .args(["-cRPp"])
             .arg(src)
@@ -2500,38 +2806,76 @@ fn clone_rootfs_tree(src: &Path, dst: &Path) -> Result<(), VmmError> {
     copy_dir_tree_preserving_links(src, dst)
 }
 
+fn sweep_retired_rootfs(machine_dir: &Path, retiring: &Path, source: &Path) {
+    let (Ok(entries), Ok(source)) = (fs::read_dir(machine_dir), source.canonicalize()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((pid, seq)) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".rootfs.old."))
+            .and_then(|suffix| suffix.split_once('.'))
+        else {
+            continue;
+        };
+        if !pid
+            .parse::<std::num::NonZeroU32>()
+            .is_ok_and(|id| id.to_string() == pid)
+            || !seq
+                .parse::<std::num::NonZeroU64>()
+                .is_ok_and(|id| id.to_string() == seq)
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        let path = entry.path();
+        if path != retiring
+            && path
+                .canonicalize()
+                .is_ok_and(|old| !source.starts_with(old))
+        {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
 /// Prepare a private per-machine rootfs at `<machine_dir>/rootfs` without mutating
-/// `spec.rootfs`. When `spec.rootfs` is provided, a fresh CoW clone is staged from
-/// `spec.rootfs` on every boot so stale VirtioFS rootfs mutations from a prior boot
-/// never break subsequent boots (persistent state lives on `/storage`), and
-/// `spec.agent` is atomically installed at `<machine_dir>/rootfs/init`.
-fn prepare_machine_rootfs(
+/// `spec.rootfs`, returning the staged rootfs path and an optional retired previous
+/// rootfs directory that the caller can unlink in parallel while the VM boots.
+fn prepare_machine_rootfs_with_deferred_cleanup(
     machine_dir: &Path,
     spec: &MachineSpec,
     owner_token: Option<&str>,
-) -> Result<PathBuf, VmmError> {
+    boot: Option<&BootAgent>,
+) -> Result<(PathBuf, Option<PathBuf>), VmmError> {
     let staged = machine_dir.join("rootfs");
-    match (&spec.rootfs, &spec.agent) {
+    let agent = boot.map(|b| &b.path).or(spec.agent.as_ref());
+    let digest = boot.map(|b| b.sha256.as_str());
+    match (&spec.rootfs, agent) {
         (Some(source_rootfs), agent_opt) => {
             let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let staging = machine_dir.join(format!(".rootfs.tmp.{}.{seq}", std::process::id()));
             let retiring = machine_dir.join(format!(".rootfs.old.{}.{seq}", std::process::id()));
             let _ = fs::remove_dir_all(&staging);
             let _ = fs::remove_dir_all(&retiring);
+            let mut retired = false;
             let clone_res = (|| -> Result<(), VmmError> {
                 clone_rootfs_tree(source_rootfs, &staging)?;
                 if let Some(agent) = agent_opt {
-                    let _ = stage_minimal_rootfs(agent, &staging, owner_token)?;
+                    let _ = stage_verified_rootfs(agent, &staging, owner_token, digest)?;
                 }
                 if staged.exists() {
                     fs::rename(&staged, &retiring).map_err(|source| VmmError::Io {
                         context: "retiring previous machine rootfs",
                         source,
                     })?;
+                    retired = true;
                 }
                 if let Err(source) = fs::rename(&staging, &staged) {
-                    if retiring.exists() {
+                    if retired && retiring.exists() {
                         let _ = fs::rename(&retiring, &staged);
+                        retired = false;
                     }
                     return Err(VmmError::Io {
                         context: "installing cloned machine rootfs",
@@ -2542,20 +2886,40 @@ fn prepare_machine_rootfs(
             })();
             if clone_res.is_err() {
                 let _ = fs::remove_dir_all(&staging);
+                // A failed rollback can leave the previous tree at retiring.
             }
-            let _ = fs::remove_dir_all(&retiring);
             clone_res?;
-            Ok(staged)
+            sweep_retired_rootfs(machine_dir, &retiring, source_rootfs);
+            Ok((staged, retired.then_some(retiring)))
         }
         (None, Some(agent)) => {
-            let _ = stage_minimal_rootfs(agent, &staged, owner_token)?;
-            Ok(staged)
+            let _ = stage_verified_rootfs(agent, &staged, owner_token, digest)?;
+            Ok((staged, None))
         }
         (None, None) => Err(VmmError::invalid_input(
             "rootfs",
             "machine has neither --rootfs nor --agent configured",
         )),
     }
+}
+
+/// Prepare a private per-machine rootfs at `<machine_dir>/rootfs` without mutating
+/// `spec.rootfs`. When `spec.rootfs` is provided, a fresh CoW clone is staged from
+/// `spec.rootfs` on every boot so stale VirtioFS rootfs mutations from a prior boot
+/// never break subsequent boots (persistent state lives on `/storage`), and
+/// the selected agent is atomically installed at `<machine_dir>/rootfs/init`.
+#[cfg(test)]
+fn prepare_machine_rootfs(
+    machine_dir: &Path,
+    spec: &MachineSpec,
+    owner_token: Option<&str>,
+) -> Result<PathBuf, VmmError> {
+    let (staged, retiring) =
+        prepare_machine_rootfs_with_deferred_cleanup(machine_dir, spec, owner_token, None)?;
+    if let Some(old) = retiring {
+        let _ = fs::remove_dir_all(old);
+    }
+    Ok(staged)
 }
 
 /// Start a persistent machine in a detached background worker process and run guest bootstrap.
@@ -2574,7 +2938,51 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
             format!("machine '{}' does not exist", options.name),
         ));
     }
-    let mut spec = load_machine_spec(&machine_dir)?;
+    let mut spec = load_start_spec(&machine_dir, options.boot_agent.as_ref())?;
+    let mut stale = false;
+    if let Some(existing) = load_machine_state_opt(&machine_dir)? {
+        if is_worker_live(
+            existing.pid,
+            existing.worker_start_token,
+            &existing.agent_sock,
+        ) {
+            if existing.is_provisional() {
+                // We hold the exclusive machine lifecycle lock, so no legitimate `start`
+                // can still be in flight. Any live provisional worker was abandoned by an
+                // abrupt crash (e.g. SIGKILL) before readiness/bootstrap completed; recover
+                // it cleanly before launching a replacement.
+                let recovery_timeout = options.timeout.min(Duration::from_secs(2));
+                let _ = stop_machine_locked(&machine_dir, &spec, recovery_timeout)?;
+            } else {
+                return Err(VmmError::invalid_input(
+                    "machine_running",
+                    format!(
+                        "machine '{}' is already running (pid={})",
+                        spec.name, existing.pid
+                    ),
+                ));
+            }
+        } else {
+            stale = true;
+        }
+    }
+
+    // Keep a missing or stale state record from authorizing replacement of
+    // a live worker's rootfs. Hand its lock back before the new worker starts.
+    let data_dir = options
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| spec.effective_data_dir(&machine_dir));
+    validate_absolute_host_path("data_dir", &data_dir)?;
+    fs::create_dir_all(&data_dir).map_err(|source| VmmError::Io {
+        context: "ensuring machine data directory exists",
+        source,
+    })?;
+    let staging_lock = DirectoryLock::try_acquire(&data_dir, "vm.lock")?;
+    if stale {
+        let _ = fs::remove_file(machine_dir.join("state.json"));
+        remove_agent_runtime_markers(&data_dir);
+    }
     if let Some(new_data_dir) = &options.data_dir {
         let old_data_dir = spec.effective_data_dir(&machine_dir);
         if *new_data_dir != old_data_dir {
@@ -2590,36 +2998,27 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
             write_atomic_json_file(&machine_dir.join("machine.json"), &spec, 0o600)?;
         }
     }
-    let data_dir = spec.effective_data_dir(&machine_dir);
-    fs::create_dir_all(&data_dir).map_err(|source| VmmError::Io {
-        context: "ensuring machine data directory exists",
-        source,
-    })?;
-
-    if let Some(existing) = load_machine_state_opt(&machine_dir)? {
-        if verify_process_alive(existing.pid, existing.worker_start_token) {
-            return Err(VmmError::invalid_input(
-                "machine_running",
-                format!(
-                    "machine '{}' is already running (pid={})",
-                    spec.name, existing.pid
-                ),
-            ));
-        }
-        let _ = fs::remove_file(machine_dir.join("state.json"));
-        remove_agent_runtime_markers(&data_dir);
-    }
-
     // Only clean stale sockets inside this machine's owned directories after confirming worker is dead.
     clean_machine_owned_sockets(&machine_dir, &spec)?;
 
     let owner_token = spec.labels.get(OWNER_TOKEN_LABEL).map(String::as_str);
-    let effective_rootfs = prepare_machine_rootfs(&machine_dir, &spec, owner_token)?;
+    let (effective_rootfs, retiring_rootfs) = prepare_machine_rootfs_with_deferred_cleanup(
+        &machine_dir,
+        &spec,
+        owner_token,
+        options.boot_agent.as_ref(),
+    )?;
+    drop(staging_lock);
+    let retiring_cleanup_handle = retiring_rootfs.map(|old_dir| {
+        thread::spawn(move || {
+            let _ = fs::remove_dir_all(old_dir);
+        })
+    });
     let owner_token_staged = effective_rootfs.join(INITRAMFS_OWNER_TOKEN_ENTRY).is_file();
 
     let vm_cfg = build_vm_config(&spec, &machine_dir, &effective_rootfs)?;
     let vm_config_path = machine_dir.join("vm-config.json");
-    write_atomic_json_file(&vm_config_path, &vm_cfg, 0o600)?;
+    write_atomic_json_file_if_changed(&vm_config_path, &vm_cfg, 0o600)?;
     ensure_vm_lock_file(&data_dir)?;
     write_machine_name_marker(&data_dir, &spec.name)?;
     write_agent_config_file(&data_dir, &spec)?;
@@ -2661,7 +3060,7 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
     let startup_result = (|| -> Result<MachineStartReport, VmmError> {
         // Persist recoverable worker ownership immediately after spawning so even an
         // untrappable crash (e.g. SIGKILL) while waiting for readiness leaves `state.json`
-        // and `agent.pid` populated for subsequent `status`/`stop`/`delete` calls.
+        // and `agent.pid` populated for subsequent `start`/`status`/`stop`/`delete` calls.
         let provisional_state = MachineState {
             pid: worker_pid,
             worker_start_token,
@@ -2671,6 +3070,7 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
             agent_sock: agent_sock.clone(),
             control_sock: control_sock.clone(),
             libkrun_path: options.libkrun_path.clone(),
+            provisional: true,
         };
         write_agent_runtime_markers(&data_dir, worker_pid, worker_start_token)?;
         write_atomic_json_file(&machine_dir.join("state.json"), &provisional_state, 0o600)?;
@@ -2700,9 +3100,10 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
             agent_sock: agent_sock.clone(),
             control_sock: control_sock.clone(),
             libkrun_path: options.libkrun_path.clone(),
+            provisional: false,
         };
-        write_machine_name_marker(&data_dir, &spec.name)?;
-        write_agent_config_file(&data_dir, &spec)?;
+        // `name` and `agent.config.json` were already written atomically before
+        // spawning the worker while holding `.machine.lock` (and `spec` is immutable).
         write_disk_formatted_markers(&data_dir, &bootstrap)?;
         write_agent_runtime_markers(&data_dir, worker_pid, worker_start_token)?;
         write_atomic_json_file(&machine_dir.join("state.json"), &state, 0o600)?;
@@ -2720,6 +3121,10 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
         })
     })();
 
+    if let Some(handle) = retiring_cleanup_handle {
+        let _ = handle.join();
+    }
+
     match startup_result {
         Ok(report) => {
             guard.disarm();
@@ -2735,6 +3140,278 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
     }
 }
 
+/// Seed `name` and `agent.config.json` in `data_dir` only if they are missing.
+///
+/// Normal `start_machine` launches write both files atomically before spawning
+/// the worker; skipping redundant rewrites here avoids a concurrent atomic
+/// rename race and extra disk fsyncs on every cold boot while preserving
+/// standalone `--internal-vmm-machine-worker` launches.
+fn ensure_worker_metadata_markers(data_dir: &Path, spec: &MachineSpec) -> Result<(), VmmError> {
+    if !data_dir.join("name").is_file() {
+        write_machine_name_marker(data_dir, &spec.name)?;
+    }
+    if !data_dir.join("agent.config.json").is_file() {
+        write_agent_config_file(data_dir, spec)?;
+    }
+    Ok(())
+}
+
+/// Environment variable controlling guest memory reclamation (parity with `runtime-core`).
+const BALLOON_RECLAIM_ENV: &str = "SMOLVM_BALLOON_RECLAIM";
+/// Environment variable setting the idle reclaim minutes threshold (`0` disables).
+const IDLE_RECLAIM_ENV: &str = "SMOLVM_IDLE_RECLAIM";
+/// Optional explicit quiet-window override in seconds for idle memory reclaim (`0` disables).
+const IDLE_RECLAIM_SECS_ENV: &str = "HACK_VMM_IDLE_RECLAIM_SECS";
+
+/// Default polling interval for the worker-side idle memory reclaim monitor.
+const IDLE_RECLAIM_POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// Maximum fraction of one CPU core (basis points, 5.00%) considered quiet.
+const IDLE_RECLAIM_QUIET_CPU_BPS: u64 = 500;
+/// Minimum fraction of one CPU core (basis points, 10.00%) required to re-arm after a trim.
+const IDLE_RECLAIM_REARM_CPU_BPS: u64 = 1_000;
+/// Minimum guest `Cached + SReclaimable` KiB (64 MiB) before issuing `MemoryReclaim`.
+const IDLE_RECLAIM_MIN_CACHE_KIB: u64 = 64 * 1024;
+/// Bounded timeout for one `CAP_MEMORY` RPC from the idle monitor.
+const IDLE_RECLAIM_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Parsed worker-side idle memory reclamation policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IdleReclaimPolicy {
+    quiet_duration: Duration,
+    poll_interval: Duration,
+}
+
+impl IdleReclaimPolicy {
+    fn from_env() -> Option<Self> {
+        let balloon = env::var(BALLOON_RECLAIM_ENV).ok();
+        let idle_minutes = env::var(IDLE_RECLAIM_ENV).ok();
+        let override_secs = env::var(IDLE_RECLAIM_SECS_ENV).ok();
+        Self::from_values(
+            balloon.as_deref(),
+            idle_minutes.as_deref(),
+            override_secs.as_deref(),
+        )
+    }
+
+    fn from_values(
+        balloon_reclaim: Option<&str>,
+        idle_minutes: Option<&str>,
+        override_secs: Option<&str>,
+    ) -> Option<Self> {
+        if let Some(raw) = balloon_reclaim {
+            let trimmed = raw.trim();
+            if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("no")
+            {
+                return None;
+            }
+        }
+        let quiet_secs = if let Some(raw) = override_secs {
+            let secs = raw.trim().parse::<u64>().ok()?;
+            if secs == 0 {
+                return None;
+            }
+            secs
+        } else {
+            let minutes = idle_minutes?.trim().parse::<u64>().ok()?;
+            if minutes == 0 {
+                return None;
+            }
+            minutes.checked_mul(60)?
+        };
+        let quiet_duration = Duration::from_secs(quiet_secs);
+        let poll_interval = IDLE_RECLAIM_POLL_INTERVAL.min(quiet_duration);
+        Some(Self {
+            quiet_duration,
+            poll_interval,
+        })
+    }
+}
+
+/// Pure deterministic state machine tracking quiet CPU windows and re-arming for
+/// worker-side idle guest memory reclamation.
+#[derive(Debug, Clone)]
+struct IdleReclaimTracker {
+    quiet_duration: Duration,
+    quiet_elapsed: Duration,
+    trimmed: bool,
+}
+
+impl IdleReclaimTracker {
+    const fn new(quiet_duration: Duration) -> Self {
+        Self {
+            quiet_duration,
+            quiet_elapsed: Duration::ZERO,
+            trimmed: false,
+        }
+    }
+
+    /// Observe one measurement window `(wall_elapsed, cpu_delta)` and return `true` when
+    /// the worker has remained quiet long enough to inspect and trim guest caches.
+    fn observe_window(&mut self, wall_elapsed: Duration, cpu_delta: Duration) -> bool {
+        if wall_elapsed.is_zero() {
+            return false;
+        }
+        let wall_us = wall_elapsed.as_micros().max(1);
+        let cpu_us = cpu_delta.as_micros();
+        let cpu_bps = cpu_us.saturating_mul(10_000) / wall_us;
+
+        if self.trimmed {
+            if cpu_bps >= u128::from(IDLE_RECLAIM_REARM_CPU_BPS) {
+                self.trimmed = false;
+                self.quiet_elapsed = Duration::ZERO;
+            }
+            return false;
+        }
+
+        if cpu_bps < u128::from(IDLE_RECLAIM_QUIET_CPU_BPS) {
+            self.quiet_elapsed = self.quiet_elapsed.saturating_add(wall_elapsed);
+            self.quiet_elapsed >= self.quiet_duration
+        } else {
+            self.quiet_elapsed = Duration::ZERO;
+            false
+        }
+    }
+
+    fn mark_trimmed(&mut self) {
+        self.trimmed = true;
+        self.quiet_elapsed = Duration::ZERO;
+    }
+
+    const fn should_reclaim_stats(
+        cached_kib: u64,
+        reclaimable_kib: u64,
+        psi_some_avg10_x100: u32,
+        psi_full_avg10_x100: u32,
+    ) -> bool {
+        psi_some_avg10_x100 == 0
+            && psi_full_avg10_x100 == 0
+            && cached_kib.saturating_add(reclaimable_kib) >= IDLE_RECLAIM_MIN_CACHE_KIB
+    }
+}
+
+/// Sample cumulative user + system CPU time consumed by this VMM worker process.
+fn sample_self_cpu_time() -> Option<Duration> {
+    // SAFETY: `libc::rusage` is a plain C struct; zero-initialization and passing a
+    // valid mutable pointer to `getrusage(RUSAGE_SELF, ...)` are safe.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
+    if rc != 0 {
+        return None;
+    }
+    let user_us = (usage.ru_utime.tv_sec as i128)
+        .saturating_mul(1_000_000)
+        .saturating_add(i128::from(usage.ru_utime.tv_usec));
+    let sys_us = (usage.ru_stime.tv_sec as i128)
+        .saturating_mul(1_000_000)
+        .saturating_add(i128::from(usage.ru_stime.tv_usec));
+    let total_us = user_us.saturating_add(sys_us).max(0);
+    u64::try_from(total_us).ok().map(Duration::from_micros)
+}
+
+/// Inspect guest memory telemetry over `agent_sock` (`CAP_MEMORY`) and drop clean page
+/// cache + reclaimable slab with compaction when reclaimable memory meets the threshold
+/// and guest memory PSI is zero.
+///
+/// Returns `Ok(true)` if reclaim was executed, `Ok(false)` if guest caches were already
+/// below threshold, guest memory pressure is non-zero, or `CAP_MEMORY` is unavailable,
+/// and `Err(())` on transient socket/RPC errors so the caller can retry on the next quiet window.
+fn try_reclaim_idle_guest_memory(agent_sock: &Path, timeout: Duration) -> Result<bool, ()> {
+    let stream = connect_ready_agent(agent_sock, timeout).map_err(|_| ())?;
+    let mut session = Session::negotiate(&stream, timeout).map_err(|_| ())?;
+    if !session.has_capability(CAP_MEMORY) {
+        return Ok(false);
+    }
+    let stats = session.memory_stats().map_err(|_| ())?;
+    if !IdleReclaimTracker::should_reclaim_stats(
+        stats.cached_kib,
+        stats.reclaimable_kib,
+        stats.psi_some_avg10_x100,
+        stats.psi_full_avg10_x100,
+    ) {
+        return Ok(false);
+    }
+    let _ = session.memory_reclaim(true, 3, true).map_err(|_| ())?;
+    Ok(true)
+}
+
+/// RAII handle for the worker-side idle memory reclaim monitor thread.
+struct IdleReclaimGuard {
+    shutdown: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for IdleReclaimGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shutdown;
+        if let Ok(mut stop) = lock.lock() {
+            *stop = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_idle_reclaim_monitor(
+    spec: &MachineSpec,
+    agent_sock: PathBuf,
+    policy: Option<IdleReclaimPolicy>,
+) -> Option<IdleReclaimGuard> {
+    if spec.labels.contains_key(OWNER_TOKEN_LABEL) {
+        return None;
+    }
+    let policy = policy?;
+    let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
+    let shutdown_worker = Arc::clone(&shutdown);
+    let thread = thread::Builder::new()
+        .name("hack-vmm-idle-reclaim".to_owned())
+        .spawn(move || {
+            let (lock, cvar) = &*shutdown_worker;
+            let mut tracker = IdleReclaimTracker::new(policy.quiet_duration);
+            let mut prev_wall = Instant::now();
+            let mut prev_cpu = sample_self_cpu_time().unwrap_or(Duration::ZERO);
+            loop {
+                {
+                    let Ok(guard) = lock.lock() else {
+                        break;
+                    };
+                    if *guard {
+                        break;
+                    }
+                    let Ok((guard, _)) = cvar.wait_timeout(guard, policy.poll_interval) else {
+                        break;
+                    };
+                    if *guard {
+                        break;
+                    }
+                }
+                let now_wall = Instant::now();
+                let Some(now_cpu) = sample_self_cpu_time() else {
+                    prev_wall = now_wall;
+                    continue;
+                };
+                let wall_delta = now_wall.saturating_duration_since(prev_wall);
+                let cpu_delta = now_cpu.saturating_sub(prev_cpu);
+                prev_wall = now_wall;
+                prev_cpu = now_cpu;
+                if tracker.observe_window(wall_delta, cpu_delta)
+                    && try_reclaim_idle_guest_memory(&agent_sock, IDLE_RECLAIM_RPC_TIMEOUT).is_ok()
+                {
+                    tracker.mark_trimmed();
+                }
+            }
+        })
+        .ok()?;
+    Some(IdleReclaimGuard {
+        shutdown,
+        thread: Some(thread),
+    })
+}
+
 /// Entrypoint for `--internal-vmm-machine-worker --machine-dir <dir> --libkrun <path>`.
 pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(), VmmError> {
     let _ = validate_absolute_host_path("machine_dir", machine_dir)?;
@@ -2745,8 +3422,7 @@ pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(),
         source,
     })?;
     let _vm_lock = DirectoryLock::try_acquire(&data_dir, "vm.lock")?;
-    write_machine_name_marker(&data_dir, &spec.name)?;
-    write_agent_config_file(&data_dir, &spec)?;
+    ensure_worker_metadata_markers(&data_dir, &spec)?;
     let watched_shares: Vec<crate::fs_watch::WatchedShare> = spec
         .volumes
         .iter()
@@ -2756,8 +3432,10 @@ pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(),
             host_root: vol.host_path.clone(),
         })
         .collect();
-    let _fs_watcher =
-        crate::fs_watch::spawn_share_watcher(watched_shares, data_dir.join("agent.sock"));
+    let agent_sock = data_dir.join("agent.sock");
+    let _fs_watcher = crate::fs_watch::spawn_share_watcher(watched_shares, agent_sock.clone());
+    let _idle_reclaim =
+        spawn_idle_reclaim_monitor(&spec, agent_sock, IdleReclaimPolicy::from_env());
     let vm_config_path = machine_dir.join("vm-config.json");
     run_vmm_worker(&vm_config_path, libkrun_path, None)
 }
@@ -2800,7 +3478,7 @@ fn stop_machine_locked(
         });
     };
 
-    let was_running = verify_process_alive(state.pid, state.worker_start_token);
+    let was_running = is_worker_live(state.pid, state.worker_start_token, &state.agent_sock);
     let graceful = if was_running {
         let rpc_timeout = timeout.min(Duration::from_secs(2));
         // The guest stops jobs and containers and syncs its disks before it replies,
@@ -2817,12 +3495,34 @@ fn stop_machine_locked(
         } else {
             false
         };
-        let grace = if shutdown_requested {
-            timeout
+        if state.worker_start_token != 0 {
+            let grace = if shutdown_requested {
+                timeout
+            } else {
+                Duration::ZERO
+            };
+            wait_or_terminate_verified_process(state.pid, state.worker_start_token, grace)
         } else {
-            Duration::ZERO
-        };
-        wait_or_terminate_verified_process(state.pid, state.worker_start_token, grace)
+            // Never signal an unverified PID when `worker_start_token == 0`.
+            // Wait for graceful shutdown to release the owned socket lock instead.
+            let wait_budget = if shutdown_requested {
+                timeout
+            } else {
+                timeout.min(Duration::from_millis(250))
+            };
+            if !wait_for_unverified_worker_exit(state.pid, &state.agent_sock, wait_budget) {
+                return Err(VmmError::supervisor(
+                    "machine_stop",
+                    format!(
+                        "machine '{}' worker (pid={}) is still holding '{}' without a verified start token; refusing unverified kill",
+                        spec.name,
+                        state.pid,
+                        state.agent_sock.display()
+                    ),
+                ));
+            }
+            true
+        }
     } else {
         true
     };
@@ -2836,7 +3536,7 @@ fn stop_machine_locked(
         stopped: true,
         was_running,
         graceful,
-        pid: was_running.then_some(state.pid),
+        pid: (was_running && state.pid != 0).then_some(state.pid),
     })
 }
 
@@ -2875,7 +3575,7 @@ pub fn delete_machine(options: &MachineDeleteOptions) -> Result<MachineDeleteRep
 
     let spec = load_machine_spec(&machine_dir)?;
     let running = load_machine_state_opt(&machine_dir)?
-        .is_some_and(|st| verify_process_alive(st.pid, st.worker_start_token));
+        .is_some_and(|st| is_worker_live(st.pid, st.worker_start_token, &st.agent_sock));
     let forced_stop = if running {
         if !options.force {
             return Err(VmmError::invalid_input(
@@ -2937,7 +3637,7 @@ pub fn update_machine(options: &MachineUpdateOptions) -> Result<MachineUpdateRep
     let mut running = false;
     let mut live_applied = false;
     if let Some(state) = load_machine_state_opt(&machine_dir)?
-        && verify_process_alive(state.pid, state.worker_start_token)
+        && is_worker_live(state.pid, state.worker_start_token, &state.agent_sock)
     {
         running = true;
         if options.rosetta == Some(true)
@@ -2986,7 +3686,7 @@ pub fn status_machine(root: &Path, name: &str) -> Result<MachineStatusReport, Vm
         });
     };
 
-    if !verify_process_alive(state.pid, state.worker_start_token) {
+    if !is_worker_live(state.pid, state.worker_start_token, &state.agent_sock) {
         return Ok(MachineStatusReport {
             name: name.to_owned(),
             running: false,
@@ -3000,17 +3700,22 @@ pub fn status_machine(root: &Path, name: &str) -> Result<MachineStatusReport, Vm
         });
     }
 
-    let footprint = sample_process_footprint(state.pid);
+    let footprint = if state.worker_start_token != 0 {
+        sample_process_footprint(state.pid)
+    } else {
+        None
+    };
     let probe_timeout = Duration::from_millis(500);
     let agent_ready = connect_ready_agent(&state.agent_sock, probe_timeout)
         .is_ok_and(|stream| Session::ready(&stream, probe_timeout).is_ok());
+    let is_prov = state.is_provisional();
 
     Ok(MachineStatusReport {
         name: name.to_owned(),
         running: true,
-        pid: Some(state.pid),
+        pid: (state.pid != 0).then_some(state.pid),
         agent_ready,
-        boot_uuid: (!state.boot_uuid.is_empty()).then_some(state.boot_uuid),
+        boot_uuid: (!is_prov).then_some(state.boot_uuid),
         phys_footprint_kib: footprint.map(|f| f.phys_footprint_kib),
         rss_kib: footprint.map(|f| f.rss_kib),
         agent_sock: state.agent_sock,
@@ -3021,6 +3726,25 @@ pub fn status_machine(root: &Path, name: &str) -> Result<MachineStatusReport, Vm
 /// Default timeout helpers re-exported for CLI defaults.
 pub const DEFAULT_MACHINE_START_TIMEOUT: Duration = DEFAULT_BOOT_TIMEOUT;
 pub const DEFAULT_MACHINE_STOP_TIMEOUT: Duration = DEFAULT_SHUTDOWN_TIMEOUT;
+
+#[cfg(test)]
+pub(crate) fn release_test_worker_lock(holder: File, agent_sock: &Path) -> File {
+    // A parallel test can fork while the lock is held. Even a close-on-exec
+    // descriptor shares the lock until exec. Reproduce that interval without
+    // relying on the scheduler, then release the fixture's lock explicitly.
+    let inherited = holder.try_clone().expect("duplicate worker lock");
+    drop(holder);
+    assert!(probe_socket_lock_held(agent_sock).unwrap());
+    // SAFETY: the duplicate refers to this fixture's open file description.
+    let rc = unsafe { libc::flock(inherited.as_raw_fd(), libc::LOCK_UN) };
+    assert_eq!(
+        rc,
+        0,
+        "release test worker lock: {}",
+        io::Error::last_os_error()
+    );
+    inherited
+}
 
 #[cfg(test)]
 mod tests {
@@ -3579,6 +4303,7 @@ mod tests {
             agent_sock: agent_sock.clone(),
             control_sock: data_dir.join("control.sock"),
             libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            provisional: false,
         };
         write_agent_runtime_markers(&data_dir, sleeper_pid, sleeper_token).unwrap();
         write_atomic_json_file(&machine_dir.join("state.json"), &state, 0o600).unwrap();
@@ -3602,6 +4327,18 @@ mod tests {
             Some("00000000-0000-4000-8000-000000000101")
         );
         assert!(st_live.rss_kib.is_some());
+
+        // Starting an already-finalized running machine still refuses with `machine_running`.
+        let dup_start_err = start_machine(&MachineStartOptions {
+            boot_agent: None,
+            root: root.clone(),
+            name: "app1".to_owned(),
+            data_dir: None,
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(1),
+        })
+        .expect_err("start must refuse finalized running machine");
+        assert!(dup_start_err.to_string().contains("machine_running"));
 
         // Live update applies rosetta over agent.sock.
         let upd = update_machine(&MachineUpdateOptions {
@@ -3830,6 +4567,7 @@ mod tests {
             agent_sock: agent_sock.clone(),
             control_sock,
             libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            provisional: true,
         };
         write_agent_runtime_markers(&machine_dir, pid, tok).unwrap();
         write_atomic_json_file(&machine_dir.join("state.json"), &provisional, 0o600).unwrap();
@@ -3840,17 +4578,6 @@ mod tests {
         assert_eq!(st.pid, Some(pid));
         assert!(!st.agent_ready);
         assert_eq!(st.boot_uuid, None);
-
-        // Concurrent/subsequent start refuses to launch a second unmanaged VM.
-        let start_err = start_machine(&MachineStartOptions {
-            root: root.clone(),
-            name: "prov1".to_owned(),
-            data_dir: None,
-            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
-            timeout: Duration::from_secs(1),
-        })
-        .expect_err("start must refuse provisionally-running machine");
-        assert!(start_err.to_string().contains("machine_running"));
 
         // Stop cleanly terminates the provisionally-started worker and cleans markers/sockets.
         let stop_rep = stop_machine(&MachineStopOptions {
@@ -3887,6 +4614,7 @@ mod tests {
             agent_sock,
             control_sock: machine_dir.join("control.sock"),
             libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            provisional: true,
         };
         write_agent_runtime_markers(&machine_dir, pid2, tok2).unwrap();
         write_atomic_json_file(&machine_dir.join("state.json"), &provisional2, 0o600).unwrap();
@@ -3903,6 +4631,209 @@ mod tests {
         let _ = sleeper2.wait();
         assert!(!verify_process_alive(pid2, tok2));
         assert!(!machine_dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn start_machine_recovers_abandoned_provisional_worker_under_lifecycle_lock() {
+        let root = short_temp_dir("hvmm-sigkill");
+        let mut req = base_create_req(&root, "rec1");
+        req.rootfs = None;
+        req.agent = None;
+        let _spec = create_machine(&req).unwrap();
+        let machine_dir = machine_dir_for(&root, "rec1").unwrap();
+        let agent_sock = machine_dir.join("agent.sock");
+        let control_sock = machine_dir.join("control.sock");
+        drop(UnixListener::bind(&agent_sock).unwrap());
+
+        // Simulate a worker left behind after `hack-vmm start` was SIGKILLed mid-startup:
+        // lifecycle lock was released by the kernel, while `state.json` remains provisional.
+        let mut abandoned = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn abandoned provisional worker");
+        let pid = abandoned.id();
+        let tok = process_start_token(pid).unwrap();
+        let provisional = MachineState {
+            pid,
+            worker_start_token: tok,
+            boot_uuid: String::new(),
+            incarnation_uuid: String::new(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock,
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            provisional: true,
+        };
+        write_agent_runtime_markers(&machine_dir, pid, tok).unwrap();
+        write_atomic_json_file(&machine_dir.join("state.json"), &provisional, 0o600).unwrap();
+
+        // Subsequent `start_machine` acquires the exclusive lifecycle lock, recovers the
+        // abandoned provisional worker + state + sockets, and proceeds past the running check
+        // (failing here only because the test fixture has neither --rootfs nor --agent).
+        let err = start_machine(&MachineStartOptions {
+            boot_agent: None,
+            root: root.clone(),
+            name: "rec1".to_owned(),
+            data_dir: None,
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(2),
+        })
+        .expect_err("fixture without rootfs/agent should fail after provisional recovery");
+        assert!(
+            !err.to_string().contains("machine_running"),
+            "abandoned provisional worker must not block start with machine_running: {err}"
+        );
+        assert!(
+            err.to_string().contains("neither --rootfs nor --agent"),
+            "unexpected error after provisional recovery: {err}"
+        );
+        let _ = abandoned.wait();
+        assert!(!verify_process_alive(pid, tok));
+        assert!(!machine_dir.join("state.json").exists());
+        assert!(!machine_dir.join("agent.pid").exists());
+        assert!(!agent_sock.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spawn_detached_worker_verifies_nonzero_token_and_fails_on_early_exit() {
+        let dir = short_temp_dir("hvmm-tok");
+        let log_path = dir.join("worker.log");
+
+        let mut live_cmd = Command::new("/bin/sleep");
+        live_cmd.arg("30");
+        let guard = spawn_detached_worker(&mut live_cmd, &log_path).expect("spawn live sleep");
+        assert_ne!(
+            guard.start_token(),
+            0,
+            "live detached worker must never have start_token == 0"
+        );
+        assert!(verify_process_alive(guard.pid(), guard.start_token()));
+        let pid = guard.pid();
+        let tok = guard.start_token();
+        drop(guard);
+        assert!(!verify_process_alive(pid, tok));
+
+        // A worker that exits immediately fails token verification instead of returning 0.
+        let mut exiting_cmd = Command::new("/bin/sh");
+        exiting_cmd.arg("-c").arg("exit 42");
+        let res = spawn_detached_worker(&mut exiting_cmd, &log_path);
+        match res {
+            Err(err) => {
+                assert!(
+                    err.to_string().contains("exited early")
+                        || err.to_string().contains("start token"),
+                    "unexpected error for early-exiting worker: {err}"
+                );
+            }
+            Ok(g) => {
+                // If the kernel was still alive for the microsecond we probed, its token
+                // must still be strictly non-zero.
+                assert_ne!(g.start_token(), 0);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_start_token_live_worker_is_detected_via_socket_lock_and_not_treated_as_dead() {
+        let root = short_temp_dir("hvmm-z0");
+        let _spec = create_machine(&base_create_req(&root, "z0")).unwrap();
+        let machine_dir = machine_dir_for(&root, "z0").unwrap();
+        let agent_sock = machine_dir.join("agent.sock");
+        let lock_path = machine_dir.join(".agent.sock.lock");
+
+        // Hold an exclusive advisory flock on `.agent.sock.lock` via an independent open
+        // file description (matching a live `hack-vmm` worker's `UnixSocketClaim`).
+        let lock_holder = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open .agent.sock.lock");
+        // SAFETY: `lock_holder` is a valid open file descriptor owned by this test.
+        let lock_rc =
+            unsafe { libc::flock(lock_holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(lock_rc, 0, "acquire test flock on .agent.sock.lock");
+
+        let zero_token_state = MachineState {
+            pid: std::process::id(),
+            worker_start_token: 0,
+            boot_uuid: "00000000-0000-4000-8000-000000000909".to_owned(),
+            incarnation_uuid: "00000000-0000-4000-8000-000000000910".to_owned(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: agent_sock.clone(),
+            control_sock: machine_dir.join("control.sock"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            provisional: false,
+        };
+        write_atomic_json_file(&machine_dir.join("state.json"), &zero_token_state, 0o600).unwrap();
+
+        // A live worker whose persisted start_token is 0 must NOT read as dead.
+        let st = status_machine(&root, "z0").unwrap();
+        assert!(
+            st.running,
+            "live zero-token worker must report running=true"
+        );
+        assert_eq!(st.pid, Some(std::process::id()));
+        assert_eq!(st.rss_kib, None);
+
+        // `start_machine` refuses to double-launch while the live zero-token worker holds the lock.
+        let start_err = start_machine(&MachineStartOptions {
+            boot_agent: None,
+            root: root.clone(),
+            name: "z0".to_owned(),
+            data_dir: None,
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            timeout: Duration::from_secs(1),
+        })
+        .expect_err("start must refuse live zero-token worker");
+        assert!(start_err.to_string().contains("machine_running"));
+
+        // `delete_machine` without --force also refuses.
+        let del_err = delete_machine(&MachineDeleteOptions {
+            root: root.clone(),
+            name: "z0".to_owned(),
+            force: false,
+            timeout: Duration::from_secs(1),
+        })
+        .expect_err("delete must refuse live zero-token worker");
+        assert!(del_err.to_string().contains("machine_running"));
+
+        // `stop_machine` refuses to silently wipe state or issue an unverified kill while held.
+        let stop_err = stop_machine(&MachineStopOptions {
+            root: root.clone(),
+            name: "z0".to_owned(),
+            timeout: Duration::from_millis(150),
+        })
+        .expect_err("stop must fail closed if zero-token worker does not exit gracefully");
+        assert!(
+            stop_err
+                .to_string()
+                .contains("without a verified start token")
+        );
+        assert!(machine_dir.join("state.json").is_file());
+
+        // Once the holder releases `.agent.sock.lock`, status reads stopped and stop cleans up.
+        let _inherited = release_test_worker_lock(lock_holder, &agent_sock);
+        let st_after = status_machine(&root, "z0").unwrap();
+        assert!(!st_after.running);
+        let stop_ok = stop_machine(&MachineStopOptions {
+            root: root.clone(),
+            name: "z0".to_owned(),
+            timeout: Duration::from_secs(1),
+        })
+        .expect("stop cleans up after zero-token worker exits");
+        assert!(!stop_ok.was_running);
+        assert!(!machine_dir.join("state.json").exists());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -3995,6 +4926,7 @@ mod tests {
 
         // Subsequent start/update/delete cleanly observe the deleted machine.
         let start_err = start_machine(&MachineStartOptions {
+            boot_agent: None,
             root: root.clone(),
             name: "race1".to_owned(),
             data_dir: None,
@@ -4012,6 +4944,519 @@ mod tests {
         .expect_err("update after delete must fail");
         assert!(upd_err.to_string().contains("does not exist"));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_vm_config_sets_guest_nofile_rlimit_and_readonly_share_tags() {
+        let root = short_temp_dir("hvm-ro");
+        let rw_dir = root.join("rw");
+        let ro_dir = root.join("ro");
+        let rootfs = root.join("rootfs");
+        fs::create_dir_all(&rw_dir).unwrap();
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::create_dir_all(&rootfs).unwrap();
+
+        let mut req = base_create_req(&root, "rlimit-ro");
+        req.rootfs = Some(rootfs.clone());
+        req.rosetta = false;
+        req.volumes = vec![
+            VolumeArg {
+                host_path: rw_dir,
+                guest_path: "/workspace".to_owned(),
+                readonly: false,
+            },
+            VolumeArg {
+                host_path: ro_dir,
+                guest_path: "/certs".to_owned(),
+                readonly: true,
+            },
+        ];
+        let spec = create_machine(&req).unwrap();
+        let ro_tag = spec
+            .volumes
+            .iter()
+            .find(|v| v.readonly)
+            .map(|v| v.tag.clone())
+            .expect("readonly volume tag assigned");
+        let machine_dir = root.join("machines/rlimit-ro");
+        let vm_cfg = build_vm_config(&spec, &machine_dir, &rootfs).expect("build_vm_config");
+
+        assert_eq!(
+            vm_cfg.agent_launch.rlimits,
+            vec![DEFAULT_GUEST_NOFILE_RLIMIT.to_owned()]
+        );
+        assert_eq!(vm_cfg.read_only_share_tags, vec![ro_tag.clone()]);
+
+        // When rosetta is enabled and present on the host, its share is also marked read-only.
+        let mut rosetta_spec = spec;
+        rosetta_spec.rosetta = true;
+        let rosetta_cfg =
+            build_vm_config(&rosetta_spec, &machine_dir, &rootfs).expect("build_vm_config rosetta");
+        if rosetta_cfg.shares.iter().any(|s| s.tag == "rosetta") {
+            assert_eq!(
+                rosetta_cfg.read_only_share_tags,
+                vec![ro_tag, "rosetta".to_owned()]
+            );
+        } else {
+            assert_eq!(rosetta_cfg.read_only_share_tags, vec![ro_tag]);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_worker_metadata_markers_seeds_missing_and_skips_existing() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = short_temp_dir("hvm-meta");
+        let req = base_create_req(&root, "meta1");
+        let spec = create_machine(&req).unwrap();
+        let data_dir = root.join("fresh-data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        ensure_worker_metadata_markers(&data_dir, &spec).expect("seed missing markers");
+        let name_path = data_dir.join("name");
+        let cfg_path = data_dir.join("agent.config.json");
+        assert!(name_path.is_file());
+        assert!(cfg_path.is_file());
+
+        let name_ino_before = fs::metadata(&name_path).unwrap().ino();
+        let cfg_ino_before = fs::metadata(&cfg_path).unwrap().ino();
+
+        // Second call must be a no-op (no atomic temp+rename replacing the inode).
+        ensure_worker_metadata_markers(&data_dir, &spec).expect("skip existing markers");
+        assert_eq!(fs::metadata(&name_path).unwrap().ino(), name_ino_before);
+        assert_eq!(fs::metadata(&cfg_path).unwrap().ino(), cfg_ino_before);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn machine_network_modes_fail_closed_on_empty_or_mismatched_allowlists() {
+        let root = short_temp_dir("hvmm-netmode");
+
+        // 1. ApprovedHosts with neither allow_hosts nor allow_cidrs must be rejected.
+        let mut empty_approved = base_create_req(&root, "empty-approved");
+        empty_approved.net_mode = NetworkMode::ApprovedHosts;
+        empty_approved.allow_hosts.clear();
+        empty_approved.allow_cidrs.clear();
+        let err = create_machine(&empty_approved)
+            .expect_err("approved-hosts without allowlists must fail");
+        assert!(matches!(
+            err,
+            VmmError::InvalidInput {
+                field: "allow_hosts",
+                ..
+            }
+        ));
+
+        // 2. HostGateway without allow_cidrs must be rejected.
+        let mut empty_gw = base_create_req(&root, "empty-gw");
+        empty_gw.net_mode = NetworkMode::HostGateway;
+        empty_gw.allow_hosts.clear();
+        empty_gw.allow_cidrs.clear();
+        let err =
+            create_machine(&empty_gw).expect_err("host-gateway without allow_cidrs must fail");
+        assert!(matches!(
+            err,
+            VmmError::InvalidInput {
+                field: "allow_cidrs",
+                ..
+            }
+        ));
+
+        // 3. Isolated or Internet with allow_cidrs/allow_hosts must be rejected so no ignored policy is persisted.
+        let mut isolated_with_cidr = base_create_req(&root, "iso-cidr");
+        isolated_with_cidr.net_mode = NetworkMode::Isolated;
+        isolated_with_cidr.allow_hosts.clear();
+        isolated_with_cidr.allow_cidrs = vec!["100.96.0.1/32".to_owned()];
+        assert!(matches!(
+            create_machine(&isolated_with_cidr),
+            Err(VmmError::InvalidInput {
+                field: "net_mode",
+                ..
+            })
+        ));
+
+        let mut internet_with_host = base_create_req(&root, "inet-host");
+        internet_with_host.net_mode = NetworkMode::Internet;
+        internet_with_host.allow_hosts = vec!["example.com".to_owned()];
+        internet_with_host.allow_cidrs.clear();
+        assert!(matches!(
+            create_machine(&internet_with_host),
+            Err(VmmError::InvalidInput {
+                field: "net_mode",
+                ..
+            })
+        ));
+
+        // 4. Valid HostGateway produces an enforced egress_policy and fails closed if libkrun lacks krun_set_egress_policy.
+        let mut valid_gw = base_create_req(&root, "valid-gw");
+        valid_gw.net_mode = NetworkMode::HostGateway;
+        valid_gw.allow_hosts.clear();
+        valid_gw.allow_cidrs = vec!["100.96.0.1/32".to_owned()];
+        let gw_spec = create_machine(&valid_gw).expect("valid host-gateway creates cleanly");
+        let gw_dir = machine_dir_for(&root, "valid-gw").unwrap();
+        let vm_cfg = build_vm_config(&gw_spec, &gw_dir, Path::new("/tmp/rootfs"))
+            .expect("build_vm_config succeeds");
+        assert_eq!(vm_cfg.tsi_features, KRUN_TSI_HIJACK_INET);
+        assert!(vm_cfg.egress_policy.is_some());
+
+        let api = crate::krun::MockKrunApi::new();
+        api.disable_optional_symbol("krun_set_egress_policy");
+        let err = crate::config::VmmLauncher::new()
+            .configure(&api, &vm_cfg)
+            .expect_err("must fail closed without krun_set_egress_policy");
+        assert!(err.to_string().contains("krun_set_egress_policy"));
+        assert!(api.live_contexts().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_atomic_bytes_file_if_changed_skips_identical_writes_and_replaces_symlinks_or_diffs() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = short_temp_dir("hvm-wac");
+        let target = root.join("marker.txt");
+
+        write_atomic_bytes_file_if_changed(&target, b"hello\n", 0o600).unwrap();
+        let meta1 = fs::symlink_metadata(&target).unwrap();
+        assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
+
+        // Identical bytes + mode skips temp file creation & rename, preserving inode.
+        write_atomic_bytes_file_if_changed(&target, b"hello\n", 0o600).unwrap();
+        let meta2 = fs::symlink_metadata(&target).unwrap();
+        assert_eq!(meta1.ino(), meta2.ino());
+
+        // Different mode triggers an atomic rewrite.
+        write_atomic_bytes_file_if_changed(&target, b"hello\n", 0o640).unwrap();
+        let meta3 = fs::symlink_metadata(&target).unwrap();
+        assert_eq!(meta3.permissions().mode() & 0o777, 0o640);
+
+        // Different bytes trigger an atomic rewrite.
+        write_atomic_bytes_file_if_changed(&target, b"world\n", 0o640).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"world\n");
+
+        // Symlink target is never trusted as matching and is replaced with a regular file.
+        let decoy = root.join("decoy.txt");
+        fs::write(&decoy, b"world\n").unwrap();
+        fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&decoy, &target).unwrap();
+        write_atomic_bytes_file_if_changed(&target, b"world\n", 0o600).unwrap();
+        let meta4 = fs::symlink_metadata(&target).unwrap();
+        assert!(meta4.file_type().is_file());
+        assert!(!meta4.file_type().is_symlink());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pinned_boot_stages_current_agent_only_for_an_absent_worker() {
+        use crate::initramfs::sha256_hex;
+        use std::os::unix::fs::MetadataExt;
+        let root = short_temp_dir("hvm-pin");
+        let mut req = base_create_req(&root, "upgrade");
+        let old = root.join("old");
+        let agent = root.join("new");
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(&old, b"old agent").unwrap();
+        fs::write(&agent, b"current agent").unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+        req.agent = Some(old.clone());
+        req.rootfs = Some(source);
+        let disk = root.join("storage.raw");
+        fs::write(&disk, b"retained row").unwrap();
+        let inode = disk.metadata().unwrap().ino();
+        req.storage_disk = Some(disk.clone());
+        let spec = create_machine(&req).unwrap();
+        let dir = machine_dir_for(&root, "upgrade").unwrap();
+        let record = dir.join("machine.json");
+        let before = fs::read(&record).unwrap();
+        let init = prepare_machine_rootfs(&dir, &spec, Some("tok-abc"))
+            .unwrap()
+            .join("init");
+        assert_eq!(fs::read(&init).unwrap(), b"old agent");
+        let boot = BootAgent {
+            path: agent.clone(),
+            sha256: sha256_hex(b"current agent"),
+            machine_sha256: sha256_hex(&before),
+        };
+        let options = MachineStartOptions {
+            root: root.clone(),
+            name: req.name.clone(),
+            libkrun_path: root.join("unused"),
+            data_dir: None,
+            timeout: Duration::from_secs(1),
+            boot_agent: Some(boot.clone()),
+        };
+        // Even without state.json a current vm.lock owner prevents replacement.
+        let lease = DirectoryLock::try_acquire(&dir, "vm.lock").unwrap();
+        assert!(start_machine(&options).is_err());
+        assert_eq!(fs::read(&init).unwrap(), b"old agent");
+        drop(lease);
+        fs::write(&record, [before.as_slice(), b" "].concat()).unwrap();
+        assert!(
+            start_machine(&options)
+                .unwrap_err()
+                .to_string()
+                .contains("record changed")
+        );
+        fs::write(&record, &before).unwrap();
+        fs::write(&agent, b"changed").unwrap();
+        assert!(
+            start_machine(&options)
+                .unwrap_err()
+                .to_string()
+                .contains("digest mismatch")
+        );
+        assert_eq!(fs::read(&init).unwrap(), b"old agent");
+        fs::write(&agent, b"current agent").unwrap();
+        // Exercise the real staging boundary twice, without spawning a VM.
+        for _ in 0..2 {
+            let saved = load_start_spec(&dir, Some(&boot)).unwrap();
+            assert_eq!(saved, spec);
+            let (_, retired) = prepare_machine_rootfs_with_deferred_cleanup(
+                &dir,
+                &saved,
+                Some("tok-abc"),
+                Some(&boot),
+            )
+            .unwrap();
+            assert!(retired.is_some());
+            assert_eq!(fs::read(&init).unwrap(), b"current agent");
+            // A stopped rollback to next.38 reloads the durable spec and
+            // stages its agent without any knowledge of the boot override.
+            let rollback = load_machine_spec(&dir).unwrap();
+            prepare_machine_rootfs(&dir, &rollback, Some("tok-abc")).unwrap();
+            assert_eq!(fs::read(&init).unwrap(), b"old agent");
+            assert_eq!(fs::read(&record).unwrap(), before);
+            assert_eq!(disk.metadata().unwrap().ino(), inode);
+            assert_eq!(fs::read(&disk).unwrap(), b"retained row");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepare_machine_rootfs_with_deferred_cleanup_returns_retired_dir_and_preserves_symlinks() {
+        let root = short_temp_dir("hvm-rfd");
+        let src_rootfs = root.join("src-rootfs");
+        fs::create_dir_all(src_rootfs.join("etc")).unwrap();
+        fs::write(src_rootfs.join("etc/marker"), b"clean\n").unwrap();
+        std::os::unix::fs::symlink("/sbin/init", src_rootfs.join("init")).unwrap();
+        std::os::unix::fs::symlink("marker", src_rootfs.join("etc/marker-link")).unwrap();
+
+        let fake_agent = root.join("hack-vm-agent");
+        fs::write(&fake_agent, b"\x7fELFfake-agent").unwrap();
+
+        let machine_dir = root.join("machine");
+        fs::create_dir_all(&machine_dir).unwrap();
+        let mut req = base_create_req(&root, "rfd1");
+        req.rootfs = Some(src_rootfs.clone());
+        req.agent = Some(fake_agent);
+        let spec = create_machine(&req).unwrap();
+
+        // First boot has no prior staged rootfs to retire.
+        let (staged1, retired1) =
+            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"), None)
+                .unwrap();
+        assert_eq!(staged1, machine_dir.join("rootfs"));
+        assert!(retired1.is_none());
+        assert!(
+            fs::symlink_metadata(staged1.join("etc/marker-link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::write(staged1.join("etc/boot1-dirty"), b"dirty").unwrap();
+
+        // Second boot swaps in a clean clone and returns the retired path for parallel cleanup.
+        let (staged2, retired2) =
+            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"), None)
+                .unwrap();
+        let retired_dir = retired2.expect("second boot returns retired rootfs directory");
+        assert_eq!(staged2, machine_dir.join("rootfs"));
+        assert!(!staged2.join("etc/boot1-dirty").exists());
+        assert!(retired_dir.join("etc/boot1-dirty").is_file());
+        assert!(
+            fs::symlink_metadata(staged2.join("etc/marker-link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let unrelated = machine_dir.join(".rootfs.old.1.backup");
+        fs::create_dir(&unrelated).unwrap();
+        let link = machine_dir.join(".rootfs.old.123.456");
+        std::os::unix::fs::symlink(&src_rootfs, &link).unwrap();
+        let (_, next_retired) =
+            prepare_machine_rootfs_with_deferred_cleanup(&machine_dir, &spec, Some("tok-1"), None)
+                .unwrap();
+        assert!(!retired_dir.exists());
+        assert!(next_retired.unwrap().is_dir());
+        assert!(unrelated.is_dir());
+        assert!(link.is_symlink());
+        assert!(src_rootfs.join("etc/marker").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idle_reclaim_monitor_refuses_provider_machines_during_start_and_afterward() {
+        let root = short_temp_dir("hvm-idle");
+        let mut spec = create_machine(&base_create_req(&root, "idle")).unwrap();
+        let socket = root.join("agent.sock");
+        let policy = IdleReclaimPolicy::from_values(Some("1"), Some("2"), Some("1"));
+        let start = acquire_machine_lifecycle_lock(&root, "idle").unwrap();
+        assert!(spawn_idle_reclaim_monitor(&spec, socket.clone(), policy).is_none());
+        drop(start);
+        assert!(spawn_idle_reclaim_monitor(&spec, socket.clone(), policy).is_none());
+        spec.labels.remove(OWNER_TOKEN_LABEL);
+        assert!(spawn_idle_reclaim_monitor(&spec, socket.clone(), None).is_none());
+        assert!(spawn_idle_reclaim_monitor(&spec, socket, policy).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn idle_reclaim_policy_parses_balloon_and_idle_env_controls() {
+        assert_eq!(IdleReclaimPolicy::from_values(None, None, None), None);
+        assert_eq!(
+            IdleReclaimPolicy::from_values(Some("0"), Some("2"), None),
+            None
+        );
+        assert_eq!(
+            IdleReclaimPolicy::from_values(Some("false"), Some("2"), Some("10")),
+            None
+        );
+        assert_eq!(
+            IdleReclaimPolicy::from_values(Some("1"), Some("0"), None),
+            None
+        );
+        assert_eq!(
+            IdleReclaimPolicy::from_values(Some("1"), Some("2"), Some("0")),
+            None
+        );
+
+        let default_two_min =
+            IdleReclaimPolicy::from_values(Some("1"), Some("2"), None).expect("enabled");
+        assert_eq!(default_two_min.quiet_duration, Duration::from_secs(120));
+        assert_eq!(default_two_min.poll_interval, Duration::from_secs(10));
+
+        let custom_secs =
+            IdleReclaimPolicy::from_values(Some("1"), Some("2"), Some("5")).expect("override");
+        assert_eq!(custom_secs.quiet_duration, Duration::from_secs(5));
+        assert_eq!(custom_secs.poll_interval, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn idle_reclaim_tracker_debounces_resets_on_activity_and_rearms_after_trim() {
+        let mut tracker = IdleReclaimTracker::new(Duration::from_secs(30));
+
+        // 2 quiet windows (2% CPU) accumulate 20 s — not due yet.
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(200)));
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(200)));
+
+        // Active burst (20% CPU) resets the quiet timer so active workloads keep page cache.
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_secs(2)));
+
+        // 3 consecutive quiet windows reach 30 s and fire once.
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+        assert!(tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+        tracker.mark_trimmed();
+
+        // While staying quiet, never fires again.
+        for _ in 0..5 {
+            assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(50)));
+        }
+
+        // Renewed workload (>= 10% CPU) re-arms, then 3 quiet windows fire again.
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(1500)));
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+        assert!(!tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+        assert!(tracker.observe_window(Duration::from_secs(10), Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn try_reclaim_idle_guest_memory_skips_low_cache_and_reclaims_high_cache_over_agent_socket() {
+        let root = short_temp_dir("hvm-irc");
+        let proc_root = root.join("proc");
+        fs::create_dir_all(proc_root.join("sys/vm")).unwrap();
+        let drop_caches = proc_root.join("sys/vm/drop_caches");
+        let compact_memory = proc_root.join("sys/vm/compact_memory");
+        fs::write(&drop_caches, "").unwrap();
+        fs::write(&compact_memory, "").unwrap();
+
+        // Start with low cache (16 MiB cached + 4 MiB reclaimable < 64 MiB threshold).
+        fs::write(
+            proc_root.join("meminfo"),
+            "MemTotal:       4194304 kB\nMemFree:        3500000 kB\nMemAvailable:   3600000 kB\nBuffers:          1024 kB\nCached:          16384 kB\nSReclaimable:     4096 kB\n",
+        )
+        .unwrap();
+
+        let sock_path = root.join("agent.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let sys_proc = proc_root.clone();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(Agent::new(
+                "00000000-0000-4000-8000-000000000201".to_owned(),
+                "00000000-0000-4000-8000-000000000202".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem {
+                    proc_root: sys_proc,
+                }),
+            ));
+            let _ = serve_listener(listener, agent);
+        });
+
+        let first = try_reclaim_idle_guest_memory(&sock_path, Duration::from_secs(2))
+            .expect("low-cache check succeeds");
+        assert!(!first, "should skip reclaim when cache is below 64 MiB");
+        assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "");
+        assert_eq!(fs::read_to_string(&compact_memory).unwrap(), "");
+
+        // Raise guest cache to 1.2 GiB with non-zero PSI pressure -> must skip to preserve headroom.
+        fs::create_dir_all(proc_root.join("pressure")).unwrap();
+        fs::write(
+            proc_root.join("meminfo"),
+            "MemTotal:       4194304 kB\nMemFree:         500000 kB\nMemAvailable:   2000000 kB\nBuffers:          8192 kB\nCached:        1200000 kB\nSReclaimable:   100000 kB\n",
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("pressure/memory"),
+            "some avg10=1.25 avg60=0.00 avg300=0.00 total=10\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        let under_pressure = try_reclaim_idle_guest_memory(&sock_path, Duration::from_secs(2))
+            .expect("psi-gated check succeeds");
+        assert!(
+            !under_pressure,
+            "should skip reclaim when guest memory PSI is non-zero"
+        );
+        assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "");
+        assert_eq!(fs::read_to_string(&compact_memory).unwrap(), "");
+
+        // Clear guest memory PSI -> should run MemoryReclaim (drop_caches=3 + compact=1).
+        fs::write(
+            proc_root.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=10\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+
+        let second = try_reclaim_idle_guest_memory(&sock_path, Duration::from_secs(2))
+            .expect("high-cache reclaim succeeds");
+        assert!(
+            second,
+            "should execute reclaim when cache >= 64 MiB and PSI is zero"
+        );
+        assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "3\n");
+        assert_eq!(fs::read_to_string(&compact_memory).unwrap(), "1\n");
+
+        let stop_stream = UnixStream::connect(&sock_path).unwrap();
+        let mut stop_session = Session::ready(&stop_stream, Duration::from_secs(2)).unwrap();
+        let _ = stop_session.shutdown(false);
+        drop(stop_stream);
+        server.join().unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 }

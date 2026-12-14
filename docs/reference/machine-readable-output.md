@@ -128,6 +128,7 @@ success behavior stays covered by command-specific suites.
 | `hack data cleanup --json` | Envelope; versioned `data.schema`: `hack.data-cleanup.v1` |
 | `hack data export --json` | Envelope; versioned `data.schema`: `hack.data-export.v1` |
 | `hack data import --json` | Envelope; versioned `data.schema`: `hack.data-import.v1` |
+| `hack desktop --json` | Envelope; versioned `data.schema`: `hack.desktop.v1` |
 | `hack dispatch logs --json` | Legacy bare object (no `data` envelope) |
 | `hack dispatch run --json` | Legacy bare object (no `data` envelope) |
 | `hack dispatch status --json` | Legacy bare object (no `data` envelope) |
@@ -137,6 +138,7 @@ success behavior stays covered by command-specific suites.
 | `hack env backend status --json` | Legacy bare object (no `data` envelope) |
 | `hack env backend use --json` | Legacy bare object (no `data` envelope) |
 | `hack env explain --json` | Legacy bare object (no `data` envelope) |
+| `hack env fix-perms --json` | Legacy bare object (no `data` envelope) |
 | `hack env hydrate --json` | Legacy bare object (no `data` envelope) |
 | `hack env list --json` | Legacy bare object (no `data` envelope) |
 | `hack env migrate --json` | Envelope (`ok`, `data` / `error`); legacy payload has no required schema |

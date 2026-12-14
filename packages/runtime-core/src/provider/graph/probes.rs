@@ -527,6 +527,25 @@ pub(super) fn observe_finding_parallel(
     })
 }
 
+/// Complete a probed observation (including optional [`ProbeFinding`] diagnostic)
+/// from prefetched read-only `exec` and `probe_status` responses. Container state,
+/// restart policy, and `exec` identity/liveness are checked strictly before
+/// inspecting `sample_result`.
+pub(super) fn observe_prefetched_finding(
+    receipt: &Receipt,
+    name: &str,
+    value: &Value,
+    exec_result: Result<Option<Value>, CandidateError>,
+    sample_result: Result<Option<String>, CandidateError>,
+) -> Result<(Observation, Option<ProbeFinding>), CandidateError> {
+    let p = match observe_container_state(receipt, name, value)? {
+        ProbeCheck::Done(observed) => return Ok((observed, None)),
+        ProbeCheck::Probed(probe) => probe,
+    };
+    let exec = exec_result?;
+    finalize_probe_observation(p, exec, || sample_result)
+}
+
 /// Complete a probed observation from prefetched read-only `exec` and
 /// `probe_status` responses. Container state, restart policy, and `exec`
 /// identity/liveness are checked strictly before inspecting `sample_result`.
@@ -537,12 +556,8 @@ pub(super) fn observe_prefetched(
     exec_result: Result<Option<Value>, CandidateError>,
     sample_result: Result<Option<String>, CandidateError>,
 ) -> Result<Observation, CandidateError> {
-    let p = match observe_container_state(receipt, name, value)? {
-        ProbeCheck::Done(observed) => return Ok(observed),
-        ProbeCheck::Probed(probe) => probe,
-    };
-    let exec = exec_result?;
-    finalize_probe_observation(p, exec, || sample_result).map(|(observed, _)| observed)
+    observe_prefetched_finding(receipt, name, value, exec_result, sample_result)
+        .map(|(observed, _)| observed)
 }
 
 fn finding(
@@ -1279,6 +1294,9 @@ impl Session<'_, '_> {
             self.configs.get_mut(name).unwrap(),
             &self.receipt.probes[name],
         );
+        if !self.restarting && self.receipt.probes[name].phase == "allocated" {
+            return Ok(());
+        }
         let mut prefetched_exec = None;
         if self.restarting {
             let resource = &self.receipt.resources[&format!("container:{name}")];
@@ -2263,7 +2281,7 @@ mod parallel_probe_tests {
         );
         assert_eq!(finding.unwrap().reason, ProbeReason::ExecExited);
 
-        let prefetched_exited = observe_prefetched(
+        let (prefetched_exited, prefetched_finding) = observe_prefetched_finding(
             &receipt,
             "api",
             &running,
@@ -2277,11 +2295,12 @@ mod parallel_probe_tests {
                 health: Health::Unhealthy
             }
         );
+        assert_eq!(prefetched_finding.unwrap().reason, ProbeReason::ExecExited);
 
         // Non-running container ignores prefetched exec/sample errors.
         let exited_container =
             json!({"State": {"Status": "exited", "Running": false, "ExitCode": 0}});
-        let obs = observe_prefetched(
+        let (obs, finding) = observe_prefetched_finding(
             &receipt,
             "api",
             &exited_container,
@@ -2290,6 +2309,7 @@ mod parallel_probe_tests {
         )
         .unwrap();
         assert_eq!(obs, Observation::Exited { code: 0 });
+        assert!(finding.is_none());
 
         // Unadmitted restarting container fails with graph_state before reading probe results.
         let restarting =

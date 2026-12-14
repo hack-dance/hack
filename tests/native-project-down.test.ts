@@ -4052,3 +4052,140 @@ test("down skips redundant pre-cleanup inspect when no before hook runs, and re-
     );
   }
 });
+
+test("down skips redundant post-cleanup inspect when graph cleanup returns a verified stopped-data-retained receipt", async () => {
+  const verifiedReceipt = {
+    ...run,
+    plan_id: run.planId,
+    phase: "stopped-data-retained",
+    resources: {
+      "container:web": {
+        kind: "container",
+        key: "web",
+        id,
+        phase: "absent",
+      },
+    },
+  };
+  for (const cleanupPayload of [
+    verifiedReceipt,
+    {
+      ok: true,
+      run: run.run,
+      phase: "stopped-data-retained",
+      receipt: verifiedReceipt,
+    },
+  ]) {
+    const opts = await fixture();
+    const calls: string[] = [];
+    const result = await nativeProjectDown({
+      ...opts,
+      invoke: async (request) => {
+        calls.push(request.args[1]!);
+        if (request.args[1] === "cleanup") {
+          return cleanupPayload;
+        }
+        return snapshot(false);
+      },
+    });
+    expect(result.status).toBe("stopped");
+    expect(calls).toEqual(["inspect", "cleanup"]);
+  }
+});
+
+test("down falls back to post-cleanup inspect when cleanup receipt is incomplete, has non-absent container, or recover is true", async () => {
+  const incompletePayloads: readonly unknown[] = [
+    {
+      ...run,
+      plan_id: run.planId,
+      phase: "stopped-data-retained",
+      resources: {
+        "container:web": {
+          kind: "container",
+          key: "web",
+          id,
+          phase: "started",
+        },
+      },
+    },
+    {
+      ok: true,
+      run: run.run,
+      phase: "stopped-data-retained",
+      receipt: {
+        ...run,
+        plan_id: "0".repeat(64),
+        phase: "stopped-data-retained",
+        resources: {
+          "container:web": {
+            kind: "container",
+            key: "web",
+            id,
+            phase: "absent",
+          },
+        },
+      },
+    },
+  ];
+  for (const cleanupPayload of incompletePayloads) {
+    const opts = await fixture();
+    const calls: string[] = [];
+    let cleaned = false;
+    const result = await nativeProjectDown({
+      ...opts,
+      invoke: async (request) => {
+        calls.push(request.args[1]!);
+        if (request.args[1] === "cleanup") {
+          cleaned = true;
+          return cleanupPayload;
+        }
+        return snapshot(cleaned);
+      },
+    });
+    expect(result.status).toBe("stopped");
+    expect(calls).toEqual(["inspect", "cleanup", "inspect"]);
+  }
+
+  const recoverOpts = await fixture();
+  const recoverCalls: string[] = [];
+  let recoverCleaned = false;
+  const recoverResult = await nativeProjectDown({
+    ...recoverOpts,
+    recover: true,
+    invoke: async (request) => {
+      recoverCalls.push(request.args[1]!);
+      if (request.args[1] === "foreground-owner") {
+        return ownerSelection("running");
+      }
+      if (request.args[1] === "cleanup") {
+        recoverCleaned = true;
+        return {
+          ok: true,
+          run: run.run,
+          phase: "stopped-data-retained",
+          receipt: {
+            ...run,
+            plan_id: run.planId,
+            phase: "stopped-data-retained",
+            resources: {
+              "container:web": {
+                kind: "container",
+                key: "web",
+                id,
+                phase: "absent",
+              },
+            },
+          },
+        };
+      }
+      return snapshot(recoverCleaned);
+    },
+  });
+  expect(recoverResult.status).toBe("stopped");
+  expect(recoverCalls).toEqual([
+    "inspect",
+    "foreground-owner",
+    "cleanup",
+    "inspect",
+  ]);
+});

@@ -13,6 +13,7 @@ import {
   parseNativeAuthoredReview,
 } from "./native-authored-graph-protocol.ts";
 import type { NativeAuthoredStorageTool } from "./native-authored-storage-tool.ts";
+import { nativePostStartReclaimEnvironment } from "./native-memory-reclaim.ts";
 import { nativePublisherExitNotice } from "./native-project-publications.ts";
 import {
   invokeNativeRuntime,
@@ -32,6 +33,8 @@ const MAX_INPUT = 256 * 1024;
 
 export type NativeExitDiagnostic = {
   readonly exitCode: number;
+  /** The first stop requested of a live child before it reported ready. */
+  readonly startupInterrupt?: "deadline" | "signal";
   readonly nativeCode?: string;
   /** Bounded cause the runtime allows with `nativeCode`, such as a wrapped stopped runtime. */
   readonly nativeCauseCode?: string;
@@ -478,6 +481,7 @@ async function serveGraphProcess(
       environment[key] = value;
     }
   }
+  Object.assign(environment, nativePostStartReclaimEnvironment(opts.command));
   const child = startupTimingSpawn(
     [
       opts.runtime.binary,
@@ -520,9 +524,14 @@ async function serveGraphProcess(
   let canceled = false;
   let timedOut = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
-  const terminate = () => {
+  let startupInterrupt: NativeExitDiagnostic["startupInterrupt"];
+  const terminate = (trigger?: NativeExitDiagnostic["startupInterrupt"]) => {
     if (child.exitCode !== null) {
       return;
+    }
+    // A timer that fires during settlement must not relabel a prior stop.
+    if (!ready && killTimer === undefined) {
+      startupInterrupt = trigger;
     }
     child.kill("SIGTERM");
     killTimer ??= setTimeout(() => {
@@ -542,7 +551,7 @@ async function serveGraphProcess(
   const force = () => {
     canceled = true;
     owner.abort();
-    terminate();
+    terminate("signal");
   };
   const abort = () => {
     if (!(ready && (opts.beforeStop || opts.liveStopOwner?.requested()))) {
@@ -579,7 +588,7 @@ async function serveGraphProcess(
   const startupTimer = setTimeout(() => {
     timedOut = true;
     owner.abort();
-    terminate();
+    terminate("deadline");
   }, opts.startupTimeoutMs);
   try {
     await opts.onGroup?.(child.pid);
@@ -647,7 +656,10 @@ async function serveGraphProcess(
     clearTimeout(drainTimer);
     drain.abort();
     try {
-      opts.onExitDiagnostic?.(exitDiagnostic(exitCode, failure));
+      opts.onExitDiagnostic?.({
+        ...exitDiagnostic(exitCode, failure),
+        ...(startupInterrupt ? { startupInterrupt } : {}),
+      });
     } catch {
       // Observation must never replace the startup result or cleanup authority.
     }

@@ -19,7 +19,7 @@ const REPO_ROOT = join(import.meta.dir, "..");
 const GUIDES = join(REPO_ROOT, "docs/versions/v5/guides");
 const EXAMPLES = join(REPO_ROOT, "examples/cloud");
 /** The prerelease the pages install; change it with the pages and scripts. */
-const PINNED = "5.0.0-next.34";
+const PINNED = "5.0.0-next.38";
 
 async function cloudPages(): Promise<string[]> {
   return (await readdir(GUIDES))

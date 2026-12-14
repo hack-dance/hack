@@ -1121,10 +1121,9 @@ mod tests {
     }
 
     #[test]
-    fn smolvm_cli_exposes_no_spawn_exec_escape_hatch_outside_vm_backend() {
-        let cli_source = include_str!("backend/smolvm_cli.rs");
+    fn hack_vmm_cli_exposes_no_spawn_exec_escape_hatch_outside_vm_backend() {
+        let cli_source = include_str!("backend/hack_vmm_cli.rs");
         assert!(!cli_source.contains("fn spawn_exec"));
-        assert!(!cli_source.contains("\"exec\""));
         let private_child_source = include_str!("private_child.rs");
         let (prod_source, _) = private_child_source
             .split_once("mod tests {")

@@ -109,7 +109,9 @@ pub(super) fn cleanup_with_relay_captured_with_engine(
     if failure.is_some_and(|failure| !startup_failure::capture_for_cleanup(&mut receipt, failure)) {
         startup_failure::unrecorded();
     }
-    cleanup_preflight(engine, &receipt, &root, remove_data)?;
+    crate::timings::measure(crate::timings::Step::GraphCleanupPreflight, None, |_| {
+        cleanup_preflight(engine, &receipt, &root, remove_data)
+    })?;
     if receipt
         .relay_startup
         .as_ref()
@@ -130,34 +132,38 @@ pub(super) fn cleanup_with_relay_captured_with_engine(
             cleanup_enrollment::Phase::Dormant => {}
         }
     }
-    let scope = graph_scope(context(&receipt.owner, engine.guest().boot_id())?, run)?;
-    let environment = environment::cleanup_inventory(candidate, engine, &receipt, &root)?;
-    bridges::cleanup::retire_exited_for_cleanup(candidate, engine, &receipt)?;
-    let bridge_selection = bridges::cleanup::capture(candidate, engine, &receipt)?;
-    let effect = cleanup_effect(
-        &receipt,
-        engine.guest().boot_id(),
-        remove_data,
-        &(&environment, &bridge_selection),
-    )?;
-    if let Some((_, deadline)) = expected_generation {
-        super::check_environment_deadline(deadline)?;
-    }
-    let mut coordinator =
-        Coordinator::begin_graph_enrolled(endpoint, scope, effect, None, |selection| {
-            receipt.relay_cleanup = Some(cleanup_enrollment::RelayCleanup::new(
-                endpoint.runtime_root(),
-                &selection,
-            )?);
-            state::write(&root.join("state.json"), &receipt)?;
+    let (environment, bridge_selection, effect, mut coordinator) =
+        crate::timings::measure(crate::timings::Step::GraphCleanupRelay, None, |_| {
+            let scope = graph_scope(context(&receipt.owner, engine.guest().boot_id())?, run)?;
+            let environment = environment::cleanup_inventory(candidate, engine, &receipt, &root)?;
+            let bridge_selection =
+                bridges::cleanup::capture_for_cleanup(candidate, engine, &receipt)?;
+            let effect = cleanup_effect(
+                &receipt,
+                engine.guest().boot_id(),
+                remove_data,
+                &(&environment, &bridge_selection),
+            )?;
+            if let Some((_, deadline)) = expected_generation {
+                super::check_environment_deadline(deadline)?;
+            }
+            let mut coordinator =
+                Coordinator::begin_graph_enrolled(endpoint, scope, effect, None, |selection| {
+                    receipt.relay_cleanup = Some(cleanup_enrollment::RelayCleanup::new(
+                        endpoint.runtime_root(),
+                        &selection,
+                    )?);
+                    state::write(&root.join("state.json"), &receipt)?;
+                    #[cfg(test)]
+                    fault_pause(&root, run, "relay-before-admission")?;
+                    Ok(())
+                })?;
             #[cfg(test)]
-            fault_pause(&root, run, "relay-before-admission")?;
-            Ok(())
+            fault_pause(&root, run, "relay-before-selection")?;
+            bridges::cleanup::persist(&root, &bridge_selection)?;
+            coordinator.prepare_graph(endpoint, Duration::from_secs(5))?;
+            Ok::<_, CandidateError>((environment, bridge_selection, effect, coordinator))
         })?;
-    #[cfg(test)]
-    fault_pause(&root, run, "relay-before-selection")?;
-    bridges::cleanup::persist(&root, &bridge_selection)?;
-    coordinator.prepare_graph(endpoint, Duration::from_secs(5))?;
     let mut cleaned = coordinator.execute(effect, || {
         if let Some((_, deadline)) = expected_generation {
             super::check_environment_deadline(deadline)?;
@@ -166,17 +172,19 @@ pub(super) fn cleanup_with_relay_captured_with_engine(
     })?;
     #[cfg(test)]
     fault_pause(&root, run, "relay-after-effect")?;
-    coordinator.confirm(effect, || {
-        inspect_cleanup(
-            candidate,
-            engine,
-            &cleaned,
-            remove_data,
-            &environment,
-            &bridge_selection,
-        )
+    crate::timings::measure(crate::timings::Step::GraphCleanupConfirm, None, |_| {
+        coordinator.confirm(effect, || {
+            inspect_cleanup(
+                candidate,
+                engine,
+                &cleaned,
+                remove_data,
+                &environment,
+                &bridge_selection,
+            )
+        })?;
+        finish_confirmation(&mut coordinator, &mut cleaned, &root, None, None)
     })?;
-    finish_confirmation(&mut coordinator, &mut cleaned, &root, None, None)?;
     Ok(cleaned)
 }
 

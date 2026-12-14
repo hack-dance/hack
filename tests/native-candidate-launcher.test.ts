@@ -17,6 +17,7 @@ const PRINTED = [
   "HACK_HOME",
   "HACK_CANDIDATE_ENTRYPOINT",
   "HACK_DAEMON_AUTOSTART_DISABLE",
+  "HACK_CANDIDATE_DEFAULT",
 ] as const;
 const STUB_CLI = `#!/bin/sh\n${PRINTED.map(
   (name) => `printf "%s\\n" "\${${name}-<unset>}"`
@@ -69,16 +70,17 @@ test.each([
   ["unset", undefined],
   ["empty", ""],
   ["native", "native"],
-])("candidate launcher selects native and its adjacent executor when the backend is %s", async (_label, backend) => {
+])("candidate launcher distinguishes the native default from a caller setting (%s)", async (_label, backend) => {
   const result = await launch({ HACK_RUNTIME_BACKEND: backend });
   expect(result.stdout).toBe(
     [
-      "native",
+      backend ? "native" : "<unset>",
       `${root}/hack-native`,
       `${root}/private home`,
       `${root}/caller hack home`,
       "hack-v5",
       "1",
+      backend ? "<unset>" : "native",
       "exec",
       "a b",
       "--",
@@ -126,6 +128,7 @@ test("explicit Compose selection is respected with the caller's Hack home and no
       `${root}/caller hack home`,
       "hack-v5",
       "1",
+      "<unset>",
       "exec",
       "a b",
       "--",
@@ -164,7 +167,10 @@ test.each([
 
 test("native selection refuses a relative private home", async () => {
   for (const home of ["relative"]) {
-    const refused = await launch({ HACK_NATIVE_HOME: home }, ["up"]);
+    const refused = await launch(
+      { HACK_NATIVE_HOME: home, HACK_RUNTIME_BACKEND: "native" },
+      ["up"]
+    );
     expect(refused.exitCode).toBe(64);
     expect(refused.stdout).toBe("");
   }

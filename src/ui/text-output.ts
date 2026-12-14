@@ -178,6 +178,8 @@ export function createTextOutput({
       readonly which?: string;
       readonly needs?: string;
       readonly command?: string;
+      /** Print `needs` even when `command` is omitted (e.g. human-action exit 80). */
+      readonly alwaysPrintNeeds?: boolean;
       /** Optional fourth line, printed only when stdout is a TTY. */
       readonly prompt?: string;
     }): void {
@@ -191,6 +193,8 @@ export function createTextOutput({
       if (input.command !== undefined) {
         line(`  ${input.needs}. run:`);
         line(`  ${input.command}`);
+      } else if (input.alwaysPrintNeeds && input.needs) {
+        line(`  ${singleLine(input.needs)}`);
       }
       if (tty && input.prompt) {
         line(`  ${input.prompt}`, "faint");

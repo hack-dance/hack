@@ -34,6 +34,7 @@ import {
 import { packageNativeStorageTool } from "../scripts/package-native-storage-tool.ts";
 import {
   createPrereleasePlan,
+  PAYLOAD_MODES,
   PRERELEASE_LINUX_PLATFORMS,
   PRERELEASE_PAYLOAD,
   PRERELEASE_PLATFORM,
@@ -42,6 +43,7 @@ import {
   prereleaseMetadata,
   releaseAssets,
   renderChecksums,
+  VMM_PAYLOAD,
   verifyReleaseAssets as verifyReleaseAssetsActual,
 } from "../scripts/prerelease-plan.ts";
 import {
@@ -149,6 +151,8 @@ async function composeBundle(
   return bundle;
 }
 
+const NATIVE_FIXTURE_PAYLOAD = [...PRERELEASE_PAYLOAD, ...VMM_PAYLOAD] as const;
+
 async function nativeBundle(root: string, sourceRevision = revision) {
   const bundle = join(root, "native-bundle");
   mkdirSync(bundle, { mode: 0o700 });
@@ -180,9 +184,14 @@ async function nativeBundle(root: string, sourceRevision = revision) {
     directory: bundle,
     sourceRevision,
   });
+  for (const name of VMM_PAYLOAD) {
+    const mode = PAYLOAD_MODES[name] ?? 0o600;
+    writeFileSync(join(bundle, name), `fixture ${name}\n`, { mode });
+    chmodSync(join(bundle, name), mode);
+  }
   writeFileSync(
     join(bundle, "SHA256SUMS"),
-    await renderChecksums({ root: bundle, names: PRERELEASE_PAYLOAD })
+    await renderChecksums({ root: bundle, names: NATIVE_FIXTURE_PAYLOAD })
   );
   return bundle;
 }
@@ -577,7 +586,7 @@ fixtureTest(
     );
     writeFileSync(
       join(bundle, "SHA256SUMS"),
-      await renderChecksums({ root: bundle, names: PRERELEASE_PAYLOAD })
+      await renderChecksums({ root: bundle, names: NATIVE_FIXTURE_PAYLOAD })
     );
     await expect(
       packagePrerelease({
@@ -616,7 +625,10 @@ fixtureTest(
         );
         writeFileSync(
           join(bundle, "SHA256SUMS"),
-          await renderChecksums({ root: bundle, names: PRERELEASE_PAYLOAD })
+          await renderChecksums({
+            root: bundle,
+            names: NATIVE_FIXTURE_PAYLOAD,
+          })
         );
       }
       const child = Bun.spawn(
@@ -627,7 +639,7 @@ fixtureTest(
           archive,
           "-C",
           bundle,
-          ...PRERELEASE_PAYLOAD,
+          ...NATIVE_FIXTURE_PAYLOAD,
           "SHA256SUMS",
         ],
         {

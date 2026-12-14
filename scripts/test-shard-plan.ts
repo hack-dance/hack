@@ -557,6 +557,8 @@ export const DOCTOR_OUTPUT_TESTS: Readonly<Record<string, string>> = {
   "tests/doctor-fix-noninteractive.test.ts":
     "doctor --fix plan and refusals with the repairs mocked",
   "tests/doctor-generated-files.test.ts": "tracked generated-file findings",
+  "tests/doctor-hack-binaries.test.ts":
+    "older hack binaries on PATH and MCP config drift, with the platform passed in",
   "tests/doctor-host-trust.test.ts":
     "host TLS trust check against passed-in file and command results",
   "tests/doctor-machine.test.ts": "machine mode refusals and audit rows",
@@ -824,24 +826,38 @@ export type ShardPlan = {
   readonly durations: Readonly<Record<string, number>>;
 };
 
+export function nativeAuthoredTest(file: string): boolean {
+  return file.startsWith("tests/native-authored-");
+}
+
 function selectedScope(opts: {
   readonly scope: readonly string[];
   readonly tracked: readonly string[];
   readonly selected: readonly string[] | undefined;
+  readonly authoredMacos?: "only" | "include";
 }): readonly string[] {
-  if (!opts.selected) {
-    return opts.scope;
-  }
   const selected = new Set(opts.selected);
   if (
-    selected.size !== opts.selected.length ||
-    opts.selected.some((file) => !opts.tracked.includes(file))
+    opts.selected &&
+    (selected.size !== opts.selected.length ||
+      opts.selected.some((file) => !opts.tracked.includes(file)))
   ) {
     throw new ClosedCliError(
       "test shard: selection contains duplicate or undiscovered files."
     );
   }
-  return opts.scope.filter((file) => selected.has(file));
+  // Even a dedicated Mac shard must reject invalid selections from CI.
+  if (opts.authoredMacos === "only") {
+    return opts.scope.filter(nativeAuthoredTest);
+  }
+  if (!opts.selected) {
+    return opts.scope;
+  }
+  return opts.scope.filter(
+    (file) =>
+      selected.has(file) ||
+      (opts.authoredMacos === "include" && nativeAuthoredTest(file))
+  );
 }
 
 /**
@@ -866,6 +882,8 @@ export async function buildVerifiedPlan(opts: {
   readonly focus?: readonly TestFocus[];
   /** Validated PR subset. Full discovery/coverage still runs before filtering. */
   readonly selectedFiles?: readonly string[];
+  /** Keep this Mac family even when the import graph misses a subprocess. */
+  readonly authoredMacos?: "only" | "include";
 }): Promise<ShardPlan> {
   const suites = opts.suites ?? TEST_SUITES;
   if (!opts.suites) {
@@ -936,7 +954,12 @@ export async function buildVerifiedPlan(opts: {
     }
     scope = focused;
   }
-  scope = selectedScope({ scope, tracked, selected: opts.selectedFiles });
+  scope = selectedScope({
+    scope,
+    tracked,
+    selected: opts.selectedFiles,
+    authoredMacos: opts.pool === "macos" ? opts.authoredMacos : undefined,
+  });
   const shards = (opts.partition ?? partitionTestFiles)({
     files: scope,
     count: opts.count,

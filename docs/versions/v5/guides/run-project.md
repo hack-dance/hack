@@ -68,9 +68,9 @@ writes the same stream for `hack logs --json`, with its service argument,
 
 Use `hack activity --json --project <name> --limit 50` to read recent lifecycle
 actions, newest first. The private log records registered project, branch and
-service names, origin, outcome and duration. It excludes environment values,
-command lines and paths. Logging failures do not change the lifecycle command's
-exit code.
+service names, origin, backend, outcome, error code, failure phase and duration.
+It excludes environment values, command lines and paths. Logging failures do not
+change the lifecycle command's exit code.
 
 ```sh
 hack down
@@ -100,7 +100,8 @@ the restored files. It never overwrites a
 volume that holds data. Use `--from-project <name>` to restore a backup taken
 from another Compose project, such as a branch instance. If a refusal reports a
 helper container it could not track or confirm removed, run the `hack data cleanup --nonce …`
-command it prints: it reads the run's cleanup record under
+command it prints. This also applies to helpers checking whether a bind mount
+can reach the data. Cleanup reads the run's record under
 `~/.hack/data-cleanup/` and removes the container only on the same engine the
 export or import used. These commands work on Compose only; see
 [Data backup](https://github.com/hack-dance/hack/blob/next/docs/reference/data-backup.md).

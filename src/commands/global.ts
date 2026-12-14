@@ -128,6 +128,7 @@ import {
 import { describeProxyNetworkIssue } from "../lib/global-proxy-network.ts";
 import * as routeChecks from "../lib/global-route-checks.ts";
 import {
+  classifyHttps,
   classifyNslookup,
   lookHttps,
   type RouteProbeResult,
@@ -163,6 +164,10 @@ import {
 import { inspectMacCaEligibility } from "../lib/mac-ca-trust.ts";
 import { MACHINE_SCHEMAS, machineSuccess } from "../lib/machine-output.ts";
 import { childStdoutTarget } from "../lib/machine-stdout.ts";
+import {
+  type GlobalManagedAsset,
+  writeGlobalManagedAssets,
+} from "../lib/managed-global-assets.ts";
 import {
   isHackRenderedLoggingCompose,
   proxyStartBindFailure,
@@ -1204,7 +1209,7 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
     logging: logging.enabled,
   });
   logger.success({ message: "Global files ready in ~/.hack/" });
-  const up = await runGlobalUp();
+  const up = await runGlobalUp({ deferHostDns: true });
   if (up.error) {
     logger.error({ message: `${up.error.code}: ${up.error.message}` });
   }
@@ -1216,10 +1221,30 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
     });
     return up.exit;
   }
-  const hostBootstrapOk = await completeGlobalInstallHostBootstrap({
+  const hostBootstrap = await completeGlobalInstallHostBootstrap({
     useStaticIps,
     installBrewDeps,
   });
+  if (!hostBootstrap.dnsConfigured) {
+    logger.info({
+      message:
+        "Host DNS was not configured in this run; verifying proxy routes without host-DNS lookup.",
+    });
+  }
+  const { error: routesError } = await globalRoutesNotReady({
+    paths,
+    login: false,
+    hostDnsConfigured: hostBootstrap.dnsConfigured,
+  });
+  if (routesError) {
+    logger.error({
+      message: `${routesError.code}: ${routesError.message}`,
+    });
+    logger.error({
+      message: `Global install did not finish: the global proxy's DNS or HTTPS route check failed. Fix the problem above, then rerun: ${currentLauncherCommand(["global", "install"])}`,
+    });
+  }
+  const routesOk = routesError === null;
   if (up.failedStage === "logging") {
     // Routing works, so DNS and trust were set up; the logs URL would not.
     logger.error({
@@ -1227,15 +1252,18 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
     });
     return up.exit;
   }
+  if (!routesOk) {
+    return 1;
+  }
   note(
     globalInstallNextSteps({ loggingEnabled: logging.enabled }),
     "Global install"
   );
 
-  if (hostBootstrapOk) {
+  if (hostBootstrap.ok) {
     await recordGlobalInstallVersion(paths.root);
   }
-  return hostBootstrapOk ? 0 : 1;
+  return hostBootstrap.ok ? 0 : 1;
 }
 
 async function ensureOptionalInstallDependencies(opts: {
@@ -1569,34 +1597,85 @@ async function writeGlobalInstallAssets(opts: {
       defaultDomain,
     }),
   });
-  await writeWithPromptIfDifferent(
-    opts.paths.coreDnsConfig,
-    templates.coreDnsConfig
-  );
+  const managedAssets: GlobalManagedAsset[] = [
+    {
+      path: opts.paths.coreDnsConfig,
+      content: templates.coreDnsConfig,
+      kind: "corefile",
+    },
+  ];
   if (opts.logging) {
-    await writeGlobalLoggingAssets({
-      paths: opts.paths,
-      templates,
-      startInterval: opts.startInterval,
+    await writeLoggingCompose({
+      path: opts.paths.loggingCompose,
+      content: renderGlobalLoggingCompose({
+        startInterval: opts.startInterval,
+      }),
     });
+    managedAssets.push(
+      ...buildGlobalLoggingManagedAssets({
+        paths: opts.paths,
+        templates,
+      })
+    );
   }
-  await writeWithPromptIfDifferent(
-    opts.paths.configSchema,
-    renderProjectConfigSchemaJson()
+  managedAssets.push(
+    {
+      path: opts.paths.configSchema,
+      content: renderProjectConfigSchemaJson(),
+      kind: "config-schema",
+    },
+    {
+      path: opts.paths.envSchema,
+      content: renderProjectEnvSchemaJson(),
+      kind: "env-schema",
+    },
+    {
+      path: opts.paths.managedEnvSchema,
+      content: renderProjectManagedEnvSchemaJson(),
+      kind: "managed-env-schema",
+    },
+    {
+      path: opts.paths.branchesSchema,
+      content: renderProjectBranchesSchemaJson(),
+      kind: "branches-schema",
+    }
   );
-  await writeWithPromptIfDifferent(
-    opts.paths.envSchema,
-    renderProjectEnvSchemaJson()
-  );
-  await writeWithPromptIfDifferent(
-    opts.paths.managedEnvSchema,
-    renderProjectManagedEnvSchemaJson()
-  );
-  await writeWithPromptIfDifferent(
-    opts.paths.branchesSchema,
-    renderProjectBranchesSchemaJson()
-  );
+  await writeGlobalManagedAssets({ assets: managedAssets });
   return templates;
+}
+
+function buildGlobalLoggingManagedAssets(opts: {
+  readonly paths: ReturnType<typeof getGlobalPaths>;
+  readonly templates: ContainerConfigTemplates;
+}): readonly GlobalManagedAsset[] {
+  const { paths, templates } = opts;
+  return [
+    {
+      path: paths.alloyConfig,
+      content: renderGlobalAlloyConfig(),
+      kind: "alloy",
+    },
+    {
+      path: paths.lokiConfig,
+      content: templates.lokiConfig,
+      kind: "loki",
+    },
+    {
+      path: paths.grafanaDatasource,
+      content: templates.grafanaDatasource,
+      kind: "grafana-datasource",
+    },
+    {
+      path: paths.grafanaDashboardsProvisioning,
+      content: templates.grafanaDashboardsProvisioning,
+      kind: "grafana-dashboards-provisioning",
+    },
+    {
+      path: paths.grafanaDashboard,
+      content: templates.grafanaDashboard,
+      kind: "grafana-dashboard",
+    },
+  ];
 }
 
 /**
@@ -1607,7 +1686,8 @@ async function writeGlobalInstallAssets(opts: {
  * confirmation that defaults to no, with a backup first: that file decides
  * whether the unauthenticated Loki and Grafana are routed through the proxy,
  * so a hardened copy is never undone, and started, unasked. The configs
- * beside it (Loki, Alloy, Grafana) also ask before an overwrite.
+ * beside it (Loki, Alloy, Grafana) batch older Hack renderings into one
+ * prompt with `.bak-<UTC>` backups and prompt individually for hand edits.
  */
 async function writeGlobalLoggingAssets(opts: {
   readonly paths: ReturnType<typeof getGlobalPaths>;
@@ -1619,40 +1699,26 @@ async function writeGlobalLoggingAssets(opts: {
     path: paths.loggingCompose,
     content: renderGlobalLoggingCompose({ startInterval: opts.startInterval }),
   });
-  await writeWithPromptIfDifferent(
-    paths.alloyConfig,
-    renderGlobalAlloyConfig()
-  );
-  await writeWithPromptIfDifferent(paths.lokiConfig, templates.lokiConfig);
-  await writeWithPromptIfDifferent(
-    paths.grafanaDatasource,
-    templates.grafanaDatasource
-  );
-  await writeWithPromptIfDifferent(
-    paths.grafanaDashboardsProvisioning,
-    templates.grafanaDashboardsProvisioning
-  );
-  await writeWithPromptIfDifferent(
-    paths.grafanaDashboard,
-    templates.grafanaDashboard
-  );
+  await writeGlobalManagedAssets({
+    assets: buildGlobalLoggingManagedAssets({ paths, templates }),
+  });
 }
 
 /** Returns `false` only when a confirmed host step failed (exit non-zero). */
 async function completeGlobalInstallHostBootstrap(opts: {
   readonly installBrewDeps: boolean;
   readonly useStaticIps: boolean;
-}): Promise<boolean> {
+}): Promise<{ readonly ok: boolean; readonly dnsConfigured: boolean }> {
   if (isMac()) {
-    await bootstrapMacGlobalInstall(opts.installBrewDeps);
-    return true;
+    const mac = await bootstrapMacGlobalInstall(opts.installBrewDeps);
+    return { ok: true, dnsConfigured: mac.dnsConfigured };
   }
   if (isLinux()) {
     const dns = await bootstrapLinuxGlobalDns({
       useStaticIps: opts.useStaticIps,
     });
     logger.info({ message: `Linux DNS result: ${dns}` });
-    return dns !== "failed";
+    return { ok: dns !== "failed", dnsConfigured: dns === "configured" };
   }
 
   logger.warn({
@@ -1665,14 +1731,17 @@ async function completeGlobalInstallHostBootstrap(opts: {
     ].join("\n"),
     "DNS setup"
   );
-  return true;
+  return { ok: true, dnsConfigured: false };
 }
 
 async function bootstrapMacGlobalInstall(
   installBrewDeps: boolean
-): Promise<void> {
+): Promise<{ readonly dnsConfigured: boolean }> {
   const hostDnsTarget = await resolvePreferredMacHostDnsTarget();
-  await ensureMacHackDns({ targetIp: hostDnsTarget, installBrewDeps });
+  const dnsResult = await ensureMacHackDns({
+    targetIp: hostDnsTarget,
+    installBrewDeps,
+  });
   const certPath = await exportCaddyLocalCaCert();
   if (certPath) {
     const trustReady = await ensureMacTrustCaddyLocalCa({ certPath });
@@ -1688,6 +1757,7 @@ async function bootstrapMacGlobalInstall(
     }
   }
   await maybeOfferMacRecoverySetup();
+  return { dnsConfigured: dnsResult === "configured" };
 }
 
 /**
@@ -2269,29 +2339,6 @@ async function writeGlobalManagedCompose(opts: {
   }
 }
 
-async function writeWithPromptIfDifferent(
-  absolutePath: string,
-  content: string
-): Promise<void> {
-  const existing = await readTextFile(absolutePath);
-  if (existing === content) {
-    return;
-  }
-
-  if (existing !== null) {
-    const ok = await confirmSafe({
-      message: `Overwrite existing file?\n${absolutePath}`,
-      initialValue: false,
-      nonInteractive: "accept-default",
-    });
-    if (!ok) {
-      return;
-    }
-  }
-
-  await writeTextFileIfChanged(absolutePath, content);
-}
-
 /**
  * The `daemon.autoStart` step of `hack global up`: runs `hack daemon start`
  * through the first `hack` on PATH and only warns when it fails.
@@ -2470,11 +2517,19 @@ const ROUTES_READY_TIMEOUT_MS = 15_000;
 async function globalRoutesNotReady(opts: {
   readonly paths: ReturnType<typeof getGlobalPaths>;
   readonly login: boolean;
+  /**
+   * False when `global install` did not configure host DNS in this run
+   * (e.g., macOS resolvers declined and absent, or Linux dynamic-IP/manual DNS).
+   * Still verifies CoreDNS and loopback HTTPS without logging a misleading
+   * host-DNS "not resolved yet" notice.
+   */
+  readonly hostDnsConfigured?: boolean;
 }): Promise<{
   readonly error: HackCliError | null;
   readonly routes: RouteProbeResult;
 }> {
   const { paths, login } = opts;
+  const useHostDns = opts.hostDnsConfigured !== false;
   const proxyCompose = (await readTextFile(paths.caddyCompose)) ?? "";
   const engine = `host:${await dockerEngineEndpoint()}`;
   let runtime = await routeChecks.readProxyRuntime();
@@ -2522,6 +2577,31 @@ async function globalRoutesNotReady(opts: {
               "the running proxy's CA could not be read, so HTTPS through the proxy was not checked",
             // Caddy has its root before its healthcheck passes; a CA that
             // cannot be read then is not one a few more looks would find.
+            retry: false,
+          };
+        }
+        if (!useHostDns) {
+          if ("skipped" in targets) {
+            return {
+              kind: "unknown",
+              detail: targets.skipped,
+              retry: false,
+            };
+          }
+          const look = classifyHttps(
+            await routeChecks.probeProxyHttpsAt({
+              addresses: targets.addresses,
+              caPem,
+              name,
+            }),
+            name
+          );
+          if (look.kind !== "refused") {
+            return look;
+          }
+          return {
+            kind: "unknown",
+            detail: `at the proxy's published loopback ${look.detail}, so HTTPS through the proxy was not checked`,
             retry: false,
           };
         }
@@ -2726,6 +2806,12 @@ function globalUpData(result: GlobalUpResult) {
 type UpOptions = {
   /** A `--logging`/`--no-logging` choice that could not be saved. */
   readonly loggingOverride?: boolean;
+  /**
+   * True when called from `hack global install`, which updates dnsmasq.conf
+   * and `/etc/resolver/*` and performs the single macOS dnsmasq restart
+   * immediately afterward.
+   */
+  readonly deferHostDns?: boolean;
 };
 
 async function runGlobalUp(opts: UpOptions = {}): Promise<GlobalUpResult> {
@@ -2819,7 +2905,7 @@ async function runGlobalUpChange(opts: UpOptions): Promise<GlobalUpResult> {
     composeFile: paths.caddyCompose,
     login,
   });
-  if (isMac() && globalDnsRecoveryAllowed({ login })) {
+  if (isMac() && !opts.deferHostDns && globalDnsRecoveryAllowed({ login })) {
     await ensureMacDnsmasqRunning();
   }
   if (!(await pathExists(paths.caddyCompose))) {
@@ -2880,12 +2966,21 @@ async function runGlobalUpChange(opts: UpOptions): Promise<GlobalUpResult> {
   if (stackError) {
     return { exit: 1, failedStage: "routing", error: stackError };
   }
-  const { error: routesError, routes } = await globalRoutesNotReady({
-    paths,
-    login,
-  });
-  if (routesError) {
-    return { exit: 1, failedStage: "routing", error: routesError, routes };
+  let routes: RouteProbeResult | undefined;
+  if (!opts.deferHostDns) {
+    const routeCheck = await globalRoutesNotReady({
+      paths,
+      login,
+    });
+    if (routeCheck.error) {
+      return {
+        exit: 1,
+        failedStage: "routing",
+        error: routeCheck.error,
+        routes: routeCheck.routes,
+      };
+    }
+    routes = routeCheck.routes;
   }
   await reconcileGlobalRoutingBridge({ enabled: !login });
 
@@ -4630,10 +4725,6 @@ async function readMacInstallSnapshot(
     formula === null || formula.exitCode === 124 || formula.exitCode === 127
       ? "unknown"
       : formula.exitCode === 0;
-  const services =
-    brew && installed === true
-      ? await probe(["brew", "services", "list"])
-      : null;
   const resolverDomains: string[] = [];
   const builtInDomains: ReadonlySet<string> = new Set([
     DEFAULT_PROJECT_TLD,
@@ -4652,7 +4743,6 @@ async function readMacInstallSnapshot(
   return {
     brew,
     dnsmasqInstalled: brew ? installed : false,
-    services: services?.exitCode === 0 ? services.stdout : null,
     helperPath: MAC_DNS_RECOVERY_HELPER_PATH,
     helperInstalled: await pathExists(MAC_DNS_RECOVERY_HELPER_PATH),
     resolverDomains,
@@ -5066,7 +5156,7 @@ async function hasMkcertLocalCa({
 async function ensureMacHackDns(opts: {
   readonly installBrewDeps: boolean;
   readonly targetIp: string;
-}): Promise<void> {
+}): Promise<"configured" | "skipped"> {
   const domains = managedLocalDomains(await resolveDefaultDomain());
   const customDomain = domains.at(-1);
   if (domains.length > 3 && customDomain) {
@@ -5074,12 +5164,12 @@ async function ensureMacHackDns(opts: {
   }
   const brewOk = await ensureBrewForDnsmasq();
   if (!brewOk) {
-    return;
+    return "skipped";
   }
 
   const dnsmasqOk = await ensureDnsmasqInstalled(opts.installBrewDeps, domains);
   if (!dnsmasqOk) {
-    return;
+    return "skipped";
   }
 
   const brewPrefix = await resolveBrewPrefix();
@@ -5089,10 +5179,11 @@ async function ensureMacHackDns(opts: {
     targetIp: opts.targetIp,
     domains,
   });
-  await ensureMacResolverFiles(domains);
+  const resolversConfigured = await ensureMacResolverFiles(domains);
   await restartMacDnsmasq();
   await flushMacDnsCachePrivileged();
   noteDnsConfigured({ dnsmasqConf, targetIp: opts.targetIp, domains });
+  return resolversConfigured ? "configured" : "skipped";
 }
 
 async function preflightCustomDomainDnsClaim(): Promise<void> {
@@ -5293,18 +5384,23 @@ function buildDnsmasqConf(opts: {
 
 async function ensureMacResolverFiles(
   domains: readonly string[]
-): Promise<void> {
+): Promise<boolean> {
   const builtInDomains: ReadonlySet<string> = new Set([
     DEFAULT_PROJECT_TLD,
     DEFAULT_NEW_PROJECT_TLD,
     DEFAULT_OAUTH_ALIAS_ROOT,
   ]);
+  let allConfigured = true;
   for (const domain of domains) {
-    await maybeWriteResolver({
+    const written = await maybeWriteResolver({
       domain,
       refuseForeign: !builtInDomains.has(domain),
     });
+    if (!written) {
+      allConfigured = false;
+    }
   }
+  return allConfigured;
 }
 
 async function assertCustomResolverAvailable(domain: string): Promise<void> {
@@ -5320,13 +5416,15 @@ async function assertCustomResolverAvailable(domain: string): Promise<void> {
 async function maybeWriteResolver(opts: {
   readonly domain: string;
   readonly refuseForeign: boolean;
-}): Promise<void> {
+}): Promise<boolean> {
   const resolverPath = `/etc/resolver/${opts.domain}`;
+  const existing = await readTextFile(resolverPath);
+  const alreadyConfigured =
+    existing !== null && existing.trim() === "nameserver 127.0.0.1";
   if (opts.refuseForeign) {
     await assertCustomResolverAvailable(opts.domain);
-    const existing = await readTextFile(resolverPath);
     if (existing !== null) {
-      return;
+      return true;
     }
   }
   const resolverOk = await confirmSafe({
@@ -5335,14 +5433,22 @@ async function maybeWriteResolver(opts: {
     nonInteractive: "decline",
   });
   if (!resolverOk) {
+    if (alreadyConfigured) {
+      logger.info({ message: `Kept existing ${resolverPath}` });
+      return true;
+    }
     logger.warn({
       message: `Skipping /etc/resolver setup for ${opts.domain}; *.${opts.domain} may not resolve.`,
     });
-    return;
+    return false;
   }
 
-  await run(macResolverArgv(opts.domain));
+  const exitCode = await run(macResolverArgv(opts.domain));
+  if (exitCode !== 0) {
+    return false;
+  }
   logger.success({ message: `Wrote ${resolverPath}` });
+  return true;
 }
 
 function noteDnsConfigured(opts: {
@@ -5360,6 +5466,7 @@ function noteDnsConfigured(opts: {
       ),
       `- dnsmasq: ${opts.dnsmasqConf}`,
       ...opts.domains.map((domain) => `- resolver: /etc/resolver/${domain}`),
+      "- note: running dnsmasq as root via `sudo brew services` sets root ownership on Homebrew's dnsmasq paths; if a later `brew upgrade dnsmasq` fails with permissions, run `hack doctor` for the exact `chown` recovery command.",
     ].join("\n"),
     "DNS"
   );

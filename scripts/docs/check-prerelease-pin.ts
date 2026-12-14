@@ -7,10 +7,18 @@ const prereleaseTag = /^v5\.0\.0-next\.(0|[1-9]\d*)$/;
 const revision = /^[a-f0-9]{40}$/;
 
 /** Accept GitHub's release list or the page arrays emitted by gh --paginate --slurp. */
-export function latestPublishedPrerelease(input: unknown): string {
+export function latestPublishedPrerelease(
+  input: unknown,
+  expectedTag?: string
+): string {
   if (!Array.isArray(input)) {
     throw new Error("Expected a GitHub release list");
   }
+  if (expectedTag !== undefined && !prereleaseTag.test(expectedTag)) {
+    throw new Error("Expected a v5.0.0-next.N prerelease tag");
+  }
+  // A stale API response must not certify the previous pin immediately after publishing.
+  let foundPublication = expectedTag === undefined;
   let latest: { tag: string; number: number } | undefined;
   for (const item of input.flat()) {
     if (
@@ -38,12 +46,20 @@ export function latestPublishedPrerelease(input: unknown): string {
     ) {
       throw new Error("Invalid v5 prerelease metadata");
     }
+    if (item.tag_name === expectedTag) {
+      foundPublication = true;
+    }
     if (!latest || number > latest.number) {
       latest = { tag: item.tag_name, number };
     }
   }
   if (!latest) {
     throw new Error("No published v5 prerelease found; freshness is unknown");
+  }
+  if (!foundPublication) {
+    throw new Error(
+      "Newly published v5 prerelease is absent from the release list"
+    );
   }
   return latest.tag;
 }
@@ -84,9 +100,9 @@ async function main(): Promise<void> {
   } catch {
     throw new Error("Pipe GitHub release-list JSON to stdin");
   }
-  const publishedTag = latestPublishedPrerelease(releases);
+  const publishedTag = latestPublishedPrerelease(releases, Bun.argv[2]);
   const tag = Bun.spawnSync(
-    ["git", "rev-parse", "--verify", `${publishedTag}^{commit}`],
+    ["git", "rev-parse", "--verify", `refs/tags/${publishedTag}^{commit}`],
     {
       cwd: resolve(import.meta.dir, "../.."),
       stdout: "pipe",

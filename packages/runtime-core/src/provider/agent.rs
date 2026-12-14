@@ -361,7 +361,29 @@ pub(super) fn exec_until(
     arguments: &[&str],
     deadline: Instant,
 ) -> Result<String, CandidateError> {
-    exec_input_until(path, script, arguments, None, deadline)
+    exec_input_until(path, script, arguments, None, deadline).map_err(ExecFailure::cause)
+}
+
+/// Only a proved absence of guest execution can release a pending storage
+/// call. Never infer this from an error code or from a missed deadline.
+#[derive(Debug)]
+pub(super) enum ExecFailure {
+    BeforeStart(CandidateError),
+    Unconfirmed(CandidateError),
+}
+
+impl ExecFailure {
+    pub(super) fn cause(self) -> CandidateError {
+        match self {
+            Self::BeforeStart(error) | Self::Unconfirmed(error) => error,
+        }
+    }
+}
+
+impl From<CandidateError> for ExecFailure {
+    fn from(error: CandidateError) -> Self {
+        Self::Unconfirmed(error)
+    }
 }
 
 /// Private input follows the same absolute deadline as connect, dispatch and reply.
@@ -372,30 +394,34 @@ pub(super) fn exec_input_until(
     arguments: &[&str],
     input: Option<&str>,
     deadline: Instant,
-) -> Result<String, CandidateError> {
+) -> Result<String, ExecFailure> {
     if use_v2_protocol(path) {
-        return super::agent_v2::exec_input_until(path, script, arguments, false, input, deadline);
+        return super::agent_v2::exec_input_tracked_until(
+            path, script, arguments, false, input, deadline,
+        );
     }
-    let mut stream = connect_until(path, deadline)?;
+    let mut stream = connect_until(path, deadline).map_err(ExecFailure::BeforeStart)?;
     let remaining = deadline
         .checked_duration_since(Instant::now())
-        .ok_or_else(|| failure("Guest observation deadline expired."))?;
+        .ok_or_else(|| ExecFailure::BeforeStart(failure("Guest observation deadline expired.")))?;
     let milliseconds = remaining.as_millis().min(40_000);
     if milliseconds == 0 {
-        return Err(failure("Guest observation deadline expired."));
+        return Err(ExecFailure::BeforeStart(failure(
+            "Guest observation deadline expired.",
+        )));
     }
     let mut command = vec!["/bin/sh", "-c", script, "hack-local"];
     command.extend_from_slice(arguments);
     let body = json!({"method":"vm_exec","command":command,"env":[["PATH",GUEST_PATH]],"workdir":"/","timeout_ms":milliseconds,"interactive":false,"tty":false,"background":false,"stdin_data":input});
-    let bytes = encode(&body)?;
+    let bytes = encode(&body).map_err(ExecFailure::BeforeStart)?;
     let timeout = deadline
         .checked_duration_since(Instant::now())
-        .ok_or_else(|| failure("Guest observation deadline expired."))?;
+        .ok_or_else(|| ExecFailure::BeforeStart(failure("Guest observation deadline expired.")))?;
     let response = exchange(&mut stream, &bytes, timeout)?;
     if Instant::now() >= deadline {
-        return Err(failure("Guest observation deadline expired."));
+        return Err(failure("Guest observation deadline expired.").into());
     }
-    decode_execution(response)
+    decode_execution(response).map_err(ExecFailure::Unconfirmed)
 }
 
 /// Outcome of a bounded guest exec that distinguishes proven pre-send failure and
@@ -420,6 +446,68 @@ pub(super) enum SettledExec {
     /// termination (write error, timeout, disconnect/EOF, malformed reply, non-`"completed"`
     /// status, missing/signal exit code, or invalid stdout on exit 0).
     Uncertain,
+}
+
+/// Guest kernel memory-reclaim mode passed over `hack-vm-protocol` v2 `CAP_MEMORY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReclaimMode {
+    pub(super) sync_first: bool,
+    pub(super) drop_caches: u8,
+    pub(super) compact: bool,
+}
+
+impl ReclaimMode {
+    /// Post-down idle reclaim: flush dirty pages, drop page cache + slab, and compact.
+    pub(super) const FULL_SYNC: Self = Self {
+        sync_first: true,
+        drop_caches: 3,
+        compact: true,
+    };
+
+    /// Bounded clean page-cache reclaim without `sync(2)`: preserves dentry/inode slabs.
+    pub(super) const PAGE_CACHE_NO_SYNC: Self = Self {
+        sync_first: false,
+        drop_caches: 1,
+        compact: true,
+    };
+}
+
+/// Execute a bounded guest memory reclaim (`sync`, `drop_caches`, optional `compact_memory`),
+/// preferring zero-fork `hack-vm-protocol` v2 (`CAP_MEMORY` + `CAP_BOOTSTRAP` owner verification)
+/// and falling back to `exec_settled_until` with `fallback_script` when v2 is unavailable.
+pub(super) fn reclaim_settled_until(
+    path: &Path,
+    owner: &str,
+    boot: &str,
+    mode: ReclaimMode,
+    fallback_script: &str,
+    deadline: Instant,
+) -> SettledExec {
+    if use_v2_protocol(path) {
+        return super::agent_v2::reclaim_settled_until(
+            path,
+            owner,
+            boot,
+            mode,
+            fallback_script,
+            deadline,
+        );
+    }
+    exec_settled_until(path, fallback_script, &[owner, boot], deadline)
+}
+
+/// Read-only verified guest memory telemetry (`CAP_MEMORY`), returning `None` on legacy
+/// transports or any verification/timeout error.
+pub(super) fn verified_memory_stats_until(
+    path: &Path,
+    owner: &str,
+    boot: &str,
+    deadline: Instant,
+) -> Option<hack_vm_protocol::client::MemoryStats> {
+    if use_v2_protocol(path) {
+        return super::agent_v2::verified_memory_stats_until(path, owner, boot, deadline);
+    }
+    None
 }
 
 /// Execute a synchronous guest script with an aggregate deadline, distinguishing proven

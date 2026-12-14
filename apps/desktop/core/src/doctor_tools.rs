@@ -69,7 +69,11 @@ pub(crate) fn affected(tool: &str, id: &str) -> bool {
                 | "native https owner"
                 | "native https route"
         ),
-        "brew" => id.starts_with("dnsmasq.conf:") || id == "native hack.local route",
+        "brew" => {
+            id.starts_with("dnsmasq.conf:")
+                || id == "dnsmasq:brew-ownership"
+                || id == "native hack.local route"
+        }
         "systemctl" => matches!(id, "daemon service" | "linux dns route"),
         "loginctl" => id == "daemon service",
         "ip" | "resolvectl" => id == "linux dns route",

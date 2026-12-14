@@ -1,12 +1,13 @@
 # The hack-next prerelease channel
 
-Stable v5 `hack` uses the Compose backend by default. The native backend is an
-opt-in preview on Apple Silicon macOS. The standard stable Apple Silicon install
-includes it, chosen with the `runtime.engine` setting; see
-[turn on the native engine](../versions/v5/install.md#turn-on-the-native-engine-preview).
+Stable v4.3.1 uses Compose only. The Apple Silicon v5 preview includes
+[Hack VMM](../versions/v5/install.md#turn-on-the-native-engine-preview).
 The separate `hack-next` channel is for testing one prerelease build beside
-stable. That channel selects native by default on Apple Silicon;
-`HACK_RUNTIME_BACKEND=compose` runs the same project on Compose. Linux
+stable. On Apple Silicon the .38 launcher selects native unless you set
+`HACK_RUNTIME_BACKEND=compose`. When both the manager and the bundle support
+[project selection](candidate-install.md#project-selection-in-newer-builds),
+explicit engine choices take precedence. Without a setting, a new native-format
+project uses native and existing Compose data keeps the project on Compose. Linux
 candidates run Compose.
 
 Installing a candidate leaves your stable `hack` in place. Installation
@@ -80,14 +81,14 @@ These limits still apply to a packaged prerelease:
 
 ### Known issues
 
-- **Large command output through next.29.** The provider in those
-  bundles could close a native exec or attach stream while output was still queued.
-  For an affected bundle, write the output in the container and retrieve it with
-  `docker cp`. After next.29, `next` pins SmolVM `1.35.4-hack.1`, a patched
-  build published by Hack that drains the queue before closing. Each managed `hack-next` version gets its own native home. For a manual
-  bundle reusing an older home, setup or start offers the update after download
-  consent. An idle pool can stop for the update. A live project, pending
-  recovery or open session blocks it. See the
+- **Large command output through next.29.** Earlier prereleases could close a
+  native exec or attach stream while output was still queued. For an affected
+  bundle, write the output in the container and retrieve it with `docker cp`.
+  Current releases use Hack's `hack-vmm` engine backed by a patched `libkrun`
+  that drains the queue before closing. Each managed `hack-next` version gets
+  its own native home. For a manual bundle reusing an older home, setup or start
+  offers the update after download consent. An idle pool can stop for the
+  update. A live project, pending recovery or open session blocks it. See the
   [provider patch and measurements](../../packages/runtime-core/provider-patches/README.md).
 - **Large shared checkouts.** When shared folders exceed 100,000 entries in
   total, the default native setup disables file-change notifications. Edits can
@@ -379,6 +380,11 @@ before scheduling review, then checks the head, checks, human approval and tag
 absence again before publication. Only the first attempt of a workflow run can
 publish. If publication fails after creating a tag, preserve it for inspection
 and use a new version; do not force-push or overwrite it.
+
+After publication, the read-only `site-pin` job compares the v5 docs on `next`
+with the published tag and commit. If it reports a stale pin, update the
+[site manifest and installer examples](../../site/prerelease-pinning.md).
+The release is already public. Do not publish it again.
 
 The verifier reads classic check requirements from the branch's protection
 summary and combines them with effective ruleset requirements. These reads use

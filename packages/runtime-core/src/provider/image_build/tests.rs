@@ -162,6 +162,7 @@ struct FakePool {
     identities: RefCell<Vec<PoolIdentity>>,
     images: RefCell<BTreeMap<String, Value>>,
     leases: RefCell<u32>,
+    try_leases: RefCell<u32>,
     available: RefCell<u64>,
     freed_by_prune: u64,
     trims: RefCell<u32>,
@@ -181,6 +182,7 @@ impl FakePool {
             identities: RefCell::new(vec![identity(incarnation)]),
             images: RefCell::new(BTreeMap::new()),
             leases: RefCell::new(0),
+            try_leases: RefCell::new(0),
             available: RefCell::new(64 * GIB),
             freed_by_prune: 0,
             trims: RefCell::new(0),
@@ -225,6 +227,10 @@ impl BuildPool for FakePool {
             return Err(late_stop(false));
         }
         self.cleanup_lease()
+    }
+    fn try_lease(&self) -> Result<((), PoolIdentity), CandidateError> {
+        *self.try_leases.borrow_mut() += 1;
+        self.lease()
     }
     fn cleanup_lease(&self) -> Result<((), PoolIdentity), CandidateError> {
         if self.unavailable.get() {
@@ -2109,9 +2115,17 @@ fn best_effort_reclamation_reports_instead_of_refusing() {
     assert_eq!(value["skipped"]["code"], "provider_busy");
     assert_eq!(value["removed"], serde_json::json!([]));
     drop(build);
+    *pool.try_leases.borrow_mut() = 0;
+    *pool.leases.borrow_mut() = 0;
     let value = serde_json::to_value(reclaim::best_effort(&fixture.candidate, &pool)).unwrap();
     assert!(value.get("skipped").is_none());
     assert!(value["retained"].is_object());
+    // Best-effort post-start reclaim must use `try_lease` (maintenance connect)
+    // so it preserves same-boot post-start timers; explicit manual reclaim keeps `lease`.
+    assert_eq!(*pool.try_leases.borrow(), 1);
+    let _ = reclaim::run(&fixture.candidate, &pool, true).unwrap();
+    assert_eq!(*pool.try_leases.borrow(), 1);
+    assert_eq!(*pool.leases.borrow(), 2);
 }
 
 /// A snapshot tree under `<key>.client` in `namespace`, owned per `owner`.

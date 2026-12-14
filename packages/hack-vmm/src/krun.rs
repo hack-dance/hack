@@ -146,6 +146,7 @@ pub const OPTIONAL_SYMBOLS: &[&str] = &[
     "krun_set_root_disk_remount",
     "krun_add_disk2",
     "krun_add_virtiofs2",
+    "krun_add_virtiofs3",
     "krun_add_vsock",
     "krun_add_vsock_port",
     "krun_set_egress_policy",
@@ -191,6 +192,11 @@ pub struct AbiInspection {
     pub optional_total: usize,
     /// True when every required symbol is exported.
     pub all_required_present: bool,
+    /// True when bare `dlopen("libkrunfw.5.dylib")` / `dlopen("libkrunfw.so.5")`
+    /// (the exact lookup `libkrun` performs at VM boot) succeeds and exports
+    /// `krunfw_get_kernel` without relying on `DYLD_LIBRARY_PATH`.
+    #[serde(default)]
+    pub krunfw_loadable: bool,
     /// Ordered per-symbol discovery table.
     pub symbols: Vec<AbiSymbolStatus>,
 }
@@ -380,6 +386,30 @@ pub trait KrunApi: Send + Sync {
     /// Return true when the loaded `libkrun` library exports `krun_add_virtio_console_default`.
     fn supports_virtio_console_default(&self) -> bool {
         false
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_add_virtiofs3`.
+    fn supports_add_virtiofs3(&self) -> bool {
+        false
+    }
+
+    /// Attach a virtio-fs host directory share with explicit DAX window size
+    /// (`shm_size`, pass `0` on arm64) and hypervisor-enforced `read_only`
+    /// (`krun_add_virtiofs3`).
+    ///
+    /// Exact C ABI in `libkrun.h`:
+    /// `int32_t krun_add_virtiofs3(uint32_t ctx_id, const char *c_tag, const char *c_path, uint64_t shm_size, bool read_only);`
+    fn add_virtiofs3(
+        &self,
+        _ctx_id: u32,
+        _tag: &str,
+        _path: &str,
+        _shm_size: u64,
+        _read_only: bool,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_add_virtiofs3",
+        })
     }
 
     /// Return true when the loaded `libkrun` library exports `krun_add_vsock`.
@@ -581,8 +611,18 @@ unsafe impl Send for DlHandle {}
 // the handle itself is never mutated or closed while shared references exist.
 unsafe impl Sync for DlHandle {}
 
+/// Sibling firmware kernel library loaded dynamically by `libkrun` at VM boot.
+#[cfg(target_os = "macos")]
+const KRUNFW_LIB_NAME: &str = "libkrunfw.5.dylib";
+#[cfg(not(target_os = "macos"))]
+const KRUNFW_LIB_NAME: &str = "libkrunfw.so.5";
+
 impl DlHandle {
     fn open(path: &Path) -> Result<Self, VmmError> {
+        Self::open_with_flags(path, libc::RTLD_NOW | libc::RTLD_LOCAL)
+    }
+
+    fn open_with_flags(path: &Path, flags: libc::c_int) -> Result<Self, VmmError> {
         let path_str = path
             .to_str()
             .ok_or_else(|| VmmError::invalid_input("libkrun_path", "path must be valid UTF-8"))?;
@@ -597,12 +637,11 @@ impl DlHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // SAFETY: `dlerror` clears any stale error string, `c_path` is a valid
-        // NUL-terminated string, and `RTLD_NOW | RTLD_LOCAL` avoids mutating
-        // the global symbol namespace.
+        // SAFETY: `dlerror` clears any stale error string and `c_path` is a valid
+        // NUL-terminated string.
         let handle = unsafe {
             let _ = libc::dlerror();
-            libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL)
+            libc::dlopen(c_path.as_ptr(), flags)
         };
         if let Some(raw) = NonNull::new(handle) {
             return Ok(Self { raw });
@@ -622,6 +661,51 @@ impl DlHandle {
             path: path.to_path_buf(),
             reason,
         })
+    }
+
+    /// Pre-load a sibling `libkrunfw` by absolute path with `RTLD_NOW | RTLD_GLOBAL`
+    /// before loading `libkrun`.
+    ///
+    /// On macOS hardened-runtime builds (`--options runtime`), `dyld` ignores
+    /// `DYLD_LIBRARY_PATH` and refuses bare relative `dlopen("libkrunfw.5.dylib")`
+    /// unless the image is already loaded in the process or reachable via an rpath.
+    /// Pre-loading the exact sibling `libkrunfw.5.dylib` beside `libkrun.dylib` by
+    /// absolute path satisfies `libkrun`'s bare `dlopen("libkrunfw.5.dylib")` even
+    /// when `libkrun.dylib` lives outside `hack-vmm`'s directory (e.g., an upgraded
+    /// home or `HACK_VMM_LIBKRUN`).
+    fn preload_sibling_krunfw(libkrun_path: &Path) -> Result<Option<Self>, VmmError> {
+        let Some(parent) = libkrun_path.parent() else {
+            return Ok(None);
+        };
+        let sibling = parent.join(KRUNFW_LIB_NAME);
+        if !std::fs::metadata(&sibling).is_ok_and(|meta| meta.is_file()) {
+            return Ok(None);
+        }
+        Self::open_with_flags(&sibling, libc::RTLD_NOW | libc::RTLD_GLOBAL).map(Some)
+    }
+
+    /// Verify that bare `dlopen(KRUNFW_LIB_NAME, RTLD_LAZY)` — the exact call
+    /// `libkrun` makes during `krun_start_enter` — succeeds and exports
+    /// `krunfw_get_kernel`.
+    fn probe_krunfw_bare_name() -> bool {
+        let Ok(c_name) = CString::new(KRUNFW_LIB_NAME) else {
+            return false;
+        };
+        let _guard = DLOPEN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // SAFETY: `c_name` is a valid NUL-terminated library name; any non-null
+        // handle is inspected for `krunfw_get_kernel` and closed before returning.
+        unsafe {
+            let _ = libc::dlerror();
+            let raw = libc::dlopen(c_name.as_ptr(), libc::RTLD_LAZY);
+            let Some(handle) = NonNull::new(raw) else {
+                return false;
+            };
+            let sym = libc::dlsym(handle.as_ptr(), c"krunfw_get_kernel".as_ptr());
+            let _ = libc::dlclose(handle.as_ptr());
+            !sym.is_null()
+        }
     }
 
     fn symbol_raw(&self, name: &str) -> Result<Option<NonNull<c_void>>, VmmError> {
@@ -670,6 +754,7 @@ impl DlHandle {
             optional_present,
             optional_total,
             all_required_present: required_present == required_total,
+            krunfw_loadable: DlHandle::probe_krunfw_bare_name(),
             symbols,
         })
     }
@@ -693,6 +778,7 @@ type KrunSetRootFn = unsafe extern "C" fn(u32, *const c_char) -> i32;
 type KrunSetRootDiskFn = unsafe extern "C" fn(u32, *const c_char) -> i32;
 type KrunAddDiskFn = unsafe extern "C" fn(u32, *const c_char, *const c_char, bool) -> i32;
 type KrunAddVirtiofsFn = unsafe extern "C" fn(u32, *const c_char, *const c_char) -> i32;
+type KrunAddVirtiofs3Fn = unsafe extern "C" fn(u32, *const c_char, *const c_char, u64, bool) -> i32;
 type KrunAddVsockPort2Fn = unsafe extern "C" fn(u32, u32, *const c_char, bool) -> i32;
 type KrunSetExecFn =
     unsafe extern "C" fn(u32, *const c_char, *const *const c_char, *const *const c_char) -> i32;
@@ -778,6 +864,7 @@ unsafe fn resolve_optional<F: Copy>(
 /// struct is dropped.
 pub struct DlopenKrunApi {
     _handle: DlHandle,
+    _krunfw_handle: Option<DlHandle>,
     library_path: PathBuf,
     inspection: AbiInspection,
     f_create_ctx: KrunCreateCtxFn,
@@ -789,6 +876,7 @@ pub struct DlopenKrunApi {
     f_add_disk2: Option<KrunAddDisk2Fn>,
     f_set_root_disk_remount: Option<KrunSetRootDiskRemountFn>,
     f_add_virtiofs: KrunAddVirtiofsFn,
+    f_add_virtiofs3: Option<KrunAddVirtiofs3Fn>,
     f_add_vsock: Option<KrunAddVsockFn>,
     f_set_egress_policy: Option<KrunSetEgressPolicyFn>,
     f_add_vsock_port2: KrunAddVsockPort2Fn,
@@ -818,6 +906,7 @@ impl DlopenKrunApi {
     /// symbols are exported before returning.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, VmmError> {
         let path = path.as_ref();
+        let krunfw_handle = DlHandle::preload_sibling_krunfw(path)?;
         let handle = DlHandle::open(path)?;
         let inspection = handle.inspect(path)?;
 
@@ -833,6 +922,7 @@ impl DlopenKrunApi {
             f_add_disk2,
             f_set_root_disk_remount,
             f_add_virtiofs,
+            f_add_virtiofs3,
             f_add_vsock,
             f_set_egress_policy,
             f_add_vsock_port2,
@@ -857,6 +947,7 @@ impl DlopenKrunApi {
                     "krun_set_root_disk_remount",
                 )?,
                 resolve_required::<KrunAddVirtiofsFn>(&handle, "krun_add_virtiofs")?,
+                resolve_optional::<KrunAddVirtiofs3Fn>(&handle, "krun_add_virtiofs3")?,
                 resolve_optional::<KrunAddVsockFn>(&handle, "krun_add_vsock")?,
                 resolve_optional::<KrunSetEgressPolicyFn>(&handle, "krun_set_egress_policy")?,
                 resolve_required::<KrunAddVsockPort2Fn>(&handle, "krun_add_vsock_port2")?,
@@ -906,6 +997,7 @@ impl DlopenKrunApi {
 
         Ok(Self {
             _handle: handle,
+            _krunfw_handle: krunfw_handle,
             library_path: path.to_path_buf(),
             inspection,
             f_create_ctx,
@@ -917,6 +1009,7 @@ impl DlopenKrunApi {
             f_add_disk2,
             f_set_root_disk_remount,
             f_add_virtiofs,
+            f_add_virtiofs3,
             f_add_vsock,
             f_set_egress_policy,
             f_add_vsock_port2,
@@ -944,6 +1037,7 @@ impl DlopenKrunApi {
     /// VM context or failing early when required symbols are missing.
     pub fn inspect_library(path: impl AsRef<Path>) -> Result<AbiInspection, VmmError> {
         let path = path.as_ref();
+        let _krunfw_handle = DlHandle::preload_sibling_krunfw(path)?;
         let handle = DlHandle::open(path)?;
         handle.inspect(path)
     }
@@ -1442,6 +1536,29 @@ impl KrunApi for DlopenKrunApi {
         Ok(())
     }
 
+    fn supports_add_virtiofs3(&self) -> bool {
+        self.f_add_virtiofs3.is_some()
+    }
+
+    fn add_virtiofs3(
+        &self,
+        ctx_id: u32,
+        tag: &str,
+        path: &str,
+        shm_size: u64,
+        read_only: bool,
+    ) -> Result<(), VmmError> {
+        let f = self.f_add_virtiofs3.ok_or(VmmError::UnsupportedSymbol {
+            symbol: "krun_add_virtiofs3",
+        })?;
+        let c_tag = to_c_string("tag", tag)?;
+        let c_path = to_c_string("path", path)?;
+        // SAFETY: `f` matches `int32_t krun_add_virtiofs3(uint32_t, const char *, const char *, uint64_t, bool)`
+        // and `c_tag`/`c_path` are valid NUL-terminated strings living across the call.
+        let rc = unsafe { f(ctx_id, c_tag.as_ptr(), c_path.as_ptr(), shm_size, read_only) };
+        check_krun_rc("krun_add_virtiofs3", rc)
+    }
+
     fn supports_add_vsock(&self) -> bool {
         self.f_add_vsock.is_some()
     }
@@ -1550,6 +1667,13 @@ pub enum KrunCallRecord {
         ctx_id: u32,
         tag: String,
         path: String,
+    },
+    AddVirtiofs3 {
+        ctx_id: u32,
+        tag: String,
+        path: String,
+        shm_size: u64,
+        read_only: bool,
     },
     AddVsock {
         ctx_id: u32,
@@ -2341,6 +2465,37 @@ impl KrunApi for MockKrunApi {
         Ok(())
     }
 
+    fn supports_add_virtiofs3(&self) -> bool {
+        self.is_symbol_supported("krun_add_virtiofs3")
+    }
+
+    fn add_virtiofs3(
+        &self,
+        ctx_id: u32,
+        tag: &str,
+        path: &str,
+        shm_size: u64,
+        read_only: bool,
+    ) -> Result<(), VmmError> {
+        let _ = to_c_string("tag", tag)?;
+        let _ = to_c_string("path", path)?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_add_virtiofs3")?;
+        Self::check_injected(&state, "krun_add_virtiofs3")?;
+        Self::require_live_ctx(&state, "krun_add_virtiofs3", ctx_id)?;
+        state.calls.push(KrunCallRecord::AddVirtiofs3 {
+            ctx_id,
+            tag: tag.to_owned(),
+            path: path.to_owned(),
+            shm_size,
+            read_only,
+        });
+        Ok(())
+    }
+
     fn supports_add_vsock(&self) -> bool {
         self.is_symbol_supported("krun_add_vsock")
     }
@@ -2774,5 +2929,39 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EBADF)
         );
+    }
+
+    #[test]
+    fn mock_krun_api_supports_optional_add_virtiofs3() {
+        let mock = MockKrunApi::new();
+        assert!(OPTIONAL_SYMBOLS.contains(&"krun_add_virtiofs3"));
+        assert!(mock.supports_add_virtiofs3());
+
+        let ctx = mock.krun_create_ctx().unwrap();
+        mock.add_virtiofs3(ctx, "rosetta", "/mnt/rosetta", 0, true)
+            .expect("add_virtiofs3 succeeds when supported");
+        assert!(mock.calls().contains(&KrunCallRecord::AddVirtiofs3 {
+            ctx_id: ctx,
+            tag: "rosetta".to_owned(),
+            path: "/mnt/rosetta".to_owned(),
+            shm_size: 0,
+            read_only: true,
+        }));
+
+        // Interior NUL is rejected before touching FFI.
+        assert!(matches!(
+            mock.add_virtiofs3(ctx, "bad\0tag", "/mnt/rosetta", 0, true),
+            Err(VmmError::InteriorNul { field: "tag" })
+        ));
+
+        mock.disable_optional_symbol("krun_add_virtiofs3");
+        assert!(!mock.supports_add_virtiofs3());
+        assert!(matches!(
+            mock.add_virtiofs3(ctx, "rosetta", "/mnt/rosetta", 0, true),
+            Err(VmmError::UnsupportedSymbol {
+                symbol: "krun_add_virtiofs3"
+            })
+        ));
+        mock.krun_free_ctx(ctx).unwrap();
     }
 }

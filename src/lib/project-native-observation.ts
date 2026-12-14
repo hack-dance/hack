@@ -11,6 +11,9 @@ import type { ProjectView } from "./project-views.ts";
 
 type ObserveOptions = {
   readonly view: ProjectView;
+  readonly branch?: string | null;
+  readonly projectRoot?: string;
+  readonly projectDir?: string;
   readonly ps?: typeof nativeProjectPs;
   readonly authoredPs?: typeof nativeAuthoredProjectPs;
 };
@@ -68,9 +71,13 @@ export function observeNativeProject(
     shared = new Map();
     inFlight.set(reader, shared);
   }
+  const projectRoot = opts.projectRoot ?? opts.view.repoRoot;
+  const projectDir = opts.projectDir ?? opts.view.projectDir;
+  const branch = opts.branch ?? null;
   const key = JSON.stringify([
-    opts.view.repoRoot,
-    opts.view.projectDir,
+    projectRoot,
+    projectDir,
+    branch,
     opts.view.inputDiagnostic?.code ?? null,
     opts.view.projectFormat ?? null,
   ]);
@@ -94,7 +101,9 @@ async function observeOnce(opts: ObserveOptions): Promise<ProjectObservation> {
     services: [],
   };
   const { view } = opts;
-  if (!(view.repoRoot && view.projectDir)) {
+  const projectRoot = opts.projectRoot ?? view.repoRoot;
+  const projectDir = opts.projectDir ?? view.projectDir;
+  if (!(projectRoot && projectDir)) {
     return unknown;
   }
   try {
@@ -103,10 +112,10 @@ async function observeOnce(opts: ObserveOptions): Promise<ProjectObservation> {
       return unknown;
     }
     const scope = {
-      projectRoot: view.repoRoot,
-      projectDir: view.projectDir,
+      projectRoot,
+      projectDir,
       nativeHome: runtime.home,
-      branch: null,
+      branch: opts.branch ?? null,
     };
     const result = nativeFormat(view)
       ? await (opts.authoredPs ?? nativeAuthoredProjectPs)({

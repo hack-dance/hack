@@ -158,6 +158,34 @@ fn authored_interactive_exec_half_close_child() {
     assert!(!watch.disconnected());
     drop(client);
     assert!(watch.disconnected());
+
+    // The requester keeps its control descriptor while it waits for admission.
+    // A normal framing half-close must not cancel it. Losing the frontend must.
+    let (input, mut frontend) = UnixStream::pair().unwrap();
+    frontend.write_all(&[0; 4]).unwrap();
+    let (leash, _) = crate::provider::interactive_terminal::Leash::receive(input.into()).unwrap();
+    let (mut control, mut owner) = UnixStream::pair().unwrap();
+    let lifetime = leash.watch_control(&control).unwrap();
+    let mut request = request;
+    request.version = ACCEPTING_VERSION;
+    transport::write(&mut control, &request, budget).unwrap();
+    let received: Request = transport::read(&mut owner, budget, 512 * 1024).unwrap();
+    received.validate(review).unwrap();
+    transport::send_marker(&owner, ACCEPTED, budget).unwrap();
+    assert!(owner_accepted(&control, Instant::now() + budget).unwrap());
+    let admission = transport::ClientWatch::half_closed(&owner).unwrap();
+    assert!(!admission.disconnected());
+    drop(frontend);
+    // The requester leaves its descriptor wait on shutdown and drops both
+    // handles. On macOS the owner's write filter may need that last close.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result = crate::provider::interactive_handoff::receive(&control, deadline);
+    assert_eq!(result.unwrap_err().code, "session_cleanup_uncertain");
+    assert!(Instant::now() < deadline, "handoff reached its timeout");
+    assert!(leash.check().is_err());
+    drop(lifetime);
+    drop(control);
+    assert!(admission.disconnected());
 }
 
 #[test]

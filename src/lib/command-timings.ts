@@ -172,6 +172,42 @@ class CommandTimings {
     }
   }
 
+  beginServiceRequest():
+    | {
+        readonly trace: string;
+        readonly parent: string;
+        readonly receive: (lines: readonly unknown[]) => void;
+        readonly finish: (outcome: Outcome) => void;
+      }
+    | undefined {
+    if (this.snapshot || this.cliSpans.size > MAX_CHILD_RECORDS) {
+      return undefined;
+    }
+    const start = this.now();
+    const span = id();
+    this.cliSpans.add(span);
+    let finished = false;
+    return {
+      trace: this.trace,
+      parent: span,
+      receive: (lines) => {
+        for (const entry of lines) {
+          if (typeof entry === "string") {
+            const normalized = entry.endsWith("\n") ? entry : `${entry}\n`;
+            this.receive(normalized);
+          }
+        }
+      },
+      finish: (outcome) => {
+        if (finished) {
+          return;
+        }
+        finished = true;
+        this.add(this.record(span, "runtime.request", start, outcome));
+      },
+    };
+  }
+
   beginPhase(step: UpTimingStep) {
     if (this.snapshot) {
       return;
@@ -308,7 +344,18 @@ type UpTimingStep =
   | "cli.graph.prepare"
   | "cli.readiness.finalize"
   | "cli.owner.accept"
-  | "cli.result.prepare";
+  | "cli.result.prepare"
+  | "cli.down.observe"
+  | "cli.down.before"
+  | "cli.down.cleanup"
+  | "cli.down.verify"
+  | "cli.down.after"
+  | "cli.down.finalize.wait"
+  | "cli.restart.preflight"
+  | "cli.restart.down"
+  | "cli.restart.finalize.wait"
+  | "cli.restart.start"
+  | "cli.restart.inplace";
 
 type Relay = NonNullable<ReturnType<CommandTimings["startupRelay"]>>;
 let inheritedRelay:
@@ -452,6 +499,25 @@ export function startupTimingSpawn(command: string[], options: RuntimeOptions) {
       stdio: [options.stdin ?? "ignore", "pipe", "pipe", relay.fd],
     }
   );
+}
+
+/**
+ * Time one awaited phase when a collector or owner relay is active. Purely
+ * observational: the action's result, error and ordering are unchanged. A
+ * phase that throws records no span.
+ */
+export async function timedPhase<T>(
+  step: UpTimingStep,
+  action: () => Promise<T>
+): Promise<T> {
+  const end = beginUpTiming(step);
+  const result = await action();
+  end?.();
+  return result;
+}
+
+export function beginServiceTimingRequest() {
+  return context.getStore()?.beginServiceRequest();
 }
 
 export function completeUpTimings() {

@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { GLOBAL_PROJECTS_REGISTRY_FILENAME } from "../constants.ts";
 import { HackCliError } from "../lib/cli-result.ts";
 import { readGlobalConfig } from "../lib/config.ts";
 import {
@@ -21,13 +22,17 @@ import {
   type RuntimeEngine,
   selectRuntimeEngine,
 } from "../lib/runtime-engine.ts";
+import { candidateScope } from "./candidate-engine.ts";
 import { CliUsageError } from "./command.ts";
+import type { EngineProjectOptions } from "./compose-project-evidence.ts";
 import { parseProjectSelectorOption } from "./project-selector.ts";
+import type { SelectedRegistration } from "./selected-checkout.ts";
 
 export async function selectEngineProject(opts: {
   readonly cwd: string;
   readonly path?: string;
   readonly project?: string;
+  readonly onRegistration?: (selection: SelectedRegistration) => void;
 }): Promise<ProjectInputSelection | null> {
   if (opts.project === undefined) {
     return await discoverProjectInputs({
@@ -38,13 +43,36 @@ export async function selectEngineProject(opts: {
     throw new CliUsageError("Use either --path or --project (not both).");
   }
   const { name } = parseProjectSelectorOption({ projectOpt: opts.project });
-  const registry = await readProjectsRegistry();
-  const registered = selectRegisteredProjectByName({
-    projects: registry.projects,
-    name,
-  });
+  const lookup = async (registryPath?: string) =>
+    selectRegisteredProjectByName({
+      projects: (await readProjectsRegistry({ registryPath })).projects,
+      name,
+    });
+  const caller = await lookup();
+  const home = candidateScope.getStore()?.cliHome;
+  const managed = home
+    ? await lookup(resolve(home, GLOBAL_PROJECTS_REGISTRY_FILENAME))
+    : null;
+  if (
+    caller &&
+    managed &&
+    (caller.repoRoot !== managed.repoRoot ||
+      caller.projectDirName !== managed.projectDirName)
+  ) {
+    throw new CliUsageError(
+      "The caller and candidate homes register different checkouts. Select the checkout by path."
+    );
+  }
+  const registered = caller ?? managed;
   if (!registered) {
     return null;
+  }
+  if (home && !(caller && managed)) {
+    opts.onRegistration?.({
+      name,
+      project: registered,
+      missingFrom: caller ? "native" : "compose",
+    });
   }
   const selected = await inspectProjectInputsAtRoot({
     projectRoot: registered.repoRoot,
@@ -87,19 +115,46 @@ export async function readProjectEngine(
 
 export async function resolveCliEngine(opts: {
   readonly selectProject?: () => Promise<ProjectInputSelection | null>;
+  readonly options?: EngineProjectOptions;
+  /** Platform default supplied by the caller, after checking availability. */
+  readonly defaultEngine?: RuntimeEngine;
 }): Promise<EngineSelection> {
   const environment = process.env.HACK_RUNTIME_BACKEND;
   if (parseRuntimeEngine(environment?.trim())) {
     return selectRuntimeEngine({ environment });
   }
-  const project = opts.selectProject
-    ? await readProjectEngine(await opts.selectProject())
-    : undefined;
+  const selected = await opts.selectProject?.();
+  const project = selected ? await readProjectEngine(selected) : undefined;
   if (project) {
     return selectRuntimeEngine({ project });
   }
   const global = requireEngineValue(
     await readGlobalConfig({ path: ENGINE_CONFIG_KEY })
   );
-  return selectRuntimeEngine({ global });
+  const choice = selectRuntimeEngine({
+    global,
+    defaultEngine:
+      opts.defaultEngine ?? (candidateScope.getStore() ? "native" : undefined),
+  });
+  if (
+    !selected ||
+    choice.engine_source !== "default" ||
+    choice.engine !== "native"
+  ) {
+    return choice;
+  }
+  const { observeComposeProject } = await import(
+    "./compose-project-evidence.ts"
+  );
+  const evidence = await observeComposeProject(selected, opts.options ?? {});
+  if (evidence === "unknown") {
+    throw new HackCliError({
+      code: "E_COMPOSE_FAILED",
+      message:
+        "Cannot determine whether this project has existing Compose data. Check Docker and the selected project, or select an engine explicitly.",
+    });
+  }
+  return evidence === "present"
+    ? { engine: "compose", engine_source: "default" }
+    : choice;
 }

@@ -50,8 +50,10 @@ const TuiConfigInputSchema = z.object({
   logs: TuiLogsConfigInputSchema.optional(),
 });
 
+// Parse nested defaults only when a config needs them. A pre-parsed object
+// also shares its nested state between otherwise independent config reads.
 const TuiConfigSchema = z.object({
-  logs: TuiLogsConfigSchema.default(TuiLogsConfigSchema.parse({})),
+  logs: TuiLogsConfigSchema.prefault({}),
 });
 
 const UsageConfigInputSchema = z.object({
@@ -90,9 +92,7 @@ const DaemonConfigSchema = z.object({
     .max(3_600_000)
     .default(600_000),
   autoStart: z.boolean().default(true),
-  launchd: DaemonLaunchdConfigSchema.default(
-    DaemonLaunchdConfigSchema.parse({})
-  ),
+  launchd: DaemonLaunchdConfigSchema.prefault({}),
 });
 
 const GatewayConfigInputSchema = z.object({
@@ -153,7 +153,7 @@ const ExecutionConfigSchema = z.object({
   mode: ProjectExecutionModeSchema.default("local"),
   nodeId: z.string().optional(),
   singleActive: z.boolean().default(true),
-  sync: ExecutionSyncConfigSchema.default(ExecutionSyncConfigSchema.parse({})),
+  sync: ExecutionSyncConfigSchema.prefault({}),
 });
 
 const ProviderRoutingModeSchema = z.enum([
@@ -208,9 +208,7 @@ const RoutingConfigSchema = z.object({
   provider: z.string().optional(),
   profile: z.string().optional(),
   mode: ProviderRoutingModeSchema.default("existing_only"),
-  bootstrap: RoutingBootstrapConfigSchema.default(
-    RoutingBootstrapConfigSchema.parse({})
-  ),
+  bootstrap: RoutingBootstrapConfigSchema.prefault({}),
   overrides: z.record(z.string(), z.unknown()).default({}),
 });
 
@@ -251,10 +249,8 @@ const SecretsConfigSchema = z.object({
   backend: SecretsBackendSchema.default("keychain"),
   allowEnvAuthRefs: z.boolean().default(true),
   storePlaintextInBackend: z.boolean().default(false),
-  encryptedFile: SecretsEncryptedFileConfigSchema.default(
-    SecretsEncryptedFileConfigSchema.parse({})
-  ),
-  cloud: SecretsCloudConfigSchema.default(SecretsCloudConfigSchema.parse({})),
+  encryptedFile: SecretsEncryptedFileConfigSchema.prefault({}),
+  cloud: SecretsCloudConfigSchema.prefault({}),
 });
 
 const PreferencesAppearanceInputSchema = z.object({
@@ -321,20 +317,12 @@ const PreferencesConfigInputSchema = z.object({
 });
 
 const PreferencesConfigSchema = z.object({
-  appearance: PreferencesAppearanceSchema.default(
-    PreferencesAppearanceSchema.parse({})
-  ),
-  terminal: PreferencesTerminalSchema.default(
-    PreferencesTerminalSchema.parse({})
-  ),
-  editor: PreferencesEditorSchema.default(PreferencesEditorSchema.parse({})),
-  agents: PreferencesAgentsSchema.default(PreferencesAgentsSchema.parse({})),
-  sessions: PreferencesSessionSchema.default(
-    PreferencesSessionSchema.parse({})
-  ),
-  containers: PreferencesContainerSchema.default(
-    PreferencesContainerSchema.parse({})
-  ),
+  appearance: PreferencesAppearanceSchema.prefault({}),
+  terminal: PreferencesTerminalSchema.prefault({}),
+  editor: PreferencesEditorSchema.prefault({}),
+  agents: PreferencesAgentsSchema.prefault({}),
+  sessions: PreferencesSessionSchema.prefault({}),
+  containers: PreferencesContainerSchema.prefault({}),
 });
 
 const ControlPlaneConfigInputSchema = z.object({
@@ -355,20 +343,18 @@ const ControlPlaneConfigInputSchema = z.object({
 
 const ControlPlaneConfigSchema = z.object({
   extensions: z.record(z.string(), ExtensionEnablementSchema).default({}),
-  supervisor: SupervisorConfigSchema.default(SupervisorConfigSchema.parse({})),
-  tui: TuiConfigSchema.default(TuiConfigSchema.parse({})),
-  usage: UsageConfigSchema.default(UsageConfigSchema.parse({})),
-  daemon: DaemonConfigSchema.default(DaemonConfigSchema.parse({})),
-  gateway: GatewayConfigSchema.default(GatewayConfigSchema.parse({})),
-  cluster: ClusterConfigSchema.default(ClusterConfigSchema.parse({})),
-  execution: ExecutionConfigSchema.default(ExecutionConfigSchema.parse({})),
-  providers: ProvidersConfigSchema.default(ProvidersConfigSchema.parse({})),
+  supervisor: SupervisorConfigSchema.prefault({}),
+  tui: TuiConfigSchema.prefault({}),
+  usage: UsageConfigSchema.prefault({}),
+  daemon: DaemonConfigSchema.prefault({}),
+  gateway: GatewayConfigSchema.prefault({}),
+  cluster: ClusterConfigSchema.prefault({}),
+  execution: ExecutionConfigSchema.prefault({}),
+  providers: ProvidersConfigSchema.prefault({}),
   routing: RoutingConfigSchema.optional(),
-  secrets: SecretsConfigSchema.default(SecretsConfigSchema.parse({})),
+  secrets: SecretsConfigSchema.prefault({}),
   nodeId: z.string().optional(),
-  preferences: PreferencesConfigSchema.default(
-    PreferencesConfigSchema.parse({})
-  ),
+  preferences: PreferencesConfigSchema.prefault({}),
 });
 
 export type ControlPlaneConfig = z.infer<typeof ControlPlaneConfigSchema>;

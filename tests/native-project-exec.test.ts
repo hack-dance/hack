@@ -776,3 +776,227 @@ test("ordinary exec observes and pins a same-run container replacement completin
     truncated: false,
   });
 });
+
+test("HACK-3262: graph_service_exec_not_run releases a background command slot and is retryable", async () => {
+  const marker = join(
+    await realpath(await mkdtemp(join(tmpdir(), "native-exec-not-run-"))),
+    "exit-confirmed"
+  );
+  roots.push(join(marker, ".."));
+  const previous = process.env[NATIVE_EXIT_CONFIRMED_ENV];
+  process.env[NATIVE_EXIT_CONFIRMED_ENV] = marker;
+  try {
+    const opts = await fixture();
+    await expect(
+      nativeProjectExec({
+        ...opts,
+        service: "web",
+        argv: ["true"],
+        onLeaseWait: () => undefined,
+        invoke: async (request) => {
+          if (request.args[1] === "status") {
+            return snapshot();
+          }
+          if (request.args[1] === "refresh-dependencies") {
+            return refreshed();
+          }
+          throw new NativeRuntimeRequestError({
+            message:
+              "Service exec stopped before the command ran: creating the exec instance failed. No request was replayed; it is safe to retry.",
+            nativeCode: "graph_service_exec_not_run",
+          });
+        },
+      })
+    ).rejects.toThrow("safe to retry");
+    expect(await lstat(marker).catch(() => null)).not.toBeNull();
+  } finally {
+    restoreEnv(NATIVE_EXIT_CONFIRMED_ENV, previous);
+  }
+});
+
+test("native exec uses two-RPC fast path when owner proves dependency_refresh_noop and exec returns post_verified", async () => {
+  const opts = await fixture();
+  const calls: string[] = [];
+  const result = await nativeProjectExec({
+    ...opts,
+    service: "web",
+    argv: ["true"],
+    invoke: async (request) => {
+      calls.push(String(request.args[1]));
+      if (request.args[1] === "status") {
+        const base = snapshot();
+        return {
+          ...base,
+          receipt: {
+            ...base.receipt,
+            relay_startup: {
+              control_root: "/tmp/control",
+              services: {},
+            },
+          },
+          owner_status: {
+            kind: "value",
+            value: {
+              ok: true,
+              run: run.run,
+              phase: "ready-observed",
+              plan: run.planId,
+              generation: refreshed().generation,
+              foreground_alive: true,
+              runtime_verified: true,
+              runtime_error: null,
+              dependency_refresh_noop: true,
+              publisher_ports: [],
+              service_images: {},
+            },
+          },
+        };
+      }
+      if (request.args[1] === "exec") {
+        expect(
+          request.args[request.args.indexOf("--expect-generation") + 1]
+        ).toBe(refreshed().generation);
+        return {
+          exit_code: 0,
+          stdout_base64: Buffer.from("ok\n").toString("base64"),
+          stderr_base64: "",
+          truncated: false,
+          post_verified: true,
+        };
+      }
+      throw new Error(`unexpected runtime call: ${request.args.join(" ")}`);
+    },
+  });
+  expect(calls).toEqual(["status", "exec"]);
+  expect(result).toEqual({
+    exitCode: 0,
+    stdout: Buffer.from("ok\n"),
+    stderr: Buffer.alloc(0),
+    truncated: false,
+  });
+});
+
+test("native exec post_verified still refuses when project mapping changes during exec", async () => {
+  const opts = await fixture();
+  const calls: string[] = [];
+  await expectClosedRefusal(
+    nativeProjectExec({
+      ...opts,
+      service: "web",
+      argv: ["true"],
+      invoke: async (request) => {
+        calls.push(String(request.args[1]));
+        if (request.args[1] === "status") {
+          const base = snapshot();
+          return {
+            ...base,
+            receipt: {
+              ...base.receipt,
+              relay_startup: {
+                control_root: "/tmp/control",
+                services: {},
+              },
+            },
+            owner_status: {
+              kind: "value",
+              value: {
+                ok: true,
+                run: run.run,
+                phase: "ready-observed",
+                plan: run.planId,
+                generation: refreshed().generation,
+                foreground_alive: true,
+                runtime_verified: true,
+                runtime_error: null,
+                dependency_refresh_noop: true,
+                publisher_ports: [],
+                service_images: {},
+              },
+            },
+          };
+        }
+        if (request.args[1] === "exec") {
+          await saveNativeProjectRun({
+            ...opts.scope,
+            run: {
+              ...run,
+              run: "e".repeat(64),
+            },
+          });
+          return {
+            exit_code: 0,
+            stdout_base64: "",
+            stderr_base64: "",
+            truncated: false,
+            post_verified: true,
+          };
+        }
+        throw new Error(`unexpected runtime call: ${request.args.join(" ")}`);
+      },
+    }),
+    "Native project run mapping is unsafe, changed, or owned by another run"
+  );
+  expect(calls).toEqual(["status", "exec"]);
+});
+
+test("native exec falls back to refresh-dependencies when dependency_refresh_noop is false", async () => {
+  const opts = await fixture();
+  const calls: string[] = [];
+  await nativeProjectExec({
+    ...opts,
+    service: "web",
+    argv: ["true"],
+    invoke: async (request) => {
+      calls.push(String(request.args[1]));
+      if (request.args[1] === "status") {
+        const base = snapshot();
+        return {
+          ...base,
+          receipt: {
+            ...base.receipt,
+            relay_startup: {
+              control_root: "/tmp/control",
+              services: {},
+            },
+          },
+          owner_status: {
+            kind: "value",
+            value: {
+              ok: true,
+              run: run.run,
+              phase: "ready-observed",
+              plan: run.planId,
+              generation: refreshed().generation,
+              foreground_alive: true,
+              runtime_verified: true,
+              runtime_error: null,
+              dependency_refresh_noop: false,
+              publisher_ports: [],
+              service_images: {},
+            },
+          },
+        };
+      }
+      if (request.args[1] === "refresh-dependencies") {
+        return refreshed();
+      }
+      if (request.args[1] === "exec") {
+        return {
+          exit_code: 0,
+          stdout_base64: "",
+          stderr_base64: "",
+          truncated: false,
+          post_verified: true,
+        };
+      }
+      throw new Error(`unexpected runtime call: ${request.args.join(" ")}`);
+    },
+  });
+  expect(calls).toEqual([
+    "status",
+    "refresh-dependencies",
+    "status",
+    "exec",
+    "status",
+  ]);
+});

@@ -60,6 +60,8 @@ mod setup_screen;
 mod setup_view;
 mod sidebar_view;
 mod stats_view;
+#[cfg(target_os = "macos")]
+mod system_quit;
 #[cfg(hack_terminal)]
 mod terminal;
 mod theme;
@@ -308,6 +310,12 @@ fn main() {
         eprintln!("Screenshot options need a build with --features screenshots");
         std::process::exit(2);
     }
+    #[cfg(target_os = "macos")]
+    if !system_quit::install() {
+        eprintln!(
+            "Could not install the macOS quit handler. Save Config changes before logging out."
+        );
+    }
     gpui_kit::application()
         .with_assets(hack_desktop_ui::icons::Assets)
         .run(move |cx| {
@@ -408,6 +416,8 @@ fn main() {
                 })
             })
             .expect("failed to open the window");
+            #[cfg(target_os = "macos")]
+            system_quit::watch(window, &app, args.hidden, cx);
             #[cfg(hack_terminal)]
             if let Some(steps) = drive_steps {
                 let win = drive::Win { window, app };

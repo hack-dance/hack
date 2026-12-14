@@ -13,7 +13,10 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PROJECT_ENV_KEY_FILENAME } from "../src/constants.ts";
-import { renderManagedComposeEnvOverride } from "../src/lib/compose-managed-env.ts";
+import {
+  GENERATED_COMPOSE_ENV_OVERRIDE_HEADER,
+  renderManagedComposeEnvOverride,
+} from "../src/lib/compose-managed-env.ts";
 import {
   setProjectEnvValue,
   unsetProjectEnvValue,
@@ -480,3 +483,44 @@ test("Compose pull uses the selected managed environment for image interpolation
     "fixture-staging\n"
   );
 });
+
+test("up and restart keep generated env/override files at mode 0600 with do-not-read header under umask 022 (HACK-3259)", async () => {
+  const previousUmask = process.umask(0o022);
+  try {
+    const up = await runCli({ args: ["up", "--detach", "--json"] });
+    expect(up.exitCode).toBe(0);
+    expectNoCanary(up);
+
+    const internalDir = join(projectRoot, ".hack", ".internal");
+    const checkInternalOverrides = async () => {
+      const entries = (await readdir(internalDir)).filter((name) =>
+        name.endsWith(".override.yml")
+      );
+      expect(entries).toContain("compose.env.override.yml");
+      for (const name of entries) {
+        expect((await lstat(join(internalDir, name))).mode & 0o777).toBe(0o600);
+      }
+      expect(
+        (await readFile(overridePath, "utf8")).startsWith(
+          GENERATED_COMPOSE_ENV_OVERRIDE_HEADER
+        )
+      ).toBe(true);
+    };
+
+    await checkInternalOverrides();
+
+    // Loosen existing generated overrides to 0644 and verify restart tightens them back to 0600.
+    for (const name of (await readdir(internalDir)).filter((entry) =>
+      entry.endsWith(".override.yml")
+    )) {
+      await chmod(join(internalDir, name), 0o644);
+    }
+
+    const restart = await runCli({ args: ["restart", "--json"] });
+    expect(restart.exitCode).toBe(0);
+    expectNoCanary(restart);
+    await checkInternalOverrides();
+  } finally {
+    process.umask(previousUmask);
+  }
+}, 120_000);

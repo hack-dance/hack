@@ -28,7 +28,7 @@ body {
   --panel: #f6f5f0;
   --ink: #15161b;
   --dim: #55544e;
-  --faint: #96938a;
+  --faint: #5f5d55;
   --line: #d3d0c6;
   --cy: #15161b;
   --mg: #cc2c74;
@@ -58,7 +58,7 @@ body {
   --panel: #131312;
   --ink: #e9e4d6;
   --dim: #a09c8e;
-  --faint: #615f58;
+  --faint: #8e8a7e;
   --line: #2a2926;
   --cy: #e9e4d6;
   --mg: #f272ac;
@@ -377,6 +377,7 @@ body {
   padding: 44px 0 16px;
   font-size: 12.5px;
   line-height: 1.5;
+  overflow-x: auto;
 }
 .home .tree button {
   all: unset;
@@ -977,9 +978,10 @@ body {
   }
   .home .doors {
     width: 100%;
+    flex-wrap: wrap;
   }
   .home .door {
-    flex: 1;
+    flex: 1 1 120px;
     min-width: 0;
   }
   .home .console {

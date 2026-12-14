@@ -1,11 +1,19 @@
-import type { ProjectContext } from "../lib/project.ts";
+import {
+  findProjectContextAtRoot,
+  type ProjectContext,
+} from "../lib/project.ts";
 import {
   normalizeProjectName,
   PROJECT_NAME_PATTERN,
   PROJECT_SELECTOR_PATTERN,
 } from "../lib/project-name.ts";
-import { resolveRegisteredProjectByName } from "../lib/projects-registry.ts";
+import {
+  type RegisteredProject,
+  readProjectsRegistry,
+  selectRegisteredProjectByName,
+} from "../lib/projects-registry.ts";
 import { CliUsageError } from "./command.ts";
+import { selectedRegistration } from "./selected-checkout.ts";
 
 /**
  * Parsing and resolution of the shared `--project <name>` option.
@@ -69,6 +77,75 @@ export class UnknownProjectUsageError extends CliUsageError {
   }
 }
 
+function borrowedCheckout(
+  projects: readonly RegisteredProject[],
+  name: string | null
+): ReturnType<typeof selectedRegistration.getStore> {
+  const selected = selectedRegistration.getStore();
+  if (!selected || name !== selected.name) {
+    return;
+  }
+  const active = selectRegisteredProjectByName({ projects, name });
+  const { project } = selected;
+  if (active) {
+    if (
+      active.repoRoot !== project.repoRoot ||
+      active.projectDirName !== project.projectDirName
+    ) {
+      throw new CliUsageError(
+        "The registered checkout changed during engine selection. Select the checkout by path."
+      );
+    }
+    return;
+  }
+  return selected;
+}
+
+export function commandRegistrations(
+  projects: readonly RegisteredProject[],
+  name: string | null
+): readonly RegisteredProject[] {
+  const selected = borrowedCheckout(projects, name);
+  if (!(selected && "missingFrom" in selected)) {
+    return projects;
+  }
+  const { project } = selected;
+  // Only the named checkout is visible here. Its other home's automatic
+  // start policy and permissions do not apply to the selected engine.
+  const {
+    id,
+    name: registeredName,
+    repoRoot,
+    projectDir,
+    projectDirName,
+    createdAt,
+    devHost,
+    worktrees,
+  } = project;
+  return [
+    {
+      id,
+      name: registeredName,
+      repoRoot,
+      projectDir,
+      projectDirName,
+      createdAt,
+      devHost,
+      worktrees,
+    },
+  ];
+}
+
+export async function commandRegistration(name: string) {
+  const { projects } = await readProjectsRegistry();
+  const project =
+    borrowedCheckout(projects, name)?.project ??
+    selectRegisteredProjectByName({ projects, name });
+  return project
+    ? { repoRoot: project.repoRoot, projectDirName: project.projectDirName }
+    : null;
+}
+
 /**
  * Resolve `--project` to a registered project, or throw a usage error that
  * follows the echo rule above. Malformed arguments are refused before the
@@ -80,9 +157,13 @@ export async function resolveRegisteredProjectOption(input: {
   const selector = parseProjectSelectorOption({
     projectOpt: input.projectOpt,
   });
-  const project = await resolveRegisteredProjectByName({
-    name: selector.name,
-  });
+  const registration = await commandRegistration(selector.name);
+  const project =
+    registration &&
+    (await findProjectContextAtRoot({
+      projectRoot: registration.repoRoot,
+      projectDirName: registration.projectDirName,
+    }));
   if (!project) {
     throw new UnknownProjectUsageError(selector);
   }

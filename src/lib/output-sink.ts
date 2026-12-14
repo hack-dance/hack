@@ -23,14 +23,18 @@ export const OUTPUT_DRAIN_GRACE_MS = 1000;
  * dropped; reading continues.
  */
 export function pumpOutput(opts: {
-  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stdout?: ReadableStream<Uint8Array> | null;
   readonly stderr: ReadableStream<Uint8Array>;
   readonly sink: OutputSink;
 }): { settle(graceMs?: number): Promise<void> } {
-  const readers = [
-    { reader: opts.stdout.getReader(), stream: "stdout" as const },
-    { reader: opts.stderr.getReader(), stream: "stderr" as const },
-  ];
+  const readers: {
+    readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+    readonly stream: "stdout" | "stderr";
+  }[] = [];
+  if (opts.stdout) {
+    readers.push({ reader: opts.stdout.getReader(), stream: "stdout" });
+  }
+  readers.push({ reader: opts.stderr.getReader(), stream: "stderr" });
   const drained = Promise.allSettled(
     readers.map(async ({ reader, stream }) => {
       for (;;) {

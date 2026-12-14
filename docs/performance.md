@@ -1,5 +1,7 @@
 # Runtime performance diagnostics
 
+> Contributor reference: this page documents internal performance diagnostics and benchmark harnesses for Hack contributors rather than end-user CLI workflows.
+
 Use bounded, repeated measurements against the same inventory. Record CLI version,
 container IDs, daemon freshness and the workload window. A healthy endpoint is not
 evidence that every project is fast. Avoid treating stopped containers, large RSS,
@@ -8,8 +10,11 @@ or bind mounts as a cause without measuring the associated work.
 The CLI loads its terminal renderer only when a TUI handler is selected after
 project resolution. Help, version output and the TUI's
 non-TTY refusal keep their ordinary parser behavior without initializing OpenTUI.
-This changes the startup import path; it does not establish a measured CPU or
-memory improvement.
+The MCP server, candidate bundle verifier and QR renderers also load only in
+the operations that use them. Nested control-plane defaults are parsed on
+demand, with fresh objects for each read. The startup tests check module
+loading in a fresh process. Measure the compiled executable separately for
+CPU, memory and latency.
 
 Compiled executables (`bun run build`, release and candidate builds) carry a
 JavaScriptCore bytecode cache (`--bytecode --format=esm`), so a start does not parse
@@ -45,6 +50,71 @@ the whole window, so it is a lower bound. Compare runs only on the same host,
 executable build and engine load.
 
 ## Runtime footprint benchmark
+
+### Matched native and Compose harness
+
+`scripts/benchmark-native-perf.ts --dry-run` prints its plan without creating
+runtime state. A real run needs a dedicated native slot. `--work-root` names an
+existing short **parent** directory: the harness exclusively creates a new
+`hnp-*` child and never reuses the parent's existing project or home directories.
+The default parent is the system temporary directory, canonicalized for sockets.
+
+Use `--bundle` to select a CLI and executor together, or set `--hack` and
+`--native-tool` separately. The harness passes the resolved executor to the CLI
+through `HACK_NATIVE_BINARY` and uses it directly for runtime status and teardown.
+
+Each shape starts with a fresh native home. The harness runs `native setup` in
+that home before timing the first start. For offline setup pass
+`--engine-archive <file> --network-tools-directory <directory>`. The older
+`--docker-archive` spelling is an alias for `--engine-archive`. Include
+`--builder <file>` for `multi-service` or `all` because the API builds an image.
+To consent to pinned downloads instead, pass `--accept-downloads` alone.
+The dry run prints the planned setup arguments without requiring these inputs.
+Setup failure stops the run before either engine starts and leaves an
+inconclusive result.
+
+Give each run a fresh output directory. The default run measures uninstrumented
+commands. Use a separate diagnostic run with `--capture-timings` for first start,
+warm start, status and shutdown. On a CLI with restart timing support,
+`--restart-timings` adds restart to that set. Each requested trace must contain a
+successful CLI total. Diagnostic runs omit speed ratios. First starts are also
+unscored because Compose may already have images in its shared cache.
+
+On interruption it stops starting work, awaits in-flight commands, and attempts
+every registered teardown before deleting owned state and releasing the exact
+lock it created. Failed teardown, uncertain process inspection, or an endpoint
+that still accepts TCP connections retains state and the lock for manual recovery.
+Inspect the retained run and finish its teardown before removing its lock. Shared
+Docker image tags and build caches are retained, even after an inspect failure.
+`--keep-homes` retains successfully stopped state as well.
+
+Readiness requires HTTP 200 from the identity installed in the isolated fixture.
+Both shapes write and read back a unique Postgres value, then check it outside
+the timed interval after warm start, restart, wake and stopped-pool startup.
+Both engines poll during restart so the first response from a new application
+boot can be timed before the command returns. A failed command or missing
+pre-restart boot leaves readiness inconclusive. Sleep records command return.
+Wake keeps the publisher open and requires the
+same application boot observed before sleep and independent `ps --json` readback
+of the same run and containers changing from running to paused. Without that
+transition, the wake result stays inconclusive. `--port-base` selects four consecutive
+loopback ports (default 18441). Missing marker readback, old responders, timeouts and load-gate failures
+cannot qualify a successful readiness sample. Flagged samples are never used as
+a fallback. Paired comparisons use the intersection of qualified pair IDs on both
+engines; unmatched observations remain raw diagnostics. All launch modes read the
+benchmark port, environment and network settings from the copied base Compose file.
+The harness writes each timed sample to `samples.jsonl` before reporting an error.
+A command failure, missing proof or load violation makes the run exit nonzero.
+Inspect `inconclusive.json` and the saved samples before retrying in a fresh directory.
+The `hack-native-perf-matched/1` result retains raw samples, per-pair ratios
+and distribution summaries. The table divides the two arm medians.
+
+CLI CPU, VM CPU and physical footprint have different scopes. The loop CPU
+window includes both arms and idle time. Short-lived helpers may escape the
+snapshots. Each window reports the largest footprint observed during that
+window and keeps process lifetime peaks separately. Compose VM totals include
+unrelated workloads. Its logical image sizes cannot be compared with allocated
+native home bytes. These observations cannot establish a resource ratio.
 
 `scripts/benchmark-runtime-footprint.ts` runs one project on one backend and records
 what a developer waits for and what the runtime holds while idle. Run it once per
@@ -564,7 +634,7 @@ already-running clients or their shared backend.
 
 The current isolated pool contract requires `network=false`, no published TCP
 ports, and absent/null CIDR and DNS-host policies in the pinned provider record.
-SmolVM can activate networking from ports or nonempty policies independently of
+The VM provider can activate networking from ports or nonempty policies independently of
 the network Boolean. The candidate checks all of these before invoking machine
 start, and rechecks the persisted record during running-state audits. Explicit
 empty policy overrides are refused too: they are not the captured default record.
@@ -623,7 +693,7 @@ Provider CLI helpers must be built for the selected checkout; do not bypass the
 checkout identity check. Research admission retains its stricter raw-free-RAM floor.
 
 Direct provider experiments must also isolate disk-template expansion: copy the
-pinned compressed templates into the fixture HOME's `.smolvm` directory before
+pinned compressed templates into the fixture HOME's provider directory before
 launch. Otherwise the provider can expand raw sparse templates beside its shared
 executable and invalidate the verified artifact tree. Candidate preparation already
 uses private templates. Account for generated caches alongside VM disks, and never
@@ -665,7 +735,7 @@ malicious authorized peer. Guest relay integration, stale boot/owner registratio
 TLS/name qualification and matched resource measurements remain open.
 
 
-A bounded macOS probe of the then-pinned SmolVM 1.14.3 `--mount-socket` path verified
+A bounded macOS probe of the mounted Unix/vsock socket path verified
 64-KiB byte exchange and restart with recorded networking disabled. This offers a
 guest-to-host Unix transport without enabling gateway IP routing/NAT. It is not yet
 a transparent stream or a managed application endpoint: the same client calling
@@ -678,8 +748,7 @@ The probe also confirmed guest socket mode 777 and that the raw mount reconnects
 to a replacement host socket at the same path. Mount configuration alone therefore
 does not establish service authorization or endpoint generation. Keep service/boot
 authorization and the owned host connection guard in the relay design; do not map
-application aliases directly to this raw path. SmolVM's `--network none` means a
-named network called `none` and enables networking. To qualify disabled networking,
+application aliases directly to this raw path. To qualify disabled networking,
 omit network-enabling flags and assert the persisted configuration before boot.
 These are functional transport findings, not a resource or latency comparison.
 
@@ -880,7 +949,7 @@ more changes that contract, not just its cost:
 
 Every command therefore still opens with a full proof.
 
-**Host-side store checks (HACK-1440).** Each proof step also rechecks the private
+**Host-side store checks.** Each proof step also rechecks the private
 store on the host: every held store directory gets an `lstat` identity, owner and mode
 check, plus a canonical-path check. One xattr-witness `up` made about 3,100 such
 rechecks. Two changes cut their file-system calls without dropping a check:

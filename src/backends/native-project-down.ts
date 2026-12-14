@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
+import { beginUpTiming, timedPhase } from "../lib/command-timings.ts";
 import { isRecord } from "../lib/guards.ts";
 import {
   resolveProjectEnvConfig,
@@ -224,6 +225,55 @@ async function selectForegroundOwner(opts: {
 }
 
 /**
+ * Returns true only when a direct `graph cleanup` RPC returned a complete,
+ * matching `stopped-data-retained` receipt whose container resources are all
+ * already recorded `absent` (the runtime verifies HTTP 404 absence and flushes
+ * `/storage` before committing that receipt). Any incomplete, older, mocked, or
+ * non-absent response returns false so the caller falls back to `inspect()`.
+ */
+function cleanupConfirmedStopped(
+  value: unknown,
+  run: NativeProjectRun
+): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+  let receipt: unknown;
+  if ("receipt" in value) {
+    if (
+      value.ok !== true ||
+      value.run !== run.run ||
+      value.phase !== "stopped-data-retained"
+    ) {
+      return false;
+    }
+    receipt = value.receipt;
+  } else {
+    receipt = value;
+  }
+  if (
+    !(
+      isRecord(receipt) &&
+      sameRun(receipt, run) &&
+      receipt.phase === "stopped-data-retained"
+    )
+  ) {
+    return false;
+  }
+  for (const resource of Object.values(
+    receipt.resources as Record<string, unknown>
+  )) {
+    if (!isRecord(resource)) {
+      return false;
+    }
+    if (resource.kind === "container" && resource.phase !== "absent") {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * After selected predecessor recovery is handled, dispatch a live/absent owner
  * to ordinary authenticated cleanup, or a provably recoverable dead owner to same-boot
  * recovery. The runtime revalidates process death and exact inventories itself;
@@ -239,7 +289,7 @@ async function requestOwnedStop(opts: {
   readonly verb: DownVerb;
   readonly ownerExitWaitMs?: number;
   readonly notice?: (line: string) => void;
-}): Promise<void> {
+}): Promise<unknown> {
   const selection = opts.selection;
   if (
     selection === undefined ||
@@ -247,7 +297,7 @@ async function requestOwnedStop(opts: {
     selection.foreground === "running"
   ) {
     try {
-      await opts.invoke({
+      return await opts.invoke({
         runtime: opts.runtime,
         cwd: opts.projectRoot,
         args: ["graph", "cleanup", "--run-id", opts.run.run, "--json"],
@@ -265,13 +315,13 @@ async function requestOwnedStop(opts: {
         error.nativeCode === "graph_owner_recovery"
       ) {
         await stopAfterOwnerGone(opts);
-        return;
+        return undefined;
       }
       throw error;
     }
-    return;
   }
   await recoverLiveOwner({ ...opts, expectReceipt: selection.receiptSha256 });
+  return undefined;
 }
 
 /** About an owner's own retaining stop and its publication retirement, with margin. */
@@ -1183,6 +1233,7 @@ async function nativeProjectDownOnce(opts: {
       }
     }
   }
+  const endObserve = beginUpTiming("cli.down.observe");
   let initial = await inspectOrStartStoppedPool({
     inspect,
     startStoppedPool: opts.startStoppedPool === true,
@@ -1484,6 +1535,8 @@ async function nativeProjectDownOnce(opts: {
       elapsedMs: slept.elapsedMs,
     } as const;
   }
+  endObserve?.();
+  const endBefore = beginUpTiming("cli.down.before");
   const session = hooks
     ? await openLiveDownHookSession({
         scope: opts.scope,
@@ -1525,26 +1578,33 @@ async function nativeProjectDownOnce(opts: {
     }
   }
   await opts.beforeCleanup?.(run);
-  await requestOwnedStop({
-    runtime: opts.runtime,
-    projectRoot: opts.scope.projectRoot,
-    scope: opts.scope,
-    run,
-    invoke,
-    selection,
-    verb,
-    ownerExitWaitMs: opts.ownerExitWaitMs,
-    notice: opts.notice,
-  });
-  verify(await inspect(), run, true);
-  await opts.retireHostProcesses?.(run);
-  await opts.after?.(run);
-  if (hooks && session) {
-    await session.after(() =>
-      hooks.run({ phase: "after", run, graphStopped: true })
-    );
+  endBefore?.();
+  const cleanupResult = await timedPhase("cli.down.cleanup", () =>
+    requestOwnedStop({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      scope: opts.scope,
+      run,
+      invoke,
+      selection,
+      verb,
+      ownerExitWaitMs: opts.ownerExitWaitMs,
+      notice: opts.notice,
+    })
+  );
+  if (opts.recover === true || !cleanupConfirmedStopped(cleanupResult, run)) {
+    verify(await timedPhase("cli.down.verify", () => inspect()), run, true);
   }
-  await wait();
+  await timedPhase("cli.down.after", async () => {
+    await opts.retireHostProcesses?.(run);
+    await opts.after?.(run);
+    if (hooks && session) {
+      await session.after(() =>
+        hooks.run({ phase: "after", run, graphStopped: true })
+      );
+    }
+  });
+  await timedPhase("cli.down.finalize.wait", () => wait());
   await clearFailure();
   return {
     backend: "native",

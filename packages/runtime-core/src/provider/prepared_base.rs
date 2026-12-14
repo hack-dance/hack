@@ -107,11 +107,8 @@ pub struct Receipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pins {
-    /// The upstream SmolVM release whose guest inputs (templates and agent rootfs) the base
-    /// was built from; Hack's host-library builds of one release share it.
-    pub smolvm_version: String,
-    /// SHA-256 of that upstream release's official archive.
-    pub smolvm_archive_sha256: String,
+    /// The `hack-vmm` provider version whose guest inputs the base was built from.
+    pub vmm_version: String,
     /// The pool's private agent rootfs digest: the overlay is an upper layer over exactly it.
     pub agent_rootfs_sha256: String,
     pub engine_version: String,
@@ -125,10 +122,7 @@ impl Pins {
     /// This candidate's pins for a pool with `profile` and agent rootfs digest `rootfs_digest`.
     pub fn current(profile: Profile, rootfs_digest: &str) -> Self {
         Self {
-            // The upstream release, not Hack's build of it: a base's disks derive only from
-            // the release's guest inputs, which every build of that release carries unchanged.
-            smolvm_version: artifact::UPSTREAM_VERSION.into(),
-            smolvm_archive_sha256: artifact::UPSTREAM_ARCHIVE_SHA256.into(),
+            vmm_version: artifact::VMM_PROVIDER_VERSION.into(),
             agent_rootfs_sha256: rootfs_digest.into(),
             engine_version: artifact::ENGINE_VERSION.into(),
             engine_sha256: artifact::ENGINE_SHA256.into(),
@@ -251,7 +245,7 @@ impl Receipt {
             return Err(invalid("names a different base"));
         }
         let pins = &self.pins;
-        if !hex(&pins.smolvm_archive_sha256, 64)
+        if pins.vmm_version.is_empty()
             || !hex(&pins.agent_rootfs_sha256, 64)
             || !hex(&pins.engine_sha256, 64)
             || !hex(&pins.network_tools_identity, 64)
@@ -315,12 +309,7 @@ impl PublishedBase {
             ));
         }
         let fields = [
-            ("SmolVM version", &base.smolvm_version, &pool.smolvm_version),
-            (
-                "SmolVM archive",
-                &base.smolvm_archive_sha256,
-                &pool.smolvm_archive_sha256,
-            ),
+            ("hack-vmm version", &base.vmm_version, &pool.vmm_version),
             (
                 "agent rootfs",
                 &base.agent_rootfs_sha256,

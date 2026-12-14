@@ -59,6 +59,7 @@ import { isRecord } from "./guards.ts";
 import { nativeComposeListingRuntime } from "./native-compose-listing.ts";
 import { withProcessDeadline } from "./process-deadline.ts";
 import {
+  findProjectContextAtRoot,
   type ProjectConfig,
   type ProjectLifecycleCommand,
   type ProjectLifecycleProcess,
@@ -126,7 +127,12 @@ type BranchCopy = {
   readonly name: string;
   readonly checkout: BranchInstanceCheckout;
   readonly url: string | null;
+  readonly devHost?: string | null;
+  readonly openUrl?: ProjectView["openUrl"];
+  readonly serviceHosts?: Readonly<Record<string, readonly string[]>> | null;
   readonly definedServices: readonly string[];
+  readonly serviceReadiness?: Readonly<Record<string, ServiceReadiness>>;
+  readonly serviceActivation?: ComposeServiceActivation;
   readonly recorded: boolean;
   readonly composeProject: string | null;
   readonly composeProjectUnresolved?: boolean;
@@ -825,6 +831,7 @@ async function describeBranchInstances(opts: {
     registration: opts.registration,
     checkouts,
     settingsFor,
+    siteHostsFor,
     checkoutComposeName: opts.checkoutComposeName,
     runtime: opts.allRuntime,
     gitWorktrees: opts.gitWorktrees,
@@ -1014,6 +1021,9 @@ async function describeBranchCopies(opts: {
   readonly settingsFor: (
     checkout: BranchInstanceCheckout
   ) => Promise<CheckoutOpenSettings | null>;
+  readonly siteHostsFor: (
+    projectDir: string
+  ) => Promise<Readonly<Record<string, readonly string[]>> | null>;
 }): Promise<readonly BranchCopy[]> {
   const worktrees = opts.registration.worktrees ?? [];
   const gitWorktrees = opts.gitWorktrees;
@@ -1064,12 +1074,19 @@ async function describeBranchCopies(opts: {
         exists,
         branches,
       });
-      const compose =
-        branches.size > 0 && config
-          ? await readComposeServices({
-              composeFile: project.composeFile,
-            }).catch(() => null)
-          : null;
+      const [compose, baseServiceHosts] =
+        branches.size > 0
+          ? await Promise.all([
+              config
+                ? readComposeServices({
+                    composeFile: project.composeFile,
+                  }).catch(() => null)
+                : Promise.resolve(null),
+              settings
+                ? opts.siteHostsFor(checkout.projectDir)
+                : Promise.resolve(null),
+            ])
+          : ([null, null] as const);
       const nameFor = (forBranch: boolean) =>
         compose && config
           ? opts.checkoutComposeName({
@@ -1098,27 +1115,59 @@ async function describeBranchCopies(opts: {
                 canonicalPath(checkout.projectDir)
           )
         : undefined;
-      return [...branches].map(([branch, name]) => ({
-        branch,
-        name,
-        checkout,
-        definedServices: compose?.names ?? [],
-        recorded: branch !== null && usage.has(branch),
-        composeProject:
-          branch === null
-            ? worktreeBase
-            : composeBranchName(branchBase, branch),
-        composeProjectUnresolved:
-          compose !== null &&
-          (branch === null
-            ? worktreeUsesBase && worktreeBase === null
-            : branchBase === null),
-        ...(branch === null && baseRuntime ? { runtime: baseRuntime } : {}),
-        url:
+      return [...branches].map(([branch, name]) => {
+        const open =
           settings && (branch || worktreeUsesBase)
-            ? (resolvePrimaryOpenUrl({ settings, branch })?.url ?? null)
-            : null,
-      }));
+            ? resolvePrimaryOpenUrl({ settings, branch })
+            : null;
+        let copyDevHost: string | null | undefined;
+        if (settings) {
+          if (settings.devHost) {
+            copyDevHost = branch
+              ? `${branch}.${settings.devHost}`
+              : settings.devHost;
+          } else {
+            copyDevHost = null;
+          }
+        }
+        const copyServiceHosts =
+          settings && branch !== null
+            ? configBranchServiceHosts({
+                baseServiceHosts,
+                settings,
+                branch,
+              })
+            : undefined;
+        return {
+          branch,
+          name,
+          checkout,
+          definedServices: compose?.names ?? [],
+          ...(compose
+            ? {
+                serviceReadiness: compose.readiness,
+                serviceActivation: compose.activation,
+              }
+            : {}),
+          ...(copyDevHost !== undefined ? { devHost: copyDevHost } : {}),
+          ...(open ? { openUrl: open } : {}),
+          ...(copyServiceHosts !== undefined
+            ? { serviceHosts: copyServiceHosts }
+            : {}),
+          recorded: branch !== null && usage.has(branch),
+          composeProject:
+            branch === null
+              ? worktreeBase
+              : composeBranchName(branchBase, branch),
+          composeProjectUnresolved:
+            compose !== null &&
+            (branch === null
+              ? worktreeUsesBase && worktreeBase === null
+              : branchBase === null),
+          ...(branch === null && baseRuntime ? { runtime: baseRuntime } : {}),
+          url: open?.url ?? null,
+        };
+      });
     })
   );
   return copies.flat();
@@ -1185,6 +1234,36 @@ async function readableCheckoutConfig(
     // A native, conflicting or unreadable checkout cannot supply a Compose target.
     return null;
   }
+}
+
+/** A cached worktree row can outlive its Compose owner or auto-branch setting.
+ * Resolve the current target of `--path` before suggesting a base restart. */
+export async function currentWorktreeBaseServices(opts: {
+  readonly projectRoot: string;
+  readonly projectDir: string;
+  readonly composeProject: string;
+  readonly deadline: number;
+}): Promise<readonly string[] | null> {
+  const project = await findProjectContextAtRoot(opts);
+  if (!project || canonicalPath(project.projectDir) !== opts.projectDir) {
+    return null;
+  }
+  const cfg = await readableCheckoutConfig(project);
+  if (!cfg || resolveWorktreeAutoBranch(cfg)) {
+    return null;
+  }
+  const compose = await readComposeServices(project);
+  if (!compose) {
+    return null;
+  }
+  const owner = await withProcessDeadline(opts.deadline, () =>
+    resolveDesktopComposeProjectName({
+      project,
+      cfg,
+      composeName: compose.name,
+    })
+  );
+  return owner === opts.composeProject ? compose.names : null;
 }
 
 /**

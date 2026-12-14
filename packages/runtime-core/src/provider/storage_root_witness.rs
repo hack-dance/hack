@@ -173,6 +173,16 @@ impl Request {
     pub(crate) fn is_seed(&self) -> bool {
         matches!(&self.operation, Operation::Seed { .. })
     }
+    /// A response to a different operation cannot prove this request settled.
+    pub(crate) fn decode_reply(&self, bytes: &[u8]) -> Result<Observation, CandidateError> {
+        let reply = Observation::decode(bytes)?;
+        match (&self.operation, reply) {
+            (Operation::Root, reply @ Observation::Root(_))
+            | (Operation::Seed { .. }, reply @ Observation::Seeded)
+            | (Operation::Verify { .. }, reply @ Observation::Verified) => Ok(reply),
+            _ => Err(refused()),
+        }
+    }
     pub(crate) fn encode(&self) -> Vec<u8> {
         match &self.operation {
             Operation::Root => format!("{MAGIC}\nroot\n{}\n", self.volume).into_bytes(),

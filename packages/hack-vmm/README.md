@@ -50,7 +50,27 @@ integration gaps, see the [Linux development runbook](../../docs/native/linux-kv
 - After continuous `0` active workloads for `idle_freeze_delay_ms` (default `60_000 ms`), `PowerController` transitions `Running -> Quiescing -> Frozen`.
 - Incoming socket activity (`on_socket_activity`) while `Frozen` transitions immediately to `Thawing { sync_clock_ns }` and emits `ThawVcpus` followed by `SyncClock { host_unix_ns }` (`hack-vm-protocol` v2 `CAP_POWER`).
 
+### 7. Per-boot guest agent
+
+Runtime-managed `machine start` takes `--boot-agent PATH AGENT_SHA256 MACHINE_SHA256`.
+The hashes cover the actual agent bytes and the exact audited `machine.json`.
+The provider rechecks the record under the machine lock and stages the same
+bytes it hashed while holding `vm.lock`. A digest failure leaves the previous
+root filesystem in place. The worker uses the staged root filesystem, and
+the agent selection is never written back to the machine. Standalone starts
+without this option still use the saved specification.
+
 ## Verification
+
+Direct `hack-vmm stack up` starts services in topological `depends_on` order.
+After each service starts, its TCP forwards are enabled and its optional
+`health_http_path` must pass before the next service starts. A failed probe aborts
+startup before dependents start. Services without a probe require only startup.
+Readiness waiting keeps the agent control session alive across its idle deadline.
+
+The `bench-stack` HTTP proxy accepts connections on a nonblocking listener.
+Each accepted TCP connection uses blocking I/O with a five-second timeout so
+the client can send its first request after the guest bridge connects.
 
 Tests never spawn a real VM or hypervisor process:
 

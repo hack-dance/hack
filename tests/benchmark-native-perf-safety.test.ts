@@ -1,0 +1,709 @@
+import { describe, expect, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import {
+  type CommandSample,
+  sampleFailure,
+  summarizeCommandSamples,
+  summarizePairs,
+} from "../scripts/lib/native-perf-bench.ts";
+import {
+  acquireRunLock,
+  createRunRoot,
+  settleRun,
+} from "../scripts/lib/native-perf-ownership.ts";
+import {
+  portIsClosed,
+  restartWithProbe,
+  startWithProbe,
+  verifiedResponder,
+  verifiedSleep,
+} from "../scripts/lib/native-perf-probes.ts";
+import { nativeSetupInspection } from "./helpers/native-setup-inspection.ts";
+import { privateCliEnv } from "./helpers/private-cli-env.ts";
+
+describe("benchmark ownership and evidence", () => {
+  test("every required observation can invalidate a zero exit, with no raw diagnostics", () => {
+    const result = {
+      exitCode: 0,
+      stdout: "private text",
+      stderr: "private failure",
+    };
+    expect(sampleFailure({ result, closed: true })).toBeUndefined();
+    for (const evidence of [
+      { closed: false },
+      { first200Seconds: null },
+      { markerOk: false },
+      { slept: false },
+      { traced: false },
+    ]) {
+      expect(sampleFailure({ result, ...evidence })).toBeDefined();
+    }
+    const down = sampleFailure({
+      result: { ...result, exitCode: 1, stderr: "" },
+      closed: true,
+    });
+    expect(down).toContain("rc=1");
+    expect(down).not.toContain("private");
+    expect(
+      sampleFailure({
+        result: { ...result, exitCode: 9, stdout: "timed out: private" },
+      })
+    ).toContain("timeout");
+  });
+  test("paired comparisons use only the intersection of qualified round ids", () => {
+    const sample: CommandSample = {
+      pair: 1,
+      engine: "native",
+      command: "warm-up",
+      ok: true,
+      flagged: false,
+      exitCode: 0,
+      wallSeconds: 1,
+      first200Seconds: 2,
+      cliCpuSeconds: 0,
+      loadBefore: 0,
+      loadAfter: 0,
+    };
+    const observations: CommandSample[] = [
+      { ...sample, flagged: true },
+      { ...sample, engine: "compose" },
+      { ...sample, pair: 2 },
+      { ...sample, pair: 2, engine: "compose", flagged: true },
+      { ...sample, pair: 3, first200Seconds: null },
+      { ...sample, pair: 3, engine: "compose" },
+      { ...sample, pair: 4, ok: false },
+      { ...sample, pair: 4, engine: "compose" },
+    ];
+    expect(
+      summarizeCommandSamples(observations, "native", "warm-up", true).n
+    ).toBe(0);
+    expect(
+      summarizeCommandSamples(observations, "compose", "warm-up", true).n
+    ).toBe(0);
+    const valid: CommandSample[] = [
+      ...observations,
+      { ...sample, pair: 5 },
+      { ...sample, pair: 5, engine: "compose", first200Seconds: 4 },
+    ];
+    expect(
+      summarizeCommandSamples(valid, "native", "warm-up", true).samples
+    ).toEqual([2]);
+    expect(
+      summarizeCommandSamples(valid, "compose", "warm-up", true).samples
+    ).toEqual([4]);
+    expect(
+      summarizeCommandSamples(
+        [{ ...sample, command: "wake" }],
+        "native",
+        "wake",
+        true
+      ).n
+    ).toBe(1);
+    expect(observations).toHaveLength(8);
+    const matched = summarizePairs([
+      ...valid.map((item) => ({ ...item, applicationVerified: true })),
+      { ...sample, pair: 6, shape: "web-postgres" },
+      { ...sample, pair: 6, engine: "compose", shape: "multi-service" },
+    ]);
+    const http = matched.find(
+      (row) => row.command === "warm-up" && row.field === "first200Seconds"
+    );
+    expect(http?.pairIds).toEqual([5]);
+    expect(http?.composeOverNative.median).toBe(2);
+    expect(matched.find((row) => row.field === "wallSeconds")?.pairIds).toEqual(
+      [3, 5]
+    );
+    expect(
+      matched.find((row) => row.field === "cliCpuSeconds")?.composeOverNative.n
+    ).toBe(0);
+    expect(matched.some((row) => row.command === "first-start")).toBe(false);
+  });
+  test("wake evidence requires an observed running-to-paused transition on the same run and containers", () => {
+    const snapshot = (
+      phase: string,
+      state: string,
+      run = "owned-run",
+      container = "owned-container"
+    ) =>
+      JSON.stringify({
+        ok: true,
+        data: {
+          backend: "native",
+          status: "observed",
+          phase,
+          run,
+          items: [{ service: "web", state, container }],
+        },
+      });
+    const before = snapshot("ready-observed", "running");
+    expect(
+      verifiedSleep({
+        before,
+        after: snapshot("sleeping", "paused"),
+        services: ["web"],
+      })
+    ).toBe(true);
+    for (const after of [
+      snapshot("ready-observed", "running"),
+      snapshot("sleeping", "running"),
+      snapshot("sleeping", "paused", "other-run"),
+      snapshot("sleeping", "paused", "owned-run", "other-container"),
+      "{}",
+      "timeout",
+    ]) {
+      expect(verifiedSleep({ before, after, services: ["web"] })).toBe(false);
+    }
+    expect(
+      verifiedSleep({
+        before,
+        after: snapshot("sleeping", "paused"),
+        services: ["web", "db"],
+      })
+    ).toBe(false);
+  });
+  test("wake accepts its retained publisher only with the same verified boot", async () => {
+    const boot = {
+      status: 200,
+      identity: "owned",
+      expected: "owned",
+      boot: "sleeping-app",
+      requiredBoot: "sleeping-app",
+    };
+    const opts = {
+      closed: async () => false,
+      poll: async () => (verifiedResponder(boot) ? 0.01 : null),
+      start: async () => 0,
+      succeeded: (result: number) => result === 0,
+    };
+    await expect(startWithProbe(opts)).rejects.toThrow("already listening");
+    expect(
+      (await startWithProbe({ ...opts, requiredBoot: "sleeping-app" })).first200
+    ).toBe(0.01);
+    expect(verifiedResponder({ ...boot, boot: "restarted-app" })).toBe(false);
+    expect(verifiedResponder({ ...boot, identity: "foreign" })).toBe(false);
+  });
+  test("restart observes a new boot before the command returns", async () => {
+    const started = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const result = await restartWithProbe({
+      port: 18_441,
+      previousBoot: "old",
+      restart: async () => {
+        events.push("restart");
+        started.resolve();
+        await ready.promise;
+        events.push("return");
+        return { exitCode: 0, wallSeconds: 2 };
+      },
+      poll: async ({ previousBoot, port }) => {
+        await started.promise;
+        const responder = {
+          status: 200,
+          identity: "fixture",
+          expected: "fixture",
+          previousBoot,
+        };
+        for (const boot of ["old", "new"]) {
+          if (verifiedResponder({ ...responder, boot })) {
+            events.push(`${port}:${boot}`);
+            ready.resolve();
+            return 0.5;
+          }
+        }
+        ready.resolve();
+        return null;
+      },
+    });
+    expect(events).toEqual(["restart", "18441:new", "return"]);
+    expect(result.first200).toBe(0.5);
+    expect(result.res.wallSeconds).toBe(2);
+  });
+  test("restart with no baseline or a failed command cannot qualify readiness", async () => {
+    const opts = {
+      port: 18_442,
+      previousBoot: "old",
+      restart: async () => ({ exitCode: 1 }),
+      poll: async () => 0.1,
+    };
+    expect((await restartWithProbe(opts)).first200).toBeNull();
+    const result = await restartWithProbe({
+      ...opts,
+      previousBoot: undefined,
+      restart: async () => ({ exitCode: 0 }),
+    });
+    expect(result).toEqual({ res: { exitCode: 0 }, first200: null });
+  });
+  test("failed restart aborts and drains its outstanding probe", async () => {
+    let drained = false;
+    const result = await restartWithProbe({
+      port: 18_442,
+      previousBoot: "old",
+      restart: async () => ({ exitCode: 1 }),
+      poll: async ({ signal }) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        drained = true;
+        return null;
+      },
+    });
+    expect(result.first200).toBeNull();
+    expect(drained).toBe(true);
+  });
+  test("flagged and missing readiness samples never become successful timing fallbacks", () => {
+    const sample: CommandSample = {
+      pair: 1,
+      engine: "native",
+      command: "restart",
+      ok: true,
+      flagged: true,
+      exitCode: 0,
+      wallSeconds: 0.1,
+      first200Seconds: null,
+      cliCpuSeconds: 0,
+      loadBefore: 100,
+      loadAfter: 100,
+    };
+    expect(summarizeCommandSamples([sample], "native", "restart").n).toBe(0);
+    const unflagged = { ...sample, flagged: false };
+    expect(
+      summarizeCommandSamples(
+        [unflagged, { ...unflagged, engine: "compose" }],
+        "native",
+        "restart"
+      ).median
+    ).toBe(0.1);
+    expect(
+      summarizeCommandSamples([unflagged], "native", "restart", true).n
+    ).toBe(0);
+  });
+
+  test("exclusive roots preserve existing children and reject replaced locks", async () => {
+    const parent = mkdtempSync(
+      join(process.platform === "darwin" ? "/private/tmp" : "/tmp", "bp-")
+    );
+    try {
+      mkdirSync(join(parent, "wp"));
+      writeFileSync(join(parent, "wp/sentinel"), "keep");
+      const root = createRunRoot(parent);
+      const other = createRunRoot(parent);
+      expect(root.path).not.toBe(other.path);
+      const lockPath = join(parent, "lock");
+      const lock = acquireRunLock(lockPath);
+      renameSync(lockPath, join(parent, "original-lock"));
+      writeFileSync(lockPath, `foreign pid: ${process.pid}`);
+      expect(() => lock.release()).toThrow("ownership changed");
+      expect(readFileSync(lockPath, "utf8")).toContain("foreign");
+      await settleRun({
+        teardowns: [],
+        removeState: root.remove,
+        releaseLock: () => {},
+      });
+      expect(existsSync(other.path)).toBe(true);
+      expect(readFileSync(join(parent, "wp/sentinel"), "utf8")).toBe("keep");
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  test("failed teardown attempts remaining work and retains state and lock", async () => {
+    const calls: string[] = [];
+    await expect(
+      settleRun({
+        teardowns: [
+          async () => {
+            calls.push("failed");
+            throw new Error("fake engine failure");
+          },
+          async () => {
+            calls.push("settled");
+          },
+        ],
+        removeState: () => {
+          calls.push("remove");
+        },
+        releaseLock: () => {
+          calls.push("release");
+        },
+      })
+    ).rejects.toThrow("retained");
+    expect(calls).toEqual(["failed", "settled"]);
+  });
+
+  test("non-200 listeners and hung responders do not prove closure", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch: () => new Response("wrong", { status: 503 }),
+    });
+    const port = server.port;
+    if (!port) {
+      throw new Error("missing test port");
+    }
+    try {
+      expect(await portIsClosed(port)).toBe(false);
+    } finally {
+      await server.stop(true);
+    }
+    expect(await portIsClosed(port)).toBe(true);
+  });
+
+  test("readiness rejects wrong identity, missing evidence and the old boot", () => {
+    const valid = {
+      status: 200,
+      identity: "owned",
+      expected: "owned",
+      boot: "new",
+      previousBoot: "old",
+    };
+    expect(verifiedResponder(valid)).toBe(true);
+    for (const change of [
+      { status: 503 },
+      { identity: "other" },
+      { boot: null },
+      { boot: "old" },
+    ]) {
+      expect(verifiedResponder({ ...valid, ...change })).toBe(false);
+    }
+  });
+});
+
+test("setup validation runs before creating output or launching commands", () => {
+  const root = mkdtempSync(
+    join(process.platform === "darwin" ? "/private/tmp" : "/tmp", "bp-")
+  );
+  try {
+    const env = privateCliEnv({ root });
+    const parent = join(root, "work");
+    mkdirSync(parent);
+    const offline = [
+      "--engine-archive",
+      "engine",
+      "--network-tools-directory",
+      "net",
+    ];
+    for (const args of [
+      [],
+      ["--engine-archive", "engine"],
+      ["--network-tools-directory", "net"],
+      ["--builder", "builder"],
+      [...offline, "--accept-downloads"],
+      [...offline, "--docker-archive", "other"],
+      [...offline, "--shape", "multi-service"],
+      [...offline, "--shape", "all"],
+      ["--accept-downloads", "--builder", "builder"],
+    ]) {
+      const result = Bun.spawnSync(
+        [
+          process.execPath,
+          resolve(import.meta.dir, "../scripts/benchmark-native-perf.ts"),
+          "--out",
+          join(parent, "out"),
+          "--work-root",
+          parent,
+          "--lock-file",
+          join(parent, "lock"),
+          ...args,
+        ],
+        { env, timeout: 5000 }
+      );
+      expect(result.exitCode).toBe(2);
+      expect(result.stderr.toString()).toMatch(
+        /--(accept-downloads|engine-archive|builder)/
+      );
+      expect(readdirSync(parent)).toEqual([]);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of [
+  "missing-engine",
+  "setup-failure",
+  "failure",
+  "teardown-failure",
+  "signal",
+] as const) {
+  test(`real harness with fake engines: ${scenario}, sentinel preservation and lock ordering`, async () => {
+    const parent = mkdtempSync(
+      join(process.platform === "darwin" ? "/private/tmp" : "/tmp", "bp-")
+    );
+    try {
+      const events = join(parent, "events");
+      const lock = join(parent, "lock");
+      for (const child of [
+        "wp",
+        "ms",
+        "web-postgres-compose",
+        "multi-service-compose",
+      ]) {
+        mkdirSync(join(parent, child));
+        writeFileSync(join(parent, child, "sentinel"), "preserve");
+      }
+      const bin = join(parent, "bin");
+      mkdirSync(bin);
+      const env = privateCliEnv({
+        root: parent,
+        env: { PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin` },
+      });
+      const executor = join(parent, "selected-native");
+      writeFileSync(
+        executor,
+        `#!${process.execPath}
+import { appendFileSync, existsSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("setup")) {
+  if (args.includes("inspect")) {
+    console.log(${JSON.stringify(JSON.stringify(nativeSetupInspection("not_set_up")))});
+  } else {
+    appendFileSync(${JSON.stringify(events)}, "executor " + JSON.stringify(args) + "\\n");
+    console.log('{"status":"installed","files":[]}');
+  }
+  process.exit(0);
+}
+if (process.argv.includes("down")) {
+  appendFileSync(${JSON.stringify(events)}, "executor down lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
+}
+`
+      );
+      chmodSync(executor, 0o700);
+      const fake = join(bin, "fake");
+      writeFileSync(
+        fake,
+        `#!${process.execPath}
+import { appendFileSync, existsSync } from "node:fs";
+const args = process.argv.slice(2);
+const record = (s) => appendFileSync(${JSON.stringify(events)}, s + " lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
+if (!args.includes("--version") && process.env.HACK_RUNTIME_BACKEND === "native") {
+  record("cli " + args[0] + " selected=" + (process.env.HACK_NATIVE_BINARY === ${JSON.stringify(executor)}));
+  const root = process.cwd().slice(0, -2);
+  record("isolated=" + (root.startsWith(${JSON.stringify(join(parent, "hnp-"))}) && process.env.HACK_NATIVE_HOME === root + "/n" && process.env.HOME === root + "/u"));
+}
+if (args[0] === "native" && args[1] === "setup") {
+  record(args.join(" "));
+  if (${scenario === "setup-failure"}) process.exit(7);
+  // Exercise the real setup parser and forwarding contract without a VM.
+  record("home " + process.env.HACK_NATIVE_HOME);
+  const cli = Bun.spawnSync([process.execPath, ${JSON.stringify(resolve(import.meta.dir, "../index.ts"))}, ...args], { stdout: "inherit", stderr: "inherit", timeout: 10_000 });
+  process.exit(cli.exitCode);
+}
+if (args.includes("up")) {
+  record("up");
+  if (${JSON.stringify(scenario)} === "signal") { process.kill(process.ppid, "SIGTERM"); await Bun.sleep(100); record("up settled"); }
+  console.log("connection refused and unrelated private text");
+  process.exit(1);
+}
+if (args.includes("down")) { record("down"); process.exit(${scenario === "teardown-failure" ? 1 : 0}); }
+if (args.includes("--version")) console.log("fake");
+`
+      );
+      chmodSync(fake, 0o700);
+      const docker = join(bin, "docker");
+      writeFileSync(
+        docker,
+        `#!${process.execPath}
+import { appendFileSync, existsSync } from "node:fs";
+const args = process.argv.slice(2);
+if (process.env.HOME !== ${JSON.stringify(env.HOME)} || process.env.DOCKER_CONFIG !== ${JSON.stringify(env.DOCKER_CONFIG)}) {
+  throw new Error("docker escaped the private benchmark fixture");
+}
+appendFileSync(${JSON.stringify(events)}, "docker " + args.join(" ") + " lock=" + existsSync(${JSON.stringify(lock)}) + "\\n");
+if (args.includes("version")) {
+  if (${scenario === "missing-engine"}) process.exit(3);
+  console.log("1.2.3");
+}
+if (args.includes("--images")) console.log("shared:tag");
+if (args.includes("inspect")) process.exit(1);
+`
+      );
+      chmodSync(docker, 0o700);
+      let base = 0;
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        const candidate = 20_000 + Math.floor(Math.random() * 10_000);
+        const closed = await Promise.all(
+          [0, 1, 2, 3].map((offset) => portIsClosed(candidate + offset))
+        );
+        if (closed.every(Boolean)) {
+          base = candidate;
+          break;
+        }
+      }
+      if (base === 0) {
+        throw new Error("unable to allocate isolated fixture ports");
+      }
+      const engine = join(parent, "engine archive");
+      const network = join(parent, "network");
+      const builder = join(parent, "buildx");
+      const setup =
+        scenario === "signal"
+          ? ["--accept-downloads"]
+          : [
+              scenario === "failure" ? "--docker-archive" : "--engine-archive",
+              engine,
+              "--network-tools-directory",
+              network,
+              ...(scenario === "failure" ? [] : ["--builder", builder]),
+            ];
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          resolve(import.meta.dir, "../scripts/benchmark-native-perf.ts"),
+          "--hack",
+          fake,
+          "--native-tool",
+          executor,
+          "--work-root",
+          parent,
+          "--out",
+          join(parent, "out"),
+          "--lock-file",
+          lock,
+          "--allow-existing-vm",
+          ...setup,
+          "--shape",
+          scenario === "setup-failure" ? "multi-service" : "web-postgres",
+          "--compose-mode",
+          "hack-compose",
+          "--port-base",
+          String(base),
+          "--max-load",
+          "100000",
+        ],
+        {
+          env,
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 15_000,
+        }
+      );
+      const [, stderr, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect(exitCode).not.toBe(0);
+      expect(stderr).not.toContain("command not found");
+      const log = readFileSync(events, "utf8");
+      expect(log).toContain("docker version ");
+      if (scenario === "missing-engine") {
+        expect(stderr).toContain("Docker server version unavailable (rc=3)");
+        expect(log).not.toContain("cli native");
+        expect(existsSync(lock)).toBe(false);
+        expect(existsSync(join(parent, "out"))).toBe(false);
+        return;
+      }
+      const expected = setup.map((arg) =>
+        arg === "--docker-archive" ? "--engine-archive" : arg
+      );
+      const setupEvent = `native setup ${expected.join(" ")} --json lock=true`;
+      expect(log).toContain("cli native selected=true lock=true");
+      expect(log.split(setupEvent)).toHaveLength(2);
+      expect(log).not.toContain("isolated=false");
+      if (scenario === "setup-failure") {
+        expect(stderr).toContain("native setup failed (rc=7,");
+        expect(log).not.toContain("cli up");
+        expect(log).not.toContain("down lock=");
+      } else {
+        const home = log.match(/^home (.+) lock=true$/m)?.[1];
+        if (!home) {
+          throw new Error("setup did not record its isolated native home");
+        }
+        const forwarded = JSON.parse(
+          log.match(/^executor (\[.+\])$/m)?.[1] ?? "[]"
+        ) as string[];
+        expect(forwarded).toEqual([
+          "--candidate-root",
+          home,
+          "runtime",
+          "setup",
+          "--no-interactive",
+          "--json",
+          ...expected,
+        ]);
+        expect(log).toContain("cli up selected=true lock=true");
+        expect(log.indexOf(setupEvent)).toBeLessThan(log.indexOf("cli up"));
+        expect(log).toContain("cli down selected=true lock=true");
+        expect(log).toContain("executor down lock=true");
+      }
+      expect(log).not.toContain("selected=false");
+      expect(log).not.toContain("image rm");
+      expect(log).not.toContain("--rmi");
+      if (scenario === "failure" || scenario === "teardown-failure") {
+        const raw = readFileSync(join(parent, "out/samples.jsonl"), "utf8");
+        expect(JSON.parse(raw)).toMatchObject({
+          shape: "web-postgres",
+          command: "first-start",
+          engine: "native",
+          ok: false,
+          exitCode: 1,
+          first200Seconds: null,
+        });
+        expect(raw).toContain("connection refused");
+        expect(raw).not.toContain("private text");
+        expect(stderr).not.toContain("private text");
+        expect(existsSync(join(parent, "out/result.json"))).toBe(false);
+      }
+      if (scenario === "signal") {
+        expect(log.indexOf("up settled lock=true")).toBeLessThan(
+          log.indexOf("down lock=true")
+        );
+        expect(log).toContain("up settled lock=true");
+      }
+      expect(existsSync(lock)).toBe(scenario === "teardown-failure");
+      const retained = readdirSync(parent).filter((name) =>
+        name.startsWith("hnp-")
+      );
+      expect(retained.length).toBe(scenario === "teardown-failure" ? 1 : 0);
+      if (scenario === "teardown-failure") {
+        const composeFile = join(
+          parent,
+          retained[0] ?? "missing",
+          "web-postgres-compose/project/.hack/docker-compose.yml"
+        );
+        const model = Bun.YAML.parse(readFileSync(composeFile, "utf8")) as {
+          services: {
+            web: { ports: string[]; environment: { DATABASE_URL: string } };
+          };
+          networks: { "hack-dev": { external: boolean; name: string } };
+        };
+        expect(model.services.web.ports).toEqual([
+          `127.0.0.1:${base + 1}:3000`,
+        ]);
+        expect(model.services.web.environment.DATABASE_URL).toBe(
+          "postgres://app:app@db:5432/app"
+        );
+        expect(model.networks["hack-dev"].external).toBe(false);
+        expect(model.networks["hack-dev"].name).toContain("hackperf-wp-");
+      }
+
+      expect(
+        JSON.parse(readFileSync(join(parent, "out/inconclusive.json"), "utf8"))
+          .status
+      ).toBe("inconclusive");
+      for (const name of [
+        "wp",
+        "ms",
+        "web-postgres-compose",
+        "multi-service-compose",
+      ]) {
+        expect(readFileSync(join(parent, name, "sentinel"), "utf8")).toBe(
+          "preserve"
+        );
+      }
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  }, 20_000);
+}

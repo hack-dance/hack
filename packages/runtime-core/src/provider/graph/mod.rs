@@ -8,7 +8,8 @@ mod service_exec;
 pub use service_exec::{
     PinnedServiceExecOptions, ServiceExecOptions, ServiceExecResult, service_exec,
     service_exec_generation, service_exec_pinned, service_exec_pinned_checked,
-    service_exec_pinned_with_environment, service_exec_with_environment,
+    service_exec_pinned_with_environment, service_exec_pinned_with_environment_checked,
+    service_exec_with_environment,
 };
 mod sleep;
 use sleep::{SLEEP_INTENT, SLEEPING, WAKE_INTENT};
@@ -18,6 +19,8 @@ mod extend;
 mod hostname_change;
 mod normalized;
 mod plan_reconcile;
+#[cfg(any(test, target_os = "macos"))]
+mod restart_in_place;
 #[cfg(target_os = "macos")]
 pub use normalized::run_normalized_with_host_dependencies_until;
 pub use normalized::{
@@ -181,7 +184,8 @@ mod service_logs;
 pub use log_follow::{LogFollowOptions, follow_logs};
 mod shutdown;
 pub use service_logs::{
-    ServiceLogOptions, ServiceLogResult, ServiceSelection, service_logs, service_selection,
+    ServiceLogOptions, ServiceLogResult, ServiceSelection, current_service_logs, service_logs,
+    service_selection,
 };
 pub use shutdown::{
     inspect_rebase as inspect_shutdown_rebase, recover_rebase as recover_shutdown_rebase,
@@ -1342,6 +1346,71 @@ impl Session<'_, '_> {
             &self.below_goal,
         );
     }
+    fn observe_service(
+        engine: &Engine<'_>,
+        receipt: &Receipt,
+        configs: &BTreeMap<String, Value>,
+        expected_environment: &BTreeMap<String, image_environment::Expected>,
+        service: &str,
+    ) -> Result<(Observation, Option<crate::ProbeFinding>), CandidateError> {
+        let resource = &receipt.resources[&format!("container:{service}")];
+        if !engine.is_fixture_active()
+            && receipt
+                .probes
+                .get(service)
+                .is_some_and(|probe| probe.exec_id.is_some())
+            && let Some(container_id) = resource.id.as_deref()
+        {
+            // Overlap the three independent read-only Docker HTTP fetches (container inspect,
+            // probe exec inspect, and probe status archive) into one concurrent round-trip,
+            // while still checking container existence, config, state, and exec identity in
+            // strict fail-closed order before reading the sample.
+            let (container_res, exec_res, sample_res) = std::thread::scope(|scope| {
+                let exec_handle = scope.spawn(|| probes::exec(engine, receipt, service));
+                let sample_handle = scope.spawn(|| engine.probe_status(container_id));
+                let container_res = inspect_resource(engine, receipt, resource);
+                let exec_res = exec_handle.join().unwrap_or_else(|_| {
+                    Err(error(
+                        "graph_probe_identity",
+                        "Probe exec observation worker terminated unexpectedly.",
+                    ))
+                });
+                let sample_res = sample_handle.join().unwrap_or_else(|_| {
+                    Err(error(
+                        "graph_probe_identity",
+                        "Probe status observation worker terminated unexpectedly.",
+                    ))
+                });
+                (container_res, exec_res, sample_res)
+            });
+            let value = container_res?
+                .ok_or_else(|| error("graph_resource_missing", "Owned service disappeared."))?;
+            if let Some(config) = configs.get(service) {
+                Self::verify_config(
+                    receipt,
+                    service,
+                    config,
+                    &expected_environment[service],
+                    &value,
+                )?;
+            }
+            return probes::observe_prefetched_finding(
+                receipt, service, &value, exec_res, sample_res,
+            );
+        }
+        let value = inspect_resource(engine, receipt, resource)?
+            .ok_or_else(|| error("graph_resource_missing", "Owned service disappeared."))?;
+        if let Some(config) = configs.get(service) {
+            Self::verify_config(
+                receipt,
+                service,
+                config,
+                &expected_environment[service],
+                &value,
+            )?;
+        }
+        probes::observe_finding(engine, receipt, service, &value)
+    }
     // Pure create/inspect gate: explicit compiled inputs keep it testable without
     // constructing a provider lease or a live guest engine.
     fn verify_config(
@@ -1488,6 +1557,22 @@ impl Session<'_, '_> {
         retain_data: bool,
         created_volumes: &mut BTreeSet<String>,
     ) -> Result<(), CandidateError> {
+        let preallocate_probes_enabled = !self.engine.is_fixture_active();
+        self.create_storage_resources_with_preallocate(
+            keys,
+            retain_data,
+            created_volumes,
+            preallocate_probes_enabled,
+        )
+    }
+
+    fn create_storage_resources_with_preallocate(
+        &mut self,
+        keys: &[String],
+        retain_data: bool,
+        created_volumes: &mut BTreeSet<String>,
+        preallocate_probes_enabled: bool,
+    ) -> Result<(), CandidateError> {
         if keys.is_empty() {
             return Ok(());
         }
@@ -1543,8 +1628,10 @@ impl Session<'_, '_> {
                 Ok(())
             },
         )?;
-        // Regular networks & volumes: batch all into 1 `create-intent` commit,
-        // create+inspect concurrently in bounded chunks, then 1 `created` commit.
+        // Regular networks & volumes: batch all into 1 `create-intent` commit (coalesced
+        // with `allocation-intent` for fresh probes when live), create+inspect concurrently
+        // in bounded chunks (overlapping fresh probe tmpfs allocation with the first chunk),
+        // then 1 `created`/`allocated` commit.
         if !regular.is_empty() {
             self.check_cancelled()?;
             for key in &regular {
@@ -1554,14 +1641,35 @@ impl Session<'_, '_> {
                     .ok_or_else(|| error("graph_service", "Unknown graph service."))?
                     .phase = "create-intent".into();
             }
+            let preallocate_probes: Vec<String> = if preallocate_probes_enabled {
+                self.receipt
+                    .probes
+                    .iter()
+                    .filter(|(_, probe)| probe.phase == "reserved")
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for name in &preallocate_probes {
+                self.receipt
+                    .probes
+                    .get_mut(name)
+                    .expect("fresh probe")
+                    .phase = "allocation-intent".into();
+            }
             self.save()?;
             let mut first_error = None;
             let mut any_created = false;
-            for chunk in regular.chunks(execution::MAX_WAVE_CONCURRENCY) {
+            let mut probes_allocated = false;
+            for (chunk_idx, chunk) in regular.chunks(execution::MAX_WAVE_CONCURRENCY).enumerate() {
                 if first_error.is_some() {
                     break;
                 }
-                self.check_cancelled()?;
+                if let Err(err) = self.check_cancelled() {
+                    first_error = Some(err);
+                    break;
+                }
                 let engine = &self.engine;
                 let receipt = &self.receipt;
                 let create_one = |key: &str| -> Result<Option<String>, CandidateError> {
@@ -1602,23 +1710,93 @@ impl Session<'_, '_> {
                     }
                     Ok(id)
                 };
-                let outcomes: Vec<Result<Option<String>, CandidateError>> = run_scoped_batch(
-                    "storage_create",
-                    chunk,
-                    |err| {
-                        Err(error(
-                            "graph_resource_missing",
-                            format!("Storage create worker spawn failed: {err}"),
-                        ))
-                    },
-                    || {
-                        Err(error(
-                            "graph_resource_missing",
-                            "Storage create worker panicked.",
-                        ))
-                    },
-                    |key| create_one(key),
-                );
+                type ResourceOutcomes = Vec<Result<Option<String>, CandidateError>>;
+                type ProbeOutcomes = Vec<Result<(), CandidateError>>;
+                let (outcomes, probe_outcomes): (ResourceOutcomes, Option<ProbeOutcomes>) =
+                    if chunk_idx == 0 && !preallocate_probes.is_empty() {
+                        #[cfg(test)]
+                        let root = &self.root;
+                        let allocate_probe = |name: &str| -> Result<(), CandidateError> {
+                            probes::execute(engine, receipt, name, "create")?;
+                            #[cfg(test)]
+                            fault_pause(root, &receipt.run, "probe-after-allocation")?;
+                            Ok(())
+                        };
+                        std::thread::scope(|scope| {
+                            let probe_handle = scope.spawn(|| {
+                                let mut all = Vec::with_capacity(preallocate_probes.len());
+                                for probe_chunk in
+                                    preallocate_probes.chunks(execution::MAX_WAVE_CONCURRENCY)
+                                {
+                                    all.extend(run_scoped_batch(
+                                        "probe_preallocate",
+                                        probe_chunk,
+                                        |err| {
+                                            Err(error(
+                                                "graph_probe_storage",
+                                                format!(
+                                                    "Probe preallocation worker spawn failed: {err}"
+                                                ),
+                                            ))
+                                        },
+                                        || {
+                                            Err(error(
+                                                "graph_probe_storage",
+                                                "Probe preallocation worker panicked.",
+                                            ))
+                                        },
+                                        |name| allocate_probe(name),
+                                    ));
+                                }
+                                all
+                            });
+                            let outcomes = run_scoped_batch(
+                                "storage_create",
+                                chunk,
+                                |err| {
+                                    Err(error(
+                                        "graph_resource_missing",
+                                        format!("Storage create worker spawn failed: {err}"),
+                                    ))
+                                },
+                                || {
+                                    Err(error(
+                                        "graph_resource_missing",
+                                        "Storage create worker panicked.",
+                                    ))
+                                },
+                                |key| create_one(key),
+                            );
+                            let probe_outcomes = probe_handle.join().unwrap_or_else(|_| {
+                                vec![Err(error(
+                                    "graph_probe_storage",
+                                    "Probe preallocation worker panicked.",
+                                ))]
+                            });
+                            (outcomes, Some(probe_outcomes))
+                        })
+                    } else {
+                        (
+                            run_scoped_batch(
+                                "storage_create",
+                                chunk,
+                                |err| {
+                                    Err(error(
+                                        "graph_resource_missing",
+                                        format!("Storage create worker spawn failed: {err}"),
+                                    ))
+                                },
+                                || {
+                                    Err(error(
+                                        "graph_resource_missing",
+                                        "Storage create worker panicked.",
+                                    ))
+                                },
+                                |key| create_one(key),
+                            ),
+                            None,
+                        )
+                    };
                 for (key, outcome) in chunk.iter().zip(outcomes) {
                     match outcome {
                         Ok(id) => {
@@ -1652,8 +1830,27 @@ impl Session<'_, '_> {
                         }
                     }
                 }
+                if let Some(probe_outcomes) = probe_outcomes {
+                    for (name, outcome) in preallocate_probes.iter().zip(probe_outcomes) {
+                        match outcome {
+                            Ok(()) => {
+                                self.receipt
+                                    .probes
+                                    .get_mut(name)
+                                    .expect("fresh probe")
+                                    .phase = "allocated".into();
+                                probes_allocated = true;
+                            }
+                            Err(err) => {
+                                if first_error.is_none() {
+                                    first_error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            if any_created {
+            if any_created || probes_allocated {
                 self.save()?;
             }
             if let Some(err) = first_error {
@@ -2153,7 +2350,9 @@ impl Driver for Session<'_, '_> {
                 if self.environments.contains_key(service) {
                     self.receipt.environment_attached = true;
                 }
-                if let Some(probe) = self.receipt.probes.get_mut(service) {
+                if let Some(probe) = self.receipt.probes.get_mut(service)
+                    && probe.phase == "reserved"
+                {
                     probe.phase = "allocation-intent".into();
                 }
             }
@@ -2324,7 +2523,11 @@ impl Driver for Session<'_, '_> {
                             }
                             Ok(())
                         };
-                        if receipt.probes.contains_key(service) {
+                        if receipt
+                            .probes
+                            .get(service)
+                            .is_some_and(|probe| probe.phase == "allocation-intent")
+                        {
                             overlap_pair(
                                 !engine.is_fixture_active(),
                                 inspect,
@@ -2523,8 +2726,9 @@ impl Driver for Session<'_, '_> {
                 return Ok(out);
             }
         }
-        // Phase 1c: stage managed environments & attach relay mounts (serial on main thread),
-        // then create, inspect, and verify every fresh container concurrently.
+        // Phase 1c: stage managed environments (concurrently across siblings when multiple
+        // services in the wave carry managed environments), attach relay mounts, then
+        // create, inspect, and verify every fresh container concurrently.
         let fresh_indices: Vec<usize> = modes
             .iter()
             .enumerate()
@@ -2532,63 +2736,148 @@ impl Driver for Session<'_, '_> {
             .collect();
         let mut created_ids: Vec<Option<String>> = vec![None; services.len()];
         if !fresh_indices.is_empty() {
-            let mut stamped_bodies: Vec<Value> = Vec::with_capacity(fresh_indices.len());
+            let mut pending_envs = Vec::new();
             for &idx in &fresh_indices {
                 let service = services[idx];
-                let key = format!("container:{service}");
-                let resource_name = self.receipt.resources[&key].name.clone();
                 if let Some(pending) = self.environments.remove(service) {
-                    if !self.receipt.environment_attached {
-                        self.receipt.environment_attached = true;
-                        crate::timings::measure_candidate(
-                            crate::timings::Step::StartWaveRecord,
-                            None,
-                            |_| self.save(),
-                        )?;
-                    }
                     let (uid, gid) = match launcher::identity(&self.configs[service]) {
                         Ok(id) => id,
                         Err(err) => return abort_single(services.len(), idx, err),
                     };
-                    let staged = crate::timings::measure_candidate(
-                        crate::timings::Step::EnvStage,
+                    let key = format!("container:{service}");
+                    let resource_name = self.receipt.resources[&key].name.clone();
+                    pending_envs.push((
+                        idx,
+                        service,
+                        resource_name,
+                        pending.with_identity(uid, gid),
+                    ));
+                }
+            }
+            if !pending_envs.is_empty() {
+                if !self.receipt.environment_attached {
+                    self.receipt.environment_attached = true;
+                    crate::timings::measure_candidate(
+                        crate::timings::Step::StartWaveRecord,
                         None,
-                        |_| {
-                            let lease = pending.with_identity(uid, gid).stage_bound(
-                                self.engine.guest(),
-                                Some(super::environment_recovery::GraphBinding {
-                                    run: self.receipt.run.clone(),
-                                    container: resource_name.clone(),
-                                }),
-                            )?;
+                        |_| self.save(),
+                    )?;
+                }
+                let guest = self.engine.guest();
+                let run_id = self.receipt.run.clone();
+                #[cfg(test)]
+                let root = &self.root;
+                type StagedEnvOutcome =
+                    Result<(super::environment::EnvironmentLease, String), CandidateError>;
+                let use_verified_stage = !self.engine.is_fixture_active();
+                let stage_one = |service: &str,
+                                 resource_name: String,
+                                 pending: super::environment::PendingEnvironment|
+                 -> StagedEnvOutcome {
+                    crate::timings::measure_candidate(crate::timings::Step::EnvStage, None, |_| {
+                        let binding = Some(super::environment_recovery::GraphBinding {
+                            run: run_id.clone(),
+                            container: resource_name,
+                        });
+                        if use_verified_stage {
+                            let (lease, path) =
+                                pending.stage_bound_verified(guest, service, binding)?;
                             #[cfg(test)]
-                            self.fault_pause("after-environment-stage")?;
-                            let path =
-                                lease.verified_path_with_guest(self.engine.guest(), service)?;
+                            fault_pause(root, &run_id, "after-environment-stage")?;
                             Ok((lease, path))
-                        },
-                    );
-                    let (lease, path) = match staged {
-                        Ok(pair) => pair,
-                        Err(err) => return abort_single(services.len(), idx, err),
+                        } else {
+                            let lease = pending.stage_bound(guest, binding)?;
+                            #[cfg(test)]
+                            fault_pause(root, &run_id, "after-environment-stage")?;
+                            let path = lease.verified_path_with_guest(guest, service)?;
+                            Ok((lease, path))
+                        }
+                    })
+                };
+                let staged_results: Vec<(usize, &str, StagedEnvOutcome)> =
+                    if pending_envs.len() <= 1 || self.engine.is_thread_local_fixture() {
+                        pending_envs
+                            .into_iter()
+                            .map(|(idx, service, resource_name, pending)| {
+                                (idx, service, stage_one(service, resource_name, pending))
+                            })
+                            .collect()
+                    } else {
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = pending_envs
+                                .into_iter()
+                                .map(|(idx, service, resource_name, pending)| {
+                                    let handle = std::thread::Builder::new()
+                                        .name("stage_env_wave".into())
+                                        .spawn_scoped(scope, move || {
+                                            stage_one(service, resource_name, pending)
+                                        });
+                                    (idx, service, handle)
+                                })
+                                .collect();
+                            handles
+                            .into_iter()
+                            .map(|(idx, service, handle)| {
+                                let outcome = match handle {
+                                    Ok(join) => join.join().unwrap_or_else(|_| {
+                                        Err(error(
+                                            "graph_state",
+                                            "Managed environment staging worker panicked.",
+                                        ))
+                                    }),
+                                    Err(err) => Err(error(
+                                        "graph_state",
+                                        format!(
+                                            "Managed environment staging worker spawn failed: {err}"
+                                        ),
+                                    )),
+                                };
+                                (idx, service, outcome)
+                            })
+                            .collect()
+                        })
                     };
-                    let files = lease.file_mounts();
-                    let wraps = lease.wraps_process();
-                    self.leases.insert(service.into(), lease);
-                    let config = self.configs.get_mut(service).expect("service");
-                    if wraps {
-                        if let Err(err) = launcher::attach(
-                            config,
-                            &path,
-                            self.launcher.as_deref().expect("prepared launcher"),
-                        ) {
-                            return abort_single(services.len(), idx, err);
+                let mut first_err: Option<(usize, CandidateError)> = None;
+                for (idx, service, outcome) in staged_results {
+                    match outcome {
+                        Ok((lease, path)) => {
+                            let files = lease.file_mounts();
+                            let wraps = lease.wraps_process();
+                            // Always retain every staged lease so rollback cleans up all slots
+                            // even if a sibling failed concurrently.
+                            self.leases.insert(service.into(), lease);
+                            if first_err.is_none() {
+                                let config = self.configs.get_mut(service).expect("service");
+                                if wraps
+                                    && let Err(err) = launcher::attach(
+                                        config,
+                                        &path,
+                                        self.launcher.as_deref().expect("prepared launcher"),
+                                    )
+                                {
+                                    first_err = Some((idx, err));
+                                }
+                                if first_err.is_none()
+                                    && let Err(err) = launcher::attach_files(config, &files)
+                                {
+                                    first_err = Some((idx, err));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some((idx, err));
+                            }
                         }
                     }
-                    if let Err(err) = launcher::attach_files(config, &files) {
-                        return abort_single(services.len(), idx, err);
-                    }
                 }
+                if let Some((idx, err)) = first_err {
+                    return abort_single(services.len(), idx, err);
+                }
+            }
+            let mut stamped_bodies: Vec<Value> = Vec::with_capacity(fresh_indices.len());
+            for &idx in &fresh_indices {
+                let service = services[idx];
                 if let Some(startup) = &self.receipt.relay_startup {
                     if let Some(selected) = startup.services.get(service) {
                         if let Err(err) = startup::attach(
@@ -2742,10 +3031,18 @@ impl Driver for Session<'_, '_> {
             }
         }
         // Wave Commit 2: durably record confirmed fresh container IDs, `start-intent`,
-        // and `exec-intent` for every probed sibling in the wave in ONE atomic commit.
+        // and `exec-intent` for every probed sibling in the wave in ONE atomic commit,
+        // overlapping host fsync with read-only pre-start environment lease verification
+        // when live (checking commit durability first, then rechecking lease deadlines).
         let any_probed = services
             .iter()
             .any(|service| self.receipt.probes.contains_key(*service));
+        let leased_fresh: Vec<usize> = fresh_indices
+            .iter()
+            .copied()
+            .filter(|&idx| self.leases.contains_key(services[idx]))
+            .collect();
+        let mut lease_verified_during_commit = false;
         if !fresh_indices.is_empty() || any_probed {
             for &idx in &fresh_indices {
                 let service = services[idx];
@@ -2768,58 +3065,106 @@ impl Driver for Session<'_, '_> {
                     probe.phase = "exec-intent".into();
                 }
             }
-            self.save()?;
-            for &idx in &fresh_indices {
-                let key = format!("container:{}", services[idx]);
-                one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])?;
-            }
-            #[cfg(test)]
-            self.fault_pause("wave-after-id-commit")?;
-        }
-        // Main-thread pre-start checks (lease path, startup verify once per wave, cancellation,
-        // and `startup.before_start` for fresh containers).
-        let leased_fresh: Vec<usize> = fresh_indices
-            .iter()
-            .copied()
-            .filter(|&idx| self.leases.contains_key(services[idx]))
-            .collect();
-        if leased_fresh.len() == 1 || self.engine.is_fixture_active() {
-            for idx in leased_fresh {
-                let service = services[idx];
-                let lease = &self.leases[service];
-                if let Err(err) = lease.verified_path_with_guest(self.engine.guest(), service) {
-                    return abort_single(services.len(), idx, err);
+            if !leased_fresh.is_empty() && !self.engine.is_fixture_active() {
+                let guest = self.engine.guest();
+                let leases = &self.leases;
+                let root = &self.root;
+                let receipt = &self.receipt;
+                let (save_res, verify_outcomes): (
+                    Result<(), CandidateError>,
+                    Vec<Result<(), CandidateError>>,
+                ) = std::thread::scope(|scope| {
+                    let verify_handles: Vec<_> = leased_fresh
+                        .iter()
+                        .map(|&idx| {
+                            let service = services[idx];
+                            let lease = &leases[service];
+                            scope.spawn(move || {
+                                lease.verified_path_with_guest(guest, service).map(|_| ())
+                            })
+                        })
+                        .collect();
+                    let save_res = state::write(&root.join("state.json"), receipt);
+                    let verify_outcomes = verify_handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error(
+                                    "graph_environment",
+                                    "Environment lease verification worker panicked.",
+                                ))
+                            })
+                        })
+                        .collect();
+                    (save_res, verify_outcomes)
+                });
+                save_res?;
+                for &idx in &fresh_indices {
+                    let key = format!("container:{}", services[idx]);
+                    one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])?;
                 }
+                #[cfg(test)]
+                self.fault_pause("wave-after-id-commit")?;
+                for (&idx, outcome) in leased_fresh.iter().zip(verify_outcomes) {
+                    if let Err(err) = outcome {
+                        return abort_single(services.len(), idx, err);
+                    }
+                    if let Err(err) = self.leases[services[idx]].check_deadline() {
+                        return abort_single(services.len(), idx, err);
+                    }
+                }
+                lease_verified_during_commit = true;
+            } else {
+                self.save()?;
+                for &idx in &fresh_indices {
+                    let key = format!("container:{}", services[idx]);
+                    one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])?;
+                }
+                #[cfg(test)]
+                self.fault_pause("wave-after-id-commit")?;
             }
-        } else if leased_fresh.len() > 1 {
-            let guest = self.engine.guest();
-            let leases = &self.leases;
-            let outcomes: Vec<Result<(), CandidateError>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = leased_fresh
-                    .iter()
-                    .map(|&idx| {
-                        let service = services[idx];
-                        let lease = &leases[service];
-                        scope.spawn(move || {
-                            lease.verified_path_with_guest(guest, service).map(|_| ())
+        }
+        // Main-thread pre-start checks (lease path when not overlapped above, startup
+        // verify once per wave, cancellation, and `startup.before_start` for fresh containers).
+        if !lease_verified_during_commit {
+            if leased_fresh.len() == 1 || self.engine.is_fixture_active() {
+                for idx in leased_fresh {
+                    let service = services[idx];
+                    let lease = &self.leases[service];
+                    if let Err(err) = lease.verified_path_with_guest(self.engine.guest(), service) {
+                        return abort_single(services.len(), idx, err);
+                    }
+                }
+            } else if leased_fresh.len() > 1 {
+                let guest = self.engine.guest();
+                let leases = &self.leases;
+                let outcomes: Vec<Result<(), CandidateError>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = leased_fresh
+                        .iter()
+                        .map(|&idx| {
+                            let service = services[idx];
+                            let lease = &leases[service];
+                            scope.spawn(move || {
+                                lease.verified_path_with_guest(guest, service).map(|_| ())
+                            })
                         })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle.join().unwrap_or_else(|_| {
-                            Err(error(
-                                "graph_environment",
-                                "Environment lease verification worker panicked.",
-                            ))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error(
+                                    "graph_environment",
+                                    "Environment lease verification worker panicked.",
+                                ))
+                            })
                         })
-                    })
-                    .collect()
-            });
-            for (idx, outcome) in leased_fresh.into_iter().zip(outcomes) {
-                if let Err(err) = outcome {
-                    return abort_single(services.len(), idx, err);
+                        .collect()
+                });
+                for (idx, outcome) in leased_fresh.into_iter().zip(outcomes) {
+                    if let Err(err) = outcome {
+                        return abort_single(services.len(), idx, err);
+                    }
                 }
             }
         }
@@ -3127,22 +3472,13 @@ impl Driver for Session<'_, '_> {
             return services
                 .iter()
                 .map(|service| {
-                    let resource = &self.receipt.resources[&format!("container:{service}")];
-                    let value = inspect_resource(&self.engine, &self.receipt, resource)?
-                        .ok_or_else(|| {
-                            error("graph_resource_missing", "Owned service disappeared.")
-                        })?;
-                    if let Some(config) = self.configs.get(*service) {
-                        Self::verify_config(
-                            &self.receipt,
-                            service,
-                            config,
-                            &self.expected_environment[*service],
-                            &value,
-                        )?;
-                    }
-                    let (observation, found) =
-                        probes::observe_finding(&self.engine, &self.receipt, service, &value)?;
+                    let (observation, found) = Self::observe_service(
+                        &self.engine,
+                        &self.receipt,
+                        &self.configs,
+                        &self.expected_environment,
+                        service,
+                    )?;
                     match found {
                         Some(found) => {
                             self.probe_findings.insert((*service).into(), found);
@@ -3171,20 +3507,7 @@ impl Driver for Session<'_, '_> {
                 },
                 || Err(error("graph_state", "Service observation worker panicked.")),
                 |&service| {
-                    let resource = &receipt.resources[&format!("container:{service}")];
-                    let value = inspect_resource(engine, receipt, resource)?.ok_or_else(|| {
-                        error("graph_resource_missing", "Owned service disappeared.")
-                    })?;
-                    if let Some(config) = configs.get(service) {
-                        Self::verify_config(
-                            receipt,
-                            service,
-                            config,
-                            &expected_environment[service],
-                            &value,
-                        )?;
-                    }
-                    probes::observe_finding(engine, receipt, service, &value)
+                    Self::observe_service(engine, receipt, configs, expected_environment, service)
                 },
             );
         let mut observations = Vec::with_capacity(services.len());
@@ -3206,20 +3529,13 @@ impl Driver for Session<'_, '_> {
         if let Some(startup) = self.startup.as_mut() {
             startup.verify(&self.engine, &mut self.receipt, &self.root)?;
         }
-        let resource = &self.receipt.resources[&format!("container:{service}")];
-        let value = inspect_resource(&self.engine, &self.receipt, resource)?
-            .ok_or_else(|| error("graph_resource_missing", "Owned service disappeared."))?;
-        if let Some(config) = self.configs.get(service) {
-            Self::verify_config(
-                &self.receipt,
-                service,
-                config,
-                &self.expected_environment[service],
-                &value,
-            )?;
-        }
-        let (observation, found) =
-            probes::observe_finding(&self.engine, &self.receipt, service, &value)?;
+        let (observation, found) = Self::observe_service(
+            &self.engine,
+            &self.receipt,
+            &self.configs,
+            &self.expected_environment,
+            service,
+        )?;
         match found {
             Some(found) => {
                 self.probe_findings.insert(service.into(), found);
@@ -3322,7 +3638,7 @@ type EnvironmentInputs = (
     BTreeMap<String, super::environment::PendingEnvironment>,
 );
 fn environment_deadline(lifetime: Duration) -> Result<std::time::Instant, CandidateError> {
-    if lifetime.is_zero() || lifetime > Duration::from_secs(300) {
+    if lifetime.is_zero() || lifetime > super::environment::MAX_LIFETIME {
         return Err(error(
             "environment_input",
             "Environment lifetime exceeded its budget.",
@@ -3340,7 +3656,7 @@ fn environment_deadline(lifetime: Duration) -> Result<std::time::Instant, Candid
 fn check_environment_deadline(deadline: std::time::Instant) -> Result<(), CandidateError> {
     if deadline
         .checked_duration_since(std::time::Instant::now())
-        .is_some_and(|left| !left.is_zero() && left <= Duration::from_secs(300))
+        .is_some_and(|left| !left.is_zero() && left <= super::environment::MAX_LIFETIME)
     {
         Ok(())
     } else {
@@ -3600,27 +3916,31 @@ fn run_inputs(
         wrapped.insert(name.clone());
     }
     let expected_environment = if environments.is_empty() {
-        verify_images(
-            &engine,
-            &prepared.resources,
-            &mut prepared.configs,
-            &wrapped,
-            &file_owners,
-            Some(&mut prepared.default_health_cadence),
-        )?
+        crate::timings::measure_candidate(crate::timings::Step::ImageInspect, None, |_| {
+            verify_images(
+                &engine,
+                &prepared.resources,
+                &mut prepared.configs,
+                &wrapped,
+                &file_owners,
+                Some(&mut prepared.default_health_cadence),
+            )
+        })?
     } else {
         let (_, expected) = overlap_pair(
             !engine.is_fixture_active(),
             || super::environment::preflight_capacity(engine.guest(), environments.len()),
             || {
-                verify_images(
-                    &engine,
-                    &prepared.resources,
-                    &mut prepared.configs,
-                    &wrapped,
-                    &file_owners,
-                    Some(&mut prepared.default_health_cadence),
-                )
+                crate::timings::measure_candidate(crate::timings::Step::ImageInspect, None, |_| {
+                    verify_images(
+                        &engine,
+                        &prepared.resources,
+                        &mut prepared.configs,
+                        &wrapped,
+                        &file_owners,
+                        Some(&mut prepared.default_health_cadence),
+                    )
+                })
             },
             || {
                 error(
@@ -3948,7 +4268,17 @@ pub fn inspect_with_startup_wait(
 #[cfg(target_os = "macos")]
 pub fn observe(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
     let observer = super::engine::Observer::connect(candidate)?;
-    let (receipt, _) = load_at(directory(candidate, run)?, run, observer.incarnation())?;
+    let root = directory(candidate, run)?;
+    // Every receipt write replaces `state.json` (pending file and rename), so its
+    // identity changes with any write that overlaps the container reads.
+    let journal_identity = || {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(root.join("state.json"))
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec()))
+    };
+    let before = journal_identity();
+    let (receipt, _) = load_at(root.clone(), run, observer.incarnation())?;
     let containers: Vec<&Resource> = receipt
         .resources
         .values()
@@ -3994,7 +4324,11 @@ pub fn observe(candidate: &Candidate, run: &str) -> Result<Value, CandidateError
             services.insert(resource.key.clone(), outcome?);
         }
     }
-    Ok(json!({"run":receipt.run,"phase":receipt.phase,"services":services}))
+    // Not settled: a targeted start or in-place restart is journaled, or the
+    // receipt changed during the reads. Its stopped services are transitional,
+    // and exit observers must not draw a verdict from this observation.
+    let settled = receipt.extending.is_empty() && before.is_some() && journal_identity() == before;
+    Ok(json!({"run":receipt.run,"phase":receipt.phase,"services":services,"settled":settled}))
 }
 
 /// One lock-free service state. A pending engine restart is reported as
@@ -4807,6 +5141,67 @@ fn run_post_resource_teardown(
     Ok(())
 }
 
+/// Run deferred guest bridge teardown (`stop` + `remove` + slot drop) concurrently
+/// with container stop when `overlap` is true, preserving deterministic error order
+/// (bridge release error first, matching serial order, then container stop error)
+/// and unconditionally joining any started bridge worker before returning.
+///
+/// The calling thread runs `stop_fn` so callers may pass a `!Sync` fence.
+fn run_bridge_and_stop_overlap<T>(
+    overlap: bool,
+    bridge_fn: impl FnOnce() -> Result<(), CandidateError> + Send,
+    stop_fn: impl FnOnce() -> Result<T, CandidateError>,
+) -> Result<T, CandidateError> {
+    run_bridge_and_stop_overlap_with(overlap, None, bridge_fn, stop_fn)
+}
+
+fn run_bridge_and_stop_overlap_with<T>(
+    overlap: bool,
+    inject_spawn_error: Option<&str>,
+    bridge_fn: impl FnOnce() -> Result<(), CandidateError> + Send,
+    stop_fn: impl FnOnce() -> Result<T, CandidateError>,
+) -> Result<T, CandidateError> {
+    if !overlap {
+        bridge_fn()?;
+        return stop_fn();
+    }
+    let (bridge_res, stop_res) = std::thread::scope(|scope| {
+        let handle = match inject_spawn_error {
+            Some(msg) => Err(std::io::Error::other(msg)),
+            None => std::thread::Builder::new()
+                .name("cleanup_bridges".into())
+                .spawn_scoped(scope, bridge_fn),
+        };
+        match handle {
+            Ok(handle) => {
+                let stop_res = stop_fn();
+                let bridge_res = handle.join().unwrap_or_else(|_| {
+                    Err(error(
+                        "graph_cleanup_uncertain",
+                        "Bridge cleanup worker panicked.",
+                    ))
+                });
+                (bridge_res, Some(stop_res))
+            }
+            Err(err) => (
+                Err(error(
+                    "graph_cleanup_uncertain",
+                    format!("Bridge cleanup worker spawn failed: {err}"),
+                )),
+                None,
+            ),
+        }
+    });
+    bridge_res?;
+    match stop_res {
+        Some(res) => res,
+        None => Err(error(
+            "graph_cleanup_uncertain",
+            "Bridge cleanup worker did not start.",
+        )),
+    }
+}
+
 /// An explicit recovery rechecks its independent host proof immediately before
 /// each destructive graph effect (always per-effect, never chunk-batched).
 #[cfg(any(target_os = "macos", test))]
@@ -4897,7 +5292,24 @@ fn cleanup_owned_impl(
     fence()?;
     #[cfg(test)]
     fault_pause(root, &receipt.run, "cleanup-before-publisher-stop")?;
-    bridges::release_run(candidate, engine, &receipt)?;
+    // In normal live-owner cleanup (`parallel_immutable_removal`, no `early_intent`,
+    // no pending sleep thaw, not a thread-local fixture), retire host publications
+    // and persist durable `stopping` state in `bridges/store.json` strictly before
+    // `cleanup-intent` and container stop, then overlap the disjoint guest relay
+    // `stop`+`remove` RPCs with `shutdown::stop_owned`. Emit `GraphCleanupBridges`
+    // at most once per cleanup (on Phase 2 when deferred, avoiding duplicate spans).
+    let overlap_bridge_teardown = parallel_immutable_removal
+        && !early_intent
+        && !engine.is_thread_local_fixture()
+        && receipt.sleep_pending.is_empty();
+    let pending_bridges = if overlap_bridge_teardown {
+        bridges::begin_release_run(candidate, engine, &receipt)?
+    } else {
+        crate::timings::measure(crate::timings::Step::GraphCleanupBridges, None, |_| {
+            bridges::release_run(candidate, engine, &receipt)
+        })?;
+        None
+    };
     #[cfg(test)]
     if early_intent {
         fault_pause(root, &receipt.run, "absent-after-bridge-release")?;
@@ -4915,18 +5327,39 @@ fn cleanup_owned_impl(
         sleep::thaw_paused_for_cleanup_retry(engine, &receipt, &fence)?;
         fence()?;
     }
-    let stopped_containers = match shutdown::stop_owned(engine, &mut receipt, root, &fence) {
-        Ok(stopped) => stopped,
-        Err(err) => {
-            if !receipt.sleep_pending.is_empty()
-                && sleep::thaw_paused_for_cleanup_retry(engine, &receipt, &fence)?
-            {
-                fence()?;
-                shutdown::stop_owned(engine, &mut receipt, root, &fence)?
-            } else {
-                return Err(err);
+    let stopped_containers = if let Some(pending_bridges) = pending_bridges {
+        let bridge_parent = crate::timings::current();
+        run_bridge_and_stop_overlap(
+            true,
+            move || {
+                crate::timings::measure(
+                    crate::timings::Step::GraphCleanupBridges,
+                    bridge_parent,
+                    |_| bridges::finish_release_run(candidate, engine, pending_bridges),
+                )
+            },
+            || {
+                crate::timings::measure(crate::timings::Step::GraphCleanupStop, None, |_| {
+                    shutdown::stop_owned(engine, &mut receipt, root, &fence)
+                })
+            },
+        )?
+    } else {
+        crate::timings::measure(crate::timings::Step::GraphCleanupStop, None, |_| {
+            match shutdown::stop_owned(engine, &mut receipt, root, &fence) {
+                Ok(stopped) => Ok(stopped),
+                Err(err) => {
+                    if !receipt.sleep_pending.is_empty()
+                        && sleep::thaw_paused_for_cleanup_retry(engine, &receipt, &fence)?
+                    {
+                        fence()?;
+                        shutdown::stop_owned(engine, &mut receipt, root, &fence)
+                    } else {
+                        Err(err)
+                    }
+                }
             }
-        }
+        })?
     };
     for kind in [Kind::Container, Kind::Network, Kind::Volume] {
         if kind == Kind::Volume && !remove_data {
@@ -4998,26 +5431,34 @@ fn cleanup_owned_impl(
             state::write(&root.join("state.json"), &receipt)?;
         }
         if !removable_keys.is_empty() {
+            let remove_step = match kind {
+                Kind::Container => crate::timings::Step::GraphCleanupRemoveContainers,
+                Kind::Network => crate::timings::Step::GraphCleanupRemoveNetworks,
+                Kind::Volume => crate::timings::Step::GraphCleanupRemoveVolumes,
+            };
             let resources: Vec<&Resource> = removable_keys
                 .iter()
                 .map(|key| &receipt.resources[key])
                 .collect();
-            if parallel_immutable_removal && kind != Kind::Volume {
-                let verified_containers = (!engine.is_thread_local_fixture()
-                    && kind == Kind::Container)
-                    .then_some(&stopped_containers);
-                remove_owned_resources_parallel_verified(
-                    engine,
-                    &receipt,
-                    &resources,
-                    verified_containers,
-                    &fence,
-                )?;
-            } else {
-                for &resource in &resources {
-                    remove_owned_resource(engine, &receipt, resource, &fence)?;
+            crate::timings::measure(remove_step, None, |_| {
+                if parallel_immutable_removal && kind != Kind::Volume {
+                    let verified_containers = (!engine.is_thread_local_fixture()
+                        && kind == Kind::Container)
+                        .then_some(&stopped_containers);
+                    remove_owned_resources_parallel_verified(
+                        engine,
+                        &receipt,
+                        &resources,
+                        verified_containers,
+                        &fence,
+                    )
+                } else {
+                    for &resource in &resources {
+                        remove_owned_resource(engine, &receipt, resource, &fence)?;
+                    }
+                    Ok(())
                 }
-            }
+            })?;
             for key in &removable_keys {
                 receipt.resources.get_mut(key).expect("resource").phase = "absent".into();
             }
@@ -5040,57 +5481,64 @@ fn cleanup_owned_impl(
         .relay_startup
         .as_ref()
         .is_some_and(|startup| startup.control_only);
-    if !parallel_immutable_removal {
-        // Explicit fenced recovery rechecks its independent host proof immediately before
-        // each destructive post-resource step and before each individual environment slot.
-        if has_startup {
-            fence()?;
-            let startup_receipt = startup_receipt.as_ref().expect("cloned startup receipt");
-            startup::cleanup_guest(engine, startup_receipt, true)?;
-            if !startup_control_only {
-                startup::verify_cleanup(engine, startup_receipt)?;
-            }
-        }
-        if has_probes {
-            fence()?;
-            probes::cleanup(engine, &mut receipt)?;
-        }
-        for slot in &environment_slots {
-            fence()?;
-            super::environment_recovery::retire(candidate, engine.guest(), slot, None)?;
-        }
-    } else {
-        run_post_resource_teardown(
-            has_startup,
-            has_probes,
-            has_env,
-            !engine.is_thread_local_fixture(),
-            || {
+    crate::timings::measure(crate::timings::Step::GraphCleanupPost, None, |_| {
+        if !parallel_immutable_removal {
+            // Explicit fenced recovery rechecks its independent host proof immediately before
+            // each destructive post-resource step and before each individual environment slot.
+            if has_startup {
+                fence()?;
                 let startup_receipt = startup_receipt.as_ref().expect("cloned startup receipt");
                 startup::cleanup_guest(engine, startup_receipt, true)?;
                 if !startup_control_only {
                     startup::verify_cleanup(engine, startup_receipt)?;
                 }
-                Ok(())
-            },
-            || probes::cleanup(engine, &mut receipt),
-            || {
-                super::environment_recovery::retire_slots_parallel(
-                    candidate,
-                    engine.guest(),
-                    &environment_slots,
-                    &fence,
-                )
-            },
-        )?;
-    }
+            }
+            if has_probes {
+                fence()?;
+                probes::cleanup(engine, &mut receipt)?;
+            }
+            for slot in &environment_slots {
+                fence()?;
+                super::environment_recovery::retire(candidate, engine.guest(), slot, None)?;
+            }
+            Ok(())
+        } else {
+            run_post_resource_teardown(
+                has_startup,
+                has_probes,
+                has_env,
+                !engine.is_thread_local_fixture(),
+                || {
+                    let startup_receipt = startup_receipt.as_ref().expect("cloned startup receipt");
+                    startup::cleanup_guest(engine, startup_receipt, true)?;
+                    if !startup_control_only {
+                        startup::verify_cleanup(engine, startup_receipt)?;
+                    }
+                    Ok(())
+                },
+                || probes::cleanup(engine, &mut receipt),
+                || {
+                    super::environment_recovery::retire_slots_parallel(
+                        candidate,
+                        engine.guest(),
+                        &environment_slots,
+                        &fence,
+                    )
+                },
+            )
+        }
+    })?;
     fence()?;
     // HACK-2719 / ForegroundLossRecovery.tla durability contract (audited in Wave 1-C):
     // `sync -f /storage` MUST remain here before host `state.json` records `stopped-data-retained`
     // or `removed`. Even on a `cleanup-intent` retry where all resources inspect absent, the prior
     // attempt may have failed before this flush confirmed, so skipping it could resurrect removed
     // containers on a subsequent VM kill.
-    storage_barrier(engine)?;
+    crate::timings::measure(
+        crate::timings::Step::GraphCleanupStorageBarrier,
+        None,
+        |_| storage_barrier(engine),
+    )?;
     fence()?;
     // Every owned container ID has now been removed and independently verified
     // absent (HTTP 404) and `/storage` has been flushed; any late in-flight
@@ -6448,6 +6896,93 @@ mod wave7_perf_tests {
         .unwrap_err();
         assert_eq!(err.code, "env_err");
     }
+
+    #[test]
+    fn bridge_and_stop_overlap_runs_concurrently_and_preserves_error_order_and_join() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Both branches truly overlap when `overlap = true`.
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let value = run_bridge_and_stop_overlap(
+            true,
+            move || {
+                b1.wait();
+                Ok(())
+            },
+            move || {
+                b2.wait();
+                Ok(42usize)
+            },
+        )
+        .unwrap();
+        assert_eq!(value, 42);
+
+        // 2. When both fail, bridge release error wins (matching serial order) and
+        //    the bridge worker is guaranteed joined before returning.
+        let bridge_finished = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&bridge_finished);
+        let err = run_bridge_and_stop_overlap(
+            true,
+            move || {
+                std::thread::sleep(Duration::from_millis(20));
+                finished.store(true, Ordering::SeqCst);
+                Err(error("bridge_err", "bridge"))
+            },
+            || Err::<usize, _>(error("stop_err", "stop")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "bridge_err");
+        assert!(bridge_finished.load(Ordering::SeqCst));
+
+        // 3. When bridge succeeds and stop fails, stop error propagates after join.
+        let bridge_finished = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&bridge_finished);
+        let err = run_bridge_and_stop_overlap(
+            true,
+            move || {
+                std::thread::sleep(Duration::from_millis(20));
+                finished.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || Err::<usize, _>(error("stop_err", "stop")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "stop_err");
+        assert!(bridge_finished.load(Ordering::SeqCst));
+
+        // 4. Serial mode (`overlap = false`) does not invoke stop_fn if bridge_fn fails.
+        let stop_called = AtomicBool::new(false);
+        let err = run_bridge_and_stop_overlap(
+            false,
+            || Err(error("bridge_err", "bridge")),
+            || {
+                stop_called.store(true, Ordering::SeqCst);
+                Ok(1usize)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "bridge_err");
+        assert!(!stop_called.load(Ordering::SeqCst));
+
+        // 5. Spawn failure returns graph_cleanup_uncertain without invoking stop_fn,
+        //    leaving durable stopping + cleanup-intent intact for retry.
+        let stop_called = AtomicBool::new(false);
+        let err = run_bridge_and_stop_overlap_with(
+            true,
+            Some("EAGAIN"),
+            || Ok(()),
+            || {
+                stop_called.store(true, Ordering::SeqCst);
+                Ok(1usize)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "graph_cleanup_uncertain");
+        assert!(err.message.contains("spawn failed"));
+        assert!(!stop_called.load(Ordering::SeqCst));
+    }
 }
 
 #[cfg(test)]
@@ -7689,6 +8224,648 @@ mod parallel_wave_review_tests {
                 assert_eq!(cleaned.phase, "stopped-data-retained");
                 assert!(stopped_ids.lock().unwrap().contains(&id_a));
                 assert!(containers.lock().unwrap().is_empty());
+            },
+        );
+    }
+
+    #[test]
+    fn record_start_wave_intent_preserves_preallocated_probes() {
+        let f = PortableFixture::new();
+        let probe_binary = format!("/storage/hack-native-http-probe/{}", "c".repeat(64));
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, _body| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET && path.starts_with("/v1.53/containers/") {
+                    return Err(CandidateError::new("engine_not_found", "not found"));
+                }
+                panic!("unexpected engine call {method} {path}");
+            },
+            |_script, _args, _input| panic!("unexpected guest call"),
+            || {
+                let engine = Engine::connect(&f.candidate).unwrap();
+                let mut session = make_wave_session(&f, engine, &["a", "b"]);
+                let probe_template = |allocation: &str, phase: &str| probes::Probe {
+                    config: HttpProbe {
+                        port: 8080,
+                        path: "/health".into(),
+                        interval_ms: 1000,
+                        timeout_ms: 1000,
+                        retries: 3,
+                        start_period_ms: 0,
+                        start_interval_ms: None,
+                        policy: None,
+                    },
+                    allocation: allocation.into(),
+                    generation: "d".repeat(32),
+                    binary: probe_binary.clone(),
+                    uid: 1000,
+                    gid: 1000,
+                    exec_id: None,
+                    started_ms: 0,
+                    phase: phase.into(),
+                    start_interval_argv: true,
+                };
+                // Service `a` was already pre-allocated during storage creation; service `b`
+                // remained `reserved`.
+                session
+                    .receipt
+                    .probes
+                    .insert("a".into(), probe_template(&"1".repeat(32), "allocated"));
+                session
+                    .receipt
+                    .probes
+                    .insert("b".into(), probe_template(&"2".repeat(32), "reserved"));
+                session.save().unwrap();
+
+                session.record_start_wave_intent(&["a", "b"]).unwrap();
+
+                assert_eq!(
+                    session.receipt.probes["a"].phase, "allocated",
+                    "pre-allocated probe must stay allocated and skip duplicate create"
+                );
+                assert_eq!(
+                    session.receipt.probes["b"].phase, "allocation-intent",
+                    "reserved probe must advance to allocation-intent"
+                );
+                let persisted: Receipt =
+                    serde_json::from_slice(&fs::read(f.root.join("state.json")).unwrap()).unwrap();
+                assert_eq!(persisted.probes["a"].phase, "allocated");
+                assert_eq!(persisted.probes["b"].phase, "allocation-intent");
+            },
+        );
+    }
+
+    #[test]
+    fn create_storage_resources_preallocates_probes_and_skips_duplicate_create_in_wave() {
+        let f = PortableFixture::new();
+        let net_id = "9".repeat(64);
+        let ctr_id = "8".repeat(64);
+        let exec_id = "7".repeat(64);
+        let probe_binary = format!("/storage/hack-native-http-probe/{}", "c".repeat(64));
+        let networks: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+        let containers: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+        let probe_actions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let networks_e = Arc::clone(&networks);
+        let containers_e = Arc::clone(&containers);
+        let probe_actions_g = Arc::clone(&probe_actions);
+        let net_id_e = net_id.clone();
+        let ctr_id_e = ctr_id.clone();
+        let exec_id_e = exec_id.clone();
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, body| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET && path.starts_with("/v1.53/networks/") {
+                    let key = path.strip_prefix("/v1.53/networks/").unwrap();
+                    return networks_e
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .cloned()
+                        .ok_or_else(|| CandidateError::new("engine_not_found", "not found"));
+                }
+                if method == Method::POST && path == "/v1.53/networks/create" {
+                    let body = body.unwrap();
+                    let name = body["Name"].as_str().unwrap().to_owned();
+                    let inspected = json!({
+                        "Id": net_id_e,
+                        "Name": name,
+                        "Driver": "bridge",
+                        "Internal": false,
+                        "Labels": body["Labels"],
+                    });
+                    let mut map = networks_e.lock().unwrap();
+                    map.insert(net_id_e.clone(), inspected.clone());
+                    map.insert(name, inspected);
+                    return Ok(json!({ "Id": net_id_e }));
+                }
+                if method == Method::GET
+                    && path.starts_with("/v1.53/containers/")
+                    && path.ends_with("/json")
+                {
+                    let key = path
+                        .strip_prefix("/v1.53/containers/")
+                        .unwrap()
+                        .strip_suffix("/json")
+                        .unwrap();
+                    return containers_e
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .cloned()
+                        .ok_or_else(|| CandidateError::new("engine_not_found", "not found"));
+                }
+                if method == Method::POST && path.starts_with("/v1.53/containers/create?name=") {
+                    let name = path.strip_prefix("/v1.53/containers/create?name=").unwrap();
+                    let body = body.unwrap();
+                    let inspected = json!({
+                        "Id": ctr_id_e,
+                        "Name": format!("/{name}"),
+                        "Image": body["Image"],
+                        "Config": {
+                            "Image": body["Image"],
+                            "Labels": body["Labels"],
+                            "Env": body["Env"],
+                            "StopTimeout": 10,
+                            "StopSignal": "SIGTERM"
+                        },
+                        "HostConfig": body["HostConfig"],
+                        "State": {
+                            "Status": "created",
+                            "Running": false,
+                            "Paused": false,
+                            "Restarting": false,
+                            "Dead": false,
+                            "ExitCode": 0
+                        }
+                    });
+                    let mut map = containers_e.lock().unwrap();
+                    map.insert(ctr_id_e.clone(), inspected.clone());
+                    map.insert(name.to_owned(), inspected);
+                    return Ok(json!({ "Id": ctr_id_e }));
+                }
+                if method == Method::POST && path == format!("/v1.53/containers/{ctr_id_e}/start") {
+                    return Ok(Value::Null);
+                }
+                if method == Method::POST && path == format!("/v1.53/containers/{ctr_id_e}/exec") {
+                    return Ok(json!({ "Id": exec_id_e }));
+                }
+                if method == Method::POST && path == format!("/v1.53/exec/{exec_id_e}/start") {
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected engine call {method} {path}");
+            },
+            move |_script, args, _input| {
+                let action = args[0].to_owned();
+                let mut actions = probe_actions_g.lock().unwrap();
+                assert!(
+                    !(action == "create" && actions.iter().any(|seen| seen == "create")),
+                    "start_wave must not re-run probe create after preallocation"
+                );
+                actions.push(action);
+                Ok("probe-storage-ready\n".into())
+            },
+            || {
+                let engine = Engine::connect(&f.candidate).unwrap();
+                let mut session = make_wave_session(&f, engine, &["web"]);
+                session.configs.get_mut("web").unwrap()["HostConfig"]["Mounts"] = json!([]);
+                let net = Resource {
+                    routing: None,
+                    loopback_ports: Vec::new(),
+                    networks: None,
+                    outbound: true,
+                    cache: None,
+                    cache_provenance: None,
+                    disposable_caches: Vec::new(),
+                    restart_policy: None,
+                    kind: Kind::Network,
+                    key: "default".into(),
+                    name: format!("hkg-{}-default", &f.run[..8]),
+                    id: None,
+                    cleanup_observed_create: false,
+                    image: None,
+                    phase: "reserved".into(),
+                    amd64_emulation: None,
+                };
+                session
+                    .receipt
+                    .resources
+                    .insert("network:default".into(), net);
+                session.receipt.probes.insert(
+                    "web".into(),
+                    probes::Probe {
+                        config: HttpProbe {
+                            port: 8080,
+                            path: "/health".into(),
+                            interval_ms: 1000,
+                            timeout_ms: 1000,
+                            retries: 3,
+                            start_period_ms: 0,
+                            start_interval_ms: None,
+                            policy: None,
+                        },
+                        allocation: "1".repeat(32),
+                        generation: "2".repeat(32),
+                        binary: probe_binary.clone(),
+                        uid: 0,
+                        gid: 0,
+                        exec_id: None,
+                        started_ms: 0,
+                        phase: "reserved".into(),
+                        start_interval_argv: true,
+                    },
+                );
+                session.save().unwrap();
+
+                let mut created_volumes = BTreeSet::new();
+                session
+                    .create_storage_resources_with_preallocate(
+                        &["network:default".into()],
+                        false,
+                        &mut created_volumes,
+                        true,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    session.receipt.resources["network:default"].phase,
+                    "created"
+                );
+                assert_eq!(
+                    session.receipt.resources["network:default"].id.as_deref(),
+                    Some(net_id.as_str())
+                );
+                assert_eq!(session.receipt.probes["web"].phase, "allocated");
+                assert_eq!(*probe_actions.lock().unwrap(), vec!["create".to_owned()]);
+
+                session.record_start_wave_intent(&["web"]).unwrap();
+                assert_eq!(session.receipt.probes["web"].phase, "allocated");
+                let outcomes = session.start_wave(&["web"]).unwrap();
+                assert!(matches!(
+                    outcomes.as_slice(),
+                    [execution::WaveStartOutcome::Started]
+                ));
+                assert_eq!(session.receipt.probes["web"].phase, "starting");
+                session
+                    .record_start_wave_outcomes(&[("web", execution::WaveRecordOutcome::Started)])
+                    .unwrap();
+                assert_eq!(session.receipt.probes["web"].phase, "running");
+                assert_eq!(
+                    session.receipt.probes["web"].exec_id.as_deref(),
+                    Some(exec_id.as_str())
+                );
+                assert_eq!(*probe_actions.lock().unwrap(), vec!["create".to_owned()]);
+            },
+        );
+    }
+
+    #[test]
+    fn create_storage_resources_probe_preallocation_failure_and_partial_cleanup() {
+        let probe_binary = format!("/storage/hack-native-http-probe/{}", "c".repeat(64));
+        let make_network = |run: &str| Resource {
+            routing: None,
+            loopback_ports: Vec::new(),
+            networks: None,
+            outbound: true,
+            cache: None,
+            cache_provenance: None,
+            disposable_caches: Vec::new(),
+            restart_policy: None,
+            kind: Kind::Network,
+            key: "default".into(),
+            name: format!("hkg-{}-default", &run[..8]),
+            id: None,
+            cleanup_observed_create: false,
+            image: None,
+            phase: "reserved".into(),
+            amd64_emulation: None,
+        };
+        let make_probe = |binary: &str| probes::Probe {
+            config: HttpProbe {
+                port: 8080,
+                path: "/health".into(),
+                interval_ms: 1000,
+                timeout_ms: 1000,
+                retries: 3,
+                start_period_ms: 0,
+                start_interval_ms: None,
+                policy: None,
+            },
+            allocation: "3".repeat(32),
+            generation: "4".repeat(32),
+            binary: binary.into(),
+            uid: 0,
+            gid: 0,
+            exec_id: None,
+            started_ms: 0,
+            phase: "reserved".into(),
+            start_interval_argv: true,
+        };
+
+        // Case A: network create fails while probe preallocation succeeds ->
+        // probe is persisted as `allocated`, error propagates, and cleanup retires the probe.
+        {
+            let f = PortableFixture::new();
+            let probe_actions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let probe_actions_g = Arc::clone(&probe_actions);
+            with_concurrent_provider(
+                &f.candidate,
+                move |method, path, _body| {
+                    if method == Method::GET && path == "/version" {
+                        return Ok(version_json());
+                    }
+                    if method == Method::GET
+                        && (path.starts_with("/v1.53/networks/")
+                            || path.starts_with("/v1.53/containers/"))
+                    {
+                        return Err(CandidateError::new("engine_not_found", "not found"));
+                    }
+                    if method == Method::POST && path == "/v1.53/networks/create" {
+                        return Err(CandidateError::new("engine_error", "network create failed"));
+                    }
+                    panic!("unexpected engine call {method} {path}");
+                },
+                move |script, args, _input| {
+                    if script == STORAGE_BARRIER {
+                        return Ok(STORAGE_BARRIER_DONE.into());
+                    }
+                    if script.contains("probe-storage-ready") {
+                        probe_actions_g.lock().unwrap().push(args[0].to_owned());
+                        Ok("probe-storage-ready\n".into())
+                    } else {
+                        Ok(String::new())
+                    }
+                },
+                || {
+                    let engine = Engine::connect(&f.candidate).unwrap();
+                    let mut session = make_wave_session(&f, engine, &["web"]);
+                    session.configs.get_mut("web").unwrap()["HostConfig"]["Mounts"] = json!([]);
+                    session
+                        .receipt
+                        .resources
+                        .insert("network:default".into(), make_network(&f.run));
+                    session
+                        .receipt
+                        .probes
+                        .insert("web".into(), make_probe(&probe_binary));
+                    session.save().unwrap();
+
+                    let mut created_volumes = BTreeSet::new();
+                    let err = session
+                        .create_storage_resources_with_preallocate(
+                            &["network:default".into()],
+                            false,
+                            &mut created_volumes,
+                            true,
+                        )
+                        .unwrap_err();
+                    assert_eq!(err.code, "engine_error");
+                    session.retain_failed_receipt().unwrap();
+                    let persisted: Receipt =
+                        serde_json::from_slice(&fs::read(f.root.join("state.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(
+                        persisted.resources["network:default"].phase,
+                        "create-intent"
+                    );
+                    assert_eq!(persisted.probes["web"].phase, "allocated");
+                    drop(session);
+
+                    let cleanup_engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                    let cleaned =
+                        cleanup_owned(&f.candidate, &cleanup_engine, persisted, &f.root, false)
+                            .unwrap();
+                    assert_eq!(cleaned.probes["web"].phase, "retired");
+                    assert_eq!(
+                        *probe_actions.lock().unwrap(),
+                        vec!["create".to_owned(), "remove".to_owned()]
+                    );
+                },
+            );
+        }
+
+        // Case B: network create succeeds while probe preallocation fails ->
+        // network ID is persisted as `created`, probe stays `allocation-intent`,
+        // error propagates, and cleanup removes the network and retires the probe.
+        {
+            let f = PortableFixture::new();
+            let net_id = "6".repeat(64);
+            let networks: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+            let deleted_nets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let probe_actions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let networks_e = Arc::clone(&networks);
+            let deleted_nets_e = Arc::clone(&deleted_nets);
+            let probe_actions_g = Arc::clone(&probe_actions);
+            let net_id_e = net_id.clone();
+
+            with_concurrent_provider(
+                &f.candidate,
+                move |method, path, body| {
+                    if method == Method::GET && path == "/version" {
+                        return Ok(version_json());
+                    }
+                    if method == Method::GET && path.starts_with("/v1.53/networks/") {
+                        let key = path.strip_prefix("/v1.53/networks/").unwrap();
+                        return networks_e
+                            .lock()
+                            .unwrap()
+                            .get(key)
+                            .cloned()
+                            .ok_or_else(|| CandidateError::new("engine_not_found", "not found"));
+                    }
+                    if method == Method::POST && path == "/v1.53/networks/create" {
+                        let body = body.unwrap();
+                        let name = body["Name"].as_str().unwrap().to_owned();
+                        let inspected = json!({
+                            "Id": net_id_e,
+                            "Name": name,
+                            "Driver": "bridge",
+                            "Internal": false,
+                            "Labels": body["Labels"],
+                        });
+                        let mut map = networks_e.lock().unwrap();
+                        map.insert(net_id_e.clone(), inspected.clone());
+                        map.insert(name, inspected);
+                        return Ok(json!({ "Id": net_id_e }));
+                    }
+                    if method == Method::DELETE && path == format!("/v1.53/networks/{net_id_e}") {
+                        networks_e.lock().unwrap().clear();
+                        deleted_nets_e.lock().unwrap().push(net_id_e.clone());
+                        return Ok(Value::Null);
+                    }
+                    if method == Method::GET && path.starts_with("/v1.53/containers/") {
+                        return Err(CandidateError::new("engine_not_found", "not found"));
+                    }
+                    panic!("unexpected engine call {method} {path}");
+                },
+                move |script, args, _input| {
+                    if script == STORAGE_BARRIER {
+                        return Ok(STORAGE_BARRIER_DONE.into());
+                    }
+                    if !script.contains("probe-storage-ready") {
+                        return Ok(String::new());
+                    }
+                    let action = args[0].to_owned();
+                    probe_actions_g.lock().unwrap().push(action.clone());
+                    if action == "create" {
+                        Err(CandidateError::new(
+                            "graph_probe_storage",
+                            "probe create failed",
+                        ))
+                    } else {
+                        Ok("probe-storage-ready\n".into())
+                    }
+                },
+                || {
+                    let engine = Engine::connect(&f.candidate).unwrap();
+                    let mut session = make_wave_session(&f, engine, &["web"]);
+                    session.configs.get_mut("web").unwrap()["HostConfig"]["Mounts"] = json!([]);
+                    session
+                        .receipt
+                        .resources
+                        .insert("network:default".into(), make_network(&f.run));
+                    session
+                        .receipt
+                        .probes
+                        .insert("web".into(), make_probe(&probe_binary));
+                    session.save().unwrap();
+
+                    let mut created_volumes = BTreeSet::new();
+                    let err = session
+                        .create_storage_resources_with_preallocate(
+                            &["network:default".into()],
+                            false,
+                            &mut created_volumes,
+                            true,
+                        )
+                        .unwrap_err();
+                    assert_eq!(err.code, "graph_probe_storage");
+                    session.retain_failed_receipt().unwrap();
+                    let persisted: Receipt =
+                        serde_json::from_slice(&fs::read(f.root.join("state.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(persisted.resources["network:default"].phase, "created");
+                    assert_eq!(
+                        persisted.resources["network:default"].id.as_deref(),
+                        Some(net_id.as_str())
+                    );
+                    assert_eq!(persisted.probes["web"].phase, "allocation-intent");
+                    drop(session);
+
+                    let cleanup_engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                    let cleaned =
+                        cleanup_owned(&f.candidate, &cleanup_engine, persisted, &f.root, false)
+                            .unwrap();
+                    assert_eq!(cleaned.probes["web"].phase, "retired");
+                    assert_eq!(*deleted_nets.lock().unwrap(), vec![net_id]);
+                    assert_eq!(
+                        *probe_actions.lock().unwrap(),
+                        vec!["create".to_owned(), "remove".to_owned()]
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn stage_bound_verified_enforces_service_single_exec_and_rolls_back_on_failure() {
+        let f = PortableFixture::new();
+        type ExecCallLog = Vec<(String, Vec<String>, bool)>;
+        let calls: Arc<Mutex<ExecCallLog>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_stage = Arc::new(AtomicBool::new(false));
+        let calls_g = Arc::clone(&calls);
+        let fail_stage_g = Arc::clone(&fail_stage);
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, _body| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET && path.starts_with("/v1.53/containers/") {
+                    return Err(CandidateError::new("engine_not_found", "not found"));
+                }
+                panic!("unexpected engine call {method} {path}");
+            },
+            move |script, args, input| {
+                calls_g.lock().unwrap().push((
+                    script.to_owned(),
+                    args.iter().map(|a| (*a).to_owned()).collect(),
+                    input.is_some(),
+                ));
+                if script.contains("environment-staged-verified-v1") {
+                    if fail_stage_g.load(Ordering::SeqCst) {
+                        Err(CandidateError::new(
+                            "guest_exec_failed",
+                            "simulated capacity or verification failure",
+                        ))
+                    } else {
+                        Ok("environment-staged-verified-v1\n".into())
+                    }
+                } else if script.contains("environment-removed-v1") {
+                    Ok("environment-removed-v1\n".into())
+                } else {
+                    panic!("unexpected guest script: {script}");
+                }
+            },
+            || {
+                let engine = Engine::connect(&f.candidate).unwrap();
+                let values = BTreeMap::from([("APP_ENV".into(), "test".into())]);
+                let binding = Some(super::super::environment_recovery::GraphBinding {
+                    run: f.run.clone(),
+                    container: format!("hkg-{}-container-0", f.run),
+                });
+
+                // 1. Service mismatch refuses before any guest exec or intent record.
+                let mismatch = super::super::environment::PendingEnvironment::new(
+                    "web",
+                    &values,
+                    Duration::from_secs(60),
+                )
+                .unwrap()
+                .stage_bound_verified(engine.guest(), "other", binding.clone());
+                assert_eq!(mismatch.err().unwrap().code, "environment_service");
+                assert!(calls.lock().unwrap().is_empty());
+                assert!(
+                    super::super::environment_recovery::recorded_slots(&f.candidate)
+                        .unwrap()
+                        .is_empty()
+                );
+
+                // 2. Happy path stages and verifies in 1 single guest exec.
+                let (lease, path) = super::super::environment::PendingEnvironment::new(
+                    "web",
+                    &values,
+                    Duration::from_secs(60),
+                )
+                .unwrap()
+                .stage_bound_verified(engine.guest(), "web", binding.clone())
+                .unwrap();
+                assert_eq!(path, format!("/run/{}/values.json", lease.slot));
+                {
+                    let log = calls.lock().unwrap();
+                    assert_eq!(log.len(), 1);
+                    assert!(log[0].0.contains("environment-staged-verified-v1"));
+                    assert!(log[0].2, "staging exec must supply payload stdin");
+                }
+                assert_eq!(
+                    super::super::environment_recovery::recorded_slots(&f.candidate)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                lease.remove_with_guest(engine.guest()).unwrap();
+
+                // 3. Failure inside STAGE_AND_VERIFY runs rollback removal (RETIRE) and
+                //    retains the immutable intent record for audit/compaction.
+                calls.lock().unwrap().clear();
+                fail_stage.store(true, Ordering::SeqCst);
+                let failed = super::super::environment::PendingEnvironment::new(
+                    "web",
+                    &values,
+                    Duration::from_secs(60),
+                )
+                .unwrap()
+                .stage_bound_verified(engine.guest(), "web", binding);
+                assert_eq!(failed.err().unwrap().code, "environment_stage_uncertain");
+                {
+                    let log = calls.lock().unwrap();
+                    assert_eq!(log.len(), 2);
+                    assert!(log[0].0.contains("environment-staged-verified-v1"));
+                    assert!(log[1].0.contains("environment-removed-v1"));
+                }
+                assert_eq!(
+                    super::super::environment_recovery::recorded_slots(&f.candidate)
+                        .unwrap()
+                        .len(),
+                    2
+                );
             },
         );
     }

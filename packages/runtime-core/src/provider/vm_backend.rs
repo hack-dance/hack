@@ -1,13 +1,12 @@
-//! Selectable VM backend boundary (`smolvm` default, `hack-vmm` opt-in).
+//! VM backend boundary (`hack-vmm`).
 //!
-//! This module introduces the Stage 1 runtime-core selector between the pinned
-//! SmolVM provider (`smolvm-bin`, default) and the Hack-owned `libkrun` VMM
-//! binary (`assets/native/hack-vmm`, opt-in via `HACK_NATIVE_VMM=hack-vmm`).
+//! This module owns resolution, preflight, health observation, and command
+//! construction for the Hack-owned `libkrun` VMM binary (`assets/native/hack-vmm`).
 //!
 //! # Invariants
 //!
-//! - [`VmBackendKind::SmolVm`] remains the default whenever `HACK_NATIVE_VMM`
-//!   is unset or empty, preserving all existing v5.0 native runtime behavior.
+//! - [`VmBackendKind::HackVmm`] is the sole supported backend whenever
+//!   `HACK_NATIVE_VMM` is unset, empty, or `"hack-vmm"`.
 //! - Invalid `HACK_NATIVE_VMM` values are refused with an actionable contextual
 //!   error (`invalid_vmm_backend`) rather than silently falling back.
 //! - Binary and `libkrun` resolution never searches ambient `PATH`. Explicit
@@ -20,18 +19,20 @@
 //!   `hack-vmm` explicitly refuses unretained numeric PID termination until
 //!   Stage 2 wires a retained child/supervisor or verified Linux `pidfd`.
 
-use super::{artifact, identity, process, state};
+use super::{identity, process, state};
 use crate::{Candidate, CandidateError};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Environment variable selecting the VM backend (`smolvm` or `hack-vmm`).
+/// Environment variable selecting the VM backend (`hack-vmm`).
 pub const VMM_BACKEND_ENV: &str = "HACK_NATIVE_VMM";
 
 /// Explicit test/override path to the `hack-vmm` executable.
@@ -56,15 +57,13 @@ pub const MAX_CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
 /// Minimum `hack-vm-protocol` version required from `hack-vmm`.
 pub const MIN_HACK_VMM_PROTOCOL_VERSION: u16 = 2;
 
-/// Selectable VM backend implementation.
+/// VM backend implementation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VmBackendKind {
-    /// Hack-owned `libkrun` VMM binary (`assets/native/hack-vmm`, Phase 2 default).
+    /// Hack-owned `libkrun` VMM binary (`assets/native/hack-vmm`).
     #[default]
     HackVmm,
-    /// Legacy pinned SmolVM provider (`smolvm-bin`, explicit opt-in via `HACK_NATIVE_VMM=smolvm`).
-    SmolVm,
 }
 
 impl VmBackendKind {
@@ -72,22 +71,20 @@ impl VmBackendKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::HackVmm => "hack-vmm",
-            Self::SmolVm => "smolvm",
         }
     }
 
     /// Parse an optional `HACK_NATIVE_VMM` value strictly.
     ///
-    /// `None`, `Some("")`, and `Some("hack-vmm")` select [`Self::HackVmm`] (default).
-    /// `Some("smolvm")` selects [`Self::SmolVm`]. Any other value is refused
-    /// with `invalid_vmm_backend` so a typo never silently falls back.
+    /// `None`, `Some("")`, and `Some("hack-vmm")` select [`Self::HackVmm`].
+    /// Any other value is refused with `invalid_vmm_backend` so a typo never
+    /// silently falls back.
     pub fn parse(value: Option<&str>) -> Result<Self, CandidateError> {
         match value {
             None | Some("") | Some("hack-vmm") => Ok(Self::HackVmm),
-            Some("smolvm") => Ok(Self::SmolVm),
             Some(_) => Err(CandidateError::new(
                 "invalid_vmm_backend",
-                "HACK_NATIVE_VMM must be 'smolvm' or 'hack-vmm'; refusing silent fallback.",
+                "HACK_NATIVE_VMM must be 'hack-vmm' (or unset); refusing silent fallback.",
             )),
         }
     }
@@ -99,7 +96,7 @@ impl VmBackendKind {
             Err(std::env::VarError::NotPresent) => Self::parse(None),
             Err(std::env::VarError::NotUnicode(_)) => Err(CandidateError::new(
                 "invalid_vmm_backend",
-                "HACK_NATIVE_VMM must be valid UTF-8 ('smolvm' or 'hack-vmm'); refusing silent fallback.",
+                "HACK_NATIVE_VMM must be valid UTF-8 ('hack-vmm' or unset); refusing silent fallback.",
             )),
         }
     }
@@ -203,7 +200,7 @@ impl VmCommandSpec {
 /// Inputs for launching or dry-running a VM through [`VmBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmLaunchRequest {
-    /// Machine identifier (used by `smolvm`; diagnostic label for `hack-vmm`).
+    /// Diagnostic machine label for `hack-vmm`.
     pub machine: String,
     /// Absolute path to a validated `hack-vmm` JSON `VmConfig` (required for `hack-vmm`).
     pub config_path: Option<PathBuf>,
@@ -241,7 +238,7 @@ pub struct VmStopRequest {
     pub timeout: Duration,
 }
 
-/// Unified VM backend boundary shared by pinned `smolvm` and Hack-owned `hack-vmm`.
+/// Unified VM backend boundary for Hack-owned `hack-vmm`.
 ///
 /// Lifecycle callers retain admission, leases, durable owner receipts, and
 /// recovery decisions. Backend implementations perform bounded preflight,
@@ -271,179 +268,6 @@ pub trait VmBackend {
 
     /// Request VM stop cleanly, verifying process identity before signaling.
     fn stop(&self, request: &VmStopRequest) -> Result<(), CandidateError>;
-}
-
-/// Adapter wrapping the existing pinned SmolVM provider (`smolvm-bin`).
-#[derive(Debug, Clone)]
-pub struct SmolVmBackend {
-    state_root: PathBuf,
-    provider_root: PathBuf,
-    binary: PathBuf,
-    libkrun_path: PathBuf,
-}
-
-impl SmolVmBackend {
-    /// Construct a [`SmolVmBackend`] bound to `candidate`'s prepared provider tree.
-    pub fn new(candidate: &Candidate) -> Self {
-        let provider_root = artifact::root(candidate);
-        Self {
-            state_root: candidate.state_root.clone(),
-            binary: provider_root.join("smolvm-bin"),
-            libkrun_path: provider_root.join("lib/libkrun.dylib"),
-            provider_root,
-        }
-    }
-
-    /// Resolved path to the pinned `smolvm-bin` executable.
-    pub fn binary(&self) -> &Path {
-        &self.binary
-    }
-
-    /// Resolved path to the pinned `libkrun.dylib` library.
-    pub fn libkrun_path(&self) -> &Path {
-        &self.libkrun_path
-    }
-
-    fn base_env(&self) -> Vec<(String, String)> {
-        let run_root = self.state_root.join("run/smolvm");
-        vec![
-            (
-                "HOME".to_owned(),
-                run_root.join("home").display().to_string(),
-            ),
-            (
-                "TMPDIR".to_owned(),
-                run_root.join("tmp").display().to_string(),
-            ),
-            (
-                "DOCKER_CONFIG".to_owned(),
-                run_root.join("docker-config").display().to_string(),
-            ),
-            (
-                "SMOLVM_AGENT_ROOTFS".to_owned(),
-                run_root.join("rootfs").display().to_string(),
-            ),
-            ("SMOLVM_DISK_TRIM".to_owned(), "0".to_owned()),
-            (
-                "DYLD_LIBRARY_PATH".to_owned(),
-                self.provider_root.join("lib").display().to_string(),
-            ),
-        ]
-    }
-}
-
-impl VmBackend for SmolVmBackend {
-    fn kind(&self) -> VmBackendKind {
-        VmBackendKind::SmolVm
-    }
-
-    fn identity(&self) -> Result<VmBackendIdentity, CandidateError> {
-        Ok(VmBackendIdentity {
-            kind: VmBackendKind::SmolVm,
-            binary: self.binary.clone(),
-            version: Some(artifact::VERSION.to_owned()),
-            protocol_version: Some(1),
-            libkrun_path: Some(self.libkrun_path.clone()),
-        })
-    }
-
-    fn preflight(&self) -> Result<VmPreflightReport, CandidateError> {
-        let receipt = self.state_root.join("providers/smolvm.json");
-        let receipt_exists = receipt.try_exists().map_err(state::io)?;
-        let binary_exists = self.binary.try_exists().map_err(state::io)?;
-        let libkrun_exists = self.libkrun_path.try_exists().map_err(state::io)?;
-        let ready = receipt_exists && binary_exists && libkrun_exists;
-        let detail = if ready {
-            None
-        } else {
-            Some(
-                "Pinned SmolVM provider is not prepared. Run `hack native setup` to prepare the pinned provider tree."
-                    .to_owned(),
-            )
-        };
-        Ok(VmPreflightReport {
-            kind: VmBackendKind::SmolVm,
-            ready,
-            binary: self.binary.clone(),
-            version: Some(artifact::VERSION.to_owned()),
-            protocol_version: Some(1),
-            libkrun_path: Some(self.libkrun_path.clone()),
-            required_abi_present: libkrun_exists,
-            optional_abi_symbols: Vec::new(),
-            missing_abi_symbols: Vec::new(),
-            detail,
-        })
-    }
-
-    fn health(
-        &self,
-        process: Option<&identity::ProcessIdentity>,
-        _control_socket: Option<&Path>,
-    ) -> Result<VmHealthStatus, CandidateError> {
-        observe_process_health(VmBackendKind::SmolVm, &self.binary, process, None)
-    }
-
-    fn launch_command(&self, request: &VmLaunchRequest) -> Result<VmCommandSpec, CandidateError> {
-        if request.machine.trim().is_empty() {
-            return Err(CandidateError::new(
-                "invalid_machine_name",
-                "VM machine name must not be empty.",
-            ));
-        }
-        let args = if request.dry_run {
-            vec!["--version".to_owned()]
-        } else {
-            vec![
-                "machine".to_owned(),
-                "start".to_owned(),
-                "--name".to_owned(),
-                request.machine.clone(),
-            ]
-        };
-        Ok(VmCommandSpec {
-            program: self.binary.clone(),
-            args,
-            env: self.base_env(),
-        })
-    }
-
-    fn launch(&self, request: &VmLaunchRequest) -> Result<String, CandidateError> {
-        let spec = self.launch_command(request)?;
-        let output = process::capture(&mut spec.into_clean_command(), request.timeout)?;
-        if output.status.success() {
-            return String::from_utf8(output.stdout).map_err(|_| {
-                CandidateError::new("provider_protocol", "Non-UTF8 provider response.")
-            });
-        }
-        Err(CandidateError::new(
-            "provider_command_failed",
-            format!(
-                "Provider command exited {}; no automatic retry. {}",
-                output.status,
-                bounded_stderr(&output.stderr)
-            ),
-        ))
-    }
-
-    fn stop(&self, request: &VmStopRequest) -> Result<(), CandidateError> {
-        let Some(recorded) = &request.process else {
-            return Err(CandidateError::new(
-                "process_identity_missing",
-                "Refusing to stop SmolVM without a verified process identity.",
-            ));
-        };
-        if !identity::alive(recorded.pid)? {
-            return Ok(());
-        }
-        let observed = identity::observe(recorded.pid)?;
-        // SAFETY: geteuid has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        identity::verify(recorded, &observed, &self.binary, uid)?;
-        Err(CandidateError::new(
-            "smolvm_stage1_stop_unsupported",
-            "Refusing to stop a live SmolVM instance by machine name through the Stage 1 adapter; use the existing SmolVM lifecycle owner/lease instead.",
-        ))
-    }
 }
 
 /// Adapter implementing [`VmBackend`] against Hack's `hack-vmm` CLI and
@@ -483,6 +307,63 @@ struct HackVmmBootReadiness {
     dry_run: bool,
     #[serde(default)]
     missing_required_symbols: Vec<String>,
+}
+
+/// Maximum cached ready preflight reports retained in-process before clearing.
+const MAX_PREFLIGHT_CACHE_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileStamp {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn for_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreflightCacheKey {
+    binary: FileStamp,
+    libkrun: FileStamp,
+}
+
+static PREFLIGHT_CACHE: OnceLock<Mutex<HashMap<PreflightCacheKey, VmPreflightReport>>> =
+    OnceLock::new();
+
+fn preflight_cache_get(key: &PreflightCacheKey) -> Option<VmPreflightReport> {
+    let map = PREFLIGHT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .cloned()
+}
+
+fn preflight_cache_insert(key: PreflightCacheKey, report: VmPreflightReport) {
+    let map = PREFLIGHT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() >= MAX_PREFLIGHT_CACHE_ENTRIES && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, report);
 }
 
 #[derive(Debug, Deserialize)]
@@ -666,9 +547,35 @@ impl VmBackend for HackVmmBackend {
     }
 
     fn preflight(&self) -> Result<VmPreflightReport, CandidateError> {
-        let version = self.query_version()?;
-        let libkrun = self.require_libkrun()?;
-        let abi = self.inspect_abi(libkrun)?;
+        let Some(libkrun) = self.libkrun_path.as_deref() else {
+            let _ = self.query_version()?;
+            return Err(self.require_libkrun().unwrap_err());
+        };
+        let cache_key = FileStamp::for_path(&self.binary)
+            .zip(FileStamp::for_path(libkrun))
+            .map(|(binary, libkrun)| PreflightCacheKey { binary, libkrun });
+        if let Some(key) = &cache_key
+            && let Some(cached) = preflight_cache_get(key)
+        {
+            return Ok(cached);
+        }
+
+        // Run the two independent read-only probes concurrently so cold preflight pays
+        // one subprocess latency instead of two sequential spawns, while preserving exact
+        // `query_version` -> `inspect_abi` error precedence.
+        let (version_res, abi_res) = std::thread::scope(|scope| {
+            let version_handle = scope.spawn(|| self.query_version());
+            let abi_res = self.inspect_abi(libkrun);
+            let version_res = version_handle.join().unwrap_or_else(|_| {
+                Err(CandidateError::new(
+                    "hack_vmm_command_failed",
+                    "hack-vmm version probe thread panicked.",
+                ))
+            });
+            (version_res, abi_res)
+        });
+        let version = version_res?;
+        let abi = abi_res?;
 
         let missing_abi_symbols: Vec<String> = abi
             .symbols
@@ -693,7 +600,7 @@ impl VmBackend for HackVmmBackend {
             ))
         };
 
-        Ok(VmPreflightReport {
+        let report = VmPreflightReport {
             kind: VmBackendKind::HackVmm,
             ready,
             binary: self.binary.clone(),
@@ -704,7 +611,13 @@ impl VmBackend for HackVmmBackend {
             optional_abi_symbols,
             missing_abi_symbols,
             detail,
-        })
+        };
+        if report.ready
+            && let Some(key) = cache_key
+        {
+            preflight_cache_insert(key, report.clone());
+        }
+        Ok(report)
     }
 
     fn health(
@@ -903,30 +816,25 @@ impl VmBackend for HackVmmBackend {
 /// Concrete backend returned by [`select`] or [`select_from_environment`].
 #[derive(Debug, Clone)]
 pub enum SelectedVmBackend {
-    /// Pinned SmolVM backend (default).
-    SmolVm(SmolVmBackend),
-    /// Hack-owned `hack-vmm` backend (opt-in).
+    /// Hack-owned `hack-vmm` backend.
     HackVmm(HackVmmBackend),
 }
 
 impl VmBackend for SelectedVmBackend {
     fn kind(&self) -> VmBackendKind {
         match self {
-            Self::SmolVm(backend) => backend.kind(),
             Self::HackVmm(backend) => backend.kind(),
         }
     }
 
     fn identity(&self) -> Result<VmBackendIdentity, CandidateError> {
         match self {
-            Self::SmolVm(backend) => backend.identity(),
             Self::HackVmm(backend) => backend.identity(),
         }
     }
 
     fn preflight(&self) -> Result<VmPreflightReport, CandidateError> {
         match self {
-            Self::SmolVm(backend) => backend.preflight(),
             Self::HackVmm(backend) => backend.preflight(),
         }
     }
@@ -937,28 +845,24 @@ impl VmBackend for SelectedVmBackend {
         control_socket: Option<&Path>,
     ) -> Result<VmHealthStatus, CandidateError> {
         match self {
-            Self::SmolVm(backend) => backend.health(process, control_socket),
             Self::HackVmm(backend) => backend.health(process, control_socket),
         }
     }
 
     fn launch_command(&self, request: &VmLaunchRequest) -> Result<VmCommandSpec, CandidateError> {
         match self {
-            Self::SmolVm(backend) => backend.launch_command(request),
             Self::HackVmm(backend) => backend.launch_command(request),
         }
     }
 
     fn launch(&self, request: &VmLaunchRequest) -> Result<String, CandidateError> {
         match self {
-            Self::SmolVm(backend) => backend.launch(request),
             Self::HackVmm(backend) => backend.launch(request),
         }
     }
 
     fn stop(&self, request: &VmStopRequest) -> Result<(), CandidateError> {
         match self {
-            Self::SmolVm(backend) => backend.stop(request),
             Self::HackVmm(backend) => backend.stop(request),
         }
     }
@@ -970,7 +874,6 @@ pub fn select(
     kind: VmBackendKind,
 ) -> Result<SelectedVmBackend, CandidateError> {
     match kind {
-        VmBackendKind::SmolVm => Ok(SelectedVmBackend::SmolVm(SmolVmBackend::new(candidate))),
         VmBackendKind::HackVmm => Ok(SelectedVmBackend::HackVmm(HackVmmBackend::resolve(
             candidate,
         )?)),
@@ -1164,7 +1067,7 @@ fn resolve_libkrun_library(
         }
     }
     search_dirs.push(candidate.state_root.join("providers/hack-vmm/lib"));
-    search_dirs.push(artifact::root(candidate).join("lib"));
+    search_dirs.push(super::artifact::legacy_smolvm_root(candidate).join("lib"));
 
     for dir in search_dirs {
         for name in libkrun_library_names() {
@@ -1538,17 +1441,12 @@ mod tests {
             VmBackendKind::parse(Some("hack-vmm")).unwrap(),
             VmBackendKind::HackVmm
         );
-        assert_eq!(
-            VmBackendKind::parse(Some("smolvm")).unwrap(),
-            VmBackendKind::SmolVm
-        );
-        assert_eq!(VmBackendKind::SmolVm.as_str(), "smolvm");
         assert_eq!(VmBackendKind::HackVmm.as_str(), "hack-vmm");
 
         for invalid in [
             "HACK-VMM",
             "hack_vmm",
-            "smol",
+            "legacy-vmm",
             "libkrun",
             " hack-vmm",
             "hack-vmm ",
@@ -1559,6 +1457,30 @@ mod tests {
             assert!(err.message.contains("HACK_NATIVE_VMM"));
             assert!(err.message.contains("refusing silent fallback"));
         }
+    }
+
+    #[test]
+    fn fresh_home_resolves_bundled_libkrun_without_prepared_provider() {
+        let root = TempRoot::new("vmm-bundled-libkrun");
+        let candidate = test_candidate(root.path());
+        assert!(!candidate.state_root.join("providers").exists());
+        for relative in ["bin.vmm/assets/native", "assets/native"] {
+            let native = root.path().join(relative);
+            let binary = native.join("hack-vmm");
+            write_executable(&binary, "#!/bin/sh\nexit 0\n");
+            // Negative control: an executable-only bundle is still incomplete.
+            assert_eq!(
+                resolve_libkrun_library(&candidate, &binary, None).unwrap(),
+                None
+            );
+            let library = native.join(libkrun_library_names()[0]);
+            fs::write(&library, b"fixture-library-not-loadable").unwrap();
+            assert_eq!(
+                resolve_libkrun_library(&candidate, &binary, None).unwrap(),
+                Some(library)
+            );
+        }
+        assert!(!candidate.state_root.join("providers").exists());
     }
 
     #[test]
@@ -1695,6 +1617,55 @@ esac
         );
         let output = backend.launch(&req).unwrap();
         assert!(output.contains("\"ready\":true"));
+    }
+
+    #[test]
+    fn hack_vmm_preflight_caches_ready_report_and_invalidates_on_file_change() {
+        let root = TempRoot::new("vmm-preflight-cache");
+        let libkrun = root.path().join("lib/libkrun.dylib");
+        fs::create_dir_all(libkrun.parent().unwrap()).unwrap();
+        fs::write(&libkrun, b"stub-dylib-v1").unwrap();
+
+        let count_file = root.path().join("invocations.log");
+        let stub = root.path().join("hack-vmm");
+        write_executable(
+            &stub,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$1" >> "{}"
+case "$1" in
+  version)
+    printf '{{"name":"hack-vmm","version":"0.1.0","protocol_version":2}}\n'
+    ;;
+  inspect-abi)
+    printf '{{"library_path":"%s","required_present":1,"required_total":1,"optional_present":0,"optional_total":0,"all_required_present":true,"symbols":[{{"name":"krun_create_ctx","required":true,"present":true}}]}}\n' "$3"
+    ;;
+esac
+"#,
+                count_file.display()
+            ),
+        );
+
+        let backend = HackVmmBackend::from_paths(&stub, Some(libkrun.clone())).unwrap();
+        let first = backend.preflight().unwrap();
+        assert!(first.ready);
+        let calls_after_first = fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(calls_after_first, 2);
+
+        // Second call with unchanged binary + libkrun hits the in-process stat cache.
+        let second = backend.preflight().unwrap();
+        assert_eq!(second, first);
+        let calls_after_second = fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(calls_after_second, 2);
+
+        // Replacing libkrun invalidates the cache key and re-runs preflight.
+        let replacement = root.path().join("lib/libkrun.dylib.new");
+        fs::write(&replacement, b"stub-dylib-v2-updated").unwrap();
+        fs::rename(&replacement, &libkrun).unwrap();
+        let third = backend.preflight().unwrap();
+        assert!(third.ready);
+        let calls_after_third = fs::read_to_string(&count_file).unwrap().lines().count();
+        assert_eq!(calls_after_third, 4);
     }
 
     #[test]
@@ -1909,47 +1880,6 @@ esac
         );
     }
 
-    #[test]
-    fn smolvm_backend_default_selection_and_command_construction() {
-        let root = TempRoot::new("vmm-smol-default");
-        let candidate = test_candidate(root.path());
-        let selected = select(&candidate, VmBackendKind::SmolVm).unwrap();
-        assert_eq!(selected.kind(), VmBackendKind::SmolVm);
-
-        let preflight = selected.preflight().unwrap();
-        assert!(!preflight.ready);
-        assert_eq!(preflight.kind, VmBackendKind::SmolVm);
-
-        let cmd = selected
-            .launch_command(&VmLaunchRequest {
-                machine: "hack-pool".to_owned(),
-                config_path: None,
-                console_log: None,
-                dry_run: false,
-                timeout: DEFAULT_COMMAND_TIMEOUT,
-            })
-            .unwrap();
-        assert!(cmd.program.ends_with("smolvm-bin"));
-        assert_eq!(cmd.args, vec!["machine", "start", "--name", "hack-pool"]);
-        assert!(
-            cmd.env
-                .iter()
-                .any(|(k, v)| k == "SMOLVM_DISK_TRIM" && v == "0")
-        );
-
-        // Stopping SmolVM without a recorded identity must fail closed without
-        // invoking name-based `smolvm machine stop`.
-        let missing_err = selected
-            .stop(&VmStopRequest {
-                machine: "hack-pool".to_owned(),
-                process: None,
-                control_socket: None,
-                timeout: Duration::from_secs(1),
-            })
-            .unwrap_err();
-        assert_eq!(missing_err.code, "process_identity_missing");
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn stop_refuses_mismatched_and_unretained_live_process_without_pausing_or_signaling() {
@@ -1993,28 +1923,14 @@ esac
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock
         ));
 
-        // 2. Live PID with forged identity: SmolVM stop also refuses without
-        // delegating to `smolvm machine stop --name`.
-        let candidate = test_candidate(root.path());
-        let smol = SmolVmBackend::new(&candidate);
-        let smol_err = smol
-            .stop(&VmStopRequest {
-                machine: "hack-pool".to_owned(),
-                process: Some(forged),
-                control_socket: None,
-                timeout: Duration::from_secs(1),
-            })
-            .unwrap_err();
-        assert_eq!(smol_err.code, "process_identity_mismatch");
-
-        // 3. Even a verified live process identity on Stage 1 hack-vmm refuses
+        // 2. Even a verified live process identity on Stage 1 hack-vmm refuses
         // unretained numeric kill / unauthenticated pause cleanly.
         let real_self = identity::observe(pid).unwrap();
         let self_backend = HackVmmBackend::from_paths(&real_self.executable, None).unwrap();
         let stage1_err = self_backend
             .stop(&VmStopRequest {
                 machine: "pool-1".to_owned(),
-                process: Some(real_self.clone()),
+                process: Some(real_self),
                 control_socket: Some(sock_path.clone()),
                 timeout: Duration::from_secs(1),
             })
@@ -2024,23 +1940,6 @@ esac
             guard_listener.accept(),
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock
         ));
-
-        // 4. Even a verified live process identity on Stage 1 SmolVmBackend
-        // refuses name-based `smolvm machine stop --name` instead of executing
-        // `self.binary`.
-        let smol_self = SmolVmBackend {
-            binary: real_self.executable.clone(),
-            ..smol
-        };
-        let smol_stage1_err = smol_self
-            .stop(&VmStopRequest {
-                machine: "different-machine".to_owned(),
-                process: Some(real_self),
-                control_socket: None,
-                timeout: Duration::from_secs(1),
-            })
-            .unwrap_err();
-        assert_eq!(smol_stage1_err.code, "smolvm_stage1_stop_unsupported");
         let _ = fs::remove_file(&sock_path);
     }
 
@@ -2086,5 +1985,36 @@ esac
             elapsed < Duration::from_secs(1),
             "trickling control exchange took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn resolve_libkrun_library_falls_back_to_legacy_smolvm_tree() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-vmm-legacy-libkrun-{}-{}",
+            std::process::id(),
+            crate::next_test_scratch()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let candidate = Candidate::discover(&root).unwrap();
+        let binary = root.join("bin/hack-vmm");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"bin").unwrap();
+
+        assert_eq!(
+            resolve_libkrun_library(&candidate, &binary, None).unwrap(),
+            None
+        );
+
+        let legacy_lib = super::super::artifact::legacy_smolvm_root(&candidate)
+            .join("lib")
+            .join(libkrun_library_names()[0]);
+        fs::create_dir_all(legacy_lib.parent().unwrap()).unwrap();
+        fs::write(&legacy_lib, b"fake-libkrun").unwrap();
+
+        assert_eq!(
+            resolve_libkrun_library(&candidate, &binary, None).unwrap(),
+            Some(legacy_lib)
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }

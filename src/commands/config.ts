@@ -9,7 +9,11 @@ import {
   withHandler,
 } from "../cli/command.ts";
 import { optJson, optPath, optProject } from "../cli/options.ts";
-import { resolveRegisteredProjectOption } from "../cli/project-selector.ts";
+import {
+  parseProjectSelectorOption,
+  resolveRegisteredProjectOption,
+  UnknownProjectUsageError,
+} from "../cli/project-selector.ts";
 import {
   readProjectEngine,
   resolveCliEngine,
@@ -54,7 +58,10 @@ import {
   readNativeConfigInput,
 } from "../lib/native-config-compiler.ts";
 import type { ProjectContext } from "../lib/project.ts";
-import { findProjectContext } from "../lib/project.ts";
+import {
+  findProjectContext,
+  findProjectContextAtRoot,
+} from "../lib/project.ts";
 import {
   assertLegacyProjectDirectory,
   type ProjectInputSelection,
@@ -207,9 +214,8 @@ const handleConfigSet: CommandHandlerFor<typeof configSetSpec> = async ({
     }
     const selected = await engineConfigTarget(ctx, args.options);
     const changed = await writeEngineSetting(
-      ctx,
-      args.options,
       selected,
+      args.options.project,
       value
     );
     if (args.options.json) {
@@ -369,10 +375,36 @@ async function engineConfigData(selected: ProjectInputSelection | null) {
   };
 }
 
-async function writeEngineSetting(
-  ctx: CliContext,
-  options: EngineConfigOptions,
+// Selection already checked both registries. Recheck just the selected
+// directory, never a caller-only registry or a newly discovered ancestor.
+async function engineWriteTarget(
   selected: ProjectInputSelection | null,
+  projectOpt: string | undefined
+): Promise<ConfigTarget> {
+  if (!selected) {
+    return { scope: "global", path: resolveGlobalConfigPath() };
+  }
+  const projectDirName = selected.composeDirectories[0];
+  const project =
+    projectDirName &&
+    (await findProjectContextAtRoot({
+      projectRoot: selected.projectRoot,
+      projectDirName,
+    }));
+  if (project) {
+    return { scope: "project", project };
+  }
+  if (projectOpt !== undefined) {
+    throw new UnknownProjectUsageError(
+      parseProjectSelectorOption({ projectOpt })
+    );
+  }
+  throw new MissingProjectContextError();
+}
+
+async function writeEngineSetting(
+  selected: ProjectInputSelection | null,
+  projectOpt: string | undefined,
   engine: RuntimeEngine
 ): Promise<boolean> {
   if (engine === "native") {
@@ -391,13 +423,7 @@ async function writeEngineSetting(
   if (selected?.kind === "native") {
     return await writeAuthoredEngine(selected.nativeFile, engine);
   }
-  const target = await resolveProjectForArgs({
-    ctx,
-    pathOpt: options.path,
-    projectOpt: options.project,
-    globalOpt: options.global === true,
-    touchRegistration: false,
-  });
+  const target = await engineWriteTarget(selected, projectOpt);
   const read = await readConfigJsonForSet({ target });
   if (!read.ok) {
     throw new CliUsageError(read.error);

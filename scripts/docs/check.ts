@@ -16,6 +16,7 @@ import {
   renderMarkdownDocument,
   rewriteMarkdownExportLinks,
   rewriteMarkdownExportTarget,
+  sourceFooter,
   stripLeadingMarkdownH1,
 } from "./llms";
 import {
@@ -229,17 +230,29 @@ function assertExplicitAgentContent(text: string): void {
   }
 }
 
+function assertCurrentProviderSetup(text: string, file: string): void {
+  // prepare-engine, prepare-network-tools, prepare-builder and prepared-base are valid.
+  if (
+    /\bruntime\s+prepare(?![\w-])/.test(text) ||
+    text.includes("provider-smolvm-")
+  ) {
+    throw new Error(`Retired provider setup in v5 guide: ${file}`);
+  }
+}
+
 const v5Root = resolve(repositoryRoot, "site/content/docs/v5");
 for (const file of new Bun.Glob("**/*.md").scanSync({ cwd: v5Root })) {
-  assertExplicitAgentContent(await Bun.file(resolve(v5Root, file)).text());
+  const content = await Bun.file(resolve(v5Root, file)).text();
+  assertExplicitAgentContent(content);
+  assertCurrentProviderSetup(content, file);
 }
 for (const file of [
   "site/public/v5/llms-full.txt",
   "site/public/llms-full.txt",
 ]) {
-  assertExplicitAgentContent(
-    await Bun.file(resolve(repositoryRoot, file)).text()
-  );
+  const content = await Bun.file(resolve(repositoryRoot, file)).text();
+  assertExplicitAgentContent(content);
+  assertCurrentProviderSetup(content, file);
 }
 const integrations = await Bun.file(resolve(v5Root, "integrations.md")).text();
 for (const fact of [
@@ -358,14 +371,29 @@ if (
 
 /** v5 explains the Compose examples and the native engine selection. */
 for (const [file, facts] of [
-  ["getting-started.md", ["hack up --detach", "Compose", "native"]],
+  [
+    "getting-started.md",
+    [
+      "hack up --detach",
+      "Compose",
+      "native",
+      "HACK_RUNTIME_BACKEND=compose",
+      "hack_v5_compose init",
+    ],
+  ],
   ["core.md", ["Compose backend", "native backend", "runtime.engine"]],
   ["upgrade.md", ["Compose", "native", "Retired", "Hack Tickets", "dashboard"]],
   [
     "install.md",
     [
+      "v4.3.1 installer",
+      "without checking its SHA-256",
+      "HACK_INSTALL_TAG=v4.3.1",
       "brew install hack-dance/tap/hack",
-      "releases/latest/download/hack-install.sh",
+      "releases/download/v4.3.1/hack-install.sh",
+      'HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" global install --plan --json',
+      "brew install dnsmasq",
+      "hack daemon stop",
       "Turn on the native engine (preview)",
       "hack config set runtime.engine native",
       "HACK_RUNTIME_BACKEND=compose",
@@ -476,7 +504,9 @@ for (const text of [
   "releases/download/v4.2.4/hack-next-install.sh?download=1",
   "releases/download/unexpected/hack-next-manager-darwin-arm64)",
   "releases/download/v5.0.0-next.1/INSTALLER-SHA256SUMS",
+  "The example names `v5.0.0-next.1`",
   "V=5.0.0-next.1 # installed version",
+  "hack_version=5.0.0-next.1",
 ]) {
   let rejected = false;
   try {
@@ -494,6 +524,10 @@ for (const text of [
 }
 
 if (
+  pinnedBootstrapText(
+    "The example names `v5.0.0-next.1`.\nUpgrades from `v5.0.0-next.1`.",
+    "v5 (next.9)"
+  ) !== "The example names `v5.0.0-next.9`.\nUpgrades from `v5.0.0-next.1`." ||
   pinnedBootstrapText(
     "releases/download/v5.0.0-next.1/hack-next-install.sh",
     `v5 (next.${prerelease})`
@@ -536,7 +570,11 @@ if (
   pinnedBootstrapText(
     "V=5.0.0-next.1 # installed version",
     `v5 (next.${prerelease})`
-  ) !== `V=5.0.0-next.${prerelease} # installed version`
+  ) !== `V=5.0.0-next.${prerelease} # installed version` ||
+  pinnedBootstrapText(
+    "hack_version=5.0.0-next.1",
+    `v5 (next.${prerelease})`
+  ) !== `hack_version=5.0.0-next.${prerelease}`
 ) {
   throw new Error("Installer version-variable pinning failed");
 }
@@ -586,7 +624,24 @@ for (const [file, facts] of [
   ["reference/cli.md", ["--native-preflight"]],
   ["native/preflight.md", ["runtime_review.status", "ready: false"]],
   ["guides/proxy-network-repair.md", ["hack global up", "ok: null"]],
-  ["native/setup.md", ["under verification", "runtime setup", "next.16"]],
+  [
+    "native/setup.md",
+    [
+      "under verification",
+      "hack-vmm",
+      '"$HOME/.hack-next/bin/hack-next" native setup',
+      "hack native setup",
+      "--accept-downloads",
+    ],
+  ],
+  [
+    "native/start.md",
+    [
+      '"$HOME/.hack-next/bin/hack-next" native setup',
+      '"$HOME/.hack-next/bin/hack-next" doctor --native-preflight',
+      "HACK_RUNTIME_BACKEND=compose",
+    ],
+  ],
   [
     "native/log-follow.md",
     ["under verification", "--follow", "native_log_stopped_idle"],
@@ -598,6 +653,69 @@ for (const [file, facts] of [
       throw new Error(`Pinned release feature missing: ${file}/${fact}`);
     }
   }
+}
+for (const file of [
+  "index.md",
+  "install.md",
+  "getting-started.md",
+  "architecture.md",
+  "guides/prereleases.md",
+  "native/full-reference.md",
+  "native/install.md",
+  "native/try-it.md",
+  "core.md",
+  "release-notes.md",
+  "upgrade.md",
+  "native/overview.md",
+  "native/setup.md",
+  "native/start.md",
+  "native/existing-compose-project.md",
+] as const) {
+  const text = await Bun.file(resolve(v5Root, file)).text();
+  for (const contradiction of [
+    "uses the Compose backend by default",
+    "The standard stable Apple Silicon install includes it",
+    "Stable v5 runs projects on the Compose backend",
+    "Compose is the default for stable v5",
+    "default backend everywhere",
+    "default execution backend on every platform",
+    "default on every platform",
+    "standard stable Apple Silicon install also includes",
+    "Compose stays the default everywhere",
+    "Compose by default everywhere",
+    "will default to Compose",
+    "default backend on every platform",
+    "by default on every platform",
+    "Compose stays the default backend",
+  ]) {
+    if (text.replace(/\s+/g, " ").includes(contradiction)) {
+      throw new Error(
+        `v5 doc contradicts current hack-next / conditional v5 default policy: ${file} contains "${contradiction}"`
+      );
+    }
+  }
+}
+for (const file of [
+  "index.md",
+  "native/overview.md",
+  "native/setup.md",
+  "native/start.md",
+] as const) {
+  const text = await Bun.file(resolve(v5Root, file)).text();
+  if (!text.includes("HACK_RUNTIME_BACKEND=compose")) {
+    throw new Error(
+      `v5 doc must explain HACK_RUNTIME_BACKEND=compose for the Apple Silicon hack-next candidate: ${file}`
+    );
+  }
+}
+if (
+  (await Bun.file(resolve(v5Root, "native/start.md")).text()).includes(
+    "```sh\nhack config set runtime.engine native"
+  )
+) {
+  throw new Error(
+    "native/start.md must not lead candidate setup with bare hack config set runtime.engine native"
+  );
 }
 if (
   JSON.stringify(recipeNavigation.pages) !==
@@ -628,6 +746,53 @@ for (const file of ["site/public/llms.txt", "site/public/v5/llms.txt"]) {
 console.log(
   "Pinned installer, navigation and release-export contracts passed."
 );
+
+// Check the final citation, since a page can have inline source links too.
+for (const version of ["v4", "v5"] as const) {
+  const manifest = versions[version];
+  for (const page of manifest.editorial) {
+    const source = "sourceFile" in page ? page : undefined;
+    const legacy = version === "v4" && !source;
+    const file =
+      source?.sourceFile ??
+      (legacy ? "README.md" : `docs/versions/v5/${page.slug}.md`);
+    const display = legacy ? `docs/site/${page.slug}.md` : file;
+    const revision = source?.sourceRevision ?? manifest.revision;
+    const label = source?.sourceLabel ?? manifest.label;
+    if (
+      revision === manifest.revision &&
+      !manifest.publicFiles.includes(file)
+    ) {
+      throw new Error(
+        `Missing editorial source at the ${version} pin: ${file}`
+      );
+    }
+    const footer = sourceFooter({
+      file: display,
+      source: { file, revision, label, explicit: Boolean(source) },
+    });
+    if (
+      !(
+        footer.startsWith(`Source: [${label} · ${display}](`) &&
+        footer.endsWith(`/blob/${revision}/${file}).`)
+      )
+    ) {
+      throw new Error(`Incorrect source label or revision for ${page.slug}`);
+    }
+    const route = documentMarkdownRoute(version, page.slug);
+    for (const path of [
+      resolve(repositoryRoot, "site/content/docs", version, `${page.slug}.md`),
+      resolve(repositoryRoot, "site/public", route.slice(1)),
+    ]) {
+      const pageText = await Bun.file(path).text();
+      if (!pageText.trimEnd().endsWith(footer)) {
+        throw new Error(
+          `Incorrect ${version} editorial source footer: ${path}`
+        );
+      }
+    }
+  }
+}
 
 // A guide present at the release pin still needs an explicit publication entry.
 for (const slug of ["linux-setup", "linux-certificate-trust"]) {
@@ -1430,6 +1595,7 @@ for (const version of ["v4", "v5"] as const) {
     }
     if (version === "v5") {
       assertExplicitAgentContent(text);
+      assertCurrentProviderSetup(text, route);
       assertNoObsoleteInstallRecipe(text);
       assertPinnedInstallers({
         text,
@@ -1535,7 +1701,7 @@ for (const [route, invalidMarkdown, expectedError] of [
 
 // Positive controls: plural "backends" satisfies "runtime backends",
 // supported commands remain accepted even when another token on the page is marked unsupported
-// (e.g. `hack mcp install` on Integrations, `hack help` on CLI, `hackdance/hack:slim` on Env),
+// (e.g. `hack mcp install` on Integrations, `hack help` on CLI, `hack env materialize` on Env),
 // unsupported wording inside code/HTML comments does not taint a supported token,
 // and prose limitations pass without naming an unsupported token in backticks.
 assertLlmsDescriptionMatchesPage({
@@ -1559,7 +1725,7 @@ assertLlmsDescriptionMatchesPage({
 assertLlmsDescriptionMatchesPage({
   version: "v5",
   slug: "env",
-  description: "Use `hackdance/hack:slim` in managed containers.",
+  description: "Materialize compatibility files with `hack env materialize`.",
   pageText: markdownContents.get("/docs/v5/env.md") ?? "",
 });
 const unsupportedCommandPage = [

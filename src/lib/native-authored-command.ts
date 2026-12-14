@@ -99,7 +99,9 @@ import {
   nativeCodesReportRuntimeNotRunning,
   resolveNativeRuntimeSelection,
 } from "../backends/native-runtime-client.ts";
+import { requireNativeSetup } from "../backends/native-runtime-setup.ts";
 import { CliUsageError } from "../cli/command.ts";
+import { selectedRegistration } from "../cli/selected-checkout.ts";
 import { display } from "../ui/display.ts";
 import { writeLifecycleStopped } from "../ui/lifecycle-closing.ts";
 import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
@@ -463,7 +465,7 @@ export function nativeAuthoredEndedAfterReadyExit(
  * confirmed cleanup (HACK-2946) were sent, and every failure after the pool
  * was ready read "startup was not confirmed". The phase that lets the error
  * cross is opened for `up` in `tryNativeAuthoredCommand` and is left open
- * here; restart never enters it and keeps its own report.
+ * here. Restart opens it only for the start owner's closed error.
  */
 export function nativeAuthoredStartFailureExit(error: unknown): number {
   // HACK-2972: a ready run stopped for a lost HTTPS owner is not a refusal.
@@ -638,6 +640,9 @@ function restartFailure(error: unknown): number {
     error.phase === "start"
   ) {
     if (error.startup) {
+      // Only the start owner's typed refusal may reach the launcher. Keep
+      // stop uncertainty, cancellation and unreported exits distinct.
+      nativeDetachedUpPrestart(true);
       return nativeAuthoredStartFailureExit(error.startup);
     }
     if (error.canceled) {
@@ -995,6 +1000,7 @@ function captureCommandOptions(
 type Seams = {
   /** Execution seam for command-selection controls; the CLI always uses the real owner. */
   readonly serve?: typeof serveNativeAuthoredProject;
+  readonly setup?: typeof requireNativeSetup;
   readonly recover?: typeof recoverNativeAuthoredProject;
   /** Pending-start selection and unreserved retirement seams (HACK-1272). */
   readonly unreservedSelected?: typeof nativeAuthoredUnreservedStartSelected;
@@ -1897,6 +1903,10 @@ async function runStart(input: LifecycleInput): Promise<number> {
   }
 }
 
+/** Shown when `hack restart` finds nothing to stop and starts the project (HACK-3004). */
+export const NATIVE_AUTHORED_RESTART_NOTHING_RUNNING =
+  "Nothing is running for this project, so there is nothing to stop. Starting it.";
+
 async function runRestart(input: LifecycleInput): Promise<number> {
   const envFingerprints = envFingerprintSession(input);
   try {
@@ -1916,7 +1926,16 @@ async function runRestart(input: LifecycleInput): Promise<number> {
         });
         return undefined;
       },
-      dependencies: { stop: input.seams.stop, serve: input.seams.serve },
+      onNothingRunning: () => {
+        logger.info({ message: NATIVE_AUTHORED_RESTART_NOTHING_RUNNING });
+        return undefined;
+      },
+      dependencies: {
+        stop: input.seams.stop,
+        serve: input.seams.serve,
+        nothingRetained: input.seams.nothingToRecover,
+        leaseRecordsPending: input.seams.leaseRecordsPending,
+      },
     });
   } finally {
     await envFingerprints.release();
@@ -2238,7 +2257,8 @@ export async function tryNativeAuthoredCommand(
   if (options.operation === "up") {
     // HACK-2909, HACK-3012: from here on, a detached owner's closed refusal
     // is what the foreground prints, whatever the failed start left behind
-    // (see `nativeAuthoredStartFailureExit`). Restart keeps its own reports.
+    // (see `nativeAuthoredStartFailureExit`). Restart waits for a typed
+    // failure from the new start before enabling the same report.
     nativeDetachedUpPrestart(true);
   }
   const mode = commandMode(options, process.platform);
@@ -2268,6 +2288,18 @@ export async function tryNativeAuthoredCommand(
       branch: options.instance ?? null,
       authored: true,
     };
+    // The launcher owns setup consent, including when there is no home yet.
+    // Check before stopping a running project or spawning an owner that
+    // cannot prompt. The owner still needs fresh admission to start.
+    const setup = await (opts.setup ?? requireNativeSetup)({
+      action: "restart",
+      runtime,
+      cwd: options.cwd,
+      json: options.json === true,
+    });
+    if (setup !== 0) {
+      return setup;
+    }
     // `--json` restarts detached, as for an image project: the launcher
     // reports the result as one JSON value (HACK-2927).
     if (
@@ -2282,7 +2314,9 @@ export async function tryNativeAuthoredCommand(
         args: nativeDetachedOwnerArgs({
           action: "restart",
           options: {
-            path: projectRoot,
+            ...(selectedRegistration.getStore() && options.project !== undefined
+              ? { project: options.project }
+              : { path: projectRoot }),
             branch: options.instance,
             profile: options.profiles?.join(","),
             env: options.overlay,

@@ -257,10 +257,21 @@ export async function runDaemon({
         },
         onError: (message) =>
           logger.warn({ message: `docker events: ${message}` }),
-        onExit: (exitCode) => {
-          logger.warn({ message: `docker events exited (${exitCode})` });
+        onExit: (exitCode, info) => {
+          if (!info?.hasError) {
+            logger.warn({ message: `docker events exited (${exitCode})` });
+          }
           refreshScheduler.request({
             reason: "events-exit",
+            urgency: "immediate",
+          });
+        },
+        onRecover: ({ failures }) => {
+          logger.info({
+            message: `docker events recovered after ${failures} failed attempt${failures === 1 ? "" : "s"}`,
+          });
+          refreshScheduler.request({
+            reason: "events-recover",
             urgency: "immediate",
           });
         },
@@ -1671,6 +1682,7 @@ function createNoopDockerEventWatcher(): DockerEventWatcher {
     stop() {
       // no-op
     },
+    stopped: Promise.resolve(),
   };
 }
 

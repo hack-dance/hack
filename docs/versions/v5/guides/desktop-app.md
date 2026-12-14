@@ -31,20 +31,26 @@ in the Stats charts while the app is open.
 
 ## What it shows
 
+Click a caret in the sidebar to show or hide copies and services without
+changing the selection. With keyboard navigation, use Tab or Shift-Tab to focus
+a project or copy. Left collapses it and Right expands it. Enter or Space
+selects the row and opens it. The `5.0.0-next.38` preview supports caret clicks
+only on these rows.
+
 | Where | What you see | CLI behind it |
 | --- | --- | --- |
 | Project list | Every registered project and its branch instances, grouped by state. Search with Cmd-K (Ctrl-K on Linux). Projects whose folder is gone, and worktrees that were removed, move to a collapsed **Archived** group; **Remove all** there runs `hack projects prune`, which lists what it removes and asks first. | `hackd` (`/v1/projects`); `hack ps --json` for native projects |
 | Project header | Start, Stop, Restart and Open, with live phases for local Compose lifecycle actions. Native projects can start when the project is stopped or the native runtime is off. Failed actions show the CLI code, diagnostic and any recovery guidance. | `hack up`, `down`, `restart`, `open`; Compose progress uses `--json --progress` |
-| Native startup timing | After Start, shows elapsed startup time and the observed container-start and service-readiness milestones. | Native `hack up --json`, `data.timings` |
+| Native startup timing | After Start, shows elapsed startup time and the observed container-start and service-readiness milestones. If the CLI reports a warm-up, the header says **Warming…** and the sidebar says **warming…**. A running service that still needs to pass its health check shows **warming**. A route may take a little longer to answer. | Native `hack up --json`, `data.timings` and `hack ps --json` |
 | Resources | Registered project containers and observed attachments, plus allocated and logical host file totals for the selected native home. Partial scans are labeled. | `hackd`; `hack ps --json`; `hack native disk-usage --json` |
 | Project header | The project name, an instance switcher, the state, the URL and Open, Restart and Stop (Start when stopped), on one row. Tabs: **Services**, **Instances**, **Env**, **Config** (Cmd-1 to 4, Ctrl on Linux; with a service selected, those keys switch its own views instead); **Files** (Cmd-B) opens a side panel (with a service selected, its Files view) and **Logs** (Cmd-L) the drawer, or the selected service's own Logs view. One line under the tabs says what is wrong or in progress. | `hackd`, `hack ps --json` |
 | Services tab | Each service, its state and its routes, with a filter and **Add service**. Finished one-shot services fold into one row. For a running Compose project, also CPU and memory per service, and an **emulated** mark on a service whose image runs under CPU emulation. In the sidebar, a service row's ⋯ menu starts with **Edit service** and **Edit route**, which open Config › Services and routes with that row expanded and its Image or Route host focused. Double-clicking a sidebar service row does the same as Edit service; a row of this tab's table opens the service's details, as before. Editing happens only in Config. | `hackd`; `hack ps --json`; `hack usage --json --by-service` |
 | Service Stats | Up to 10 minutes of CPU, memory against the configured limit, and network rates for a Compose service. A short Info list shows the service's runtime details. | `hack usage --json --details --no-host`; `hackd` |
-| Logs | In the bottom drawer: one pill per service (or **All**), **Pause**, and find with Cmd-F. Lines show a coloured service name, dim time and the level, read from JSON, logfmt (`level=warn msg=…`) or a leading `ERROR`/`WARN`/`INFO`/`DEBUG`. Builds without the drawer show a Logs tab instead. | `hack logs --pretty [<service>]` |
+| Logs | For Compose, the drawer has one pill per service (or **All**), **Pause**, and search with Cmd-F. Lines show a coloured service name, dim time and the level, read from JSON, logfmt (`level=warn msg=…`) or a leading `ERROR`/`WARN`/`INFO`/`DEBUG`. Builds without the drawer show a Logs tab. For a native project, Desktop shows a terminal command. Replace `api` in the example with your service name. | `hack logs --pretty [<service>]` for Compose, `HACK_RUNTIME_BACKEND=native hack logs api --no-follow --tail 200` for native |
 | Files panel | The selected instance's checkout as a tree: a Hack file opens in **Config** › Source (the config Hack reads as the editable draft; a Compose file or a config Hack passes over is shown read-only, with a link back), other files open in your editor, and Hack's generated files are read-only. Or pick a service to browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
 | Env tab | Variable names and values per overlay and scope. See below. | `hack env list`, `get`, `add` |
 | Instances tab | The project's copies that run side by side (the main checkout, branch instances and worktrees), one row each with state, backend, path and URL, and Open, Stop and Logs. | `hack ps --copies --json` |
-| Config tab | The selected instance's `.hack/hack.config.json`, by section, as a form or as source text. Overview shows what runs on `hack up` and `hack down` and the instance's routes. Lifecycle lists the steps of each stage and edits them in place; Add step adds a hook, a long-running process or a shared helper. Settings lists the options the file sets, each with a switch, a choice or a field, and **Add option** adds another with its default. Services and routes lists each service with its image, route port, dependencies and route; a row expands to edit its image, dependencies, route hostname and port, restart and command. A project that still keeps services in `docker-compose.yml` gets a notice and a link to that file. Both edit one draft. Save writes the file in place, keeps its formatting, and refuses if the file changed since it was read; you then pick Reload, Keep mine or Merge. Drafts stay while the window is open. Closing the window, or Cmd-Q on macOS, with unsaved changes asks first: **Save all** saves each file in Config with the usual checks and stops at the first one that needs you (the quit is cancelled there), **Discard** leaves without saving, **Cancel** stays. Env values stay on the Env tab. A legacy project (services in `docker-compose.yml`) shows a one-line notice and an Overview panel to **Convert to Hack config**. Preview runs `hack config import --dry-run` and `hack config adopt --dry-run --stop`, writes nothing, and lists what maps where with the line of anything that can't convert yet; the adoption preview decides whether Convert is on. Convert runs `hack config adopt --stop` in the terminal drawer: it stops the project, keeps its containers and volumes, moves `docker-compose.yml` and `hack.config.json` into Hack's keeping and writes `.hack/hack.project.json`. Undo runs `hack config adopt --rollback`; it works when the project is stopped. Saving `hack.project.json` with the same content is fine; if its content changed, `hack up` refuses and names Undo, and Undo keeps the edited file in Hack's adoption archive and prints its path. Until the CLI accepts a changed file, Config shows a converted project's `hack.project.json` read-only, with **Undo conversion** as the way back. | The app reads and writes the file itself. `hack config validate --json` only checks it. |
+| Config tab | The selected instance's `.hack/hack.config.json`, by section, as a form or as source text. Overview shows what runs on `hack up` and `hack down` and the instance's routes. Lifecycle lists the steps of each stage and edits them in place; Add step adds a hook, a long-running process or a shared helper. Settings lists the options the file sets, each with a switch, a choice or a field, and **Add option** adds another with its default. Services and routes lists each service with its image, route port, dependencies and route; a row expands to edit its image, dependencies, route hostname and port, restart and command. A project that still keeps services in `docker-compose.yml` gets a notice and a link to that file. Both edit one draft. Save writes the file in place, keeps its formatting, and refuses if the file changed since it was read; you then pick Reload, Keep mine or Merge. Drafts stay while the window is open. If you close the window or press Cmd-Q with unsaved changes, **Save all** saves each file in Config with the usual checks and stops at the first file that needs you. **Discard** leaves without saving. **Cancel** keeps the drafts open. On macOS, builds with the system quit prompt also cancel Dock Quit, logout or shutdown while you decide. Repeat logout or shutdown if needed. In `5.0.0-next.38`, save before using the Dock or logging out. Force Quit can still lose unsaved edits. Env values stay on the Env tab. A legacy project (services in `docker-compose.yml`) shows a one-line notice and an Overview panel to **Convert to Hack config**. Preview runs `hack config import --dry-run` and `hack config adopt --dry-run --stop`, writes nothing, and lists what maps where with the line of anything that can't convert yet; the adoption preview decides whether Convert is on. Convert runs `hack config adopt --stop` in the terminal drawer: it stops the project, keeps its containers and volumes, moves `docker-compose.yml` and `hack.config.json` into Hack's keeping and writes `.hack/hack.project.json`. Undo runs `hack config adopt --rollback`; it works when the project is stopped. Saving `hack.project.json` with the same content is fine; if its content changed, `hack up` refuses and names Undo, and Undo keeps the edited file in Hack's adoption archive and prints its path. Until the CLI accepts a changed file, Config shows a converted project's `hack.project.json` read-only, with **Undo conversion** as the way back. | The app reads and writes the file itself. `hack config validate --json` only checks it. |
 | Add a service | Pick a catalog service, review the diff, then save it to the project. | `hack service add <id> --json --dry-run`, then `--expect-revision` |
 | Global config | The global `hack.config.json`, with the same Form and Source editor as Config: default domain, session multiplexer, proxy address, log stack, daemon and gateway options, with other keys (such as extensions) edited in Source. The file is the one the selected CLI uses: `hack.config.json` in that CLI's own Hack home (a `hack-next` candidate has a private one), or `HACK_GLOBAL_CONFIG_PATH` when the CLI keeps the app's home. | Reads and writes the file directly |
 | Changes | Which Hack files in the checkout are modified or untracked: the count on the Config tab, which opens **Config › Not committed**. | `git status` on `.hack/` |
@@ -214,6 +220,32 @@ upgrade.
 
 The app never runs a whole `hack upgrade apply` on its own. See
 [Upgrade from v4](../upgrade.md).
+
+## Menu bar app (macOS)
+
+On macOS, `Hack Desktop.app` bundles a small native status-item helper
+(`HackMenuBar.app`) that can stay in your menu bar without keeping the full
+window open. Start it with:
+
+```sh
+hack desktop --menubar
+```
+
+It follows the same boundary as Hack Desktop: it reads `hackd` over the
+read-only Unix socket (using long-poll updates when `hackd` is running, or a
+10-second check when `hackd` is off), runs the selected `hack` CLI for every
+action, and stores no credentials or extra project state.
+
+- **Status icon** — dim when `hackd` is off, solid when idle, shows the running
+  count when projects are up, and adds a red dot when a project fails or the
+  runtime needs attention.
+- **Popover actions** — open Hack Desktop (`⌘O`), start/stop/open/view logs for
+  projects, start/restart/stop `hackd` or open its log file, toggle opt-in
+  **Start at login** (`SMAppService`), and quit the menu bar helper (`⌘Q`)
+  without stopping `hackd` or running projects.
+- **Linux** — no system tray is bundled on Linux yet. `hack desktop` opens Hack
+  Desktop on Linux, and `hack desktop --menubar` reports that the menu bar
+  helper is macOS-only.
 
 ## What it never does
 

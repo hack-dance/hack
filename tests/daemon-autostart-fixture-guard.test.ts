@@ -122,7 +122,10 @@ for (const entrypoint of ["hack-next", "hack-v5"]) {
         });
         expect(output).not.toContain("hack daemon start");
         expect(output).not.toContain("hack daemon install");
-        expect(hackCalls).toEqual([]);
+        // `hack doctor` probes `hack --version` on PATH binaries to detect
+        // version drift (HACK-3246), but must never invoke `hack daemon` or
+        // any other subcommand.
+        expect(hackCalls.filter((call) => call !== "--version")).toEqual([]);
         if (flag === "--json") {
           expect(output).toContain("optional for candidate Compose workflows");
           const parsed = JSON.parse(stdout);
@@ -173,7 +176,7 @@ for (const flag of ["--fix", "--migrate-env-config"]) {
     `doctor ${flag} with the private env never runs hack daemon`,
     async () => {
       const { hackCalls, output } = await runDoctorRepair({ flag });
-      expect(hackCalls).toEqual([]);
+      expect(hackCalls.filter((call) => call !== "--version")).toEqual([]);
       expect(output).toContain("Skipped hackd repair");
     },
     DOCTOR_REPAIR_TIMEOUT_MS

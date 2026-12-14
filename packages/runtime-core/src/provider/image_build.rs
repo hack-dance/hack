@@ -1934,7 +1934,16 @@ impl<'a> BuildPool for LivePool<'a> {
         Self::identify(engine)
     }
     fn try_lease(&self) -> Result<(Self::Lease, PoolIdentity), CandidateError> {
-        Self::identify(super::engine::Engine::connect(self.candidate)?)
+        // Retention and best-effort reclamation only inspect/untag/remove owned
+        // local build images (no network egress), so `verify_build_network` is
+        // intentionally omitted. Wait up to `LEASE_WAIT` on macOS like `connect()`
+        // so post-readiness reclamation does not bounce immediately behind the
+        // foreground owner's brief lease hold.
+        let deadline = cfg!(target_os = "macos").then(|| Instant::now() + LEASE_WAIT);
+        Self::identify(super::engine::Engine::connect_maintenance(
+            self.candidate,
+            deadline,
+        )?)
     }
     fn observe_build(&self, image: &str) -> Result<(PoolIdentity, Option<Value>), CandidateError> {
         let observer = super::engine::Observer::connect(self.candidate)?;
@@ -2363,5 +2372,11 @@ pub fn build_image(candidate: &Candidate, request: &Path) -> Result<BuildOutcome
     let mut outcome = run_with_bases(candidate, &pool, &inputs, &canceled, &selected, deadline)?;
     outcome.base_fallbacks = fallbacks;
     outcome.base_selections = selections;
+    drop(observer);
+    drop(_waited_fence);
+    drop(acquisition_fence);
+    if !outcome.reused && !canceled() {
+        let _ = super::lifecycle::reclaim_after_cold_phase_if_idle(candidate);
+    }
     Ok(outcome)
 }

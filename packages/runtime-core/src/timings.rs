@@ -1,7 +1,8 @@
 //! Opt-in span observations. Writers use reviewed constants; readers are additive.
 mod collector;
 mod transport;
-pub use collector::{Collector, Config, Parent, Sink, Span, TimeSource, observe};
+pub(crate) use collector::current;
+pub use collector::{Collector, Config, MemorySink, Parent, Sink, Span, TimeSource, observe};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub use transport::{REQUEST_PREFIX, enable_argument, exit, requested_fd, shutdown};
@@ -22,6 +23,19 @@ steps! {
     ProcessStartup => "process.startup",
     ProjectStatus => "project.status", PlanCompile => "plan.compile",
     RuntimeRequest => "runtime.request", RuntimeDispatch => "runtime.dispatch",
+    ServiceRequest => "service.request",
+    GraphCleanup => "graph.cleanup",
+    GraphCleanupPreflight => "graph.cleanup.preflight",
+    GraphCleanupRelay => "graph.cleanup.relay",
+    GraphCleanupBridges => "graph.cleanup.bridges",
+    GraphCleanupStop => "graph.cleanup.stop",
+    GraphCleanupRemoveContainers => "graph.cleanup.remove.containers",
+    GraphCleanupRemoveNetworks => "graph.cleanup.remove.networks",
+    GraphCleanupRemoveVolumes => "graph.cleanup.remove.volumes",
+    GraphCleanupPost => "graph.cleanup.post",
+    GraphCleanupStorageBarrier => "graph.cleanup.storage_barrier",
+    GraphCleanupConfirm => "graph.cleanup.confirm",
+    GraphCleanupReap => "graph.cleanup.reap",
     VmAdmissionWait => "vm.admission.wait", VmStartupLease => "vm.startup.lease",
     VmReleaseVerify => "vm.release.verify",
     VmEnsure => "vm.ensure", VmReattach => "vm.reattach", VmBoot => "vm.boot", VmStop => "vm.stop",
@@ -30,6 +44,7 @@ steps! {
     ContainerReady => "container.ready", ContainerPublish => "container.publish", SpecDigest => "spec.digest",
     GraphOwnerInput => "graph.owner.input", GraphOwnerConfigure => "graph.owner.configure",
     GraphOwnerStartup => "graph.owner.startup", GraphReadyCommit => "graph.ready.commit",
+    GraphSourcePrepare => "graph.source.prepare", GraphCreateResources => "graph.create.resources",
     GraphPublishSeed => "graph.publish.seed", GraphPublishReserve => "graph.publish.reserve",
     GraphPublishRelays => "graph.publish.relays", GraphPublishAwait => "graph.publish.await",
     ContainersStarted => "containers.started", ServicesReady => "services.ready",
@@ -295,6 +310,49 @@ pub(crate) fn valid_id(id: &str, len: usize) -> bool {
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         && id.bytes().any(|c| c != b'0')
+}
+
+/// Active `(trace, span)` context when running inside an observed span scope.
+pub fn current_context() -> Option<(String, String)> {
+    collector::current().map(|parent| (parent.trace, parent.span))
+}
+
+/// Bounded in-memory collector for capturing spans during one long-lived service or owner RPC.
+pub fn capture_collector(
+    trace: &str,
+    parent: &str,
+    role: Role,
+) -> Option<(std::sync::Arc<Collector>, std::sync::Arc<MemorySink>)> {
+    if !valid_id(trace, 32) || !valid_id(parent, 16) {
+        return None;
+    }
+    let sink = MemorySink::bounded(64, 32 * 1024);
+    let collector = Collector::new(
+        Config {
+            trace: trace.to_owned(),
+            parent: Some(parent.to_owned()),
+            role,
+            clock: Clock::Host,
+            spawn_mono_us: None,
+            service_index_stable: false,
+        },
+        transport::host_time(),
+        sink.clone(),
+    )?;
+    Some((collector, sink))
+}
+
+/// Forward validated remote `hack.timings/1` JSONL lines into the active collector, if any.
+pub fn emit_forwarded_lines(lines: &[String]) {
+    let collector = collector::current()
+        .map(|parent| parent.collector)
+        .or_else(|| transport::installed().cloned());
+    let Some(collector) = collector else {
+        return;
+    };
+    for line in lines {
+        collector.forward_line(line);
+    }
 }
 
 /// Disabled observation has no collector, clock, descriptor or output.

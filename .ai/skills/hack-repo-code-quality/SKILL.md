@@ -33,6 +33,9 @@ copy formatting rules from another repository or mass-reformat unrelated files.
 - Avoid panic/unwrap/expect on recoverable runtime inputs. Test-only assertions or
   proven internal invariants can use them with clear scope. Do not suppress a lint
   broadly when a local correction or documented platform exception suffices.
+- Use fallible scoped worker creation (`Builder::spawn_scoped`) for native effect
+  batches. Test a spawn failure after a sibling starts and verify that the caller
+  joins started workers and preserves the evidence needed for recovery.
 - Prefer safe APIs. Existing libc/FFI requires some `unsafe`: keep it in the smallest
   boundary and document pointer validity, descriptor ownership, lifetimes, layout,
   locking and platform assumptions as applicable. Do not claim a safe signature alone

@@ -1,5 +1,7 @@
 # Native startup test distribution
 
+> Contributor reference: this page documents internal CI test-shard balancing for Hack contributors rather than end-user CLI documentation.
+
 The startup fixture tests are split across three files so CI can schedule their
 cases independently. Each file creates its own harness from
 `tests/helpers/native-authored-start-fixture.ts`: case ownership, temporary

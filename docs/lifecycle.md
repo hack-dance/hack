@@ -143,6 +143,39 @@ their existing behavior and do not run project-wide hooks. Hook code should use 
 supported integration that owns its host registrations rather than hand-editing Hack's
 generated internal files.
 
+## Preflight hook errors and human-action exit code
+
+When a Compose lifecycle hook fails (such as `lifecycle.up.before`, `lifecycle.up.after`,
+`lifecycle.down.before`, or `lifecycle.down.after`), Hack captures the hook's trailing
+stderr lines (up to 10 lines, ANSI stripped) and copies them verbatim — without
+redaction — into both the human CLI error (`last stderr:`) and the `--json` error
+envelope (`error.detail.stderrTail` and `error.detail.hint`). Because callers such as
+agents or MCP clients may store or forward that envelope, do not print secrets or env
+values on hook stderr.
+
+If any lifecycle hook fails because a person must act — for example, renewing an expired
+cloud or SSO session where automatic retries cannot help — the hook can exit with the
+reserved code **`80`**:
+
+- Hack maps exit code `80` to `E_LIFECYCLE_HUMAN_REQUIRED` instead of `E_LIFECYCLE_FAILED`
+  and sets `error.detail.humanActionRequired: true` and `error.detail.retryable: false`.
+- On Compose, the hook's actionable hint is carried in `error.detail.hint` (and in
+  `error.message` / the CLI blocker). Hooks can emit an explicit
+  `HACK_HINT: <command or instruction>` line on stderr; otherwise Hack derives the hint
+  from the hook's last stderr lines.
+- On the native engine, raw hook stderr is omitted from error envelopes to preserve the
+  values-omitted contract. Only an explicit `HACK_HINT: <command or instruction>` line on
+  stderr is surfaced in `error.detail.hint` (and the CLI blocker) when a hook exits `80`;
+  if no `HACK_HINT:` line is emitted, `error.detail.hint` is absent.
+- `hack up` and `hack restart` stop immediately at that hook without continuing to
+  Compose or suggesting an automatic retry.
+
+```sh
+echo "SSO session expired." >&2
+echo "HACK_HINT: Run 'aws sso login --profile dev', then re-run 'hack up'." >&2
+exit 80
+```
+
 ## Why `singleton` exists
 
 Some lifecycle-managed helpers bind fixed local ports and are easy to start outside Hack:
@@ -635,10 +668,12 @@ since hook and process startup are common failure points around `hack up`.
 ### Activity log
 
 Every `hack up`, `hack down` and `hack restart`, on either backend, appends one
-names-only record (time, project, branch, action, origin, outcome, failed
-services, duration) to `<hack home>/activity.jsonl`; `hack activity --json`
-reads it newest first. `HACK_ORIGIN` (`cli`, `app`, `autostart`, `agent`) names
-who asked. See the [activity log reference](./reference/activity-log.md).
+names-only record (time, project, branch, action, origin, backend, outcome,
+error code, phase, failed services, duration) to `<hack home>/activity.jsonl`;
+`hack activity --json` reads it newest first. `HACK_ORIGIN` (`cli`, `app`,
+`autostart`, `agent`) names who asked, with coding-agent shell markers
+auto-detected as `agent` when `HACK_ORIGIN` is unset. See the
+[activity log reference](./reference/activity-log.md).
 
 ## Sessions backend
 

@@ -331,10 +331,6 @@ fn start_pool_takes_its_admission_steps_in_the_modelled_order() {
         ),
         (
             "ProveTrees",
-            "artifact::verify_witnessed(candidate, &artifact::SMOLVM)?",
-        ),
-        (
-            "ProveTrees",
             "artifact::verify_witnessed(candidate, &artifact::ENGINE)?",
         ),
         (
@@ -371,10 +367,14 @@ fn start_pool_takes_its_admission_steps_in_the_modelled_order() {
             "prepare_rootfs(candidate, &mut owner, leased_rootfs.as_ref())?",
         ),
         ("AdmitBoot", "admission_pool::admit_boot("),
+        (
+            "Verify boot agent",
+            "boot_agent::verify(candidate, &owner)?",
+        ),
         ("Start: final recheck", "boot.release(candidate, &lock)?"),
         (
             "Start",
-            "start_machine(\n            &SelectedLifecycleBackend::resolve(candidate, &owner)?,\n            permit,\n        )?",
+            "start_machine(\n            &SelectedLifecycleBackend::resolve(candidate, &owner)?,\n            permit,\n            boot_agent,\n        )?",
         ),
     ];
     for pair in steps.windows(2) {
@@ -493,7 +493,7 @@ fn start_pool_takes_its_admission_steps_in_the_modelled_order() {
     // back to, which is the function's last expression.
     let used = at("let rootfs_metadata = prepare_rootfs(");
     let started = at(
-        "start_machine(\n            &SelectedLifecycleBackend::resolve(candidate, &owner)?,\n            permit,\n        )?",
+        "start_machine(\n            &SelectedLifecycleBackend::resolve(candidate, &owner)?,\n            permit,\n            boot_agent,\n        )?",
     );
     assert!(at("enable_amd64_emulation(") < used);
     assert_eq!(body.matches("enable_amd64_emulation(").count(), 1);
@@ -546,7 +546,7 @@ fn down_samples_the_host_beside_the_stop_and_settles_it_after() {
         "let mut owner = Owner::load(candidate)?;",
         "let stopped = provider_stopped(&owner.phase, initial.process_alive);",
         "admission::opening::StopSample::beside(",
-        "artifact::verify_for_stop(candidate)?;",
+        "artifact::verify_for_stop(candidate, &owner)?;",
         "super::hostname_authority::managed::stop(candidate, owner)?;",
         "super::publication::release(",
         "guest_stop(candidate, &mut owner)",

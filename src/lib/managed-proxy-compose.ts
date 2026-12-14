@@ -213,6 +213,25 @@ export type ManagedProxyComposeWrite =
   | { readonly kind: "replaced-hand-edit"; readonly backupPath: string };
 
 /**
+ * Copies an existing file to a timestamped `<path>.bak-<UTC stamp>` sibling
+ * without overwriting an earlier backup. Returns the backup path written.
+ */
+export async function backupExistingFile(opts: {
+  readonly path: string;
+  /** Injected for tests; defaults to the current time. */
+  readonly now?: Date;
+}): Promise<string> {
+  const stamp = (opts.now ?? new Date())
+    .toISOString()
+    .replaceAll(":", "")
+    .replace(FRACTIONAL_SECONDS, "Z");
+  return await copyToFreshBackup({
+    path: opts.path,
+    base: `${opts.path}.bak-${stamp}`,
+  });
+}
+
+/**
  * Writes a rendered global Compose file (the proxy's, or the logging
  * stack's) without prompting: Hack owns these files, and an engine upgrade
  * changes their healthchecks. An existing file that is not one of Hack's
@@ -236,13 +255,9 @@ export async function writeManagedProxyCompose(opts: {
     await writeTextFileIfChanged(opts.path, opts.content);
     return { kind: "written" };
   }
-  const stamp = (opts.now ?? new Date())
-    .toISOString()
-    .replaceAll(":", "")
-    .replace(FRACTIONAL_SECONDS, "Z");
-  const backupPath = await copyToFreshBackup({
+  const backupPath = await backupExistingFile({
     path: opts.path,
-    base: `${opts.path}.bak-${stamp}`,
+    now: opts.now,
   });
   await writeTextFileIfChanged(opts.path, opts.content);
   return { kind: "replaced-hand-edit", backupPath };

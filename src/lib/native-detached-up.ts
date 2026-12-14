@@ -42,6 +42,10 @@ import {
   nativeStartLeaseWaitLine,
 } from "../backends/native-start-lease.ts";
 import { CliUsageError } from "../cli/command.ts";
+import {
+  ownerCheckoutArgs,
+  runWithOwnerCheckout,
+} from "../cli/selected-checkout.ts";
 import { writeLifecycleStarted } from "../ui/lifecycle-closing.ts";
 import { formatDuration } from "../ui/text-output.ts";
 import {
@@ -96,6 +100,11 @@ import {
   nativeBuilderMissingDetachedRefusal,
 } from "./native-image-builder.ts";
 import {
+  isNativeInPlaceRestartOutcome,
+  NATIVE_IN_PLACE_RESTART_FAILED,
+  NativeInPlaceRestartFailedError,
+} from "./native-in-place-restart-failure.ts";
+import {
   isNativeExitedServices,
   NATIVE_SERVICE_EXITED,
   type NativeExitedService,
@@ -129,6 +138,11 @@ type Ready = {
   /** Absent from an older owner: `ready`. */
   readonly readiness?: "warming" | "ready";
   readonly warming?: readonly string[];
+  /**
+   * Experimental (HACK-3478): the run was restarted in place by its live
+   * owner under the strict contract (every service ready), not replaced.
+   */
+  readonly restart?: "in-place";
 };
 let publishReady: ((ready: Ready) => void) | undefined;
 let publishImageBlocker:
@@ -559,6 +573,14 @@ export async function nativeDetachedUpFailure(error: unknown): Promise<void> {
     await publishFailure({ code: NATIVE_AUTHORED_ATTEMPT_LIMIT });
     return;
   }
+  // An in-place restart's closed outcome; the launcher rebuilds its report.
+  if (error instanceof NativeInPlaceRestartFailedError) {
+    await publishFailure({
+      code: NATIVE_IN_PLACE_RESTART_FAILED,
+      causeCode: error.outcome,
+    });
+    return;
+  }
   let runtimeError = error;
   if (error instanceof NativeServiceExitedError) {
     const failure: StartupFailure = {
@@ -767,7 +789,21 @@ function admissionRefusedError(
 
 /** A failure whose own error is the whole report, or undefined for the rest. */
 function wholeReportError(failure: StartupFailure): HackCliError | undefined {
-  return serviceExitedError(failure) ?? admissionRefusedError(failure);
+  return (
+    serviceExitedError(failure) ??
+    admissionRefusedError(failure) ??
+    inPlaceRestartReport(failure)
+  );
+}
+
+/** An in-place restart's closed outcome, as its owner reported it. */
+function inPlaceRestartReport(
+  failure: StartupFailure
+): HackCliError | undefined {
+  return failure.code === NATIVE_IN_PLACE_RESTART_FAILED &&
+    isNativeInPlaceRestartOutcome(failure.causeCode)
+    ? new NativeInPlaceRestartFailedError(failure.causeCode)
+    : undefined;
 }
 
 function startupFailureError(failure: StartupFailure): HackCliError {
@@ -783,6 +819,7 @@ function startupFailureError(failure: StartupFailure): HackCliError {
   if (failure.code === NATIVE_AUTHORED_ATTEMPT_LIMIT) {
     return new NativeAuthoredAttemptLimitError();
   }
+
   if (failure.code === "provider_pin_changed") {
     return new HackCliError({
       code: "E_STARTUP_INCOMPLETE",
@@ -1328,7 +1365,10 @@ export async function runNativeDetachedOwner(opts: {
     });
   };
   try {
-    const code = await opts.run(await acceptUpTimingOwnerRelay(args));
+    const code = await runWithOwnerCheckout(
+      await acceptUpTimingOwnerRelay(args),
+      opts.run
+    );
     // A targeted append returns while the original graph owner stays alive.
     // Keep this IPC channel until the launcher acknowledges its ready frame.
     if (ready) {
@@ -1390,6 +1430,8 @@ function isReady(value: unknown): value is Ready {
     (value.readiness === undefined ||
       value.readiness === "warming" ||
       value.readiness === "ready") &&
+    (value.restart === undefined ||
+      (value.restart === "in-place" && value.readiness === "ready")) &&
     (value.warming === undefined ||
       (Array.isArray(value.warming) &&
         value.warming.length <= 256 &&
@@ -1431,7 +1473,7 @@ export function nativeDetachedOwnerArgs(opts: {
   if (opts.options.wait) {
     args.push("--wait");
   }
-  return args;
+  return ownerCheckoutArgs(args);
 }
 
 const LOOPBACK_ADDRESS = /^127\.0\.0\.1:([1-9]\d{0,4})$/;
@@ -1861,6 +1903,7 @@ export async function startNativeDetachedUp(opts: {
             ...(routes.length > 0 ? { routes } : {}),
             ...(data.warnings?.length ? { warnings: data.warnings } : {}),
             ...(opts.targeted ? {} : { readiness: data.readiness ?? "ready" }),
+            ...(data.restart ? { restart: data.restart } : {}),
             durationMs,
             ...(opts.targeted ? {} : { timings }),
           },
@@ -1881,10 +1924,12 @@ export async function startNativeDetachedUp(opts: {
         routes,
       });
     } else {
-      const status =
-        data.readiness === "warming"
-          ? "Project restarted; services and routes warm up now."
-          : "Project restarted and is ready.";
+      let status = "Project restarted and is ready.";
+      if (data.restart === "in-place") {
+        status = "Project restarted in place and is ready.";
+      } else if (data.readiness === "warming") {
+        status = "Project restarted; services and routes warm up now.";
+      }
       const address = nativeReadyAddress(data.address);
       process.stdout.write(
         `${address ? `${address}  ` : ""}${status} Use ${currentLauncherCommand(["ps"])}, ${currentLauncherCommand(["logs", "SERVICE", "--no-follow"])}, and ${currentLauncherCommand(["down"])}.\n`

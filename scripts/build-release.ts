@@ -17,11 +17,18 @@ const NATIVE_RELEASE_EXECUTABLES = [
   "hack-native",
   "hack-relay-guest",
   "hack-storage-root-witness",
+  "hack-vmm",
+  "hack-image-store",
+  "hack-vm-agent",
 ] as const;
 const NATIVE_RELEASE_DATA = [
   "native-storage-tool.json",
   "provider-pins.json",
-  "native-provider.tar.gz",
+  "libkrun.dylib",
+  "libkrunfw.5.dylib",
+  "storage-template.ext4.zst",
+  "overlay-template.ext4.zst",
+  "agent-rootfs.tar.gz",
 ] as const;
 
 interface BuildArgs {
@@ -330,7 +337,7 @@ function parseArgs({
   };
 }
 
-async function stageNativeRelease(opts: {
+export async function stageNativeRelease(opts: {
   readonly bundle: string;
   readonly releaseDir: string;
 }): Promise<void> {
@@ -342,10 +349,26 @@ async function stageNativeRelease(opts: {
     await copyFile({ from: resolve(opts.bundle, name), to });
     if (name === "hack-storage-root-witness") {
       await chmod(to, 0o500);
-    } else if (name === "hack-native" || name === "hack-relay-guest") {
+    } else if (
+      (NATIVE_RELEASE_EXECUTABLES as readonly string[]).includes(name)
+    ) {
       await chmodExecutable({ path: to });
+    } else {
+      await chmod(to, 0o644);
     }
   }
+  // Stable installers copy assets, leaving the archive inventory behind.
+  // Pin the Linux guest here before the archive hashes both files. Signing
+  // later changes the macOS executables, so don't copy their pre-sign hashes.
+  const agent = await Bun.file(
+    resolve(nativeDir, "hack-vm-agent")
+  ).arrayBuffer();
+  const manifest = resolve(nativeDir, "SHA256SUMS");
+  await Bun.write(
+    manifest,
+    `${Bun.SHA256.hash(agent, "hex")}  hack-vm-agent\n`
+  );
+  await chmod(manifest, 0o644);
 }
 
 async function run({

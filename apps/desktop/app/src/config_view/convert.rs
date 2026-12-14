@@ -791,11 +791,14 @@ mod tests {
                 .iter()
                 .any(|line| line.starts_with("docker-compose.yml line 6:"))
         );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.starts_with("Hack can't convert this project"))
-        );
+        assert!(!blocked.ready());
+        assert!(lines.iter().any(|line| {
+            line.starts_with(
+                "Hack couldn't verify this checkout and its existing Compose resources.",
+            ) && line.contains("Check the files and permissions")
+                && line.contains("hack up on the Compose backend")
+                && !line.contains("dev_host")
+        }));
         // The adoptable shape, running: Convert is on and says what it does.
         let ready = Preview {
             mapping: parse(fixture!("import-volumes-refused.json")),

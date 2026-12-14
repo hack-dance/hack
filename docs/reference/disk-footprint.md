@@ -60,9 +60,13 @@ their normal cleanup runs.
 | --- | --- | --- | --- |
 | `hkgf-*` | Foreground graph [transport](../../packages/runtime-core/src/provider/graph/foreground/transport.rs), one root per run. | No aggregate bound. | Retirement preserves evidence used by recovery. A dead publisher can leave its directories and lock records. |
 | `hkro-*` | Graph [relay startup](../../packages/runtime-core/src/provider/graph/startup/runtime.rs), scoped to boot and run generation. | No aggregate bound. | Retirement can leave control and lifecycle records. Old host-pin recovery still reads the recorded root. |
-| `hkl-*` | Native [pool owner](../../packages/runtime-core/src/provider/state.rs) records the provider HOME alias. | One recorded alias per pool. No bound on dangling aliases across deleted pools. | Restart and recovery validate the link and its target. Deleting the pool state can leave a dangling alias. |
+| `hkl-*` | Native [pool owner](../../packages/runtime-core/src/provider/state.rs) records the provider HOME alias. | One recorded alias per pool. There is no total limit on dangling links across deleted pools. The [macOS sweep](../../packages/runtime-core/src/provider/temp_aliases.rs) bounds each scan. | Stopping keeps the alias reserved. After home removal, `hack native temp-aliases` lists eligible links. `hack native temp-aliases --fix` removes verified dangling links at least five minutes old and keeps links on unverified volumes. The broader `hack doctor --fix` includes this cleanup. An incomplete scan can leave more links for a later pass. |
 | `hka-*` | Managed [hostname authority](../../packages/runtime-core/src/provider/hostname_authority/managed.rs), keyed by owner token and UID. | No aggregate bound. | Authority shutdown clears its endpoint and identity record. The directory can remain. |
 | Release and native setup staging | [Self-update](../../src/lib/self-update.ts) and [provider setup](../../packages/runtime-core/src/provider/setup.rs). | Bounded per input where the writer applies a download limit. No aggregate bound. | Normal completion runs staging cleanup. An abrupt exit can leave partial downloads and extracted files. |
+
+On macOS, the [runtime's explicit cleanup for a pruned run](../../packages/runtime-core/src/provider/graph/host_root_retirement/entry.rs)
+can retire verified foreground and relay directories. A normal stop can leave
+records needed for recovery. Never delete temporary paths by prefix.
 
 ## Additional host storage
 

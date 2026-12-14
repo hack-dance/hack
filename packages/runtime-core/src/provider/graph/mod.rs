@@ -5141,6 +5141,67 @@ fn run_post_resource_teardown(
     Ok(())
 }
 
+/// Run deferred guest bridge teardown (`stop` + `remove` + slot drop) concurrently
+/// with container stop when `overlap` is true, preserving deterministic error order
+/// (bridge release error first, matching serial order, then container stop error)
+/// and unconditionally joining any started bridge worker before returning.
+///
+/// The calling thread runs `stop_fn` so callers may pass a `!Sync` fence.
+fn run_bridge_and_stop_overlap<T>(
+    overlap: bool,
+    bridge_fn: impl FnOnce() -> Result<(), CandidateError> + Send,
+    stop_fn: impl FnOnce() -> Result<T, CandidateError>,
+) -> Result<T, CandidateError> {
+    run_bridge_and_stop_overlap_with(overlap, None, bridge_fn, stop_fn)
+}
+
+fn run_bridge_and_stop_overlap_with<T>(
+    overlap: bool,
+    inject_spawn_error: Option<&str>,
+    bridge_fn: impl FnOnce() -> Result<(), CandidateError> + Send,
+    stop_fn: impl FnOnce() -> Result<T, CandidateError>,
+) -> Result<T, CandidateError> {
+    if !overlap {
+        bridge_fn()?;
+        return stop_fn();
+    }
+    let (bridge_res, stop_res) = std::thread::scope(|scope| {
+        let handle = match inject_spawn_error {
+            Some(msg) => Err(std::io::Error::other(msg)),
+            None => std::thread::Builder::new()
+                .name("cleanup_bridges".into())
+                .spawn_scoped(scope, bridge_fn),
+        };
+        match handle {
+            Ok(handle) => {
+                let stop_res = stop_fn();
+                let bridge_res = handle.join().unwrap_or_else(|_| {
+                    Err(error(
+                        "graph_cleanup_uncertain",
+                        "Bridge cleanup worker panicked.",
+                    ))
+                });
+                (bridge_res, Some(stop_res))
+            }
+            Err(err) => (
+                Err(error(
+                    "graph_cleanup_uncertain",
+                    format!("Bridge cleanup worker spawn failed: {err}"),
+                )),
+                None,
+            ),
+        }
+    });
+    bridge_res?;
+    match stop_res {
+        Some(res) => res,
+        None => Err(error(
+            "graph_cleanup_uncertain",
+            "Bridge cleanup worker did not start.",
+        )),
+    }
+}
+
 /// An explicit recovery rechecks its independent host proof immediately before
 /// each destructive graph effect (always per-effect, never chunk-batched).
 #[cfg(any(target_os = "macos", test))]
@@ -5231,9 +5292,24 @@ fn cleanup_owned_impl(
     fence()?;
     #[cfg(test)]
     fault_pause(root, &receipt.run, "cleanup-before-publisher-stop")?;
-    crate::timings::measure(crate::timings::Step::GraphCleanupBridges, None, |_| {
-        bridges::release_run(candidate, engine, &receipt)
-    })?;
+    // In normal live-owner cleanup (`parallel_immutable_removal`, no `early_intent`,
+    // no pending sleep thaw, not a thread-local fixture), retire host publications
+    // and persist durable `stopping` state in `bridges/store.json` strictly before
+    // `cleanup-intent` and container stop, then overlap the disjoint guest relay
+    // `stop`+`remove` RPCs with `shutdown::stop_owned`. Emit `GraphCleanupBridges`
+    // at most once per cleanup (on Phase 2 when deferred, avoiding duplicate spans).
+    let overlap_bridge_teardown = parallel_immutable_removal
+        && !early_intent
+        && !engine.is_thread_local_fixture()
+        && receipt.sleep_pending.is_empty();
+    let pending_bridges = if overlap_bridge_teardown {
+        bridges::begin_release_run(candidate, engine, &receipt)?
+    } else {
+        crate::timings::measure(crate::timings::Step::GraphCleanupBridges, None, |_| {
+            bridges::release_run(candidate, engine, &receipt)
+        })?;
+        None
+    };
     #[cfg(test)]
     if early_intent {
         fault_pause(root, &receipt.run, "absent-after-bridge-release")?;
@@ -5251,7 +5327,24 @@ fn cleanup_owned_impl(
         sleep::thaw_paused_for_cleanup_retry(engine, &receipt, &fence)?;
         fence()?;
     }
-    let stopped_containers =
+    let stopped_containers = if let Some(pending_bridges) = pending_bridges {
+        let bridge_parent = crate::timings::current();
+        run_bridge_and_stop_overlap(
+            true,
+            move || {
+                crate::timings::measure(
+                    crate::timings::Step::GraphCleanupBridges,
+                    bridge_parent,
+                    |_| bridges::finish_release_run(candidate, engine, pending_bridges),
+                )
+            },
+            || {
+                crate::timings::measure(crate::timings::Step::GraphCleanupStop, None, |_| {
+                    shutdown::stop_owned(engine, &mut receipt, root, &fence)
+                })
+            },
+        )?
+    } else {
         crate::timings::measure(crate::timings::Step::GraphCleanupStop, None, |_| {
             match shutdown::stop_owned(engine, &mut receipt, root, &fence) {
                 Ok(stopped) => Ok(stopped),
@@ -5266,7 +5359,8 @@ fn cleanup_owned_impl(
                     }
                 }
             }
-        })?;
+        })?
+    };
     for kind in [Kind::Container, Kind::Network, Kind::Volume] {
         if kind == Kind::Volume && !remove_data {
             // A lost append create reply leaves a volume at create-intent.
@@ -6801,6 +6895,93 @@ mod wave7_perf_tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "env_err");
+    }
+
+    #[test]
+    fn bridge_and_stop_overlap_runs_concurrently_and_preserves_error_order_and_join() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Both branches truly overlap when `overlap = true`.
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let value = run_bridge_and_stop_overlap(
+            true,
+            move || {
+                b1.wait();
+                Ok(())
+            },
+            move || {
+                b2.wait();
+                Ok(42usize)
+            },
+        )
+        .unwrap();
+        assert_eq!(value, 42);
+
+        // 2. When both fail, bridge release error wins (matching serial order) and
+        //    the bridge worker is guaranteed joined before returning.
+        let bridge_finished = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&bridge_finished);
+        let err = run_bridge_and_stop_overlap(
+            true,
+            move || {
+                std::thread::sleep(Duration::from_millis(20));
+                finished.store(true, Ordering::SeqCst);
+                Err(error("bridge_err", "bridge"))
+            },
+            || Err::<usize, _>(error("stop_err", "stop")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "bridge_err");
+        assert!(bridge_finished.load(Ordering::SeqCst));
+
+        // 3. When bridge succeeds and stop fails, stop error propagates after join.
+        let bridge_finished = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&bridge_finished);
+        let err = run_bridge_and_stop_overlap(
+            true,
+            move || {
+                std::thread::sleep(Duration::from_millis(20));
+                finished.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || Err::<usize, _>(error("stop_err", "stop")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "stop_err");
+        assert!(bridge_finished.load(Ordering::SeqCst));
+
+        // 4. Serial mode (`overlap = false`) does not invoke stop_fn if bridge_fn fails.
+        let stop_called = AtomicBool::new(false);
+        let err = run_bridge_and_stop_overlap(
+            false,
+            || Err(error("bridge_err", "bridge")),
+            || {
+                stop_called.store(true, Ordering::SeqCst);
+                Ok(1usize)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "bridge_err");
+        assert!(!stop_called.load(Ordering::SeqCst));
+
+        // 5. Spawn failure returns graph_cleanup_uncertain without invoking stop_fn,
+        //    leaving durable stopping + cleanup-intent intact for retry.
+        let stop_called = AtomicBool::new(false);
+        let err = run_bridge_and_stop_overlap_with(
+            true,
+            Some("EAGAIN"),
+            || Ok(()),
+            || {
+                stop_called.store(true, Ordering::SeqCst);
+                Ok(1usize)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "graph_cleanup_uncertain");
+        assert!(err.message.contains("spawn failed"));
+        assert!(!stop_called.load(Ordering::SeqCst));
     }
 }
 

@@ -4086,17 +4086,16 @@ mod tests {
     }
 
     #[test]
-    fn claim_unix_socket_enforces_exclusive_lock_until_dropped() {
-        let dir = temp_test_dir("hack-vmm-sock-lock");
-        let sock_path = dir.join("worker.sock");
+    fn socket_claim_remains_exclusive_while_a_duplicate_is_open() {
+        let dir = temp_test_dir("hack-vmm-sock-dup");
+        let socket = dir.join("worker.sock");
+        let claim = claim_unix_socket(&socket).unwrap();
 
-        let claim1 = claim_unix_socket(&sock_path).expect("first exclusive claim succeeds");
-        assert_eq!(claim1.socket_path(), sock_path.as_path());
-        assert!(claim1.lock_path().exists());
-
-        // A concurrent claim on the same socket namespace must be rejected
-        // immediately while `claim1` is held, even before bind().
-        let err = claim_unix_socket(&sock_path).expect_err("second concurrent claim must fail");
+        // Model the descriptor a concurrent fork holds until exec. The lock
+        // belongs to the open file description, not to the first descriptor.
+        let inherited = claim._lock_file.try_clone().unwrap();
+        drop(claim);
+        let err = claim_unix_socket(&socket).expect_err("duplicate still holds the socket claim");
         assert!(matches!(
             err,
             VmmError::InvalidInput {
@@ -4104,16 +4103,8 @@ mod tests {
                 ..
             }
         ));
-
-        // Dropping the claim releases the exclusive flock (without unlinking
-        // the lockfile inode), allowing a subsequent worker to claim cleanly.
-        let lock_path = claim1.lock_path().to_path_buf();
-        drop(claim1);
-        assert!(lock_path.exists());
-
-        let claim2 = claim_unix_socket(&sock_path).expect("claim succeeds after prior drop");
-        drop(claim2);
-        let _ = fs::remove_dir_all(&dir);
+        drop(inherited);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

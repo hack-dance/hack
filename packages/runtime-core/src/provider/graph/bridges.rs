@@ -2032,7 +2032,7 @@ pub(super) fn publication_upstream(
 /// `relay::operate("inspect")` exec immediately after `admit_ready_service`
 /// confirmed the relay PID, start ticks, binary inode, socket inode and
 /// `"running"` status under the same lease.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(super) fn publication_upstream_admitted(
     engine: &Engine<'_>,
     run: &str,

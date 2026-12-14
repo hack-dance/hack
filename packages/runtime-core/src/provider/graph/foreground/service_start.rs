@@ -57,11 +57,19 @@ pub(super) struct ExtendRequest {
     readiness: BTreeMap<String, Condition>,
     routes: BTreeSet<String>,
     timeout_seconds: u64,
+    /// In-place restart of every owned service (see `extend::run`). Absent in
+    /// ordinary appends, so their frames are unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restart: bool,
 }
 
 impl ExtendRequest {
     pub(super) fn has_routes(&self) -> bool {
         !self.routes.is_empty()
+    }
+
+    pub(super) fn restarts_in_place(&self) -> bool {
+        self.restart
     }
 }
 
@@ -86,6 +94,7 @@ pub(super) fn refuse_legacy_append(
 
 /// Forward normalized input and optional private delivery to the exact live owner.
 /// A lost reply never retries the start.
+#[allow(clippy::too_many_arguments)]
 pub fn request(
     candidate: &Candidate,
     options: super::super::NormalizedRunOptions<'_>,
@@ -94,6 +103,7 @@ pub fn request(
     slots: &BTreeMap<String, super::super::RouteSlot>,
     managed: Option<&Managed>,
     cancel_wait: Duration,
+    restart: bool,
 ) -> Result<Value, CandidateError> {
     if !super::super::hex(generation, 64)
         || combined.as_ref().is_some_and(|input| !input.valid())
@@ -127,6 +137,7 @@ pub fn request(
         readiness: options.run.readiness.clone(),
         routes: slots.keys().cloned().collect(),
         timeout_seconds: options.run.timeout.as_secs(),
+        restart,
     };
     let pin = transport::Pin::load(candidate, run)?;
     let mut stream = pin.connect()?;
@@ -152,10 +163,18 @@ pub fn request(
             job: None,
             refresh_dependencies: None,
             extend: Some(extend),
+            timings: None,
         },
         Duration::from_secs(5),
     )?;
-    let mut deadline = Instant::now() + options.run.timeout + Duration::from_secs(10);
+    let mut deadline = Instant::now()
+        + options.run.timeout
+        + Duration::from_secs(10)
+        + if restart {
+            super::super::restart_in_place::STOP_ALLOWANCE
+        } else {
+            Duration::ZERO
+        };
     if matches!(
         signals.wait_until(Some(deadline))?,
         signals::Wake::Signal | signals::Wake::FrontendExit
@@ -229,9 +248,11 @@ pub(super) fn handle(
         .transpose()?;
     let values = BTreeMap::new();
     let files = super::super::ManagedFiles::new();
-    let deadline = managed.as_ref().map_or_else(
-        || Instant::now() + timeout,
-        |input| input.deadline().min(Instant::now() + timeout),
+    let budget = super::super::extend::RequestBudget::new(
+        Instant::now(),
+        timeout,
+        request.restart,
+        managed.as_ref().map(Managed::deadline),
     );
     let slots = request
         .routes
@@ -271,7 +292,7 @@ pub(super) fn handle(
     };
     runtime.set_startup_requests(Some(Box::new(server)));
     runtime.set_startup_cancellation(Some(signals::startup_pending));
-    runtime.early_publications = Some(publishers::EarlyPublications::new(&slots, deadline));
+    runtime.early_publications = Some(publishers::EarlyPublications::new(&slots, budget.operation));
     let result = super::super::extend::run(
         candidate,
         super::super::extend::Selection {
@@ -282,7 +303,7 @@ pub(super) fn handle(
                 values: managed.as_ref().map_or(&values, Managed::values),
                 files: managed.as_ref().map_or(&files, Managed::files),
             },
-            deadline,
+            budget,
         },
         runtime,
     );

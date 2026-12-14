@@ -670,10 +670,36 @@ fn open_receipt(path: &Path) -> std::io::Result<File> {
 }
 
 fn read_receipt<T: serde::de::DeserializeOwned>(
-    mut file: File,
+    file: File,
     limit: u64,
     allow_unlinked: bool,
 ) -> Result<T, CandidateError> {
+    let bytes = receipt_bytes(file, limit, allow_unlinked)?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        CandidateError::new(
+            "invalid_receipt",
+            "Invalid provider receipt; refusing adoption.",
+        )
+    })
+}
+
+/// Let the installer verifier hash and decode the same private receipt snapshot.
+pub(super) fn private_receipt_bytes(path: &Path) -> Result<Vec<u8>, CandidateError> {
+    let file = open_receipt(path).map_err(io)?;
+    if file.metadata().map_err(io)?.mode() & 0o7777 != 0o600 {
+        return Err(CandidateError::new(
+            "foreign_state",
+            "Unsafe installation receipt mode.",
+        ));
+    }
+    receipt_bytes(file, MAX_RECEIPT_BYTES, false)
+}
+
+fn receipt_bytes(
+    mut file: File,
+    limit: u64,
+    allow_unlinked: bool,
+) -> Result<Vec<u8>, CandidateError> {
     let m = file.metadata().map_err(io)?;
     if !m.is_file()
         || m.len() > limit
@@ -697,12 +723,7 @@ fn read_receipt<T: serde::de::DeserializeOwned>(
             "Provider receipt grew beyond its limit.",
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|_| {
-        CandidateError::new(
-            "invalid_receipt",
-            "Invalid provider receipt; refusing adoption.",
-        )
-    })
+    Ok(bytes)
 }
 
 pub fn write(path: &Path, value: &impl Serialize) -> Result<(), CandidateError> {
@@ -815,18 +836,9 @@ pub(crate) fn write_with_pending(
     Ok(())
 }
 
-/// Minutes of VMM CPU idleness before SmolVM pulses the balloon to return an idle guest's
-/// page cache to the host (`SMOLVM_IDLE_RECLAIM`). Passed explicitly on every provider
-/// invocation, so a pin bump never changes it silently. 2 matches the provider default
-/// since SmolVM 1.34.1 (upstream PR 2094, which measured idle footprint falling below
-/// 2 GB within 80-100 s); the pulse re-arms only after renewed activity, so a pool that
-/// stays idle is pulsed once. The provider qualification script measures idle footprint
-/// at 0, 3 and 10 minutes to confirm the value on this runtime.
-pub const IDLE_RECLAIM_MINUTES: u64 = 2;
-
 /// Memory reclamation for one boot. Recorded in the receipt and re-derived at every boot.
-/// `idle_minutes: None` disables the idle pulse (`SMOLVM_IDLE_RECLAIM=0`); it never means
-/// "provider default".
+/// Older receipts can contain an idle threshold in minutes. Managed pools never start
+/// the unleased VMM monitor, even when reattaching to a receipt with a threshold.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReclamationPolicy {
@@ -837,7 +849,7 @@ impl Default for ReclamationPolicy {
     fn default() -> Self {
         Self {
             enabled: true,
-            idle_minutes: Some(IDLE_RECLAIM_MINUTES),
+            idle_minutes: None,
         }
     }
 }

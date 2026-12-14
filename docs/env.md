@@ -684,7 +684,14 @@ anything in a retired store (`<store>.retired-<stamp>/`). Before each
 removal it reads the configuration again, so an edit made since the check counts, and
 it removes nothing it cannot confirm; writes themselves remove nothing there. A machine-local layer that a write changes, or
 leaves unchanged, is set to 0600 if other users could read it. Commands that read env
-layers warn on stderr about a machine-local file other users can read.
+layers warn on stderr about a machine-local or plaintext `.hack/.env*` file other users
+can read at most once per project per 24 hours (tracked in a `0600` per-project stamp
+under `<HACK_HOME>/state/env-layer-mode-warnings/`; a newly loose file or loosened mode
+warns immediately without repeating already-reported files). To tighten only those
+project env and generated override files to `0600` without running full `hack doctor
+--fix` repairs, run `hack env fix-perms` (supports `--json`; leaves file contents,
+`.gitignore`, symlinks, and adoption-pinned overrides unchanged, and clears the warning
+throttle).
 
 A legacy adoption (`hack config adopt`) pins the override's exact bytes and file
 identity for as long as the adoption exists, and adopted commands never rewrite it. So:
@@ -765,7 +772,7 @@ into a host command, and `--target` on env and host commands chooses the `host` 
 | `hack env get` | `--env`, `--service` | Per invocation; prints exactly one plaintext value to stdout. | Not needed. | Reads files; refuses native project inputs. |
 | `hack env protect` | `--env`, `--service` | Per invocation; lists plaintext names or encrypts chosen keys in their original scopes and layers. Omitted `--env` covers all overlays. | Runtime values stay the same. | Requires YAML layers; mutates this checkout only. |
 | `hack env explain` | `--env`, `--service`, `--target` | Per invocation; reports source, precedence and delivery without the value. | Not needed. | Reads files; no runtime required. |
-| `hack env apply` | `--env`, `--service` | Runs `hack restart <service>` with the same `--env`, recreating one service. | This is the refresh path for one service. | `--service` is required. |
+| `hack env apply` | `--env`, `--service` | Runs `hack restart [service]` with the same `--branch` and `--env`. | After edits, `hack ps`, `hack status`, and `hack doctor` report stale env and print the refresh command. | Omit `--service` to refresh the whole instance. For a linked worktree with `worktree.auto_branch=false`, select its base with `--path` and omit `--branch`. |
 | `hack env add` | `--env`, `--service` | Selects the file written (`hack.env.<name>.yaml`, or the base file for `base`/`default`/`none`; `--local` writes the local variant). | Running workloads keep old values until `hack env apply` or `hack restart`. | Mutates only env files. |
 | `hack env set` | `--env`, `--service` | Alias for `hack env add`, except that it refuses a dangling layer link. | Same as `hack env add`. | Mutates only env files. |
 | `hack env hydrate` | `--env`, `--service` | Selects the local file written, as for `hack env add --local`; imports every entry in one commit. | Same as `hack env add`. | Mutates only the machine-local env file; refuses a git-tracked one. |

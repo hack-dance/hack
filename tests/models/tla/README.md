@@ -110,6 +110,16 @@ implementation checks. Hardlink archive interruption remains a retained refusal
 and is omitted. No fairness, unlimited-crash recovery, provider effects, old-format
 compatibility, data deletion or whole NC05 acceptance is claimed.
 
+## Interruption during native storage checks
+
+[StorageCall](native-storage-call/COVERAGE.md) follows one pending operation on a
+single provider lease. The caller may relinquish its own pending record after
+an interruption before dispatch or after a confirmed read. It must still
+prove the owner, receipt, lease and pending record match. An unknown result,
+an incomplete seed or a crash keeps the record. The positive run covers 45
+distinct states. Four fault controls and two reachability checks distinguish
+safe reopening from replaying an uncertain operation.
+
 ## Native storage witness enrollment and read-only resume
 
 `native-storage-witness/Witness.tla` checks a proposed storage continuity protocol.
@@ -1122,9 +1132,10 @@ publication left. `BootBoundUnreached` shows the boot bound (8) never limits a c
 | `idle-restart` | `positive`, plus another project's `up` that stops the running pool to add its share when the pool is idle (`IdleRestart`, HACK-2535) | passes: `NoDeadEnd`, `Recovers` and `NoRestartOverLiveRun` (a run that became live before the stop is never stopped by it) |
 | `down-no-refusal` | `positive`, but a plain `runtime down` stops the pool under a live run (`DownRefuses = FALSE`, `next` before HACK-2477) | `NoDownOverLiveRun` fails in a `RuntimeDown` state: pool stopped, run ready, `downOverLive = TRUE` |
 | `idle-restart-one-check` | `idle-restart` without the second idle check right before the guest stops (`SecondCheck = FALSE`) | `NoRestartOverLiveRun` fails: a start that took no lease and turned live between the first check and the stop is stopped. In the code every start takes the lease the stop holds, so this shows what the second check guards on its own, not a race the code has |
-| `delayed-reclaim` | `positive`, plus delayed post-down guest memory return with separated dispatch and guest completion (`DelayedReclaim`, `ReclaimRecheck`, `ReclaimFence`, PR #1378) | 471 states; passes: `NoDeadEnd`, `Recovers` and `NoReclaimOverLiveRun` (a delayed reclaim never executes over a live run or a later boot, even if the host worker times out or dies before guest completion) |
+| `delayed-reclaim` | `positive`, plus delayed post-down guest memory return with separated dispatch and guest completion (`DelayedReclaim`, `ReclaimRecheck`, `ReclaimFence`, PR #1378), and a start whose frontend runs before its receipt is written and first cancels a scheduled reclaim (`StartPhase`, `StartCancelsReclaim`, HACK-3457) | 1029 states; passes: `NoDeadEnd`, `Recovers` and `NoReclaimOverLiveRun` (a delayed reclaim never executes over a live run, a start still in its frontend, or a later boot, even if the host worker times out or dies before guest completion). Failure assumption: a start already in its frontend when a reclaim is scheduled writes its receipt or ends before the 15 s debounce runs out (`ReclaimDispatch` guard `~(starting /\ reclaimSawStart)`); a longer frontend is not covered |
 | `delayed-reclaim-no-recheck` | `delayed-reclaim` without the effect-boundary idle and boot recheck (`ReclaimRecheck = FALSE`) | `NoReclaimOverLiveRun` fails: a project that started during the 15 s debounce window has its shared file cache dropped and memory compacted underneath it |
 | `delayed-reclaim-no-fence` | `delayed-reclaim` without the same-boot `dispatched` admission fence (`ReclaimFence = FALSE`) | `NoReclaimOverLiveRun` fails: a worker that times out or exits while kernel-blocked reclaim is in flight lets a new run enter on the same boot before the guest reclaim finishes |
+| `delayed-reclaim-no-start-cancel` | `delayed-reclaim` without the start's cancel of a scheduled reclaim (`StartCancelsReclaim = FALSE`, `next` before HACK-3457) | `NoReclaimOverLiveRun` fails: a start that began while a reclaim was scheduled is not yet visible to the worker's idle recheck, and the reclaim is dispatched under it (`starting = TRUE`, `reclaim = "dispatched"`) |
 
 `Recovers` also fails on `next` (TLC exit 13: the behavior stutters in the dead end).
 That is checked by hand, because the runner's controls are invariant violations only.
@@ -1161,7 +1172,7 @@ and absent-publication cleanup after a host reboot.
 | `OwnerRetire` | `native-https-owner-server.ts` pool-boot check (`native-https-pool-boot.ts`), which retires through `failOwner` and keeps the configuration and lease |
 | `TimeWaitEnds`, `Listen`, `ListenerExits`, `PortClaimable` | the shared HTTPS port after the owner's Caddy stops: TIME_WAIT expires on its own, or another process listens and later stops. The archive claims the port through `https_recovery::port_absent`: with `ReuseBind` (HACK-2550) it binds with `SO_REUSEADDR` (never `SO_REUSEPORT`), so TIME_WAIT does not block it, and it binds the wildcard, the loopback and every interface address from `getifaddrs` exactly, so another listener on any of them refuses it; the addresses are listed again after binding and must match. Otherwise it falls back to the strict claim, which waits for TIME_WAIT to end |
 | `RestartCheck`, `RestartStop`, `RestartRefused` | another project's `up` needs a share the running pool lacks (HACK-2535). `share_update::add_project_share_stopping_idle_pool` stops the pool through `lifecycle::stop_idle_pool`, which checks `pool_users::require_idle` under the provider lease and again right before `guest_stop`, and releases the host side (managed hostname authority, publishers) only after that second check; the lease is held from the first check to the stop, and graph starts take it before they write a live receipt. The model is deliberately more permissive: it lets a start turn live between the checks, so `idle-restart-one-check` shows what the second check guards on its own. The share is then added to the stopped pool and that `up` boots it (`RuntimeUp`) |
-| `ReclaimSchedule`, `ReclaimDispatch`, `ReclaimEffectFinish`, `ReclaimAck`, `ReclaimCancel`, `ReclaimClearEnded` | delayed post-down memory return (PR #1378). `OwnedGuest::drop` schedules `memory-return.json` (`phase = "scheduled"`, `lifecycle/memory_return.rs::schedule_if_idle`) under the provider lease when a cleanup connection leaves the pool idle and launches `--internal-memory-return-worker`; read-only/cleanup connections (`enforce_budget == false`, including `hack down`'s final `graph inspect`) preserve the scheduled timer. After the 15 s debounce (extended on re-trigger), `execute_reclaim_if_idle` acquires the host provider lease non-blockingly, re-verifies owner/boot identity and live idleness (`pool_users::require_idle` + `image_build::require_no_active_build`), persists a durable boot-bound `phase = "dispatched"` fence BEFORE sending the guest RPC, and clears that fence ONLY after receiving the affirmative `memory-return-reclaimed-v1` reply (after `sync` + writable kernel knob) or after the VM boot ends (`finish_stopped`, `down_observed` on a stopped pool, or fresh boot). Work-admitting connections (`OwnedGuest::connect`, `running_start::resume_leased_inner`, `start_pool` reattach) call `require_settled_for_admission`, which cancels `scheduled` timers and fails closed (`memory_return_uncertain`) if a same-boot `dispatched` fence remains unsettled |
+| `ReclaimSchedule`, `ReclaimDispatch`, `ReclaimEffectFinish`, `ReclaimAck`, `ReclaimCancel`, `ReclaimClearEnded` | delayed post-down memory return (PR #1378). `OwnedGuest::drop` schedules `memory-return.json` (`phase = "scheduled"`, `lifecycle/memory_return.rs::schedule_if_idle`) under the provider lease when a cleanup connection leaves the pool idle and launches `--internal-memory-return-worker` in a session of its own, so a lost-frontend recovery's census of the scheduling owner's session does not wait on it (HACK-3452); read-only/cleanup connections (`enforce_budget == false`, including `hack down`'s final `graph inspect`) preserve the scheduled timer. After the 15 s debounce (extended on re-trigger), `execute_reclaim_if_idle` acquires the host provider lease non-blockingly, re-verifies owner/boot identity and live idleness (`pool_users::require_idle` + `image_build::require_no_active_build`), persists a durable boot-bound `phase = "dispatched"` fence BEFORE sending the guest RPC, and clears that fence ONLY after receiving the affirmative `memory-return-reclaimed-v1` reply (after `sync` + writable kernel knob) or after the VM boot ends (`finish_stopped`, `down_observed` on a stopped pool, or fresh boot). Work-admitting connections (`OwnedGuest::connect`, `running_start::resume_leased_inner`, `start_pool` reattach) call `require_settled_for_admission`, which cancels `scheduled` timers and fails closed (`memory_return_uncertain`) if a same-boot `dispatched` fence remains unsettled |
 | `FinishCompleted` | the same archive after the recovery's boot ended (HACK-2550, z338, z282): `HttpsArchiveGuard` admits the completed intent from any boot, and `host_relay::inspect_cleanup_completed` with `bridges::cleanup::read_completed_recovery` admit its bridge selection by the run's own evidence; everything else is observed in the current boot |
 | `Finalize` | the frontend finalization's `recoverNativeHttpsLease`: release through a live owner of this boot, or `runtime archive-previous-boot-shared-https` (`provider/shared_https_recovery.rs`), whose quiescence proof is `prove_quiescence` plus `await_owner_exit` |
 | `RecoverStopped` (finalization) | `deadOwnerOfLiveRun` in `native-project-down.ts`: a retained stop with no owner and an interrupted frontend lifetime |
@@ -2802,4 +2813,44 @@ stopping and violates `NoStopWhilePaused`; four more negative controls
 witness a full sleep/wake cycle, same-boot ambiguous cleanup recovery, and
 cross-boot cleanup from `sleeping`.
 [native-project-sleep/COVERAGE.md](native-project-sleep/COVERAGE.md) has the
+source mapping, controls, regressions, bounds, and omissions.
+
+## Interrupted first pool create
+
+[interrupted-pool-create/COVERAGE.md](interrupted-pool-create/COVERAGE.md) maps
+the pre-create recovery guards, missing provider binaries, incomplete machine
+directories and the row-delete/owner-save crash window to portable regressions.
+The finite model explores 8,164 states with six safety controls and two positive-path reachability probes.
+
+## Bounded cold-phase and opt-in post-start guest memory return
+
+`native-memory-reclaim/MemoryReclaim.tla` bounds the lease-fenced guest memory
+return protocol in `packages/runtime-core/src/provider/lifecycle/memory_return.rs`,
+`pool_users.rs`, `lifecycle.rs`, `image_load.rs`, `image_ensure.rs`,
+`image_build.rs`, and `agent_v2.rs`. Default-ON cold-phase release runs only
+after a cold image upload or non-reused, uncanceled build releases its fence
+while the pool is strictly idle (zero live runs, zero open exec sessions, zero
+active builds) and persists a durable boot-bound `dispatched` fence before
+no-`sync` `drop_caches=1` + `compact=1` (8 s budget). The opt-in post-start
+experiment (`HACK_NATIVE_POST_START_RECLAIM=1`, default OFF) schedules one
+delayed clean page-cache release (`sync_first=false`, `drop_caches=1`,
+`compact=1`) on a `0 -> 1` live-run transition and re-checks `sole_ready_run`,
+no active builds, and zero guest memory PSI before dispatch. Same-boot work
+admission refuses with `memory_return_uncertain` while `dispatched` remains
+unsettled; ending the VM boot clears the fence.
+
+![Bounded cold-phase and opt-in post-start memory return state chart](../../../docs/diagrams/native-memory-reclaim.png)
+[SVG](../../../docs/diagrams/native-memory-reclaim.svg) ·
+[Source](../../../docs/diagrams/native-memory-reclaim.mmd)
+
+The positive configuration explores 1,132 states and checks `TypeOK`,
+`NoCrossProjectReclaim`, `ColdPhaseRequiresIdle`,
+`PostStartRespectsHeadroomAndState`, `DispatchedFenceBlocksSameBoot`, and
+`PostStartAtMostOnce`. Five negative controls (`negative`,
+`poststart-cross-project`, `poststart-over-pressure`, `no-dispatch-fence`,
+`poststart-repeats`) each break one guard, and three reachability controls
+(`reach-cold-reclaim`, `reach-poststart-reclaim`, `reach-uncertain-recovery`)
+witness clean cold-phase reclaim, clean opt-in post-start reclaim, and uncertain
+fence recovery across pool restart.
+[native-memory-reclaim/COVERAGE.md](native-memory-reclaim/COVERAGE.md) has the
 source mapping, controls, regressions, bounds, and omissions.

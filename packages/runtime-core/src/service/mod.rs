@@ -5,7 +5,7 @@
 //! and read-only/pure runtime, graph, and project queries (`runtime.status`,
 //! `runtime.admit_images`, `runtime.setup_inspect`, `runtime.check_project_share`,
 //! `runtime.managed_hostname_authority`, `graph.status`, `graph.observe`,
-//! `graph.owner_status`, `graph.inspect`, `graph.foreground_owner`,
+//! `graph.owner_status`, `graph.inspect`, `graph.foreground_owner`, `graph.logs`,
 //! `project.plan`, `project.source_size`).
 //!
 //! Ownership: the process holding both exclusive `flock`s, on the private
@@ -47,6 +47,7 @@ mod client;
 pub mod frame;
 
 use crate::CandidateError;
+use base64::Engine as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -59,6 +60,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 
 pub use client::call;
 pub use frame::CONTROL_FRAME_LIMIT;
@@ -97,6 +99,7 @@ const OPS: &[&str] = &[
     "runtime.admit_images",
     "image.ensure_warm",
     "graph.status",
+    "graph.status_with_owner",
     "graph.observe",
     "graph.owner_status",
     "runtime.setup_inspect",
@@ -106,8 +109,11 @@ const OPS: &[&str] = &[
     "graph.foreground_owner",
     "graph.retained_preflight",
     "graph.restore_selection",
+    "graph.refresh_dependencies",
     "graph.run_selection",
+    "graph.logs",
     "graph.exec",
+    "graph.exec_private",
     "graph.source_compatibility",
     "graph.sleep",
     "graph.wake",
@@ -128,6 +134,7 @@ const OPS: &[&str] = &[
     "runtime.admit_images",
     "image.ensure_warm",
     "graph.status",
+    "graph.status_with_owner",
     "graph.observe",
     "graph.owner_status",
     "runtime.setup_inspect",
@@ -137,8 +144,11 @@ const OPS: &[&str] = &[
     "graph.foreground_owner",
     "graph.retained_preflight",
     "graph.restore_selection",
+    "graph.refresh_dependencies",
     "graph.run_selection",
+    "graph.logs",
     "graph.exec",
+    "graph.exec_private",
     "graph.source_compatibility",
     "graph.sleep",
     "graph.wake",
@@ -1264,6 +1274,21 @@ struct Request {
     has_intent: bool,
     #[serde(default, rename = "private", deserialize_with = "present")]
     has_private: bool,
+    #[serde(default, deserialize_with = "timings_request")]
+    timings: Option<ServiceTimingsRequest>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceTimingsRequest {
+    trace: String,
+    parent: String,
+}
+
+fn timings_request<'de, D: Deserializer<'de>>(
+    value: D,
+) -> Result<Option<ServiceTimingsRequest>, D::Error> {
+    ServiceTimingsRequest::deserialize(value).map(Some)
 }
 
 /// A string when present; `null` and other types are refused.
@@ -1359,7 +1384,7 @@ fn session(shared: &Shared, mut stream: UnixStream) {
     let mut greeted = false;
     loop {
         let body = match frame::read(&mut stream, SESSION_IDLE, CONTROL_FRAME_LIMIT) {
-            Ok(body) => body,
+            Ok(body) => Zeroizing::new(body),
             Err(frame::FrameError::TooLarge(_)) => {
                 if let Some(_reply) = reserve_reply(shared) {
                     let _ = reply(
@@ -1402,11 +1427,33 @@ fn session(shared: &Shared, mut stream: UnixStream) {
             state.last_activity = Instant::now();
         }
         let busy = Busy(shared);
-        // TIMINGS HOOK (hack.timings/1, HACK-2458): one span per request, step
-        // `service.request`, parented on the trace and span ids the client sends.
-        // Emits nothing until the HACK-2458 record types land; no local type.
-        let result = answer(shared, &mut greeted, &request, &body, &stream);
-        let written = reply_with_limit(&mut stream, &id, result, response_frame_limit(&request.op));
+        let capture = request.timings.as_ref().and_then(|ctx| {
+            crate::timings::capture_collector(
+                &ctx.trace,
+                &ctx.parent,
+                crate::timings::Role::Runtime,
+            )
+        });
+        let result = match &capture {
+            Some((collector, _)) => crate::timings::observe(
+                Some(collector),
+                crate::timings::Step::ServiceRequest,
+                None,
+                |_| answer(shared, &mut greeted, &request, &body, &stream),
+            ),
+            None => answer(shared, &mut greeted, &request, &body, &stream),
+        };
+        let timing_lines = capture
+            .as_ref()
+            .map(|(_, sink)| sink.take_lines())
+            .filter(|lines| !lines.is_empty());
+        let written = reply_with_timings(
+            &mut stream,
+            &id,
+            result,
+            timing_lines.as_deref(),
+            response_frame_limit(&request.op),
+        );
         drop(busy);
         if written.is_err() {
             return;
@@ -1430,13 +1477,13 @@ fn answer(
     {
         return Err(("E_BAD_FRAME", "Request id or session out of bounds."));
     }
-    if request.has_private {
+    let (name, version) = request.op.split_once('@').unwrap_or((&request.op, "1"));
+    if request.has_private && name != "graph.exec_private" {
         return Err((
             "E_PRIVATE_REFUSED",
             "This operation takes no private input.",
         ));
     }
-    let (name, version) = request.op.split_once('@').unwrap_or((&request.op, "1"));
     if !OPS.contains(&name) {
         return Err(("E_UNKNOWN_OP", "Unknown operation."));
     }
@@ -1461,6 +1508,7 @@ fn answer(
                 "schema": "hack.runtime.service.hello.v1",
                 "frame": FRAME_VERSION,
                 "service": identity,
+                "timings": true,
                 "ops": OPS.iter().map(|op| json!({"name": op, "versions": [1]})).collect::<Vec<_>>(),
                 "limits": {"sessions": MAX_SESSIONS, "control_frame_bytes": CONTROL_FRAME_LIMIT},
             }))
@@ -1487,6 +1535,21 @@ fn answer(
             #[cfg(target_os = "macos")]
             {
                 encode_result(crate::provider::graph::status::inspect(candidate, run_id))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "graph.status_with_owner" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::status::inspect_with_owner(
+                    candidate, run_id,
+                ))
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -1547,8 +1610,21 @@ fn answer(
         }
         "graph.retained_preflight" => graph_retained_preflight_rpc(shared, &request.args),
         "graph.restore_selection" => graph_restore_selection_rpc(shared, &request.args),
+        "graph.refresh_dependencies" => {
+            graph_refresh_dependencies_rpc(shared, &request.args, stream)
+        }
         "graph.run_selection" => graph_run_selection_rpc(shared, &request.args),
+        "graph.logs" => graph_logs_rpc(shared, raw_body, &request.args),
         "graph.exec" => graph_exec_rpc(shared, raw_body, &request.args, stream),
+        "graph.exec_private" => {
+            if !request.has_private {
+                return Err((
+                    "E_BAD_REQUEST",
+                    "graph.exec_private requires private environment input.",
+                ));
+            }
+            graph_exec_private_rpc(shared, raw_body, &request.args, stream)
+        }
         "graph.source_compatibility" => graph_source_compatibility_rpc(shared, &request.args),
         "graph.sleep" => {
             let run_id = parse_run_id(&request.args)?;
@@ -2372,6 +2448,36 @@ fn graph_retained_preflight_rpc(shared: &Shared, args: &Value) -> Result<Value, 
     }
 }
 
+fn graph_refresh_dependencies_rpc(
+    shared: &Shared,
+    args: &Value,
+    stream: &UnixStream,
+) -> Result<Value, Refusal> {
+    let parsed: GraphLeaseReadArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.refresh_dependencies requires run_id with optional report_lease_wait flag.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    let candidate = require_candidate(shared)?;
+    #[cfg(target_os = "macos")]
+    {
+        encode_lease_read(parsed.report_lease_wait, || {
+            crate::provider::graph::foreground::refresh_dependencies_request_checked(
+                candidate,
+                run_id,
+                Some(stream),
+            )
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (candidate, run_id, parsed.report_lease_wait, stream);
+        Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+    }
+}
+
 fn graph_restore_selection_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
     let parsed: GraphLeaseReadArgs = serde_json::from_value(args.clone()).map_err(|_| {
         (
@@ -2487,7 +2593,7 @@ fn graph_source_compatibility_rpc(shared: &Shared, args: &Value) -> Result<Value
 
 pub(super) fn response_frame_limit(op: &str) -> usize {
     let name = op.split_once('@').map_or(op, |(name, _)| name);
-    if name == "graph.exec" {
+    if matches!(name, "graph.exec" | "graph.exec_private") {
         frame::EXEC_RESPONSE_FRAME_LIMIT
     } else {
         CONTROL_FRAME_LIMIT
@@ -2582,6 +2688,41 @@ struct TypedArgsEnvelope<T> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GraphLogsArgs {
+    run_id: String,
+    service: String,
+    tail: u16,
+}
+
+/// Finite tails keep the same bounded, ownership-checked read as the command
+/// line. The caller receives both streams and ordered lines within the control
+/// frame. No output or selection is retained on the session.
+fn graph_logs_rpc(shared: &Shared, raw_body: &[u8], args: &Value) -> Result<Value, Refusal> {
+    const BAD_ARGS: Refusal = (
+        "E_BAD_REQUEST",
+        "graph.logs requires run_id, service and tail (1 to 1000).",
+    );
+    if !args.is_object() {
+        return Err(BAD_ARGS);
+    }
+    // Decode the original bytes so duplicate selectors cannot collapse to one.
+    let parsed = serde_json::from_slice::<TypedArgsEnvelope<GraphLogsArgs>>(raw_body)
+        .map_err(|_| BAD_ARGS)?
+        .args;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    if !is_valid_service_name(&parsed.service) || !(1..=1000).contains(&parsed.tail) {
+        return Err(BAD_ARGS);
+    }
+    encode_result(crate::provider::graph::current_service_logs(
+        require_candidate(shared)?,
+        run_id,
+        &parsed.service,
+        parsed.tail,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GraphExecArgs {
     run_id: String,
     service: String,
@@ -2597,29 +2738,25 @@ struct GraphExecArgs {
     report_lease_wait: bool,
 }
 
-fn graph_exec_rpc(
-    shared: &Shared,
-    raw_body: &[u8],
-    args: &Value,
-    stream: &UnixStream,
-) -> Result<Value, Refusal> {
-    if !args.is_object() {
-        return Err((
-            "E_BAD_REQUEST",
-            "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
-        ));
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphExecPrivateInput {
+    environment_stdin_base64: String,
+}
+
+impl Drop for GraphExecPrivateInput {
+    fn drop(&mut self) {
+        self.environment_stdin_base64.zeroize();
     }
-    // Deserialize `args` directly from the original wire bytes so duplicate keys
-    // inside the args object (such as repeated pins or argv) are rejected before
-    // any serde_json::Value map normalization could collapse them.
-    let parsed: GraphExecArgs = serde_json::from_slice::<TypedArgsEnvelope<GraphExecArgs>>(raw_body)
-        .map(|envelope| envelope.args)
-        .map_err(|_| {
-            (
-                "E_BAD_REQUEST",
-                "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
-            )
-        })?;
+}
+
+#[derive(Deserialize)]
+struct GraphExecPrivateEnvelope {
+    args: GraphExecArgs,
+    private: GraphExecPrivateInput,
+}
+
+fn validate_graph_exec_args(parsed: &GraphExecArgs) -> Result<(&str, u64), Refusal> {
     let run_id = validate_run_id_str(&parsed.run_id)?;
     if !is_valid_service_name(&parsed.service) {
         return Err(("E_BAD_REQUEST", "graph.exec requires a valid service name."));
@@ -2662,6 +2799,33 @@ fn graph_exec_rpc(
             "graph.exec workdir must be an absolute path within bounds.",
         ));
     }
+    Ok((run_id, seconds))
+}
+
+fn graph_exec_rpc(
+    shared: &Shared,
+    raw_body: &[u8],
+    args: &Value,
+    stream: &UnixStream,
+) -> Result<Value, Refusal> {
+    if !args.is_object() {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
+        ));
+    }
+    // Deserialize `args` directly from the original wire bytes so duplicate keys
+    // inside the args object (such as repeated pins or argv) are rejected before
+    // any serde_json::Value map normalization could collapse them.
+    let parsed: GraphExecArgs = serde_json::from_slice::<TypedArgsEnvelope<GraphExecArgs>>(raw_body)
+        .map(|envelope| envelope.args)
+        .map_err(|_| {
+            (
+                "E_BAD_REQUEST",
+                "graph.exec requires run_id, service, expect_plan, expect_container, expect_generation, and argv.",
+            )
+        })?;
+    let (run_id, seconds) = validate_graph_exec_args(&parsed)?;
     let candidate = require_candidate(shared)?;
     let client_live = || {
         if peer_disconnected(stream) {
@@ -2691,6 +2855,83 @@ fn graph_exec_rpc(
     })
 }
 
+fn graph_exec_private_rpc(
+    shared: &Shared,
+    raw_body: &[u8],
+    args: &Value,
+    stream: &UnixStream,
+) -> Result<Value, Refusal> {
+    let received_at = Instant::now();
+    if !args.is_object() {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec_private requires run_id, service, expect_plan, expect_container, expect_generation, argv, and private input.",
+        ));
+    }
+    let envelope: GraphExecPrivateEnvelope = serde_json::from_slice(raw_body).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.exec_private requires valid args and private.environment_stdin_base64.",
+        )
+    })?;
+    let (run_id, seconds) = validate_graph_exec_args(&envelope.args)?;
+    let mut decoded = Zeroizing::new(Vec::with_capacity(
+        (envelope.private.environment_stdin_base64.len() / 4)
+            .saturating_mul(3)
+            .saturating_add(3),
+    ));
+    if base64::engine::general_purpose::STANDARD
+        .decode_vec(
+            envelope.private.environment_stdin_base64.as_bytes(),
+            &mut decoded,
+        )
+        .is_err()
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.exec_private requires valid base64 private environment input.",
+        ));
+    }
+    let candidate = require_candidate(shared)?;
+    let managed = match crate::provider::managed_environment::receive_service_exec_bytes(
+        &decoded,
+        &envelope.args.expect_plan,
+        run_id,
+        received_at,
+    ) {
+        Ok(managed) => managed,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    drop(decoded);
+    let client_live = || {
+        if peer_disconnected(stream) {
+            Err(CandidateError::new(
+                "service_client_disconnected",
+                "Service client disconnected before graph.exec began.",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    encode_lease_read(envelope.args.report_lease_wait, || {
+        crate::provider::graph::service_exec_pinned_with_environment_checked(
+            candidate,
+            crate::provider::graph::PinnedServiceExecOptions {
+                run: run_id,
+                service: &envelope.args.service,
+                expected_plan: &envelope.args.expect_plan,
+                expected_container: &envelope.args.expect_container,
+                expected_generation: &envelope.args.expect_generation,
+                argv: &envelope.args.argv,
+                workdir: envelope.args.workdir.as_deref(),
+                timeout: Duration::from_secs(seconds),
+            },
+            &managed,
+            &client_live,
+        )
+    })
+}
+
 fn encode_result<T: serde::Serialize>(result: Result<T, CandidateError>) -> Result<Value, Refusal> {
     match result {
         Ok(value) => serde_json::to_value(value)
@@ -2702,23 +2943,46 @@ fn encode_result<T: serde::Serialize>(result: Result<T, CandidateError>) -> Resu
     }
 }
 
-/// TIMINGS HOOK (hack.timings/1, HACK-2458): finished span lines for the request
-/// go back with its reply once the record types land; never on stdout or stderr.
 fn reply(stream: &mut UnixStream, id: &Value, result: Result<Value, Refusal>) -> Result<(), ()> {
-    reply_with_limit(stream, id, result, CONTROL_FRAME_LIMIT)
+    reply_with_timings(stream, id, result, None, CONTROL_FRAME_LIMIT)
 }
 
-fn reply_with_limit(
+fn reply_with_timings(
     stream: &mut UnixStream,
     id: &Value,
     result: Result<Value, Refusal>,
+    timings: Option<&[String]>,
     limit: usize,
 ) -> Result<(), ()> {
     let bytes = match result {
         Ok(result) => {
-            serde_json::to_vec(&json!({"id": id, "ok": true, "result": result})).map_err(|_| ())?
+            if let Some(lines) = timings
+                && let Ok(with_timings) = serde_json::to_vec(
+                    &json!({"id": id, "ok": true, "result": result, "timings": lines}),
+                )
+                && with_timings.len() <= limit
+            {
+                with_timings
+            } else {
+                serde_json::to_vec(&json!({"id": id, "ok": true, "result": result}))
+                    .map_err(|_| ())?
+            }
         }
-        Err(refused) => refusal(id, refused),
+        Err(refused) => {
+            if let Some(lines) = timings
+                && let Ok(with_timings) = serde_json::to_vec(&json!({
+                    "id": id,
+                    "ok": false,
+                    "error": {"code": refused.0, "message": refused.1, "admitted": false},
+                    "timings": lines,
+                }))
+                && with_timings.len() <= limit
+            {
+                with_timings
+            } else {
+                refusal(id, refused)
+            }
+        }
     };
     frame::write(stream, &bytes, limit).map_err(|_| ())
 }

@@ -13,13 +13,17 @@ in the full table for the Compose capabilities that remain unavailable on native
 
 ## Other limits
 
-Projects the pool was started with can run together. If a running pool does
-not share a project root, `hack up` restarts the pool to add it when nothing uses
-the pool (one line says so). When another project is running there, or
-the pool is starting or stopping, `hack up` refuses the start and names up to three
-of those projects: run `hack down` in them first. A pool accepts up to eight project shares.
-Use [`native prepare-share`](setup.md#https-routes-and-source-sharing) to add
+Projects the pool was started with can run together. For Compose-format starts,
+if a running pool does not share a project root, `hack up` restarts the pool to
+add it when nothing uses the pool (one line says so). When another project is
+running there, or the pool is starting or stopping, `hack up` refuses the start
+and names up to three of those projects: run `hack down` in them first. A pool
+accepts up to eight project shares. Use
+[`native prepare-share`](setup.md#https-routes-and-source-sharing) to add
 several granted folders before the next boot without starting each project.
+Native-format starts do not restart or re-share an existing VM: a native-format
+project attaches its source share only when creating a new VM for a workload
+that mounts project source and this Mac grants source sharing.
 
 Each route and published port uses one application bridge socket. A new
 development project pool normally has 16 application sockets and eight host
@@ -49,10 +53,19 @@ in use. Images already loaded in the pool stay loaded.
 
 ## Native startup limits
 
-The direct `hack-vmm stack up` path waits for each service's configured
-`health_http_path` before starting the next service in dependency order. Without a health probe,
-`depends_on` guarantees start order only. These rules apply to the direct stack
-runner; the default project startup path has its own readiness checks.
+The direct `hack-vmm stack up` and `hack-vmm stack restart` paths launch services
+in topological dependency waves: independent siblings in the same wave start together,
+and dependent waves wait until every readiness check in earlier waves passes. Each
+service can declare `health_http_path`, `health_exec_argv` (executed inside the
+container with its configured environment), or `wait_for_exit` (for init/migration
+containers that must exit with code `0`; completed init services are skipped during
+stack-wide `freeze` and `thaw`). In-VM `hack-vmm stack restart` preserves each
+restarted container's writable overlay layer (`CAP_CONTAINER_PERSIST`) while reusing
+the live VM, VirtioFS mounts, and forwarded ports. Without a readiness check,
+`depends_on` guarantees wave start order only. A single aggregate timeout bounds all
+share mounts, container starts, forwards, waves, and readiness checks for the
+operation. These rules apply to the direct stack runner; the default project startup
+path has its own readiness checks.
 
 See the [native startup settings and refusal codes](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md#native-startup-limits)
 for the detached start budget and ceiling, the Compose-backed graph readiness

@@ -73,7 +73,7 @@ hack="$HOME/.hack-next/bin/hack-next"
 if ! "$hack" --version >/dev/null 2>&1; then
   tmp=$(mktemp -d)
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
     --output "$tmp/hack-next-install.sh"
   sh "$tmp/hack-next-install.sh"
   rm -rf "$tmp"
@@ -143,8 +143,8 @@ Turn on Hack's host CA bundle setting once (add the line to
 "$hack" config set --global containers.host_ca_bundle auto
 ```
 
-The setting is not in `5.0.0-next.34`, the version the hook installs. With
-that version use the manual lines on the linked page.
+The setting is supported in `5.0.0-next.38`. Older versions without it can use
+the manual lines on the linked page.
 
 `hack-next up` then mounts the VM's bundle read-only into every service and points
 `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`

@@ -920,11 +920,48 @@ pub(super) fn rebase_fresh(sample: &mut Admission) {
     sample.retained_reserve_refusal = None;
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ADMITTED_DEVELOPMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only thread-local synthetic admitted sample for driving `start_pool` in unit tests
+/// across Linux and resource-constrained CI hosts without weakening production admission.
+#[cfg(test)]
+pub(super) fn set_test_admitted_development(enabled: bool) {
+    TEST_ADMITTED_DEVELOPMENT.with(|flag| flag.set(enabled));
+}
+
 fn probe_with_disk_budget(
     path: &Path,
     profile: Profile,
     owned: OwnedPool,
 ) -> Result<Admission, CandidateError> {
+    #[cfg(test)]
+    if profile == Profile::Development && TEST_ADMITTED_DEVELOPMENT.with(std::cell::Cell::get) {
+        let min_mem = profile.minimum_free_memory_bytes();
+        let (min_disk, disk_basis) = disk_budget(profile, owned);
+        return Ok(Admission {
+            profile,
+            host_supported: true,
+            free_memory_bytes: Some(min_mem.saturating_mul(2)),
+            minimum_free_memory_bytes: min_mem,
+            free_plus_file_cache_estimate_bytes: Some(min_mem.saturating_mul(2)),
+            memory_budget_basis: "free-plus-file-cache-estimate",
+            memory_pressure_normal: true,
+            memory_pressure: MemoryPressure::from_level(Some(1)),
+            disk_free_bytes: Some(min_disk.saturating_mul(2)),
+            minimum_disk_free_bytes: min_disk,
+            disk_budget_basis: disk_basis,
+            one_minute_load: Some(0.5),
+            load_ceiling: None,
+            thermal_normal: true,
+            swapouts: Some(0),
+            admitted: true,
+            reasons: Vec::new(),
+            retained_reserve_refusal: None,
+        });
+    }
     let supported = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     let mut result = Admission {
         profile,

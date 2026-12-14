@@ -213,6 +213,33 @@ test("HACK-3012: any other owner failure keeps the runtime's fixed sentence, and
   ).toBeUndefined();
 });
 
+test("HACK-3547: a verified deadline explains a silent stop without replacing a specific cause", () => {
+  for (const nativeCode of [undefined, "native_graph_canceled"]) {
+    const cause = nativeAuthoredStartCause({
+      failure: { nativeCode, startupTimedOut: true },
+    });
+    expect(cause?.code).toBe("native_startup_timeout");
+    expect(cause?.reason).toContain("native.startTimeoutSeconds");
+    expect(cause?.reason).toContain("HACK_COMPOSE_STARTUP_TIMEOUT_MS");
+    expect(nativeAuthoredStartCauseOf(cause)).toEqual(cause);
+    expect(
+      nativeAuthoredStartCause({ failure: { nativeCode } })
+    ).toBeUndefined();
+  }
+  expect(
+    nativeAuthoredStartCause({
+      failure: {
+        nativeCode: "native_graph_foreground",
+        nativeMessage: "The runtime stopped.",
+        startupTimedOut: true,
+      },
+    })
+  ).toEqual({
+    code: "native_graph_foreground",
+    reason: "Runtime: The runtime stopped.",
+  });
+});
+
 test("HACK-3012: only the closed cause shape is kept", () => {
   const cause = {
     code: "graph_image_not_loaded",

@@ -1,5 +1,6 @@
 import { mkdir, realpath, rm } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { curateChannelGuide } from "./curate-channel-guide";
 import { curateCliReference } from "./curate-cli";
 import { embedDiagrams } from "./diagrams";
 import { pinInstallerExamples } from "./installer-pin";
@@ -8,6 +9,7 @@ import {
   renderLlmsIndex,
   renderMarkdownDocument,
   rewriteMarkdownLinks,
+  sourceFooter,
   stripLeadingMarkdownH1,
 } from "./llms";
 import versions from "./versions.json";
@@ -269,7 +271,8 @@ interface EditorialSource {
 /** An explicit editorial source labels one page, never the runtime corpus. */
 export function resolveEditorialSource(
   page: EditorialSource,
-  defaults: { readonly revision: string; readonly label: string }
+  defaults: { readonly revision: string; readonly label: string },
+  defaultFile = "README.md"
 ): { revision: string; label: string; file: string; explicit: boolean } {
   const { sourceRevision, sourceLabel, sourceFile } = page;
   if (
@@ -277,7 +280,12 @@ export function resolveEditorialSource(
     sourceLabel === undefined &&
     sourceFile === undefined
   ) {
-    return { ...defaults, file: "README.md", explicit: false };
+    return {
+      revision: defaults.revision,
+      label: defaults.label,
+      file: defaultFile,
+      explicit: false,
+    };
   }
   if (
     typeof sourceRevision !== "string" ||
@@ -394,6 +402,21 @@ function stageFolderNavigation(
   }
 }
 
+function channelGuideSource(
+  version: "v4" | "v5",
+  entry: { editorial: boolean; slug: string },
+  raw: string
+): string {
+  if (
+    version !== "v5" ||
+    entry.editorial ||
+    versions[version].label !== "v5 (next.38)"
+  ) {
+    return raw;
+  }
+  return curateChannelGuide(entry.slug, raw);
+}
+
 async function stageVersion(
   version: "v4" | "v5",
   staged: Map<string, string>,
@@ -440,23 +463,32 @@ async function stageVersion(
         explicit: false,
       },
     })),
-    ...manifest.editorial.map((page) => ({
-      file: `docs/site/${page.slug}.md`,
-      slug: page.slug,
-      title: page.title,
-      snapshot: `docs/versions/${version}/${page.slug}.md`,
-      sha256: "",
-      editorial: true,
-      source: resolveEditorialSource(page, manifest),
-    })),
+    ...manifest.editorial.map((page) => {
+      const snapshot = `docs/versions/${version}/${page.slug}.md`;
+      return {
+        // Relative links follow site slugs, independently of the release source.
+        file: `docs/site/${page.slug}.md`,
+        slug: page.slug,
+        title: page.title,
+        snapshot,
+        sha256: "",
+        editorial: true,
+        source: resolveEditorialSource(
+          page,
+          manifest,
+          version === "v5" ? snapshot : undefined
+        ),
+      };
+    }),
   ];
   for (const entry of pages) {
     const raw = await readSnapshot(
       entry.snapshot,
       entry.editorial ? undefined : entry.sha256
     );
+    const prose = channelGuideSource(version, entry, raw);
     let text = publishedTerminology(
-      await rewriteLinks(raw, resolvePublicSource(entry.file))
+      await rewriteLinks(prose, resolvePublicSource(entry.file))
     );
     if (entry.slug === "reference/cli") {
       text = publishedCliText(text, version);
@@ -465,9 +497,10 @@ async function stageVersion(
     const additions = recipeLinksForPage(version, entry.slug);
     text += additions.markdown;
     const url = `https://hack.foo/docs/${version}${entry.slug === "index" ? "" : `/${entry.slug}`}`;
+    const channelNote = prose === raw ? "" : "; channel guidance updated";
     const provenance = entry.editorial
       ? `Editorial source: ${entry.snapshot}; based on ${entry.source.revision}${editorialProvenanceLabel(entry.source)}`
-      : `Original: ${entry.file}; revision: ${manifest.revision}; SHA-256: ${entry.sha256}${additions.provenance}`;
+      : `Original: ${entry.file}; revision: ${manifest.revision}; SHA-256: ${entry.sha256}${channelNote}${additions.provenance}`;
     const page = await embedDiagrams(
       stripLeadingMarkdownH1(text),
       diagrams,
@@ -475,7 +508,7 @@ async function stageVersion(
     );
     staged.set(
       `${version}/${entry.slug}.md`,
-      `---\ntitle: ${JSON.stringify(entry.title)}\n---\n\n${page}\n\n---\n\nSource: [${entry.source.label} · ${entry.source.explicit ? entry.source.file : entry.file}](https://github.com/hack-dance/hack/blob/${entry.source.revision}/${entry.source.file}).\n`
+      `---\ntitle: ${JSON.stringify(entry.title)}\n---\n\n${page}\n\n---\n\n${sourceFooter(entry)}\n`
     );
     markdownExports.set(
       `${version}${entry.slug === "index" ? "" : `/${entry.slug}`}.md`,

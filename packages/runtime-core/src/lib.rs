@@ -207,7 +207,7 @@ impl Candidate {
             mode: "read-only-preview",
             candidate_version: CANDIDATE_VERSION,
             provider_intent: match (self.host_os, self.host_arch) {
-                ("macos", "aarch64") => "smolvm-libkrun",
+                ("macos", "aarch64") => "hack-vmm-libkrun",
                 ("linux", "aarch64" | "x86_64") => "native-linux-docker",
                 _ => "unsupported-host",
             },

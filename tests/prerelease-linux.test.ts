@@ -57,6 +57,7 @@ import {
 import { packageNativeStorageTool } from "../scripts/package-native-storage-tool.ts";
 import {
   createPrereleasePlan,
+  PAYLOAD_MODES,
   PRERELEASE_LINUX_PLATFORMS,
   PRERELEASE_PAYLOAD,
   packageLinuxPrerelease,
@@ -66,6 +67,7 @@ import {
   releaseAssets,
   renderChecksums,
   requireLinuxManagerElf,
+  VMM_PAYLOAD,
   verifyReleaseAssets as verifyReleaseAssetsActual,
   writeRehearsalInstaller,
 } from "../scripts/prerelease-plan.ts";
@@ -291,9 +293,17 @@ async function nativeBundle(root: string) {
     directory: bundle,
     sourceRevision: revision,
   });
+  for (const name of VMM_PAYLOAD) {
+    const mode = PAYLOAD_MODES[name] ?? 0o600;
+    writeFileSync(join(bundle, name), `fixture ${name}\n`, { mode });
+    chmodSync(join(bundle, name), mode);
+  }
   writeFileSync(
     join(bundle, "SHA256SUMS"),
-    await renderChecksums({ root: bundle, names: PRERELEASE_PAYLOAD })
+    await renderChecksums({
+      root: bundle,
+      names: [...PRERELEASE_PAYLOAD, ...VMM_PAYLOAD],
+    })
   );
   return bundle;
 }
@@ -427,6 +437,63 @@ fixtureTest(
         platform,
       })
     ).toThrow("Foreign, duplicate or traversing archive entry.");
+  }
+);
+
+fixtureTest(
+  "a Linux channel recovers a published Compose bundle without replacing it or inventing homes",
+  async () => {
+    const root = scratch();
+    const platform = "linux-x86_64";
+    const bundle = await composeBundle(root, platform);
+    const input = tar(join(root, "bundle.tar.gz"), bundle, [
+      ...COMPOSE_PAYLOAD,
+      "SHA256SUMS",
+    ]);
+    const source = join(root, "source-manager");
+    writeFileSync(source, "linux manager");
+    const open = (interrupt = false) =>
+      new Channel(
+        join(root, "channel"),
+        source,
+        {
+          checkpoint: (point) => {
+            if (interrupt && point === "version-published") {
+              throw new Error("interrupted before selection");
+            }
+          },
+        },
+        platform,
+        { command: "install", version: VERSION }
+      );
+    const writer = open(true);
+    writer.initialize();
+    const release = writer.lock();
+    try {
+      await expect(
+        writer.install(VERSION, input.archive, input.checksum)
+      ).rejects.toThrow("interrupted before selection");
+    } finally {
+      release();
+    }
+    const version = join(writer.root, "versions", VERSION);
+    const inode = statSync(version).ino;
+    const retry = open();
+    const releaseRetry = retry.lock();
+    try {
+      expect(retry.state.selected).toBeNull();
+      await retry.install(VERSION, input.archive, input.checksum);
+      retry.validate();
+      expect(retry.state.selected).toBe(VERSION);
+      expect(retry.state.previous).toBeNull();
+      expect(statSync(version).ino).toBe(inode);
+      expect(readdirSync(version).sort()).toEqual([".receipt.json", "bundle"]);
+      const receipt = join(version, ".receipt.json");
+      expect(retry.state.installed[VERSION]).toBe(digest(receipt));
+      expect(JSON.parse(readFileSync(receipt, "utf8")).homes).toEqual({});
+    } finally {
+      releaseRetry();
+    }
   }
 );
 
@@ -1483,6 +1550,34 @@ test("Linux pins are separate, so the macOS pins stay the reviewed pairs", () =>
           "423e42ba71f8938a45966236e2b6234be02cb7430728080708751af3a022dde4",
       },
     },
+    "5.0.0-next.37": {
+      "linux-x86_64": {
+        manager:
+          "8f8a6d8403fc502dc8582a176ae1975709fd2bcc2af7055ec1d2a3c1c1f3d8d8",
+        archive:
+          "fea931ab4b89fc1f7a73268c285452f3293bfe945f30e09ceb2185827ac463fe",
+      },
+      "linux-arm64": {
+        manager:
+          "314aa3ba57505f37f0d836246000b2ba8706ef85e1486ced1ed211483b83e67c",
+        archive:
+          "500e72202401460627f0cc4c59837ffeb56c729175243e7c5c63a2649f96c208",
+      },
+    },
+    "5.0.0-next.38": {
+      "linux-x86_64": {
+        manager:
+          "c7ee706ece6768f50279ce5737fb75309ad1906a0364fd3071bee6ed0a63827e",
+        archive:
+          "5df3743f413bd0ef6df33ae5adb4fac7915c06b4bbe8c298294bb646580b248c",
+      },
+      "linux-arm64": {
+        manager:
+          "fa4add6117cde2369f7d9ec2801c310bc7ceecdca1524c6293578dd00900e4b7",
+        archive:
+          "95b80ff01e1d7c050a22f22b523b5050d856f4a82040d2821d6d19c7d3375061",
+      },
+    },
   });
   for (const [version, pins] of Object.entries(PUBLISHED_RELEASES)) {
     expect(Object.keys(pins).sort()).toEqual(["archive", "manager"]);
@@ -1788,6 +1883,7 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
     "build",
     "desktop",
     "publish",
+    "site-pin",
     "publish-images",
     "publish-devcontainer-feature",
   ]);

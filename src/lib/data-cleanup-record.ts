@@ -143,12 +143,19 @@ export async function writeDataCleanupRecord(opts: {
   const temp = `${path}.${randomUUID()}.tmp`;
   const handle = await open(temp, "wx", 0o600);
   try {
-    await handle.writeFile(`${JSON.stringify(opts.record, null, 2)}\n`);
-    await handle.sync();
-  } finally {
-    await handle.close();
+    try {
+      await handle.writeFile(`${JSON.stringify(opts.record, null, 2)}\n`);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temp, path);
+  } catch (error: unknown) {
+    // Only the file this invocation created. Preserve the previous record
+    // and the original write error even if cleanup itself fails.
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
   }
-  await rename(temp, path);
   await syncDirectory(dir);
 }
 

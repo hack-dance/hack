@@ -31,29 +31,18 @@ install page and live installer examples, review the explicit page allowlist and
 editorial compatibility, and run the docs gates before one re-pin PR against
 `next`. Never move a published tag or edit immutable snapshot bytes.
 
-## Proposed workflow integration
+## After publication
 
-The workflow integration is a proposal; this PR changes no workflow file.
-The PR body gives the workflow owner the exact integration plan.
+The prerelease workflow runs the read-only `site-pin` job on Linux after a
+successful publish. It checks out the current `next` branch, which serves
+[the production site](README.md#deploy), with its tag history. It also passes
+the just-published tag to the checker. A release list that still omits that
+tag cannot confirm freshness.
 
-GitHub runs scheduled workflows from the repository's default branch, `main`.
-The workflow file must land on `main`; a file merged only to `next` will not run
-on a schedule. Its checkout must select `ref: next` with `fetch-depth: 0` and
-release tags. The checker script lives on `next` and runs from that checkout.
+If the job fails, read the check annotation and workflow summary. The release
+is already published. Do not rerun publication. Check the release list and
+tag, follow the pin update steps above if needed, and run the read-only check
+against the merged branch. Image and Dev Container jobs run independently.
 
-Vercel production builds the site from `next` during the v5 prerelease, as
-documented in [the deployment settings](README.md#deploy). The job therefore
-checks the manifest on the branch that serves the site. When production moves
-to `main` after 5.0.0, update the checkout and stable-channel policy together.
-
-Run this inexpensive Linux check every six hours and through manual dispatch.
-It needs repository read access only. Keep it separate from pull-request/runtime
-CI and macOS jobs. A failure signals documentation lag; it does not undo a
-release or deploy the site.
-
-The schedule works independently of release-event delivery, including releases
-created by `GITHUB_TOKEN`. A later successful check clears the signal after a
-reviewed re-pin PR merges. Keep the existing snapshot hashes, installer guards,
-curated navigation and human review. The workflow owner can add an immediate
-post-publish check later; automatic re-pin PR creation can also be added without
-bypassing those gates.
+When production moves to `main` after 5.0.0, update the checked branch and
+the stable-channel policy together.

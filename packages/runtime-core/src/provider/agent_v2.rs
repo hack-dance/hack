@@ -6,7 +6,8 @@
 //! never auto-starting a VM on connect failure.
 
 use super::agent::{
-    GUEST_EXEC_TIMED_OUT, GUEST_IDENTITY_REFUSED, GUEST_PATH, SettledExec, connect_until,
+    ExecFailure, GUEST_EXEC_TIMED_OUT, GUEST_IDENTITY_REFUSED, GUEST_PATH, ReclaimMode,
+    SettledExec, connect_until,
 };
 use crate::CandidateError;
 use hack_vm_protocol::client::{GuestClient, MemoryStats, Session};
@@ -28,8 +29,8 @@ const MAX_ARGV_ELEMENT_BYTES: usize = 4096;
 /// `hack-vm-protocol` caps `Request::Start.argv` at `List<Text<4096>, 128>`.
 /// Reserve 4 slots for the launcher argv (`/bin/sh -c <SCRIPT_LAUNCHER> hack-local`).
 const MAX_DIRECT_ARGS: usize = 128 - 4;
-const POLL_INITIAL: Duration = Duration::from_millis(2);
-const POLL_MAX: Duration = Duration::from_millis(25);
+const POLL_INITIAL: Duration = Duration::from_millis(1);
+const POLL_MAX: Duration = Duration::from_millis(10);
 const ADMIT_LOCK_FILE: &str = ".agent-v2-admit.lock";
 const INITIAL_HANDLE_ID: u128 = 0x100;
 const FULL_RETRY_INITIAL: Duration = Duration::from_millis(10);
@@ -204,12 +205,20 @@ fn bump_handle_fallback(boot: &str, incarnation: &str) -> Result<Handle, Candida
     })
 }
 
-/// Build the `SCRIPT_LAUNCHER` `argv` and framed `stdin` payload (`<script_len>\n<script><input>`)
-/// and validate that the complete encoded `Request::Start` frame fits within `session.max_frame`.
+/// Build the `Request::Start` `argv` and `stdin` payload and validate that the complete encoded
+/// `Request::Start` frame fits within `session.max_frame`.
 ///
-/// Oversized (>4096 B) or high-count (>124) arguments (such as `relay-batch.sh` passing `relay.sh`
-/// as `$1`) are POSIX-quoted into a `set -- ...` preamble on the script body so every wire `argv`
-/// element stays strictly within `List<Text<4096>, 128>` while still executing in one `Start` RPC.
+/// Fast path: when `script` fits within one protocol argv element (`<= 4096` bytes) and all
+/// `arguments` fit directly (`<= 124` args, each `<= 4096` bytes), invoke
+/// `["/bin/sh", "-c", script, "hack-local", ...arguments]` directly with raw `input` on `stdin`.
+/// This avoids spawning the 3-process `SCRIPT_LAUNCHER` (`sh -> dd -> exec sh`) trampoline for
+/// normal guest commands.
+///
+/// Fallback path: oversized scripts (`> 4096` B) or oversized/high-count arguments (such as
+/// `relay-batch.sh` passing `relay.sh` as `$1`) use `SCRIPT_LAUNCHER` with
+/// `<script_len>\n<script><input>` on `stdin` (and a POSIX-quoted `set -- ...` preamble when
+/// arguments exceed protocol limits) so every wire `argv` element stays strictly within
+/// `List<Text<4096>, 128>` in one `Start` RPC.
 fn prepare_launcher_payload(
     session: &Session<'_>,
     script: &str,
@@ -225,6 +234,7 @@ fn prepare_launcher_payload(
 
     let embed_args = arguments.len() > MAX_DIRECT_ARGS
         || arguments.iter().any(|a| a.len() > MAX_ARGV_ELEMENT_BYTES);
+    let use_direct_argv = !embed_args && script.len() <= MAX_ARGV_ELEMENT_BYTES;
     let embedded_storage;
     let (script, arguments): (&str, &[&str]) = if embed_args {
         embedded_storage = embed_args_in_script(script, arguments);
@@ -236,7 +246,11 @@ fn prepare_launcher_payload(
     let mut argv = Vec::with_capacity(4 + arguments.len());
     argv.push("/bin/sh".to_owned());
     argv.push("-c".to_owned());
-    argv.push(SCRIPT_LAUNCHER.to_owned());
+    argv.push(if use_direct_argv {
+        script.to_owned()
+    } else {
+        SCRIPT_LAUNCHER.to_owned()
+    });
     argv.push("hack-local".to_owned());
     for arg in arguments {
         argv.push((*arg).to_owned());
@@ -267,8 +281,18 @@ fn prepare_launcher_payload(
         }
     })?;
 
-    let script_len = format!("{}\n", script.len());
     let input = input.unwrap_or_default();
+    if use_direct_argv {
+        if metadata.len().saturating_add(input.len()) > session.max_frame as usize {
+            return Err(CandidateError::new(
+                "guest_command_too_large",
+                "Guest script and stdin exceed the negotiated Start frame limit (64 KiB maximum, including command metadata).",
+            ));
+        }
+        return Ok((argv, input.as_bytes().to_vec()));
+    }
+
+    let script_len = format!("{}\n", script.len());
     let stdin_len = script_len
         .len()
         .saturating_add(script.len())
@@ -384,25 +408,55 @@ pub(super) fn exec_input_until(
     input: Option<&str>,
     deadline: Instant,
 ) -> Result<String, CandidateError> {
+    exec_input_tracked_until(path, script, arguments, background, input, deadline)
+        .map_err(ExecFailure::cause)
+}
+
+/// Hello and Facts cannot launch work. A Full reply rejects admission before
+/// the job table changes. Any loss of a Start reply is unconfirmed.
+pub(super) fn exec_input_tracked_until(
+    path: &Path,
+    script: &str,
+    arguments: &[&str],
+    background: bool,
+    input: Option<&str>,
+    deadline: Instant,
+) -> Result<String, ExecFailure> {
     if script.contains('\0') || arguments.iter().any(|a| a.contains('\0')) {
-        return Err(CandidateError::new(
+        return Err(ExecFailure::BeforeStart(CandidateError::new(
             "guest_command_invalid",
             "Guest script or argument contains a NUL byte.",
-        ));
+        )));
     }
 
-    let stream = connect_until(path, deadline)?;
-    let rem = remaining_until(deadline, "Guest exec handshake deadline exceeded.")?;
+    let stream = connect_until(path, deadline).map_err(ExecFailure::BeforeStart)?;
+    let rem = remaining_until(deadline, "Guest exec handshake deadline exceeded.")
+        .map_err(ExecFailure::BeforeStart)?;
     let mut session = Session::ready(&stream, rem).map_err(|err| {
-        protocol_uncertain(format!("hack-vm-agent session handshake failed: {err:?}"))
+        ExecFailure::BeforeStart(protocol_uncertain(format!(
+            "hack-vm-agent session handshake failed: {err:?}"
+        )))
     })?;
 
-    let (argv, stdin_bytes) = prepare_launcher_payload(&session, script, arguments, input)?;
+    let (argv, stdin_bytes) = prepare_launcher_payload(&session, script, arguments, input)
+        .map_err(ExecFailure::BeforeStart)?;
     let (handle, start_reply) = match admit_start(path, &mut session, argv, stdin_bytes, deadline) {
         AdmitStartOutcome::Reply(handle, reply) => (handle, reply),
-        AdmitStartOutcome::PreSendErr(err) | AdmitStartOutcome::SendErr(err) => return Err(err),
+        AdmitStartOutcome::PreSendErr(err) => return Err(ExecFailure::BeforeStart(err)),
+        AdmitStartOutcome::SendErr(err) => return Err(ExecFailure::Unconfirmed(err)),
     };
 
+    finish_exec(session, handle, start_reply, background, deadline)
+        .map_err(ExecFailure::Unconfirmed)
+}
+
+fn finish_exec(
+    mut session: Session<'_>,
+    handle: Handle,
+    start_reply: Response,
+    background: bool,
+    deadline: Instant,
+) -> Result<String, CandidateError> {
     if background {
         return match start_reply {
             Response::Running {} => Ok(String::new()),
@@ -652,6 +706,105 @@ fn read_stream_bounded(
 }
 
 /// Reclaim guest page cache and compact memory directly over `hack-vm-protocol` v2
+/// (`CAP_MEMORY` + `CAP_BOOTSTRAP` owner verification), preserving the [`SettledExec`]
+/// distinction between pre-send failures (`NotSent`), owner/boot mismatch (`IdentityMismatch`),
+/// confirmed completion (`CompletedOk` / `CompletedFailed`), and post-send uncertainty
+/// (`Uncertain`). Falls back to `exec_settled_until` with `fallback_script` if the v2 peer
+/// does not advertise `CAP_BOOTSTRAP | CAP_MEMORY`.
+pub(super) fn reclaim_settled_until(
+    path: &Path,
+    owner: &str,
+    boot: &str,
+    mode: ReclaimMode,
+    fallback_script: &str,
+    deadline: Instant,
+) -> SettledExec {
+    if mode.drop_caches > 3 || owner.is_empty() || boot.is_empty() {
+        return SettledExec::NotSent;
+    }
+    let Ok(stream) = connect_until(path, deadline) else {
+        return SettledExec::NotSent;
+    };
+    let Ok(rem) = remaining_until(deadline, "Guest reclaim handshake deadline exceeded.") else {
+        return SettledExec::NotSent;
+    };
+    let Ok(mut session) = Session::ready(&stream, rem) else {
+        return SettledExec::NotSent;
+    };
+    if session.boot != boot {
+        return SettledExec::IdentityMismatch;
+    }
+    if !session.has_capability(CAP_BOOTSTRAP) || !session.has_capability(CAP_MEMORY) {
+        drop(session);
+        drop(stream);
+        return exec_settled_until(path, fallback_script, &[owner, boot], deadline);
+    }
+    let Ok(rem) = remaining_until(deadline, "Guest reclaim owner-verify deadline exceeded.") else {
+        return SettledExec::NotSent;
+    };
+    session.set_timeout(rem);
+    match session.execute(&Request::VerifyOwner {
+        expected_token: owner.to_owned(),
+    }) {
+        Ok(Response::BootstrapOk { .. }) => {}
+        Ok(Response::Conflict {} | Response::Unknown {} | Response::Invalid {}) => {
+            return SettledExec::IdentityMismatch;
+        }
+        Ok(_) | Err(_) => return SettledExec::NotSent,
+    }
+    let Ok(rem) = remaining_until(deadline, "Guest reclaim dispatch deadline exceeded.") else {
+        return SettledExec::NotSent;
+    };
+    session.set_timeout(rem);
+    match session.execute(&Request::MemoryReclaim {
+        sync_first: mode.sync_first,
+        drop_caches: mode.drop_caches,
+        compact: mode.compact,
+    }) {
+        Ok(Response::MemoryReclaimed { .. }) => {
+            SettledExec::CompletedOk("memory-return-reclaimed-v1\n".to_owned())
+        }
+        Ok(Response::Invalid {}) => SettledExec::NotSent,
+        Ok(Response::Unknown {}) => SettledExec::CompletedFailed(4),
+        Ok(_) | Err(_) => SettledExec::Uncertain,
+    }
+}
+
+/// Read-only verified guest memory telemetry over `hack-vm-protocol` v2 (`CAP_MEMORY` +
+/// `CAP_BOOTSTRAP`), returning `None` if the peer cannot be verified or reached within `deadline`.
+pub(super) fn verified_memory_stats_until(
+    path: &Path,
+    owner: &str,
+    boot: &str,
+    deadline: Instant,
+) -> Option<MemoryStats> {
+    if owner.is_empty() || boot.is_empty() {
+        return None;
+    }
+    let stream = connect_until(path, deadline).ok()?;
+    let rem = remaining_until(deadline, "Guest memory stats handshake deadline exceeded.").ok()?;
+    let mut session = Session::ready(&stream, rem).ok()?;
+    if session.boot != boot
+        || !session.has_capability(CAP_BOOTSTRAP)
+        || !session.has_capability(CAP_MEMORY)
+    {
+        return None;
+    }
+    let rem = remaining_until(deadline, "Guest memory stats verify deadline exceeded.").ok()?;
+    session.set_timeout(rem);
+    match session.execute(&Request::VerifyOwner {
+        expected_token: owner.to_owned(),
+    }) {
+        Ok(Response::BootstrapOk { .. }) => {}
+        _ => return None,
+    }
+    let rem = remaining_until(deadline, "Guest memory stats read deadline exceeded.").ok()?;
+    session.set_timeout(rem);
+    let stats = session.memory_stats().ok()?;
+    (Instant::now() < deadline).then_some(stats)
+}
+
+/// Reclaim guest page cache and compact memory directly over `hack-vm-protocol` v2
 /// (`CAP_MEMORY` + `CAP_BOOTSTRAP` owner verification), avoiding shell spawn overhead.
 pub(super) fn release_guest_cache(
     path: &Path,
@@ -878,7 +1031,8 @@ mod tests {
         let (sock, server) = spawn_v2_mock(MAX_FRAME, move |req| match req {
             Request::Start { argv, stdin, .. } => {
                 assert!(!argv.iter().any(|arg| arg.contains(input)));
-                assert_eq!(stdin, b"3\ncat value\0\n  tail");
+                assert_eq!(argv, vec!["/bin/sh", "-c", "cat", "hack-local"]);
+                assert_eq!(stdin, input.as_bytes());
                 assert_eq!(run_launcher(&argv, &stdin), input.as_bytes());
                 Some(Response::Exited { code: 0 })
             }
@@ -903,6 +1057,89 @@ mod tests {
         assert_eq!(out, "hello-from-v2\n");
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn v2_exec_switches_between_direct_argv_and_launcher_at_limit() {
+        let body = "\nprintf '%s:%s:' \"$0\" \"$1\"; cat";
+        let exact_pad = MAX_ARGV_ELEMENT_BYTES - body.len() - 1;
+        let exact_script = format!("#{}{body}", "a".repeat(exact_pad));
+        assert_eq!(exact_script.len(), MAX_ARGV_ELEMENT_BYTES);
+        let over_script = format!("#{}{body}", "a".repeat(exact_pad + 1));
+        assert_eq!(over_script.len(), MAX_ARGV_ELEMENT_BYTES + 1);
+
+        // At exactly 4096 bytes, execute directly without SCRIPT_LAUNCHER or stdin framing.
+        let exact_expected = exact_script.clone();
+        let (sock_direct, srv_direct) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+            Request::Start { argv, stdin, .. } => {
+                assert_eq!(argv[2], exact_expected);
+                assert_eq!(argv[3], "hack-local");
+                assert_eq!(argv[4], "arg-1");
+                assert_eq!(stdin, b"raw-in");
+                assert_eq!(run_launcher(&argv, &stdin), b"hack-local:arg-1:raw-in");
+                Some(Response::Exited { code: 0 })
+            }
+            Request::Output { .. } => Some(Response::Output {
+                start_offset: 0,
+                bytes: b"ok".to_vec(),
+                eof: true,
+                truncated: false,
+            }),
+            Request::Release { .. } => Some(Response::Released {}),
+            other => panic!("Unexpected request: {other:?}"),
+        });
+        assert_eq!(
+            exec_input_until(
+                &sock_direct,
+                &exact_script,
+                &["arg-1"],
+                false,
+                Some("raw-in"),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap(),
+            "ok"
+        );
+        srv_direct.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_direct.parent().unwrap());
+
+        // At 4097 bytes, fall back to SCRIPT_LAUNCHER with length-prefixed stdin framing.
+        let over_expected = over_script.clone();
+        let (sock_fallback, srv_fallback) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+            Request::Start { argv, stdin, .. } => {
+                assert_eq!(argv[2], SCRIPT_LAUNCHER);
+                let prefix = format!("{}\n", over_expected.len());
+                let rest = stdin.strip_prefix(prefix.as_bytes()).unwrap();
+                assert_eq!(
+                    rest.strip_prefix(over_expected.as_bytes()),
+                    Some(&b"raw-in"[..])
+                );
+                assert_eq!(run_launcher(&argv, &stdin), b"hack-local:arg-1:raw-in");
+                Some(Response::Exited { code: 0 })
+            }
+            Request::Output { .. } => Some(Response::Output {
+                start_offset: 0,
+                bytes: b"ok".to_vec(),
+                eof: true,
+                truncated: false,
+            }),
+            Request::Release { .. } => Some(Response::Released {}),
+            other => panic!("Unexpected request: {other:?}"),
+        });
+        assert_eq!(
+            exec_input_until(
+                &sock_fallback,
+                &over_script,
+                &["arg-1"],
+                false,
+                Some("raw-in"),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap(),
+            "ok"
+        );
+        srv_fallback.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_fallback.parent().unwrap());
     }
 
     #[test]
@@ -1260,6 +1497,46 @@ mod tests {
     }
 
     #[test]
+    fn tracked_exec_distinguishes_prestart_rejection_from_a_lost_reply() {
+        // Prove metadata validation happens before any Start frame.
+        let (invalid, server) = spawn_v2_mock(MAX_FRAME, |_| panic!("unexpected command"));
+        let input = "x".repeat(MAX_FRAME);
+        let result = exec_input_tracked_until(
+            &invalid,
+            "cat",
+            &[],
+            false,
+            Some(&input),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(
+            matches!(result, Err(ExecFailure::BeforeStart(error)) if error.code == "guest_command_too_large")
+        );
+        server.join().unwrap();
+        std::fs::remove_dir_all(invalid.parent().unwrap()).unwrap();
+
+        let (lost, server) = spawn_v2_mock(MAX_FRAME, |req| {
+            assert!(matches!(req, Request::Start { .. }));
+            None
+        });
+        std::fs::write(lost.parent().unwrap().join("agent.protocol"), "v2\n").unwrap();
+        let result = super::super::agent::exec_input_until(
+            &lost,
+            "cat",
+            &[],
+            Some("check"),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(result, Err(ExecFailure::Unconfirmed(_))));
+        server.join().unwrap();
+        std::fs::remove_dir_all(lost.parent().unwrap()).unwrap();
+
+        let expired =
+            super::super::agent::exec_input_until(&lost, "cat", &[], Some("check"), Instant::now());
+        assert!(matches!(expired, Err(ExecFailure::BeforeStart(_))));
+    }
+
+    #[test]
     fn v2_exec_settled_until_distinguishes_all_outcomes() {
         // Missing socket => NotSent
         let missing = std::env::temp_dir().join(format!(
@@ -1400,5 +1677,195 @@ mod tests {
         trunc.stdin.take().unwrap().write_all(b"20\nabc").unwrap();
         let trunc_out = trunc.wait_with_output().unwrap();
         assert!(!trunc_out.status.success());
+    }
+
+    #[test]
+    fn v2_reclaim_settled_until_verifies_identity_and_classifies_outcomes() {
+        let missing = std::env::temp_dir().join(format!(
+            "hack-v2-reclaim-missing-{}.sock",
+            std::process::id()
+        ));
+        assert_eq!(
+            reclaim_settled_until(
+                &missing,
+                "owner-tok",
+                TEST_BOOT,
+                ReclaimMode::FULL_SYNC,
+                "true",
+                Instant::now() + Duration::from_secs(2),
+            ),
+            SettledExec::NotSent
+        );
+
+        // 1. Happy path: VerifyOwner + MemoryReclaim(sync_first=false, drop_caches=1, compact=true) -> CompletedOk.
+        let saw_reclaim = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let saw_reclaim_srv = std::sync::Arc::clone(&saw_reclaim);
+        let (sock_ok, srv_ok) = spawn_v2_mock(MAX_FRAME, move |req| match req {
+            Request::VerifyOwner { expected_token } if expected_token == "owner-tok" => {
+                Some(Response::BootstrapOk {
+                    detail: "verified".into(),
+                })
+            }
+            Request::MemoryReclaim {
+                sync_first: false,
+                drop_caches,
+                compact: true,
+            } => {
+                saw_reclaim_srv.store(drop_caches, std::sync::atomic::Ordering::SeqCst);
+                Some(Response::MemoryReclaimed {
+                    reclaimed_kib: 131_072,
+                    available_after_kib: 5_500_000,
+                })
+            }
+            _ => Some(Response::Invalid {}),
+        });
+        assert_eq!(
+            reclaim_settled_until(
+                &sock_ok,
+                "owner-tok",
+                TEST_BOOT,
+                ReclaimMode::PAGE_CACHE_NO_SYNC,
+                "false",
+                Instant::now() + Duration::from_secs(5),
+            ),
+            SettledExec::CompletedOk("memory-return-reclaimed-v1\n".to_owned())
+        );
+        assert_eq!(saw_reclaim.load(std::sync::atomic::Ordering::SeqCst), 1);
+        srv_ok.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_ok.parent().unwrap());
+
+        // 2. Wrong boot ID -> IdentityMismatch without sending MemoryReclaim.
+        let (sock_boot, srv_boot) = spawn_v2_mock(MAX_FRAME, |_| {
+            panic!("must not send requests after boot mismatch")
+        });
+        assert_eq!(
+            reclaim_settled_until(
+                &sock_boot,
+                "owner-tok",
+                "99999999-9999-9999-9999-999999999999",
+                ReclaimMode::FULL_SYNC,
+                "false",
+                Instant::now() + Duration::from_secs(5),
+            ),
+            SettledExec::IdentityMismatch
+        );
+        srv_boot.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_boot.parent().unwrap());
+
+        // 3. VerifyOwner mismatch (Conflict) -> IdentityMismatch without sending MemoryReclaim.
+        let (sock_owner, srv_owner) = spawn_v2_mock(MAX_FRAME, |req| match req {
+            Request::VerifyOwner { .. } => Some(Response::Conflict {}),
+            Request::MemoryReclaim { .. } => {
+                panic!("must not send MemoryReclaim after VerifyOwner refusal")
+            }
+            _ => Some(Response::Invalid {}),
+        });
+        assert_eq!(
+            reclaim_settled_until(
+                &sock_owner,
+                "wrong-owner",
+                TEST_BOOT,
+                ReclaimMode::FULL_SYNC,
+                "false",
+                Instant::now() + Duration::from_secs(5),
+            ),
+            SettledExec::IdentityMismatch
+        );
+        srv_owner.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_owner.parent().unwrap());
+
+        // 4. MemoryReclaim returning Unknown (unwritable kernel knob) -> CompletedFailed(4).
+        let (sock_fail, srv_fail) = spawn_v2_mock(MAX_FRAME, |req| match req {
+            Request::VerifyOwner { .. } => Some(Response::BootstrapOk {
+                detail: "verified".into(),
+            }),
+            Request::MemoryReclaim { .. } => Some(Response::Unknown {}),
+            _ => Some(Response::Invalid {}),
+        });
+        assert_eq!(
+            reclaim_settled_until(
+                &sock_fail,
+                "owner-tok",
+                TEST_BOOT,
+                ReclaimMode::FULL_SYNC,
+                "false",
+                Instant::now() + Duration::from_secs(5),
+            ),
+            SettledExec::CompletedFailed(4)
+        );
+        srv_fail.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_fail.parent().unwrap());
+
+        // 5. Disconnect after MemoryReclaim is sent -> Uncertain (keeps dispatch fence).
+        let (sock_drop, srv_drop) = spawn_v2_mock(MAX_FRAME, |req| match req {
+            Request::VerifyOwner { .. } => Some(Response::BootstrapOk {
+                detail: "verified".into(),
+            }),
+            Request::MemoryReclaim { .. } => None,
+            _ => Some(Response::Invalid {}),
+        });
+        assert_eq!(
+            reclaim_settled_until(
+                &sock_drop,
+                "owner-tok",
+                TEST_BOOT,
+                ReclaimMode::FULL_SYNC,
+                "false",
+                Instant::now() + Duration::from_secs(5),
+            ),
+            SettledExec::Uncertain
+        );
+        srv_drop.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_drop.parent().unwrap());
+    }
+
+    #[test]
+    fn v2_verified_memory_stats_until_requires_boot_and_owner_verification() {
+        let (sock_ok, srv_ok) = spawn_v2_mock(MAX_FRAME, |req| match req {
+            Request::VerifyOwner { expected_token } if expected_token == "owner-tok" => {
+                Some(Response::BootstrapOk {
+                    detail: "verified".into(),
+                })
+            }
+            Request::MemoryStats {} => Some(Response::MemoryStats {
+                total_kib: 6_000_000,
+                available_kib: 5_500_000,
+                free_kib: 5_100_000,
+                buffers_kib: 12_000,
+                cached_kib: 350_000,
+                reclaimable_kib: 6_000,
+                psi_some_avg10_x100: 0,
+                psi_full_avg10_x100: 0,
+            }),
+            _ => Some(Response::Unknown {}),
+        });
+        let stats = verified_memory_stats_until(
+            &sock_ok,
+            "owner-tok",
+            TEST_BOOT,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("verified memory stats");
+        assert_eq!(stats.cached_kib, 350_000);
+        assert_eq!(stats.psi_some_avg10_x100, 0);
+        srv_ok.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_ok.parent().unwrap());
+
+        let (sock_bad, srv_bad) = spawn_v2_mock(MAX_FRAME, |req| match req {
+            Request::VerifyOwner { .. } => Some(Response::Unknown {}),
+            Request::MemoryStats {} => panic!("must not query stats when owner mismatches"),
+            _ => Some(Response::Invalid {}),
+        });
+        assert!(
+            verified_memory_stats_until(
+                &sock_bad,
+                "wrong-owner",
+                TEST_BOOT,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .is_none()
+        );
+        srv_bad.join().unwrap();
+        let _ = std::fs::remove_dir_all(sock_bad.parent().unwrap());
     }
 }

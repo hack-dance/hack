@@ -1,7 +1,7 @@
 # Linux KVM development runtime
 
 The owned v5.1 `hack-vmm` and `hack-vm-agent` can run EROFS-backed containers on
-Linux x86_64 with KVM, without SmolVM or dockerd in the guest. This is a development
+Linux x86_64 with KVM, without dockerd in the guest. This is a development
 component path, **not full Linux qualification of the native project CLI**.
 The installed preview workflow still targets Apple Silicon macOS.
 
@@ -166,7 +166,7 @@ results. Cross-host M5 numbers are context, not a controlled hardware comparison
   Legacy recovery paths that compare process birth to an epoch-valued host boot
   timestamp do not accept Linux monotonic identities; those paths still need
   UUID-based host-boot integration.
-  SmolVM network-update `pid_start_time` and relay/dependency ancestor start
+  VM network-update `pid_start_time` and relay/dependency ancestor start
   selections likewise need explicit Linux monotonic/boot-UUID contracts before
   their macOS execution gates can open. Linux termination uses a pidfd, then
   revalidates the full retained identity before signalling that pinned target.
@@ -180,10 +180,10 @@ results. Cross-host M5 numbers are context, not a controlled hardware comparison
   credentials, event notifications and host boot identity implementations in
   place of libproc, getpeereid, kqueue and sysctl. Opening graph CLI cfg gates
   without those implementations is not a port.
-- Runtime-core's lifecycle still constructs SmolVM and its graph speaks the
-  existing engine API. Replacing that with owned-agent protocol operations needs
-  an adapter and lifecycle integration, not removal of platform checks alone.
-  `provider/lifecycle/backend/mod.rs` is intentionally unchanged for coordination.
+- Runtime-core's lifecycle drives `hack-vmm` through its VM backend interface,
+  while its graph layer still speaks the existing engine API. Replacing the guest
+  engine layer with direct `hack-vm-agent` protocol operations needs an adapter
+  and lifecycle integration, not removal of platform checks alone.
 - The TypeScript project platform policy still assumes native arm64, and installed
   Linux selection, routing, DNS and HTTPS trust are not qualified by these trials.
 - The Linux PSI/meminfo sampler is observed by the live benchmark. This does not

@@ -13,6 +13,7 @@ import {
   describeNativeDiskBytes,
   readNativeDiskUsage,
 } from "../backends/native-disk-usage.ts";
+import { poolProjectShareRoots } from "../backends/native-hot-reload-notice.ts";
 import { nativeBuildsEnabled } from "../backends/native-project-builds.ts";
 import { runNativeProjectCleanupCommand } from "../backends/native-project-cleanup-command.ts";
 import {
@@ -208,6 +209,10 @@ import {
 } from "../lib/doctor-worktree.ts";
 import { parseDotEnv } from "../lib/env.ts";
 import {
+  formatStaleEnvSummary,
+  inspectComposeInstanceEnvFreshness,
+} from "../lib/env-freshness.ts";
+import {
   applyEnvMigration,
   previewEnvMigration,
 } from "../lib/env-migration.ts";
@@ -344,6 +349,7 @@ import {
   findOrphanRuntimeProjects,
   scopeRuntimeHygieneToProject,
 } from "../lib/project-runtime-hygiene.ts";
+import { readProjectRuntimeState } from "../lib/project-runtime-state.ts";
 import {
   findDeadProjectRegistrations,
   readProjectsRegistry,
@@ -661,6 +667,7 @@ const PROXY_NETWORK_CHECK = "proxy network";
 
 /** Doctor check for a missing or outdated committed `.hack/.gitignore`. */
 const HACK_GITIGNORE_CHECK = "hack gitignore";
+const ENV_FRESHNESS_CHECK = "env freshness";
 
 const DOCTOR_SUMMARY_GROUPS = [
   {
@@ -753,6 +760,7 @@ const DOCTOR_SUMMARY_GROUPS = [
       "generated files",
       HACK_GITIGNORE_CHECK,
       ENV_OVERRIDE_COVERAGE_CHECK,
+      ENV_FRESHNESS_CHECK,
     ]),
   },
   {
@@ -1460,6 +1468,7 @@ async function collectDoctorProjectChecks(opts: {
     ...(await runProjectChecks({
       progress: s,
       startDir,
+      commandPath: args.options.path ?? null,
       adopted,
       projectFound: projectCtx.status === "ok",
       dockerOk: opts.results.some(
@@ -1861,11 +1870,18 @@ async function handleNativeDoctor(opts: {
     );
   }
   // The pool belongs to the native home: a machine check, in project runs too.
+  let poolStatus: unknown = null;
   results.push(
     await runCheck(
       progress,
       NATIVE_POOL_IDLE_CHECK,
-      () => checkNativePoolIdle({ runtime: opts.runtime }),
+      () =>
+        checkNativePoolIdle({
+          runtime: opts.runtime,
+          onStatus: (status) => {
+            poolStatus = status;
+          },
+        }),
       { timeoutMs: 15_000 }
     )
   );
@@ -1951,6 +1967,10 @@ async function handleNativeDoctor(opts: {
           checkNativeSourceSize({
             runtime: opts.runtime,
             projectRoot: nativeProject.projectRoot,
+            shareRoots: poolProjectShareRoots(
+              poolStatus,
+              nativeProject.projectRoot
+            ),
           }),
         { timeoutMs: 25_000 }
       )
@@ -1976,6 +1996,7 @@ async function handleNativeDoctor(opts: {
       ...opts,
       progress,
       legacyProject: nativeProject !== null,
+      poolStatus,
     }))
   );
   await appendHackBinariesAndMcpChecks({
@@ -2227,6 +2248,7 @@ async function checkNativeTempAliases(opts: {
 
 async function checkNativePoolIdle(opts: {
   readonly runtime: NativeRuntimeSelection;
+  readonly onStatus?: (status: unknown) => void;
 }): Promise<CheckResult> {
   let status: unknown = null;
   try {
@@ -2240,6 +2262,7 @@ async function checkNativePoolIdle(opts: {
   } catch {
     status = null;
   }
+  opts.onStatus?.(status);
   return {
     ...nativePoolIdleCheck({ status, runtime: opts.runtime }),
     scope: "machine",
@@ -3649,7 +3672,7 @@ async function describeLifecycleExecutable(
       failure: {
         name: "lifecycle supervisor",
         status: "warn",
-        message: `${resolveLifecycleSupervisorBinary()}: missing or incompatible executable`,
+        message: `${resolveLifecycleSupervisorBinary()}: missing or incompatible executable (run 'hack update --repair' for standalone installs)`,
       },
     };
   }
@@ -4507,11 +4530,12 @@ async function findComposeEnvAtRestProject(opts: {
 async function runProjectChecks(opts: {
   readonly progress: DoctorProgress;
   readonly startDir: string;
+  readonly commandPath?: string | null;
   readonly adopted: DoctorAdoptedProject | null;
   readonly projectFound: boolean;
   readonly dockerOk: boolean;
 }): Promise<TimedCheckResult[]> {
-  const { progress: s, startDir, adopted, dockerOk } = opts;
+  const { progress: s, startDir, commandPath, adopted, dockerOk } = opts;
   if (adopted) {
     return await runAdoptedProjectChecks({ progress: s, adopted, startDir });
   }
@@ -4652,6 +4676,19 @@ async function runProjectChecks(opts: {
   results.push(
     await runCheck(
       s,
+      ENV_FRESHNESS_CHECK,
+      () =>
+        checkProjectEnvFreshness({
+          startDir,
+          dockerOk,
+          commandPath: commandPath ?? null,
+        }),
+      { timeoutMs: 10_000 }
+    )
+  );
+  results.push(
+    await runCheck(
+      s,
       SECRETS_HYGIENE_CHECK,
       () => checkSecretsHygiene({ startDir }),
       { timeoutMs: 10_000 }
@@ -4741,6 +4778,7 @@ async function nativeFormatProjectChecks(opts: {
   readonly startDir: string;
   readonly machine: boolean;
   readonly legacyProject: boolean;
+  readonly poolStatus?: unknown;
 }): Promise<TimedCheckResult[]> {
   if (opts.machine || opts.legacyProject) {
     return [];
@@ -4768,6 +4806,10 @@ async function nativeFormatProjectChecks(opts: {
         checkNativeSourceSize({
           runtime: opts.runtime,
           projectRoot: project.projectRoot,
+          shareRoots: poolProjectShareRoots(
+            opts.poolStatus,
+            project.projectRoot
+          ),
         }),
       { timeoutMs: 25_000 }
     ),
@@ -4940,6 +4982,145 @@ async function checkWorktreeInstanceCollisions({
     name,
     status: "ok",
     message: "No cross-checkout instances running",
+  };
+}
+
+async function checkProjectEnvFreshness(opts: {
+  readonly startDir: string;
+  readonly dockerOk: boolean;
+  readonly commandPath: string | null;
+}): Promise<CheckResult> {
+  const name = ENV_FRESHNESS_CHECK;
+  const ctx = await findProjectContext(opts.startDir);
+  if (!ctx) {
+    return {
+      name,
+      status: "warn",
+      message: `Skipped (no ${HACK_PROJECT_DIR_PRIMARY}/ found)`,
+    };
+  }
+  if (!opts.dockerOk) {
+    return {
+      name,
+      status: "ok",
+      message: "Skipped (Docker unavailable)",
+    };
+  }
+
+  const entries = await readProjectRuntimeState({ projectDir: ctx.projectDir });
+  if (entries.length === 0) {
+    return {
+      name,
+      status: "ok",
+      message: "No running project instances",
+    };
+  }
+
+  const runtime = await readRuntimeProjects({ includeGlobal: false });
+  if (!runtime.ok) {
+    return {
+      name,
+      status: "warn",
+      message: `Skipped (${runtime.error})`,
+    };
+  }
+
+  const baseProjectName = await resolveDoctorBaseProjectName(ctx);
+  const config = await readProjectConfig(ctx);
+  const runtimeByProject = new Map(
+    runtime.runtime.map((project) => [project.project, project])
+  );
+
+  let runningInstances = 0;
+  const staleInstances: Array<{
+    readonly label: string;
+    readonly summary: string;
+    readonly applyCommand: string;
+  }> = [];
+
+  for (const entry of entries) {
+    const runtimeProject = runtimeByProject.get(entry.composeProject);
+    if (!runtimeProject) {
+      continue;
+    }
+    const runningServices = Array.from(runtimeProject.services.values())
+      .filter((service) =>
+        service.containers.some(
+          (container) => container.state.trim().toLowerCase() === "running"
+        )
+      )
+      .map((service) => service.service);
+    if (runningServices.length === 0) {
+      continue;
+    }
+    runningInstances += 1;
+
+    let branch: string | null = null;
+    if (entry.launchBranch !== undefined) {
+      branch = entry.launchBranch;
+    } else if (
+      entry.composeProject !== baseProjectName &&
+      entry.composeProject.startsWith(`${baseProjectName}--`)
+    ) {
+      branch = entry.composeProject.slice(baseProjectName.length + 2) || null;
+    }
+
+    const freshness = await inspectComposeInstanceEnvFreshness({
+      projectRoot: ctx.projectRoot,
+      projectDir: ctx.projectDir,
+      composeFile: ctx.composeFile,
+      composeProject: entry.composeProject,
+      branch,
+      projectName: config.name ?? baseProjectName,
+      commandPath: opts.commandPath,
+      runningServices,
+    }).catch(() => null);
+
+    if (freshness?.stale && freshness.applyCommand) {
+      staleInstances.push({
+        label: branch ? `branch ${branch}` : "base",
+        summary: formatStaleEnvSummary(freshness),
+        applyCommand: freshness.applyCommand,
+      });
+    }
+  }
+
+  if (runningInstances === 0) {
+    return {
+      name,
+      status: "ok",
+      message: "No running project instances",
+    };
+  }
+  if (staleInstances.length === 0) {
+    return {
+      name,
+      status: "ok",
+      message:
+        runningInstances === 1
+          ? "Running instance env is up to date"
+          : `All ${runningInstances} running instances' env are up to date`,
+    };
+  }
+  if (staleInstances.length === 1) {
+    const [only] = staleInstances;
+    if (only) {
+      const prefix = only.label === "base" ? "" : `Instance ${only.label}: `;
+      return {
+        name,
+        status: "warn",
+        message: `${prefix}${only.summary}. Run: ${only.applyCommand}`,
+      };
+    }
+  }
+  return {
+    name,
+    status: "warn",
+    message: staleInstances
+      .map(
+        (item) => `${item.label}: ${item.summary} (run: ${item.applyCommand})`
+      )
+      .join("; "),
   };
 }
 

@@ -39,14 +39,8 @@ pub(super) fn recheck(
     _lease: &state::Lock,
     proven: &mut BTreeMap<String, tree_witness::Proven>,
 ) -> Result<(), CandidateError> {
-    let check_smolvm = super::super::vm_backend::VmBackendKind::from_environment()?
-        == super::super::vm_backend::VmBackendKind::SmolVm
-        || proven.contains_key(tree_witness::SMOLVM);
-    let mut pins: Vec<(&str, &artifact::TreePin)> = Vec::with_capacity(2);
-    if check_smolvm {
-        pins.push((tree_witness::SMOLVM, &artifact::SMOLVM));
-    }
-    pins.push((tree_witness::ENGINE, &artifact::ENGINE));
+    let _ = super::super::vm_backend::VmBackendKind::from_environment()?;
+    let pins: Vec<(&str, &artifact::TreePin)> = vec![(tree_witness::ENGINE, &artifact::ENGINE)];
     // Paths and pins before any walk, as `running_start::verify_trees`: an aliased tree
     // refuses without being followed, and a record for another pin keeps its diagnostic.
     let mut anchors = Vec::with_capacity(pins.len());

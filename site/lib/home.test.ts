@@ -31,8 +31,9 @@ test("the page's pieces of the headline and description add up to the metadata",
 });
 
 test("the manifest label gives the pinned prerelease tag", () => {
-  expect(prereleaseTag("v5 (next.16)")).toBe("v5.0.0-next.16");
+  expect(prereleaseTag("v5 (next.38)")).toBe("v5.0.0-next.38");
   expect(prereleaseTag("v5 (next.22)")).toBe("v5.0.0-next.22");
+  expect(prereleaseTag(versions.v5.label)).toBe("v5.0.0-next.38");
 });
 
 test("a label without a prerelease number fails instead of guessing", () => {

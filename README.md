@@ -247,15 +247,32 @@ instance. See [agent integrations](docs/integrations.md).
 
 ## Backends
 
-**Compose is the default backend on every platform.** Hack drives Docker
-Compose; your project's `.hack/docker-compose.yml` is an ordinary Compose file.
+**Compose works across platforms, and published stable Hack (`v4.3.1`, via
+Homebrew or the release installer) uses Docker Compose only.** Existing Compose
+users can keep Compose and their existing `.hack/` folders and volumes. Project
+config format (native-format `.hack/hack.config.json` with `"schema_version": 1`
+written by v5 `hack init`, vs `.hack/docker-compose.yml` written by
+`hack init --compose`) and runtime engine (`runtime.engine`: `compose` or
+`native`) are separate choices; do not write `runtime.engine` using `v4.3.1`.
 
-**Native is an opt-in preview on Apple Silicon macOS.** It runs supported
-projects in a Linux VM that Hack manages, without a Docker app. It ships through
-a separate `hack-next` channel that installs under `~/.hack-next` and leaves
-`hack` alone. Native and Compose keep separate data. See
+**Native is an Apple Silicon macOS preview.** Powered by Hack's bundled
+**Hack VMM** (`hack-vmm` with `libkrun`), it runs prepared projects in a Linux
+VM without Docker Desktop or OrbStack. It ships today through the separate
+`hack-next` v5 candidate channel (`v5.0.0-next.38`), which installs under
+`~/.hack-next` without editing `PATH`. On native, it uses its own receipt-owned
+homes and leaves stable `hack` and `~/.hack` alone. Invoking
+`"$HOME/.hack-next/bin/hack-next"` on Apple Silicon selects **native unless
+overridden** (pass `HACK_RUNTIME_BACKEND=compose` to run the candidate on
+Compose, which shares `~/.hack` with stable — stop stable `hackd` first; on
+Linux, `hack-next` uses Compose only). The future stable v5 default on Apple
+Silicon remains conditional on qualification. Native `hack up`
+returns once containers start while routes warm (pass `hack up --wait` to wait
+for readiness; on Compose `--wait` requires `-d`). Native and Compose keep
+separate retained data — `hack down`
+keeps volumes on both engines, and neither migrates the other's volumes. See
 [Try native on Apple Silicon](https://hack.foo/docs/v5/native/start) and
-[native support and limits](docs/native/limits.md).
+[native support and limits](docs/native/limits.md). We make no unverified speed
+or resource claims for native until reproducible public-build benchmarks exist.
 
 To back up a stopped Compose project's named volumes, use `hack data export`;
 restore into a stopped Compose project with `hack data import <backup-dir>`. See

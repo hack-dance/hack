@@ -34,6 +34,11 @@ import {
 } from "../lib/caddy-hosts.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
 import { readComposeProvider } from "../lib/compose-provider.ts";
+import {
+  formatStaleEnvSummary,
+  inspectNativeInstanceEnvFreshness,
+  serializePsEnvFreshness,
+} from "../lib/env-freshness.ts";
 import { isRecord } from "../lib/guards.ts";
 import { confirmSafe } from "../lib/interactivity.ts";
 import { noteBrowserTargetsForLocalNetworkHint } from "../lib/local-network-hint.ts";
@@ -108,6 +113,12 @@ import {
   resolveRawRequestedBranchFilter,
   resolveRequestedBranchFilter,
 } from "./projects-branch-filter.ts";
+import {
+  buildStatusEnvFreshness,
+  overlayStatusEnvFreshness,
+  type ProjectStatusEnvFreshness,
+  statusEnvFields,
+} from "./projects-env-freshness.ts";
 
 const optDetails = defineOption({
   name: "details",
@@ -767,7 +778,34 @@ async function runNativeStatus(opts: {
         projectRoot: project.projectRoot,
         composeFile: project.composeFile,
       });
-  const withImageTags = imageTags.length ? { ...result, imageTags } : result;
+  const nativeRunningServices = [
+    ...new Set(
+      result.items.flatMap((item) =>
+        item.state === "running" ? [item.service] : []
+      )
+    ),
+  ];
+  const nativeEnvFreshness =
+    result.run && nativeRunningServices.length > 0
+      ? await inspectNativeInstanceEnvFreshness({
+          projectRoot: project.projectRoot,
+          projectDir: project.projectDir,
+          composeFile: project.composeFile,
+          owner: "image",
+          branch,
+          run: result.run,
+          projectName: cfg.name,
+          commandProject: opts.projectOpt ?? null,
+          runningServices: nativeRunningServices,
+        }).catch(() => null)
+      : null;
+  const withImageTags = {
+    ...result,
+    ...(imageTags.length ? { imageTags } : {}),
+    ...(nativeEnvFreshness
+      ? { env: serializePsEnvFreshness(nativeEnvFreshness) }
+      : {}),
+  };
   if (opts.json) {
     emitCliResult({
       result: okResult({
@@ -972,6 +1010,16 @@ async function runProjects(opts: {
           })
         )
       : projectedViews;
+  const envFreshnessByView =
+    opts.status && !opts.summary && runtime.ok
+      ? await profiler.measure("env_freshness_ms", () =>
+          buildStatusEnvFreshness({
+            views,
+            branch,
+            cwd: opts.cwd ?? process.cwd(),
+          })
+        )
+      : new Map<ProjectView, ProjectStatusEnvFreshness>();
   const metaByName = opts.meta
     ? await profiler.measure("metadata_ms", () =>
         buildMetaByProjectName({ views })
@@ -1001,6 +1049,7 @@ async function runProjects(opts: {
       runtime,
       views,
       metaByName,
+      envFreshnessByView,
     });
     return 0;
   }
@@ -1090,6 +1139,7 @@ async function runProjects(opts: {
         caddyIp,
         runtimeOk: runtime.ok,
         meta: opts.meta ? (metaByName.get(p.name) ?? null) : null,
+        envFreshness: envFreshnessByView.get(p) ?? null,
       });
     }
   }
@@ -1223,22 +1273,32 @@ async function outputDaemonProjects({
     });
     const composeProvider =
       opts.status || hasComposeRow(payload.projects) ? await provider() : null;
+    const rawProjects = Array.isArray(payload.projects)
+      ? payload.projects.map((row: unknown) =>
+          isRecord(row)
+            ? {
+                ...row,
+                provider: row.engine === "compose" ? composeProvider : null,
+              }
+            : row
+        )
+      : payload.projects;
+    const projects =
+      opts.status && !opts.summary && Array.isArray(rawProjects)
+        ? await profiler.measure("env_freshness_ms", () =>
+            overlayStatusEnvFreshness({
+              rows: rawProjects,
+              cwd: opts.cwd ?? process.cwd(),
+            })
+          )
+        : rawProjects;
     writeProfiledProjects({
       payload: {
         ...payload,
         ...(opts.status
           ? { ...activeRuntimeEngine(), provider: composeProvider }
           : {}),
-        projects: Array.isArray(payload.projects)
-          ? payload.projects.map((row: unknown) =>
-              isRecord(row)
-                ? {
-                    ...row,
-                    provider: row.engine === "compose" ? composeProvider : null,
-                  }
-                : row
-            )
-          : payload.projects,
+        projects,
       },
       profiler,
       started,
@@ -1367,6 +1427,10 @@ function outputProjectsJson(opts: {
   readonly runtime: Awaited<ReturnType<typeof readRuntimeProjects>>;
   readonly views: readonly ProjectView[];
   readonly metaByName: ReadonlyMap<string, ProjectMeta>;
+  readonly envFreshnessByView?: ReadonlyMap<
+    ProjectView,
+    ProjectStatusEnvFreshness
+  >;
 }): void {
   const runtimeMeta = formatRuntimeMeta({ runtime: opts.runtime });
   const payload = {
@@ -1400,24 +1464,31 @@ function outputProjectsJson(opts: {
     runtime_repair_outcome: runtimeMeta.lastRepairOutcome,
     runtime_next_step: runtimeMeta.nextStep,
     projects: opts.profiler.measureSync("projection_ms", () =>
-      opts.views.map((view) => ({
-        ...(opts.summary
+      opts.views.map((view) => {
+        const serialized = opts.summary
           ? serializeProjectSummary(view)
-          : serializeProjectView(view)),
-        provider:
-          view.engineSelection?.engine === "compose" ? opts.provider : null,
-        autostart: serializeProjectAutostart(view.autostart, {
-          globallyPaused: opts.autostartGlobal.paused,
-          starting:
-            (opts.autostartGlobal.login_run.in_progress ||
-              opts.autostartGlobal.login_run.waiting_for_engine) &&
-            view.projectId !== undefined &&
-            opts.autostartGlobal.login_run.pending.includes(view.projectId),
-        }),
-        ...(opts.includeMeta
-          ? { meta: opts.metaByName.get(view.name) ?? null }
-          : {}),
-      }))
+          : serializeProjectView(view);
+        const freshness = opts.summary
+          ? undefined
+          : opts.envFreshnessByView?.get(view);
+        return {
+          ...serialized,
+          ...statusEnvFields(serialized, freshness),
+          provider:
+            view.engineSelection?.engine === "compose" ? opts.provider : null,
+          autostart: serializeProjectAutostart(view.autostart, {
+            globallyPaused: opts.autostartGlobal.paused,
+            starting:
+              (opts.autostartGlobal.login_run.in_progress ||
+                opts.autostartGlobal.login_run.waiting_for_engine) &&
+              view.projectId !== undefined &&
+              opts.autostartGlobal.login_run.pending.includes(view.projectId),
+          }),
+          ...(opts.includeMeta
+            ? { meta: opts.metaByName.get(view.name) ?? null }
+            : {}),
+        };
+      })
     ),
   };
   writeProfiledProjects({
@@ -1481,6 +1552,7 @@ async function renderProjectDetails(opts: {
   readonly caddyIp: string | null;
   readonly runtimeOk: boolean;
   readonly meta: ProjectMeta | null;
+  readonly envFreshness?: ProjectStatusEnvFreshness | null;
 }): Promise<void> {
   const p = opts.project;
   await display.section(p.name);
@@ -1489,6 +1561,26 @@ async function renderProjectDetails(opts: {
   meta.push(["Status", p.status]);
   if (opts.branch) {
     meta.push(["Branch", opts.branch]);
+  }
+  if (
+    opts.envFreshness?.base?.stale &&
+    opts.envFreshness.base.applyCommand !== null
+  ) {
+    meta.push([
+      "Env",
+      `stale (${formatStaleEnvSummary(opts.envFreshness.base)}) — apply with: ${opts.envFreshness.base.applyCommand}`,
+    ]);
+  }
+  for (const {
+    root,
+    freshness: env,
+  } of opts.envFreshness?.worktrees.values() ?? []) {
+    if (env.stale && env.applyCommand) {
+      meta.push([
+        `Env (${root})`,
+        `stale (${formatStaleEnvSummary(env)}) — apply with: ${env.applyCommand}`,
+      ]);
+    }
   }
   if (p.inputDiagnostic) {
     meta.push(["Input diagnostic", p.inputDiagnostic.message]);
@@ -1568,26 +1660,43 @@ async function renderProjectDetails(opts: {
   }
 
   if (opts.runtimeOk && p.branchRuntime.length > 0) {
-    const branchRows = p.branchRuntime
-      .slice()
-      .sort((a, b) => a.branch.localeCompare(b.branch))
-      .map((entry) => {
-        const running = countRunningServices(entry.runtime);
-        const total = entry.runtime.services.size;
-        const state = summarizeServiceState({ running, total });
-        return [
-          entry.branch,
-          state,
-          `${running}/${total}`,
-          entry.runtime.workingDir ?? "",
-        ] as const;
-      });
+    const sortedBranches = p.branchRuntime
+      .map((entry, index) => ({ entry, index }))
+      .sort((a, b) => a.entry.branch.localeCompare(b.entry.branch));
+    const branchRows = sortedBranches.map(({ entry }) => {
+      const running = countRunningServices(entry.runtime);
+      const total = entry.runtime.services.size;
+      const state = summarizeServiceState({ running, total });
+      return [
+        entry.branch,
+        state,
+        `${running}/${total}`,
+        entry.runtime.workingDir ?? "",
+      ] as const;
+    });
 
     await display.section("Branch instances");
     await display.table({
       columns: ["Branch", "State", "Services", "Working Dir"],
       rows: branchRows,
     });
+
+    const staleBranchLines = sortedBranches.flatMap(({ entry, index }) => {
+      const freshness = opts.envFreshness?.branches.get(index);
+      if (!(freshness?.stale && freshness.applyCommand)) {
+        return [];
+      }
+      return [
+        `Branch "${entry.branch}": ${formatStaleEnvSummary(freshness)}. Apply with: ${freshness.applyCommand}`,
+      ];
+    });
+    if (staleBranchLines.length > 0) {
+      await display.panel({
+        title: "Stale branch env",
+        tone: "warn",
+        lines: staleBranchLines,
+      });
+    }
   }
 }
 

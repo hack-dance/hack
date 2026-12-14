@@ -42,7 +42,7 @@ hack="$HOME/.hack-next/bin/hack-next"
 if ! "$hack" --version >/dev/null 2>&1; then
   tmp=$(mktemp -d)
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
     --output "$tmp/hack-next-install.sh"
   sh "$tmp/hack-next-install.sh"
   rm -rf "$tmp"
@@ -75,7 +75,7 @@ does not change PATH:
 
 ```sh
 curl --fail --location --proto '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
   --output hack-next-install.sh
 sh hack-next-install.sh
 export PATH="$HOME/.hack-next/bin:$PATH"
@@ -145,10 +145,9 @@ terminal; give an agent `--no-follow`.
 ## Start a new project here
 
 `hack-next init --auto --no-interactive` writes `.hack/` without questions.
-The `5.0.0-next.34` release installed above writes services to
-`.hack/docker-compose.yml`. Newer builds that default to native-format projects
-write services to `.hack/hack.config.json`; use `--compose` on those builds for
-the legacy Compose layout. Review the generated configuration and pin or replace
+`5.0.0-next.38` writes a native-format `.hack/hack.config.json` by default; pass
+`--compose` for the legacy `.hack/docker-compose.yml` layout. Review the generated
+configuration and pin or replace
 any `:latest` base image before relying on it. Add services to the generated
 project file by hand. Set values with `hack-next env set`; for a secret, pipe
 it in so it never reaches your shell history:
@@ -201,8 +200,8 @@ A service whose start command downloads packages then exits shortly after
 `hack-next up` reported it started; `hack-next ps` shows `exited (1)`.
 
 Hack can pass the machine's CA bundle to the containers. The setting is off by
-default, also in cloud sandboxes. It is not in `5.0.0-next.34`; with that
-version use the manual lines at the end of this section.
+default, also in cloud sandboxes, and is supported in `5.0.0-next.38` (older
+builds without it can use the manual lines at the end of this section).
 
 ```sh
 hack-next config set --global containers.host_ca_bundle auto

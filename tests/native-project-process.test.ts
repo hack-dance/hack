@@ -348,16 +348,21 @@ test("wrong readiness identity never publishes a mapping and stops the owned chi
 test("startup timeout and pre-cancellation do not become readiness", async () => {
   const opts = await fixture("await Bun.sleep(10000)");
   let ready = false;
+  const interruptions: unknown[] = [];
   await expectClosedRefusal(
     serveNativeProjectGraph({
       ...opts,
       startupTimeoutMs: 30,
+      onExitDiagnostic: (source) => {
+        interruptions.push(source.startupInterrupt);
+      },
       onReady: async () => {
         ready = true;
       },
     }),
     "interrupted"
   );
+  expect(interruptions).toEqual(["deadline"]);
   const controller = new AbortController();
   controller.abort();
   await expectClosedRefusal(
@@ -372,6 +377,32 @@ test("startup timeout and pre-cancellation do not become readiness", async () =>
   );
   expect(ready).toBe(false);
 });
+test("HACK-3547: a caller stopping a live graph is distinct from its own startup timer", async () => {
+  const opts = await fixture("await Bun.sleep(10000)");
+  const controller = new AbortController();
+  const interruptions: unknown[] = [];
+  await expectClosedRefusal(
+    serveNativeProjectGraph({
+      ...opts,
+      signal: controller.signal,
+      startupTimeoutMs: 10,
+      onGroup: async () => {
+        controller.abort();
+        // Keep settlement open past the timer. The prior stop must still win.
+        await Bun.sleep(30);
+      },
+      onExitDiagnostic: (source) => {
+        interruptions.push(source.startupInterrupt);
+      },
+      onReady: async () => {
+        throw new Error("Unexpected ready publication");
+      },
+    }),
+    "interrupted"
+  );
+  expect(interruptions).toEqual(["signal"]);
+});
+
 test("failed owner preserves nonzero completion and callback failure terminates ownership", async () => {
   const opts = await fixture(
     `console.log(JSON.stringify({kind:"graph_foreground_started",phase:"started-observed",run:"${run}"})); console.log(JSON.stringify({kind:"graph_foreground_ready",run:"${run}"})); await Bun.sleep(20); process.exit(23);`

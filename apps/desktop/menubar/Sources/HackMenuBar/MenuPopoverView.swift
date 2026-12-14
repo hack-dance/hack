@@ -47,7 +47,10 @@ struct MenuPopoverView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(headerSummaryColor)
                     .lineLimit(1)
+                    .help(controller.snapshot.headerSummary)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(controller.snapshot.statusItemPresentation.accessibilityLabel)
             Spacer(minLength: 8)
             if let version = displayVersion {
                 Text(version)
@@ -58,10 +61,12 @@ struct MenuPopoverView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 4))
+                    .accessibilityLabel("Version \(version)")
             }
             HoverIconButton(
                 systemName: "arrow.clockwise",
                 help: "Refresh status",
+                accessibilityHint: "Checks hackd and project status now",
                 palette: palette,
                 disabled: controller.isRefreshing
             ) {
@@ -75,7 +80,8 @@ struct MenuPopoverView: View {
     private var headerSummaryColor: Color {
         switch controller.snapshot.statusIcon {
         case .failure: return palette.statusFailed
-        case .daemonOff: return palette.textTertiary
+        case .transitioning: return palette.statusWarning
+        case .daemonOff, .unknown: return palette.textTertiary
         case .idle, .running: return palette.textSecondary
         }
     }
@@ -101,6 +107,7 @@ struct MenuPopoverView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(palette.textSecondary)
                     .frame(width: 16)
+                    .accessibilityHidden(true)
                 Text("Open Hack Desktop")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(palette.textPrimary)
@@ -108,8 +115,11 @@ struct MenuPopoverView: View {
                 Text("⌘O")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(palette.textTertiary)
+                    .accessibilityHidden(true)
             }
         }
+        .accessibilityLabel("Open Hack Desktop")
+        .accessibilityHint("Opens the Hack Desktop window")
         .padding(.horizontal, 6)
         .padding(.vertical, 5)
     }
@@ -138,6 +148,7 @@ struct MenuPopoverView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(isError ? palette.statusFailed : palette.statusWarning)
                 .padding(.top, 1)
+                .accessibilityHidden(true)
             Text(message)
                 .font(.system(size: 11))
                 .foregroundStyle(palette.textPrimary)
@@ -152,6 +163,8 @@ struct MenuPopoverView: View {
                         .foregroundStyle(palette.textTertiary)
                 }
                 .buttonStyle(.plain)
+                .help("Dismiss error")
+                .accessibilityLabel("Dismiss error")
             }
         }
         .padding(.horizontal, 10)
@@ -170,16 +183,22 @@ struct MenuPopoverView: View {
 
     @ViewBuilder
     private var bodySection: some View {
+        let actions = controller.snapshot.daemonActions(
+            isDaemonBusy: controller.daemonBusy,
+            isRefreshing: controller.isRefreshing
+        )
         switch controller.snapshot.daemon {
         case .loading:
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
+                    .accessibilityHidden(true)
                 Text("Connecting to hackd…")
                     .font(.system(size: 12))
                     .foregroundStyle(palette.textSecondary)
                 Spacer()
             }
+            .accessibilityElement(children: .combine)
             .padding(.horizontal, 14)
             .padding(.vertical, 16)
 
@@ -188,31 +207,53 @@ struct MenuPopoverView: View {
                 title: "hack CLI not found",
                 detail: "Install hack or select a CLI in Hack Desktop settings.",
                 buttonTitle: nil,
+                buttonEnabled: false,
                 buttonAction: nil
             )
 
         case .off(let stale):
+            let button: (String, Bool) = {
+                if case .start(let title, let enabled) = actions.bodyAction {
+                    return (title, enabled)
+                }
+                return ("Start daemon", false)
+            }()
             emptyCard(
                 title: stale ? "hackd stopped unexpectedly" : "hackd is off",
                 detail: "Start the local daemon to view and control projects.",
-                buttonTitle: controller.daemonBusy ? "Starting…" : "Start daemon",
-                buttonAction: controller.daemonBusy ? nil : { controller.startDaemon() }
+                buttonTitle: button.0,
+                buttonEnabled: button.1,
+                buttonAction: button.1 ? { controller.startDaemon() } : nil
             )
 
         case .mismatch:
+            let button: (String, Bool) = {
+                if case .restart(let title, let enabled) = actions.bodyAction {
+                    return (title, enabled)
+                }
+                return ("Restart daemon", false)
+            }()
             emptyCard(
                 title: "Daemon version mismatch",
                 detail: "Restart hackd so it matches your installed hack CLI.",
-                buttonTitle: controller.daemonBusy ? "Restarting…" : "Restart daemon",
-                buttonAction: controller.daemonBusy ? nil : { controller.restartDaemon() }
+                buttonTitle: button.0,
+                buttonEnabled: button.1,
+                buttonAction: button.1 ? { controller.restartDaemon() } : nil
             )
 
         case .error:
+            let button: (String, Bool) = {
+                if case .retry(let title, let enabled) = actions.bodyAction {
+                    return (title, enabled)
+                }
+                return ("Retry", true)
+            }()
             emptyCard(
                 title: "Daemon unavailable",
                 detail: "Could not read project state from hackd.",
-                buttonTitle: "Retry",
-                buttonAction: { controller.refreshNow() }
+                buttonTitle: button.0,
+                buttonEnabled: button.1,
+                buttonAction: button.1 ? { controller.refreshNow() } : nil
             )
 
         case .running:
@@ -224,6 +265,7 @@ struct MenuPopoverView: View {
         title: String,
         detail: String,
         buttonTitle: String?,
+        buttonEnabled: Bool,
         buttonAction: (() -> Void)?
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -243,10 +285,14 @@ struct MenuPopoverView: View {
                         .foregroundStyle(palette.surface)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5)
-                        .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 6))
+                        .background(
+                            (buttonEnabled ? palette.textPrimary : palette.textTertiary),
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
                 }
                 .buttonStyle(.plain)
-                .disabled(buttonAction == nil)
+                .disabled(!buttonEnabled || buttonAction == nil)
+                .accessibilityLabel(buttonTitle)
                 .padding(.top, 2)
             }
         }
@@ -256,36 +302,25 @@ struct MenuPopoverView: View {
     }
 
     private var projectsListSection: some View {
-        let running = controller.snapshot.runningProjects
-        let attention = controller.snapshot.attentionProjects
-        let stopped = controller.snapshot.stoppedProjects
-        let inlineStopped = running.isEmpty && attention.isEmpty && stopped.count <= 5
-        let visibleCount = running.count + attention.count + ((inlineStopped || showStopped) ? stopped.count : (stopped.isEmpty ? 0 : 1))
+        let sections = controller.snapshot.projectSections
+        let visibleCount = sections.reduce(0) { count, section in
+            if section.collapsible {
+                return count + (showStopped ? section.projects.count : 1)
+            }
+            return count + section.projects.count
+        }
 
         let listContent = VStack(alignment: .leading, spacing: 2) {
-            if !running.isEmpty {
-                sectionLabel("RUNNING")
-                ForEach(running) { project in
-                    projectRow(project)
-                }
-            }
-
-            if !attention.isEmpty {
-                sectionLabel("NEEDS ATTENTION")
-                    .padding(.top, running.isEmpty ? 0 : 4)
-                ForEach(attention) { project in
-                    projectRow(project)
-                }
-            }
-
-            if !stopped.isEmpty {
-                if inlineStopped {
-                    sectionLabel("STOPPED")
-                    ForEach(stopped) { project in
+            ForEach(Array(sections.enumerated()), id: \.element.kind) { index, section in
+                if section.collapsible {
+                    stoppedDisclosure(section.projects, title: section.title)
+                        .padding(.top, index == 0 ? 0 : 2)
+                } else {
+                    sectionLabel(section.title)
+                        .padding(.top, index == 0 ? 0 : 4)
+                    ForEach(section.projects) { project in
                         projectRow(project)
                     }
-                } else {
-                    stoppedDisclosure(stopped)
                 }
             }
         }
@@ -298,6 +333,7 @@ struct MenuPopoverView: View {
                     title: "No registered projects",
                     detail: "Run `hack init` inside a repository to register it.",
                     buttonTitle: nil,
+                    buttonEnabled: false,
                     buttonAction: nil
                 )
             } else if visibleCount > 6 {
@@ -319,9 +355,10 @@ struct MenuPopoverView: View {
             .padding(.horizontal, 8)
             .padding(.top, 4)
             .padding(.bottom, 2)
+            .accessibilityAddTraits(.isHeader)
     }
 
-    private func stoppedDisclosure(_ stopped: [MenuProject]) -> some View {
+    private func stoppedDisclosure(_ stopped: [MenuProject], title: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             PopoverActionRow(palette: palette, action: { showStopped.toggle() }) {
                 HStack(spacing: 6) {
@@ -329,12 +366,16 @@ struct MenuPopoverView: View {
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(palette.textTertiary)
                         .frame(width: 12)
-                    Text("Stopped (\(stopped.count))")
+                        .accessibilityHidden(true)
+                    Text(title)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(palette.textSecondary)
                     Spacer()
                 }
             }
+            .accessibilityLabel("Stopped projects, \(stopped.count)")
+            .accessibilityValue(showStopped ? "Expanded" : "Collapsed")
+            .accessibilityHint(showStopped ? "Hides stopped projects" : "Shows stopped projects")
             .padding(.top, 2)
 
             if showStopped {
@@ -347,9 +388,14 @@ struct MenuPopoverView: View {
 
     private func projectRow(_ project: MenuProject) -> some View {
         let isBusy = controller.busyProjects.contains(project.id)
+        let actions = controller.snapshot.projectActions(
+            for: project,
+            isProjectBusy: isBusy,
+            isDaemonBusy: controller.daemonBusy
+        )
         return ProjectRowView(
             project: project,
-            isBusy: isBusy,
+            actions: actions,
             palette: palette,
             onOpen: { controller.openProjectURL(project) },
             onLogs: { controller.openProjectLogs(project) },
@@ -361,42 +407,60 @@ struct MenuPopoverView: View {
     // MARK: - Daemon footer
 
     private var daemonFooterRow: some View {
-        HStack(spacing: 8) {
+        let actions = controller.snapshot.daemonActions(
+            isDaemonBusy: controller.daemonBusy,
+            isRefreshing: controller.isRefreshing
+        )
+        return HStack(spacing: 8) {
             Circle()
                 .fill(daemonDotColor)
                 .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
             Text(daemonLabel)
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(palette.textSecondary)
                 .lineLimit(1)
             Spacer()
-            if controller.daemonBusy {
+            if actions.footerShowsProgress {
                 ProgressView()
                     .controlSize(.mini)
+                    .accessibilityLabel("Updating hackd")
             } else {
-                if controller.snapshot.logPath != nil {
-                    FooterTextButton(title: "Logs", palette: palette) {
+                if actions.footerShowLogs {
+                    FooterTextButton(
+                        title: "Logs",
+                        accessibilityLabel: "Open hackd logs",
+                        palette: palette
+                    ) {
                         controller.openDaemonLogs()
                     }
                 }
-                switch controller.snapshot.daemon {
-                case .running:
-                    FooterTextButton(title: "Restart", palette: palette) {
-                        controller.restartDaemon()
-                    }
-                    FooterTextButton(title: "Stop", palette: palette) {
-                        controller.stopDaemon()
-                    }
-                case .off:
-                    FooterTextButton(title: "Start", palette: palette) {
+                if actions.footerShowStart {
+                    FooterTextButton(
+                        title: "Start",
+                        accessibilityLabel: "Start hackd",
+                        palette: palette
+                    ) {
                         controller.startDaemon()
                     }
-                case .mismatch:
-                    FooterTextButton(title: "Restart", palette: palette) {
+                }
+                if actions.footerShowRestart {
+                    FooterTextButton(
+                        title: "Restart",
+                        accessibilityLabel: "Restart hackd",
+                        palette: palette
+                    ) {
                         controller.restartDaemon()
                     }
-                default:
-                    EmptyView()
+                }
+                if actions.footerShowStop {
+                    FooterTextButton(
+                        title: "Stop",
+                        accessibilityLabel: "Stop hackd",
+                        palette: palette
+                    ) {
+                        controller.stopDaemon()
+                    }
                 }
             }
         }
@@ -441,7 +505,7 @@ struct MenuPopoverView: View {
                 }
                 Spacer()
                 Toggle(
-                    "",
+                    "Start at login",
                     isOn: Binding(
                         get: { controller.startAtLogin },
                         set: { controller.setStartAtLogin($0) }
@@ -451,6 +515,8 @@ struct MenuPopoverView: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .disabled(!controller.startAtLoginAvailable)
+                .accessibilityLabel("Start at login")
+                .accessibilityHint(controller.startAtLoginNote ?? "Launches Hack Menu Bar when you sign in")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -464,8 +530,11 @@ struct MenuPopoverView: View {
                     Text("⌘Q")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.textTertiary)
+                        .accessibilityHidden(true)
                 }
             }
+            .accessibilityLabel("Quit Hack Menu Bar")
+            .accessibilityHint("Closes the menu bar helper without stopping hackd or running projects")
             .padding(.horizontal, 6)
             .padding(.bottom, 5)
         }
@@ -482,7 +551,7 @@ struct MenuPopoverView: View {
 
 private struct ProjectRowView: View {
     let project: MenuProject
-    let isBusy: Bool
+    let actions: ProjectActions
     let palette: Palette
     let onOpen: () -> Void
     let onLogs: () -> Void
@@ -505,6 +574,7 @@ private struct ProjectRowView: View {
             Circle()
                 .fill(dotColor)
                 .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(project.name)
@@ -518,61 +588,58 @@ private struct ProjectRowView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
-                if project.state == .running || project.state == .degraded {
+                if actions.canOpen {
+                    onOpen()
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(project.name), \(project.state.accessibilityLabel), \(project.subtitle)")
+            .accessibilityHint(actions.openHelp ?? "")
+            .accessibilityAddTraits(actions.canOpen ? .isButton : [])
+            .accessibilityAction {
+                if actions.canOpen {
                     onOpen()
                 }
             }
 
             Spacer(minLength: 6)
 
-            if isBusy || project.state == .stopping {
+            switch actions.lifecycle {
+            case .busy(let help):
                 ProgressView()
                     .controlSize(.mini)
-                    .help(project.state == .stopping ? "Stopping \(project.name)" : "Working…")
+                    .help(help)
+                    .accessibilityLabel(help)
                     .padding(.trailing, 4)
-            } else {
-                HStack(spacing: 2) {
-                    if (project.state == .running || project.state == .degraded), project.openURL != nil {
-                        HoverIconButton(
-                            systemName: "arrow.up.right",
-                            help: "Open \(project.subtitle)",
-                            palette: palette,
-                            action: onOpen
-                        )
-                    }
-                    if project.repoRoot != nil && project.state != .stopped {
-                        HoverIconButton(
-                            systemName: "doc.text",
-                            help: "View logs",
-                            palette: palette,
-                            action: onLogs
-                        )
-                    }
-                    if project.state == .running || project.state == .degraded || project.state == .starting {
-                        HoverIconButton(
-                            systemName: "stop.fill",
-                            help: "Stop \(project.name)",
-                            palette: palette,
-                            disabled: !project.canAct,
-                            action: onStop
-                        )
-                    } else if project.state == .unknown {
-                        HoverIconButton(
-                            systemName: "play.fill",
-                            help: "Status unknown",
-                            palette: palette,
-                            disabled: true,
-                            action: {}
-                        )
-                    } else {
-                        HoverIconButton(
-                            systemName: "play.fill",
-                            help: "Start \(project.name)",
-                            palette: palette,
-                            disabled: !project.canAct,
-                            action: onStart
-                        )
-                    }
+            case .stop(let enabled, let help):
+                actionButtons {
+                    HoverIconButton(
+                        systemName: "stop.fill",
+                        help: help,
+                        palette: palette,
+                        disabled: !enabled,
+                        action: onStop
+                    )
+                }
+            case .start(let enabled, let help):
+                actionButtons {
+                    HoverIconButton(
+                        systemName: "play.fill",
+                        help: help,
+                        palette: palette,
+                        disabled: !enabled,
+                        action: onStart
+                    )
+                }
+            case .unavailable(let help):
+                actionButtons {
+                    HoverIconButton(
+                        systemName: "questionmark.circle",
+                        help: help,
+                        palette: palette,
+                        disabled: true,
+                        action: {}
+                    )
                 }
             }
         }
@@ -584,6 +651,29 @@ private struct ProjectRowView: View {
         )
         .onHover { hovering in
             isHovering = hovering
+        }
+    }
+
+    @ViewBuilder
+    private func actionButtons<Trailing: View>(@ViewBuilder trailing: () -> Trailing) -> some View {
+        HStack(spacing: 2) {
+            if actions.canOpen, let openHelp = actions.openHelp {
+                HoverIconButton(
+                    systemName: "arrow.up.right",
+                    help: openHelp,
+                    palette: palette,
+                    action: onOpen
+                )
+            }
+            if actions.canViewLogs, let logsHelp = actions.logsHelp {
+                HoverIconButton(
+                    systemName: "doc.text",
+                    help: logsHelp,
+                    palette: palette,
+                    action: onLogs
+                )
+            }
+            trailing()
         }
     }
 }
@@ -613,6 +703,7 @@ private struct PopoverActionRow<Content: View>: View {
 private struct HoverIconButton: View {
     let systemName: String
     let help: String
+    var accessibilityHint: String? = nil
     let palette: Palette
     var disabled: Bool = false
     let action: () -> Void
@@ -632,12 +723,15 @@ private struct HoverIconButton: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .help(help)
+        .accessibilityLabel(help)
+        .accessibilityHint(accessibilityHint ?? "")
         .onHover { isHovering = $0 }
     }
 }
 
 private struct FooterTextButton: View {
     let title: String
+    var accessibilityLabel: String? = nil
     let palette: Palette
     let action: () -> Void
     @State private var isHovering = false
@@ -655,6 +749,7 @@ private struct FooterTextButton: View {
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel ?? title)
         .onHover { isHovering = $0 }
     }
 }

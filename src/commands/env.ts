@@ -21,7 +21,13 @@ import {
   parseMaterializeScopeOption,
 } from "../cli/env-arguments.ts";
 import { resolveRequestedEnvName } from "../cli/env-selection.ts";
-import { optEnv, optJson, optPath, optProject } from "../cli/options.ts";
+import {
+  optBranch,
+  optEnv,
+  optJson,
+  optPath,
+  optProject,
+} from "../cli/options.ts";
 import {
   parseProjectSelectorOption,
   resolveRegisteredProjectOption,
@@ -94,6 +100,7 @@ import {
   findProjectContext,
   parseEnvConfigSelection,
   resolveEffectiveProjectName,
+  sanitizeBranchSlug,
   sanitizeProjectSlug,
 } from "../lib/project.ts";
 import {
@@ -163,6 +170,7 @@ import {
   provisionEncryptedFileKey,
   resolveSecretStore,
 } from "../lib/secret-store.ts";
+import { fixProjectEnvFilePerms } from "../lib/secrets-hygiene.ts";
 import { run } from "../lib/shell.ts";
 import { CONTAINER_ONLY_HOSTS, HOST_LOOPBACK } from "../lib/vetted-env.ts";
 import { display } from "../ui/display.ts";
@@ -438,6 +446,17 @@ const protectSpec = defineCommand({
   subcommands: [],
 } as const);
 
+const fixPermsSpec = defineCommand({
+  name: "fix-perms",
+  summary: "Tighten permissions on project env files to 0600",
+  description:
+    "Set mode 0600 on group/other-readable machine-local env layers, plaintext .hack/.env* files, and generated env/override files in .hack/ owned by the current user. Changes file permissions only and leaves file contents, .gitignore, symlinks, and adoption-pinned overrides untouched.",
+  group: "Project",
+  options: [optPath, optProject, optJson],
+  positionals: [],
+  subcommands: [],
+} as const);
+
 const explainSpec = defineCommand({
   name: "explain",
   summary: "Explain a resolved env value without revealing it",
@@ -449,9 +468,9 @@ const explainSpec = defineCommand({
 
 const applySpec = defineCommand({
   name: "apply",
-  summary: "Recreate one service with its resolved env",
+  summary: "Recreate services with their resolved env",
   group: "Project",
-  options: [optPath, optProject, optEnv, optJson, optService],
+  options: [optPath, optProject, optBranch, optEnv, optJson, optService],
   positionals: [],
   subcommands: [],
 } as const);
@@ -891,6 +910,7 @@ async function resolveProjectForEnv(opts: {
   readonly ctx: CliContext;
   readonly pathOpt: string | undefined;
   readonly projectOpt: string | undefined;
+  readonly allowUnmigrated?: boolean;
 }): Promise<ProjectContext> {
   if (opts.pathOpt && opts.projectOpt !== undefined) {
     throw new CliUsageError("Use either --path or --project (not both).");
@@ -902,7 +922,9 @@ async function resolveProjectForEnv(opts: {
       (await resolveRegisteredProjectOption({
         projectOpt: opts.projectOpt,
       }));
-    await assertEnvMigrationFinished(registered);
+    if (opts.allowUnmigrated !== true) {
+      await assertEnvMigrationFinished(registered);
+    }
     return registered;
   }
 
@@ -915,7 +937,9 @@ async function resolveProjectForEnv(opts: {
   if (!project) {
     throw new MissingProjectContextError();
   }
-  await assertEnvMigrationFinished(project);
+  if (opts.allowUnmigrated !== true) {
+    await assertEnvMigrationFinished(project);
+  }
   return project;
 }
 
@@ -2089,26 +2113,38 @@ const handleEnvApply: CommandHandlerFor<typeof applySpec> = async ({
   ctx,
   args,
 }): Promise<number> => {
+  // Validate --env and --service before project discovery so value-bearing
+  // arguments are refused without echoing them or touching project files.
+  const envName = resolveRequestedEnvName({ envOption: args.options.env });
   const service = parseApplyServiceOption({
     serviceName: args.options.service,
   });
-  const envName = resolveRequestedEnvName({ envOption: args.options.env });
   const project = await resolveProjectForEnv({
     ctx,
     pathOpt: args.options.path,
     projectOpt: args.options.project,
   });
-  // The same CLI restarts the service: a different `hack` on PATH may not
+  const trimmedBranch = args.options.branch?.trim() ?? "";
+  let branchArg: string | null = null;
+  if (trimmedBranch.length > 0) {
+    branchArg = trimmedBranch.startsWith("-")
+      ? sanitizeBranchSlug(trimmedBranch) || "branch"
+      : trimmedBranch;
+  }
+  // The same CLI restarts the instance: a different `hack` on PATH may not
   // read this project at all (HACK-2927).
   const invocation = await resolveHackInvocation({ self: true });
   const command = [
     invocation.bin,
     ...invocation.args,
     "restart",
-    service,
+    ...(service ? [service] : []),
     "--path",
     project.projectRoot,
   ];
+  if (branchArg !== null) {
+    command.push("--branch", branchArg);
+  }
   // Forward only the validated selection, never the raw argument.
   if (envName !== undefined) {
     command.push("--env", envName ?? "base");
@@ -3841,6 +3877,77 @@ const handleEnvOverlayAdd: CommandHandlerFor<typeof overlayAddSpec> = async ({
   return 0;
 };
 
+const handleEnvFixPerms: CommandHandlerFor<typeof fixPermsSpec> = async ({
+  ctx,
+  args,
+}): Promise<number> => {
+  const project = await resolveProjectForEnv({
+    ctx,
+    pathOpt: args.options.path,
+    projectOpt: args.options.project,
+    allowUnmigrated: true,
+  });
+  const result = await fixProjectEnvFilePerms({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+  });
+  if (args.options.json === true) {
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          project: await resolveProjectName(project),
+          fixed: result.fixed.map((item) => ({
+            path: item.path,
+            previous_mode: item.previousMode,
+            mode: item.mode,
+          })),
+          already_private: result.alreadyPrivate.map((item) => ({
+            path: item.path,
+            mode: item.mode,
+          })),
+          skipped: result.skipped.map((item) => ({
+            path: item.path,
+            mode: item.mode,
+            reason: item.reason,
+          })),
+          errors: result.errors.map((item) => ({
+            path: item.path,
+            mode: item.mode,
+            reason: item.reason,
+          })),
+        },
+        null,
+        2
+      )}\n`
+    );
+    return result.errors.length > 0 ? 1 : 0;
+  }
+
+  for (const item of result.fixed) {
+    process.stdout.write(
+      `Fixed ${item.path} (${item.previousMode} -> ${item.mode})\n`
+    );
+  }
+  for (const item of result.skipped) {
+    process.stdout.write(`Skipped ${item.path}: ${item.reason}\n`);
+  }
+  for (const item of result.errors) {
+    process.stderr.write(`Failed ${item.path}: ${item.reason}\n`);
+  }
+  if (
+    result.fixed.length === 0 &&
+    result.skipped.length === 0 &&
+    result.errors.length === 0
+  ) {
+    process.stdout.write(
+      result.alreadyPrivate.length > 0
+        ? "All project env files are already private (0600).\n"
+        : "No loose project env files found.\n"
+    );
+  }
+  return result.errors.length > 0 ? 1 : 0;
+};
+
 export const envCommand = defineCommand({
   name: "env",
   summary: "Set project env vars and local secrets",
@@ -3852,6 +3959,7 @@ export const envCommand = defineCommand({
     envMigrateCommand,
     withHandler(listSpec, withEnvKeyOverride(handleEnvList)),
     withHandler(protectSpec, handleEnvProtect),
+    withHandler(fixPermsSpec, handleEnvFixPerms),
     withHandler(getSpec, withEnvKeyOverride(handleEnvGet)),
     withHandler(explainSpec, handleEnvExplain),
     withHandler(applySpec, handleEnvApply),

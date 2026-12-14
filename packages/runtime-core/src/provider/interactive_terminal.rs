@@ -592,15 +592,39 @@ mod tests {
 
     #[test]
     fn idle_frontend_loss_closes_pending_owner_admission() {
+        // A parallel fork can hold a macOS socket pair open (HACK-2745).
+        crate::provider::run_isolated(
+            "provider::interactive_terminal::tests::idle_frontend_loss_child",
+            crate::provider::ISOLATED_HANG_GUARD,
+        );
+    }
+
+    #[test]
+    #[ignore = "isolated child launched by idle_frontend_loss_closes_pending_owner_admission"]
+    fn idle_frontend_loss_child() {
         let (input, mut frontend) = UnixStream::pair().unwrap();
         frontend.write_all(&[0; 4]).unwrap();
         let (leash, _) = Leash::receive(input.into()).unwrap();
         let (control, mut owner) = UnixStream::pair().unwrap();
-        let watch = leash.watch_control(&control).unwrap();
+        let mut watch = leash.watch_control(&control).unwrap();
+        owner.set_nonblocking(true).unwrap();
+        assert_eq!(
+            owner.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         drop(frontend);
-        // Keep control open so EOF proves the watcher shut down the socket.
+
+        // On macOS a blocking read can miss the wakeup from a concurrent
+        // shutdown even though a subsequent read observes EOF (HACK-2993).
+        // Wait for the watcher itself, without dropping the guard or control.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !watch.thread.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline, "frontend watcher did not exit");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        watch.thread.take().unwrap().join().unwrap();
         assert_eq!(owner.read(&mut [0]).unwrap(), 0);
-        drop(watch);
+        drop(control);
     }
 
     #[test]

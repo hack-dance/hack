@@ -11,6 +11,11 @@ lifecycle API. A successful command result is not application health or readines
 
 ## Input rules
 
+When you omit all three project selectors, the server checks its working
+directory. Most project tools can use an unregistered project there.
+`hack.project.instances` always needs a registered project. For a named
+project, root or path, use `hack.projects.list` to check the registration.
+
 Schema-optional selectors can still have conditional requirements. `hack.project.init` requires `path` or `repoRoot`. Do not provide conflicting selectors. `service` and `services`, `compose` and `loki`, profiles and runtime selection interact through the command handler. The schema does not promise every combination succeeds.
 
 Run and exec time out after 120000 ms by default. Init uses a 180000 ms child timeout and exposes no timeout input. Log tail collection defaults to 200 events and 5000 ms. These are handler fallbacks, not schema defaults. An omitted log `tail` can be forwarded to the CLI, which has its own default. For work longer than a few minutes, use `hack.project.command.start` and read it with `hack.project.command.read`.
@@ -36,8 +41,8 @@ Project status. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
 | `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
@@ -49,8 +54,8 @@ Start project. Class: additive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
 | `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
@@ -62,8 +67,8 @@ Stop project. Class: destructive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
 | `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
@@ -75,8 +80,8 @@ Restart project. Class: additive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
 | `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
@@ -88,8 +93,8 @@ Run command in service container. Class: destructive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
 | `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
@@ -105,8 +110,8 @@ Snapshot logs. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
 | `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
@@ -126,8 +131,8 @@ Tail logs. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
 | `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
@@ -149,8 +154,8 @@ Resolve project URL. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
 | `target` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Target host or subdomain |
@@ -162,8 +167,8 @@ Initialize project. Class: destructive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `name` | Optional | string | Project slug |
 | `devHost` | Optional | string | DEV_HOST override |
@@ -179,8 +184,8 @@ Exec command in running service. Class: destructive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
 | `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
@@ -196,8 +201,8 @@ Diagnose project setup. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
 
@@ -208,8 +213,8 @@ Explain env key. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `env` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Env overlay name; 'base' or 'default' selects base layers only |
 | `service` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Env scope: 'global' or a compose service name |
@@ -223,8 +228,8 @@ List env keys. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `env` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Env overlay name; 'base' or 'default' selects base layers only |
 | `service` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Env scope: 'global' or a compose service name |
@@ -236,8 +241,8 @@ List project instances. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 
 
@@ -288,8 +293,8 @@ Start a background command. Class: destructive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree instance to start the command on |
 | `operation` | Required | "exec" or "run" | exec or run |
@@ -308,8 +313,8 @@ Read a background command. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree instance the command was started on |
 | `commandId` | Required | string; `^cmd_[a-z0-9]{26}$` | Background command id from hack.project.command.start |
@@ -324,8 +329,8 @@ Inspect a background command. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree instance the command was started on |
 | `commandId` | Required | string; `^cmd_[a-z0-9]{26}$` | Background command id from hack.project.command.start |
@@ -337,8 +342,8 @@ Cancel a background command. Class: destructive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
-| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path. |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots. |
 | `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 | `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree instance the command was started on |
 | `commandId` | Required | string; `^cmd_[a-z0-9]{26}$` | Background command id from hack.project.command.start |

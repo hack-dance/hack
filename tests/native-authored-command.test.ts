@@ -82,6 +82,7 @@ async function fixture() {
     root,
     selected: { kind: "native" as const, projectRoot: root },
     options: { cwd: root, operation: "up" as const },
+    setup: () => Promise.resolve(0),
     env: {
       HACK_RUNTIME_BACKEND: "native",
       HACK_NATIVE_BINARY: join(root, "explicit-native"),
@@ -1955,6 +1956,28 @@ onDarwinTest(
       })
     ).toBe(0);
     const settings = pool?.settings;
+    const restarts: Startup[] = [];
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        env,
+        options: { cwd: selected.root, operation: "restart" },
+        serve: (startup) => {
+          restarts.push(startup);
+          return Promise.resolve(0);
+        },
+      })
+    ).toBe(0);
+    expect(restarts).toHaveLength(1);
+    const restart = restarts[0];
+    expect(restart?.pool?.settings).toEqual(settings);
+    expect(restart?.pool?.starting).toBeFunction();
+    expect(restart?.pool?.started).toBeFunction();
+    expect(restart?.pool?.onLeaseWait).toBeFunction();
+    expect(restart?.images?.env?.XDG_CONFIG_HOME).toBe(config);
+    expect(restart?.images?.starting).toBeFunction();
+    expect(restart?.images?.resolved).toBeFunction();
+    expect(restart?.images?.onWait).toBeFunction();
     // Approved hosts are kept sorted, as for a Compose-format start.
     expect(settings).toEqual({
       sharedSource: false,

@@ -21,6 +21,12 @@ pub struct ServiceExecResult {
     pub stdout_base64: String,
     pub stderr_base64: String,
     pub truncated: bool,
+    /// True when `service_exec_inner` confirmed unchanged container `StartedAt`,
+    /// provider pin, and (when foreground-owned) a healthy post-exec foreground
+    /// owner status (including `Publishers::observe_readonly` and dependency
+    /// checks) immediately after exec exit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub post_verified: bool,
 }
 
 /// Bind an explicit service operation to the exact reviewed graph receipt.
@@ -283,6 +289,18 @@ pub fn service_exec_pinned_with_environment(
     service_exec_pinned_inner(candidate, options, Some(managed), &|| Ok(()))
 }
 
+/// Caller-pinned service exec with fresh private environment values and a
+/// caller-liveness check evaluated before and during lease acquisition and at
+/// the final pre-effect boundary before command dispatch.
+pub fn service_exec_pinned_with_environment_checked(
+    candidate: &Candidate,
+    options: PinnedServiceExecOptions<'_>,
+    managed: &super::super::managed_environment::Managed,
+    live: &dyn Fn() -> Result<(), CandidateError>,
+) -> Result<ServiceExecResult, CandidateError> {
+    service_exec_pinned_inner(candidate, options, Some(managed), live)
+}
+
 fn service_exec_pinned_inner(
     candidate: &Candidate,
     options: PinnedServiceExecOptions<'_>,
@@ -478,12 +496,49 @@ fn service_exec_inner(
             "Service identity changed after exec; command effects may have occurred. No request was replayed.",
         ));
     }
+    let has_foreground_owner = receipt.relay_startup.is_some();
+    let run_id = receipt.run.clone();
+    let expected_generation = options.expected_generation.to_owned();
+    drop(engine);
+    let post_verified = if !has_foreground_owner {
+        true
+    } else {
+        post_exec_owner_verified(candidate, &run_id, &expected_generation)
+    };
     Ok(ServiceExecResult {
         exit_code: result.exit_code,
         stdout_base64: base64::engine::general_purpose::STANDARD.encode(result.stdout),
         stderr_base64: base64::engine::general_purpose::STANDARD.encode(result.stderr),
         truncated: result.truncated,
+        post_verified,
     })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn owner_status_confirms_post_exec(value: &Value, run: &str, expected_generation: &str) -> bool {
+    value["ok"] == true
+        && value["run"].as_str() == Some(run)
+        && value["phase"].as_str() == Some("ready-observed")
+        && value["generation"].as_str() == Some(expected_generation)
+        && value["foreground_alive"] == true
+        && value["journal_incomplete"] == false
+        && value["runtime_verified"] == true
+        && value["runtime_error"].is_null()
+}
+
+#[cfg(target_os = "macos")]
+fn post_exec_owner_verified(candidate: &Candidate, run: &str, expected_generation: &str) -> bool {
+    foreground::request_status_bounded(candidate, run, Duration::from_secs(5))
+        .is_ok_and(|value| owner_status_confirms_post_exec(&value, run, expected_generation))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn post_exec_owner_verified(
+    _candidate: &Candidate,
+    _run: &str,
+    _expected_generation: &str,
+) -> bool {
+    false
 }
 
 #[cfg(any(
@@ -1028,6 +1083,105 @@ mod tests {
                     .code,
                 "graph_service_exec_environment_changed"
             );
+        }
+    }
+
+    #[test]
+    fn owner_status_confirms_post_exec_requires_verified_publishers_and_generation() {
+        let run = "a".repeat(32);
+        let generation = "b".repeat(64);
+        let healthy = json!({
+            "ok": true,
+            "run": run,
+            "phase": "ready-observed",
+            "generation": generation,
+            "foreground_alive": true,
+            "journal_incomplete": false,
+            "runtime_verified": true,
+            "runtime_error": Value::Null,
+        });
+        assert!(owner_status_confirms_post_exec(&healthy, &run, &generation));
+
+        for degraded in [
+            json!({
+                "ok": true,
+                "run": run,
+                "phase": "ready-observed",
+                "generation": generation,
+                "foreground_alive": true,
+                "journal_incomplete": true,
+                "runtime_verified": true,
+                "runtime_error": Value::Null,
+            }),
+            json!({
+                "ok": true,
+                "run": run,
+                "phase": "ready-observed",
+                "generation": generation,
+                "foreground_alive": true,
+                "runtime_verified": true,
+                "runtime_error": Value::Null,
+            }),
+            json!({
+                "ok": true,
+                "run": run,
+                "phase": "ready-observed",
+                "generation": generation,
+                "foreground_alive": true,
+                "journal_incomplete": false,
+                "runtime_verified": false,
+                "runtime_error": "publisher_exited",
+            }),
+            json!({
+                "ok": true,
+                "run": run,
+                "phase": "ready-observed",
+                "generation": generation,
+                "foreground_alive": true,
+                "journal_incomplete": false,
+                "runtime_verified": false,
+                "runtime_error": "publisher_exit_pending",
+            }),
+            json!({
+                "ok": true,
+                "run": run,
+                "phase": "sleeping",
+                "generation": generation,
+                "foreground_alive": true,
+                "journal_incomplete": false,
+                "runtime_verified": true,
+                "runtime_error": Value::Null,
+            }),
+            json!({
+                "ok": true,
+                "run": run,
+                "phase": "ready-observed",
+                "generation": "c".repeat(64),
+                "foreground_alive": true,
+                "journal_incomplete": false,
+                "runtime_verified": true,
+                "runtime_error": Value::Null,
+            }),
+            json!({
+                "ok": true,
+                "run": run,
+                "phase": "ready-observed",
+                "generation": generation,
+                "foreground_alive": false,
+                "journal_incomplete": false,
+                "runtime_verified": true,
+                "runtime_error": Value::Null,
+            }),
+            json!({
+                "ok": false,
+                "code": "graph_owner_unavailable",
+            }),
+        ] {
+            assert!(!owner_status_confirms_post_exec(
+                &degraded,
+                &run,
+                &generation
+            ));
         }
     }
 }

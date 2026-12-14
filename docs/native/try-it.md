@@ -1,15 +1,18 @@
 # Try the native backend (beta)
 
-This page takes one project to the native backend and back. You need an Apple
-Silicon Mac. Read [what works and known limits](limits.md) first, and use a project
-you can afford to break.
+This page takes one project to the native backend (Hack VMM on Apple Silicon
+macOS) and back. You need an Apple Silicon Mac. Read
+[what works and known limits](limits.md) first, and use a project you can afford
+to break.
 
 Linux developers can separately exercise the owned v5.1 KVM runtime using the
 [Linux development runbook](linux-kvm.md). That component path is not yet the
 installed native CLI workflow described here.
 
-Nothing here changes your stable Hack. Stable `hack`, `~/.hack` and your Compose
-projects keep working the whole time.
+Published stable Hack (`v4.3.1`, installed as `hack`) runs Docker Compose only.
+Nothing here changes your stable Hack: `hack`, `~/.hack`, and your Compose/Docker
+volumes keep working the whole time. The native preview ships today through the
+opt-in `hack-next` v5 candidate channel (`v5.0.0-next.38`).
 
 ## 1. Install the candidate
 
@@ -19,7 +22,7 @@ it, then run it:
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.36/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
   --output hack-next-install.sh
 less hack-next-install.sh
 sh hack-next-install.sh
@@ -47,7 +50,7 @@ A `hack-next` install keeps each version in its own folder. The paths below
 support the manual alternatives. Set `V` to your installed version:
 
 ```sh
-V=5.0.0-next.36   # the version you installed; `hack-next --manager status` shows it
+V=5.0.0-next.38   # the version you installed; `hack-next --manager status` shows it
 NATIVE="$HOME/.hack-next/versions/$V/bundle/hack-native"
 NATIVE_HOME=$("$HOME/.hack-next/bin/hack-next" --manager status | jq -r '.native_home // empty')
 # Older managers keep private homes per version.
@@ -59,7 +62,8 @@ NATIVE_HOME=${NATIVE_HOME:-"$HOME/.hack-next/versions/$V/native-home"}
 ```
 
 Setup lists each file, its exact compressed byte length, source host, pinned SHA-256 and
-destination, then asks once. It downloads the pinned SmolVM, engine, guest
+destination, then asks once. It verifies the bundled Hack VMM (`hack-vmm`, `libkrun`,
+`libkrunfw.5.dylib`, guest rootfs, and disk templates) and downloads the engine, guest
 packages and image builder, verifies every hash before preparation, and ends with the development
 profile probe. It needs no administrator password or keychain access. Rerun after
 an interrupted download to resume or restart safely. A complete matching install
@@ -108,7 +112,6 @@ With all inputs already on disk, setup can run without any network access:
 
 ```sh
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime setup \
-  --archive /absolute/smolvm-archive.tar.gz \
   --engine-archive /absolute/docker-archive.tgz \
   --network-tools-directory /absolute/private/pinned-apks
 ```
@@ -116,7 +119,6 @@ With all inputs already on disk, setup can run without any network access:
 The individual manual commands also keep working:
 
 ```sh
-"$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare --archive /absolute/smolvm-archive.tar.gz
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare-engine --archive /absolute/docker-archive.tgz
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare-network-tools --directory /absolute/private/pinned-apks
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime probe --profile development --json
@@ -129,14 +131,26 @@ each command.
 
 ## 3. Check the project
 
-Ask Hack whether the project can run on native before you start it:
+For a project with a native-format `.hack/hack.config.json`, run
+`"$HOME/.hack-next/bin/hack-next" config validate` in the project directory.
+The following preflight checks a project that uses a Compose file.
 
 ```sh
-"$HOME/.hack-next/bin/hack-next" doctor --path /absolute/project
+"$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project
 ```
 
-Compose is the default for stable v5. On Apple Silicon macOS, `hack-next`
-selects native. If the project uses a Compose
+Published stable Hack (`v4.3.1`) uses Docker Compose. On Apple Silicon macOS,
+the separate `hack-next` candidate command (`"$HOME/.hack-next/bin/hack-next"`)
+selects **native (`hack-vmm`) unless overridden** with its receipt-owned homes;
+pass `HACK_RUNTIME_BACKEND=compose` to run the same candidate on Compose
+(shares `~/.hack` with stable — stop stable `hackd` first). On Linux,
+`hack-next` uses Compose only. Existing Compose users can keep Compose and
+their existing data, and the future stable v5 default on Apple Silicon stays
+conditional on qualification. Project file format (native-format
+`.hack/hack.config.json` with `schema_version` vs Compose
+`.hack/docker-compose.yml`) and `runtime.engine` (`compose` vs `native`) are
+separate choices; do not run `hack config set runtime.engine native` with
+stable `v4.3.1`. If a Compose project uses a Compose
 feature that native does not support, `doctor` names it. Starting the project would
 refuse with `E_NATIVE_PROJECT_UNSUPPORTED` and change nothing. Both print the
 command that runs it on Compose instead, with the full `hack-next` path. See
@@ -149,7 +163,10 @@ command that runs it on Compose instead, with the full `hack-next` path. See
 ```
 
 Native `up` runs in the foreground and holds the project until you stop it. Add
-`-d` to run it in the background instead. From a second terminal, or after `up -d`:
+`-d` (`--detach`) to return once every container has started while health checks and
+routes finish warming; add `--wait` (`hack-next up --wait --path /absolute/project`)
+when a script or hook must wait until every service is ready and every route answers.
+From a second terminal, or after `up -d`:
 
 ```sh
 "$HOME/.hack-next/bin/hack-next" ps --path /absolute/project
@@ -157,10 +174,10 @@ Native `up` runs in the foreground and holds the project until you stop it. Add
 "$HOME/.hack-next/bin/hack-next" down --path /absolute/project
 ```
 
-Stop the project with `hack down` from another terminal, as above. A second
-Ctrl-C in the foreground `up` requests a forced stop. If cleanup is uncertain, run
-`hack down`, then `hack down --recover` if it reports that the owner is gone.
-Keep the receipts and follow the printed recovery procedure.
+Use the same launcher to stop the project from another terminal. A second
+Ctrl-C during foreground `up` requests a forced stop. If cleanup is uncertain,
+repeat the `down` command above. Add `--recover` only if Hack says the owner is
+gone. Keep the receipts and follow the recovery instructions.
 
 Then check the application itself: sign in, load a page that reads data, restart,
 and confirm the data is still there. A green status alone does not prove the
@@ -170,18 +187,18 @@ application works.
 
 You have two ways back.
 
-**Use stable Hack.** Run `hack up` in the project as you always did. The native
-test did not touch your stable setup.
+**Use stable Hack.** If the project already runs on v4.3.1 with a Compose
+file, run `hack up` with that CLI. A native-format project created by v5
+needs a v5 CLI on either engine.
 
-**Run `hack-next` on Compose.** Set one variable:
+**Run `hack-next` on Compose.** This shares your regular Hack home by default.
+[Stop stable hackd first](../guides/candidate-install.md#stop-stable-hackd-before-a-compose-run).
+Do not run stable `hack` and `hack-next` against the same home at once.
+Keep the same override for all candidate commands, including `down`.
 
 ```sh
 HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --path /absolute/project
 ```
-
-On Compose, `hack-next` uses your normal Hack home, the same one stable Hack
-uses. Do not run both against it at once. Stop the stable daemon first; the order is
-in [Stop stable hackd before a Compose run](../guides/candidate-install.md#stop-stable-hackd-before-a-compose-run).
 
 Data does not move between backends. A database you filled on native is not in your
 Compose volumes, and the other way round.

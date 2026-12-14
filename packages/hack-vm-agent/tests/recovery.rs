@@ -71,6 +71,25 @@ impl Agent {
             (reply == expected).then_some(reply)
         })
     }
+    // Start can observe a terminal status while flushing stdin. Hold the leader
+    // until the caller opens the gate, and bound its lifetime if the test fails.
+    fn start_gated(&self, handle: &Handle, argv: &[&str]) -> PathBuf {
+        let gate = self.dir.join(format!("start-{}", handle.id));
+        let mut command = vec![
+            "/bin/sh",
+            "-c",
+            r#"for n in $(seq 1 100); do
+                if test -f "$1"; then shift; exec "$@"; fi
+                sleep .05
+            done
+            exit 99"#,
+            "sh",
+            gate.to_str().unwrap(),
+        ];
+        command.extend_from_slice(argv);
+        assert_eq!(self.request(start(handle, &command)), Response::Running {});
+        gate
+    }
 }
 impl Drop for Agent {
     fn drop(&mut self) {
@@ -175,10 +194,11 @@ fn lost_reply_record_release_new_id_and_restart() {
         read_frame::<Response>(&mut stream).unwrap().message,
         Response::Unknown {}
     );
-    assert_eq!(
-        fresh.request(start(&fresh.handle(1), &["/bin/true"])),
-        Response::Running {}
-    );
+    let restarted = fresh.handle(1);
+    let gate = fresh.start_gated(&restarted, &["/bin/true"]);
+    fs::write(gate, b"").unwrap();
+    fresh.await_reply(inspect(&restarted), Response::Exited { code: 0 });
+    assert_eq!(fresh.request(release(&restarted)), Response::Released {});
 }
 
 #[test]
@@ -228,11 +248,11 @@ fn capacity_recovers_and_retired_ids_stay_fenced() {
 fn group_isolation_and_inherited_umask() {
     let agent = Agent::boot("group");
     let handle = agent.handle(1);
-    let cmd = start(
+    let gate = agent.start_gated(
         &handle,
         &["/bin/sh", "-c", "umask; trap 'kill 0' EXIT; exit 0"],
     );
-    assert_eq!(agent.request(cmd), Response::Running {});
+    fs::write(gate, b"").unwrap();
     agent.await_reply(
         inspect(&handle),
         Response::Signaled {
@@ -266,9 +286,9 @@ fn terminal_release_closes_inherited_pipes_and_unpins_leader() {
         // The escaped worker waits until Release, then observes EPIPE. Bounded
         // lifetime also cleans it up if the assertion fails.
         let script = format!(
-            "{worker} -c 'trap \"\" PIPE; echo $$ > \"$1\"; for n in $(seq 1 100); do test -f \"$2\" && break; sleep .05; done; echo x || touch \"$3\"' sh \"$1\" \"$2\" \"$3\" & echo $$; while ! test -e \"$1\"; do sleep .01; done; exit 37"
+            "{worker} -c 'trap \"\" PIPE; echo $$ > \"$1\"; for n in $(seq 1 100); do test -f \"$2\" && break; sleep .05; done; echo x || touch \"$3\"' sh \"$1\" \"$2\" \"$3\" & echo $$; for n in $(seq 1 100); do test -e \"$1\" && exit 37; sleep .05; done; exit 99"
         );
-        let cmd = start(
+        let start_gate = agent.start_gated(
             &handle,
             &[
                 "/bin/sh",
@@ -280,7 +300,7 @@ fn terminal_release_closes_inherited_pipes_and_unpins_leader() {
                 done.to_str().unwrap(),
             ],
         );
-        assert_eq!(agent.request(cmd), Response::Running {});
+        fs::write(start_gate, b"").unwrap();
         agent.await_reply(inspect(&handle), Response::Exited { code: 37 });
         let pid: u32 = until(|| {
             match agent.request(Request::Output {
@@ -342,25 +362,16 @@ fn supervisor_drains_without_clients_and_release_refuses_running() {
     const TOTAL_BYTES: u64 = 2 * WRITE_BYTES;
     const RETAINED_BYTES: u64 = 65_536;
 
-    let gate = agent.dir.join("write");
     let done = agent.dir.join("finished");
     // Some head implementations grow the pipe to fit one write. Two writes
     // still require the supervisor to drain before the marker can appear.
     let script = format!(
-        "while ! test -e \"$1\"; do sleep .01; done; head -c {WRITE_BYTES} /dev/zero && head -c {WRITE_BYTES} /dev/zero && touch \"$2\""
+        "head -c {WRITE_BYTES} /dev/zero && head -c {WRITE_BYTES} /dev/zero && touch \"$1\""
     );
-    let cmd = start(
+    let gate = agent.start_gated(
         &handle,
-        &[
-            "/bin/sh",
-            "-c",
-            &script,
-            "sh",
-            gate.to_str().unwrap(),
-            done.to_str().unwrap(),
-        ],
+        &["/bin/sh", "-c", &script, "sh", done.to_str().unwrap()],
     );
-    assert_eq!(agent.request(cmd), Response::Running {});
     assert_eq!(agent.request(release(&handle)), Response::Conflict {});
     fs::write(gate, b"").unwrap();
     until(|| done.exists().then_some(()));

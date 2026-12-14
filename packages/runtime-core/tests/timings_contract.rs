@@ -195,23 +195,36 @@ fn cold_boot_observation_includes_provider_start_and_its_early_errors() {
     // Tie the observer's tested early-error behavior to the cold-start call-site boundary.
     // This source check does not qualify a real provider boot.
     let source = include_str!("../src/provider/lifecycle.rs");
-    let cold = source
-        .split("phase(candidate, &mut owner, \"booting\")?;")
-        .nth(1)
-        .unwrap();
-    let cold = cold.split("\nfn pool_spec(").next().unwrap();
-    let span = cold
-        .find("crate::timings::measure(crate::timings::Step::VmBoot")
-        .unwrap();
-    let provider = cold
-        .find("start_machine(\n            &SelectedLifecycleBackend::resolve(candidate, &owner)?,\n            permit,\n        )?;")
-        .unwrap();
-    let readiness = cold.find("finish_boot(candidate, &mut owner").unwrap();
-    let cleanup = cold
-        .find("cleanup.map_err(failed_boot_stop_error)?;")
-        .unwrap();
-    assert!(span < provider && provider < readiness && readiness < cleanup);
-    assert!(cold.trim_end().ends_with("})\n}"));
+    let (_, start) = source
+        .split_once("fn start_pool_observed(")
+        .expect("locate the observed pool startup function");
+    let (start, _) = start
+        .split_once("fn pool_spec(")
+        .expect("locate the end of observed pool startup before pool_spec");
+    // Ignore rustfmt's line wrapping and trailing argument commas.
+    let start = start
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect::<String>()
+        .replace(",)", ")");
+    let (_, cold) = start
+        .split_once("phase(candidate,&mutowner,\"booting\")?;")
+        .expect("cold startup must enter the booting phase");
+    let measured = cold
+        .strip_prefix("crate::timings::measure(crate::timings::Step::VmBoot,None,|_|{")
+        .and_then(|body| body.strip_suffix("result})}"))
+        .expect("VmBoot must wrap cold startup from the booting phase through the final result");
+    let after_start = measured
+        .strip_prefix("start_machine(&SelectedLifecycleBackend::resolve(candidate,&owner)?,permit,boot_agent)?;")
+        .expect("VmBoot must start with start_machine using the resolved backend, permit and boot_agent, propagating both errors with ?");
+    let (_, after_readiness) = after_start
+        .split_once("letresult=finish_boot(candidate,&mutowner,previous_boot.as_deref(),&lock);")
+        .expect("finish_boot must check readiness after provider start inside VmBoot");
+    assert!(
+        after_readiness.ends_with("cleanup.map_err(failed_boot_stop_error)?;}"),
+        "VmBoot must propagate failed-boot cleanup errors before returning the readiness result"
+    );
 }
 
 #[test]

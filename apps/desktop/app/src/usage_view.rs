@@ -610,4 +610,98 @@ mod tests {
             assert!(!a.usage_loading);
         });
     }
+
+    #[test]
+    fn switching_away_suppresses_per_service_reads_while_machine_stats_continue() {
+        let (mut cx, app, source) = window();
+        tick(&mut cx, &app);
+        let initial = source.take();
+        assert_eq!(initial.len(), 2, "usage and ps while visible: {initial:?}");
+        // Switch away to Env tab and expire the per-service usage interval.
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.set_tab(2, cx);
+                if let Some(u) = a.usage.as_mut() {
+                    u.at = Instant::now().checked_sub(EVERY).unwrap();
+                }
+                assert!(a.usage_target().is_none(), "suppressed off Services tab");
+                assert!(a.shown_usage().is_none(), "not shown off Services tab");
+            });
+        });
+        tick(&mut cx, &app);
+        assert!(
+            source.take().is_empty(),
+            "no per-service usage or ps read while switched away"
+        );
+        // Legitimate machine-wide stats sampling still runs for running services.
+        cx.update(|cx| app.update(cx, |a, cx| a.read_stats_if_due(cx)));
+        cx.run_until_parked();
+        assert_eq!(source.take(), ["stats sample"]);
+    }
+
+    #[test]
+    fn missing_sample_service_renders_unknown_and_omits_total() {
+        let (mut cx, app, _source) = window();
+        cx.update(|cx| {
+            app.update(cx, |a, _| {
+                let target = a.usage_target().expect("usage target");
+                let report = usage::UsageReport::from_value(serde_json::json!({
+                    "schema": usage::USAGE_SCHEMA,
+                    "project": "storefront",
+                    "backend": "compose",
+                    "services": [
+                        {
+                            "composeProject": target.compose_project,
+                            "service": "api",
+                            "containers": 1,
+                            "cpuPercent": 3.2,
+                            "memUsedBytes": 222_298_112u64,
+                            "memLimitBytes": null
+                        },
+                        {
+                            "composeProject": target.compose_project,
+                            "service": "db",
+                            "containers": 1,
+                            "cpuPercent": 1.4,
+                            "memUsedBytes": 406_847_488u64,
+                            "memLimitBytes": null
+                        },
+                        {
+                            "composeProject": target.compose_project,
+                            "service": "web",
+                            "containers": 1,
+                            "cpuPercent": 0.6,
+                            "memUsedBytes": 100_663_296u64,
+                            "memLimitBytes": null
+                        },
+                        {
+                            "composeProject": target.compose_project,
+                            "service": "worker",
+                            "containers": 1,
+                            "cpuPercent": null,
+                            "memUsedBytes": null,
+                            "memLimitBytes": null
+                        }
+                    ]
+                }))
+                .expect("valid usage report");
+                a.apply_usage(&target, Ok(report), Some(Ok(BTreeSet::new())));
+                let shown = a.shown_usage().expect("applied");
+                let rows = shown.rows.as_ref().expect("rows");
+                assert_eq!(rows["worker"].cpu_percent, None);
+                assert_eq!(rows["worker"].mem_used_bytes, None);
+                assert_eq!(
+                    a.usage_total_label(),
+                    None,
+                    "missing sample must suppress total instead of reporting partial or zero"
+                );
+                #[cfg(hack_terminal)]
+                {
+                    let lines = a.usage_lines();
+                    assert!(lines.iter().any(|l| l == "worker — —"), "{lines:?}");
+                    assert!(!lines.iter().any(|l| l.starts_with("CPU ")), "{lines:?}");
+                }
+            });
+        });
+    }
 }

@@ -6,6 +6,7 @@ import {
   engineChartMarkup,
   headline,
   idleComparisonMarkup,
+  NUMBERS_MEASURED,
   sample,
   usage,
   usageMarkup,
@@ -28,7 +29,8 @@ test("no figure is marked as measured yet", () => {
   }
 });
 
-test("comparisons with other products are off until they are measured", () => {
+test("unmeasured numbers and comparisons with other products stay off until measured", () => {
+  expect(NUMBERS_MEASURED).toBe(false);
   expect(COMPARISONS_MEASURED).toBe(false);
 });
 

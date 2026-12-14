@@ -1,13 +1,11 @@
 /**
- * Every performance and resource figure the homepage shows, in one place.
+ * Every performance and resource figure the homepage can show, in one place.
  *
- * Each figure records whether it has been measured. The page reads its numbers
- * from here, so replacing a figure with a measurement is one edit: change the
- * value and set `measured` to `true`. The flag renders nothing; it is the
- * record of which figures still need a measurement behind them.
- *
- * Figures about other products are published only with a measurement. Until
- * `COMPARISONS_MEASURED` is `true` the page leaves every comparison out.
+ * Each figure records whether a reproducible measurement tied to an actual
+ * public build backs it. Until `NUMBERS_MEASURED` is `true`, the homepage
+ * omits every unmeasured speed and resource figure; until
+ * `COMPARISONS_MEASURED` is `true`, it also omits every comparison with other
+ * products.
  */
 
 export interface Figure {
@@ -18,6 +16,9 @@ export interface Figure {
   /** The text the page shows. */
   readonly value: string;
 }
+
+/** Whether Hack's own speed and resource figures are backed by reproducible public-build measurements. */
+export const NUMBERS_MEASURED = false;
 
 /** Whether the figures that compare Hack with other products are measured. */
 export const COMPARISONS_MEASURED = false;

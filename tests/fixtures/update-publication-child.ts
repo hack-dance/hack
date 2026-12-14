@@ -7,7 +7,13 @@ if (
     binary &&
     assets &&
     version &&
-    ["assets-published", "compiler-published"].includes(phase ?? "")
+    [
+      "assets-displaced",
+      "assets-published",
+      "compiler-published",
+      "supervisor-published",
+      "rollback-assets-removed",
+    ].includes(phase ?? "")
   )
 ) {
   throw new Error("Missing publication fixture arguments.");
@@ -18,6 +24,9 @@ await publishRelease({
   binaryPath: binary,
   assetsDir: assets,
   checkpoint: (point) => {
+    if (phase === "rollback-assets-removed" && point === "compiler-published") {
+      throw new Error("fixture fault triggering rollback");
+    }
     if (point === phase) {
       process.kill(process.pid, "SIGKILL");
     }

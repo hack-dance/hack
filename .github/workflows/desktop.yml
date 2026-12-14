@@ -71,6 +71,14 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Clippy (screenshots feature)
         run: cargo clippy --locked --all-targets --features hack-desktop/screenshots,hack-desktop-ui/screenshots -- -D warnings
+      - name: Headless GPUI window tests (screenshots feature)
+        env:
+          HACK_DAEMON_AUTOSTART_DISABLE: "1"
+          HACK_HOME: ${{ runner.temp }}/desktop-window-hack
+        run: |
+          cargo nextest run --locked -p hack-desktop --bin hack-desktop --features screenshots \
+            --build-jobs 2 --config-file ../../.config/nextest.toml --profile ci \
+            -E 'test(env_view::tests::) | test(config_view::quit::tests::window::)'
       - name: Build app
         run: cargo build --locked -p hack-desktop
 

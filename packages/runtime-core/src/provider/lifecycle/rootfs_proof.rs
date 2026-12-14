@@ -361,6 +361,17 @@ mod tests {
     }
 
     #[test]
+    fn a_new_unsafe_marker_invalidates_both_rootfs_comparisons() {
+        let tree = Tree::new("unsafe-marker");
+        let early = tree.proven();
+        let leased = tree.rechecked(&early).unwrap();
+        std::os::unix::fs::symlink("etc-release", tree.0.join(MARKER)).unwrap();
+        assert_eq!(tree.held(&early), None);
+        assert_eq!(leased.stands(&tree.0, MARKER, Some(&early.content)), None);
+        assert_eq!(tree.rechecked(&early).unwrap_err().code, "artifact_invalid");
+    }
+
+    #[test]
     fn a_root_file_changed_between_the_proof_and_the_lease_takes_the_full_proof() {
         // Same size, other bytes: the content differs and the status-change time moves.
         let tree = Tree::new("rewritten");
@@ -850,9 +861,9 @@ mod tests {
         let pool = Pool::new("prepare");
         let candidate = &pool.candidate;
         // The two disk templates `prepare_rootfs` copies before it looks at the root files.
-        fs::create_dir_all(artifact::root(candidate)).unwrap();
+        fs::create_dir_all(artifact::vmm_root(candidate)).unwrap();
         for name in ["storage-template.ext4.zst", "overlay-template.ext4.zst"] {
-            fs::write(artifact::root(candidate).join(name), name).unwrap();
+            fs::write(artifact::vmm_root(candidate).join(name), name).unwrap();
         }
         let mut owner = Owner::load(candidate).unwrap();
         let lease =
@@ -904,9 +915,9 @@ mod tests {
     fn an_unqualified_filesystem_gets_no_early_proof_no_thread_and_one_content_proof() {
         let pool = Pool::new("unqualified");
         let candidate = &pool.candidate;
-        fs::create_dir_all(artifact::root(candidate)).unwrap();
+        fs::create_dir_all(artifact::vmm_root(candidate)).unwrap();
         for name in ["storage-template.ext4.zst", "overlay-template.ext4.zst"] {
-            fs::write(artifact::root(candidate).join(name), name).unwrap();
+            fs::write(artifact::vmm_root(candidate).join(name), name).unwrap();
         }
         let asked = || THREADS_ASKED.with(std::cell::Cell::get);
         // `start_pool` for the root files of a cleanly stopped pool: the early proof beside
@@ -964,9 +975,9 @@ mod tests {
         // content exactly once, accepting them unchanged and refusing them changed.
         let pool = Pool::new("qualification-lost");
         let candidate = &pool.candidate;
-        fs::create_dir_all(artifact::root(candidate)).unwrap();
+        fs::create_dir_all(artifact::vmm_root(candidate)).unwrap();
         for name in ["storage-template.ext4.zst", "overlay-template.ext4.zst"] {
-            fs::write(artifact::root(candidate).join(name), name).unwrap();
+            fs::write(artifact::vmm_root(candidate).join(name), name).unwrap();
         }
         let mut owner = Owner::load(candidate).unwrap();
         let marker = rootfs_marker(&owner).unwrap();

@@ -4,7 +4,7 @@
 //! shows. Labels are short and lowercase, like the approved mockup
 //! ("running · 3d 4h"); the full reason stays in the reason line or tooltip.
 
-use hack_desktop_core::state::{ProjectState, ServiceView};
+use hack_desktop_core::state::{NativeStartup, ProjectState, ServiceView};
 
 use crate::tokens::{Palette, StateColors};
 
@@ -12,7 +12,7 @@ use crate::tokens::{Palette, StateColors};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Running,
-    /// Starting or stopping: an action is in flight.
+    /// Starting, warming or stopping.
     Busy,
     Degraded,
     Failed,
@@ -26,7 +26,7 @@ impl Status {
     pub fn of(state: &ProjectState) -> Self {
         match state {
             ProjectState::Running { .. } => Self::Running,
-            ProjectState::Starting | ProjectState::Stopping => Self::Busy,
+            ProjectState::Starting | ProjectState::Warming | ProjectState::Stopping => Self::Busy,
             ProjectState::Degraded { .. } => Self::Degraded,
             ProjectState::FailedStart { .. } | ProjectState::NeedsAttention { .. } => Self::Failed,
             ProjectState::Stopped => Self::Stopped,
@@ -54,10 +54,16 @@ impl Status {
             if lower.contains("unhealthy") {
                 return (Self::Degraded, "unhealthy".into());
             }
+            if s.native_startup == Some(NativeStartup::Warming) {
+                return (Self::Busy, lower);
+            }
             return (Self::Running, "running".into());
         }
         if s.intentionally_stopped {
             return (Self::Stopped, "stopped".into());
+        }
+        if s.native_startup == Some(NativeStartup::Starting) {
+            return (Self::Busy, lower);
         }
         if lower.starts_with("restarting") {
             return (Self::Failed, "restarting".into());
@@ -111,6 +117,7 @@ pub fn project_label(state: &ProjectState) -> String {
         } => format!("running · {}", short_duration(u)),
         ProjectState::Running { uptime: None, .. } => "running".into(),
         ProjectState::Starting => "starting…".into(),
+        ProjectState::Warming => "warming…".into(),
         ProjectState::Stopping => "stopping…".into(),
         ProjectState::Degraded { down } => format!("degraded · {} down", list(down)),
         ProjectState::FailedStart { services } => format!("failed · {}", list(services)),
@@ -205,6 +212,7 @@ mod tests {
             route: None,
             compose_container: created,
             intentionally_stopped: false,
+            native_startup: None,
         }
     }
 
@@ -213,6 +221,33 @@ mod tests {
         let s = svc(false, "Status unknown", None, false);
         assert_eq!(Status::of_service(&s), Status::Unknown);
         assert_eq!(service_label(&s), "unknown");
+    }
+
+    #[test]
+    fn warming_has_a_busy_indicator_and_a_text_label() {
+        assert_eq!(Status::of(&ProjectState::Warming), Status::Busy);
+        assert_eq!(project_label(&ProjectState::Warming), "warming…");
+        let mut service = svc(true, "warming", None, true);
+        service.compose_container = false;
+        assert_eq!(Status::of_service(&service), Status::Running);
+        service.native_startup = Some(NativeStartup::Warming);
+        assert_eq!(Status::of_service(&service), Status::Busy);
+        assert_eq!(service_label(&service), "warming");
+        let mut starting = svc(false, "starting", None, true);
+        starting.compose_container = false;
+        assert!(starting.is_down());
+        assert_eq!(Status::of_service(&starting), Status::Unknown);
+        starting.native_startup = Some(NativeStartup::Starting);
+        assert!(!starting.is_down());
+        assert_eq!(Status::of_service(&starting), Status::Busy);
+        assert_eq!(service_label(&starting), "starting");
+        starting.native_startup = None;
+        starting.compose_container = true;
+        assert!(starting.is_down());
+        assert_eq!(Status::of_service(&starting), Status::Unknown);
+        service.native_startup = None;
+        service.compose_container = true;
+        assert_eq!(Status::of_service(&service), Status::Running);
     }
 
     #[test]
@@ -271,6 +306,7 @@ mod tests {
                         ..NativeFailure::default()
                     }),
                     failed: vec!["api".into()],
+                    ..NativePs::default()
                 }),
                 ..ProjectRow::default()
             };

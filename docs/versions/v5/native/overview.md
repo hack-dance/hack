@@ -1,13 +1,21 @@
 # Native engine (preview)
 
-The native backend is a second way for Hack to run your project. It is an opt-in
-preview included in the standard Apple Silicon macOS install. Hack uses Compose
-by default. To change the setting, see
-[Turn on the native engine (preview)](../install.md#turn-on-the-native-engine-preview).
+The native backend is a second way for Hack to run your project. It is a
+preview for Apple Silicon macOS using **Hack VMM** (`hack-vmm` with `libkrun`).
+Published stable Hack (`v4.3.1`) uses Docker Compose only. Today, the native
+preview ships through the separate `hack-next` v5 candidate channel
+(`v5.0.0-next.38`, invoked via `"$HOME/.hack-next/bin/hack-next"`): on Apple
+Silicon macOS it selects **native unless overridden** with its receipt-owned
+homes (set `HACK_RUNTIME_BACKEND=compose` to run the candidate on Compose,
+which shares `~/.hack` with stable — stop stable `hackd` first); on Linux,
+`hack-next` uses Compose only and refuses native. Existing Compose users can
+keep Compose and their existing data; the future stable v5 default on Apple
+Silicon stays conditional on qualification (see
+[Turn on the native engine (preview)](../install.md#turn-on-the-native-engine-preview)).
 
-Native setup and live log following are **under verification**. Real-VM
-acceptance remains pending; start with disposable projects and synthetic data.
-See [Prepare the runtime](setup.md) and [Follow service logs](log-follow.md).
+Native setup, live log following, and full real-VM acceptance remain **under verification**;
+start with disposable projects and synthetic data. See
+[Prepare the runtime](setup.md) and [Follow service logs](log-follow.md).
 
 ## What it is
 
@@ -23,11 +31,20 @@ It is not a different container format. Your images and your Compose file are th
 same. Projects on native share the VM's resources.
 
 Your project stays the same. The `.hack/` folder, the commands (`hack up`,
-`hack down`, `hack logs`) and your env and secrets are the same on both backends.
+`hack down`, `hack logs`), and your env and secrets work on both backends.
+Project file format (native-format `.hack/hack.config.json` with
+`"schema_version": 1` vs legacy `.hack/docker-compose.yml`) and runtime engine
+(`runtime.engine`: `compose` or `native`) are separate choices.
 
 ## What it is not
 
-- **Opt-in.** Set `runtime.engine` per project or globally on Apple Silicon macOS.
+- **Separate channel and engine choice.** On the current `v5.0.0-next.38`
+  candidate, invoking `"$HOME/.hack-next/bin/hack-next"` selects native on
+  Apple Silicon unless overridden (`HACK_RUNTIME_BACKEND=compose`). Existing
+  Compose users can keep Compose and their existing data; the future stable v5
+  default on Apple Silicon remains conditional on qualification, and
+  `runtime.engine` stays selectable per project or globally (do not write
+  `runtime.engine` with stable `v4.3.1`).
 - **Not for every platform.** It runs on Apple Silicon macOS only. Intel Macs,
   Linux and Windows use Compose.
 - **Not a full replacement for Compose yet.** It supports a limited set of commands
@@ -80,16 +97,21 @@ The compiler does not carry application traffic. This picture covers published
 TCP ports, not every routing mode or the authored frontend's separate capability
 limits; see the [reference](reference.md) before selecting a workload.
 
-The VM provider is a pinned third-party release today. Setup lists it, with its
-hash and source, before it downloads anything; see
-[prepare the native runtime](setup.md). Hack's own VM launcher is planned to
-replace it.
+The VM launcher is Hack's own bundled **Hack VMM** (`hack-vmm`, with
+`libkrun.dylib`, `libkrunfw.5.dylib`, guest rootfs, and disk templates staged
+directly in Apple Silicon v5 bundles). Setup verifies those bundled files and
+lists the pinned engine, guest packages, image builder, and Caddy archives with
+their hashes and sources before downloading anything; see
+[prepare the native runtime](setup.md).
 
-A native home can also run one small control process, the runtime service
-(`hack-native service serve|status|stop`). It only answers who it is and whether
-it is running: no `hack` command uses it yet, it never starts by itself, and
-stopping it does not stop your services or the VM. The native backend reference
-describes its commands under "The runtime service".
+Native commands automatically reuse a short-lived resident
+`hack-runtime-service` helper per native home (starting on demand during
+`hack up`, `hack ps`, `hack exec`, and `hack down`, verifying build identity on
+each request, and exiting after 15 seconds idle). Stopping the helper does not
+stop your services or the VM. Native `hack up` returns once every container has
+started while health checks and routes finish warming; use `hack up --wait` when
+a script or hook needs every service ready and every route answering before
+continuing.
 
 ## Why try it
 

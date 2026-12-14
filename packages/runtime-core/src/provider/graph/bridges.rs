@@ -33,7 +33,7 @@ pub struct Assignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loopback_port: Option<LoopbackPort>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Store {
     version: u32,
@@ -2008,8 +2008,66 @@ pub(super) fn publication_upstream(
     hostnames: &[String],
     ready_service: Option<(&str, &str)>,
 ) -> Result<std::path::PathBuf, CandidateError> {
-    let candidate = engine.guest().candidate();
-    let store = load_store(candidate, engine, false)?;
+    publication_upstream_checked(
+        engine,
+        run,
+        slot,
+        reservation,
+        port,
+        hostnames,
+        ready_service,
+        true,
+    )
+}
+
+/// Revalidate a slot just admitted by [`admit_ready_service`] under the same
+/// held exclusive provider lease before authorizing the host publisher child.
+///
+/// Must ONLY be called within the same exclusive provider lease immediately
+/// after [`admit_ready_service`] returned this slot (callers outside that
+/// admission boundary must use [`publication_upstream`]). Re-reads the host
+/// bridge store, re-inspects the live container target and `boot_id`
+/// (`targets.current`), and re-validates the upstream socket path, owner, port
+/// and hostnames, while skipping the redundant second guest
+/// `relay::operate("inspect")` exec immediately after `admit_ready_service`
+/// confirmed the relay PID, start ticks, binary inode, socket inode and
+/// `"running"` status under the same lease.
+#[cfg(target_os = "macos")]
+pub(super) fn publication_upstream_admitted(
+    engine: &Engine<'_>,
+    run: &str,
+    slot: u8,
+    reservation: &str,
+    port: Option<u16>,
+    hostnames: &[String],
+    ready_service: Option<(&str, &str)>,
+) -> Result<std::path::PathBuf, CandidateError> {
+    publication_upstream_checked(
+        engine,
+        run,
+        slot,
+        reservation,
+        port,
+        hostnames,
+        ready_service,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_publication_upstream_revalidation<F>(
+    store: &Store,
+    run: &str,
+    slot: u8,
+    reservation: &str,
+    boot_id: &str,
+    recheck_guest_relay: bool,
+    inspect_targets: impl FnOnce(&Assignment) -> Result<Targets, CandidateError>,
+    inspect_relay: F,
+) -> Result<(Assignment, Targets), CandidateError>
+where
+    F: FnOnce(&Assignment) -> Result<String, CandidateError>,
+{
     let a = store
         .slots
         .get(&slot)
@@ -2021,35 +2079,79 @@ pub(super) fn publication_upstream(
                     .as_ref()
                     .is_some_and(|r| r.transport == relay::Transport::ReservationV1)
         })
-        .ok_or_else(invalid)?;
-    let services = std::collections::BTreeSet::from([a.service.as_str()]);
-    let (targets_res, relay_res) = if !engine.is_fixture_active() {
-        std::thread::scope(|scope| {
+        .ok_or_else(invalid)?
+        .clone();
+    let targets = inspect_targets(&a)?;
+    if !targets.current(&a, boot_id) {
+        return Err(invalid());
+    }
+    if recheck_guest_relay && inspect_relay(&a)? != "running" {
+        return Err(invalid());
+    }
+    Ok((a, targets))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publication_upstream_checked(
+    engine: &Engine<'_>,
+    run: &str,
+    slot: u8,
+    reservation: &str,
+    port: Option<u16>,
+    hostnames: &[String],
+    ready_service: Option<(&str, &str)>,
+    recheck_guest_relay: bool,
+) -> Result<std::path::PathBuf, CandidateError> {
+    let candidate = engine.guest().candidate();
+    let store = load_store(candidate, engine, false)?;
+    let (a, targets) = if recheck_guest_relay && !engine.is_fixture_active() {
+        let a = store
+            .slots
+            .get(&slot)
+            .filter(|a| {
+                a.run == run
+                    && a.reservation == reservation
+                    && a.phase == "running"
+                    && a.relay
+                        .as_ref()
+                        .is_some_and(|r| r.transport == relay::Transport::ReservationV1)
+            })
+            .ok_or_else(invalid)?;
+        let services = std::collections::BTreeSet::from([a.service.as_str()]);
+        let (targets_res, relay_res) = std::thread::scope(|scope| {
             let relay_handle = scope.spawn(|| relay::operate(engine, slot, a, "inspect", None));
             let targets_res =
                 inspect_targets_scoped_engine(candidate, engine, run, &services, ready_service);
             let relay_res = relay_handle.join().unwrap_or_else(|_| Err(invalid()));
-            (targets_res, Some(relay_res))
-        })
+            (targets_res, relay_res)
+        });
+        verify_publication_upstream_revalidation(
+            &store,
+            run,
+            slot,
+            reservation,
+            engine.guest().boot_id(),
+            true,
+            |_| targets_res,
+            |_| relay_res,
+        )?
     } else {
-        (
-            inspect_targets_scoped_engine(candidate, engine, run, &services, ready_service),
-            None,
-        )
+        verify_publication_upstream_revalidation(
+            &store,
+            run,
+            slot,
+            reservation,
+            engine.guest().boot_id(),
+            recheck_guest_relay,
+            |a| {
+                let services = std::collections::BTreeSet::from([a.service.as_str()]);
+                inspect_targets_scoped_engine(candidate, engine, run, &services, ready_service)
+            },
+            |a| relay::operate(engine, slot, a, "inspect", None),
+        )?
     };
-    let targets = targets_res?;
-    if !targets.current(a, engine.guest().boot_id()) {
-        return Err(invalid());
-    }
-    let relay_status = match relay_res {
-        Some(res) => res?,
-        None => relay::operate(engine, slot, a, "inspect", None)?,
-    };
-    if relay_status != "running" {
-        return Err(invalid());
-    }
     let resource = targets.resource(&a.service).ok_or_else(invalid)?;
-    validate_publication_upstream(engine, resource, slot, a, port, hostnames)
+    validate_publication_upstream(engine, resource, slot, &a, port, hostnames)
 }
 
 fn stop_slot(
@@ -2239,6 +2341,64 @@ pub fn release_bridge(
     save(candidate, &store)?;
     Ok(json!({"run":run,"slot":slot,"released":reservation,"relay_started":false}))
 }
+struct GuestReleasePlan {
+    run: String,
+    selected: Vec<u8>,
+    stopping: Vec<u8>,
+    removing: Vec<u8>,
+}
+
+/// Guest relay teardown deferred until after host publications are retired and
+/// durable `stopping` state is recorded in `bridges/store.json`.
+///
+/// The caller must hold the exclusive provider lease across [`begin_release_run`]
+/// and [`finish_release_run`], and must not mutate `bridges/store.json` while
+/// [`finish_release_run`] runs.
+pub(super) struct PendingGuestRelease {
+    store: Store,
+    plan: GuestReleasePlan,
+}
+
+/// Phase 1 of [`release_run`]: retire all host publications for `receipt.run`
+/// and durably record `stopping` for same-boot guest relays before any guest
+/// container stop begins. Returns `Some(pending)` when guest relay `stop`/
+/// `remove` work remains; returns `None` when no guest work is needed (in which
+/// case any host-only slots are already dropped from `bridges/store.json`).
+pub(super) fn begin_release_run(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+) -> Result<Option<PendingGuestRelease>, CandidateError> {
+    let mut store = load_store(candidate, engine, false)?;
+    let selected = owned_slots(&store, &receipt.run);
+    let plan = begin_release_slots_in_place(
+        candidate,
+        &LeasedRelease { candidate, engine },
+        &mut store,
+        &receipt.run,
+        selected,
+    )?;
+    Ok(plan.map(|plan| PendingGuestRelease { store, plan }))
+}
+
+/// Phase 2 of [`release_run`]: stop and remove the guest relays captured by
+/// [`begin_release_run`] and drop their slots from `bridges/store.json`.
+/// Disjoint from `state.json`, `shutdown.json`, and Docker container stops, so
+/// live-owner cleanup may overlap this phase with container stop under the
+/// exclusive provider lease.
+pub(super) fn finish_release_run(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    mut pending: PendingGuestRelease,
+) -> Result<(), CandidateError> {
+    finish_release_slots_in_place(
+        candidate,
+        &LeasedRelease { candidate, engine },
+        &mut pending.store,
+        &pending.plan,
+    )
+}
+
 /// Releases every assignment under the Compose-format receipt's run id.
 ///
 /// A native-format run can hold a slot under an id only if it was reserved
@@ -2409,15 +2569,15 @@ fn release_selected(
     release_slots(candidate, guest, store, run, selected)
 }
 
-fn release_slots(
+fn begin_release_slots_in_place(
     candidate: &Candidate,
     guest: &impl ReleaseGuest,
     store: &mut Store,
     run: &str,
     selected: Vec<u8>,
-) -> Result<(), CandidateError> {
+) -> Result<Option<GuestReleasePlan>, CandidateError> {
     if selected.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let reservations = selected
         .iter()
@@ -2445,32 +2605,68 @@ fn release_slots(
         }
         removing.push(*slot);
     }
+    if stopping.is_empty() && removing.is_empty() {
+        for slot in &selected {
+            store.slots.remove(slot);
+        }
+        save(candidate, store)?;
+        return Ok(None);
+    }
     if changed {
         save(candidate, store)?;
     }
-    if !stopping.is_empty() {
-        let batch = stopping
+    Ok(Some(GuestReleasePlan {
+        run: run.to_owned(),
+        selected,
+        stopping,
+        removing,
+    }))
+}
+
+fn finish_release_slots_in_place(
+    candidate: &Candidate,
+    guest: &impl ReleaseGuest,
+    store: &mut Store,
+    plan: &GuestReleasePlan,
+) -> Result<(), CandidateError> {
+    if !plan.stopping.is_empty() {
+        let batch = plan
+            .stopping
             .iter()
             .map(|slot| (*slot, &store.slots[slot]))
             .collect::<Vec<_>>();
         guest.relays("stop", &batch)?;
-        guest.after_guest_stop(run)?;
-        for slot in &stopping {
+        guest.after_guest_stop(&plan.run)?;
+        for slot in &plan.stopping {
             store.slots.get_mut(slot).expect("owned slot").phase = "stopped".into();
         }
         save(candidate, store)?;
     }
-    if !removing.is_empty() {
-        let batch = removing
+    if !plan.removing.is_empty() {
+        let batch = plan
+            .removing
             .iter()
             .map(|slot| (*slot, &store.slots[slot]))
             .collect::<Vec<_>>();
         guest.relays("remove", &batch)?;
     }
-    for slot in &selected {
+    for slot in &plan.selected {
         store.slots.remove(slot);
     }
     save(candidate, store)
+}
+
+fn release_slots(
+    candidate: &Candidate,
+    guest: &impl ReleaseGuest,
+    store: &mut Store,
+    run: &str,
+    selected: Vec<u8>,
+) -> Result<(), CandidateError> {
+    if let Some(plan) = begin_release_slots_in_place(candidate, guest, store, run, selected)? {
+        finish_release_slots_in_place(candidate, guest, store, &plan)?;
+    }
+    Ok(())
 }
 
 fn owned_slots(store: &Store, run: &str) -> Vec<u8> {
@@ -3626,6 +3822,148 @@ mod parallel_target_tests {
         assert!(targets.endpoints.contains_key("api"));
         assert!(!targets.endpoints.contains_key("web"));
         assert!(!targets.pids.contains_key("web"));
+    }
+
+    #[test]
+    fn admitted_publication_revalidation_skips_second_relay_inspect_but_keeps_store_and_target_fences()
+     {
+        use std::cell::Cell;
+
+        let receipt = build_receipt(&[("web", true, None)]);
+        let (_fixture, candidate) = write_receipt_fixture(&receipt);
+        let reservation = "e".repeat(32);
+        let make_targets = |exited: bool| {
+            let mut engine = SyncTargetInspection::new(receipt.clone());
+            if exited {
+                engine.exited_services.insert("web".into());
+            }
+            inspect_targets_scoped_parallel(
+                &candidate,
+                &engine,
+                RUN,
+                &BTreeSet::from(["web"]),
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let baseline_targets = make_targets(false);
+        let endpoint = &baseline_targets.endpoints["web"];
+        let make_assignment = |phase: &str| Assignment {
+            reservation: reservation.clone(),
+            run: RUN.into(),
+            service: "web".into(),
+            generation: endpoint.generation.clone(),
+            container_id: endpoint.container_id.clone(),
+            network_id: endpoint.network_id.clone(),
+            boot_id: BOOT.into(),
+            phase: phase.into(),
+            loopback_port: None,
+            relay: Some(relay::Relay {
+                transport: relay::Transport::ReservationV1,
+                launch_serial: 1,
+                binary_sha256: "9".repeat(64),
+                target_pid: 200,
+                target_start: 100,
+                port: 8080,
+            }),
+        };
+        let mut store = Store {
+            version: 1,
+            owner: OWNER.into(),
+            next_launch_serial: 2,
+            slots: BTreeMap::from([(0, make_assignment("running"))]),
+        };
+
+        // 1. Admitted fast path (`recheck_guest_relay = false`) skips relay inspect
+        //    when store + live target + boot_id match.
+        let relay_calls = Cell::new(0usize);
+        let targets_ok = make_targets(false);
+        verify_publication_upstream_revalidation(
+            &store,
+            RUN,
+            0,
+            &reservation,
+            BOOT,
+            false,
+            |_| Ok(targets_ok),
+            |_| {
+                relay_calls.set(relay_calls.get() + 1);
+                Ok("running".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(relay_calls.get(), 0);
+
+        // 2. Standalone path (`recheck_guest_relay = true`) still calls relay inspect
+        //    and refuses a non-running relay.
+        let targets_ok = make_targets(false);
+        let err = verify_publication_upstream_revalidation(
+            &store,
+            RUN,
+            0,
+            &reservation,
+            BOOT,
+            true,
+            |_| Ok(targets_ok),
+            |_| {
+                relay_calls.set(relay_calls.get() + 1);
+                Ok("stopped".into())
+            },
+        )
+        .err()
+        .expect("stopped relay must fail standalone revalidation");
+        assert_eq!(err.code, "bridge_assignment");
+        assert_eq!(relay_calls.get(), 1);
+
+        // 3. Admitted fast path still fails closed on live target loss (exited container)
+        //    or boot_id drift.
+        let targets_exited = make_targets(true);
+        let err = verify_publication_upstream_revalidation(
+            &store,
+            RUN,
+            0,
+            &reservation,
+            BOOT,
+            false,
+            |_| Ok(targets_exited),
+            |_| panic!("relay inspect must not run"),
+        )
+        .err()
+        .expect("exited container must fail admitted revalidation");
+        assert_eq!(err.code, "bridge_assignment");
+
+        let targets_ok = make_targets(false);
+        let err = verify_publication_upstream_revalidation(
+            &store,
+            RUN,
+            0,
+            &reservation,
+            "different-boot-id",
+            false,
+            |_| Ok(targets_ok),
+            |_| panic!("relay inspect must not run"),
+        )
+        .err()
+        .expect("drifted boot_id must fail");
+        assert_eq!(err.code, "bridge_assignment");
+
+        // 4. Admitted fast path still fails closed when store phase mutates away from running.
+        store.slots.insert(0, make_assignment("stopping"));
+        let targets_ok = make_targets(false);
+        let err = verify_publication_upstream_revalidation(
+            &store,
+            RUN,
+            0,
+            &reservation,
+            BOOT,
+            false,
+            |_| Ok(targets_ok),
+            |_| panic!("relay inspect must not run"),
+        )
+        .err()
+        .expect("mutated store phase must fail");
+        assert_eq!(err.code, "bridge_assignment");
     }
 }
 

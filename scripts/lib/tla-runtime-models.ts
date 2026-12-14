@@ -238,12 +238,51 @@ const startGraphBad = (...flags: readonly StartGraphFlag[]): string =>
     .join(", ")}]`;
 const contracts: readonly ModelContract[] = [
   {
+    name: "candidate-selection",
+    module: "CandidateSelection",
+    states: 138,
+    invariant: "PinnedRetained",
+    fields: ["bundles = {2}", "selected = 1", 'writer = "published"'],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "cleanup-negative",
+        negative: true,
+        invariant: "ListedStageRetained",
+        fields: ["staged = FALSE", "listed = TRUE", 'snapshot = "launch"'],
+      },
+      {
+        name: "retry-negative",
+        negative: true,
+        invariant: "VerifiedSelection",
+        fields: ['retry = "mismatch"', "selected = 2", 'writer = "done"'],
+        workers: 1,
+      },
+      {
+        name: "retry-reachable",
+        negative: true,
+        invariant: "NoRetryCommit",
+        fields: ['retry = "match"', "selected = 2", 'writer = "done"'],
+        workers: 1,
+      },
+    ],
+  },
+  {
     name: "native-upgrade-home",
     module: "UpgradeHome",
-    states: 92,
+    states: 219,
     invariant: "RetainsMapping",
     fields: ["selected = 3", "pending = 0"],
     alternativeWitnesses: [["selected = 4", "pending = 0"]],
+    additionalControls: [
+      {
+        name: "creator-agent",
+        negative: true,
+        invariant: "BootMatchesReader",
+        fields: ["selected = 2", "saved = 3", "staged = 3"],
+        alternativeWitnesses: [["selected = 2", "saved = 4", "staged = 4"]],
+      },
+    ],
   },
   {
     name: "native-pool-layout",
@@ -251,6 +290,75 @@ const contracts: readonly ModelContract[] = [
     states: 38,
     invariant: "LayoutPreserved",
     fields: ['owner = "legacy"', 'initial = "compact"', "refused = TRUE"],
+  },
+  {
+    name: "interrupted-pool-create",
+    module: "InterruptedCreate",
+    states: 8164,
+    invariant: "NoRecoverUnderProcess",
+    fields: ["recovered = TRUE", "activeBinary = FALSE"],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "cleanup-before-foreign-check",
+        negative: true,
+        invariant: "NoForeignCleanup",
+        fields: [
+          'originalRow = "foreign"',
+          'originalDirectory = "empty"',
+          'directory = "absent"',
+        ],
+        workers: 1,
+      },
+      {
+        name: "recovered-down-reachable",
+        negative: true,
+        invariant: "NoRecoveredDown",
+        fields: ['pc = "stopped"', "recovered = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "fresh-up-reachable",
+        negative: true,
+        invariant: "NoFreshCreate",
+        fields: ['pc = "create"', "recovered = FALSE", 'originalRow = "none"'],
+        workers: 1,
+      },
+      {
+        name: "legacy-census-gated",
+        negative: true,
+        fields: ['proc = "legacy"', "legacyBinary = FALSE", "recovered = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "auto-recover-non-legacy",
+        negative: true,
+        invariant: "NoAutoRecoverNonLegacy",
+        fields: [
+          'originalRow = "none"',
+          "automatic = TRUE",
+          "recovered = TRUE",
+        ],
+        workers: 1,
+      },
+      {
+        name: "recover-ignores-machine-dir",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: ['pc = "committed"', 'directory = "empty"'],
+        workers: 1,
+      },
+      {
+        name: "delete-forced-nonempty",
+        negative: true,
+        invariant: "NoDataLoss",
+        fields: ['originalDirectory = "partial"', 'directory = "absent"'],
+        alternativeWitnesses: [
+          ['originalDirectory = "symlink"', 'directory = "absent"'],
+        ],
+        workers: 1,
+      },
+    ],
   },
   {
     name: "project-remote-selection",
@@ -807,6 +915,82 @@ const contracts: readonly ModelContract[] = [
           "directory = TRUE",
           "release = FALSE",
         ],
+      },
+    ],
+  },
+  {
+    name: "native-storage-call",
+    module: "StorageCall",
+    states: 45,
+    invariant: "Safe",
+    fields: [
+      'failedAt = "Sent"',
+      'phase = "Released"',
+      "same = TRUE",
+      "fence = FALSE",
+    ],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "seed-negative",
+        negative: true,
+        fields: [
+          'failedAt = "Reply"',
+          'op = "seed"',
+          'phase = "Released"',
+          "same = TRUE",
+          "fence = FALSE",
+        ],
+        workers: 1,
+      },
+      {
+        name: "stale-negative",
+        negative: true,
+        fields: [
+          'failedAt = "Pending"',
+          'phase = "Released"',
+          "same = FALSE",
+          "fence = FALSE",
+        ],
+        workers: 1,
+      },
+      {
+        name: "leak-negative",
+        negative: true,
+        invariant: "NoFalseRetention",
+        fields: [
+          'failedAt = "Pending"',
+          'phase = "Retained"',
+          "same = TRUE",
+          "fence = TRUE",
+        ],
+        workers: 1,
+      },
+      {
+        name: "read-reachable",
+        negative: true,
+        invariant: "ReadRecoveryUnreachable",
+        fields: [
+          'failedAt = "Reply"',
+          'op = "read"',
+          'phase = "Recovery"',
+          "same = TRUE",
+          "fence = FALSE",
+        ],
+        workers: 1,
+      },
+      {
+        name: "presend-reachable",
+        negative: true,
+        invariant: "UnstartedSeedUnreachable",
+        fields: [
+          'failedAt = "Pending"',
+          'op = "seed"',
+          'phase = "Recovery"',
+          "same = TRUE",
+          "fence = FALSE",
+        ],
+        workers: 1,
       },
     ],
   },
@@ -2263,6 +2447,67 @@ const contracts: readonly ModelContract[] = [
           'owner = "retired"',
           'restart = "failed"',
         ],
+      },
+    ],
+  },
+  {
+    // HACK-3478, experimental in-place restart. The negative control lets the
+    // owner report a failure after effects as the pre-effect refusal, so the
+    // CLI falls back over a changed graph.
+    name: "native-restart-in-place",
+    module: "RestartInPlace",
+    states: 214,
+    invariant: "FallbackOnlyWithoutEffects",
+    negativeWorkers: 1,
+    fields: [
+      'cli = "fallback"',
+      "effects = TRUE",
+      'reply = "refused"',
+      'containers = "stopped"',
+    ],
+    additionalControls: [
+      {
+        // Stopping before the `extending` journal is durable leaves a window
+        // where services are down with nothing recorded for down or status.
+        name: "stop-before-journal",
+        negative: true,
+        workers: 1,
+        invariant: "StoppedWindowJournaled",
+        fields: [
+          'owner = "resuming"',
+          'containers = "stopped"',
+          'journal = "clear"',
+        ],
+      },
+      {
+        // The exit monitor without the settled observation: it ends the run
+        // on the restart's own stopped window (review finding, round 1).
+        name: "unsettled-monitor",
+        negative: true,
+        workers: 1,
+        invariant: "NoVerdictMidRequest",
+        fields: [
+          'verdict = "midrequest"',
+          'journal = "extending"',
+          'containers = "stopped"',
+        ],
+      },
+      {
+        // A fallback that starts its replacement before the old owner retired.
+        name: "early-replacement",
+        negative: true,
+        workers: 1,
+        invariant: "SingleOwner",
+        fields: ["owners = 2", "fullStarted = TRUE", 'cli = "fallback"'],
+      },
+      {
+        // Naming `hack up` at once after a settled rollback, while the
+        // original frontend may still be stopping the run (review round 4).
+        name: "settle-late",
+        negative: true,
+        workers: 1,
+        invariant: "AdvertiseAfterStop",
+        fields: ['cli = "failed"', 'reply = "rolledback"', 'owner = "serving"'],
       },
     ],
   },
@@ -4658,7 +4903,23 @@ const contracts: readonly ModelContract[] = [
       // before dispatch, plus persisting a boot-bound `dispatched` fence that
       // blocks same-boot admission until confirmed settlement or boot end, keeps
       // reclaim from executing underneath a live run.
-      { name: "delayed-reclaim", negative: false, states: 471 },
+      // HACK-3457: the start's frontend runs before its receipt, when the
+      // worker's idle recheck cannot see it; the start's first step cancels a
+      // scheduled reclaim. Without that cancel the reclaim is dispatched under
+      // the start.
+      { name: "delayed-reclaim", negative: false, states: 1029 },
+      {
+        name: "delayed-reclaim-no-start-cancel",
+        negative: true,
+        invariant: "NoReclaimOverLiveRun",
+        workers: 1,
+        fields: [
+          "reclaimedLive = TRUE",
+          "starting = TRUE",
+          'reclaim = "dispatched"',
+          'run = "none"',
+        ],
+      },
       {
         name: "delayed-reclaim-no-recheck",
         negative: true,
@@ -6167,6 +6428,126 @@ const contracts: readonly ModelContract[] = [
           "sleptOnce = TRUE",
           "sleepPending = FALSE",
           "wakePending = FALSE",
+        ],
+      },
+    ],
+  },
+  {
+    name: "native-memory-reclaim",
+    module: "MemoryReclaim",
+    states: 1132,
+    invariant: "ColdPhaseRequiresIdle",
+    negativeWorkers: 1,
+    fields: [
+      'pool = "running"',
+      "buildActive = TRUE",
+      "coldCount = 1",
+      'fence = "dispatched"',
+      "inFlight = TRUE",
+      "unsafeColdOverLive = TRUE",
+    ],
+    additionalControls: [
+      {
+        name: "poststart-cross-project",
+        negative: true,
+        workers: 1,
+        invariant: "NoCrossProjectReclaim",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "ready"',
+          "postCount = 1",
+          'fence = "dispatched"',
+          "inFlight = TRUE",
+          "unsafeCrossProject = TRUE",
+        ],
+      },
+      {
+        name: "poststart-over-pressure",
+        negative: true,
+        workers: 1,
+        invariant: "PostStartRespectsHeadroomAndState",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "none"',
+          "guestPsiHigh = TRUE",
+          "postCount = 1",
+          'fence = "dispatched"',
+          "inFlight = TRUE",
+          "unsafePostStart = TRUE",
+        ],
+      },
+      {
+        name: "no-dispatch-fence",
+        negative: true,
+        workers: 1,
+        invariant: "DispatchedFenceBlocksSameBoot",
+        fields: [
+          "boot = 1",
+          'pool = "running"',
+          'runA = "ready"',
+          'fence = "dispatched"',
+          "fenceBoot = 1",
+          "inFlight = TRUE",
+          "unsafeSameBootAdmit = TRUE",
+        ],
+      },
+      {
+        name: "poststart-repeats",
+        negative: true,
+        workers: 1,
+        invariant: "PostStartAtMostOnce",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "none"',
+          "postCount = 2",
+          'fence = "dispatched"',
+          "inFlight = TRUE",
+          "unsafeRepeat = TRUE",
+        ],
+      },
+      {
+        name: "reach-cold-reclaim",
+        negative: true,
+        workers: 1,
+        invariant: "NeverColdReclaimed",
+        fields: [
+          'pool = "running"',
+          'runA = "none"',
+          'runB = "none"',
+          "coldCount = 1",
+          'fence = "none"',
+          "inFlight = FALSE",
+          "recoveredUncertain = FALSE",
+        ],
+      },
+      {
+        name: "reach-poststart-reclaim",
+        negative: true,
+        workers: 1,
+        invariant: "NeverPostStartReclaimed",
+        fields: [
+          'pool = "running"',
+          'runA = "ready"',
+          'runB = "none"',
+          "postCount = 1",
+          'fence = "none"',
+          "inFlight = FALSE",
+        ],
+      },
+      {
+        name: "reach-uncertain-recovery",
+        negative: true,
+        workers: 1,
+        invariant: "NeverRecoveredUncertainFence",
+        fields: [
+          "boot = 2",
+          'pool = "running"',
+          'fence = "none"',
+          "recoveredUncertain = TRUE",
+          "inFlight = FALSE",
         ],
       },
     ],

@@ -35,9 +35,18 @@ and follow its documented verification. Do not guess asset names or run an
 unreviewed download through a shell. Managed containers use the slim path in
 \`hack-remote\`; slim mode does not provision a full container runtime.
 
-Stable runs projects on Compose by default. The standard Apple Silicon macOS
-install also carries the native engine as an opt-in preview: no prerelease is
-needed to try it. Selecting and preparing it is the \`hack-native\` skill.
+Hack v4 stable releases run Docker Compose only and do not include v5's native
+engine (do not write \`runtime.engine\` with v4 stable). Existing Compose users
+can keep Compose and their existing data; the future stable v5 default on Apple
+Silicon remains conditional on qualification. Today, the native engine preview
+(Hack VMM, \`hack-vmm\`) ships in the separate \`hack-next\` v5 candidate
+channel (\`5.0.0-next.N\`, invoked as \`"$HOME/.hack-next/bin/hack-next"\`
+because installation does not edit \`PATH\`): on Apple Silicon macOS,
+\`hack-next\` selects native with its receipt-owned homes unless overridden
+(\`HACK_RUNTIME_BACKEND=compose\` switches the candidate to Compose and shares
+\`~/.hack\` with stable — stop stable \`hackd\` first), while Linux
+\`hack-next\` uses Compose only. Selecting and preparing the native engine is
+the \`hack-native\` skill.
 
 ## Update stable
 
@@ -196,10 +205,11 @@ browser access is a separate check from a successful CLI HTTPS request.
 
 ## Further reading
 
-- [Install](https://hack.foo/docs/v5/install)
+- [Install](https://hack.foo/docs/v5/install) (raw Markdown: \`https://hack.foo/docs/v5/install.md\`)
 - [Upgrade from v4](https://hack.foo/docs/v5/upgrade)
 - [Install the hack-next prerelease](https://hack.foo/docs/v5/native/install): the Python-free \`hack-next-install.sh\` guide. Verify actual release asset availability as described above.
 - [Prerelease platforms and artifacts](https://hack.foo/docs/v5/guides/prereleases)
+- [Docs index for agents](https://hack.foo/v5/llms.txt)
 - [Hack releases](https://github.com/hack-dance/hack/releases)
 `;
 }

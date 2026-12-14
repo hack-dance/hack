@@ -7,8 +7,27 @@ Compose instance and named data volumes. That acquisition remains read-only.
 The separate explicit `hack config adopt` owner can switch a qualified stopped
 instance to native authored selection while retaining its original resources.
 `hack config adopt --dry-run` reports field provenance, compiler admission and
-existing-resource counts without writing private state or active inputs. Neither
-path copies data, creates replacement volumes, relabels resources or changes engines.
+existing-resource counts without writing private state or active inputs.
+Preview and preparation use the same mapping for the verified binding. A
+retained route maps its service labels to `/routes/http/<service>` with code
+`existing_routing_binding`. Any refused field makes the preview incomplete,
+even if a projected candidate passed compiler validation. Neither path copies
+data, creates replacement volumes, relabels resources or changes engines.
+
+Before reporting a complete adoption preview, Hack checks the same project,
+`.hack` and Git folders that preparation opens. It also checks existing
+`.hack/.internal` and private adoption directories without creating any.
+A mode refusal reports `unsafe_adoption_directory_mode` without paths or
+source values. A preview does not reserve the checkout. Adoption checks it
+again before writing.
+
+Use `config adopt --dry-run` to check an existing project. File import
+can map `dev_host` but cannot verify who owns a named volume. For a
+standalone project with named volumes and no matching route, both
+previews can report `dev_host_with_storage_requires_retained_route`.
+Keep the current files and volumes. A supported route with matching
+containers can still qualify for adoption even when file import cannot
+recreate the project.
 
 `hack config adopt`, including `--dry-run`, requires the Compose backend: the
 preview reads the Compose backend's existing containers and volumes, and adoption
@@ -80,6 +99,7 @@ explicit slug can still select the same saved receipt for recovery or rollback.
 One checkout cannot retarget a prepared branch generation. Branch routing,
 managed env, source binds, owned custom bridges, jobs, build, files, health
 dependencies and other mixed families remain unqualified in version 13.
+A dry run of the default linked checkout rejects these combinations too.
 `--dry-run --branch` refuses until its selected preview has a separate owner.
 
 The static retained-container slice also inspects relevant filenames in the
@@ -552,6 +572,23 @@ refused. Original mount and material ownership, granted and ungranted reads,
 read-only write refusal, linked-checkout isolation, retained lifecycle, recovery
 and rollback remain required live gates. Mixed build, job, custom-network,
 routing, generated, managed and typed-local families stay outside this owner.
+
+### Stop the project before rollback
+
+If the converted project is running and the converted file and overrides
+are unchanged, stop it before you undo the conversion. Run both commands from the same checkout.
+Reuse the same `--path` and `--branch` options if you used them during adoption.
+
+```sh
+HACK_RUNTIME_BACKEND=compose hack down
+HACK_RUNTIME_BACKEND=compose hack config adopt --rollback
+```
+
+If you edited the converted file or changed or removed a bound override,
+`hack down` can refuse. Stop only this project's original containers in
+Docker and leave them in place. Then run the rollback command. Hack needs
+the original container identities. It preserves your edited project file
+and leaves the overrides alone.
 
 After the original containers are stopped, `hack config adopt --rollback`
 journals `rolling-back`, holds the installed candidate and restores both exact

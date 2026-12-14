@@ -9,7 +9,8 @@
 //! 3. The last `up` reported failed services, or a defined service exited
 //!    non-zero and none run → `FailedStart`.
 //! 4. Runtime unreadable → `Unknown` (never `Stopped`).
-//! 5. Some but not all defined services running, or one unhealthy →
+//! 5. An observed native start can still be warming after containers start.
+//! 6. Some but not all defined services running, or one unhealthy →
 //!    `Degraded`; all running → `Running`; none → `Stopped`.
 
 use crate::models::{NativePs, ProjectRow};
@@ -19,6 +20,8 @@ use crate::models::{NativePs, ProjectRow};
 pub enum ProjectState {
     Stopped,
     Starting,
+    /// Native `ps` reports a live startup still waiting for readiness.
+    Warming,
     /// `exited_ok`: services that exited 0 while the rest run. Their
     /// completion role is unknown until the CLI reports it (design R2).
     Running {
@@ -47,6 +50,7 @@ impl ProjectState {
         match self {
             Self::Stopped => "Stopped".into(),
             Self::Starting => "Starting…".into(),
+            Self::Warming => "Warming…".into(),
             Self::Running { exited_ok, .. } if !exited_ok.is_empty() => {
                 format!("Running · {} exited (0)", exited_ok.join(", "))
             }
@@ -69,7 +73,11 @@ impl ProjectState {
     pub fn is_active(&self) -> bool {
         matches!(
             self,
-            Self::Running { .. } | Self::Degraded { .. } | Self::Starting | Self::Stopping
+            Self::Running { .. }
+                | Self::Degraded { .. }
+                | Self::Starting
+                | Self::Warming
+                | Self::Stopping
         )
     }
 
@@ -78,7 +86,7 @@ impl ProjectState {
         match self {
             Self::Running { .. } => Tone::Ok,
             Self::Degraded { .. } => Tone::Warn,
-            Self::Starting | Self::Stopping => Tone::Busy,
+            Self::Starting | Self::Warming | Self::Stopping => Tone::Busy,
             Self::FailedStart { .. } | Self::NeedsAttention { .. } => Tone::Error,
             Self::Stopped | Self::Unknown { .. } => Tone::Idle,
         }
@@ -93,7 +101,7 @@ impl ProjectState {
             Self::Running { .. } | Self::Degraded { .. } => {
                 &[Action::Open, Action::Restart, Action::Stop]
             }
-            Self::Stopping => &[],
+            Self::Warming | Self::Stopping => &[],
             Self::FailedStart { .. } | Self::NeedsAttention { .. } => {
                 &[Action::Start, Action::Stop]
             }
@@ -160,6 +168,38 @@ pub(crate) struct ServiceStopEvidence {
     pub stopped_at: String,
 }
 
+/// A native owner can still be starting containers or waiting for health.
+/// Compose container ownership and display strings are independent of this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeStartup {
+    Starting,
+    Warming,
+}
+
+fn native_startup(ps: &NativePs, item: &crate::models::NativePsItem) -> Option<NativeStartup> {
+    if !ps.warming() || item.exit_code.is_some() || item.health.as_deref() == Some("unhealthy") {
+        return None;
+    }
+    match item.state.as_str() {
+        // A restart policy takes effect only after an exit. Preserve "restarting".
+        "created" => Some(NativeStartup::Starting),
+        "absent"
+            if item.container_id.is_none()
+                && matches!(ps.phase.as_deref(), Some("preparing" | "restoring")) =>
+        {
+            Some(NativeStartup::Starting)
+        }
+        // Match the per-service rule in displayNativeServiceRows.
+        "running"
+            if item.readiness.as_deref() == Some("healthy")
+                && item.health.as_deref() != Some("healthy") =>
+        {
+            Some(NativeStartup::Warming)
+        }
+        _ => None,
+    }
+}
+
 /// One service row for the Services table.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ServiceView {
@@ -177,6 +217,8 @@ pub struct ServiceView {
     #[serde(skip)]
     pub compose_container: bool,
     #[serde(skip)]
+    pub native_startup: Option<NativeStartup>,
+    #[serde(skip)]
     pub intentionally_stopped: bool,
 }
 
@@ -187,7 +229,11 @@ impl ServiceView {
     /// services are expected is only known once the CLI reports it (R2).
     #[must_use]
     pub fn is_down(&self) -> bool {
-        self.created && !self.running && !self.completed && !self.intentionally_stopped
+        self.created
+            && !self.running
+            && !self.completed
+            && !self.intentionally_stopped
+            && self.native_startup.is_none()
     }
 }
 
@@ -213,11 +259,14 @@ pub(crate) fn services_with_stops(row: &ProjectRow, local: &LocalContext) -> Vec
                 let reason = ps.failure_reason(&i.service);
                 let failed_here = reason.is_some();
                 let stopped_with_run = names_failed && !running && !failed_here;
-                let status = match (reason, &i.health) {
-                    (Some(reason), _) => reason,
-                    (None, _) if stopped_with_run => "stopped".into(),
-                    (None, Some(h)) => format!("{} ({h})", i.state),
-                    (None, None) => i.state.clone(),
+                let native_startup = native_startup(ps, i);
+                let status = match (reason, native_startup, &i.health) {
+                    (Some(reason), _, _) => reason,
+                    (None, _, _) if stopped_with_run => "stopped".into(),
+                    (None, Some(NativeStartup::Starting), _) => "starting".into(),
+                    (None, Some(NativeStartup::Warming), _) => "warming".into(),
+                    (None, None, Some(h)) => format!("{} ({h})", i.state),
+                    (None, None, None) => i.state.clone(),
                 };
                 // The failed service shows the record's own exit code (with
                 // `exited` only), never the stop's: a `not ready` service the
@@ -228,7 +277,8 @@ pub(crate) fn services_with_stops(row: &ProjectRow, local: &LocalContext) -> Vec
                             .filter(|_| f.reason.as_deref() == Some("exited"))
                     })
                 } else {
-                    i.exit_code.filter(|_| !stopped_with_run)
+                    i.exit_code
+                        .filter(|&code| !stopped_with_run && (i.state == "exited" || code != 0))
                 };
                 ServiceView {
                     created: true,
@@ -239,7 +289,8 @@ pub(crate) fn services_with_stops(row: &ProjectRow, local: &LocalContext) -> Vec
                     running,
                     status,
                     exit_code,
-                    completed: !running && exit_code == Some(0),
+                    completed: i.state == "exited" && exit_code == Some(0),
+                    native_startup,
                     route: row
                         .service_hosts
                         .get(&i.service)
@@ -293,6 +344,7 @@ pub(crate) fn services_with_stops(row: &ProjectRow, local: &LocalContext) -> Vec
                 });
             ServiceView {
                 created: representative.is_some(),
+                native_startup: None,
                 compose_container: !row.is_native()
                     && representative.is_some()
                     && containers.iter().all(|c| c.is_compose_service_container()),
@@ -536,20 +588,24 @@ pub fn native_state(ps: Option<&NativePs>) -> ProjectState {
                 };
             }
             let down = native_down(ps);
-            if ps.items.is_empty() {
+            // A preparing or restoring owner can report no containers yet.
+            // Never obscure a failed or unhealthy service with a warm-up label.
+            if ps.warming() && down.is_empty() {
+                ProjectState::Warming
+            } else if ps.items.is_empty() {
                 ProjectState::Stopped
             } else if down.is_empty() {
                 let exited_ok = ps
                     .items
                     .iter()
-                    .filter(|i| i.state != "running" && i.exit_code == Some(0))
+                    .filter(|i| i.state == "exited" && i.exit_code == Some(0))
                     .map(|i| i.service.clone())
                     .collect();
                 ProjectState::Running {
                     uptime: None,
                     exited_ok,
                 }
-            } else if down.len() == ps.items.len() {
+            } else if !ps.items.iter().any(|i| i.state == "running") {
                 ProjectState::FailedStart { services: down }
             } else {
                 ProjectState::Degraded { down }
@@ -570,9 +626,11 @@ fn native_down(ps: &NativePs) -> Vec<String> {
         .items
         .iter()
         .filter(|i| {
-            let completed = i.readiness.as_deref() == Some("completed")
-                || (i.exit_code == Some(0) && i.state == "exited");
-            (i.state != "running" && !completed) || i.health.as_deref() == Some("unhealthy")
+            // A completed goal describes what we want. Only exit 0 proves it.
+            let completed = i.state == "exited" && i.exit_code == Some(0);
+            let starting = native_startup(ps, i) == Some(NativeStartup::Starting);
+            (i.state != "running" && !completed && !starting)
+                || i.health.as_deref() == Some("unhealthy")
         })
         .map(|i| i.service.clone())
         .collect();
@@ -683,6 +741,223 @@ mod tests {
         let st = derive(&r, &LocalContext::default());
         assert_eq!(st.label(), "Running · db exited (0)");
         assert!(matches!(st, ProjectState::Running { .. }));
+    }
+
+    #[test]
+    fn a_native_project_can_be_warming_before_and_after_its_containers_start() {
+        let mut ps: NativePs = serde_json::from_str(
+            r#"{"status":"observed","phase":"preparing","readiness":"warming","items":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(native_state(Some(&ps)), ProjectState::Warming);
+        ps = serde_json::from_str(
+            r#"{"status":"observed","phase":"started-observed","readiness":"warming",
+              "items":[
+                {"service":"web","state":"running","health":"starting","readiness":"healthy"},
+                {"service":"api","state":"running","health":null,"readiness":"healthy"},
+                {"service":"db","state":"running","health":"healthy","readiness":"healthy"},
+                {"service":"worker","state":"running","health":"starting","readiness":"started"},
+                {"service":"migrate","state":"exited","exitCode":0,"readiness":"completed"}]}"#,
+        )
+        .unwrap();
+        let mut row = ProjectRow {
+            backend: Some("native".into()),
+            native: Some(ps),
+            ..ProjectRow::default()
+        };
+        let state = derive(&row, &LocalContext::default());
+        assert_eq!(state, ProjectState::Warming);
+        assert!(state.is_active());
+        assert_eq!(state.tone(), Tone::Busy);
+        assert!(state.actions().is_empty());
+        let views = services(&row);
+        let warming: Vec<_> = views
+            .iter()
+            .filter(|s| s.status == "warming" && s.running && !s.is_down())
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(warming, ["api", "web"]);
+
+        let ps = row.native.as_mut().unwrap();
+        ps.readiness = Some("ready".into());
+        ps.items[0].health = Some("healthy".into());
+        ps.items[1].health = Some("healthy".into());
+        assert!(matches!(
+            native_state(Some(ps)),
+            ProjectState::Running { .. }
+        ));
+        assert!(services(&row).iter().all(|s| s.status != "warming"));
+    }
+
+    fn warming_row() -> ProjectRow {
+        ProjectRow {
+            backend: Some("native".into()),
+            native: Some(
+                serde_json::from_str(
+                    r#"{"status":"observed","readiness":"warming","phase":"preparing","items":[
+                     {"service":"api","state":"absent","container":null},
+                     {"service":"db","state":"absent","container":null}]}"#,
+                )
+                .unwrap(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_unallocated_containers_during_preparation_can_be_absent_and_starting() {
+        for phase in ["preparing", "restoring"] {
+            let mut row = warming_row();
+            row.native.as_mut().unwrap().phase = Some(phase.into());
+            assert_eq!(native_state(row.native.as_ref()), ProjectState::Warming);
+            assert!(
+                services(&row)
+                    .iter()
+                    .all(|s| s.status == "starting" && !s.is_down())
+            );
+            row.native.as_mut().unwrap().items[1].state = "running".into();
+            assert_eq!(native_state(row.native.as_ref()), ProjectState::Warming);
+            row.native.as_mut().unwrap().items[0].container_id = Some("allocated".into());
+            assert_eq!(
+                native_state(row.native.as_ref()),
+                ProjectState::Degraded {
+                    down: vec!["api".into()]
+                }
+            );
+        }
+        for phase in [Some("started-observed"), Some("ready-observed"), None] {
+            let mut row = warming_row();
+            let ps = row.native.as_mut().unwrap();
+            ps.phase = phase.map(String::from);
+            assert!(matches!(
+                native_state(Some(ps)),
+                ProjectState::FailedStart { .. }
+            ));
+            ps.items[1].state = "running".into();
+            assert!(matches!(
+                native_state(Some(ps)),
+                ProjectState::Degraded { .. }
+            ));
+            assert!(services(&row)[0].is_down());
+        }
+    }
+
+    #[test]
+    fn a_warming_project_never_hides_an_exit_a_restart_or_unhealthy_service() {
+        let mut row = warming_row();
+        row.native.as_mut().unwrap().items[0].state = "created".into();
+        assert_eq!(native_state(row.native.as_ref()), ProjectState::Warming);
+        assert_eq!(services(&row)[0].status, "starting");
+        for (state, exit_code, health) in [
+            ("created", Some(1), None),
+            ("created", Some(0), None),
+            ("created", None, Some("unhealthy")),
+            ("restarting", None, None),
+            ("restarting", Some(0), None),
+            ("dead", Some(0), None),
+            ("exited", None, None),
+            ("exited", Some(1), None),
+        ] {
+            let mut row = row.clone();
+            let ps = row.native.as_mut().unwrap();
+            let api = &mut ps.items[0];
+            api.state = state.into();
+            api.readiness = Some("completed".into());
+            api.exit_code = exit_code;
+            api.health = health.map(String::from);
+            assert_eq!(
+                native_state(Some(ps)),
+                ProjectState::FailedStart {
+                    services: vec!["api".into()]
+                }
+            );
+            ps.items[1].state = "running".into();
+            ps.phase = Some("started-observed".into());
+            for readiness in ["warming", "ready"] {
+                ps.readiness = Some(readiness.into());
+                assert_eq!(
+                    native_state(Some(ps)),
+                    ProjectState::Degraded {
+                        down: vec!["api".into()]
+                    }
+                );
+            }
+            ps.readiness = Some("warming".into());
+            let api = &services(&row)[0];
+            assert!(api.is_down() && !api.completed && api.native_startup.is_none());
+            if state == "restarting" {
+                assert_eq!(api.status, "restarting");
+            }
+        }
+        let ps = row.native.as_mut().unwrap();
+        ps.items[0].state = "running".into();
+        ps.items[0].health = Some("unhealthy".into());
+        ps.items[0].readiness = Some("healthy".into());
+        assert_eq!(
+            native_state(Some(ps)),
+            ProjectState::Degraded {
+                down: vec!["api".into()]
+            }
+        );
+        assert_eq!(services(&row)[0].status, "running (unhealthy)");
+    }
+
+    #[test]
+    fn failures_and_unavailable_snapshots_never_show_native_startup_progress() {
+        let mut row = warming_row();
+        for service in [Some("api"), None] {
+            let ps = row.native.as_mut().unwrap();
+            ps.failure = Some(crate::models::NativeFailure {
+                service: service.map(String::from),
+                code: "graph_timeout".into(),
+                ..Default::default()
+            });
+            assert!(matches!(
+                native_state(Some(ps)),
+                ProjectState::FailedStart { .. }
+            ));
+            assert!(
+                services(&row)
+                    .iter()
+                    .all(|item| item.native_startup.is_none())
+            );
+        }
+        row.native.as_mut().unwrap().failure = None;
+        row.native.as_mut().unwrap().items[0].state = "created".into();
+        for status in [
+            "owner_unconfirmed",
+            "runtime_degraded",
+            "not_started",
+            "pending",
+            "runtime_not_running",
+            "runtime_busy",
+            "runtime_not_set_up",
+            "provider_pin_changed",
+        ] {
+            row.native.as_mut().unwrap().status = status.into();
+            assert_ne!(native_state(row.native.as_ref()), ProjectState::Warming);
+            assert!(
+                services(&row)
+                    .iter()
+                    .all(|item| item.native_startup.is_none())
+            );
+        }
+        for payload in [
+            r#"{"status":"observed"}"#,
+            r#"{"status":"observed","readiness":false,"phase":42}"#,
+            r#"{"status":"observed","readiness":"future"}"#,
+        ] {
+            let mut legacy: NativePs = serde_json::from_str(payload).unwrap();
+            assert_eq!(native_state(Some(&legacy)), ProjectState::Stopped);
+            legacy.items.push(crate::models::NativePsItem {
+                state: "running".into(),
+                ..Default::default()
+            });
+            assert!(matches!(
+                native_state(Some(&legacy)),
+                ProjectState::Running { .. }
+            ));
+        }
     }
 
     /// A native run that failed after `up` returned is stopped whole: both

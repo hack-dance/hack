@@ -153,6 +153,14 @@ export const PUBLISHED_RELEASES: Readonly<
     manager: "8ee9fef8f8df749fae668c2fb23fa04a4d067b29e3cc43777c537bf3ed518439",
     archive: "a3955d9868b41dc4d7ddc8a21eebd84634a812c88416d47fc0b4ee5c2ea6aa39",
   },
+  "5.0.0-next.37": {
+    manager: "82854183ef4fa41ad4c56c563c16bb111a8c20bf9d0cd8fe7237801ec36fe74b",
+    archive: "c4aa227e9f0b84b5d62066792e8cd715657752800e48f82f0a43afba94a4dff5",
+  },
+  "5.0.0-next.38": {
+    manager: "8b1d0398d5c93152e5920e278b11f367149ef9c0a88eeb6c21f89932a74b8dfb",
+    archive: "7d4b0d3ca1761cf347c4e5088a39da77f662013ba3e0802ea9f416d77f050b7f",
+  },
 };
 
 /**
@@ -340,6 +348,34 @@ export const PUBLISHED_LINUX_RELEASES: Readonly<
         "45e4cfd1b1d13bf321e14ad0f4a2657faa6d0a5e89b23edddca9aee20dc60c0e",
       archive:
         "423e42ba71f8938a45966236e2b6234be02cb7430728080708751af3a022dde4",
+    },
+  },
+  "5.0.0-next.37": {
+    "linux-x86_64": {
+      manager:
+        "8f8a6d8403fc502dc8582a176ae1975709fd2bcc2af7055ec1d2a3c1c1f3d8d8",
+      archive:
+        "fea931ab4b89fc1f7a73268c285452f3293bfe945f30e09ceb2185827ac463fe",
+    },
+    "linux-arm64": {
+      manager:
+        "314aa3ba57505f37f0d836246000b2ba8706ef85e1486ced1ed211483b83e67c",
+      archive:
+        "500e72202401460627f0cc4c59837ffeb56c729175243e7c5c63a2649f96c208",
+    },
+  },
+  "5.0.0-next.38": {
+    "linux-x86_64": {
+      manager:
+        "c7ee706ece6768f50279ce5737fb75309ad1906a0364fd3071bee6ed0a63827e",
+      archive:
+        "5df3743f413bd0ef6df33ae5adb4fac7915c06b4bbe8c298294bb646580b248c",
+    },
+    "linux-arm64": {
+      manager:
+        "fa4add6117cde2369f7d9ec2801c310bc7ceecdca1524c6293578dd00900e4b7",
+      archive:
+        "95b80ff01e1d7c050a22f22b523b5050d856f4a82040d2821d6d19c7d3375061",
     },
   },
 };

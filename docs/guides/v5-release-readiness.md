@@ -2,10 +2,16 @@
 
 > Contributor reference: this page documents internal release-readiness gates for Hack contributors rather than end-user CLI workflows.
 
-Qualify **Compose as the default backend for v5 stable** on both macOS and
-Linux, including the upgrade from v4 with existing volumes and worktrees.
-Native is an opt-in preview on macOS arm64 through the separate `hack-next`
-channel. Record native VM results against that bundle and its provider pin. See
+The release target is native by default for new projects on capable Apple
+Silicon Macs. Qualify explicit engine choices, Compose fallback and the v4
+upgrade with existing volumes and worktrees. A stopped Docker project must
+keep its data. An uncertain inventory must not trigger an engine switch.
+Verify the actual default of each installed build before describing it as
+shipped. The separate `hack-next` channel selects native on Apple Silicon
+and Compose on Linux. Its selection does not establish the stable default.
+
+Run the [installed, signed Hack VMM check](../qualification/signed-vmm.md)
+and record live results against the same bundle and provider pin. See
 [native preview installation](candidate-install.md),
 [native project qualification](v5-dogfooding.md) and the [native preview contract](native-candidate.md).
 

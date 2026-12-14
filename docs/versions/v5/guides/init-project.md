@@ -81,11 +81,41 @@ definitions into `.hack/docker-compose.yml`. Review relative build and mount
 paths, env delivery and Hack routing labels before starting; keep the old file
 until the app works.
 
+To check an existing pair, run `hack config import --dry-run` from its root.
+It previews field mappings and leaves both files in place. Even a generated
+starter can have settings the new format cannot apply. Keep the originals
+when the preview flags network isolation, health checks, internal DNS or
+logging. The [checkout conversion guide](https://github.com/hack-dance/hack/blob/next/docs/reference/native-config-import.md#preview-a-generated-compose-project)
+describes the current development build. Older releases may refuse more
+fields. To check whether existing containers and volumes can be kept, run
+`HACK_RUNTIME_BACKEND=compose hack config adopt --dry-run` separately.
+Adoption can keep an existing route that import cannot recreate. In the JSON
+preview, `complete: true` means every field was accepted and the existing
+resources passed the checks. Use adoption to decide whether to convert.
+If you use `dev_host` and named volumes together, Hack needs a matching
+Compose route to keep both. Keep the files and volumes if the route cannot
+be retained.
+
+If you see `unsafe_adoption_directory_mode`,
+check who can write to the checkout, Git and `.hack` folders. Only you
+may have write access. Private adoption folders require mode 700. The
+preview leaves the project unchanged.
+
 To hand a new Compose-format setup to an agent instead, run
 `hack init --compose --with claude` or `hack init --compose --with codex`. For
 an existing Compose project, `hack agent onboard` prints an onboarding prompt
 that describes the services, env and routing a Hack setup should cover. See
 [Explicit agent setup](agent-first-setup.md).
+
+To undo a conversion, use the Compose backend in the same checkout and
+branch. If the converted file and overrides are unchanged, run `hack down`
+and then `hack config adopt --rollback`.
+
+If you edited the converted file or changed or removed an override,
+`hack down` can refuse. In Docker, stop only this project's original
+containers and leave them in place. Then run `hack config adopt --rollback`.
+Hack saves your edited file in the adoption archive and leaves the overrides
+alone.
 
 ## Check the result
 

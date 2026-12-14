@@ -19,6 +19,7 @@ import {
 } from "../src/lib/native-compose-adoption-generation.ts";
 import { inspectLegacyComposeAdoptionSelection } from "../src/lib/native-compose-adoption-marker.ts";
 import { previewLegacyComposeAdoption } from "../src/lib/native-compose-adoption-preview.ts";
+import { previewNativeConfigImport } from "../src/lib/native-config-import-preview.ts";
 import {
   assertLegacyProjectInputFamily,
   discoverProjectInputs,
@@ -636,12 +637,234 @@ test("active candidate edits and rollback conflicts retain pending evidence and 
   }
 });
 
+test("both previews explain a host with named storage and no matching route", async () => {
+  const host = "fixture.example.test";
+  const configPath = join(context.projectRoot, ".hack/hack.config.json");
+  const original = await readFile(configPath, "utf8");
+  await writeFile(
+    configPath,
+    JSON.stringify({ name: "fixture", dev_host: host })
+  );
+  const before = await originalSnapshots();
+  const opts = { projectRoot: context.projectRoot, binary: await compiler() };
+  const files = (await previewNativeConfigImport(opts)).report;
+  const existing = await previewLegacyComposeAdoption({ ...opts, stop: true });
+  const code = "dev_host_with_storage_requires_retained_route";
+  expect(
+    files.fields.find((field) => field.pointer === "/dev_host")
+  ).toMatchObject({
+    status: "exact",
+    target: "/dev_host",
+  });
+  expect(
+    files.fields.find((field) => field.pointer === "/volumes")
+  ).toMatchObject({
+    document: "compose",
+    status: "refused",
+    code,
+  });
+  for (const report of [files, existing]) {
+    expect(report.complete).toBe(false);
+    expect(report.adoption).toBe("not_performed");
+    expect(report.fields.filter((field) => field.code === code)).toHaveLength(
+      1
+    );
+    const json = JSON.stringify(report);
+    for (const value of [host, CANARY, VOLUME, context.projectRoot]) {
+      expect(json).not.toContain(value);
+    }
+  }
+  const human = await context.adoptCli(["--dry-run", "--stop"], opts.binary);
+  expect(human.code).toBe(1);
+  expect(human.output).toContain("matching Compose route");
+  expect(human.output).not.toContain(host);
+  expect(await Bun.file(join(context.root, "commands")).exists()).toBe(false);
+  await expect(lstat(stateRoot())).rejects.toMatchObject({ code: "ENOENT" });
+  await expectOriginals(before);
+
+  // With no host to retain, import still cannot take ownership of data.
+  // The very same original volume is eligible for verified adoption.
+  await writeFile(configPath, original);
+  const plain = (await previewNativeConfigImport(opts)).report;
+  expect(plain.complete).toBe(false);
+  expect(plain.fields.some((field) => field.code === code)).toBe(false);
+  expect(
+    await previewLegacyComposeAdoption({ ...opts, stop: true })
+  ).toMatchObject({
+    complete: true,
+    volumes: 1,
+  });
+});
+
+test("invalid preview roots never select the working directory", async () => {
+  // Give the child a working directory with a distinct, observable refusal.
+  const folder = join(context.projectRoot, ".hack");
+  const mode = (await lstat(folder)).mode & 0o777;
+  await chmod(folder, 0o775);
+  try {
+    const preview = import.meta.resolve(
+      "../src/lib/native-compose-adoption-preview.ts"
+    );
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "--no-env-file",
+        "-e",
+        `import { previewLegacyComposeAdoption } from ${JSON.stringify(preview)};
+         for (const projectRoot of [".", "", "\\0"]) {
+           const report = await previewLegacyComposeAdoption({ projectRoot });
+           console.log(report.fields[0]?.code);
+         }`,
+      ],
+      {
+        cwd: context.projectRoot,
+        env: privateCliEnv({ root: context.root }),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 15_000,
+      }
+    );
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect(code, stderr).toBe(0);
+    expect(stdout.trim().split("\n")).toEqual([
+      "unsafe_adoption_directory_mode",
+      "unsafe_changed_or_unavailable_binding",
+      "unsafe_changed_or_unavailable_binding",
+    ]);
+  } finally {
+    await chmod(folder, mode);
+  }
+});
+
+for (const folder of [
+  ".",
+  ".hack",
+  ".git",
+  ".hack/.internal",
+  "state",
+  "generations",
+]) {
+  test(`preview catches unsafe folder permissions before stopping a running project (${folder})`, async () => {
+    const binary = await compiler();
+    const root = stateRoot();
+    const privateFolder = folder === "state" || folder === "generations";
+    const path = privateFolder
+      ? folder === "state"
+        ? root
+        : join(root, folder)
+      : join(context.projectRoot, folder);
+    await mkdir(path, { recursive: true, mode: 0o700 });
+    const mode = (await lstat(path)).mode & 0o777;
+    const original = await originalSnapshots();
+    context.fixture.running = true;
+    await save();
+    await chmod(path, privateFolder ? 0o755 : 0o775);
+    try {
+      const flags = ["--dry-run", "--json"];
+      const preview = await context.adoptCli(flags, binary);
+      expect(preview.code).toBe(1);
+      expect(JSON.parse(preview.stdout)).toMatchObject({
+        complete: false,
+        adoption: "not_performed",
+        fields: [{ status: "refused", code: "unsafe_adoption_directory_mode" }],
+      });
+      expect(preview.output).not.toContain(context.projectRoot);
+      expect(preview.output).not.toContain(CANARY);
+      expect(preview.output).not.toContain("mode 700");
+      if (folder === "state") {
+        const human = await context.adoptCli(["--dry-run", "--stop"], binary);
+        expect(human.code).toBe(1);
+        expect(human.output).toContain("mode 700");
+        expect(human.output).not.toContain(context.projectRoot);
+      }
+      await expect(lstat(join(root, ".gitignore"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      if (folder !== "generations") {
+        await expect(lstat(join(root, "generations"))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      }
+      if (!privateFolder) {
+        await expect(lstat(root)).rejects.toMatchObject({ code: "ENOENT" });
+      }
+      const actual = await context.adoptCli(["--stop"], binary);
+      expect(actual.code).not.toBe(0);
+      expect(actual.output).toContain(
+        privateFolder ? "chmod 700" : "chmod go-w"
+      );
+      expect(await Bun.file(join(context.root, "commands")).exists()).toBe(
+        false
+      );
+      expect(await Bun.file(join(root, "receipt.json")).exists()).toBe(false);
+      await expectOriginals(original);
+    } finally {
+      await chmod(path, mode);
+    }
+  });
+}
+
+test("preview checks an existing private ignore file without rewriting it", async () => {
+  await mkdir(stateRoot(), { recursive: true, mode: 0o700 });
+  const path = join(stateRoot(), ".gitignore");
+  await writeFile(path, CANARY, { mode: 0o600 });
+  const binary = await compiler();
+  const report = await previewLegacyComposeAdoption({
+    projectRoot: context.projectRoot,
+    binary,
+  });
+  expect(report.complete).toBe(false);
+  expect(JSON.stringify(report)).not.toContain(CANARY);
+  expect((await context.adoptCli(["--stop"], binary)).code).not.toBe(0);
+  expect(await readFile(path, "utf8")).toBe(CANARY);
+  expect(await Bun.file(join(context.root, "commands")).exists()).toBe(false);
+});
+
+test("a linked adoption checks the shared Git, primary and worktree folders", async () => {
+  const primary = context.projectRoot;
+  await linkedCheckout();
+  const common = join(primary, ".git");
+  const marker = await readFile(join(context.projectRoot, ".git"), "utf8");
+  const admin = marker.trim().replace(/^gitdir: /, "");
+  expect(admin.startsWith(`${join(common, "worktrees")}/`)).toBe(true);
+  const binary = await compiler();
+  for (const path of [primary, common, admin]) {
+    const mode = (await lstat(path)).mode & 0o777;
+    await chmod(path, 0o775);
+    try {
+      const report = await previewLegacyComposeAdoption({
+        projectRoot: context.projectRoot,
+        binary,
+        stop: true,
+      });
+      expect(report.complete).toBe(false);
+      expect(report.fields.map((field) => field.code)).toEqual([
+        "unsafe_adoption_directory_mode",
+      ]);
+      expect(JSON.stringify(report)).not.toContain(context.root);
+      const actual = await context.adoptCli(["--stop"], binary);
+      expect(actual.code).not.toBe(0);
+      expect(actual.output).toContain("chmod go-w");
+    } finally {
+      await chmod(path, mode);
+    }
+  }
+  expect(await Bun.file(join(context.root, "commands")).exists()).toBe(false);
+  await expect(lstat(stateRoot())).rejects.toMatchObject({ code: "ENOENT" });
+});
+
 test("dry-run reports storage provenance and existing counts without state, source values or engine effects", async () => {
   const report = await previewLegacyComposeAdoption({
     projectRoot: context.projectRoot,
     binary: await compiler(),
   });
   expect(report.complete).toBe(true);
+  expect(report.fields.some((field) => field.status === "refused")).toBe(false);
   expect(report).toMatchObject({
     containers: 1,
     volumes: 1,
@@ -936,14 +1159,17 @@ test("explicit preparation stop journals before effect and running dry-run needs
   context.fixture.running = true;
   await save();
   const binary = await compiler();
-  expect(
-    (
-      await previewLegacyComposeAdoption({
-        projectRoot: context.projectRoot,
-        binary,
-      })
-    ).complete
-  ).toBe(false);
+  const running = await previewLegacyComposeAdoption({
+    projectRoot: context.projectRoot,
+    binary,
+  });
+  expect(running.complete).toBe(false);
+  expect(running.fields).toContainEqual(
+    expect.objectContaining({
+      status: "refused",
+      code: "original_containers_must_be_stopped",
+    })
+  );
   expect(
     await previewLegacyComposeAdoption({
       projectRoot: context.projectRoot,

@@ -112,14 +112,25 @@ pub(in crate::provider) fn with_concurrent_provider<T>(
     test()
 }
 
-pub(in crate::provider) fn active(candidate: &Candidate) -> bool {
+pub(in crate::provider) fn thread_local_active(candidate: &Candidate) -> bool {
     #[cfg(target_os = "macos")]
-    if FIXTURE.with(|fixture| {
-        fixture
-            .borrow()
-            .as_ref()
-            .is_some_and(|fixture| fixture.state_root == candidate.state_root)
-    }) {
+    {
+        FIXTURE.with(|fixture| {
+            fixture
+                .borrow()
+                .as_ref()
+                .is_some_and(|fixture| fixture.state_root == candidate.state_root)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = candidate;
+        false
+    }
+}
+
+pub(in crate::provider) fn active(candidate: &Candidate) -> bool {
+    if thread_local_active(candidate) {
         return true;
     }
     concurrent_fixtures()

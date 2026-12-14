@@ -1,5 +1,5 @@
 import { access, rm } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 
 import { confirm, isCancel } from "@clack/prompts";
 import type { CommandHandlerFor } from "../cli/command.ts";
@@ -17,6 +17,11 @@ import {
 } from "../lib/candidate-launcher.ts";
 import { emitCliResult } from "../lib/cli-result.ts";
 import { resolveGlobalHackDir } from "../lib/config-paths.ts";
+import {
+  formatCompanionRepairGuidance,
+  type InstallCompanionName,
+  inspectInstallCompanions,
+} from "../lib/install-companions.ts";
 import { canPrompt } from "../lib/interactivity.ts";
 import { MACHINE_SCHEMAS, machineSuccess } from "../lib/machine-output.ts";
 import {
@@ -69,7 +74,22 @@ const optObserve = defineOption({
     "With --check --json, report updates for any install kind without installing or refusing (one release read)",
 } as const);
 
-const options = [optCheck, optYes, optTag, optObserve, optJson] as const;
+const optRepair = defineOption({
+  name: "repair",
+  type: "boolean",
+  long: "--repair",
+  description:
+    "Reinstall verified release binaries and assets to repair missing or mismatched helpers",
+} as const);
+
+const options = [
+  optCheck,
+  optYes,
+  optTag,
+  optObserve,
+  optRepair,
+  optJson,
+] as const;
 const positionals = [] as const;
 
 const spec = defineCommand({
@@ -79,9 +99,18 @@ const spec = defineCommand({
   description: [
     "Downloads and installs the latest stable hack release from GitHub.",
     "",
+    "Refusals (installation left unchanged):",
+    "- Refuses Homebrew installs (`brew upgrade hack-dance/tap/hack` or `brew reinstall hack-dance/tap/hack`), symlinks, local-dev wrappers, candidate launchers (`hack-next` / `hack-v5`), and non-writable binaries or directories.",
+    "- Refuses downgrades via `--tag` (use `hack-install.sh` with `HACK_INSTALL_TAG`), missing platform assets, missing out-of-archive SHA-256 digests, checksum/version/companion handshake mismatches, and non-regular installation targets.",
+    "",
+    "Backups & retention:",
+    "- Backups are written to private 0700 `.hack-update-backup-*` directories beside the assets directory (default `~/.hack/`, or `dirname(HACK_ASSETS_DIR)`), each with a 0600 `manifest.json`.",
+    "- Keeps the 2 newest completed backups and all completed backups younger than 7 days; older completed backups beyond the newest 2, and incomplete backups (`staging`, `assets-published`, or already-recovered `assets-displaced`) older than 24 hours while the live assets directory exists, are reclaimed best-effort on subsequent updates.",
+    "- Safety limits: never adopts or deletes legacy backups created before phase/identity tracking, `rollback-uncertain` backups, `assets-displaced` backups holding displaced assets, unrecognized/non-private/symlinked directories, or any backup holding `assets/` while the live assets directory is absent.",
+    "",
     "Notes:",
-    "- Refuses to self-update when running from a Homebrew install, local dev wrapper, or symlink install.",
-    "- Updates the current hack binary and refreshes assets.",
+    "- Updates the current hack binary, companion helpers (`hack-config-compiler`, `hack-lifecycle-supervisor`), and assets.",
+    "- `--repair` reinstalls the current (or `--tag`) release from verified archive bytes to restore missing or mismatched helpers and asset modes (v5 standalone installs only).",
     "- `--check --json --observe` only reports: current, latest, availability, install kind and the upgrade command for this install.",
   ].join("\n"),
   options,
@@ -137,7 +166,8 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
     });
   }
 
-  const bin = await resolveSelfUpdateBinaryPath();
+  const repair = args.options.repair === true;
+  const bin = await resolveSelfUpdateBinaryPath({ repair });
   if (!bin.ok) {
     return writeResult({
       json: args.options.json === true,
@@ -146,8 +176,10 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
   }
 
   const assetsDir = resolveAssetsDir();
-  const tag =
+  const explicitTag =
     typeof args.options.tag === "string" ? args.options.tag : undefined;
+  const currentVersion = ctx.cli.version;
+  const tag = explicitTag ?? (repair ? `v${currentVersion}` : undefined);
 
   const releaseRes = await resolveGithubRelease({ tag });
   if (!releaseRes.ok) {
@@ -158,13 +190,12 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
   }
 
   const latestVersion = releaseRes.version;
-  const currentVersion = ctx.cli.version;
 
-  const { updateAvailable } = compareVersions({
+  const { cmp, updateAvailable } = compareVersions({
     current: currentVersion,
     latest: latestVersion,
   });
-  if (updateAvailable === null) {
+  if (cmp === null || updateAvailable === null) {
     return writeResult({
       json: args.options.json === true,
       result: {
@@ -174,7 +205,54 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
     });
   }
 
-  if (!updateAvailable) {
+  if (cmp === 1 && (repair || explicitTag !== undefined)) {
+    return writeResult({
+      json: args.options.json === true,
+      result: {
+        ok: false,
+        error: `Refusing to downgrade v${currentVersion} to v${latestVersion} via \`hack update\`; installation unchanged. To install an older release, download and verify hack-install.sh with HACK_INSTALL_TAG=v${latestVersion}.`,
+      },
+    });
+  }
+
+  const shouldInspectCompanions =
+    !updateAvailable || (repair && args.options.check === true);
+  const companions = shouldInspectCompanions
+    ? await inspectInstallCompanions({ binaryPath: bin.path })
+    : null;
+  const missingCompanions =
+    companions?.problems.map((problem) => problem.name) ?? [];
+  const repairNeeded = companions !== null && !companions.ok;
+
+  if (!(updateAvailable || (repair && cmp === 0))) {
+    if (repairNeeded && companions !== null) {
+      const guidance = `Already on v${currentVersion}, but ${formatCompanionRepairGuidance({ installKind: "standalone", problems: companions.problems })}`;
+      if (args.options.check === true) {
+        return writeResult({
+          json: args.options.json === true,
+          result: {
+            ok: true,
+            current: currentVersion,
+            latest: latestVersion,
+            updateAvailable: false,
+            installed: false,
+            repairNeeded: true,
+            missingCompanions,
+            target,
+            binaryPath: bin.path,
+            assetsDir,
+          },
+          human: guidance,
+        });
+      }
+      return writeResult({
+        json: args.options.json === true,
+        result: {
+          ok: false,
+          error: guidance,
+        },
+      });
+    }
     return writeResult({
       json: args.options.json === true,
       result: {
@@ -183,6 +261,7 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
         latest: latestVersion,
         updateAvailable: false,
         installed: false,
+        repairNeeded: false,
         target,
         binaryPath: bin.path,
         assetsDir,
@@ -219,7 +298,10 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
     });
   }
 
-  const announce = `Update available: v${currentVersion} -> v${latestVersion}`;
+  const repairingSameVersion = repair && cmp === 0;
+  const announce = repairingSameVersion
+    ? `Repair available for v${latestVersion} (reinstall verified binaries and assets)`
+    : `Update available: v${currentVersion} -> v${latestVersion}`;
   if (args.options.check === true) {
     return writeResult({
       json: args.options.json === true,
@@ -227,8 +309,10 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
         ok: true,
         current: currentVersion,
         latest: latestVersion,
-        updateAvailable: true,
+        updateAvailable,
         installed: false,
+        ...(companions !== null ? { repairNeeded } : {}),
+        ...(repairNeeded ? { missingCompanions } : {}),
         target,
         binaryPath: bin.path,
         assetsDir,
@@ -257,8 +341,10 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
         ok: true,
         current: currentVersion,
         latest: latestVersion,
-        updateAvailable: true,
+        updateAvailable,
         installed: false,
+        ...(companions !== null ? { repairNeeded } : {}),
+        ...(repairNeeded ? { missingCompanions } : {}),
         target,
         binaryPath: bin.path,
         assetsDir,
@@ -282,6 +368,9 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
 
   let backupManifest: string | undefined;
   let installedBinary: InstalledBinary | undefined;
+  let backupCleanupWarnings:
+    | readonly { readonly dir: string; readonly reason: string }[]
+    | undefined;
   try {
     const install = await installExtractedRelease({
       version: latestVersion,
@@ -297,6 +386,7 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
     }
     backupManifest = install.backupManifest;
     installedBinary = install.installedBinary;
+    backupCleanupWarnings = install.backupCleanupWarnings;
   } finally {
     // Best-effort cleanup; avoid failing the update after a successful install.
     await rm(extracted.tmpDir, { recursive: true, force: true }).catch(
@@ -318,17 +408,25 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
       ok: true,
       current: currentVersion,
       latest: latestVersion,
-      updateAvailable: true,
+      updateAvailable,
       installed: true,
+      ...(repairingSameVersion ? { repaired: true } : {}),
       target,
       binaryPath: bin.path,
       assetsDir,
       mutagen: mutagenProvision,
       backupManifest,
+      ...(backupCleanupWarnings ? { backupCleanupWarnings } : {}),
       daemon,
     },
     human: [
-      `Updated to v${latestVersion}. Backup manifest: ${backupManifest}`,
+      repairingSameVersion
+        ? `Repaired v${latestVersion}. Backup manifest: ${backupManifest}`
+        : `Updated to v${latestVersion}. Backup manifest: ${backupManifest}`,
+      ...(backupCleanupWarnings ?? []).map(
+        (warning) =>
+          `Warning: skipped old update backup cleanup (${warning.dir}): ${warning.reason}`
+      ),
       ...describePostUpdateDaemon(daemon),
     ].join("\n"),
   });
@@ -359,6 +457,9 @@ const handleObserve: CommandHandlerFor<Spec> = async ({ ctx, args }) => {
   }
   if (args.options.yes === true || typeof args.options.tag === "string") {
     throw new CliUsageError("--observe cannot use --yes or --tag.");
+  }
+  if (args.options.repair === true) {
+    throw new CliUsageError("--observe cannot use --repair.");
   }
   const report = await observeUpdate({
     version: ctx.cli.version,
@@ -446,7 +547,9 @@ async function ensureMutagenAfterUpdate(): Promise<MutagenProvisionResult> {
   };
 }
 
-async function resolveSelfUpdateBinaryPath(): Promise<
+async function resolveSelfUpdateBinaryPath(opts: {
+  readonly repair: boolean;
+}): Promise<
   | { readonly ok: true; readonly path: string }
   | { readonly ok: false; readonly error: string }
 > {
@@ -469,9 +572,11 @@ async function resolveSelfUpdateBinaryPath(): Promise<
           ? `  ${install.path} -> ${install.linkTarget}`
           : `  ${install.path}`,
         "",
-        "Upgrade it with:",
+        opts.repair ? "Reinstall or upgrade it with:" : "Upgrade it with:",
         "  brew update",
-        "  brew upgrade hack-dance/tap/hack",
+        ...(opts.repair
+          ? ["  brew reinstall hack-dance/tap/hack"]
+          : ["  brew upgrade hack-dance/tap/hack"]),
       ].join("\n"),
     };
   }
@@ -484,7 +589,7 @@ async function resolveSelfUpdateBinaryPath(): Promise<
         `  ${install.path} -> ${install.linkTarget}`,
         "",
         "Install the release build using the installer script, then re-run:",
-        "  curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh | bash",
+        "  curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh --output hack-install.sh && bash hack-install.sh",
       ].join("\n"),
     };
   }
@@ -495,20 +600,27 @@ async function resolveSelfUpdateBinaryPath(): Promise<
       error: [
         "Refusing to self-update because hack is a local-dev wrapper install.",
         "",
-        "Install the release build with the installer script, then re-run `hack update`.",
+        opts.repair
+          ? "Rebuild local companions (`bun run build:config-compiler && bun run build:lifecycle-supervisor`) or install the release build with hack-install.sh."
+          : "Install the release build with the installer script, then re-run `hack update`.",
       ].join("\n"),
     };
   }
 
-  const writable = await access(candidate, 2).then(
-    () => true,
-    () => false
-  );
+  const writable =
+    (await access(candidate, 2).then(
+      () => true,
+      () => false
+    )) &&
+    (await access(dirname(candidate), 2).then(
+      () => true,
+      () => false
+    ));
   if (!writable) {
     return {
       ok: false,
       error: [
-        "Refusing to self-update because the current hack binary is not writable:",
+        "Refusing to self-update because the current hack binary or its directory is not writable:",
         `  ${candidate}`,
         "",
         "Reinstall hack with the release installer script and ensure it is on your PATH, then re-run.",
@@ -539,6 +651,9 @@ type UpdateOutput =
       readonly latest: string;
       readonly updateAvailable: boolean;
       readonly installed: boolean;
+      readonly repaired?: boolean;
+      readonly repairNeeded?: boolean;
+      readonly missingCompanions?: readonly InstallCompanionName[];
       readonly target: {
         readonly platform: string;
         readonly arch: string;
@@ -547,6 +662,10 @@ type UpdateOutput =
       readonly assetsDir: string;
       readonly mutagen?: MutagenProvisionResult;
       readonly backupManifest?: string;
+      readonly backupCleanupWarnings?: readonly {
+        readonly dir: string;
+        readonly reason: string;
+      }[];
       readonly daemon?: PostUpdateDaemonResult;
     }
   | {

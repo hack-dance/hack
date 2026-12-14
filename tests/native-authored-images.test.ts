@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   admitNativeAuthoredImages,
   nativeAuthoredImageFormRefusals,
+  nativeAuthoredPullingImageLine,
   nativeAuthoredResolvedImageLine,
   nativeAuthoredResolvingImagesLine,
   resolveNativeAuthoredImages,
@@ -273,6 +274,7 @@ async function resolve(opts: {
   const { requests, invoke } = stand({ "runtime ensure-image": opts.ensure });
   const lines: string[] = [];
   const waits: (string | null)[] = [];
+  const pulls: string[] = [];
   const result = await resolveNativeAuthoredImages({
     runtime,
     projectRoot,
@@ -283,12 +285,13 @@ async function resolve(opts: {
     tagMode: opts.tagMode,
     invoke,
     onWait: (reference) => waits.push(reference),
+    onPulling: (reference) => pulls.push(reference),
     onResolved: (image) => lines.push(nativeAuthoredResolvedImageLine(image)),
   }).then(
     (pins): Outcome => ({ pins }),
     (error: unknown): Outcome => ({ error })
   );
-  return { ...result, requests, lines, waits };
+  return { ...result, requests, lines, waits, pulls };
 }
 
 test.each([
@@ -305,8 +308,17 @@ test.each([
   });
   expect(run).toMatchObject({ pins: { [image]: id("1") } });
   expect(run.requests.map((request) => request.args)).toEqual([
-    ["runtime", "ensure-image", "--reference", image, "--json"],
+    [
+      "runtime",
+      "ensure-image",
+      "--reference",
+      image,
+      "--json",
+      "--report-download",
+    ],
   ]);
+  // The runtime reported no download, so no pull is said.
+  expect(run.pulls).toEqual([]);
   // A pull has the runtime's own long bound, not a start's deadline.
   expect(run.requests[0]?.timeoutMs).toBe(600_000);
   expect(run.lines).toEqual([`Image ${image}: ready, resolved to ${id("1")}`]);
@@ -367,6 +379,7 @@ test.each([
       "--reference",
       "busybox:1.37.0",
       "--json",
+      "--report-download",
       "--image-tag-mode",
       tagMode,
     ],
@@ -696,6 +709,15 @@ test("the progress lines say how many references are resolved and stay within a 
     `Image ${long.slice(0, 384)}...: ready, resolved to ${id("1")}`
   );
   expect(line.length).toBeLessThanOrEqual(512);
+  // HACK-3032: the line of a download the runtime started.
+  expect(nativeAuthoredPullingImageLine("busybox:1.37.0")).toBe(
+    "Image busybox:1.37.0: not in the native VM; pulling it."
+  );
+  const pulling = nativeAuthoredPullingImageLine(long);
+  expect(pulling).toBe(
+    `Image ${long.slice(0, 384)}...: not in the native VM; pulling it.`
+  );
+  expect(pulling.length).toBeLessThanOrEqual(512);
 });
 
 const roots: string[] = [];
@@ -707,6 +729,9 @@ afterEach(async () => {
 
 const REFUSED = "example-does-not-exist/private:1";
 const REFUSED_BY_DIGEST = `example-does-not-exist/private@sha256:${"a".repeat(64)}`;
+const PULLED = "busybox:1.37.0";
+const LOADED = "busybox:1.36.0";
+const PULLED_PIN = `docker.io/library/busybox@sha256:${"7".repeat(64)}`;
 
 /**
  * A script in the runtime's place that prints what the runtime prints for
@@ -733,6 +758,24 @@ if (reference === ${JSON.stringify(REFUSED_BY_DIGEST)}) {
   console.error(JSON.stringify({code:"registry_image",message:"The registry requires credentials; none are configured for it in the Docker configuration.",message_fixed:true,cause_code:"registry_http_401"}));
   process.exit(2);
 }
+// HACK-3032: the runtime takes --report-download only right after --json, and
+// then writes these lines to stderr around the download of an archive. An
+// image that is loaded in the VM writes none.
+const asked = process.argv[process.argv.indexOf("--json") + 1] === "--report-download";
+if (!asked) {
+  console.error(JSON.stringify({code:"unexpected_fixture_request"}));
+  process.exit(2);
+}
+if (reference === ${JSON.stringify(PULLED)}) {
+  console.error("hack.image-wait:working ${PULLED_PIN}");
+  console.error("hack.image-wait:finished ${PULLED_PIN}");
+  console.log(JSON.stringify({pinned_reference:${JSON.stringify(PULLED_PIN)},image_id:${JSON.stringify(id("7"))},archive_reused:false,phase:"loaded",platform:"linux/arm64"}));
+  process.exit(0);
+}
+if (reference === ${JSON.stringify(LOADED)}) {
+  console.log(JSON.stringify({pinned_reference:"docker.io/library/busybox@sha256:${"6".repeat(64)}",image_id:${JSON.stringify(id("6"))},archive_reused:false,phase:"content-id-verified",platform:"linux/arm64"}));
+  process.exit(0);
+}
 console.error(JSON.stringify({code:"unexpected_fixture_request"}));
 process.exit(2);
 `
@@ -740,6 +783,66 @@ process.exit(2);
   await chmod(binary, 0o700);
   return { binary, home };
 }
+
+test("HACK-3032: a download the runtime reports is said once, for the reference the project names, and is no wait", async () => {
+  const run = await resolve({
+    images: { web: PULLED, api: LOADED },
+    ensure: (request) => {
+      if (referenceOf(request) === PULLED) {
+        // One request may download more than one archive; an end is not a pull.
+        request.onImageWait?.(true, PULLED_PIN, true);
+        request.onImageWait?.(false, PULLED_PIN, true);
+        request.onImageWait?.(true, PULLED_PIN, true);
+        request.onImageWait?.(false, PULLED_PIN, true);
+      }
+      return { image_id: id("1") };
+    },
+  });
+  expect(run.pins).toEqual({ [PULLED]: id("1"), [LOADED]: id("1") });
+  expect(run.pulls).toEqual([PULLED]);
+  // The start's own download is not a wait on another start.
+  expect(run.waits).toEqual([]);
+});
+
+test("HACK-3032: a download that fails was still said, before the refusal", async () => {
+  const run = await resolve({
+    images: { web: PULLED },
+    ensure: (request) => {
+      request.onImageWait?.(true, PULLED_PIN, true);
+      request.onImageWait?.(false, PULLED_PIN, true);
+      throw refusal("registry_image", "registry_unreachable");
+    },
+  });
+  expect(run.pulls).toEqual([PULLED]);
+  expect(run.error).toBeInstanceOf(NativeAuthoredImageError);
+});
+
+test("HACK-3032: the runtime's printed download lines reach the stage through the real client", async () => {
+  const selection = await printedRuntime();
+  const events: string[] = [];
+  const pins = await resolveNativeAuthoredImages({
+    runtime: selection,
+    projectRoot: selection.home,
+    references: references({ web: PULLED, api: LOADED }),
+    canonical: new Map([
+      [PULLED, canonicalOf(PULLED)],
+      [LOADED, canonicalOf(LOADED)],
+    ]),
+    signal: new AbortController().signal,
+    env: {},
+    onWait: (reference) => events.push(`wait ${reference}`),
+    onPulling: (reference) =>
+      events.push(nativeAuthoredPullingImageLine(reference)),
+    onResolved: (image) => events.push(nativeAuthoredResolvedImageLine(image)),
+  });
+  expect(pins).toEqual({ [PULLED]: id("7"), [LOADED]: id("6") });
+  // Requests go in the order of the reference text: the loaded image first.
+  expect(events).toEqual([
+    `Image ${LOADED}: ready, resolved to ${id("6")}`,
+    `Image ${PULLED}: not in the native VM; pulling it.`,
+    `Image ${PULLED}: ready, resolved to ${id("7")}`,
+  ]);
+});
 
 test.each([
   [

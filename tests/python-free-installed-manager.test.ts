@@ -349,15 +349,7 @@ test.skipIf(!supported)(
       ] as const) {
         writeFileSync(fixtureStatus, status, { mode: 0o600 });
         try {
-          const rejected = run([
-            "upgrade",
-            "--version",
-            "5.0.0-next.2",
-            "--archive",
-            second.target,
-            "--sha256",
-            second.checksum,
-          ]);
+          const rejected = run(["stable"]);
           expect(rejected.stderr.toString()).toContain(message);
           expect(rejected.exitCode).toBe(1);
           expect(readFileSync(join(channel, ".selection.json"))).toEqual(

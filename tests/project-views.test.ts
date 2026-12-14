@@ -6,7 +6,14 @@ import {
   expect,
   test,
 } from "bun:test";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +21,10 @@ import {
   PROJECT_CONFIG_FILENAME,
 } from "../src/constants.ts";
 import { HACK_VERSION } from "../src/lib/hack-version.ts";
+import {
+  expectedNativeComposeProject,
+  openNativeComposeGenerationStore,
+} from "../src/lib/native-compose-generation.ts";
 import {
   buildProjectViews,
   serializeProjectSummary,
@@ -28,6 +39,9 @@ import type {
 } from "../src/lib/runtime-projects.ts";
 import { restoreEnv } from "./helpers/env.ts";
 import { registerScopedModuleMock } from "./helpers/scoped-module-mock.ts";
+
+/** A native-format file that selects the native engine. */
+const NATIVE_ENGINE_FILE = `${JSON.stringify({ runtime: { engine: "native" } })}\n`;
 
 let tempDir: string | null = null;
 let originalGlobalConfigPath: string | undefined;
@@ -101,7 +115,8 @@ beforeEach(async () => {
   nativePeak = 0;
   blockedReadRoot = null;
   blockedReadPaths.length = 0;
-  tempDir = await mkdtemp(join(tmpdir(), "hack-views-"));
+  // The saved store refuses a path that is not its own realpath (macOS /var).
+  tempDir = await realpath(await mkdtemp(join(tmpdir(), "hack-views-")));
   originalGlobalConfigPath = process.env.HACK_GLOBAL_CONFIG_PATH;
   process.env.HACK_GLOBAL_CONFIG_PATH = join(tempDir, "global.config.json");
 });
@@ -924,7 +939,10 @@ test("registered authored native rows use the observer only with explicit live-r
     services: ["api"],
   });
   await rm(join(registration.projectDir, PROJECT_COMPOSE_FILENAME));
-  await writeFile(join(registration.projectDir, "hack.project.json"), "{}\n");
+  await writeFile(
+    join(registration.projectDir, "hack.project.json"),
+    NATIVE_ENGINE_FILE
+  );
   blockedReadRoot = registration.repoRoot;
   const options = {
     registryProjects: [registration],
@@ -950,6 +968,16 @@ test("registered authored native rows use the observer only with explicit live-r
   expect(serializeProjectSummary(row).services).toEqual(
     serializeProjectView(row).services
   );
+  // HACK-3022: the listed status follows the native observation, and a
+  // readable native-format file carries no format refusal.
+  expect(passive[0]?.status).toBe("unknown");
+  expect(row).toMatchObject({
+    projectFormat: "native",
+    status: "running",
+    runtimeStatus: "running",
+    definedServices: [],
+  });
+  expect(row.inputDiagnostic).toBeUndefined();
   expect(blockedReadPaths).toEqual([]);
 });
 
@@ -961,7 +989,10 @@ test("native listing bounds status subprocess fan-out regardless of registry siz
       services: [],
     });
     await rm(join(registration.projectDir, PROJECT_COMPOSE_FILENAME));
-    await writeFile(join(registration.projectDir, "hack.project.json"), "{}\n");
+    await writeFile(
+      join(registration.projectDir, "hack.project.json"),
+      NATIVE_ENGINE_FILE
+    );
     registrations.push(registration);
   }
   const views = await buildProjectViews({
@@ -1053,4 +1084,255 @@ test.each([
   expect(serializeProjectView(view).state).toBe(expected);
   expect(serializeProjectSummary(view).state).toBe(expected);
   expect(view.observation?.services).toHaveLength(2);
+});
+
+/** A registered native-format project: `.hack/hack.config.json`, no Compose file. */
+async function createNativeFormatProject(
+  name: string
+): Promise<RegisteredProject> {
+  const registration = await createProject({ name, services: [] });
+  await rm(join(registration.projectDir, PROJECT_COMPOSE_FILENAME));
+  await writeFile(
+    join(registration.projectDir, PROJECT_CONFIG_FILENAME),
+    `${JSON.stringify({
+      schema_version: 1,
+      name,
+      services: { web: { image: "fixture/web:1" }, worker: { image: "w:1" } },
+      jobs: { migrate: { image: "fixture/web:1" } },
+    })}\n`
+  );
+  return registration;
+}
+
+/** The saved store's identity, created the way `hack up` creates it. */
+async function savedIdentity(projectRoot: string) {
+  const store = await openNativeComposeGenerationStore({
+    projectRoot,
+    instance: null,
+  });
+  try {
+    return {
+      composeProject: store.identity.composeProject,
+      ownerToken: store.identity.ownerToken,
+    };
+  } finally {
+    await store.close();
+  }
+}
+
+function nativeComposeContainer(opts: {
+  readonly composeProject: string;
+  readonly ownerToken: string;
+  readonly service: string;
+  readonly name: string;
+  readonly state: string;
+  readonly workload?: "service" | "job";
+}): RuntimeContainer {
+  const container = makeContainer({
+    project: opts.composeProject,
+    service: opts.service,
+    name: opts.name,
+    state: opts.state,
+  });
+  return {
+    ...container,
+    labels: {
+      ...container.labels,
+      "io.hack.native-config.owner": opts.ownerToken,
+      "io.hack.native-config.workload": opts.workload ?? "service",
+    },
+  };
+}
+
+async function withEngine<T>(
+  engine: "compose" | "native",
+  run: () => Promise<T>
+): Promise<T> {
+  const previous = process.env.HACK_RUNTIME_BACKEND;
+  process.env.HACK_RUNTIME_BACKEND = engine;
+  try {
+    return await run();
+  } finally {
+    restoreEnv("HACK_RUNTIME_BACKEND", previous);
+  }
+}
+
+test("a native-format project on the Compose engine lists its owned instance, not same-name containers (HACK-3022)", async () => {
+  const registration = await createNativeFormatProject("native-compose");
+  const identity = await savedIdentity(registration.repoRoot);
+  const owned = (
+    service: string,
+    name: string,
+    state = "running",
+    workload: "service" | "job" = "service"
+  ) => nativeComposeContainer({ ...identity, service, name, state, workload });
+  const runtime = [
+    makeRuntimeProject({
+      name: identity.composeProject,
+      workingDir: join(
+        registration.repoRoot,
+        ".hack/.internal/native-compose/instance/generations/one"
+      ),
+      containersByService: {
+        web: [
+          owned("web", "web-1"),
+          nativeComposeContainer({
+            ...identity,
+            ownerToken: "0".repeat(32),
+            service: "web",
+            name: "foreign-web",
+            state: "running",
+          }),
+        ],
+        worker: [owned("worker", "worker-1")],
+        migrate: [owned("migrate", "migrate-1", "exited", "job")],
+        // A job since removed from the file is still a job by its label.
+        seed: [owned("seed", "seed-1", "running", "job")],
+      },
+    }),
+    // The project's own name is not its runtime on this path.
+    makeRuntimeProject({
+      name: registration.name,
+      workingDir: registration.projectDir,
+      containersByService: {
+        old: [
+          makeContainer({
+            project: registration.name,
+            service: "old",
+            name: "old-1",
+            state: "running",
+          }),
+        ],
+      },
+    }),
+  ];
+
+  const views = await withEngine("compose", () =>
+    buildProjectViews({
+      registryProjects: [registration],
+      runtime,
+      runtimeOk: true,
+      filter: null,
+      includeUnregistered: true,
+      muxSessions: [],
+      observeNative: true,
+    })
+  );
+
+  // The generated instance is the registered row's, not a second row.
+  expect(views.map((view) => view.name)).toEqual([registration.name]);
+  const view = views[0];
+  if (!view) {
+    throw new Error("missing native-format row");
+  }
+  expect(view).toMatchObject({
+    projectFormat: "native",
+    status: "running",
+    runtimeStatus: "running",
+    definedServices: ["web", "worker"],
+    composeProject: identity.composeProject,
+  });
+  expect(view.inputDiagnostic).toBeUndefined();
+  expect([...(view.runtime?.services.keys() ?? [])].sort()).toEqual([
+    "web",
+    "worker",
+  ]);
+  expect(view.runtime?.services.get("web")?.containers).toHaveLength(1);
+  expect(nativeReadCount).toBe(0);
+  for (const serialized of [
+    serializeProjectView(view),
+    serializeProjectSummary(view),
+  ]) {
+    expect(serialized).toMatchObject({
+      backend: "compose",
+      engine: "compose",
+      state: "running",
+      status: "running",
+      runtime_status: "running",
+    });
+    expect(serialized).not.toHaveProperty("input_diagnostic");
+    expect(
+      (serialized.services as { readonly name: string }[]).map(
+        (service) => service.name
+      )
+    ).toEqual(["web", "worker"]);
+  }
+  expect(serializeProjectView(view)).toMatchObject({
+    defined_services: ["web", "worker"],
+    compose_project: identity.composeProject,
+  });
+});
+
+test("a native-format project on the Compose engine with no instance containers is stopped (HACK-3022)", async () => {
+  const registration = await createNativeFormatProject("native-stopped");
+  const views = await withEngine("compose", () =>
+    buildProjectViews({
+      registryProjects: [registration],
+      runtime: [],
+      runtimeOk: true,
+      filter: null,
+      includeUnregistered: false,
+      muxSessions: [],
+    })
+  );
+  const view = views[0];
+  if (!view) {
+    throw new Error("missing native-format row");
+  }
+  expect(view).toMatchObject({
+    status: "stopped",
+    runtimeStatus: "stopped",
+    runtime: null,
+  });
+  expect(serializeProjectView(view)).toMatchObject({
+    backend: "compose",
+    state: "stopped",
+  });
+});
+
+test("a native-format instance whose saved store cannot be read reports no state (HACK-3022)", async () => {
+  const registration = await createNativeFormatProject("native-unsaved");
+  const composeProject = await expectedNativeComposeProject({
+    projectRoot: registration.repoRoot,
+    instance: null,
+  });
+  const views = await withEngine("compose", () =>
+    buildProjectViews({
+      registryProjects: [registration],
+      runtime: [
+        makeRuntimeProject({
+          name: composeProject,
+          containersByService: {
+            web: [
+              nativeComposeContainer({
+                composeProject,
+                ownerToken: "1".repeat(32),
+                service: "web",
+                name: "web-1",
+                state: "running",
+              }),
+            ],
+          },
+        }),
+      ],
+      runtimeOk: true,
+      filter: null,
+      includeUnregistered: false,
+      muxSessions: [],
+    })
+  );
+  const view = views[0];
+  if (!view) {
+    throw new Error("missing native-format row");
+  }
+  expect(view).toMatchObject({
+    status: "unknown",
+    runtimeStatus: "unknown",
+    runtime: null,
+  });
+  expect(serializeProjectView(view)).toMatchObject({
+    backend: "compose",
+    state: "unknown",
+    state_reason: "observation-unavailable",
+  });
 });

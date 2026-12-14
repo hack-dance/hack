@@ -290,8 +290,8 @@ export function nativeSetupCanResume(
 
 /**
  * What a setup run downloads for `inspection`: every pin, or for an in-place
- * provider upgrade only the SmolVM archive (the first pin), plus the image
- * builder when the home lacks it.
+ * provider upgrade only the primary provider archive (the first pin), plus the
+ * image builder when the home lacks it.
  */
 export function nativeSetupDownloadPins(
   inspection: Pick<NativeSetupInspection, "state" | "pins" | "builder">

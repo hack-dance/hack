@@ -11,6 +11,8 @@ import {
   inspectLegacyComposeSourceBindResources,
   LegacyComposeAdoptionBindingError,
   type LegacyComposeVerifiedBinding,
+  mapLegacyComposePreparation,
+  supportedLegacyComposePreparationPlan,
 } from "./native-compose-adoption-binding.ts";
 import {
   acquireLegacyComposeBranch,
@@ -19,7 +21,7 @@ import {
 } from "./native-compose-adoption-branch.ts";
 import { assertSavedLegacyComposeBuildSource } from "./native-compose-adoption-build.ts";
 import { inspectLegacyComposeRetainedBuildImages } from "./native-compose-adoption-build-images.ts";
-import { acquireLegacyComposeAdoptionCheckout } from "./native-compose-adoption-checkout.ts";
+import { holdLegacyComposeAdoptionProject } from "./native-compose-adoption-checkout.ts";
 import { admitLegacyComposeCandidate } from "./native-compose-adoption-compiler.ts";
 import {
   legacyComposeAdoptionCandidateSupported,
@@ -97,7 +99,6 @@ import {
   type HeldDirectory,
   hasCode,
   holdDirectory,
-  holdProjectDirectory,
   isDirectoryModeRefusal,
   keys,
   markDirectoryModeRefusal,
@@ -1915,37 +1916,8 @@ async function prepare(
     projectRoot: ctx.root,
     signal: ctx.signal,
   });
-  // Versions 6, 10 and 11 require static authored bridges. Projected source
-  // combinations need a separate selected owner, never a binding alias.
-  if (
-    acquired.binding.binding_version === 4 ||
-    acquired.binding.binding_version === 6 ||
-    (acquired.binding.binding_version === 13 &&
-      (!acquired.branch ||
-        acquired.build ||
-        acquired.sourceBindProof ||
-        acquired.projection)) ||
-    ((acquired.binding.binding_version === 3 ||
-      acquired.binding.binding_version === 5) &&
-      acquired.projection)
-  ) {
-    refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
-  }
-  let mapper = selectedMapper(
-    acquired.binding.binding_version === 14,
-    Boolean(acquired.build)
-  );
-  if (acquired.fileProof) {
-    mapper = mapLegacyNativeRetainedFileStorage;
-  } else if (acquired.sourceBindProof) {
-    mapper = mapLegacyNativeRetainedSourceBind;
-  } else if (acquired.build) {
-    mapper = mapLegacyNativeRetainedBasicBuild;
-  } else if (acquired.branch) {
-    mapper = mapLegacyNativeBranchStorageAdoption;
-  }
-  const mapped = mapper(acquired);
-  if (!mapped.candidate) {
+  const mapped = mapLegacyComposePreparation(acquired);
+  if (!mapped?.candidate) {
     refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
   }
   const preparedCandidate = acquired.fileProof
@@ -1956,39 +1928,11 @@ async function prepare(
       })
     : (acquired.projection?.candidate ?? mapped.candidate);
   const candidateText = JSON.stringify(preparedCandidate);
-  const retainedPlan = legacyComposeRetainedPlan(JSON.parse(candidateText));
-  if (
-    (acquired.fileProof &&
-      (acquired.binding.binding_version !== 1 ||
-        acquired.projection ||
-        acquired.branch ||
-        acquired.build ||
-        acquired.sourceBindProof ||
-        retainedPlan.requiresV5 ||
-        retainedPlan.requiresV7)) ||
-    (acquired.sourceBindProof &&
-      (acquired.binding.binding_version !== 12 ||
-        acquired.projection !== undefined ||
-        acquired.build ||
-        acquired.branch ||
-        retainedPlan.requiresV5 ||
-        retainedPlan.requiresV7)) ||
-    (acquired.build &&
-      (acquired.binding.binding_version !== 1 ||
-        acquired.projection !== undefined ||
-        retainedPlan.requiresV5 ||
-        retainedPlan.requiresV7)) ||
-    (retainedPlan.requiresV7 &&
-      (acquired.projection ||
-        acquired.binding.binding_version !== 1 ||
-        !legacyComposeAdoptionCandidateSupported(JSON.parse(candidateText))))
-  ) {
-    refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
-  }
-  if (acquired.binding.binding_version === 5 && retainedPlan.requiresV5) {
-    refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
-  }
-  if (acquired.branch && (retainedPlan.requiresV5 || retainedPlan.requiresV7)) {
+  const retainedPlan = supportedLegacyComposePreparationPlan(
+    acquired,
+    candidateText
+  );
+  if (!retainedPlan) {
     refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
   }
   const admitted = await admitLegacyComposeCandidate({
@@ -2221,23 +2165,47 @@ async function requireFirstSliceLayout(ctx: Context, input: PrivateInputs) {
 }
 async function requireStopped(
   ctx: Context,
-  binding: LegacyComposeVerifiedBinding
+  binding: LegacyComposeVerifiedBinding,
+  rollback?: ActiveCandidate["kind"]
 ) {
   const states = await inspectLegacyComposeContainerStates({
     binding,
     signal: ctx.signal,
     timeoutMs: ctx.timeoutMs,
   });
+  const active = states.filter(
+    (state) =>
+      state.running ||
+      state.paused ||
+      !["created", "exited"].includes(state.status)
+  );
+  if (active.length === 0) {
+    return;
+  }
+  // Only ordinary running containers on an active publication can be
+  // stopped this way. Keep recovery and other states on the original path.
   if (
-    states.some(
-      (state) =>
-        state.running ||
-        state.paused ||
-        !["created", "exited"].includes(state.status)
+    !rollback ||
+    active.some(
+      (state) => !state.running || state.paused || state.status !== "running"
     )
   ) {
     refuse("E_LEGACY_ADOPTION_UNSUPPORTED");
   }
+  // Rollback deliberately releases overrides. Never read them here to
+  // predict whether the stricter adopted down command would accept them.
+  const error = new LegacyComposeAdoptedGenerationError(
+    "E_LEGACY_ADOPTION_UNSUPPORTED"
+  );
+  const stop =
+    "stop only this project's original containers in Docker without removing them.";
+  const retry =
+    "Then retry 'hack config adopt --rollback' for the same project and branch.";
+  error.message =
+    rollback === "edited"
+      ? `The converted project is still running and its file has changed. To keep your edits, ${stop} ${retry}`
+      : `The converted project is still running. Run 'hack down' on the Compose backend for the same project and branch. If an override changed or the command refuses, ${stop} ${retry}`;
+  throw error;
 }
 async function admitCandidate(
   ctx: Context,
@@ -2523,7 +2491,7 @@ async function repinActiveCandidate(
  * Requires the published candidate. A changed file refuses with the closed
  * `E_LEGACY_ADOPTION_EDITED` sentence unless rollback asks to archive it;
  * identity drift with identical bytes refuses unless the caller accepts it
- * (lock-free reads) because locked callers re-pin first.
+ * for a lock-free read or a check before re-pinning.
  */
 async function requireActiveCandidate(
   ctx: Context,
@@ -2552,6 +2520,7 @@ async function requireActiveCandidate(
       refuse("E_LEGACY_ADOPTION_CHANGED");
     }
   }
+  return active.kind;
 }
 async function installCandidate(
   ctx: Context,
@@ -4044,14 +4013,11 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
       capturedRoute = route(),
       routingRoot = join(resolveGlobalHackDir(), "compose-routing");
     cancelled(signal);
-    for (const path of [root, join(root, ".hack")]) {
-      directories.push(await holdProjectDirectory(path));
-    }
-    const gitCheckout = await acquireLegacyComposeAdoptionCheckout({
+    const gitCheckout = await holdLegacyComposeAdoptionProject({
       projectRoot: root,
       signal,
+      directories,
     });
-    directories.push(...gitCheckout.directories);
     const rootInfo = directories[0]?.info,
       projectInfo = directories[1]?.info;
     if (!(rootInfo && projectInfo)) {
@@ -4352,24 +4318,32 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
             if (prior.publication?.phase !== "active") {
               refuse();
             }
-            const state = await repinActiveCandidate(ctx, prior);
-            if (state.publication?.phase !== "active") {
-              refuse();
-            }
             const loaded = await readInputs(
               ctx,
-              state.publication.generation,
+              prior.publication.generation,
               false,
               "saved",
               "released"
             );
+            const kind = await requireActiveCandidate(
+              ctx,
+              prior.publication,
+              loaded.inputs,
+              { edited: true, drift: true }
+            );
+            await requireStopped(ctx, loaded.inputs.binding, kind);
+            // An editor can replace the file with identical bytes. Wait to
+            // update the receipt until the running-project refusal is past.
+            const state = await repinActiveCandidate(ctx, prior);
+            if (state.publication?.phase !== "active") {
+              refuse();
+            }
             await requireActiveCandidate(
               ctx,
               state.publication,
               loaded.inputs,
               { edited: true }
             );
-            await requireStopped(ctx, loaded.inputs.binding);
             const next: Receipt = {
               ...state,
               publication: { ...state.publication, phase: "rolling-back" },

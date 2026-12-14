@@ -44,18 +44,21 @@ pub(super) struct Evidence {
 
 /// Stop all preflighted containers in one bounded transport phase. The receipt
 /// lacks dependency topology, so this does not promise reverse dependency order.
-/// Terminal records are descriptive only: later cleanup always inspects live
-/// ownership again. A record can describe a prior container generation until a
-/// new observation replaces it; readers must match immutable IDs.
+/// Persisted terminal records are descriptive only across retries; readers must
+/// match immutable IDs. The returned map carries the live ownership-verified
+/// container terminals observed during this lease-held stop phase so immediate
+/// container removal can reuse those immutable IDs without re-inspecting before
+/// `DELETE` (while still fencing and confirming post-`DELETE` absence).
 pub(super) fn stop_owned(
     engine: &Engine<'_>,
     receipt: &mut Receipt,
     root: &Path,
     fence: &dyn Fn() -> Result<(), CandidateError>,
-) -> Result<(), CandidateError> {
+) -> Result<BTreeMap<String, Terminal>, CandidateError> {
     let evidence = begin_stop(root, receipt)?;
     let observed = stop_selected(engine, receipt, true)?;
-    publish_stop(root, receipt, evidence, observed, fence)
+    publish_stop(root, receipt, evidence, observed.clone(), fence)?;
+    Ok(observed)
 }
 
 /// Stop the exact selected containers. Scoped rollback retains its own
@@ -68,41 +71,55 @@ pub(super) fn stop_selected(
     // Stop wins against engine restarts: disarm every admitted policy and
     // confirm it with a fresh observation before the first stop preflight. A
     // restart already pending in the engine is cancelled by the stop itself.
-    if disarm {
-        disarm_owned(engine, receipt)?;
-    }
     let containers: Vec<&Resource> = receipt
         .resources
         .values()
         .filter(|r| r.kind == Kind::Container)
         .collect();
-    let prepare_one = |resource: &Resource| -> Result<Option<Prepared>, CandidateError> {
-        inspect_resource(engine, receipt, resource)?
-            .map(|value| prepare(resource, &value))
-            .transpose()
-    };
     let mut selected = Vec::new();
-    for chunk in containers.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
-        let inspected: Vec<Result<Option<Prepared>, CandidateError>> = super::run_scoped_batch(
-            "shutdown_prepare",
-            chunk,
-            |err| {
-                Err(error(
-                    "graph_shutdown_refused",
-                    format!("Shutdown pre-stop worker spawn failed: {err}"),
-                ))
-            },
-            || {
-                Err(error(
-                    "graph_shutdown_refused",
-                    "Shutdown pre-stop worker terminated unexpectedly.",
-                ))
-            },
-            |&resource| prepare_one(resource),
-        );
-        for (&resource, result) in chunk.iter().zip(inspected) {
-            if let Some(prepared) = result? {
-                selected.push((resource, prepared));
+    let needs_prepare_inspect = if disarm {
+        let (mut disarmed, any_disarmed) = disarm_and_inspect_owned(engine, receipt)?;
+        if any_disarmed {
+            true
+        } else {
+            for &resource in &containers {
+                if let Some(value) = disarmed.remove(&resource.key) {
+                    selected.push((resource, prepare(resource, &value)?));
+                }
+            }
+            false
+        }
+    } else {
+        true
+    };
+    if needs_prepare_inspect {
+        let prepare_one = |resource: &Resource| -> Result<Option<Prepared>, CandidateError> {
+            inspect_resource(engine, receipt, resource)?
+                .map(|value| prepare(resource, &value))
+                .transpose()
+        };
+        for chunk in containers.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+            let inspected: Vec<Result<Option<Prepared>, CandidateError>> = super::run_scoped_batch(
+                "shutdown_prepare",
+                chunk,
+                |err| {
+                    Err(error(
+                        "graph_shutdown_refused",
+                        format!("Shutdown pre-stop worker spawn failed: {err}"),
+                    ))
+                },
+                || {
+                    Err(error(
+                        "graph_shutdown_refused",
+                        "Shutdown pre-stop worker terminated unexpectedly.",
+                    ))
+                },
+                |&resource| prepare_one(resource),
+            );
+            for (&resource, result) in chunk.iter().zip(inspected) {
+                if let Some(prepared) = result? {
+                    selected.push((resource, prepared));
+                }
             }
         }
     }
@@ -561,17 +578,24 @@ pub fn recover_rebase(
     Ok(serde_json::json!({"run":run,"selection":selection,"repaired":true,"cleanup_required":true}))
 }
 
-/// Disarm the engine restart policy of every owned container that still has one.
+/// Disarm the engine restart policy of every owned container that still has one,
+/// returning each present container's fresh verified inspect value keyed by service
+/// along with whether any container required a restart-policy update.
 /// Each target is ownership-verified by inspection before and after the update.
 /// Idempotent: an already disarmed or absent container needs no effect.
-pub(super) fn disarm_owned(engine: &Engine<'_>, receipt: &Receipt) -> Result<(), CandidateError> {
+fn disarm_and_inspect_owned(
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+) -> Result<(BTreeMap<String, Value>, bool), CandidateError> {
     let containers: Vec<&Resource> = receipt
         .resources
         .values()
         .filter(|r| r.kind == Kind::Container)
         .collect();
+    let mut inspected = BTreeMap::new();
+    let mut any_disarmed = false;
     for chunk in containers.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
-        let results: Vec<Result<(), CandidateError>> = super::run_scoped_batch(
+        let results: Vec<Result<Option<(Value, bool)>, CandidateError>> = super::run_scoped_batch(
             "shutdown_disarm",
             chunk,
             |err| {
@@ -586,34 +610,72 @@ pub(super) fn disarm_owned(engine: &Engine<'_>, receipt: &Receipt) -> Result<(),
                     "Shutdown disarm worker terminated unexpectedly.",
                 ))
             },
-            |&resource| disarm_one(engine, receipt, resource),
+            |&resource| disarm_and_inspect_one(engine, receipt, resource),
         );
-        for result in results {
-            result?;
+        for (&resource, result) in chunk.iter().zip(results) {
+            if let Some((value, disarmed)) = result? {
+                any_disarmed |= disarmed;
+                inspected.insert(resource.key.clone(), value);
+            }
         }
     }
-    Ok(())
+    Ok((inspected, any_disarmed))
+}
+
+/// Disarm the engine restart policy of every owned container that still has one.
+/// Each target is ownership-verified by inspection before and after the update.
+/// Idempotent: an already disarmed or absent container needs no effect.
+#[cfg(target_os = "macos")]
+pub(super) fn disarm_owned(engine: &Engine<'_>, receipt: &Receipt) -> Result<(), CandidateError> {
+    disarm_and_inspect_owned(engine, receipt).map(|_| ())
+}
+
+fn disarm_and_inspect_with(
+    resource: &Resource,
+    mut inspect: impl FnMut() -> Result<Option<Value>, CandidateError>,
+    disarm: impl FnOnce(&str) -> Result<(), CandidateError>,
+) -> Result<Option<(Value, bool)>, CandidateError> {
+    let Some(value) = inspect()? else {
+        return Ok(None);
+    };
+    let Some(id) = super::restart_policy::disarm_target(resource, &value)? else {
+        return Ok(Some((value, false)));
+    };
+    disarm(&id)?;
+    let value = inspect()?.ok_or_else(refused)?;
+    if value["Id"].as_str() != Some(id.as_str()) {
+        return Err(refused());
+    }
+    super::restart_policy::verify_disarmed(&value)?;
+    Ok(Some((value, true)))
+}
+
+/// Disarm one owned container and return its fresh verified inspect value if present,
+/// plus whether a restart-policy update was issued.
+/// The receipt-admitted policy is the authority; an engine policy the receipt never
+/// admitted refuses without any effect. Containers already inspected with `"no"` / `""`
+/// skip `POST /containers/{id}/update` and the second `GET`.
+fn disarm_and_inspect_one(
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+    resource: &Resource,
+) -> Result<Option<(Value, bool)>, CandidateError> {
+    disarm_and_inspect_with(
+        resource,
+        || inspect_resource(engine, receipt, resource),
+        |id| engine.disarm_restart_policy(id),
+    )
 }
 
 /// Disarm one owned container. The receipt-admitted policy is the authority;
 /// an engine policy the receipt never admitted refuses without any effect.
+#[cfg(target_os = "macos")]
 pub(super) fn disarm_one(
     engine: &Engine<'_>,
     receipt: &Receipt,
     resource: &Resource,
 ) -> Result<(), CandidateError> {
-    let Some(value) = inspect_resource(engine, receipt, resource)? else {
-        return Ok(());
-    };
-    let Some(id) = super::restart_policy::disarm_target(resource, &value)? else {
-        return Ok(());
-    };
-    engine.disarm_restart_policy(&id)?;
-    let value = inspect_resource(engine, receipt, resource)?.ok_or_else(refused)?;
-    if value["Id"].as_str() != Some(id.as_str()) {
-        return Err(refused());
-    }
-    super::restart_policy::verify_disarmed(&value)
+    disarm_and_inspect_one(engine, receipt, resource).map(|_| ())
 }
 
 pub(super) fn stop_error(
@@ -1182,5 +1244,106 @@ mod tests {
         ] {
             assert!(!signal_valid(&signal));
         }
+    }
+
+    #[test]
+    fn disarm_and_inspect_skips_update_and_second_get_for_no_or_empty_policy() {
+        let (resource, mut value) = fixture();
+        for policy_name in ["no", ""] {
+            value["HostConfig"] =
+                json!({"RestartPolicy": {"Name": policy_name, "MaximumRetryCount": 0}});
+            let mut inspects = 0usize;
+            let mut disarms = 0usize;
+            let (observed, disarmed_now) = disarm_and_inspect_with(
+                &resource,
+                || {
+                    inspects += 1;
+                    Ok(Some(value.clone()))
+                },
+                |_| {
+                    disarms += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!disarmed_now, "policy={policy_name:?}");
+            assert_eq!(observed["Id"], value["Id"]);
+            assert_eq!(inspects, 1, "policy={policy_name:?}");
+            assert_eq!(disarms, 0, "policy={policy_name:?}");
+        }
+    }
+
+    #[test]
+    fn disarm_and_inspect_updates_and_reinspects_admitted_restart_policies() {
+        use super::super::restart_policy::RestartPolicy;
+        for (admitted, name, max_retry) in [
+            (RestartPolicy::UnlessStopped, "unless-stopped", 0),
+            (
+                RestartPolicy::OnFailure {
+                    maximum_retry_count: 3,
+                },
+                "on-failure",
+                3,
+            ),
+            (RestartPolicy::Always, "always", 0),
+        ] {
+            let (mut resource, mut armed) = fixture();
+            resource.restart_policy = Some(admitted);
+            armed["HostConfig"] =
+                json!({"RestartPolicy": {"Name": name, "MaximumRetryCount": max_retry}});
+            let mut disarmed = armed.clone();
+            disarmed["HostConfig"] =
+                json!({"RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}});
+            let mut inspects = 0usize;
+            let mut disarmed_ids = Vec::new();
+            let (observed, disarmed_now) = disarm_and_inspect_with(
+                &resource,
+                || {
+                    inspects += 1;
+                    Ok(Some(if inspects == 1 {
+                        armed.clone()
+                    } else {
+                        disarmed.clone()
+                    }))
+                },
+                |id| {
+                    disarmed_ids.push(id.to_owned());
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(disarmed_now, "policy={name}");
+            assert_eq!(inspects, 2, "policy={name}");
+            assert_eq!(
+                disarmed_ids,
+                vec![resource.id.clone().unwrap()],
+                "policy={name}"
+            );
+            assert_eq!(observed["HostConfig"]["RestartPolicy"]["Name"], "no");
+        }
+
+        // Unadmitted foreign policy refuses without calling disarm or re-inspecting.
+        let (resource, mut foreign) = fixture();
+        foreign["HostConfig"] =
+            json!({"RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}});
+        let mut inspects = 0usize;
+        let mut disarms = 0usize;
+        let err = disarm_and_inspect_with(
+            &resource,
+            || {
+                inspects += 1;
+                Ok(Some(foreign.clone()))
+            },
+            |_| {
+                disarms += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "graph_restart_policy");
+        assert_eq!(inspects, 1);
+        assert_eq!(disarms, 0);
     }
 }

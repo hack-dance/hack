@@ -6,6 +6,7 @@ import {
   observeHostCommand,
   readHostCommandRecords,
   readObservedProcesses,
+  reconcileHostCommandRecords,
 } from "../lib/host-command-observation.ts";
 import {
   type LifecycleStateEntry,
@@ -32,11 +33,15 @@ const spec = defineCommand({
 } as const);
 
 export const hostPsCommand = withHandler(spec, async ({ args }) => {
-  const [records, snapshot, registry] = await Promise.all([
-    readHostCommandRecords(),
-    readObservedProcesses(),
+  const [rawRecords, registry] = await Promise.all([
+    readHostCommandRecords({ reconcile: false }),
     readProjectsRegistry(),
   ]);
+  const snapshot = await readObservedProcesses();
+  const records = await reconcileHostCommandRecords({
+    records: rawRecords,
+    snapshot,
+  });
   const filter = args.options.project;
   const commands = records
     .filter((record) => !filter || record.project === filter)

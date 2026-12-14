@@ -8,8 +8,6 @@ import { CliUsageError } from "./command.ts";
 
 const ENV_KEY_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
 const SCOPE_CONFLICT_MESSAGE = "Use either --scope or --service, not both.";
-const APPLY_SERVICE_REQUIRED_MESSAGE =
-  "--service <compose-service> is required.";
 
 /**
  * Parsers for the env-scope and env-key arguments of `hack env` and
@@ -85,16 +83,25 @@ export function parseMaterializeScopeOption(input: {
   return parseEnvScopeOption({ scopeName: input.serviceName });
 }
 
-/** `hack env apply --service`: a single non-global service scope. */
+const APPLY_SERVICE_GLOBAL_MESSAGE =
+  "--service must name a compose service, not global; omit --service to apply to all services.";
+
+/**
+ * `hack env apply --service`: omitted applies to all services (`null`); when
+ * given, it must name a single non-global service scope.
+ */
 export function parseApplyServiceOption(input: {
   readonly serviceName: string | undefined;
-}): string {
-  if ((input.serviceName?.trim() ?? "").length === 0) {
-    throw new CliUsageError(APPLY_SERVICE_REQUIRED_MESSAGE);
+}): string | null {
+  if (input.serviceName === undefined) {
+    return null;
+  }
+  if (input.serviceName.trim().length === 0) {
+    throw new CliUsageError(ENV_SCOPE_INVALID_MESSAGE);
   }
   const scope = parseEnvScopeOption({ scopeName: input.serviceName });
   if (scope === "global") {
-    throw new CliUsageError(APPLY_SERVICE_REQUIRED_MESSAGE);
+    throw new CliUsageError(APPLY_SERVICE_GLOBAL_MESSAGE);
   }
   return scope;
 }

@@ -5,6 +5,7 @@ import {
   resolveRegisteredProjectName,
 } from "../lib/activity-log.ts";
 import { sanitizeBranchSlug } from "../lib/project.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 
 type LifecycleInput = {
   readonly ctx: CliContext;
@@ -18,10 +19,10 @@ type LifecycleInput = {
 };
 
 /**
- * Record a lifecycle command in the activity log (HACK-2218). The handler's
- * exit code, or its error, passes through unchanged; Compose and native
- * paths are covered alike because the record is written here, around the
- * whole command.
+ * Record a lifecycle command in the activity log (HACK-2218, HACK-3243). The
+ * handler's exit code, or its error, passes through unchanged; Compose and
+ * native paths are covered alike because the record is written here, around
+ * the whole command.
  */
 export function withActivity<Input extends LifecycleInput>(
   action: ActivityAction,
@@ -33,6 +34,7 @@ export function withActivity<Input extends LifecycleInput>(
       branch === undefined ? undefined : sanitizeBranchSlug(branch.trim());
     return await recordActivity({
       action,
+      backend: activeRuntimeEngine().engine,
       ...(explicitBranch ? { branch: explicitBranch } : {}),
       project: () =>
         resolveRegisteredProjectName({

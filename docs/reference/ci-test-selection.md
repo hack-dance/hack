@@ -1,8 +1,10 @@
 # Pull-request CI evidence
 
+> Contributor reference: this page documents Hack's internal pull-request CI selection policy for contributors rather than end-user CLI documentation.
+
 A PR uses a light tier by default: typecheck, lint/privacy, secret scan, docs
-checks when relevant, and selected Linux unit files on four Linux shards. It runs
-no macOS jobs, Docker E2E shards or state-model job. Ready PRs changing CLI
+checks when relevant, and selected Linux unit files on four Linux shards. It normally defers
+macOS, Docker E2E and state models. Ready PRs changing CLI
 source (`src/`, `index.ts`, `packages/cli/`) retain the existing Linux x64
 Config compiler job, including its release build and relocated CLI acceptance.
 This deliberately covers activity recording, HOME writes, output envelopes and
@@ -18,6 +20,19 @@ manifests, lockfiles and Rust toolchains) automatically run the full Linux,
 Docker, state-model and build tiers. They defer macOS to the `next` integration
 run unless labeled `ci:mac` or `ci:full`. This macOS rule applies to every PR
 whose base is not `main`, including missing diffs or unavailable base policy.
+A ready PR that changes a
+non-Markdown file under `packages/hack-vmm/`, `packages/hack-image-store/` or
+`packages/hack-vm-protocol/` runs the guest-protocol job on both Ubuntu and
+macOS (the `guest_macos` output).
+
+Ready PRs and scoped `next` pushes that change `native-authored-*` files in
+`src/backends/`, `src/lib/`, `tests/`, `tests/helpers/` or `tests/fixtures/`
+include all `tests/native-authored-*` files from the macOS test pool.
+An otherwise light PR
+runs them together on `test shard 1/8` and retains the four Linux shards.
+The ordinary Mac tier splits them across its regular shards. Both use the same
+per-file runner and required `test` check. This selection leaves compiler hosts,
+Candidate core, guest-protocol and Docker unchanged. Drafts stay light.
 Ready PRs targeting `main` retain the full tier, including the Intel compiler.
 Linux unit-test preflight still prepares its matching compiler. The last Linux
 shard lists selected macOS
@@ -34,7 +49,7 @@ The exception leaves the compiler, candidate, state-model, build and docs
 selections under the existing policy. The workflow checks both sides of
 renames. Integration pushes continue to qualify Docker under the existing
 push policy. The static guard tests stay selected in the Linux pool for
-ordinary PRs, including when the selector classifies them as platform-sensitive.
+ordinary PRs; they run in both pools.
 The task-catalog guard checks recipe provenance digests in `.hack/tasks.json`
 against the checkout.
 
@@ -104,8 +119,9 @@ predecessors and API errors force full, so supersession cannot lose coverage.
 If the base predates the selector, bootstrap selects the full set. The independent
 shell applies PR tiers after either policy path, including old base policies.
 On ready PRs its full guard also enables Linux native hosts, Docker, state
-models and build smoke. macOS requires a main base or ci:mac/ci:full label;
-draft fan-ins fail and keep heavy tiers disabled.
+models and build smoke. The guest-protocol and native-authored exceptions above
+also apply when a ready PR changes protected files alongside those paths.
+Draft fan-ins fail and keep heavy tiers disabled.
 The `resource_e2e` output enables the dedicated Ubuntu Docker resource
 inventory and desktop CLI contract job on full plans and changes to the
 resource implementation, desktop resource files, or Docker inventory test.
@@ -121,13 +137,15 @@ events queue behind it, and GitHub keeps at most one pending run per PR.
 
 Merge queue requests qualify GitHub’s combined commit with the full Linux
 unit pool, compiler hosts, candidate, Docker, build smoke, models and docs.
-macOS coverage stays with the PR and integration policies. Linux unit shard
-8 runs the fixed list in `scripts/test-shard-symlink-temp-files.json` with a
-symlinked `TMPDIR`. When Linux shard 8 is scheduled, Linux unit shards leave
-those files to that step. Otherwise Linux runs its regular assignment.
-macOS keeps its regular assignment in either case. Each shard prints one
-result per executed file, and the required `test` check requires the shard
-matrix to succeed. Duration updates affect only the normal assignment.
+macOS coverage stays with the PR and integration policies. When Linux shard 8
+is scheduled, the Linux jobs split the full list in
+`scripts/test-shard-symlink-temp-files.json` by estimated duration, even on
+PRs that select a subset of tests. Each listed file runs once on Linux with a
+symlinked `TMPDIR`. The regular Linux steps omit those files. If shard 8 is
+absent, Linux keeps its regular assignment. macOS keeps its regular assignment
+in either case. Each shard reports one result per executed file and saves
+separate timing files for its regular and symlinked runs. The required `test`
+check waits for the whole matrix.
 
 Config, lockfiles, manifests, workflows, scripts, fixtures, scenario/model data,
 Rust/guest inputs, unknown paths and deleted modules select the full unit set.
@@ -135,8 +153,9 @@ An empty or unavailable diff does too. Documentation Markdown still runs the
 always-run set. These rules intentionally sacrifice some savings when a graph
 cannot represent a dependency.
 
-Selected files retain their macOS/Linux pools. PRs that defer macOS run only
-selected Linux files; selected macOS paths remain in the plan and deferral summary.
+Selected files retain their macOS/Linux pools. The deferral summary lists
+selected Mac paths left for integration. It excludes the native-authored
+Mac tests when shard 1 already runs them.
 Integration pushes, ready PRs into main and ready PRs labeled ci:mac or ci:full
 admit macOS shards when their selected pool is nonempty. Full discovery and
 independent Git enumeration still agree before filtering. Duplicate/unknown
@@ -149,7 +168,7 @@ its macOS hint checks in the macOS pool. A change to CLI commands or shared
 output modules therefore checks this contract before integration. This adds no
 macOS minutes per PR; the duration table budgets about four Linux seconds when
 the file is selected. `DOCTOR_OUTPUT_TESTS` does the same for the Doctor test
-files that the platform pattern would keep on macOS: a pull request that adds or
+files that would otherwise run only on macOS: a pull request that adds or
 rewords a Doctor row runs every Doctor test on its Linux shards, where the cases
 that need macOS skip themselves. Together they take about two Linux minutes when
 all are selected, most of it in `tests/doctor-fix-noninteractive.test.ts`. A
@@ -157,6 +176,10 @@ test fails when a Doctor test file would run only on macOS.
 `tests/native-compose-up-usage.test.ts` is listed for the same reason: it holds
 the usage errors of `up`, `restart`, `down` and `ps` for a native-format project
 on the Compose backend, which need no engine, and takes about ten Linux seconds.
+`tests/native-compose-engine-reads.test.ts` is listed for the opposite reason:
+the platform pattern would keep it on Linux, and its direct Engine API reads on
+a Unix socket also have to hold on macOS, where a Docker context is the usual
+selection.
 `tests/native-compose-storage-docker-client.test.ts` runs on both hosts for a
 different reason: each host's C compiler builds the fake Docker client of the
 storage command fixture, storage command tests of both pools use that client,
@@ -167,14 +190,60 @@ from files awaiting all execution; both still await macOS qualification.
 Each file retains its suite
 working directory and Bun preload.
 
+### Which pool a test file runs in
+
+The pool of a test file is stated in `scripts/test-pools.json` and nowhere else.
+The planner looks the file up. It reads no test source for this, so a word in a
+comment or a string cannot move a test, and a file changes pool only when the
+table changes in the same diff. A file the table does not name runs in the Linux
+pool.
+
+| Part of the table | Pool | What it lists |
+| --- | --- | --- |
+| `macos_platform` | macOS | Files whose code reads the host platform (`process.platform`, `platform()` of `node:os`), in the file or in a test helper function it imports |
+| `macos_cli_paths` | macOS | Files that start the CLI and assert on a path, a link or a file mode. Such tests have found Mac-only failures (a temp folder behind a symlink, a volume that ignores case) without naming a platform |
+| `macos_stated` | macOS | Files that need macOS for a reason the code does not show, each with the reason |
+| `linux_stated` | Linux | Files the two rules above would keep on macOS that run on Linux all the same, each with the reason |
+| `macos_unreviewed` | macOS | Files an earlier word match kept on macOS that nobody has checked since. Removing an entry sends the file to Linux. Do not add entries |
+| `linux_unreviewed` | Linux | Files the CLI rule would keep on macOS that ran only on Linux before the table existed. Do not add entries; a new file gets a reason in `linux_stated` |
+
+`tests/test-pools.test.ts` runs on every pull request and compares the table
+with the code. It parses the test files with the TypeScript compiler, so only
+code counts, and it follows imports through test helpers by name: a helper
+module with one platform-gated function gates only the tests that import that
+function. A new test file that reads the platform, or that starts the CLI and
+asserts on a path, fails this test until it is listed. The failure names the
+file, the place in code and the exact line to add or remove. A file with no such
+code that still needs macOS goes in `macos_stated`.
+
+```bash
+bun scripts/test-pool-scan.ts          # print what the table lacks
+bun scripts/test-pool-scan.ts --write  # rewrite the two scanned parts
+```
+
+The two scanned parts are a record of the code. The other four are decisions:
+review a diff that moves a file out of a macOS part as a loss of macOS coverage
+for that file.
+
+On macOS the temp folder is behind a symlink. Linux uses a dedicated
+symlinked `TMPDIR` step for these cases. When a file that asserts on a link, a
+file mode or a path leaves the macOS pool, add it to
+`scripts/test-shard-symlink-temp-files.json`. The files that left the macOS pool
+when the table was introduced and make such an assertion are in that list.
+A file whose fixture resolves its temp root (`realpath`) before it builds any
+path may stay off that list. Its `linux_stated` reason says so. The planner
+balances the fixed list independently of the regular files. Shards 5 through 8
+normally share it. If only shard 8 runs on Linux, it runs the whole list.
+
 The candidate job follows its crate, its config-compiler path dependency, guest, launcher, helper/toolchain and CI
 inputs. The compiler's native host matrix follows its crate/build/toolchain/CI
 inputs. CLI source changes retain Linux x64 compiler acceptance even when
 macOS is deferred. These are job
 input gates, separate from the unit import graph.
 
-Cost: this adds **0 macOS minutes** to an ordinary CLI PR and one Linux x64
-Config compiler job, without adding a second release build. A Linux measurement
+The relocated CLI check adds one Linux x64 Config compiler job and no extra
+Mac job. A change to the native-authored files above can still require the
+focused Mac shard. A Linux measurement
 on the 5002cf87 base with Bun 1.4.4 and Rust 1.97.1 took 59.5 seconds for the
 eight relocated CLI scripts, 0.7 seconds for the CLI build, and 41.9 seconds for
 compiler preparation with cached dependencies (102.1 seconds combined). These

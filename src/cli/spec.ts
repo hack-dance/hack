@@ -7,6 +7,7 @@ import { configCommand } from "../commands/config.ts";
 import { crashCaptureCommand } from "../commands/crash-capture.ts";
 import { daemonCommand } from "../commands/daemon.ts";
 import { dataCommand } from "../commands/data.ts";
+import { desktopCommand } from "../commands/desktop.ts";
 import { devCommand } from "../commands/dev.ts";
 import { dispatchCommand } from "../commands/dispatch.ts";
 import { doctorCommand } from "../commands/doctor.ts";
@@ -66,6 +67,7 @@ export const CLI_SPEC = defineCli({
   globalOptions: [optNoInteractive],
   commands: [
     globalCommand,
+    desktopCommand,
     statusCommand,
     usageCommand,
     projectsCommand,

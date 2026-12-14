@@ -54,15 +54,123 @@ use super::{identity::ProcessIdentity, state};
 use crate::{Candidate, CandidateError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const METADATA_CACHE_CAPACITY: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StatSnapshot {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u64,
+}
+
+impl StatSnapshot {
+    fn from_metadata(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.len(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+            mode: m.mode(),
+            uid: m.uid(),
+            gid: m.gid(),
+            nlink: m.nlink(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MetadataCacheKey {
+    root: PathBuf,
+    marker: Option<String>,
+    fs_type: Option<String>,
+}
+
+struct CachedTreeMetadata {
+    root_stat: StatSnapshot,
+    entries: Vec<(PathBuf, StatSnapshot)>,
+    digest: String,
+    qualified: bool,
+}
+
+struct MetadataCacheEntry {
+    tree: Arc<CachedTreeMetadata>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct MetadataCache {
+    entries: HashMap<MetadataCacheKey, MetadataCacheEntry>,
+    clock: u64,
+}
+
+impl MetadataCache {
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get(&mut self, key: &MetadataCacheKey) -> Option<Arc<CachedTreeMetadata>> {
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(Arc::clone(&entry.tree))
+    }
+
+    fn insert(&mut self, key: MetadataCacheKey, tree: CachedTreeMetadata) {
+        let tick = self.next_tick();
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= METADATA_CACHE_CAPACITY
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key,
+            MetadataCacheEntry {
+                tree: Arc::new(tree),
+                last_used: tick,
+            },
+        );
+    }
+
+    fn evict(&mut self, key: &MetadataCacheKey) {
+        self.entries.remove(key);
+    }
+}
+
+fn metadata_cache() -> &'static Mutex<MetadataCache> {
+    static CACHE: OnceLock<Mutex<MetadataCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MetadataCache::default()))
+}
 
 #[cfg(test)]
 thread_local! {
     /// Content proofs this thread ran, so tests can tell the cheap path from a proof.
     static CONTENT_PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Metadata walk cache hits this thread observed (tests only).
+    static METADATA_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Count one content proof (tests only).
@@ -76,8 +184,17 @@ pub(super) fn content_proofs() -> usize {
     CONTENT_PROOFS.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+fn note_metadata_cache_hit() {
+    METADATA_CACHE_HITS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn metadata_cache_hits() -> usize {
+    METADATA_CACHE_HITS.with(std::cell::Cell::get)
+}
+
 /// Names of the witnessed trees.
-pub(super) const SMOLVM: &str = "smolvm";
 pub(super) const ENGINE: &str = "engine";
 pub(super) const ROOTFS: &str = "rootfs";
 
@@ -195,7 +312,7 @@ fn qualified_with(
     mut device: impl FnMut(&Path, &fs::Metadata) -> u64,
 ) -> bool {
     roots.iter().all(|root| {
-        metadata_with(root, None, &mut filesystem, &mut device)
+        metadata_with(root, None, &mut filesystem, &mut device, None)
             .is_ok_and(|(_, qualified)| qualified)
     })
 }
@@ -206,8 +323,7 @@ pub(super) fn qualified_digest(
     root: &Path,
     marker: Option<&str>,
 ) -> Result<Option<String>, CandidateError> {
-    let (digest, qualified) =
-        metadata_with(root, marker, &mut filesystem_type, &mut |_, m| m.dev())?;
+    let (digest, qualified) = metadata_cached(root, marker)?;
     Ok(qualified.then_some(digest))
 }
 
@@ -223,7 +339,135 @@ fn invalid(message: &'static str) -> CandidateError {
 /// proof applies (`artifact::rootfs_digest`): a small, singly linked regular file owned by
 /// this user. File contents are never read.
 pub(super) fn metadata_digest(root: &Path, marker: Option<&str>) -> Result<String, CandidateError> {
-    metadata_with(root, marker, &mut filesystem_type, &mut |_, m| m.dev()).map(|(digest, _)| digest)
+    metadata_cached(root, marker).map(|(digest, _)| digest)
+}
+
+/// Both walks use the same bytewise sibling order. Charge all siblings before
+/// descending so pending names at every depth share the same entry limit.
+fn child_names(path: &Path, remaining: &mut usize) -> Result<Vec<OsString>, CandidateError> {
+    let mut names = fs::read_dir(path)
+        .map_err(state::io)?
+        .take(*remaining + 1)
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(state::io)?;
+    if names.len() > *remaining {
+        return Err(invalid("Prepared tree has too many entries to witness."));
+    }
+    *remaining -= names.len();
+    names.sort_unstable();
+    Ok(names)
+}
+
+fn validate_cached_tree(root: &Path, cached: &CachedTreeMetadata, root_stat: StatSnapshot) -> bool {
+    // A new name can leave every stat unchanged within one timestamp tick.
+    // Compare the live directory listings with the depth-first snapshot, including
+    // the excluded marker. Any doubt sends the caller through the full walk.
+    fn visit(
+        dir: &Path,
+        entries: &mut std::slice::Iter<'_, (PathBuf, StatSnapshot)>,
+        remaining: &mut usize,
+    ) -> bool {
+        let Ok(names) = child_names(dir, remaining) else {
+            return false;
+        };
+        for name in names {
+            let Some((expected_path, expected)) = entries.next() else {
+                return false;
+            };
+            let path = dir.join(name);
+            if path.as_os_str() != expected_path.as_os_str() {
+                return false;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if StatSnapshot::from_metadata(&meta) != *expected
+                || (meta.is_dir() && !visit(&path, entries, remaining))
+            {
+                return false;
+            }
+        }
+        true
+    }
+    let mut entries = cached.entries.iter();
+    let mut remaining = entries.len();
+    cached.root_stat == root_stat && visit(root, &mut entries, &mut remaining) && entries.len() == 0
+}
+
+fn metadata_cached(root: &Path, marker: Option<&str>) -> Result<(String, bool), CandidateError> {
+    let root_meta = fs::symlink_metadata(root).map_err(state::io)?;
+    if !root_meta.is_dir() {
+        return metadata_with(
+            root,
+            marker,
+            &mut filesystem_type,
+            &mut |_, m| m.dev(),
+            None,
+        );
+    }
+    let root_stat = StatSnapshot::from_metadata(&root_meta);
+    let fs_type = filesystem_type(root);
+    let cache_key = fs::canonicalize(root)
+        .ok()
+        .map(|canonical| MetadataCacheKey {
+            root: canonical,
+            marker: marker.map(ToOwned::to_owned),
+            fs_type: fs_type.clone(),
+        });
+    if let Some(key) = &cache_key {
+        let existing = metadata_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key);
+        if let Some(cached) = existing {
+            if validate_cached_tree(root, &cached, root_stat) {
+                #[cfg(test)]
+                note_metadata_cache_hit();
+                return Ok((cached.digest.clone(), cached.qualified));
+            }
+            metadata_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .evict(key);
+        }
+    }
+    let mut snapshot = cache_key.as_ref().map(|_| Vec::new());
+    let (digest, qualified) = metadata_with(
+        root,
+        marker,
+        &mut |p| {
+            if p == root {
+                fs_type.clone()
+            } else {
+                filesystem_type(p)
+            }
+        },
+        &mut |_, m| m.dev(),
+        snapshot.as_mut(),
+    )?;
+    if let (Some(key), Some(entries)) = (cache_key, snapshot) {
+        // Re-check root_stat after walk so a concurrent modification during the walk
+        // never gets cached under a stale root snapshot.
+        if fs::symlink_metadata(root)
+            .ok()
+            .is_some_and(|m| StatSnapshot::from_metadata(&m) == root_stat)
+        {
+            metadata_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    key,
+                    CachedTreeMetadata {
+                        root_stat,
+                        entries,
+                        digest: digest.clone(),
+                        qualified,
+                    },
+                );
+        }
+    }
+    Ok((digest, qualified))
 }
 
 fn metadata_with(
@@ -231,12 +475,14 @@ fn metadata_with(
     marker: Option<&str>,
     filesystem: &mut impl FnMut(&Path) -> Option<String>,
     device: &mut impl FnMut(&Path, &fs::Metadata) -> u64,
+    snapshot: Option<&mut Vec<(PathBuf, StatSnapshot)>>,
 ) -> Result<(String, bool), CandidateError> {
     struct Walk<'a, D> {
-        count: usize,
+        remaining: usize,
         root_device: u64,
         qualified: bool,
         device: &'a mut D,
+        snapshot: Option<&'a mut Vec<(PathBuf, StatSnapshot)>>,
     }
     fn visit<D: FnMut(&Path, &fs::Metadata) -> u64>(
         base: &Path,
@@ -245,17 +491,8 @@ fn metadata_with(
         marker: Option<&str>,
         walk: &mut Walk<'_, D>,
     ) -> Result<(), CandidateError> {
-        let mut entries = fs::read_dir(path)
-            .map_err(state::io)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(state::io)?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            walk.count += 1;
-            if walk.count > MAX_ENTRIES {
-                return Err(invalid("Prepared tree has too many entries to witness."));
-            }
-            let path = entry.path();
+        for name in child_names(path, &mut walk.remaining)? {
+            let path = path.join(name);
             let relative = path.strip_prefix(base).expect("tree child");
             let text = relative
                 .to_str()
@@ -270,7 +507,13 @@ fn metadata_with(
                 {
                     return Err(invalid("Unsafe readiness marker."));
                 }
+                if let Some(entries) = walk.snapshot.as_deref_mut() {
+                    entries.push((path, StatSnapshot::from_metadata(&m)));
+                }
                 continue;
+            }
+            if let Some(entries) = walk.snapshot.as_deref_mut() {
+                entries.push((path.clone(), StatSnapshot::from_metadata(&m)));
             }
             hash.update((text.len() as u64).to_le_bytes());
             hash.update(text.as_bytes());
@@ -307,11 +550,12 @@ fn metadata_with(
     hash.update(DOMAIN);
     let metadata = fs::symlink_metadata(root).map_err(state::io)?;
     let mut walk = Walk {
-        count: 0,
+        remaining: MAX_ENTRIES,
         root_device: device(root, &metadata),
         qualified: metadata.is_dir()
             && filesystem(root).is_some_and(|kind| QUALIFIED_FILESYSTEMS.contains(&kind.as_str())),
         device,
+        snapshot,
     };
     visit(root, root, &mut hash, marker, &mut walk)?;
     Ok((format!("{:x}", crate::Hex(hash.finalize())), walk.qualified))
@@ -573,6 +817,9 @@ mod tests {
 
     fn process(pid: i32) -> ProcessIdentity {
         ProcessIdentity {
+            linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid,
             start_micros: 1_700_000_000_000_000,
             uid: unsafe { libc::geteuid() },
@@ -669,55 +916,55 @@ mod tests {
         let (_home, candidate, lease) = home("witness");
         let booted = process(41);
         let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
         record(
             &candidate,
             &lease,
             &booted,
-            BTreeMap::from([(SMOLVM.to_owned(), proven('a', 'c'))]),
+            BTreeMap::from([(ENGINE.to_owned(), proven('a', 'c'))]),
         )
         .unwrap();
-        assert!(matches(&candidate, &booted, SMOLVM, &a, &c));
+        assert!(matches(&candidate, &booted, ENGINE, &a, &c));
         // Other metadata, another content anchor, another tree or another process: no match.
-        assert!(!matches(&candidate, &booted, SMOLVM, &b, &c));
-        assert!(!matches(&candidate, &booted, SMOLVM, &a, &b));
-        assert!(!matches(&candidate, &booted, ENGINE, &a, &c));
-        assert!(!matches(&candidate, &process(42), SMOLVM, &a, &c));
+        assert!(!matches(&candidate, &booted, ENGINE, &b, &c));
+        assert!(!matches(&candidate, &booted, ENGINE, &a, &b));
+        assert!(!matches(&candidate, &booted, ROOTFS, &a, &c));
+        assert!(!matches(&candidate, &process(42), ENGINE, &a, &c));
         let mut restarted = booted.clone();
         restarted.start_micros += 1;
-        assert!(!matches(&candidate, &restarted, SMOLVM, &a, &c));
+        assert!(!matches(&candidate, &restarted, ENGINE, &a, &c));
         // A rewrite replaces the witness; a damaged one is no witness.
         record(
             &candidate,
             &lease,
             &booted,
-            BTreeMap::from([(SMOLVM.to_owned(), proven('b', 'c'))]),
+            BTreeMap::from([(ENGINE.to_owned(), proven('b', 'c'))]),
         )
         .unwrap();
-        assert!(matches(&candidate, &booted, SMOLVM, &b, &c));
+        assert!(matches(&candidate, &booted, ENGINE, &b, &c));
         fs::remove_file(path(&candidate)).unwrap();
         fs::write(path(&candidate), b"{").unwrap();
         fs::set_permissions(path(&candidate), fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
     }
 
     #[test]
     fn only_a_successful_boot_with_a_recorded_provider_records_a_witness() {
         let (_home, candidate, lease) = home("boot");
-        let trees = || BTreeMap::from([(SMOLVM.to_owned(), proven('a', 'c'))]);
+        let trees = || BTreeMap::from([(ENGINE.to_owned(), proven('a', 'c'))]);
         let booted = process(41);
         record_boot(&candidate, &lease, false, Some(&booted), trees());
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
         record_boot(&candidate, &lease, true, None, trees());
         assert!(!path(&candidate).exists());
         record_boot(&candidate, &lease, true, Some(&booted), trees());
         assert_eq!(
-            witnessed(&candidate, &booted, SMOLVM),
+            witnessed(&candidate, &booted, ENGINE),
             Some(proven('a', 'c'))
         );
         // A later failed boot leaves the earlier witness, which names another process.
         record_boot(&candidate, &lease, false, Some(&process(43)), trees());
-        assert!(witnessed(&candidate, &process(43), SMOLVM).is_none());
+        assert!(witnessed(&candidate, &process(43), ENGINE).is_none());
     }
 
     #[test]
@@ -726,13 +973,13 @@ mod tests {
         candidate.executable = home.0.join("runtime");
         fs::write(&candidate.executable, b"old image").unwrap();
         let booted = process(41);
-        let trees = || BTreeMap::from([(SMOLVM.to_owned(), proven('a', 'c'))]);
+        let trees = || BTreeMap::from([(ENGINE.to_owned(), proven('a', 'c'))]);
         record(&candidate, &lease, &booted, trees()).unwrap();
         let before: Witness = state::read(&path(&candidate)).unwrap();
         fs::write(home.0.join("replacement"), b"new image").unwrap();
         fs::rename(home.0.join("replacement"), &candidate.executable).unwrap();
         assert_eq!(
-            witnessed(&candidate, &booted, SMOLVM),
+            witnessed(&candidate, &booted, ENGINE),
             Some(proven('a', 'c'))
         );
         record(&candidate, &lease, &booted, trees()).unwrap();
@@ -743,7 +990,7 @@ mod tests {
         other.build.push_str("-another-build");
         fs::remove_file(path(&candidate)).unwrap();
         state::write(&path(&candidate), &other).unwrap();
-        assert!(witnessed(&candidate, &booted, SMOLVM).is_none());
+        assert!(witnessed(&candidate, &booted, ENGINE).is_none());
     }
 
     #[test]
@@ -843,5 +1090,108 @@ mod tests {
         assert!(metadata_digest(&tree.0, Some(".smolvm-ready.fixture")).is_err());
         fs::write(&marker, b"ready").unwrap();
         metadata_digest(&tree.0, Some(".smolvm-ready.fixture")).unwrap();
+    }
+
+    #[test]
+    fn matching_directory_stats_cannot_hide_new_names_or_an_unsafe_marker() {
+        const MARKER: &str = ".smolvm-ready.fixture";
+        for name in ["lib/empty/.extra", MARKER] {
+            let tree = Tree::new("same-tick");
+            let mut entries = Vec::new();
+            let (digest, qualified) = metadata_with(
+                &tree.0,
+                Some(MARKER),
+                &mut |_| Some("apfs".into()),
+                &mut |_, m| m.dev(),
+                Some(&mut entries),
+            )
+            .unwrap();
+            if name == MARKER {
+                symlink("smolvm-bin", tree.0.join(name)).unwrap();
+            } else {
+                fs::write(tree.0.join(name), b"added").unwrap();
+            }
+            // Model a single clock tick on any host: keep the old membership and
+            // digest but give the cache the exact directory stats it will observe.
+            let stat =
+                |path: &Path| StatSnapshot::from_metadata(&fs::symlink_metadata(path).unwrap());
+            let parent = tree.0.join("lib/empty");
+            for (path, expected) in &mut entries {
+                if *path == parent {
+                    *expected = stat(path);
+                }
+            }
+            let root_stat = stat(&tree.0);
+            let cached = CachedTreeMetadata {
+                root_stat,
+                entries,
+                digest,
+                qualified,
+            };
+            assert!(!validate_cached_tree(&tree.0, &cached, root_stat), "{name}");
+        }
+    }
+
+    #[test]
+    fn metadata_cache_hits_when_unchanged_and_invalidates_on_any_change() {
+        let tree = Tree::new("cache-invalidation");
+        let marker_name = Some(".smolvm-ready.fixture");
+        let marker = tree.0.join(".smolvm-ready.fixture");
+        fs::write(&marker, b"ready").unwrap();
+
+        let hits_before = metadata_cache_hits();
+        let d1 = metadata_digest(&tree.0, marker_name).unwrap();
+        assert_eq!(metadata_cache_hits(), hits_before);
+
+        // Repeated call on unchanged tree hits the cache and returns the exact digest.
+        let d2 = metadata_digest(&tree.0, marker_name).unwrap();
+        assert_eq!(d2, d1);
+        assert_eq!(metadata_cache_hits(), hits_before + 1);
+
+        // Mutating a nested file invalidates immediately and returns a new digest.
+        fs::write(tree.0.join("lib/libkrun.dylib"), b"updated-library-bytes").unwrap();
+        let d3 = metadata_digest(&tree.0, marker_name).unwrap();
+        assert_ne!(d3, d1);
+        assert_eq!(metadata_cache_hits(), hits_before + 1);
+
+        // Chmod invalidates immediately.
+        fs::set_permissions(tree.0.join("smolvm-bin"), fs::Permissions::from_mode(0o700)).unwrap();
+        let d4 = metadata_digest(&tree.0, marker_name).unwrap();
+        assert_ne!(d4, d3);
+
+        // Adding a file in a subdirectory invalidates immediately.
+        fs::write(tree.0.join("lib/extra"), b"new").unwrap();
+        let d5 = metadata_digest(&tree.0, marker_name).unwrap();
+        assert_ne!(d5, d4);
+
+        // Adding and retargeting a symlink invalidates immediately.
+        symlink("smolvm-bin", tree.0.join("link")).unwrap();
+        let d5_link = metadata_digest(&tree.0, marker_name).unwrap();
+        assert_ne!(d5_link, d5);
+        fs::remove_file(tree.0.join("link")).unwrap();
+        symlink("lib/extra", tree.0.join("link")).unwrap();
+        let d6 = metadata_digest(&tree.0, marker_name).unwrap();
+        assert_ne!(d6, d5_link);
+
+        // Replacing the excluded marker with an unsafe symlink invalidates immediately and refuses.
+        fs::remove_file(&marker).unwrap();
+        symlink("smolvm-bin", &marker).unwrap();
+        assert!(metadata_digest(&tree.0, marker_name).is_err());
+
+        // Bounded capacity: walking > METADATA_CACHE_CAPACITY distinct trees never exceeds the cap.
+        let extras: Vec<Tree> = (0..(METADATA_CACHE_CAPACITY + 4))
+            .map(|i| Tree::new(&format!("cache-cap-{i}")))
+            .collect();
+        for extra in &extras {
+            let _ = metadata_digest(&extra.0, None).unwrap();
+        }
+        assert!(
+            metadata_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len()
+                <= METADATA_CACHE_CAPACITY
+        );
     }
 }

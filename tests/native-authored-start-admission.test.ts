@@ -6,8 +6,10 @@ import { NativeAuthoredProjectStartError } from "../src/backends/native-authored
 import { errorResultFromUnknown } from "../src/lib/cli-result.ts";
 import { nativeAuthoredStartRefusal } from "../src/lib/native-authored-command.ts";
 import {
+  NATIVE_ROUTE_SHAPE_REASONS,
   NATIVE_START_SUBSET_CODE,
   type NativeStartContext,
+  nativeAuthoredOpenHostname,
   nativeAuthoredRoute,
   nativeStartPreview,
   nativeStartRefusals,
@@ -76,15 +78,186 @@ function resolution(extra: Readonly<Record<string, unknown>> = {}) {
   };
 }
 
-test("the one served route shape is admitted, and every other shape is reported", () => {
+const ALIAS = "https://example.hack.gy";
+
+/** The compiler's resolution of {@link ROUTES} with `oauth.enabled`. */
+function aliasedResolution(extra: Readonly<Record<string, unknown>> = {}) {
+  return resolution({
+    derived_oauth_alias: ALIAS,
+    aliases: { oauth: ALIAS },
+    oauth_alias: "oauth",
+    open_origin: ALIAS,
+    routes: { web: { ...resolution().routes.web, aliases: { oauth: ALIAS } } },
+    ...extra,
+  });
+}
+
+function preview(reasons: readonly string[]) {
+  return `This project will not start on the native engine yet: ${reasons.join("; and ")}. hack up refuses it with E_NATIVE_PROJECT_UNSUPPORTED (native_graph_subset).`;
+}
+
+test("the served route shapes are admitted: the project host alone, or with the alias oauth derives (HACK-3048)", () => {
   const routed = plan({ routes: ROUTES });
   expect(
     nativeAuthoredRoute({ plan: routed, resolution: resolution() })
-  ).toEqual({ service: "web", hostname: "example.hack.local", port: 80 });
+  ).toEqual({
+    service: "web",
+    hostname: "example.hack.local",
+    hostnames: ["example.hack.local"],
+    port: 80,
+  });
   expect(nativeStartRefusedSettings(routed, resolution())).toEqual([]);
   expect(nativeStartPreview(routed, resolution())).toBeUndefined();
+
+  const aliased = plan({ routes: ROUTES, oauth: { enabled: true } });
+  const route = nativeAuthoredRoute({
+    plan: aliased,
+    resolution: aliasedResolution(),
+  });
+  expect(route).toEqual({
+    service: "web",
+    hostname: "example.hack.local",
+    oauthHostname: "example.hack.gy",
+    hostnames: ["example.hack.gy", "example.hack.local"],
+    port: 80,
+  });
+  expect(nativeStartRefusals(aliased, aliasedResolution())).toEqual([]);
+  expect(nativeStartPreview(aliased, aliasedResolution())).toBeUndefined();
+  // `open` prefers the OAuth host; `dev` is the project host.
+  if (!route) {
+    throw new Error("expected a route");
+  }
+  expect(nativeAuthoredOpenHostname(route, "auto")).toBe("example.hack.gy");
+  expect(nativeAuthoredOpenHostname(route, "alias")).toBe("example.hack.gy");
+  expect(nativeAuthoredOpenHostname(route, "dev")).toBe("example.hack.local");
+
+  // An alias equal to the project origin is the same host, claimed once.
+  const shared = nativeAuthoredRoute({
+    plan: aliased,
+    resolution: resolution({
+      derived_oauth_alias: "https://example.hack.local",
+    }),
+  });
+  expect(shared).toEqual({
+    service: "web",
+    hostname: "example.hack.local",
+    oauthHostname: "example.hack.local",
+    hostnames: ["example.hack.local"],
+    port: 80,
+  });
+  // oauth that derives nothing leaves the project host alone, with no alias
+  // address to prefer.
+  const plain = nativeAuthoredRoute({
+    plan: aliased,
+    resolution: resolution(),
+  });
+  expect(plain?.hostnames).toEqual(["example.hack.local"]);
+  if (!plain) {
+    throw new Error("expected a route");
+  }
+  expect(nativeAuthoredOpenHostname(plain, "auto")).toBe("example.hack.local");
+  expect(nativeAuthoredOpenHostname(plain, "alias")).toBeUndefined();
+});
+
+test("HACK-3048: an instance named with --branch is admitted on its own branch-qualified hosts; a resolution for another branch is refused", () => {
+  const origin = "https://b1.example.hack.local";
+  const alias = "https://b1.example.hack.gy";
+  const branched = resolution({
+    branch: "b1",
+    project_origin: origin,
+    open_origin: origin,
+    routes: { web: { ...resolution().routes.web, origin } },
+  });
+  const routed = plan({ routes: ROUTES });
+  expect(
+    nativeAuthoredRoute({ plan: routed, resolution: branched, instance: "b1" })
+  ).toEqual({
+    service: "web",
+    hostname: "b1.example.hack.local",
+    hostnames: ["b1.example.hack.local"],
+    port: 80,
+  });
+  expect(
+    nativeStartRefusals(routed, branched, { https: true, instance: "b1" })
+  ).toEqual([]);
+
+  // With oauth the derived alias is branch-qualified too.
+  const aliased = plan({ routes: ROUTES, oauth: { enabled: true } });
+  const aliasedBranch = resolution({
+    branch: "b1",
+    project_origin: origin,
+    derived_oauth_alias: alias,
+    aliases: { oauth: alias },
+    oauth_alias: "oauth",
+    open_origin: alias,
+    routes: {
+      web: { ...resolution().routes.web, origin, aliases: { oauth: alias } },
+    },
+  });
+  expect(
+    nativeAuthoredRoute({
+      plan: aliased,
+      resolution: aliasedBranch,
+      instance: "b1",
+    })
+  ).toEqual({
+    service: "web",
+    hostname: "b1.example.hack.local",
+    oauthHostname: "b1.example.hack.gy",
+    hostnames: ["b1.example.hack.gy", "b1.example.hack.local"],
+    port: 80,
+  });
+
+  // The base instance beside it keeps its own host.
+  expect(
+    nativeAuthoredRoute({
+      plan: routed,
+      resolution: resolution(),
+      instance: null,
+    })?.hostnames
+  ).toEqual(["example.hack.local"]);
+
+  // A resolution that does not belong to the instance being started is
+  // refused: a linked worktree's own branch (no --branch), another branch,
+  // or a --branch start whose resolution names none.
+  for (const [resolved, instance] of [
+    [branched, null],
+    [branched, undefined],
+    [branched, "b2"],
+    [resolution(), "b1"],
+  ] as const) {
+    expect(
+      nativeAuthoredRoute({ plan: routed, resolution: resolved, instance })
+    ).toBeUndefined();
+    expect(
+      nativeStartRefusals(routed, resolved, { https: true, instance }).map(
+        (refusal) => refusal.reason
+      )
+    ).toEqual([NATIVE_ROUTE_SHAPE_REASONS.branch]);
+  }
+  expect(NATIVE_ROUTE_SHAPE_REASONS.branch).toContain("linked worktree");
+  // Authored aliases stay refused on a branch instance.
+  expect(
+    nativeStartRefusals(
+      plan({ routes: { ...ROUTES, aliases: { p: { domain: "p.test" } } } }),
+      resolution({
+        branch: "b1",
+        project_origin: origin,
+        open_origin: origin,
+        aliases: { p: "https://b1.example.p.test" },
+        routes: { web: { ...resolution().routes.web, origin } },
+      }),
+      { https: true, instance: "b1" }
+    ).map((refusal) => refusal.reason)
+  ).toEqual([NATIVE_ROUTE_SHAPE_REASONS.alias]);
+});
+
+test("every shape that is still refused is named by its own sentence, and none lists the derived alias (HACK-3048)", () => {
+  const routed = plan({ routes: ROUTES });
+  const aliased = plan({ routes: ROUTES, oauth: { enabled: true } });
   const web = resolution().routes.web;
-  const refused: readonly [unknown, unknown][] = [
+  const R = NATIVE_ROUTE_SHAPE_REASONS;
+  const refused: readonly [unknown, unknown, readonly string[]][] = [
     // A second route, another hostname, an HTTPS upstream, a job target.
     [
       plan({
@@ -96,36 +269,96 @@ test("the one served route shape is admitted, and every other shape is reported"
         },
       }),
       resolution(),
+      [R.routes],
     ],
     [
       plan({
         routes: { http: { web: { ...ROUTES.http.web, hostname: "web" } } },
       }),
       resolution(),
+      [R.hostname],
     ],
     [
       plan({
         routes: { http: { web: { ...ROUTES.http.web, protocol: "https" } } },
       }),
       resolution({ routes: { web: { ...web, protocol: "https" } } }),
+      [R.upstream],
     ],
-    [plan({ routes: ROUTES, services: {} }), resolution()],
-    // Aliases, authored or derived from oauth; a local open preference; a branch.
+    [plan({ routes: ROUTES, services: {} }), resolution(), [R.other]],
+    // Authored aliases, with and without oauth.
     [
       plan({ routes: { ...ROUTES, aliases: { p: { domain: "p.test" } } } }),
-      resolution(),
+      resolution({ aliases: { p: "https://example.p.test" } }),
+      [R.alias],
     ],
-    [routed, resolution({ aliases: { p: "https://example.p.test" } })],
-    [routed, resolution({ derived_oauth_alias: "https://example.hack.gy" })],
-    [routed, resolution({ oauth_alias: "oauth" })],
-    [routed, resolution({ open_preference_origin: "checkout_local" })],
-    [routed, resolution({ branch: "b1" })],
+    [
+      plan({ routes: { ...ROUTES, oauth_alias: "p" } }),
+      resolution(),
+      [R.alias],
+    ],
+    [
+      plan({
+        oauth: { enabled: true },
+        routes: { ...ROUTES, aliases: { oauth: { domain: "login.test" } } },
+      }),
+      resolution({
+        aliases: { oauth: "https://example.login.test" },
+        oauth_alias: "oauth",
+      }),
+      [R.alias],
+    ],
+    // A local open preference; a branch instance; both with an alias.
+    [
+      routed,
+      resolution({ open_preference_origin: "checkout_local" }),
+      [R["local-open"]],
+    ],
+    [routed, resolution({ branch: "b1" }), [R.branch]],
+    [
+      aliased,
+      aliasedResolution({
+        branch: "b1",
+        open_preference_origin: "primary_local",
+      }),
+      [R["local-open"], R.branch],
+    ],
+    // An alias the plan does not derive, or one that disagrees with itself.
+    [
+      routed,
+      resolution({ aliases: { p: "https://example.p.test" } }),
+      [R.other],
+    ],
+    [routed, aliasedResolution(), [R.other]],
+    [routed, resolution({ oauth_alias: "oauth" }), [R.other]],
+    [aliased, aliasedResolution({ oauth_alias: null }), [R.other]],
+    [aliased, aliasedResolution({ aliases: {} }), [R.other]],
+    [
+      aliased,
+      aliasedResolution({
+        aliases: { oauth: ALIAS, p: "https://example.p.test" },
+      }),
+      [R.other],
+    ],
+    [
+      aliased,
+      aliasedResolution({ routes: { web: { ...web, aliases: {} } } }),
+      [R.other],
+    ],
+    [
+      aliased,
+      aliasedResolution({
+        derived_oauth_alias: "https://example.hack.gy:8443",
+      }),
+      [R.other],
+    ],
     // Not the project origin, not HTTPS, a port, an address, a disagreeing pair.
     [
       routed,
       resolution({
         routes: { web: { ...web, origin: "https://web.example.hack.local" } },
       }),
+      [R.other],
     ],
     [
       routed,
@@ -133,6 +366,7 @@ test("the one served route shape is admitted, and every other shape is reported"
         project_origin: "http://example.hack.local",
         routes: { web: { ...web, origin: "http://example.hack.local" } },
       }),
+      [R.other],
     ],
     [
       routed,
@@ -140,6 +374,7 @@ test("the one served route shape is admitted, and every other shape is reported"
         project_origin: "https://example.hack.local:8443",
         routes: { web: { ...web, origin: "https://example.hack.local:8443" } },
       }),
+      [R.other],
     ],
     [
       routed,
@@ -147,23 +382,41 @@ test("the one served route shape is admitted, and every other shape is reported"
         project_origin: "https://127.0.0.1",
         routes: { web: { ...web, origin: "https://127.0.0.1" } },
       }),
+      [R.other],
     ],
-    [routed, resolution({ routes: { web: { ...web, port: 81 } } })],
-    [routed, resolution({ routes: {} })],
+    [routed, resolution({ routes: { web: { ...web, port: 81 } } }), [R.other]],
+    [routed, resolution({ routes: {} }), [R.other]],
   ];
-  for (const [candidate, resolved] of refused) {
+  for (const [candidate, resolved, reasons] of refused) {
     expect(
       nativeAuthoredRoute({ plan: candidate, resolution: resolved })
     ).toBeUndefined();
+    const found = nativeStartRefusals(candidate, resolved);
+    expect(found.map((refusal) => refusal.reason)).toEqual([...reasons]);
     expect(nativeStartRefusedSettings(candidate, resolved)).toEqual(["routes"]);
+    expect(nativeStartPreview(candidate, resolved)).toEqual({
+      supported: false,
+      code: "native_graph_subset",
+      unsupported: ["routes"],
+      message: preview(reasons),
+    });
   }
-  // `open` is refused whole, with or without a route.
+  // No sentence says that an alias from oauth is unsupported any more.
+  for (const reason of Object.values(R)) {
+    expect(reason).not.toMatch(/no alias|, oauth,/);
+  }
+  expect(R.alias).toContain("the one oauth.enabled derives");
+  // `open` is refused whole, with or without a route, and reported once.
+  const opened = plan({ open: { prefer: "dev" }, routes: ROUTES });
+  expect(nativeAuthoredRoute({ plan: opened, resolution: resolution() })).toBe(
+    undefined
+  );
   expect(
-    nativeStartRefusedSettings(
-      plan({ open: { prefer: "dev" }, routes: ROUTES }),
-      resolution()
-    )
-  ).toEqual(["routes", "open"]);
+    nativeStartRefusals(opened, resolution()).map((refusal) => refusal.reason)
+  ).toEqual([
+    "it sets open, which the native engine does not support for a native-format project",
+  ]);
+  expect(nativeStartRefusedSettings(opened, resolution())).toEqual(["open"]);
   expect(nativeStartRefusedSettings(plan({ open: {} }))).toEqual(["open"]);
   // Without a resolution (one explicit file) the route shape is not judged.
   expect(nativeStartRefusedSettings(routed)).toEqual([]);
@@ -171,13 +424,6 @@ test("the one served route shape is admitted, and every other shape is reported"
   for (const malformed of [null, [], "plan", { routes: null }]) {
     expect(nativeStartRefusedSettings(malformed, resolution())).toEqual([]);
   }
-  expect(nativeStartPreview(routed, resolution({ branch: "b1" }))).toEqual({
-    supported: false,
-    code: "native_graph_subset",
-    unsupported: ["routes"],
-    message:
-      "This project will not start on the native engine yet: its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance). hack up refuses it with E_NATIVE_PROJECT_UNSUPPORTED (native_graph_subset).",
-  });
 });
 
 test("the adapter still refuses what is listed, and admits a route only with its permit", async () => {
@@ -220,7 +466,7 @@ test("the adapter still refuses what is listed, and admits a route only with its
 });
 
 /** A native-format project with no route, the served route shape, or an unserved one. */
-type Shape = "unrouted" | "served" | "oauth" | "open";
+type Shape = "unrouted" | "served" | "oauth" | "alias" | "open";
 function authored(shape: Shape) {
   return {
     schema_version: 1,
@@ -229,6 +475,14 @@ function authored(shape: Shape) {
       web: { image: IMAGE, command: { exec: ["/bin/true"] } },
     },
     ...(shape === "unrouted" ? {} : { routes: ROUTES }),
+    ...(shape === "alias"
+      ? {
+          routes: {
+            ...ROUTES,
+            aliases: { preview: { domain: "preview.test" } },
+          },
+        }
+      : {}),
     ...(shape === "oauth" ? { oauth: { enabled: true } } : {}),
     ...(shape === "open" ? { open: { prefer: "dev" } } : {}),
   };
@@ -340,27 +594,58 @@ test(
     expect(JSON.parse(nested.stdout).native_start).toEqual(
       reported.native_start
     );
-    const json = await runValidate({ backend: "native", shape: "oauth" });
+    // HACK-3048: the alias that oauth derives is served with the project host.
+    const aliased = await runValidate({
+      backend: "native",
+      shape: "oauth",
+      https: true,
+    });
+    expect(aliased.exit).toBe(0);
+    const derived = JSON.parse(aliased.stdout);
+    expect(derived.ok).toBe(true);
+    expect(derived.routing_resolution.derived_oauth_alias).toBe(
+      "https://routed-example.hack.gy"
+    );
+    expect(derived.routing_resolution.open_origin).toBe(
+      "https://routed-example.hack.gy"
+    );
+    expect(derived).not.toHaveProperty("native_start");
+    expect(
+      nativeAuthoredRoute({
+        plan: derived.plan,
+        resolution: derived.routing_resolution,
+      })?.hostnames
+    ).toEqual(["routed-example.hack.gy", "routed-example.hack.local"]);
+    // An authored alias is not served yet, and the report names it.
+    const json = await runValidate({
+      backend: "native",
+      shape: "alias",
+      https: true,
+    });
     expect(json.exit).toBe(0);
     const value = JSON.parse(json.stdout);
     expect(value.ok).toBe(true);
     // The routing preview is unchanged: the configuration itself is valid.
-    expect(value.routing_resolution.derived_oauth_alias).toBe(
-      "https://routed-example.hack.gy"
-    );
+    expect(value.routing_resolution.aliases).toEqual({
+      preview: "https://routed-example.preview.test",
+    });
     expect(value.native_start).toEqual(
       nativeStartPreview(value.plan, value.routing_resolution)
     );
     expect(value.native_start.unsupported).toEqual(["routes"]);
+    expect(value.native_start.message).toBe(
+      preview([NATIVE_ROUTE_SHAPE_REASONS.alias])
+    );
     const text = await runValidate({
       backend: "native",
-      shape: "oauth",
+      shape: "alias",
+      https: true,
       json: false,
     });
     expect(text.exit).toBe(0);
     expect(text.stdout).toContain("Native configuration is valid.");
     expect(text.stdout).toContain(
-      "This project will not start on the native engine yet: its routes are not the one shape"
+      `This project will not start on the native engine yet: ${NATIVE_ROUTE_SHAPE_REASONS.alias}`
     );
     expect(text.stdout).toContain(
       "E_NATIVE_PROJECT_UNSUPPORTED (native_graph_subset)"
@@ -457,7 +742,7 @@ test("HACK-2960, HACK-2963, HACK-2947: a served route still needs native HTTPS a
     resolution(),
     { https: false }
   );
-  expect(shaped?.unsupported).toEqual(["routes", "open"]);
+  expect(shaped?.unsupported).toEqual(["open"]);
   expect(shaped?.message).not.toContain("native HTTPS");
   // Without a route none of this applies.
   expect(
@@ -480,9 +765,7 @@ test.each([
     resolution: () => resolution({ branch: "b1" }),
     context: { https: true, hostProcesses: false },
     unsupported: ["routes"],
-    reasons: [
-      "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)",
-    ],
+    reasons: [NATIVE_ROUTE_SHAPE_REASONS.branch],
   },
   {
     name: "no native HTTPS on the machine",
@@ -507,11 +790,11 @@ test.each([
   {
     name: "two causes and a second setting",
     plan: () => plan({ routes: ROUTES, open: {} }),
-    resolution: () => resolution(),
+    resolution: () => resolution({ branch: "b1" }),
     context: { https: false, hostProcesses: true },
     unsupported: ["routes", "open"],
     reasons: [
-      "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)",
+      NATIVE_ROUTE_SHAPE_REASONS.branch,
       "it sets open, which the native engine does not support for a native-format project",
     ],
   },

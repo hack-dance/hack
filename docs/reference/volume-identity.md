@@ -15,7 +15,7 @@ failures keep their diagnostics; retained-data removal takes its recovery absent
 branch. A volume that disappears during observation is an identity
 failure, not absence.
 
-## Audit (HACK-1353)
+## Audit
 
 The audit covers `packages/runtime-core/src` and `src`, including whole-inspection
 equality as well as explicit `CreatedAt`, `created_at`, and `createdAt` comparisons.
@@ -64,4 +64,4 @@ rebind selections containing a timestamp instead of the stable inspection digest
 also refuse; they are not silently rebound. Existing subpath preparation records
 already contain a directory identity and accept a timestamp-only change.
 
-The native host gate remains deferred to a later approved host run owned by Kit.
+Full native host qualification remains a separate host gate.

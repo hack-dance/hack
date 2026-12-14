@@ -1,0 +1,54 @@
+---
+title: down --remove-data · Compose
+---
+stateDiagram-v2
+    direction TB
+    [*] --> NotStarted : no saved state
+    [*] --> Asking : saved state found
+    Asking --> Kept : prompt declined
+    Asking --> Stopping : --yes or prompt yes
+    Stopping --> Kept : stop not confirmed
+    Stopping --> Checking : stop confirmed
+    Checking --> Kept : a volume does not match
+    Checking --> Removing : every volume matches
+    Removing --> Removing : one volume removed
+    Removing --> Partial : a removal fails
+    Removing --> Removed : last volume removed
+    NotStarted --> [*]
+    Kept --> [*]
+    Partial --> [*]
+    Removed --> [*]
+    note right of Asking
+      --json needs --yes
+      No prompt: refuses
+    end note
+    note left of Stopping
+      First drops records of
+      volumes already gone
+    end note
+    note right of Checking
+      Owner labels, storage key
+      and birth time must match
+      No container may use it
+    end note
+    note right of Removing
+      Rechecks each volume first
+      Reads back a failed removal
+      Drops record, then witness slot
+    end note
+    note right of Partial
+      Names removed, kept, unknown
+      A rerun finishes
+    end note
+    note right of Removed
+      Fresh receipt
+      Next up seeds new volumes
+    end note
+    classDef live stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+    classDef ok stroke-width:1.6px
+    class Asking,Stopping,Checking,Removing live
+    class Partial fail
+    class Kept,NotStarted wait
+    class Removed ok

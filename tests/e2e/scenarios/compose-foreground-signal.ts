@@ -2,6 +2,7 @@ import { chmod, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { readLifecycleState } from "../../../src/lib/lifecycle-runtime.ts";
 import { quoteShellWord } from "../../../src/lib/logs.ts";
+import { assertLifecycleProcessGroupRetired } from "../../../src/lib/project-lifecycle-processes.ts";
 import { readProjectRuntimeState } from "../../../src/lib/project-runtime-state.ts";
 import { createMonorepoFixture } from "../fixture.ts";
 import {
@@ -256,15 +257,17 @@ async function expectLifecycleProcessGone(opts: {
       message: "persistent lifecycle session must be gone before CLI exit",
       result: session,
     });
-    let groupAbsent = false;
+    let groupRetired = false;
     try {
-      process.kill(-opts.processGroup, 0);
-    } catch (error: unknown) {
-      groupAbsent =
-        error instanceof Error && "code" in error && error.code === "ESRCH";
+      await assertLifecycleProcessGroupRetired({
+        processGroupId: opts.processGroup,
+      });
+      groupRetired = true;
+    } catch {
+      // Capture the group below so a live member or failed census is diagnosable.
     }
     let members = "";
-    if (!groupAbsent) {
+    if (!groupRetired) {
       const snapshot = await runCommand({
         argv: ["ps", "-axo", "pid=,ppid=,pgid=,stat=,comm="],
         cwd: opts.cwd,
@@ -278,7 +281,7 @@ async function expectLifecycleProcessGone(opts: {
         .join("\n");
     }
     expect({
-      that: groupAbsent,
+      that: groupRetired,
       message: `persistent lifecycle command process group must be gone before CLI exit; pgid=${opts.processGroup}; members:\n${members}`,
     });
   }

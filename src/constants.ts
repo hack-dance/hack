@@ -36,6 +36,12 @@ export const GLOBAL_HACK_DIR_NAME = ".hack" as const;
 export const GLOBAL_CONFIG_FILENAME = "hack.config.json" as const;
 export const GLOBAL_DAEMON_DIR_NAME = "daemon" as const;
 export const GLOBAL_DAEMON_SOCKET_FILENAME = "hackd.sock" as const;
+export const GLOBAL_DAEMON_INTERNAL_SOCKET_FILENAME =
+  "hackd.internal.sock" as const;
+export const GLOBAL_DAEMON_GATEWAY_INTERNAL_SOCKET_FILENAME =
+  "gateway.internal.sock" as const;
+export const GLOBAL_DAEMON_SOCKET_PATH_RECORD_FILENAME =
+  "hackd.socket-path" as const;
 export const GLOBAL_DAEMON_PID_FILENAME = "hackd.pid" as const;
 export const GLOBAL_DAEMON_LOG_FILENAME = "hackd.log" as const;
 export const GLOBAL_CLOUDFLARE_DIR_NAME = "cloudflare" as const;

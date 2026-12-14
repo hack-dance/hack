@@ -531,8 +531,6 @@ test("the offline builder file joins the offline inputs and is refused alone", a
   );
   expect(existsSync(f.calls)).toBe(false);
   const offline = [
-    "--archive",
-    "/input/provider",
     "--engine-archive",
     "/input/engine",
     "--network-tools-directory",
@@ -592,8 +590,6 @@ test("a builder that does not match the pin is a warning, never a failed setup",
     [],
     ["--accept-downloads"],
     [
-      "--archive",
-      "/input/provider",
       "--engine-archive",
       "/input/engine",
       "--network-tools-directory",

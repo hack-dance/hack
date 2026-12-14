@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { chmod, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -62,7 +63,11 @@ async function fixture(
     | "hook-source-drift"
     | "hook-proxy-drift"
     | "hook-route-change"
-    | "proxy-reader-missing" = "ordinary"
+    | "proxy-reader-missing"
+    // HACK-3016: `hack global install` has not run, or the proxy is gone or stopped.
+    | "global-network-missing"
+    | "global-caddy-missing"
+    | "global-caddy-stopped" = "ordinary"
 ) {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), "native-routing-command-"))
@@ -203,9 +208,16 @@ if (args[0] === "info") {
   if (["source-drift", "hook-source-drift"].includes(mode) && count === 0) appendFileSync(${JSON.stringify(source)}, "\\n \\n");
   console.log(JSON.stringify(["proxy-drift", "hook-proxy-drift"].includes(mode) && count >= 6 ? "replaced-engine" : binding.engineId));
 } else if (args[0] === "network" && args[1] === "inspect") {
+  if (mode === "global-network-missing") { console.error("Error response from daemon: network hack-dev not found"); process.exit(1); }
   console.log(JSON.stringify({ id: binding.networkId, name: "hack-dev" }));
+} else if (args[0] === "network" && args[1] === "ls" && args.includes("name=hack-dev")) {
+  if (mode !== "global-network-missing") console.log("hack-dev");
+} else if (args[0] === "ps" && args.includes("--all") && args.includes("label=com.docker.compose.project=hack-dev-proxy")) {
+  if (mode === "global-caddy-stopped") console.log("caddy exited\\ncoredns running");
+  else if (!["global-network-missing", "global-caddy-missing"].includes(mode)) console.log("caddy running\\ncoredns running");
 } else if (args[0] === "container" && args[1] === "ls") {
-  if (args.includes("label=com.docker.compose.project=hack-dev-proxy") || !args.includes("--filter")) console.log(JSON.stringify(binding.proxyId));
+  const proxyGone = ["global-caddy-missing", "global-caddy-stopped"].includes(mode);
+  if (!proxyGone && (args.includes("label=com.docker.compose.project=hack-dev-proxy") || !args.includes("--filter"))) console.log(JSON.stringify(binding.proxyId));
 } else if (args[0] === "container" && args[1] === "inspect") {
   if (format.includes("sites")) console.log(JSON.stringify({ id: binding.proxyId, project: "hack-dev-proxy", owner: null, instance: null, generation: null, sites: [null] }));
   else console.log(JSON.stringify({ id: binding.proxyId, project: "hack-dev-proxy", service: "caddy", running: true, network: binding.networkId, ip: "172.29.0.2" }));
@@ -390,3 +402,45 @@ test("missing fixed Caddy reader preserves the actionable public refusal", async
   expect(output).toContain("retaining caddy_data");
   expect(output).not.toContain("routing admission or verification failed");
 }, 20_000);
+
+function homeRoutingClaims(root: string): boolean {
+  return existsSync(join(root, "home", "compose-routing"));
+}
+
+test.each([
+  ["global-network-missing", "hack global install", { network: "hack-dev" }],
+  ["global-caddy-missing", "hack global install", { service: "caddy" }],
+  ["global-caddy-stopped", "hack global up", undefined],
+] as const)(
+  "%s refuses with E_GLOBAL_INFRA_DOWN naming %s before any claim or engine effect (HACK-3016)",
+  async (mode, next, detail) => {
+    const root = await fixture(mode);
+    const output = await invoke(root, ["up", "--detach", "--json"]);
+    const envelope: unknown = JSON.parse(output.trim());
+    expect(envelope).toMatchObject({
+      ok: false,
+      error: {
+        code: "E_GLOBAL_INFRA_DOWN",
+        message: expect.stringContaining(`Run \`${next}\``),
+        ...(detail ? { detail: { ...detail, next } } : {}),
+      },
+    });
+    expect(output).not.toContain("routing admission or verification failed");
+    expect(output).not.toContain("E_CONFIG_INVALID");
+    const commands: string[][] = (
+      await readFile(join(root, "commands"), "utf8")
+    )
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(commands.some((args) => args[0] === "compose")).toBe(false);
+    expect(commands).not.toContainEqual(CADDY_READ);
+    expect(homeRoutingClaims(root)).toBe(false);
+    // Plain output names the same condition and command.
+    const text = await invoke(root, ["up", "--detach"]);
+    expect(text).toContain("E_GLOBAL_INFRA_DOWN");
+    expect(text).toContain(next);
+    expect(text).not.toContain("routing admission or verification failed");
+  },
+  30_000
+);

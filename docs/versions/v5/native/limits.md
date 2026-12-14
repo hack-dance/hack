@@ -49,6 +49,20 @@ in use. Images already loaded in the pool stay loaded.
 
 ## Native startup limits
 
+The direct `hack-vmm stack up` and `hack-vmm stack restart` paths launch services
+in topological dependency waves: independent siblings in the same wave start together,
+and dependent waves wait until every readiness check in earlier waves passes. Each
+service can declare `health_http_path`, `health_exec_argv` (executed inside the
+container with its configured environment), or `wait_for_exit` (for init/migration
+containers that must exit with code `0`; completed init services are skipped during
+stack-wide `freeze` and `thaw`). In-VM `hack-vmm stack restart` preserves each
+restarted container's writable overlay layer (`CAP_CONTAINER_PERSIST`) while reusing
+the live VM, VirtioFS mounts, and forwarded ports. Without a readiness check,
+`depends_on` guarantees wave start order only. A single aggregate timeout bounds all
+share mounts, container starts, forwards, waves, and readiness checks for the
+operation. These rules apply to the direct stack runner; the default project startup
+path has its own readiness checks.
+
 See the [native startup settings and refusal codes](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md#native-startup-limits)
 for the detached start budget and ceiling, the Compose-backed graph readiness
 limit and the authored native startup limit.

@@ -234,6 +234,39 @@ test("HACK-2978: the foreground start refusal prints its coded line once", async
   expect(output).toBe(`ERROR: E_STARTUP_INCOMPLETE: ${error.message}\n`);
 });
 
+/**
+ * HACK-3054: with HACK_DEBUG=1 a known error's message is printed once. The
+ * stack follows as its frames only; before, the whole stack was printed, and
+ * it starts with the message again (`HackCliError: ...`).
+ */
+test("HACK-3054: HACK_DEBUG=1 adds the frames without printing the message again", async () => {
+  process.env.HACK_DEBUG = "1";
+  const error = startRefusal();
+  const [first] = error.message.split("\n");
+  expect(
+    await handleRunCliError({
+      error,
+      jsonRequested: false,
+      handlerPath: ["up"],
+    })
+  ).toBe(1);
+  expect(output.split(first ?? "").length - 1).toBe(1);
+  expect(output).not.toContain("HackCliError:");
+  expect(output).toContain("HackCliError stack (HACK_DEBUG=1):");
+  expect(output).toMatch(STACK_FRAME);
+  // A stack without frames adds nothing.
+  output = "";
+  const bare = new HackCliError({
+    code: "E_LIFECYCLE_FAILED",
+    message: "Closed.",
+  });
+  bare.stack = "HackCliError: Closed.";
+  expect(await handleRunCliError({ error: bare, jsonRequested: false })).toBe(
+    1
+  );
+  expect(output).toBe("ERROR: E_LIFECYCLE_FAILED: Closed.\n");
+});
+
 test("an unexpected exception keeps its stack", async () => {
   const error = new TypeError("unexpected internal failure");
   expect(await handleRunCliError({ error, jsonRequested: false })).toBe(1);

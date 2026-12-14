@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 import { isRecord } from "./guards.ts";
+import { NATIVE_COMPOSE_PROXY_ROUTE_FORMAT } from "./native-compose-engine-reads.ts";
 import {
   type NativeComposeIngressBinding,
   observeNativeComposeIngress,
@@ -9,8 +10,7 @@ import { NativeComposeRoutingError } from "./native-compose-routing.ts";
 
 const ID = /^[a-f0-9]{64}$/;
 const HTTP_STATUS = /^[1-5][0-9]{2}$/;
-const INSPECT =
-  '{"id":{{json .Id}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},"owner":{{json (index .Config.Labels "io.hack.native-config.owner")}},"instance":{{json (index .Config.Labels "io.hack.native-config.instance")}},"generation":{{json (index .Config.Labels "io.hack.native-config.generation")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"oneoff":{{json (index .Config.Labels "com.docker.compose.oneoff")}},"running":{{json .State.Running}},"network":{{with (index .NetworkSettings.Networks "hack-dev")}}{{json .NetworkID}}{{else}}null{{end}},"ip":{{with (index .NetworkSettings.Networks "hack-dev")}}{{json .IPAddress}}{{else}}null{{end}}}';
+const INSPECT = NATIVE_COMPOSE_PROXY_ROUTE_FORMAT;
 
 export type NativeComposeProxyRoute = {
   readonly hostnames: readonly string[];

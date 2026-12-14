@@ -63,7 +63,8 @@ references describe the tool surface and its finite log cutoffs.
 
 ## Project onboarding
 
-`hack agent onboard` prints an onboarding prompt for an existing project, and
-`hack init --with claude|codex` hands a new project's setup to an agent. Both
-describe the work to do; neither installs skills or edits client configuration.
-See [Explicit agent setup](guides/agent-first-setup.md).
+`hack agent onboard` prints an onboarding prompt for an existing Compose
+project, and `hack init --compose --with claude|codex` hands a new
+Compose-format project's setup to an agent. Both describe the work to do;
+neither installs skills or edits client configuration. See
+[Explicit agent setup](guides/agent-first-setup.md).

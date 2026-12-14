@@ -10,7 +10,7 @@
 
 use super::{MissReason, Result, Store, invalid, io_error};
 use crate::CandidateError;
-use crate::provider::state::{flock, private_directory};
+use crate::provider::state::{LockFile, flock, private_directory};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -222,7 +222,7 @@ fn set_aside_marker(base: &Path, millis: &str) -> Vec<u8> {
 struct Archive {
     path: PathBuf,
     directory: File,
-    lock: File,
+    lock: LockFile,
 }
 
 impl Archive {
@@ -248,7 +248,7 @@ impl Archive {
 
 /// The lock a store opened with this directory as its base would hold, taken
 /// exclusively without waiting. `Ok(None)` when no such store exists inside.
-fn lock_inner_store(directory: &File) -> io::Result<Option<File>> {
+fn lock_inner_store(directory: &File) -> io::Result<Option<LockFile>> {
     let name =
         CString::new(FORMAT_DIRECTORY).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
     let inner = match open_at(directory, &name, libc::O_RDONLY | libc::O_DIRECTORY) {
@@ -257,7 +257,7 @@ fn lock_inner_store(directory: &File) -> io::Result<Option<File>> {
         Err(error) => return Err(error),
     };
     let lock = match open_at(&inner, c"lock", libc::O_RDWR) {
-        Ok(lock) => lock,
+        Ok(lock) => LockFile::new(lock),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
@@ -456,8 +456,11 @@ fn flat_step(step: &'static str) -> bool {
     }
 }
 
-fn open_cleanup_lock(directory: &File, owner: u32) -> io::Result<File> {
-    let lock = open_at(directory, c"lock", libc::O_RDWR)?;
+/// Open an old layout's lock file for cleanup. Whatever lock is taken on it is
+/// released when the returned value is dropped (see [`LockFile`]): a cleanup
+/// that stops part way must not leave its lock held for the open that finishes it.
+fn open_cleanup_lock(directory: &File, owner: u32) -> io::Result<LockFile> {
+    let lock = LockFile::new(open_at(directory, c"lock", libc::O_RDWR)?);
     let metadata = lock.metadata()?;
     if !metadata.is_file() || metadata.uid() != owner {
         return Err(ErrorKind::PermissionDenied.into());
@@ -466,8 +469,17 @@ fn open_cleanup_lock(directory: &File, owner: u32) -> io::Result<File> {
 }
 
 fn lock_for_cleanup(lock: &File, root: &Path) -> bool {
-    flock(lock, libc::LOCK_EX | libc::LOCK_NB).is_ok()
-        && is_current(lock, &root.join("lock")).unwrap_or(false)
+    let taken = flock(lock, libc::LOCK_EX | libc::LOCK_NB).is_ok()
+        && is_current(lock, &root.join("lock")).unwrap_or(false);
+    #[cfg(test)]
+    if taken {
+        CLEANUP_LOCK_COPIES.with_borrow_mut(|copies| {
+            if let Some(copies) = copies {
+                copies.push(lock.try_clone().expect("copy of a cleanup lock descriptor"));
+            }
+        });
+    }
+    taken
 }
 
 fn has_legacy_version(directory: &File, owner: u32) -> io::Result<bool> {
@@ -569,13 +581,15 @@ fn private_directory_metadata(metadata: &Metadata, owner: u32) -> bool {
     metadata.is_dir() && metadata.uid() == owner && metadata.mode() & 0o7777 == 0o700
 }
 
-fn open_lock(path: &Path, owner: u32) -> io::Result<File> {
-    let file = private_options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+fn open_lock(path: &Path, owner: u32) -> io::Result<LockFile> {
+    let file = LockFile::new(
+        private_options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?,
+    );
     if !private_file(&file.metadata()?, owner) {
         return Err(ErrorKind::PermissionDenied.into());
     }
@@ -695,6 +709,10 @@ thread_local! {
     pub(super) static LEGACY_VERSION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The steps the flat migration finished, in order.
     pub(super) static FLAT_FINAL_REMOVALS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// When set, a copy of the descriptor of every cleanup lock this thread takes,
+    /// kept open as a just-forked child of another thread keeps it until it execs
+    /// (HACK-3002).
+    pub(super) static CLEANUP_LOCK_COPIES: std::cell::RefCell<Option<Vec<File>>> = const { std::cell::RefCell::new(None) };
     /// Stop the flat migration after this step, as a crash would.
     pub(super) static STOP_FLAT_AFTER: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     pub(super) static FAIL_CACHE_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

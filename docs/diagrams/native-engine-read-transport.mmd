@@ -1,0 +1,42 @@
+---
+title: EngineReads · one binding
+---
+stateDiagram-v2
+  direction TB
+  classDef live stroke-width:1.6px
+  [*] --> unchecked : Docker context
+  [*] --> trusted : explicit Unix host
+  unchecked --> unchecked : UseCli
+  unchecked --> trusted : Fence [IDs equal]
+  unchecked --> cli : Fence [IDs differ]
+  trusted --> direct : AskVersion [answered]
+  trusted --> cli : AskVersion [failed]
+  direct --> direct : Send, Finish
+  cli --> cli : UseCli
+  note left of unchecked
+    A binding is the selection,
+    the docker executable, the
+    client config, the context
+    entry and the socket. Change
+    starts a new binding here.
+  end note
+  note left of trusted
+    INV SameEngine: a direct
+    request reaches the engine
+    the Docker CLI dials.
+  end note
+  note left of direct
+    INV VersionCurrent: the API
+    version is the one the CLI
+    negotiated under this binding.
+    INV NoFallback: a sent read
+    ends in rows or a refusal,
+    never in a CLI rerun.
+  end note
+  note left of cli
+    Every read is the Docker
+    CLI's, as before.
+  end note
+  class unchecked,trusted live
+  class direct ok
+  class cli idle

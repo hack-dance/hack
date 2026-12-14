@@ -43,6 +43,9 @@ const HACK_SHARED_NETWORKS: readonly string[] = [
   DEFAULT_LOGGING_NETWORK,
 ];
 
+const GLOBAL_INSTALL_SUDO_NOTE =
+  "Creating the network and starting the proxy need no sudo; its DNS and certificate trust steps can ask for it and can be skipped.";
+
 /** Bound for each read; a healthy engine answers in well under a second. */
 export const ENGINE_PREFLIGHT_TIMEOUT_MS = 20_000;
 
@@ -151,10 +154,13 @@ export async function preflightComposePlugin(opts: {
   return inspection.ok ? null : inspection.error;
 }
 
-/** Only a known stopped managed service is a refusal. A host may have no global stack. */
-export async function stoppedGlobalProxyError(
+/**
+ * The global proxy's Compose containers as `<service> <state>` rows, or null
+ * when the engine could not be read.
+ */
+async function readGlobalProxyRows(
   deps: Pick<ComposeEnginePreflightDeps, "run">
-): Promise<HackCliError | null> {
+): Promise<ReadonlySet<string> | null> {
   const ps = await runDocker(deps, [
     "docker",
     "ps",
@@ -169,12 +175,26 @@ export async function stoppedGlobalProxyError(
   if (ps?.exitCode !== 0) {
     return null;
   }
-  const rows = new Set(
+  return new Set(
     ps.stdout
       .trim()
       .split("\n")
       .map((row) => row.trim())
+      .filter(Boolean)
   );
+}
+
+/** Only a known stopped managed service is a refusal. A host may have no global stack. */
+export async function stoppedGlobalProxyError(
+  deps: Pick<ComposeEnginePreflightDeps, "run">
+): Promise<HackCliError | null> {
+  const rows = await readGlobalProxyRows(deps);
+  return rows === null ? null : stoppedGlobalProxyRowsError(rows);
+}
+
+function stoppedGlobalProxyRowsError(
+  rows: ReadonlySet<string>
+): HackCliError | null {
   const stopped = ["caddy", "coredns"].filter(
     (service) =>
       !rows.has(`${service} running`) &&
@@ -188,6 +208,50 @@ export async function stoppedGlobalProxyError(
         message: `Global proxy is stopped (${stopped.join(", ")}). Run \`hack global up\`, then retry.`,
       })
     : null;
+}
+
+/**
+ * Why a routed project cannot bind to Hack's global proxy on this engine, when
+ * the reason is that the proxy is not there: its shared network is missing
+ * (`hack global install`), its `caddy` container is missing (`hack global
+ * install`), or a proxy container is stopped (`hack global up`). All three are
+ * `E_GLOBAL_INFRA_DOWN`, the code the Compose path uses for the same machine
+ * condition. Null when the network and a running `caddy` are both present, or
+ * when a read failed: the caller then keeps its own refusal (HACK-3016).
+ *
+ * Like the other checks this only reads; it starts, creates or repairs nothing.
+ */
+export async function missingGlobalProxyError(
+  deps: Pick<ComposeEnginePreflightDeps, "run">
+): Promise<HackCliError | null> {
+  const networks = await runDocker(deps, [
+    "docker",
+    "network",
+    "ls",
+    "--filter",
+    `name=${DEFAULT_INGRESS_NETWORK}`,
+    "--format",
+    "{{.Name}}",
+  ]);
+  if (networks?.exitCode !== 0) {
+    return null;
+  }
+  const names = networks.stdout.split("\n").map((name) => name.trim());
+  if (!names.includes(DEFAULT_INGRESS_NETWORK)) {
+    return missingSharedNetworkError(DEFAULT_INGRESS_NETWORK);
+  }
+  const rows = await readGlobalProxyRows(deps);
+  if (rows === null) {
+    return null;
+  }
+  if (![...rows].some((row) => row.startsWith("caddy "))) {
+    return new HackCliError({
+      code: "E_GLOBAL_INFRA_DOWN",
+      message: `This project routes through Hack's global proxy, which is not installed on this Docker engine. Run \`hack global install\` once on this machine to start it, then retry. ${GLOBAL_INSTALL_SUDO_NOTE}`,
+      detail: { service: "caddy", next: "hack global install" },
+    });
+  }
+  return stoppedGlobalProxyRowsError(rows);
 }
 
 function noComposePluginError(): HackCliError {
@@ -254,8 +318,8 @@ export async function preflightSharedNetworks(opts: {
 function missingSharedNetworkError(network: string): HackCliError {
   return new HackCliError({
     code: "E_GLOBAL_INFRA_DOWN",
-    message: `This project joins Hack's shared network ${network}, which does not exist on this Docker engine yet. Run \`hack global install\` once on this machine to create it and start Hack's proxy, then retry. Creating the network and starting the proxy need no sudo; its DNS and certificate trust steps can ask for it and can be skipped.`,
-    detail: { network },
+    message: `This project joins Hack's shared network ${network}, which does not exist on this Docker engine yet. Run \`hack global install\` once on this machine to create it and start Hack's proxy, then retry. ${GLOBAL_INSTALL_SUDO_NOTE}`,
+    detail: { network, next: "hack global install" },
   });
 }
 

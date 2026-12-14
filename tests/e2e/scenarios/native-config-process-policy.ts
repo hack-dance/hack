@@ -36,8 +36,9 @@ const INSTANCE = "io.hack.native-config.instance";
 const OWNER = "io.hack.native-config.owner";
 const READER_OWNER = "hack.e2e.native-process-policy-reader";
 const UNSUPPORTED_VALUE = "private-process-policy-refusal-canary";
+/** HACK-3020: execution prints the compiler's diagnostics after this line. */
 const EXECUTION_INPUT_REFUSAL =
-  "Native execution inputs are invalid or changed; prepare a fresh generation. Values omitted.";
+  "The project file does not validate, so nothing was started or changed:\n";
 const RECORDS = [
   "graceful-signal",
   "graceful-complete",
@@ -310,7 +311,36 @@ export function nativeProcessPolicyProject(opts: {
   };
 }
 
-/** Compile diagnostics identify unsupported intent; execution deliberately returns a fixed redacted refusal. */
+/**
+ * The execution refusal prints the one compiler diagnostic (its pointer and
+ * code) after the fixed first line and carries it in `detail.diagnostics`
+ * (HACK-3020). Diagnostics carry no configuration values.
+ */
+function executionNamesDiagnostic(
+  error: unknown,
+  diagnostic: unknown
+): boolean {
+  if (!(isRecord(error) && isRecord(diagnostic))) {
+    return false;
+  }
+  const detail = isRecord(error.detail) ? error.detail.diagnostics : undefined;
+  const carried =
+    Array.isArray(detail) && detail.length === 1 ? detail[0] : null;
+  return (
+    typeof error.message === "string" &&
+    error.message.startsWith(EXECUTION_INPUT_REFUSAL) &&
+    error.message.includes(
+      `${String(diagnostic.document)} ${String(diagnostic.code)} ${JSON.stringify(diagnostic.pointer)}`
+    ) &&
+    !error.message.includes(UNSUPPORTED_VALUE) &&
+    isRecord(carried) &&
+    carried.code === diagnostic.code &&
+    carried.pointer === diagnostic.pointer &&
+    carried.document === diagnostic.document
+  );
+}
+
+/** Compile diagnostics identify unsupported intent; execution names the same diagnostic. */
 export function verifyUnsupportedNativeProcessPolicy(opts: {
   readonly field: "resources" | "logging" | "isolation" | "devices";
   readonly compilerReport: unknown;
@@ -341,8 +371,9 @@ export function verifyUnsupportedNativeProcessPolicy(opts: {
       execution.ok === false &&
       isRecord(execution.error) &&
       execution.error.code === "E_CONFIG_INVALID" &&
-      execution.error.message === EXECUTION_INPUT_REFUSAL,
-    message: "Native execution must return its fixed redacted input refusal",
+      executionNamesDiagnostic(execution.error, diagnostic),
+    message:
+      "Native execution must refuse with the compiler's diagnostic and no value",
   });
 }
 

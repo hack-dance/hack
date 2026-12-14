@@ -13,6 +13,7 @@ import {
   describeNativeDiskBytes,
   readNativeDiskUsage,
 } from "../backends/native-disk-usage.ts";
+import { poolProjectShareRoots } from "../backends/native-hot-reload-notice.ts";
 import { nativeBuildsEnabled } from "../backends/native-project-builds.ts";
 import { runNativeProjectCleanupCommand } from "../backends/native-project-cleanup-command.ts";
 import {
@@ -72,7 +73,10 @@ import {
   probeDaemonApi,
   resolveDaemonAutostartAccess,
 } from "../daemon/client.ts";
-import { resolveDaemonPaths } from "../daemon/paths.ts";
+import {
+  resolveActiveDaemonSocketPath,
+  resolveDaemonPaths,
+} from "../daemon/paths.ts";
 import { buildDaemonStatusReport, readDaemonStatus } from "../daemon/status.ts";
 import {
   resolveSystemdUnitPath,
@@ -205,6 +209,10 @@ import {
 } from "../lib/doctor-worktree.ts";
 import { parseDotEnv } from "../lib/env.ts";
 import {
+  formatStaleEnvSummary,
+  inspectComposeInstanceEnvFreshness,
+} from "../lib/env-freshness.ts";
+import {
   applyEnvMigration,
   previewEnvMigration,
 } from "../lib/env-migration.ts";
@@ -232,6 +240,7 @@ import {
   readHackEnvContract,
 } from "../lib/hack-env.ts";
 import { normalizeHomeDir, resolveUserHomeDir } from "../lib/home-dir.ts";
+import { readHostCaBundleHint } from "../lib/host-ca-bundle.ts";
 import {
   canPrompt,
   confirmSafe,
@@ -340,6 +349,7 @@ import {
   findOrphanRuntimeProjects,
   scopeRuntimeHygieneToProject,
 } from "../lib/project-runtime-hygiene.ts";
+import { readProjectRuntimeState } from "../lib/project-runtime-state.ts";
 import {
   findDeadProjectRegistrations,
   readProjectsRegistry,
@@ -388,6 +398,13 @@ import {
   runPollingWatcherFix,
 } from "./doctor-dev-performance-run.ts";
 import {
+  checkMcpHackConfigs,
+  type HackBinariesInspection,
+  type HackBinariesReport,
+  inspectHackBinaries,
+  type McpConfigReport,
+} from "./doctor-hack-binaries.ts";
+import {
   checkDaemonStatus,
   inspectInstallChecks,
   installDoctorMode,
@@ -414,6 +431,7 @@ import {
 type CheckStatus = "ok" | "warn" | "error";
 
 const NATIVE_TEMP_ALIASES_CHECK = "native temporary aliases";
+const HOST_CA_BUNDLE_CHECK = "host ca bundle";
 
 interface CheckResult {
   /** Display this check’s actionable message as its own row in the human summary. */
@@ -450,6 +468,10 @@ interface CheckResult {
   readonly nativeStartCapacity?: NativeStartCapacityReport;
   /** A count of build services and the image builder's closed state. */
   readonly nativeBuilder?: NativeBuilderReport;
+  /** HACK-3246 PATH hack binaries and hack-home bin/hack inventory. */
+  readonly hackBinaries?: HackBinariesReport;
+  /** HACK-3246 known MCP config hack command checks. */
+  readonly mcpConfig?: McpConfigReport;
 }
 
 const HACK_LOCAL_ROUTE_CHECK = "native hack.local route";
@@ -643,11 +665,13 @@ const PROXY_NETWORK_CHECK = "proxy network";
 
 /** Doctor check for a missing or outdated committed `.hack/.gitignore`. */
 const HACK_GITIGNORE_CHECK = "hack gitignore";
+const ENV_FRESHNESS_CHECK = "env freshness";
 
 const DOCTOR_SUMMARY_GROUPS = [
   {
     title: "Dependencies",
     checks: new Set([
+      "hack binaries",
       "bun",
       "docker",
       "docker compose",
@@ -673,6 +697,7 @@ const DOCTOR_SUMMARY_GROUPS = [
       "global files",
       "daemon",
       DAEMON_SERVICE_CHECK,
+      "mcp config",
       "gateway config",
       "gateway tokens",
       "grafana",
@@ -680,6 +705,7 @@ const DOCTOR_SUMMARY_GROUPS = [
       PROXY_NETWORK_CHECK,
       "caddy local ca",
       "host tls trust",
+      HOST_CA_BUNDLE_CHECK,
       SUPERSEDED_ROOTS_CHECK,
       "native runtime setup",
       "native https owner",
@@ -731,6 +757,7 @@ const DOCTOR_SUMMARY_GROUPS = [
       "generated files",
       HACK_GITIGNORE_CHECK,
       ENV_OVERRIDE_COVERAGE_CHECK,
+      ENV_FRESHNESS_CHECK,
     ]),
   },
   {
@@ -1023,6 +1050,13 @@ async function runDoctorAudit(
   );
 
   // Tools
+  await appendHackBinariesAndMcpChecks({
+    progress: s,
+    machine: args.options.machine === true,
+    startDir: resolveDoctorStartDir(args.options.path),
+    knownProjectRoot: adopted?.projectRoot ?? null,
+    results,
+  });
   results.push(
     await runCheck(s, "bun", () =>
       checkTool({
@@ -1296,6 +1330,10 @@ async function runDoctorAudit(
       timeoutMs: 30_000,
     })
   );
+  const hostCaBundleHint = await checkHostCaBundleHint();
+  if (hostCaBundleHint !== null) {
+    results.push({ ...hostCaBundleHint, durationMs: 0 });
+  }
   if (isMac()) {
     results.push(
       await runCheck(s, "host tls trust", () => checkMacHostTlsTrust(), {
@@ -1417,6 +1455,7 @@ async function collectDoctorProjectChecks(opts: {
     ...(await runProjectChecks({
       progress: s,
       startDir,
+      commandPath: args.options.path ?? null,
       adopted,
       projectFound: projectCtx.status === "ok",
       dockerOk: opts.results.some(
@@ -1818,11 +1857,18 @@ async function handleNativeDoctor(opts: {
     );
   }
   // The pool belongs to the native home: a machine check, in project runs too.
+  let poolStatus: unknown = null;
   results.push(
     await runCheck(
       progress,
       NATIVE_POOL_IDLE_CHECK,
-      () => checkNativePoolIdle({ runtime: opts.runtime }),
+      () =>
+        checkNativePoolIdle({
+          runtime: opts.runtime,
+          onStatus: (status) => {
+            poolStatus = status;
+          },
+        }),
       { timeoutMs: 15_000 }
     )
   );
@@ -1908,6 +1954,10 @@ async function handleNativeDoctor(opts: {
           checkNativeSourceSize({
             runtime: opts.runtime,
             projectRoot: nativeProject.projectRoot,
+            shareRoots: poolProjectShareRoots(
+              poolStatus,
+              nativeProject.projectRoot
+            ),
           }),
         { timeoutMs: 25_000 }
       )
@@ -1933,8 +1983,17 @@ async function handleNativeDoctor(opts: {
       ...opts,
       progress,
       legacyProject: nativeProject !== null,
+      poolStatus,
     }))
   );
+  await appendHackBinariesAndMcpChecks({
+    progress,
+    machine: opts.machine,
+    startDir: opts.startDir,
+    knownProjectRoot: nativeProject?.projectRoot ?? null,
+    nativeFormatFallback: true,
+    results,
+  });
   await appendNativeMachineChecks({ ...opts, progress, results });
   results.push(
     ...(await checkTempAliasesOnMac({
@@ -2000,6 +2059,71 @@ async function checkStaleProjectEntries(): Promise<CheckResult> {
     status: "warn",
     message: `${missing.length} stale project ${missing.length === 1 ? "entry" : "entries"}. Preview with \`hack projects prune --dry-run\`, then run \`hack projects prune\`.`,
   };
+}
+
+async function resolveMcpCheckProjectRoot(opts: {
+  readonly machine: boolean;
+  readonly startDir: string;
+  readonly knownProjectRoot: string | null;
+  readonly nativeFormatFallback?: boolean;
+}): Promise<string | null> {
+  if (opts.machine) {
+    return null;
+  }
+  if (opts.knownProjectRoot) {
+    return opts.knownProjectRoot;
+  }
+  if (opts.nativeFormatFallback) {
+    return (
+      (await findDoctorNativeFormatProject({ startDir: opts.startDir }))
+        ?.projectRoot ?? null
+    );
+  }
+  return (await findProjectContext(opts.startDir))?.projectRoot ?? null;
+}
+
+async function appendHackBinariesAndMcpChecks(opts: {
+  readonly progress: DoctorProgress;
+  readonly machine: boolean;
+  readonly startDir: string;
+  readonly knownProjectRoot: string | null;
+  readonly nativeFormatFallback?: boolean;
+  readonly results: TimedCheckResult[];
+}): Promise<void> {
+  const projectRoot = await resolveMcpCheckProjectRoot(opts);
+  let binariesInspection: HackBinariesInspection | null = null;
+  opts.results.push(
+    await runCheck(
+      opts.progress,
+      "hack binaries",
+      async () => {
+        binariesInspection = await inspectHackBinaries();
+        return binariesInspection.check;
+      },
+      { timeoutMs: 15_000 }
+    )
+  );
+  opts.results.push(
+    await runCheck(
+      opts.progress,
+      "mcp config",
+      async () => {
+        if (!binariesInspection) {
+          return {
+            name: "mcp config",
+            status: "warn",
+            message:
+              "Skipped because the hack binaries check did not complete.",
+          };
+        }
+        return await checkMcpHackConfigs({
+          binaries: binariesInspection,
+          projectRoot,
+        });
+      },
+      { timeoutMs: 10_000 }
+    )
+  );
 }
 
 async function appendNativeMachineChecks(opts: {
@@ -2111,6 +2235,7 @@ async function checkNativeTempAliases(opts: {
 
 async function checkNativePoolIdle(opts: {
   readonly runtime: NativeRuntimeSelection;
+  readonly onStatus?: (status: unknown) => void;
 }): Promise<CheckResult> {
   let status: unknown = null;
   try {
@@ -2124,6 +2249,7 @@ async function checkNativePoolIdle(opts: {
   } catch {
     status = null;
   }
+  opts.onStatus?.(status);
   return {
     ...nativePoolIdleCheck({ status, runtime: opts.runtime }),
     scope: "machine",
@@ -2355,6 +2481,10 @@ export type DoctorJsonCheck = DoctorMetadata & {
   readonly nativeStartCapacity?: NativeStartCapacityReport;
   /** Present only on the native image builder check: a count and a closed state. */
   readonly nativeBuilder?: NativeBuilderReport;
+  /** Present only on the hack binaries check: PATH inventory and hack-home bin mismatch. */
+  readonly hackBinaries?: HackBinariesReport;
+  /** Present only on the MCP config check: inspected configs and bare/older entries. */
+  readonly mcpConfig?: McpConfigReport;
 };
 
 export type DoctorJsonData = EngineSelection & {
@@ -2388,6 +2518,8 @@ const DOCTOR_REPORT_FIELDS = [
   "nativePool",
   "nativeStartCapacity",
   "nativeBuilder",
+  "hackBinaries",
+  "mcpConfig",
 ] as const satisfies readonly (keyof CheckResult)[];
 
 type DoctorReportFields = Pick<
@@ -2932,6 +3064,26 @@ export async function checkCoreDnsForwarding(): Promise<CheckResult> {
 }
 
 const LOCAL_CA_TRUST_CHECK = "local ca trust";
+
+/**
+ * A hint, never a finding: the host names a CA bundle of its own while
+ * `containers.host_ca_bundle` is off, so containers behind a TLS re-signing
+ * proxy cannot verify HTTPS. No row when the hint does not apply, and none
+ * when the setting cannot be read (`hack up` reports that itself).
+ */
+export async function checkHostCaBundleHint(
+  read: () => Promise<string | null> = readHostCaBundleHint
+): Promise<CheckResult | null> {
+  const hint = await read().catch(() => null);
+  return hint === null
+    ? null
+    : {
+        name: HOST_CA_BUNDLE_CHECK,
+        status: "ok",
+        message: hint,
+        standaloneSummary: true,
+      };
+}
 
 /**
  * Whether the system trust store (and, on Linux, NSS) trusts the exported
@@ -3507,7 +3659,7 @@ async function describeLifecycleExecutable(
       failure: {
         name: "lifecycle supervisor",
         status: "warn",
-        message: `${resolveLifecycleSupervisorBinary()}: missing or incompatible executable`,
+        message: `${resolveLifecycleSupervisorBinary()}: missing or incompatible executable (run 'hack update --repair' for standalone installs)`,
       },
     };
   }
@@ -4365,11 +4517,12 @@ async function findComposeEnvAtRestProject(opts: {
 async function runProjectChecks(opts: {
   readonly progress: DoctorProgress;
   readonly startDir: string;
+  readonly commandPath?: string | null;
   readonly adopted: DoctorAdoptedProject | null;
   readonly projectFound: boolean;
   readonly dockerOk: boolean;
 }): Promise<TimedCheckResult[]> {
-  const { progress: s, startDir, adopted, dockerOk } = opts;
+  const { progress: s, startDir, commandPath, adopted, dockerOk } = opts;
   if (adopted) {
     return await runAdoptedProjectChecks({ progress: s, adopted, startDir });
   }
@@ -4510,6 +4663,19 @@ async function runProjectChecks(opts: {
   results.push(
     await runCheck(
       s,
+      ENV_FRESHNESS_CHECK,
+      () =>
+        checkProjectEnvFreshness({
+          startDir,
+          dockerOk,
+          commandPath: commandPath ?? null,
+        }),
+      { timeoutMs: 10_000 }
+    )
+  );
+  results.push(
+    await runCheck(
+      s,
       SECRETS_HYGIENE_CHECK,
       () => checkSecretsHygiene({ startDir }),
       { timeoutMs: 10_000 }
@@ -4599,6 +4765,7 @@ async function nativeFormatProjectChecks(opts: {
   readonly startDir: string;
   readonly machine: boolean;
   readonly legacyProject: boolean;
+  readonly poolStatus?: unknown;
 }): Promise<TimedCheckResult[]> {
   if (opts.machine || opts.legacyProject) {
     return [];
@@ -4626,6 +4793,10 @@ async function nativeFormatProjectChecks(opts: {
         checkNativeSourceSize({
           runtime: opts.runtime,
           projectRoot: project.projectRoot,
+          shareRoots: poolProjectShareRoots(
+            opts.poolStatus,
+            project.projectRoot
+          ),
         }),
       { timeoutMs: 25_000 }
     ),
@@ -4798,6 +4969,145 @@ async function checkWorktreeInstanceCollisions({
     name,
     status: "ok",
     message: "No cross-checkout instances running",
+  };
+}
+
+async function checkProjectEnvFreshness(opts: {
+  readonly startDir: string;
+  readonly dockerOk: boolean;
+  readonly commandPath: string | null;
+}): Promise<CheckResult> {
+  const name = ENV_FRESHNESS_CHECK;
+  const ctx = await findProjectContext(opts.startDir);
+  if (!ctx) {
+    return {
+      name,
+      status: "warn",
+      message: `Skipped (no ${HACK_PROJECT_DIR_PRIMARY}/ found)`,
+    };
+  }
+  if (!opts.dockerOk) {
+    return {
+      name,
+      status: "ok",
+      message: "Skipped (Docker unavailable)",
+    };
+  }
+
+  const entries = await readProjectRuntimeState({ projectDir: ctx.projectDir });
+  if (entries.length === 0) {
+    return {
+      name,
+      status: "ok",
+      message: "No running project instances",
+    };
+  }
+
+  const runtime = await readRuntimeProjects({ includeGlobal: false });
+  if (!runtime.ok) {
+    return {
+      name,
+      status: "warn",
+      message: `Skipped (${runtime.error})`,
+    };
+  }
+
+  const baseProjectName = await resolveDoctorBaseProjectName(ctx);
+  const config = await readProjectConfig(ctx);
+  const runtimeByProject = new Map(
+    runtime.runtime.map((project) => [project.project, project])
+  );
+
+  let runningInstances = 0;
+  const staleInstances: Array<{
+    readonly label: string;
+    readonly summary: string;
+    readonly applyCommand: string;
+  }> = [];
+
+  for (const entry of entries) {
+    const runtimeProject = runtimeByProject.get(entry.composeProject);
+    if (!runtimeProject) {
+      continue;
+    }
+    const runningServices = Array.from(runtimeProject.services.values())
+      .filter((service) =>
+        service.containers.some(
+          (container) => container.state.trim().toLowerCase() === "running"
+        )
+      )
+      .map((service) => service.service);
+    if (runningServices.length === 0) {
+      continue;
+    }
+    runningInstances += 1;
+
+    let branch: string | null = null;
+    if (entry.launchBranch !== undefined) {
+      branch = entry.launchBranch;
+    } else if (
+      entry.composeProject !== baseProjectName &&
+      entry.composeProject.startsWith(`${baseProjectName}--`)
+    ) {
+      branch = entry.composeProject.slice(baseProjectName.length + 2) || null;
+    }
+
+    const freshness = await inspectComposeInstanceEnvFreshness({
+      projectRoot: ctx.projectRoot,
+      projectDir: ctx.projectDir,
+      composeFile: ctx.composeFile,
+      composeProject: entry.composeProject,
+      branch,
+      projectName: config.name ?? baseProjectName,
+      commandPath: opts.commandPath,
+      runningServices,
+    }).catch(() => null);
+
+    if (freshness?.stale && freshness.applyCommand) {
+      staleInstances.push({
+        label: branch ? `branch ${branch}` : "base",
+        summary: formatStaleEnvSummary(freshness),
+        applyCommand: freshness.applyCommand,
+      });
+    }
+  }
+
+  if (runningInstances === 0) {
+    return {
+      name,
+      status: "ok",
+      message: "No running project instances",
+    };
+  }
+  if (staleInstances.length === 0) {
+    return {
+      name,
+      status: "ok",
+      message:
+        runningInstances === 1
+          ? "Running instance env is up to date"
+          : `All ${runningInstances} running instances' env are up to date`,
+    };
+  }
+  if (staleInstances.length === 1) {
+    const [only] = staleInstances;
+    if (only) {
+      const prefix = only.label === "base" ? "" : `Instance ${only.label}: `;
+      return {
+        name,
+        status: "warn",
+        message: `${prefix}${only.summary}. Run: ${only.applyCommand}`,
+      };
+    }
+  }
+  return {
+    name,
+    status: "warn",
+    message: staleInstances
+      .map(
+        (item) => `${item.label}: ${item.summary} (run: ${item.applyCommand})`
+      )
+      .join("; "),
   };
 }
 
@@ -6121,7 +6431,7 @@ async function resolveDaemonReportForDoctorFix(): Promise<
   const daemonStatus = await readDaemonStatus({ paths: daemonPaths });
   const probe = daemonStatus.socketExists
     ? await probeDaemonApi({
-        socketPath: daemonPaths.socketPath,
+        socketPath: resolveActiveDaemonSocketPath({ paths: daemonPaths }),
         timeoutMs: 500,
       })
     : { reachable: false, compatible: false, version: null };

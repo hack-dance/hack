@@ -12,7 +12,7 @@ description: >
 
 ## Project file formats
 
-- A project is in one of two formats. Compose format: `.hack/docker-compose.yml` declares the services and `.hack/hack.config.json` holds settings only. Native format: one `.hack/hack.config.json` declares services, routes and settings.
+- A project is in one of two formats. Native format (default for `hack init`): one `.hack/hack.config.json` declares services, routes and settings. Compose format (`hack init --compose`, legacy): `.hack/docker-compose.yml` declares the services and `.hack/hack.config.json` holds settings only.
 - Tell them apart by the top-level `schema_version` key in `.hack/hack.config.json`: present means native format; absent means the legacy settings file, which keeps working. `.hack/hack.project.json` is the earlier name of the native-format file and is still read.
 - The format is not the engine. Either engine (`runtime.engine`: `compose` or `native`) can be selected for either format, but not every project starts on both; `hack config validate` checks either format, and `hack doctor --native-preflight` says what stops a Compose-format project from starting on the native engine.
 - A native-format file stands alone. Hack refuses project commands with `E_NATIVE_PROJECT_CONFLICT` when it sits beside an authored `docker-compose.yml`, a second native file, or a legacy config.

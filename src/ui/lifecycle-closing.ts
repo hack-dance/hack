@@ -40,3 +40,18 @@ export function writeLifecycleStopped(
       : `stopped · ${opts?.retained ? "data retained · " : ""}${duration}`,
   });
 }
+
+/**
+ * The line after the stopped line of `hack down --remove-data`: how many data
+ * volumes it removed, or that the project had none.
+ */
+export function writeLifecycleDataRemoved(count: number): void {
+  createTextOutput().stepRows([])({
+    status: "ok",
+    name: "data",
+    result:
+      count === 0
+        ? "no data volumes"
+        : `removed · ${count} ${count === 1 ? "volume" : "volumes"}`,
+  });
+}

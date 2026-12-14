@@ -26,6 +26,7 @@ import {
 import { parseNativeAuthoredReceipt } from "../src/backends/native-authored-graph-protocol.ts";
 import {
   withNativeAuthoredProjectAdmission as admit,
+  nativeAuthoredHomeAbsentNothingRetained as homeAbsent,
   loadNativeAuthoredProjectRun as load,
   nativeAuthoredLeaseRecordsPending,
   nativeAuthoredProjectNothingToRecover as nothingToRecover,
@@ -220,6 +221,92 @@ test.each([
   }).catch((error: unknown) => error);
   expect(failure).toBeInstanceOf(NativeAuthoredArtifactError);
   expect(failure).not.toBeInstanceOf(NativeAuthoredStopUnavailableError);
+});
+
+// HACK-3034: a native home that does not exist yet (no `hack native setup`)
+// holds nothing, so a project with no native run state has nothing for `hack
+// down` to stop. The check only reads: it creates neither the home nor the
+// project's run folder.
+test.each([
+  { name: "no .internal folder", entries: null },
+  { name: "an .internal folder without the run folder", entries: [] },
+  {
+    name: "a run folder with only its ignore file and failed-launch stderr",
+    entries: [
+      ".gitignore",
+      "failed-start-0190a1b2-c3d4-7e5f-8a6b-0c1d2e3f4a5b",
+    ],
+  },
+])("a missing native home with $name retains nothing", async ({ entries }) => {
+  const scope = await fixture();
+  await rm(scope.nativeHome, { recursive: true });
+  if (entries) {
+    await mkdir(join(scope.projectDir, ".internal"), { mode: 0o700 });
+  }
+  if (entries?.length) {
+    const runs = join(scope.projectDir, ".internal", "native-authored-runs");
+    await mkdir(runs, { mode: 0o700 });
+    await writeFile(join(runs, ".gitignore"), "*\n", { mode: 0o600 });
+    await mkdir(join(runs, entries[1] ?? ""), { mode: 0o700 });
+  }
+  const before = await readdir(scope.projectDir, { recursive: true });
+  expect(await homeAbsent(scope)).toBe(true);
+  expect(await readdir(scope.projectDir, { recursive: true })).toEqual(before);
+  await expect(stat(scope.nativeHome)).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+});
+
+// HACK-3034: only a missing home with no run state qualifies. An existing home
+// keeps the HACK-2997 path, and any other run-folder entry, or a file or link
+// in place of the run folder, is left to the stop and recovery owners.
+test.each([
+  { name: "an existing home", home: true, make: null },
+  {
+    name: "a recorded HTTPS lease",
+    home: false,
+    make: (runs: string) =>
+      writeFile(
+        join(runs, `${"a".repeat(64)}.${"b".repeat(32)}.https-lease.json`),
+        "{}",
+        { mode: 0o600 }
+      ),
+  },
+  {
+    name: "a saved run file",
+    home: false,
+    make: (runs: string) =>
+      writeFile(join(runs, `${"c".repeat(64)}.json`), "{}", { mode: 0o600 }),
+  },
+  {
+    name: "a file in place of the run folder",
+    home: false,
+    make: async (runs: string) => {
+      await rm(runs, { recursive: true });
+      await writeFile(runs, "", { mode: 0o600 });
+    },
+  },
+  {
+    name: "a link in place of the run folder",
+    home: false,
+    make: async (runs: string) => {
+      await rm(runs, { recursive: true });
+      await mkdir(`${runs}-target`, { mode: 0o700 });
+      await symlink(`${runs}-target`, runs);
+    },
+  },
+])("a scope with $name is not reported as retaining nothing", async ({
+  home,
+  make,
+}) => {
+  const scope = await fixture();
+  if (!home) {
+    await rm(scope.nativeHome, { recursive: true });
+  }
+  const runs = join(scope.projectDir, ".internal", "native-authored-runs");
+  await mkdir(runs, { recursive: true, mode: 0o700 });
+  await make?.(runs);
+  expect(await homeAbsent(scope)).toBe(false);
 });
 
 // HACK-2715 (Codex P2): the live stop raises the owner-exited hint inside the

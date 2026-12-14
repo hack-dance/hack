@@ -1719,3 +1719,20 @@ fn unix_frontend_receipt_survives_crash_and_refuses_foreign_receipt() {
     assert!(!normal_receipt.exists());
     assert!(!normal.socket.exists());
 }
+
+#[test]
+fn guest_relay_detaches_from_launcher_process_group() {
+    let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = Relay::start(backend.local_addr().unwrap().port(), 10000);
+    let relay_pid = relay.child.id() as libc::pid_t;
+    let relay_pgid = unsafe { libc::getpgid(relay_pid) };
+    let caller_pgid = unsafe { libc::getpgrp() };
+    assert_eq!(
+        relay_pgid, relay_pid,
+        "guest-mode stream-relay must detach into its own session/process group before binding"
+    );
+    assert_ne!(
+        relay_pgid, caller_pgid,
+        "guest-mode stream-relay must not remain in its launcher's process group"
+    );
+}

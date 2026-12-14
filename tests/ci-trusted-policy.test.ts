@@ -199,7 +199,10 @@ test("trusted base policy executes against merge-tree data, not merge-tree code"
     runtime_core: "false",
     test_shards: "[5,6,7,8]",
     defer_macos: "true",
+    guest_macos: "false",
+    authored_macos: "false",
     docker_suite: "false",
+    no_docker: "false",
     build_smoke: "false",
     resource_e2e: "false",
   });
@@ -243,12 +246,12 @@ for (const path of [
   });
 }
 test("bootstrap and unavailable diffs retain full Linux tiers without executing a PR selector", async () => {
-  for (const options of [
-    { bootstrap: true },
-    { legacy: true },
-    { noMerge: true },
-    { emptyDiff: true },
-  ]) {
+  for (const [options, noDocker] of [
+    [{ bootstrap: true }, false],
+    [{ legacy: true }, false],
+    [{ noMerge: true }, true],
+    [{ emptyDiff: true }, true],
+  ] as const) {
     expect(await scope(options)).toEqual(
       Object.fromEntries(
         Object.entries({
@@ -256,7 +259,9 @@ test("bootstrap and unavailable diffs retain full Linux tiers without executing 
           compiler_hosts: linuxCompilerHosts,
           test_shards: "[5,6,7,8]",
           defer_macos: true,
+          guest_macos: false,
           ci_evidence: "scoped",
+          no_docker: noDocker,
         }).map(([key, value]) => [key, String(value)])
       )
     );
@@ -272,6 +277,7 @@ test.each([
       Object.entries({
         ...fullPushPlan({ releaseHosts: options.baseRef === "main" }),
         ci_evidence: "scoped",
+        no_docker: true,
       }).map(([key, value]) => [key, String(value)])
     )
   );
@@ -285,7 +291,7 @@ test.each([
 ])("resource inventory change selects the required Docker job for %s", async (path) => {
   expect(await scope({ path })).toMatchObject({
     resource_e2e: "true",
-    docker_suite: "false",
+    docker_suite: path.startsWith("tests/e2e/") ? "true" : "false",
   });
 });
 
@@ -314,7 +320,15 @@ test("protected PR deferral passes the required fan-in only with successful sele
     throw new Error("missing test fan-in");
   }
   expect(outputs.defer_macos).toBe("true");
-  for (const result of ["success", "failure", "cancelled", "skipped"]) {
+  for (const [shards, docker, expected] of [
+    ["success", "success", 0],
+    ["failure", "success", 1],
+    ["cancelled", "success", 1],
+    ["skipped", "success", 1],
+    ["success", "failure", 1],
+    ["success", "cancelled", 1],
+    ["success", "skipped", 1],
+  ] as const) {
     const checked = Bun.spawnSync(["bash", "-eu", "-c", gate], {
       env: {
         PR_DRAFT: outputs.draft,
@@ -322,7 +336,7 @@ test("protected PR deferral passes the required fan-in only with successful sele
         SCOPE: outputs.scope,
         SUITE: outputs.suite,
         TEST_FOCUS: outputs.test_focus,
-        SHARD_RESULT: result,
+        SHARD_RESULT: shards,
         FOCUS_RESULT: "success",
         GUEST_ENABLED: outputs.runtime_core,
         GUEST_RESULT: "success",
@@ -332,13 +346,67 @@ test("protected PR deferral passes the required fan-in only with successful sele
         LIFETIME_RESULT: "success",
         RESOURCE_ENABLED: outputs.resource_e2e,
         RESOURCE_RESULT: "success",
+        PR_DOCKER_ENABLED: outputs.docker_suite,
+        DOCKER_RESULT: docker,
       },
       stdout: "pipe",
       stderr: "pipe",
       timeout: 5000,
     });
-    expect(checked.exitCode).toBe(result === "success" ? 0 : 1);
+    expect(checked.exitCode, `shards=${shards}, Docker E2E=${docker}`).toBe(
+      expected
+    );
   }
+});
+
+test.each([
+  "src/lib/project-env-envelope.ts",
+  "src/lib/project-env-key-override.ts",
+  "src/lib/env-hydrate-input.ts",
+  "src/lib/env-value-stdin.ts",
+  "src/lib/hack-env-status.ts",
+  "src/lib/legacy-env-cleanup-receipt.ts",
+  "src/lib/secret-sources.ts",
+  "src/lib/secrets-hygiene.ts",
+  "src/lib/upgrade-key-permissions.ts",
+  "src/commands/project.ts",
+  "src/init/discovery.ts",
+  "tests/e2e/harness.ts",
+  "tests/e2e/scenarios/env-secrets.ts",
+])("selects Docker E2E only on ready PRs touching %s", async (path) => {
+  expect(await scope({ path, tierPlan: true })).toMatchObject({
+    docker_suite: "true",
+    docker_tier: "false",
+    no_docker: "false",
+    defer_macos: "true",
+    build_smoke: "false",
+  });
+  expect(await scope({ path, draft: true, tierPlan: true })).toMatchObject({
+    docker_suite: "false",
+    no_docker: "false",
+  });
+});
+
+test("scopes the no-Docker Linux pass to ready global install PRs", async () => {
+  expect(await scope({ path: "src/commands/global.ts" })).toMatchObject({
+    docker_suite: "false",
+    no_docker: "true",
+    defer_macos: "true",
+  });
+  expect(
+    await scope({ path: "src/commands/global.ts", draft: true })
+  ).toMatchObject({
+    docker_suite: "false",
+    no_docker: "false",
+  });
+  expect(await scope({ path: "docs/guide.md" })).toMatchObject({
+    docker_suite: "false",
+    no_docker: "false",
+  });
+  expect(await scope({ path: "docs/guide.md", full: true })).toMatchObject({
+    docker_suite: "true",
+    no_docker: "false",
+  });
 });
 test("independent full guard preserves the non-mergeable draft tier", async () => {
   expect(await scope({ path: "bun.lock", draft: true })).toMatchObject({
@@ -353,9 +421,11 @@ test("independent full guard preserves the non-mergeable draft tier", async () =
 test("ready PRs into main retain every tier and Intel without release evidence", async () => {
   expect(await scope({ baseRef: "main" })).toEqual(
     Object.fromEntries(
-      Object.entries({ ...fullPushPlan(), ci_evidence: "scoped" }).map(
-        ([key, value]) => [key, String(value)]
-      )
+      Object.entries({
+        ...fullPushPlan(),
+        ci_evidence: "scoped",
+        no_docker: false,
+      }).map(([key, value]) => [key, String(value)])
     )
   );
   expect(await scope({ baseRef: "main", draft: true })).toMatchObject({
@@ -411,6 +481,133 @@ for (const path of [
     expect(mac.defer_macos).toBe("false");
   });
 }
+const authoredPaths = [
+  "src/backends/native-authored-project-start.ts",
+  "src/lib/native-authored-open.ts",
+  "tests/fixtures/native-authored-exec-output-worker.ts",
+  "tests/native-authored-project-start-recovery.test.ts",
+];
+test.each(
+  authoredPaths
+)("native-authored path %s retains one Mac shard with older base policy", async (path) => {
+  expect(await scope({ path, tamper: true })).toMatchObject({
+    authored_macos: "true",
+    test_shards: "[1,5,6,7,8]",
+    defer_macos: "true",
+    guest_macos: "false",
+    docker_suite: "false",
+    runtime_core: "false",
+  });
+});
+test.each(
+  authoredPaths
+)("draft native-authored path %s stays Linux-only", async (path) => {
+  expect(await scope({ path, draft: true })).toMatchObject({
+    authored_macos: "false",
+    test_shards: "[5,6,7,8]",
+  });
+});
+test.each(
+  authoredPaths
+)("ci:mac includes the native-authored family for %s", async (path) => {
+  expect(await scope({ path, tierPlan: true, mac: true })).toMatchObject({
+    authored_macos: "true",
+    test_shards: "[1,2,3,4,5,6,7,8]",
+    defer_macos: "false",
+  });
+});
+
+test.each([
+  { full: true },
+  { baseRef: "main" },
+])("full Mac coverage keeps the whole pool for an authored change with %j", async (options) => {
+  expect(
+    await scope({
+      path: "src/lib/native-authored-open.ts",
+      also: "tests/e2e/scenarios/init-native.ts",
+      ...options,
+    })
+  ).toMatchObject({
+    authored_macos: "false",
+    test_shards: "[1,2,3,4,5,6,7,8]",
+    defer_macos: "false",
+    docker_tier: "true",
+    docker_suite: "true",
+  });
+});
+
+test("native-authored helpers and protected changes retain the Mac tests", async () => {
+  for (const input of [
+    { path: "tests/helpers/native-authored-start-fixture.ts" },
+    {
+      path: "src/backends/native-authored-project-start.ts",
+      also: "package.json",
+    },
+  ]) {
+    expect(await scope(input)).toMatchObject({
+      selection_mode: "full",
+      test_files: "",
+      authored_macos: "true",
+      test_shards: "[1,5,6,7,8]",
+      defer_macos: "true",
+    });
+  }
+});
+
+test("a scoped next push retains the Mac family with an older base selector", async () => {
+  expect(
+    await scope({
+      event: "push",
+      ref: "refs/heads/next",
+      path: "src/lib/native-authored-open.ts",
+      noMerge: true,
+    })
+  ).toMatchObject({
+    policy: "base",
+    authored_macos: "true",
+    test_shards: "[1,2,3,4,5,6,7,8]",
+    defer_macos: "false",
+  });
+});
+
+// HACK-3131: guest crate changes keep the macOS guest-protocol leg without a
+// ci:mac label, while the rest of the PR still defers macOS.
+for (const path of [
+  "packages/hack-vmm/src/lib.rs",
+  "packages/hack-image-store/src/index.rs",
+  "packages/hack-vm-protocol/src/lib.rs",
+  "packages/hack-vmm/Cargo.toml",
+]) {
+  test(`guest crate ${path} keeps macOS guest-protocol without a label`, async () => {
+    expect(await scope({ path })).toMatchObject({
+      runtime_core: "true",
+      test_shards: "[5,6,7,8]",
+      defer_macos: "true",
+      guest_macos: "true",
+    });
+    expect(await scope({ path, tierPlan: true, mac: true })).toMatchObject({
+      defer_macos: "false",
+      guest_macos: "true",
+    });
+    expect(await scope({ path, draft: true })).toMatchObject({
+      runtime_core: "false",
+      defer_macos: "true",
+      guest_macos: "false",
+    });
+  });
+}
+test.each([
+  "packages/hack-vmm/README.md",
+  "packages/hack-vm-protocol/docs/notes.md",
+  "packages/hack-vm-agent/src/main.rs",
+  "packages/runtime-core/src/provider/setup.rs",
+  "src/value.ts",
+])("non-guest-crate change %s keeps macOS guest-protocol deferred", async (path) => {
+  expect(await scope({ path })).toMatchObject({
+    defer_macos: "true",
+    guest_macos: "false",
+  });
+});
 // Each case owns one repository. Exercise the host-tier variants once rather
 // than rebuilding all six repositories for each variant (18 fixtures in one test).
 test.each([
@@ -427,7 +624,7 @@ test.each([
     runtime_core: "false",
     test_shards: "[5,6,7,8]",
     defer_macos: "true",
-    docker_suite: "false",
+    docker_suite: path === "src/commands/project.ts" ? "true" : "false",
   });
 });
 test("the inline boundary retains the HOME-write acceptance leg with ci:mac", async () => {
@@ -466,6 +663,7 @@ test("merge queue trees receive full Linux qualification without a predecessor",
     scope: "full",
     selection_mode: "full",
     ci_evidence: "scoped",
+    authored_macos: "false",
     compiler_hosts: linuxCompilerHosts,
     compiler_rust: "true",
     suite: "true",
@@ -501,6 +699,8 @@ test("next push runs trusted before policy only after a successful predecessor",
     data: "topic",
     ci_evidence: "scoped",
     defer_macos: "false",
+    guest_macos: "true",
+    authored_macos: "false",
     build_smoke: "true",
     resource_e2e: "false",
   });

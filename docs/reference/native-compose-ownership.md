@@ -152,8 +152,9 @@ TLS or header-bearing contexts, and `DOCKER_HOST` together with
 `DOCKER_CONTEXT`, keep the CLI. The binding adds the context store entry's path
 identities and content digest and the absent TLS path, so any change to the
 config, that entry, the socket path or the CLI executable is admitted through
-the CLI again. The ingress and VM-file observers, which are trusted without a
-CLI comparison, still accept only an explicit Unix `DOCKER_HOST`.
+the CLI again. The fixed ingress and VM-file observers, which are trusted without
+a CLI comparison, still accept only an explicit Unix `DOCKER_HOST`. Under a Docker
+context the ingress observation's two ID reads use this command-scoped admission.
 
 Real Unix-server controls live in `tests/native-compose-engine-identity.test.ts`
 and `tests/docker-context.test.ts` (with `HACK_TEST_DOCKER_CLI=1`, it also runs
@@ -162,3 +163,89 @@ existing CLI-transport and proxy ownership controls remain in
 `tests/native-compose-ingress.test.ts`. These tests establish the bounded transport
 and refusal behavior. Actual Docker compatibility and performance require separate
 current-artifact fixture and matched measurements.
+
+## Engine socket transport for routing and ownership reads
+
+A native-format command on the Compose backend reads the engine many times: the
+ingress network and proxy, routed containers, the route inventory, and the lists
+and inspects of the resources it owns. Every such read was one `docker` process.
+`createNativeComposeProbe` now sends a recognised read as Engine API requests on
+the engine's Unix socket and returns the rows the Docker CLI would have printed.
+What is checked, in which order, and within which deadline and output budget are
+unchanged.
+
+**Recognised reads.** A read is planned only when its whole argument list is one
+of the shapes in `src/lib/native-compose-engine-reads.ts`:
+
+| Docker CLI read | Engine API request |
+| --- | --- |
+| `container ls [--all] --no-trunc [--filter label=<key>=<value>]... --format <ID or ownership row>` | `GET /containers/json` with the same `all` and label filters |
+| `network ls --no-trunc --format <ownership row>` | `GET /networks` |
+| `volume ls --format <ownership row>` | `GET /volumes` |
+| `container inspect --format <one of this module's formats> <full ID>...` | one `GET /containers/<id>/json` per reference |
+| `network inspect --format <ingress or ownership format> <name or ID>...` | one `GET /networks/<reference>` per reference |
+| `volume inspect --format <ownership format> <name>...` | one `GET /volumes/<name>` per reference |
+
+Any other flag, filter, template or reference keeps the Docker CLI. So do
+`docker compose`, `docker exec` (the proxy's admin API reads), `docker info` on
+an unadmitted binding and the storage carrier's own reads.
+
+**Rows.** Each `--format` template lives in that module beside the function that
+renders its row from the API response, so one cannot change without the other.
+The renderers follow the CLI's template rules: an inspect template that reads the
+raw response gives `null` for an absent label, takes the `else` branch of a
+`with` on an absent or empty value, and fails on a missing field or on a `null`
+map; list rows give an empty string for an absent label. A response the template
+would fail on is refused, not repaired. Volume and network list rows come in the
+engine's order, where the CLI sorts them by name; their one caller keys rows by
+ID. With `HACK_TEST_DOCKER_CLI=1`,
+`tests/native-compose-engine-reads-cli.test.ts` runs the installed Docker CLI and
+the planned requests against one fake Unix engine and requires equal request
+paths and equal rows for every read, and a refusal for every read the CLI fails.
+
+**API version.** The CLI negotiates an API version with the engine, and some
+fields differ between versions. The first planned read under a binding therefore
+asks the CLI once (`docker version --format '{{json .Client.APIVersion}}'`), and
+every request under that binding carries that version as its `/v<version>` path
+prefix. If that one read fails or returns anything but a version, reads under
+that binding stay on the CLI for the rest of the command.
+
+**Which engine.** The transport uses the command's one admission table (the
+bindings and rules of the section above):
+
+- An explicit `DOCKER_HOST=unix:///...` names its socket itself and is used
+  without a comparison, as the fixed ingress observer already does.
+- A Docker context is used only after an engine-ID fence of this command has
+  compared the CLI's read with one direct `GET /info` and found them equal. Until
+  then, and after a different or failed comparison, every read is the CLI's. The
+  ingress observation's two ID reads now go through the same admission, so a
+  routed command under a context makes that comparison on its first routing read.
+- TCP, SSH, TLS, header-bearing and explicit API-version selections keep the CLI,
+  whether they come from `DOCKER_HOST` or from a context. So does a socket path
+  that does not exist: its binding cannot be established.
+- A socket that exists and does not answer also keeps the CLI. Under a context
+  the comparison fails. With an explicit host the CLI's version read fails, and
+  the reads that follow are the CLI's, which fails on that socket as it did
+  before.
+
+A project with no route and no storage volume makes no engine-ID read. Under a
+Docker context nothing admits its binding, so its ownership reads stay on the CLI.
+
+**Failure.** Each request rechecks the binding before and after, uses a fresh
+connection, and is bounded by the read's remaining time and a 32 MiB response
+limit; the rendered rows count against the probe's output budget as CLI output
+does. A request that fails, a missing object, an unrenderable response or a
+changed binding refuses the read with the same error codes a failed `docker`
+process has (`E_NATIVE_COMPOSE_PROBE`, or the timeout, cancellation and budget
+codes). A read that has sent a direct request is never run again on the CLI.
+
+![Which transport one engine binding uses](../diagrams/native-engine-read-transport.svg)
+
+The [native-engine-read-transport](../../tests/models/tla/native-engine-read-transport/EngineReads.tla)
+model checks that a direct request reaches the engine the CLI dials
+(`SameEngine`), carries the API version negotiated under the current binding
+(`VersionCurrent`) and is never completed by the CLI (`NoFallback`).
+`tests/native-compose-engine-reads.test.ts` covers the plans, the rows, the
+version read, the trust rule and each refusal against real Unix sockets with a
+recording `docker` executable. Compatibility with a given engine release and the
+time saved are measured separately on a real engine.

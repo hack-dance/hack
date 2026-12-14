@@ -6,6 +6,8 @@ export type DockerEvent = Record<string, unknown>;
 
 export interface DockerEventWatcher {
   stop(): void;
+  /** Resolves once the watcher retry loop has exited cleanly. */
+  readonly stopped: Promise<void>;
 }
 
 const ignoredContainerActions = new Set([
@@ -38,20 +40,77 @@ export function shouldRefreshForDockerEvent(opts: {
   return !ignoredContainerActions.has(action);
 }
 
-const MISSING_DOCKER_MAX_DELAY_MS = 30_000;
+export const DOCKER_EVENTS_BASE_BACKOFF_MS = 200;
+export const DOCKER_EVENTS_MAX_BACKOFF_MS = 30_000;
+export const DOCKER_EVENTS_STABLE_AFTER_MS = 30_000;
+const MAX_STDERR_LINES = 10;
+
+/** Exponential backoff capped at 30s for both missing-binary and exit failures. */
+export function computeDockerEventsBackoffMs(opts: {
+  readonly attempt: number;
+}): number {
+  const exponent = Math.min(Math.max(1, opts.attempt), 16);
+  return Math.min(
+    DOCKER_EVENTS_MAX_BACKOFF_MS,
+    DOCKER_EVENTS_BASE_BACKOFF_MS * 2 ** exponent
+  );
+}
+
+export type DockerEventExitInfo = {
+  /** True when stderr already described this outage start via `onError`. */
+  readonly hasError: boolean;
+};
+
+export type DockerEventRecoveryInfo = {
+  /** Number of consecutive failed attempts before the stream recovered. */
+  readonly failures: number;
+};
 
 export function startDockerEventWatcher(opts: {
   readonly onEvent: (event: DockerEvent) => void;
+  /** Fired once when a Docker events outage starts (spawn error or exit with stderr). */
   readonly onError: (message: string) => void;
-  readonly onExit: (exitCode: number) => void;
+  /** Fired once when a Docker events outage starts via process exit (suppressed on subsequent retries until recovery). */
+  readonly onExit: (exitCode: number, info?: DockerEventExitInfo) => void;
+  /** Fired once when the stream recovers after an outage (on first valid event or after staying healthy for `stableAfterMs`). */
+  readonly onRecover?: (info: DockerEventRecoveryInfo) => void;
   /** The Docker CLI to run (tests name one that does not exist). */
   readonly dockerCommand?: string;
+  /** Optional extra environment overrides for the spawned Docker CLI. */
+  readonly env?: Record<string, string | undefined>;
+  /** Override sleep for deterministic tests. */
+  readonly sleepMs?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** How long `docker events` must stay alive without stderr to count as recovered (default 30000ms). */
+  readonly stableAfterMs?: number;
 }): DockerEventWatcher {
   let stopped = false;
   let current: Bun.Subprocess<"ignore", "pipe", "pipe"> | null = null;
+  let activeStableTimer: ReturnType<typeof setTimeout> | null = null;
+  const stopController = new AbortController();
+  const sleepFn = opts.sleepMs ?? sleepWithAbort;
+  const stableAfterMs = opts.stableAfterMs ?? DOCKER_EVENTS_STABLE_AFTER_MS;
+
+  const clearStableTimer = () => {
+    if (activeStableTimer !== null) {
+      clearTimeout(activeStableTimer);
+      activeStableTimer = null;
+    }
+  };
 
   const runLoop = async () => {
     let attempt = 0;
+    let outageActive = false;
+    let outageFailures = 0;
+
+    const recordFailure = (reportOutageStart: () => void) => {
+      attempt += 1;
+      outageFailures += 1;
+      if (!outageActive) {
+        outageActive = true;
+        reportOutageStart();
+      }
+    };
+
     while (!stopped) {
       let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
       try {
@@ -65,7 +124,9 @@ export function startDockerEventWatcher(opts: {
             "{{json .}}",
           ],
           {
-            env: childEnvironment(),
+            env: opts.env
+              ? { ...childEnvironment(), ...opts.env }
+              : childEnvironment(),
             stdin: "ignore",
             stdout: "pipe",
             stderr: "pipe",
@@ -74,66 +135,109 @@ export function startDockerEventWatcher(opts: {
       } catch (error: unknown) {
         // Bun.spawn throws synchronously when `docker` is not on PATH (a
         // host without Docker, or a service with a narrow PATH). Inside this
-        // un-awaited loop that rejection would crash hackd, so report it and
-        // retry slowly: Docker may be installed or started later.
-        opts.onError(
-          `docker events could not start: ${error instanceof Error ? error.message : String(error)}`
-        );
-        attempt += 1;
-        await sleep({
-          ms: Math.min(MISSING_DOCKER_MAX_DELAY_MS, 200 * 2 ** attempt),
+        // un-awaited loop that rejection would crash hackd, so report the
+        // outage once and retry with capped backoff: Docker may be installed
+        // or started later.
+        recordFailure(() => {
+          opts.onError(
+            `docker events could not start: ${error instanceof Error ? error.message : String(error)}`
+          );
         });
+        await sleepFn(
+          computeDockerEventsBackoffMs({ attempt }),
+          stopController.signal
+        );
         continue;
       }
       current = proc;
+
+      let procExited = false;
+      let runMarkedHealthy = false;
+      const stderrLines: string[] = [];
+      const markHealthy = () => {
+        if (stopped || procExited || runMarkedHealthy) {
+          return;
+        }
+        runMarkedHealthy = true;
+        clearStableTimer();
+        attempt = 0;
+        if (outageActive) {
+          const failures = outageFailures;
+          outageActive = false;
+          outageFailures = 0;
+          opts.onRecover?.({ failures });
+        }
+      };
+
+      activeStableTimer = setTimeout(() => {
+        if (stderrLines.length === 0) {
+          markHealthy();
+        }
+      }, stableAfterMs);
 
       const stdoutTask = (async () => {
         for await (const line of readLinesFromStream(proc.stdout)) {
           const event = parseDockerEvent({ line });
           if (event) {
+            markHealthy();
             opts.onEvent(event);
           }
         }
       })();
 
-      const stderrLines: string[] = [];
       const stderrTask = (async () => {
         for await (const line of readLinesFromStream(proc.stderr)) {
           const trimmed = line.trim();
           if (trimmed.length > 0) {
+            if (stderrLines.length >= MAX_STDERR_LINES) {
+              stderrLines.shift();
+            }
             stderrLines.push(trimmed);
+            clearStableTimer();
           }
         }
       })();
 
       const exitCode = await proc.exited;
+      procExited = true;
+      clearStableTimer();
       await Promise.all([stdoutTask, stderrTask]);
+      if (current === proc) {
+        current = null;
+      }
 
       if (stopped) {
         return;
       }
 
-      if (stderrLines.length > 0) {
-        opts.onError(stderrLines.join("\n"));
-      }
-      opts.onExit(exitCode);
+      const hasError = stderrLines.length > 0;
+      recordFailure(() => {
+        if (hasError) {
+          opts.onError(`exited (${exitCode}): ${stderrLines.join(" | ")}`);
+        }
+        opts.onExit(exitCode, { hasError });
+      });
 
-      attempt += 1;
-      const delayMs = Math.min(2000, 200 * 2 ** attempt);
-      await sleep({ ms: delayMs });
+      await sleepFn(
+        computeDockerEventsBackoffMs({ attempt }),
+        stopController.signal
+      );
     }
   };
 
-  void runLoop();
+  const loopPromise = runLoop();
 
   return {
     stop() {
       stopped = true;
+      clearStableTimer();
+      stopController.abort();
       if (current) {
         current.kill();
         current = null;
       }
     },
+    stopped: loopPromise,
   };
 }
 
@@ -161,6 +265,19 @@ function readDockerEventAction(opts: {
   return action.length > 0 ? action : null;
 }
 
-function sleep(opts: { readonly ms: number }): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, opts.ms));
+export function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }

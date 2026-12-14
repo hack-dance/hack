@@ -2,6 +2,12 @@ import { DEFAULT_INGRESS_NETWORK } from "../constants.ts";
 import { childEnvironment } from "./child-environment.ts";
 import { isRecord } from "./guards.ts";
 import {
+  NATIVE_COMPOSE_OWNERSHIP_FORMATS,
+  type NativeComposeEngineReadPlan,
+  nativeComposeCommandEngineReads,
+  planNativeComposeEngineRead,
+} from "./native-compose-engine-reads.ts";
+import {
   type NativeComposeReadTimeout,
   nativeComposeReadTimeout,
   recordNativeComposeReadTimeout,
@@ -29,8 +35,6 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 /** The most {@link createNativeComposeProbe} accepts for one acquisition. */
 const MAX_PROBE_TIMEOUT_MS = 60_000;
 const NETWORK_MEMBER_SETTLE_MS = 2000;
-const PROJECT_LABEL = "com.docker.compose.project";
-const PREFIX = "io.hack.native-config";
 
 type Kind = "container" | "volume" | "network";
 type Inventory = {
@@ -38,21 +42,7 @@ type Inventory = {
   readonly name: string;
   readonly project: string;
 };
-const FORMATS = {
-  container: {
-    list: `{"id":{{json .ID}},"name":{{json .Names}},"project":{{json (.Label "${PROJECT_LABEL}")}}}`,
-    inspect: `{"id":{{json .Id}},"name":{{json .Name}},"project":{{json (index .Config.Labels "${PROJECT_LABEL}")}},"version":{{json (index .Config.Labels "${PREFIX}.version")}},"instance":{{json (index .Config.Labels "${PREFIX}.instance")}},"owner":{{json (index .Config.Labels "${PREFIX}.owner")}},"generation":{{json (index .Config.Labels "${PREFIX}.generation")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"oneoff":{{json (index .Config.Labels "com.docker.compose.oneoff")}},"state":{{json .State.Status}},"exitCode":{{json .State.ExitCode}},"health":{{with (index .State "Health")}}{{json .Status}}{{else}}null{{end}},"networks":{{json .NetworkSettings.Networks}}}`,
-  },
-  volume: {
-    // Docker volumes have a name, rather than an immutable engine object ID.
-    list: `{"id":{{json .Name}},"name":{{json .Name}},"project":{{json (.Label "${PROJECT_LABEL}")}}}`,
-    inspect: `{"id":{{json .Name}},"name":{{json .Name}},"project":{{json (index .Labels "${PROJECT_LABEL}")}},"version":{{json (index .Labels "${PREFIX}.version")}},"instance":{{json (index .Labels "${PREFIX}.instance")}},"owner":{{json (index .Labels "${PREFIX}.owner")}},"storage":{{json (index .Labels "${PREFIX}.storage")}},"createdAt":{{json .CreatedAt}}}`,
-  },
-  network: {
-    list: `{"id":{{json .ID}},"name":{{json .Name}},"project":{{json (.Label "${PROJECT_LABEL}")}}}`,
-    inspect: `{"id":{{json .Id}},"name":{{json .Name}},"project":{{json (index .Labels "${PROJECT_LABEL}")}},"version":{{json (index .Labels "${PREFIX}.version")}},"instance":{{json (index .Labels "${PREFIX}.instance")}},"owner":{{json (index .Labels "${PREFIX}.owner")}},"driver":{{json .Driver}},"internal":{{json .Internal}},"containers":{{json .Containers}}}`,
-  },
-} as const;
+const FORMATS = NATIVE_COMPOSE_OWNERSHIP_FORMATS;
 
 export type NativeComposeContainerObservation = {
   readonly id: string;
@@ -1627,19 +1617,41 @@ export function createNativeComposeProbe(
     throw probeError("E_NATIVE_COMPOSE_PROBE", "operation");
   }
   const environment = { ...process.env, ...opts.privateInterpolationEnv };
-  return async (args) => {
+  // A single request can consume at most half the acquisition's remaining
+  // time (or the former probe cap) before the retry. Progressing requests
+  // can still use the whole acquisition.
+  const requestTimeoutMs = (remainingTime: number) =>
+    opts.reserveTimeoutRetry
+      ? Math.min(DEFAULT_TIMEOUT_MS, Math.ceil(remainingTime / 2))
+      : remainingTime;
+  const timedOut = (
+    args: readonly string[],
+    started: number
+  ): NativeComposeOwnershipError => {
+    const timeout = probeError("E_NATIVE_COMPOSE_PROBE_TIMEOUT", "timeout");
+    try {
+      if (opts.readiness) {
+        recordNativeComposeReadTimeout({
+          error: timeout,
+          args,
+          durationMs: Date.now() - started,
+          remainingMs: opts.readiness.deadline - opts.readiness.clock.now(),
+          attempt: opts.readiness.attempt,
+        });
+      }
+    } catch {
+      // Optional diagnostics never replace the probe timeout.
+    }
+    return timeout;
+  };
+  const cli = async (args: readonly string[]): Promise<string> => {
     checkInterruption(opts.signal);
     const started = Date.now();
     const remainingTime = deadline - started;
     if (remainingTime <= 0) {
       throw probeError("E_NATIVE_COMPOSE_PROBE_TIMEOUT", "timeout");
     }
-    // A single request can consume at most half the acquisition's remaining
-    // time (or the former probe cap) before the retry. Progressing requests
-    // can still use the whole acquisition.
-    const childTimeoutMs = opts.reserveTimeoutRetry
-      ? Math.min(DEFAULT_TIMEOUT_MS, Math.ceil(remainingTime / 2))
-      : remainingTime;
+    const childTimeoutMs = requestTimeoutMs(remainingTime);
     let child: Bun.Subprocess<"ignore", "pipe", "pipe">;
     const ownsProcessGroup = process.platform !== "win32";
     try {
@@ -1666,22 +1678,8 @@ export function createNativeComposeProbe(
     };
     let timeout: NativeComposeOwnershipError | undefined;
     const timer = setTimeout(() => {
-      timeout = probeError("E_NATIVE_COMPOSE_PROBE_TIMEOUT", "timeout");
-      try {
-        if (opts.readiness) {
-          recordNativeComposeReadTimeout({
-            error: timeout,
-            args,
-            durationMs: Date.now() - started,
-            remainingMs: opts.readiness.deadline - opts.readiness.clock.now(),
-            attempt: opts.readiness.attempt,
-          });
-        }
-      } catch {
-        // Optional diagnostics never replace the probe timeout.
-      } finally {
-        stop();
-      }
+      timeout = timedOut(args, started);
+      stop();
     }, childTimeoutMs);
     opts.signal?.addEventListener("abort", stop, { once: true });
     if (opts.signal?.aborted) {
@@ -1725,6 +1723,66 @@ export function createNativeComposeProbe(
       ]);
       observeCpu(probeExitCode(completion[2]));
     }
+  };
+  // The same read on the engine socket this command already trusts, under the
+  // same deadline, cancellation, per-request timeout and output budget as the
+  // child it replaces. Undefined keeps the CLI: no trusted socket for this
+  // selection, or nothing left of the deadline (the CLI path then refuses).
+  const direct = async (
+    args: readonly string[],
+    plan: NativeComposeEngineReadPlan
+  ): Promise<string | undefined> => {
+    checkInterruption(opts.signal);
+    const started = Date.now();
+    const remainingTime = deadline - started;
+    if (remainingTime <= 0) {
+      return;
+    }
+    const io = new AbortController();
+    const stop = () => io.abort();
+    const expires = started + requestTimeoutMs(remainingTime);
+    let timeout: NativeComposeOwnershipError | undefined;
+    const timer = setTimeout(() => {
+      timeout = timedOut(args, started);
+      stop();
+    }, expires - started);
+    opts.signal?.addEventListener("abort", stop, { once: true });
+    try {
+      const text = await nativeComposeCommandEngineReads({
+        plan,
+        cli,
+        environment: childEnvironment(environment),
+        signal: io.signal,
+        timeoutMs: remainingTime,
+      });
+      checkInterruption(opts.signal, timeout);
+      if (text === undefined) {
+        return;
+      }
+      const size = Buffer.byteLength(text);
+      if (size > remainingOutput) {
+        throw probeError("E_NATIVE_COMPOSE_PROBE_BUDGET", "budget");
+      }
+      remainingOutput -= size;
+      return text;
+    } catch (error: unknown) {
+      // The transport's own deadline can end the request just before the timer.
+      checkInterruption(
+        opts.signal,
+        timeout ?? (Date.now() >= expires ? timedOut(args, started) : undefined)
+      );
+      if (nativeComposeProbeFailure(error)) {
+        throw error;
+      }
+      throw probeError("E_NATIVE_COMPOSE_PROBE", "child");
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", stop);
+    }
+  };
+  return async (args) => {
+    const plan = planNativeComposeEngineRead(args);
+    return (plan && (await direct(args, plan))) ?? (await cli(args));
   };
 }
 

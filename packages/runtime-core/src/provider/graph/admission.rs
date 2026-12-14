@@ -152,12 +152,13 @@ pub(super) fn unchanged(actual: &Value, expected: &Value) -> Result<(), Candidat
 }
 
 /// How another graph's phase counts for admission: `false` when it holds nothing
-/// (removed or retained), `true` when its containers count (ready, or every service
-/// started: the same resources), and a refusal for any start or cleanup in progress.
+/// (removed or retained), `true` when its containers count (ready, sleeping, or every
+/// service started: the same resources), and a refusal for any transition or cleanup
+/// in progress.
 fn holds_capacity(phase: &str) -> Result<bool, CandidateError> {
     match phase {
         "removed" | "stopped-data-retained" => Ok(false),
-        "ready-observed" | STARTED_OBSERVED => Ok(true),
+        "ready-observed" | STARTED_OBSERVED | SLEEPING => Ok(true),
         _ => Err(error(
             "graph_capacity_reserved",
             "An active or uncertain graph requires recovery before admitting more work.",
@@ -170,7 +171,7 @@ mod tests {
     use super::*;
     #[test]
     fn a_started_graph_counts_for_admission_like_a_ready_one() {
-        for phase in ["ready-observed", "started-observed"] {
+        for phase in ["ready-observed", "started-observed", "sleeping"] {
             assert!(holds_capacity(phase).unwrap(), "{phase}");
         }
         for phase in ["removed", "stopped-data-retained"] {
@@ -182,6 +183,8 @@ mod tests {
             "restarting",
             "failed-retained",
             "cleanup-intent",
+            "sleep-intent",
+            "wake-intent",
         ] {
             assert_eq!(
                 holds_capacity(phase).unwrap_err().code,

@@ -18,10 +18,16 @@ hack ps
 ```
 
 A linked worktree selects a branch instance automatically, named after the branch,
-with its own hostnames such as `api.review-work.<project>.hack.local`. A detached
-worktree needs an explicit `--branch <name>` unless you set
-`worktree.auto_branch=false` to select the base instance. Stop the instance from
-its owning checkout when finished.
+with its own hostnames such as `api.review-work.<project>.hack.local`. In a detached
+linked worktree without `--branch`, `hack ps` (Compose and native) and native
+`hack status` list the base instance and every branch instance and mark which one
+this checkout maps to (Compose `hack status` lists registered projects and their
+branch instances), while state-changing and single-instance commands (`up`, `down`,
+`restart`, `run`, `exec`, `open`) require an explicit `--branch <name>` unless you
+set `worktree.auto_branch=false` to select the base instance.
+`hack status --branch <name>` and `hack projects --details --branch <name>` target a
+single branch instance the same way as `hack ps --branch <name>`. Stop the instance
+from its owning checkout when finished.
 
 A branch instance never shares a host with the base instance. Every host in a
 service's Caddy labels under the project's names (`<project>.hack`,
@@ -54,3 +60,11 @@ override selection. An exact writable source root must be available to the
 pool when the workload requires it. Projects the pool was started with can
 run together. A running pool refuses an unshared root until it is stopped. See [source sharing](../../guides/native-candidate.md#explicit-writable-development-source).
 Authored native configuration uses its [explicit branch selector](https://github.com/hack-dance/hack/blob/next/docs/reference/native-authored-commands.md).
+A native-format project with its one route starts a branch instance with
+`hack up --branch <name>` on its own hosts: `https://<name>.<project>.<domain>`,
+and `https://<name>.<project>.hack.gy` with `oauth.enabled`. The base and the
+branch instance each hold their own HTTPS lease; `hack down --branch <name>`
+stops only the branch instance, and `hack open --branch <name>` gives its
+address. In a linked worktree, start it with `--branch`: the branch instance
+the worktree selects by itself is not served with a route yet. See
+[Native start](../native/start.md).

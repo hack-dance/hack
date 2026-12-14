@@ -1,6 +1,6 @@
 # HACK-P07 example: laptop and headless-runner capability overlays
 
-Minimal project for catalogue card HACK-P07 (tracked in HACK-1151). It shows the
+Minimal project for catalogue card HACK-P07. It shows the
 part of the pattern Hack supports today. The card's disposition is **partial**;
 see "What this example does not prove" below.
 
@@ -59,7 +59,7 @@ override stays visible.
 - A laptop/headless capability contract that Hack enforces. The overlays here
   are labels for env files; Hack does not check which machine selected them.
 - A headless machine identity. The runner overlay only selects a
-  non-interactive auth mode; issuing that identity belongs to WU27/WU30.
+  non-interactive auth mode; Hack does not issue that identity.
 
 Host env is not evidence of container delivery: check the container, as the
 command above does, instead of the shell that ran `hack up`.

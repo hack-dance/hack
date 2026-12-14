@@ -33,9 +33,11 @@ use super::super::{
     disk_template::{self, Stage},
     identity, prepared_start, state,
 };
+#[cfg(all(test, target_os = "macos"))]
+use super::active_provider_binary_path;
 use super::{
-    Owner, STOP_SCAN_WAIT, SmolvmCli, VmBackend, binary, finish_absent, lock_disks_closed, phase,
-    recorded_process, sockets_absent, stop_verified_provider, verify_templates,
+    Owner, STOP_SCAN_WAIT, SelectedLifecycleBackend, VmBackend, finish_absent, lock_disks_closed,
+    phase, recorded_process, sockets_absent, stop_verified_provider, verify_templates,
 };
 use crate::{Candidate, CandidateError};
 use std::fs;
@@ -99,7 +101,7 @@ pub(super) fn recover(
 /// Refuse while any process executes this candidate's provider, such as a command orphaned by
 /// the interrupted `up`.
 fn provider_idle(candidate: &Candidate) -> Result<(), CandidateError> {
-    if identity::executable_running(&binary(candidate))? {
+    if super::any_provider_executable_running(candidate)? {
         return Err(CandidateError::new(
             "stop_uncertain",
             "A provider process for this candidate is still running; retry after it exits. Nothing was changed.",
@@ -133,8 +135,21 @@ fn recover_create(candidate: &Candidate, owner: &mut Owner) -> Result<(), Candid
         return Err(unrecoverable!("an interrupted create already has disks"));
     }
     provider_idle(candidate)?;
-    if config_audit::machine_recorded(candidate, owner)? {
-        SmolvmCli::new(candidate, owner).delete_forced()?;
+    let has_vmm_machine = config_audit::hack_vmm_machine_path(candidate, &owner.machine)
+        .try_exists()
+        .map_err(io)?;
+    // Validate all provider records before removing even an empty owned directory.
+    // A foreign-state refusal promises that nothing was adopted or removed.
+    let recorded = config_audit::machine_recorded(candidate, owner)?;
+    if !has_vmm_machine {
+        super::backend::hack_vmm_cli::remove_incomplete_machine_directory(candidate, owner)?;
+    }
+    if recorded {
+        if has_vmm_machine {
+            SelectedLifecycleBackend::resolve(candidate, owner)?.delete_forced()?;
+        } else {
+            config_audit::delete_legacy_machine_record(candidate, owner)?;
+        }
         if config_audit::machine_recorded(candidate, owner)? {
             return Err(unrecoverable!(
                 "the provider still records this machine after deleting it"
@@ -187,14 +202,15 @@ fn recover_start(
         let process = recorded_process(candidate, owner)
             .map_err(|_| unrecoverable!("the provider's PID record is unreadable or incomplete"))?;
         if !identity::provider_gone(&process)? {
+            let provider_bin = super::provider_binary_for_owner(candidate, owner);
             // SAFETY: geteuid has no preconditions and cannot fail.
             identity::verify(
                 &process,
                 &identity::observe(process.pid)?,
-                &binary(candidate),
+                &provider_bin,
                 unsafe { libc::geteuid() },
             )?;
-            stop_verified_provider(&process, &binary(candidate))?;
+            stop_verified_provider(&process, &provider_bin)?;
         }
         // The record may be stale (a previous boot's) while an orphaned start is still running.
         provider_idle(candidate)?;
@@ -526,6 +542,9 @@ mod refusal_tests {
     }
 }
 
+#[cfg(test)]
+mod portable_tests;
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::super::root;
@@ -633,7 +652,7 @@ mod tests {
                 fs::write(directory.join("agent.pid"), record).unwrap();
             }
             // Run an owned executable at this candidate's exact provider path.
-            let provider = binary(&pool.candidate);
+            let provider = active_provider_binary_path(&pool.candidate);
             fs::create_dir_all(provider.parent().unwrap()).unwrap();
             crate::provider::test_executable::sleeping_executable(&provider);
             let mut running = std::process::Command::new(&provider)
@@ -793,7 +812,13 @@ mod tests {
             pool.disks(&owner, &["storage.raw", "overlay.raw", "vm.lock"]);
             let data = owner.real_data_dir(&pool.candidate).unwrap();
             fs::write(data.join("name"), "fixture\n").unwrap();
-            state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+            let templates = root(&pool.candidate).join("home/.smolvm");
+            state::private_directory(&templates).unwrap();
+            fs::write(
+                templates.join("overlay-template.ext4.zst"),
+                b"verified input",
+            )
+            .unwrap();
             let pending = root(&pool.candidate).join("untrusted-first-boot.pending");
             fs::write(&pending, b"{\"version\":1").unwrap();
             fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
@@ -887,7 +912,13 @@ mod tests {
         pool.disks(&owner, &["overlay.raw", "vm.lock", "elsewhere"]);
         let data = owner.real_data_dir(&pool.candidate).unwrap();
         std::os::unix::fs::symlink(data.join("elsewhere"), data.join("storage.raw")).unwrap();
-        state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+        let templates = root(&pool.candidate).join("home/.smolvm");
+        state::private_directory(&templates).unwrap();
+        fs::write(
+            templates.join("overlay-template.ext4.zst"),
+            b"verified input",
+        )
+        .unwrap();
         let error = pool.recover(&mut owner).unwrap_err();
         assert_eq!(error.code, "foreign_state");
         assert!(fs::symlink_metadata(data.join("storage.raw")).is_ok());
@@ -954,16 +985,25 @@ mod tests {
         let pool = Pool::new("recorded-failed-boot");
         let mut owner = pool.owner("failed-boot-stopped", true, false);
         owner.process = Some(identity::ProcessIdentity {
+            linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
             pid: 99_999,
             start_micros: 1,
             uid: unsafe { libc::geteuid() },
-            executable: binary(&pool.candidate),
+            executable: active_provider_binary_path(&pool.candidate),
         });
         owner.save(&pool.candidate).unwrap();
         pool.disks(&owner, &["storage.raw", "overlay.raw", "vm.lock"]);
         let data = owner.real_data_dir(&pool.candidate).unwrap();
         fs::write(data.join("name"), "fixture\n").unwrap();
-        state::private_directory(&root(&pool.candidate).join("home/.smolvm")).unwrap();
+        let templates = root(&pool.candidate).join("home/.smolvm");
+        state::private_directory(&templates).unwrap();
+        fs::write(
+            templates.join("overlay-template.ext4.zst"),
+            b"verified input",
+        )
+        .unwrap();
         let lock = state::Lock::acquire(&root(&pool.candidate)).unwrap();
         assert!(set_aside_recorded(&pool.candidate, &mut owner, &lock).unwrap());
         assert_eq!(owner.phase, "stopped-before-engine");

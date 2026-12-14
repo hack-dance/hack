@@ -162,7 +162,7 @@ function engineHealth(health: Record<string, unknown> | null): LaneHealth {
  * (runtime-core `project::DEFAULT_START_INTERVAL_NANOS` and
  * `DEFAULT_START_PERIOD_NANOS`). The Compose backend adds none.
  */
-export const NATIVE_DEFAULT_START_INTERVAL = "250ms";
+export const NATIVE_DEFAULT_START_INTERVAL = "50ms";
 export const NATIVE_DEFAULT_START_PERIOD = "60s";
 
 function withNativeDefaults(health: LaneHealth): LaneHealth {

@@ -5,13 +5,14 @@ import { expect, expectExit, type Scenario } from "../harness.ts";
 
 /**
  * `hack init --auto` in a repo without .hack/ must be fully non-interactive
- * and generate the canonical project files (config, compose, env yaml) plus
- * the .hack/.internal gitignore entry.
+ * and generate the native-format project file (`.hack/hack.config.json` with
+ * `schema_version`, no Compose file and no `hack.project.json`), env yaml,
+ * and `.hack/.gitignore`.
  */
 export const initScenario: Scenario = {
   name: "init",
   tier: "local",
-  summary: "hack init --auto scaffolds .hack/ non-interactively",
+  summary: "hack init --auto scaffolds native-format .hack/ non-interactively",
   run: async (ctx) => {
     const name = randomProjectName();
     const fixture = await createMonorepoFixture({
@@ -35,6 +36,11 @@ export const initScenario: Scenario = {
     ).text();
     const config = JSON.parse(configText) as Record<string, unknown>;
     expect({
+      that: config.schema_version === 1,
+      message: `hack.config.json schema_version should be 1, got "${String(config.schema_version)}"`,
+      result,
+    });
+    expect({
       that: config.name === name,
       message: `hack.config.json name should be "${name}", got "${String(config.name)}"`,
       result,
@@ -45,13 +51,31 @@ export const initScenario: Scenario = {
       result,
     });
 
-    for (const file of ["docker-compose.yml", "hack.env.default.yaml"]) {
+    expect({
+      that: await Bun.file(
+        join(fixture.hackDir, "hack.env.default.yaml")
+      ).exists(),
+      message: "init should create .hack/hack.env.default.yaml",
+      result,
+    });
+    for (const absent of ["docker-compose.yml", "hack.project.json"]) {
       expect({
-        that: await Bun.file(join(fixture.hackDir, file)).exists(),
-        message: `init should create .hack/${file}`,
+        that: !(await Bun.file(join(fixture.hackDir, absent)).exists()),
+        message: `default init should not create .hack/${absent}`,
         result,
       });
     }
+
+    const validate = await ctx.cli({
+      args: ["config", "validate"],
+      cwd: fixture.root,
+    });
+    expectExit({
+      result: validate,
+      codes: [0],
+      message:
+        "hack config validate should accept the native project file init wrote",
+    });
 
     const hackGitignore = await Bun.file(
       join(fixture.hackDir, ".gitignore")

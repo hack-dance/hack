@@ -9,6 +9,7 @@ import {
 import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { expectedNativeComposeProject } from "../src/lib/native-compose-generation.ts";
 import { readProjectsRegistry } from "../src/lib/projects-registry.ts";
 import type { RuntimeProject } from "../src/lib/runtime-projects.ts";
 import { restoreEnv } from "./helpers/env.ts";
@@ -266,6 +267,55 @@ test("runtime auto-registration skips an input family that changes before regist
     true
   );
   expect((await readProjectsRegistry()).projects).toEqual([]);
+});
+
+test("runtime auto-registration registers a running native-format project by its saved instance name (HACK-3022)", async () => {
+  if (!tempDir) {
+    throw new Error("Missing temp directory");
+  }
+  const nativeRoot = async (name: string, file: string) => {
+    const root = join(tempDir ?? "", name);
+    await mkdir(join(root, ".hack"), { recursive: true });
+    await Bun.write(
+      join(root, ".hack", file),
+      JSON.stringify({ schema_version: 1, name, services: { web: {} } })
+    );
+    return root;
+  };
+  const instance = async (root: string, project?: string) => ({
+    project:
+      project ??
+      (await expectedNativeComposeProject({
+        projectRoot: root,
+        instance: null,
+      })),
+    workingDir: join(root, ".hack/.internal/native-compose/i/generations/g"),
+    services: new Map(),
+    isGlobal: false,
+  });
+  // Written by hand and started with `hack up`: never registered by init.
+  const handWritten = await nativeRoot("hand-written", "hack.config.json");
+  // A generated name that is not this folder's instance is not followed.
+  const elsewhere = await nativeRoot("elsewhere", "hack.config.json");
+  // The registry admits only `.hack/hack.config.json` native-format projects.
+  const projectFile = await nativeRoot("project-file", "hack.project.json");
+
+  await autoRegisterRuntimeHackProjects({
+    runtime: [
+      await instance(handWritten),
+      await instance(elsewhere, `hack-nc-${"0".repeat(32)}`),
+      await instance(projectFile),
+    ],
+  });
+
+  const registry = await readProjectsRegistry();
+  expect(registry.projects.map((project) => project.name)).toEqual([
+    "hand-written",
+  ]);
+  expect(registry.projects[0]).toMatchObject({
+    repoRoot: handWritten,
+    projectDir: join(handWritten, ".hack"),
+  });
 });
 
 function makePsRow(opts: { readonly id: string }): Record<string, string> {

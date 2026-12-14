@@ -1429,6 +1429,49 @@ for (const failure of AUTHORED_OWNER_FAILURES) {
   }, 30_000);
 }
 
+/**
+ * HACK-3054: the detached refusal a native-format start sends when its pool
+ * has no capacity for a route. `hack up -d` prints it once, with its code and
+ * the runtime sentence, and no stack; `--json` prints one JSON error and only
+ * the progress line on stderr. With HACK_DEBUG=1 the stack's frames follow,
+ * but the refusal is still printed once (a real run with HACK_DEBUG=1 printed
+ * it twice, the second time as `HackCliError:` and its stack).
+ */
+test("HACK-3054: a detached prestart refusal is printed once, with no stack unless HACK_DEBUG=1", async () => {
+  const mode = "authored-bridge-capacity";
+  const json = await prestartRun(mode);
+  expect(json.code).toBe(1);
+  expect(json.stderr).toBe("Pool: ready\n");
+  // One JSON document on stdout, nothing else.
+  const envelope = JSON.parse(json.stdout) as {
+    ok: boolean;
+    error: { code: string; message: string };
+  };
+  expect(envelope.ok).toBe(false);
+  expect(envelope.error.code).toBe("E_STARTUP_INCOMPLETE");
+  const [head, runtime] = envelope.error.message.split("\n");
+  expect(head).toContain("(bridge_unavailable)");
+  expect(runtime).toStartWith(
+    "Runtime: The pool has no application bridge capacity."
+  );
+
+  const count = (text: string, part: string) => text.split(part).length - 1;
+  for (const debug of [false, true]) {
+    const text = await prestartRun(mode, false, {
+      FIXTURE_TEXT_OUTPUT: "1",
+      ...(debug ? { HACK_DEBUG: "1" } : {}),
+    });
+    const all = text.stdout + text.stderr;
+    expect(text.code).toBe(1);
+    expect(text.stderr).toBe("Pool: ready\n");
+    expect(count(all, `E_STARTUP_INCOMPLETE: ${head}`)).toBe(1);
+    expect(count(all, head ?? "")).toBe(1);
+    expect(count(all, runtime ?? "")).toBe(1);
+    expect(all).not.toContain("HackCliError:");
+    expect(/^\W*\s+at /m.test(all)).toBe(debug);
+  }
+}, 60_000);
+
 test("HACK-3012: only an owner that reports nothing is unconfirmed, and that text claims no kept evidence", async () => {
   const json = await prestartRun("authored-silent");
   expect(json.code).toBe(1);

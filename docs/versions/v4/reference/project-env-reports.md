@@ -290,7 +290,7 @@ Warnings contain kind:overlay_plaintext_ignored_for_secret_contract, key:string,
 
 `hack env apply` is a service restart wrapper. It does not return the env-list report above: it forwards restart, a concrete service, --path and selected env/JSON arguments, then returns the child exit code/output. Service/JSON forms remain subject to that version and backend admission. This is not an atomic multi-service env transaction.
 
-v4 trims the service and refuses an empty name or global; it forwards a truthy env option. next.5 uses stricter service/selection parsers rather than widening this contract.
+v4 trims the service name and refuses an empty name or `global`; it forwards a truthy `--env` option. Hack v5 uses stricter service and selection parsers.
 
 ## Listing field types
 

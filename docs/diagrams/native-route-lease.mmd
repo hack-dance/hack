@@ -7,7 +7,8 @@ stateDiagram-v2
   none --> recorded : Record
   recorded --> requested : Request [record]
   requested --> held : Grant [run ready]
-  held --> announced : Announce [lease held]
+  held --> held : Answer [one host]
+  held --> announced : Announce [every host answered]
   requested --> removed : Remove
   held --> removed : Remove
   announced --> removed : Remove

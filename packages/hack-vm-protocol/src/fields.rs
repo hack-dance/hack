@@ -1,4 +1,4 @@
-use super::{Error, Handle, Signal, Stream};
+use super::{ContainerSummary, DaemonKind, DaemonLifecycle, Error, Handle, Signal, Stream};
 
 pub fn take<'a>(r: &mut &'a [u8], n: usize) -> Result<&'a [u8], Error> {
     let (value, rest) = r.split_at_checked(n).ok_or(Error::Invalid)?;
@@ -36,6 +36,7 @@ macro_rules! integer {
         }
     };
 }
+integer!(U8, u8);
 integer!(U16, u16);
 integer!(I32, i32);
 integer!(U32, u32);
@@ -63,16 +64,20 @@ fn write_bytes(w: &mut Vec<u8>, v: &[u8], limit: usize) -> Result<(), Error> {
     put(w, v)
 }
 
-pub struct Bytes;
-impl Field for Bytes {
+pub struct ByteString<const LIMIT: usize>;
+impl<const LIMIT: usize> Field for ByteString<LIMIT> {
     type Value = Vec<u8>;
     fn read(r: &mut &[u8]) -> Result<Self::Value, Error> {
-        Ok(bytes(r, 32768)?.to_vec())
+        Ok(bytes(r, LIMIT)?.to_vec())
     }
     fn write(w: &mut Vec<u8>, v: &Self::Value) -> Result<(), Error> {
-        write_bytes(w, v, 32768)
+        write_bytes(w, v, LIMIT)
     }
 }
+
+pub type Bytes = ByteString<32768>;
+// Start can use the rest of the enclosing frame. Retain the u16 wire length.
+pub type StartStdin = ByteString<{ u16::MAX as usize }>;
 
 pub struct Text<const N: usize>;
 impl<const N: usize> Field for Text<N> {
@@ -116,6 +121,62 @@ macro_rules! checked {
 fn hex(b: u8) -> bool {
     b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
 }
+fn is_valid_mount_tag(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+fn is_valid_domain(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 {
+        return false;
+    }
+    let trimmed = s.strip_suffix('.').unwrap_or(s);
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        let b = label.as_bytes();
+        (1..=63).contains(&b.len())
+            && b[0].is_ascii_alphanumeric()
+            && b[b.len() - 1].is_ascii_alphanumeric()
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+    })
+}
+fn is_valid_relative_path(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('/') && !s.contains('\0') && s.split('/').all(|seg| seg != "..")
+}
+fn is_valid_block_device(s: &str) -> bool {
+    s.len() > 5
+        && s.starts_with("/dev/")
+        && !s.bytes().any(|b| b.is_ascii_control())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+        && s.split('/').all(|seg| seg != "..")
+}
+fn is_valid_fs_type(s: &str) -> bool {
+    matches!(s, "erofs" | "ext4" | "xfs" | "squashfs" | "iso9660")
+}
+fn is_valid_container_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+fn is_valid_erofs_device(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 8 && &bytes[..7] == b"/dev/vd" && bytes[7].is_ascii_lowercase()
+}
+fn is_valid_container_env_entry(s: &str) -> bool {
+    let Some((key, _val)) = s.split_once('=') else {
+        return false;
+    };
+    !key.is_empty() && key.len() <= 255
+}
+fn is_valid_container_workdir(s: &str) -> bool {
+    s.starts_with('/')
+        && !s.bytes().any(|b| b.is_ascii_control())
+        && s.split('/').all(|seg| seg != "..")
+}
+
 checked!(Uuid, Text<36>, |s: &str| s.len() == 36
     && s.bytes().enumerate().all(|(i, b)| {
         if matches!(i, 8 | 13 | 18 | 23) {
@@ -127,6 +188,23 @@ checked!(Uuid, Text<36>, |s: &str| s.len() == 36
 checked!(Id, Text<32>, |s: &str| s.len() == 32 && s.bytes().all(hex));
 checked!(Directory, Text<4096>, |s: &str| s.starts_with('/'));
 checked!(Name, Text<255>, |s: &str| !s.is_empty() && !s.contains('='));
+checked!(MountTag, Text<64>, is_valid_mount_tag);
+checked!(BlockDevice, Text<128>, is_valid_block_device);
+checked!(FsType, Text<32>, is_valid_fs_type);
+checked!(ContainerId, Text<64>, is_valid_container_id);
+checked!(ErofsDevice, Text<32>, is_valid_erofs_device);
+checked!(ContainerEnvEntry, Text<4096>, is_valid_container_env_entry);
+checked!(ContainerWorkdir, Text<4096>, is_valid_container_workdir);
+checked!(BinfmtPath, Directory, |s: &str| !s.contains(':')
+    && !s.bytes().any(|b| b.is_ascii_control())
+    && s.split('/').all(|seg| seg != ".."));
+checked!(OwnerToken, Text<128>, |s: &str| !s.is_empty()
+    && !s.bytes().any(|b| b.is_ascii_control()));
+checked!(IpAddress, Text<45>, |s: &str| s
+    .parse::<std::net::IpAddr>()
+    .is_ok());
+checked!(DomainName, Text<253>, is_valid_domain);
+checked!(RelativePath, Text<4096>, is_valid_relative_path);
 
 pub struct Execution;
 impl Field for Execution {
@@ -160,9 +238,37 @@ impl<F: Field, const N: usize> Field for List<F, N> {
     }
 }
 pub type Inventory = List<Execution, { super::MAX_JOBS as usize }>;
+pub type Nameservers = List<IpAddress, 8>;
+pub type SearchDomains = List<DomainName, 8>;
+pub type DaemonArgs = List<Text<4096>, 128>;
+pub type PathList = List<RelativePath, 128>;
+pub type ContainerEnv = List<ContainerEnvEntry, 128>;
+pub type ContainerOutput = Text<{ super::MAX_CONTAINER_OUTPUT_BYTES }>;
+checked!(ErofsDeviceList, List<ErofsDevice, 32>, |v: &Vec<String>| !v.is_empty());
 checked!(Arguments, List<Text<4096>, 128>, |v: &Vec<String>| v
     .first()
     .is_some_and(|s| !s.is_empty()));
+
+pub struct OptU64;
+impl Field for OptU64 {
+    type Value = Option<u64>;
+    fn read(r: &mut &[u8]) -> Result<Self::Value, Error> {
+        match take(r, 1)?[0] {
+            0 => Ok(None),
+            1 => Ok(Some(U64::read(r)?)),
+            _ => Err(Error::Invalid),
+        }
+    }
+    fn write(w: &mut Vec<u8>, v: &Self::Value) -> Result<(), Error> {
+        match v {
+            None => put(w, &[0]),
+            Some(n) => {
+                put(w, &[1])?;
+                U64::write(w, n)
+            }
+        }
+    }
+}
 
 pub struct EnvPair;
 impl Field for EnvPair {
@@ -192,11 +298,65 @@ const ON: bool = true;
 choice!(Flag,bool;0=>OFF,1=>ON);
 choice!(SignalCode,Signal;1=>Signal::Interrupt,2=>Signal::Terminate,3=>Signal::Kill);
 choice!(StreamCode,Stream;1=>Stream::Stdout,2=>Stream::Stderr);
+choice!(DaemonKindCode,DaemonKind;1=>DaemonKind::Dockerd,2=>DaemonKind::Containerd,3=>DaemonKind::Buildkitd);
+choice!(DaemonLifecycleCode,DaemonLifecycle;1=>DaemonLifecycle::Stopped,2=>DaemonLifecycle::Starting,3=>DaemonLifecycle::Running,4=>DaemonLifecycle::Quiescing);
 
 checked!(ExitCode, I32, |n: &i32| (0..=255).contains(n));
+checked!(ContainerExitCode, I32, |n: &i32| (-128..=255).contains(n));
 checked!(SignalNumber, I32, |n: &i32| (1..=64).contains(n));
 checked!(Jobs, U16, |n: &u16| (1..=super::MAX_JOBS).contains(n));
-checked!(FrameSize, U32, |n: &u32| (128..=super::MAX_FRAME as u32)
+checked!(FrameSize, U32, |n: &u32| (super::MIN_USABLE_FRAME as u32
+    ..=super::MAX_FRAME as u32)
     .contains(n));
 
 checked!(Retention, U32, |n: &u32| (1..=65536).contains(n));
+checked!(DropCaches, U8, |n: &u8| *n <= 3);
+checked!(PsiPercent, U32, |n: &u32| *n <= 10_000);
+checked!(Mtu, U16, |n: &u16| (576..=65535).contains(n));
+checked!(VsockPort, U32, |n: &u32| *n > 0 && *n < u32::MAX);
+checked!(FileMode, U32, |n: &u32| (*n & 0o600) == 0o600
+    && (*n & !0o770) == 0);
+checked!(ContainerTimeoutMs, U32, |n: &u32| (1..=600_000).contains(n));
+checked!(MaxOutputBytes, U32, |n: &u32| *n <= super::MAX_FRAME as u32);
+checked!(ContainerGraceMs, U32, |n: &u32| *n <= 60_000);
+checked!(ForwardVsockPort, U32, |n: &u32| (1024..=65535).contains(n)
+    && *n != 5000);
+checked!(TcpPort, U16, |n: &u16| *n >= 1);
+checked!(ContainerStateText, Text<16>, |s: &str| matches!(
+    s,
+    "running" | "frozen" | "exited"
+));
+
+pub struct ContainerOutputBytes;
+impl Field for ContainerOutputBytes {
+    type Value = Vec<u8>;
+    fn read(r: &mut &[u8]) -> Result<Self::Value, Error> {
+        Ok(bytes(r, super::MAX_CONTAINER_OUTPUT_BYTES)?.to_vec())
+    }
+    fn write(w: &mut Vec<u8>, v: &Self::Value) -> Result<(), Error> {
+        write_bytes(w, v, super::MAX_CONTAINER_OUTPUT_BYTES)
+    }
+}
+
+pub struct ContainerSummaryField;
+impl Field for ContainerSummaryField {
+    type Value = ContainerSummary;
+    fn read(r: &mut &[u8]) -> Result<Self::Value, Error> {
+        Ok(ContainerSummary {
+            id: ContainerId::read(r)?,
+            pid: U32::read(r)?,
+            state: ContainerStateText::read(r)?,
+            exit_code: ContainerExitCode::read(r)?,
+            memory_current_bytes: U64::read(r)?,
+        })
+    }
+    fn write(w: &mut Vec<u8>, v: &Self::Value) -> Result<(), Error> {
+        ContainerId::write(w, &v.id)?;
+        U32::write(w, &v.pid)?;
+        ContainerStateText::write(w, &v.state)?;
+        ContainerExitCode::write(w, &v.exit_code)?;
+        U64::write(w, &v.memory_current_bytes)
+    }
+}
+
+pub type ContainerSummaryList = List<ContainerSummaryField, 64>;

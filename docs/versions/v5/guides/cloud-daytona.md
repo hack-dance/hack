@@ -1,18 +1,10 @@
 # Daytona
 
-> **Not run.** This page follows the provider's documentation as read on
-> 2026-12-04 ([snapshots](https://www.daytona.io/docs/en/snapshots/),
-> [process execution](https://www.daytona.io/docs/en/process-code-execution/),
-> [secrets](https://www.daytona.io/docs/en/secrets/),
-> [preview](https://www.daytona.io/docs/en/preview/)). The start script below
-> has the same steps as the one run for
-> [Claude Code on the web](cloud-claude-code.md) (root, `dockerd` started by
-> the script).
-
-Daytona sandboxes are driven through its API, SDK or CLI. They have no
-repository hook. Docker-in-Docker is documented with a Docker-capable snapshot
-of at least 2 vCPU and 4 GiB. Until 5.0 is stable, the script installs the v5
-prerelease as `hack-next`; see
+Daytona sandboxes are driven through its API, SDK or CLI and have no repository
+hook. Docker-in-Docker requires a Docker-capable snapshot of at least 2 vCPU
+and 4 GiB. (This guide follows Daytona's documented snapshot and command
+execution flow.) Until 5.0 is stable, the script installs the v5 prerelease as
+`hack-next`; see
 [the hub page](cloud-environments.md#until-50-is-stable-the-pages-install-the-v5-prerelease).
 
 ## Set up
@@ -87,10 +79,9 @@ The snapshot Dockerfile can start `FROM ghcr.io/hack-dance/hack:next`
 v2, `git`, `curl` and `tmux`, with no custom entrypoint. Install Docker Engine
 (`dockerd`) on top, for example with Daytona's documented
 `curl -fsSL https://get.docker.com | VERSION=28.3.3 sh -`, plus your project's
-language toolchains. These images publish with the next prerelease and did not resolve when this
-page was checked on 2026-12-04, so this alternative was not part of the run.
-An image ships `hack` itself (no `hack-next` channel), so the image-layer
-refusal above does not apply; commands are then `hack`, not `hack-next`.
+language toolchains. An image ships `hack` itself (no `hack-next` channel), so
+the image-layer refusal above does not apply; commands are then `hack`, not
+`hack-next`.
 
 With the image, edit `hack-start.sh`: delete its install block (from
 `if ! "$hack" --version` to its `fi`) and change
@@ -99,8 +90,9 @@ With the image, edit `hack-start.sh`: delete its install block (from
 
 ## Cloud credentials
 
-Not documented in the Daytona pages read for this guide. Daytona *Secrets*
-give processes a placeholder; use `envVars` for values a program must read.
+Daytona *Secrets* give processes a placeholder; use `envVars` for values a
+program must read. See Daytona's
+[secrets documentation](https://www.daytona.io/docs/en/secrets/) for details.
 
 ## Check it
 

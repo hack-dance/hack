@@ -10,7 +10,10 @@ const ACTIVITY_FIELDS = new Set([
   "branch",
   "action",
   "origin",
+  "backend",
   "outcome",
+  "error_code",
+  "phase",
   "failed_services",
   "duration_ms",
 ]);

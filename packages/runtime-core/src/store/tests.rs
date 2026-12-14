@@ -1988,6 +1988,58 @@ fn flat_migration_removes_its_marker_last() {
     }
 }
 
+/// HACK-3002: a store handle's lock is free as soon as the handle is dropped,
+/// also while a copy of its descriptor is open, as it is in a child that another
+/// thread has just forked.
+#[test]
+fn a_dropped_store_frees_its_lock_while_a_copy_of_the_descriptor_is_open() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let copy = store._lock.try_clone().unwrap();
+    let probe = File::open(fixture.root().join("lock")).unwrap();
+    // While the handle is open its shared lock excludes an exclusive one.
+    assert_eq!(
+        flock(&probe, libc::LOCK_EX | libc::LOCK_NB)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(store);
+    flock(&probe, libc::LOCK_EX | libc::LOCK_NB).expect("a dropped store frees its lock at once");
+    drop(copy);
+}
+
+/// HACK-3002: an interrupted migration is finished by the next open also while a
+/// copy of the first cleanup's lock descriptor is still open. That copy used to
+/// keep the flat lock held, so the next open skipped the cleanup and left
+/// `VERSION.migrating` (seen as a rare failure of the test below when another
+/// test thread forked a child at that moment).
+#[test]
+fn an_interrupted_flat_migration_is_finished_while_a_copy_of_its_lock_is_open() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let base = fixture.base();
+    write_legacy_markers(&base);
+    fs::write(base.join("key"), b"legacy").unwrap();
+    fs::create_dir(base.join("records")).unwrap();
+    disk::CLEANUP_LOCK_COPIES.set(Some(Vec::new()));
+    disk::STOP_FLAT_AFTER.set(Some("VERSION.migrating"));
+    drop(fixture.open());
+    disk::STOP_FLAT_AFTER.set(None);
+    let copies = disk::CLEANUP_LOCK_COPIES.take().unwrap();
+    assert_eq!(
+        copies.len(),
+        1,
+        "the stopped cleanup took the flat lock once"
+    );
+    assert!(base.join("VERSION.migrating").exists() && base.join("lock").exists());
+    drop(fixture.open());
+    for name in ["VERSION", "VERSION.migrating", "key", "lock", "records"] {
+        assert!(!base.join(name).exists(), "{name} left");
+    }
+    drop(copies);
+}
+
 /// A migration interrupted after any step is finished by the next open, and at
 /// no point does a P1 opener see a published VERSION without its key and lock.
 #[test]

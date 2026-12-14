@@ -64,6 +64,83 @@ pub fn command(candidate: &Candidate, args: &[&str]) -> Result<Value, CandidateE
         };
         return graph::clear_failure_after_started(candidate, run);
     }
+    if *action == "sleep" {
+        let run = match *args {
+            ["--run-id", run] | ["--run-id", run, "--json"]
+                if run.len() == 32
+                    && run
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                run
+            }
+            _ => return Err(invalid()),
+        };
+        return graph::sleep(candidate, run);
+    }
+    if *action == "wake" {
+        let mut run: Option<&str> = None;
+        let mut json_flag = false;
+        let mut expected = BTreeMap::<String, String>::new();
+        let mut idx = 0usize;
+        while idx < args.len() {
+            match args[idx] {
+                "--run-id" => {
+                    let Some(value) = args.get(idx + 1).copied() else {
+                        return Err(invalid());
+                    };
+                    if run.is_some()
+                        || value.len() != 32
+                        || !value
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return Err(invalid());
+                    }
+                    run = Some(value);
+                    idx += 2;
+                }
+                "--expect-container" => {
+                    let Some(pair) = args.get(idx + 1).copied() else {
+                        return Err(invalid());
+                    };
+                    let Some((service, id)) = pair.split_once('=') else {
+                        return Err(invalid());
+                    };
+                    let valid_service = !service.is_empty()
+                        && service.len() <= 128
+                        && service
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+                    let valid_id = id.len() == 64
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                    if !valid_service
+                        || !valid_id
+                        || expected.len() >= 32
+                        || expected.insert(service.to_owned(), id.to_owned()).is_some()
+                    {
+                        return Err(invalid());
+                    }
+                    idx += 2;
+                }
+                "--json" => {
+                    if json_flag {
+                        return Err(invalid());
+                    }
+                    json_flag = true;
+                    idx += 1;
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        let Some(run) = run else {
+            return Err(invalid());
+        };
+        let expected_ref = (!expected.is_empty()).then_some(&expected);
+        return graph::wake_with_expected(candidate, run, expected_ref);
+    }
     if *action == "inspect-shutdown-rebase" {
         let run = match *args {
             ["--run-id", run] | ["--run-id", run, "--json"] => run,
@@ -767,6 +844,7 @@ pub fn command(candidate: &Candidate, args: &[&str]) -> Result<Value, CandidateE
     let mut automatic_dependency_slots = false;
     let mut report_started = false;
     let mut returned_at_started = false;
+    let mut restart_in_place = false;
     let mut live_source = false;
     let mut shared_source = false;
     let mut json = false;
@@ -832,6 +910,13 @@ pub fn command(candidate: &Candidate, args: &[&str]) -> Result<Value, CandidateE
                 return Err(invalid());
             }
             report_started = true;
+            continue;
+        }
+        if key == "--restart-in-place" {
+            if restart_in_place || *action != "extend" {
+                return Err(invalid());
+            }
+            restart_in_place = true;
             continue;
         }
         if key == "--returned-at-started" {
@@ -1288,6 +1373,7 @@ pub fn command(candidate: &Candidate, args: &[&str]) -> Result<Value, CandidateE
                         automatic_dependency_slots,
                         report_started,
                         returned_at_started,
+                        restart_in_place,
                     },
                 );
             }

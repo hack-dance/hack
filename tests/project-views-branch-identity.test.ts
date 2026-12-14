@@ -1047,9 +1047,9 @@ test("native authored project: instances by their given name, no guessed URL", a
     branch: null,
   });
   const payload = await serializedProject({ registration, runtime: [] });
-  expect((payload.input_diagnostic as { code: string }).code).toBe(
-    "E_NATIVE_PROJECT_UNSUPPORTED"
-  );
+  // HACK-3022: a readable native-format file is listed without a refusal.
+  expect(payload).not.toHaveProperty("input_diagnostic");
+  expect(payload.defined_services).toEqual([]);
   expect(payload.open_url).toBeNull();
   expect(branchEntries(payload, "native_branch_runtime")).toEqual([
     {

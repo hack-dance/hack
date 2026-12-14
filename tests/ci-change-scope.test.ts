@@ -15,6 +15,11 @@ import {
   touchesDocsSite,
 } from "../scripts/ci-change-scope.ts";
 import { fullPushPlan } from "../scripts/ci-pr-plan.ts";
+import {
+  EMPTY_TEST_POOL_TABLE,
+  formatTestPoolTable,
+  TEST_POOL_TABLE_PATH,
+} from "../scripts/test-pools.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 import { fixtureGitEnv } from "./helpers/fixture-git.ts";
 
@@ -73,6 +78,8 @@ describe("change scope classification", () => {
       ["packages/relay-guest/src/main.zig", "runtime-core"],
       ["packages/hack-vm-protocol/src/lib.rs", "runtime-core"],
       ["packages/hack-vm-agent/src/main.rs", "runtime-core"],
+      ["packages/hack-vmm/src/lib.rs", "runtime-core"],
+      ["packages/hack-image-store/src/lib.rs", "runtime-core"],
       ["tests/models/tla/guest-execution/positive.cfg", "runtime-core"],
       ["scripts/build-hack-local.sh", "runtime-core"],
       // The checkout launcher: local_contract.rs copies it, CI runs it.
@@ -283,6 +290,12 @@ describe("pull request diff", () => {
     expect(changeScope(pullRequestPaths(root) ?? [])).toBe("docs");
     await mkdir(join(root, "tests"), { recursive: true });
     await mkdir(join(root, "packages/db"), { recursive: true });
+    // The plan splits the selection by the checkout's pool table.
+    await mkdir(join(root, "scripts"), { recursive: true });
+    await writeFile(
+      join(root, TEST_POOL_TABLE_PATH),
+      formatTestPoolTable(EMPTY_TEST_POOL_TABLE)
+    );
     const result = Bun.spawnSync(
       [
         process.execPath,
@@ -366,15 +379,22 @@ describe("CI workflow wiring", () => {
 
   test("the changes job exposes every scope output and checks out the merge parent", async () => {
     const changes = (await ciWorkflow()).jobs.changes;
-    const keys = [...Object.keys(fullPushPlan()), "ci_evidence"].sort();
+    const keys = [
+      ...Object.keys(fullPushPlan()),
+      "ci_evidence",
+      "no_docker",
+    ].sort();
     expect(Object.keys(changes?.outputs ?? {}).sort()).toEqual(
-      [...keys, "guest_hosts"].sort()
+      [...keys, "docker_tier", "guest_hosts"].sort()
     );
     for (const key of keys) {
       expect(changes?.outputs?.[key]).toBe(
         `\${{ steps.scope.outputs.${key} }}`
       );
     }
+    expect(changes?.outputs?.docker_tier).toBe(
+      "${{ steps.scope.outputs.docker_tier || steps.scope.outputs.docker_suite }}"
+    );
     const checkout = changes?.steps?.find((step) =>
       String((step as { uses?: string }).uses).startsWith("actions/checkout")
     );
@@ -465,21 +485,35 @@ describe("CI workflow wiring", () => {
       include: "${{ fromJSON(needs.changes.outputs.guest_hosts) }}",
     });
     expect(jobs.changes?.outputs?.guest_hosts).toBe(
-      '${{ steps.scope.outputs.defer_macos == \'true\' && \'[{"os":"ubuntu-latest"}]\' || \'[{"os":"ubuntu-latest"},{"os":"macos-latest"}]\' }}'
+      '${{ (steps.scope.outputs.defer_macos == \'true\' && steps.scope.outputs.guest_macos != \'true\') && \'[{"os":"ubuntu-latest"}]\' || \'[{"os":"ubuntu-latest"},{"os":"macos-latest"}]\' }}'
     );
     expect(
       guest?.steps?.some((step) => step.name === "Test bounded guest protocol")
     ).toBe(true);
-    for (const name of [
-      "runtime-images",
-      "docker-e2e-shard",
-      "linux-process-lifetime",
-    ]) {
+    expect(
+      guest?.steps?.some((step) => step.name === "Test hack-vmm crate")
+    ).toBe(true);
+    expect(
+      guest?.steps?.some((step) => step.name === "Test hack-image-store crate")
+    ).toBe(true);
+    expect(jobs["docker-e2e-shard"]?.needs).toBe("changes");
+    expect(jobs["docker-e2e-shard"]?.if).toBe(
+      "${{ needs.changes.outputs.docker_suite == 'true' && needs.changes.outputs.draft != 'true' }}"
+    );
+    for (const name of ["runtime-images", "linux-process-lifetime"]) {
       expect(jobs[name]?.needs, name).toBe("changes");
       expect(jobs[name]?.if, name).toBe(
-        "${{ needs.changes.outputs.docker_suite == 'true' && needs.changes.outputs.draft != 'true' }}"
+        "${{ needs.changes.outputs.docker_tier == 'true' && needs.changes.outputs.draft != 'true' }}"
       );
     }
+    const noDockerTest = jobs["test-focus"]?.steps?.find(
+      (step) => step.name === "Test global commands without Docker on PATH"
+    );
+    expect(noDockerTest?.if).toBe(
+      "${{ needs.changes.outputs.no_docker == 'true' }}"
+    );
+    expect(jobs.test?.needs).toContain("test-focus");
+    expect(jobs.test?.needs).toContain("docker-e2e");
     expect(jobs["resource-e2e"]?.needs).toBe("changes");
     expect(jobs["resource-e2e"]?.if).toBe(
       "${{ needs.changes.outputs.resource_e2e == 'true' }}"

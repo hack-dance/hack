@@ -201,9 +201,8 @@ during the wait proves nothing either way. Polling continues until the deadline.
 
 Everything that checks whether a claimed process is running uses one predicate,
 `isSharedHostProcessRunning`: the exact PID and birth, not a zombie. The test
-fixtures use the same predicate. A zombie-blind check could see a helper that
-release had correctly reported `stopped` as still alive. That explains the
-Linux-only fixture failure tracked as HACK-1336.
+fixtures use the same predicate, preventing a zombie-blind check from treating a
+helper that release reported as `stopped` as still alive on Linux.
 
 Hack never kills by port number, process name or pattern (`pkill`, `lsof -t | xargs
 kill`). It only signals processes in the captured tree of a birth-verified claim.
@@ -321,7 +320,7 @@ fail when that check is removed.
 
 - Public tunnel readiness against the intended external application route, with
   the trust that route needs. That probe is host- and provider-bound and belongs to
-  the consumer (WU18-P06).
+  the consumer.
 - Branch-specific URL derivation. Callers derive the expected upstream per branch;
   the helper endpoint this library returns is always `http://127.0.0.1:<port>`.
 - PID reuse within one `lstart` second. Birth times have one-second resolution, the
@@ -339,8 +338,8 @@ fail when that check is removed.
   The code does not guarantee that: a stalled tmux server can still apply it, so a
   late kill or window command can reach a newer session of the same instance
   (recovered by `hack down` and `hack up`, not prevented). The README lists each
-  case. A session-ID mutation fence for tmux would close it; it is tracked in
-  HACK-1849 and is not in this slice.
+  case. A session-ID mutation fence for tmux would close this gap, and is not yet
+  implemented.
 - zellij lifecycle sessions. zellij is removed in v5; lifecycle sessions require
   tmux, which creates the session with its ownership token in one step.
 - The daemon. It has no lifecycle surface today; shared helpers are started and

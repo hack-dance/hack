@@ -28,6 +28,7 @@ import {
   token,
   writeExclusive,
 } from "../lib/native-compose-private-state.ts";
+import { isNativeOwnerStderrEntry } from "../lib/native-detached-stderr.ts";
 import {
   type NativeEnvMetadata,
   parseNativeEnvMetadata,
@@ -1298,6 +1299,45 @@ export async function nativeAuthoredLeaseRecordsPending(
       return false;
     }
     throw error;
+  }
+}
+
+/**
+ * HACK-3034: read-only, true when the scope's native home does not exist (no
+ * `hack native setup` has run for it) and the project keeps no native run
+ * state: its run store is absent, or holds only its `.gitignore` and saved
+ * stderr of failed launches. Then no owner, run, lease or recovery can be
+ * retained for this selection, so `hack down` has nothing to stop. The home and
+ * the store are only inspected; nothing is created, locked or repaired. A home
+ * that exists, a store with any other entry, or a read that fails for another
+ * reason returns false, and the normal stop or recovery owner decides.
+ */
+export async function nativeAuthoredHomeAbsentNothingRetained(
+  opts: NativeAuthoredProjectRunScope
+): Promise<boolean> {
+  try {
+    await lstat(opts.nativeHome);
+    return false;
+  } catch (error) {
+    if (!hasCode(error, "ENOENT")) {
+      return false;
+    }
+  }
+  const internal = join(opts.projectDir, ".internal");
+  const runs = join(internal, "native-authored-runs");
+  try {
+    // A file or link in place of either folder is not "no state": the stop
+    // owner refuses it as an unsafe artifact (HACK-2997), so leave it to it.
+    for (const path of [internal, runs]) {
+      if (!(await lstat(path)).isDirectory()) {
+        return false;
+      }
+    }
+    return (await readdir(runs)).every(
+      (name) => name === ".gitignore" || isNativeOwnerStderrEntry(name)
+    );
+  } catch (error) {
+    return hasCode(error, "ENOENT");
   }
 }
 

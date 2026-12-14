@@ -17,7 +17,9 @@ import {
   type StaleMuxEnvironment,
 } from "../mux/private-environment.ts";
 import { childEnvironment } from "./child-environment.ts";
+import { composeEnvOverrideAdoptionBound } from "./compose-env-at-rest.ts";
 import {
+  clearLooseEnvLayerWarningThrottle,
   displayPath,
   MACHINE_LOCAL_LAYER_NAME,
   PLAINTEXT_DOTENV_NAME,
@@ -63,6 +65,9 @@ import {
 type Holds =
   | "machine-local env values"
   | "plaintext env values"
+  | "generated env state"
+  | "generated Compose env override"
+  | "generated Compose override"
   | "the project env key"
   | "an encrypted secret store"
   | "an encrypted store key";
@@ -70,6 +75,12 @@ type Holds =
 type Candidate = {
   readonly path: string;
   readonly holds: Holds;
+  /**
+   * When set, loose permissions are still reported, but `--fix` does not
+   * `chmod` the file (for example, a saved `hack config adopt` generation
+   * pins the file's mode and ctime in its integrity proof).
+   */
+  readonly modeFixBlockedReason?: string;
   /**
    * Inside a checkout: the ignore file and entry that keep it out of git.
    * Null for files outside any project tree (git common dir, Hack home).
@@ -262,6 +273,19 @@ function rawShown(
   return isOutside(rel) ? path : rel;
 }
 
+const GENERATED_ENV_STATE_FILE = ".env.state.json";
+const GENERATED_COMPOSE_ENV_OVERRIDE =
+  /^(?:(?:compose\.env|foreground-env\.[0-9a-f]{64})\.override|compose\.remote\.override\.[^/]+)\.yml$/;
+const GENERATED_COMPOSE_OVERRIDE = /^compose(?:\.[^/]+)?\.override\.yml$/;
+const ADOPTION_PINNED_INTERNAL_OVERRIDES = new Set([
+  "compose.env.override.yml",
+  "compose.runtime.override.yml",
+]);
+const ADOPTION_PINNED_BRANCH_OVERRIDE =
+  /^compose\.[^/]+\.runtime\.override\.yml$/;
+const ADOPTION_PINNED_MODE_FIX_REASON =
+  "a saved 'hack config adopt' generation pins this file's mode and metadata, so automatic mode fixes leave it unchanged until adoption is rolled back";
+
 /** What a file in `.hack` holds, or null when it holds no env values. */
 function holdsForProjectFile(name: string): Holds | null {
   if (LOCAL_LAYER.test(name)) {
@@ -271,6 +295,80 @@ function holdsForProjectFile(name: string): Holds | null {
     return "plaintext env values";
   }
   return null;
+}
+
+/** What a generated Compose override file in `.hack/.internal` or `.hack/.branch` holds. */
+function holdsForGeneratedComposeOverride(name: string): Holds | null {
+  if (GENERATED_COMPOSE_ENV_OVERRIDE.test(name)) {
+    return "generated Compose env override";
+  }
+  if (GENERATED_COMPOSE_OVERRIDE.test(name)) {
+    return "generated Compose override";
+  }
+  return null;
+}
+
+/** True when a generated override file's mode/ctime can be pinned by a saved adoption proof. */
+function isAdoptionPinnedOverrideName(opts: {
+  readonly kind: "internal" | "branch";
+  readonly name: string;
+}): boolean {
+  return opts.kind === "internal"
+    ? ADOPTION_PINNED_INTERNAL_OVERRIDES.has(opts.name)
+    : ADOPTION_PINNED_BRANCH_OVERRIDE.test(opts.name);
+}
+
+/** Lists generated override candidates in a real (non-symlink) subdirectory of `.hack`. */
+async function generatedOverrideCandidates(opts: {
+  readonly directory: string;
+  readonly kind: "internal" | "branch";
+  readonly adoptionBound: boolean;
+  readonly onReadError?: (failure: {
+    readonly path: string;
+    readonly error: unknown;
+  }) => void;
+}): Promise<Candidate[]> {
+  let stats: Awaited<ReturnType<typeof lstat>>;
+  try {
+    stats = await lstat(opts.directory);
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      opts.onReadError?.({ path: opts.directory, error });
+    }
+    return [];
+  }
+  if (!(stats.isDirectory() && !stats.isSymbolicLink())) {
+    return [];
+  }
+  let names: string[];
+  try {
+    names = await readdir(opts.directory);
+  } catch (error: unknown) {
+    opts.onReadError?.({ path: opts.directory, error });
+    return [];
+  }
+  return names.flatMap((name): Candidate[] => {
+    const holds = holdsForGeneratedComposeOverride(name);
+    if (!holds) {
+      return [];
+    }
+    const modeFixBlockedReason =
+      opts.adoptionBound &&
+      isAdoptionPinnedOverrideName({ kind: opts.kind, name })
+        ? ADOPTION_PINNED_MODE_FIX_REASON
+        : undefined;
+    return [
+      {
+        path: join(opts.directory, name),
+        holds,
+        ...(modeFixBlockedReason ? { modeFixBlockedReason } : {}),
+        // Managed gitignore/info-exclude checks handle `.internal/` and `.branch/`;
+        // secrets-hygiene here checks and repairs only file permissions and links.
+        ignore: null,
+      },
+    ];
+  });
 }
 
 async function projectCandidates(opts: {
@@ -284,6 +382,18 @@ async function projectCandidates(opts: {
     ? await readdir(projectDir).catch(() => [] as string[])
     : [];
   const candidates: Candidate[] = names.flatMap((name): Candidate[] => {
+    if (name === GENERATED_ENV_STATE_FILE) {
+      return [
+        {
+          path: join(projectDir, name),
+          holds: "generated env state",
+          // Managed `.hack/.gitignore` and tracking checks in
+          // `doctor-generated-files.ts` own `.env.state.json` gitignore rules;
+          // secrets-hygiene checks and repairs only file mode and links here.
+          ignore: null,
+        },
+      ];
+    }
     const holds = holdsForProjectFile(name);
     return holds
       ? [
@@ -299,6 +409,21 @@ async function projectCandidates(opts: {
         ]
       : [];
   });
+  if (opts.inspectProjectDir) {
+    const adoptionBound = await composeEnvOverrideAdoptionBound({ projectDir });
+    candidates.push(
+      ...(await generatedOverrideCandidates({
+        directory: join(projectDir, ".internal"),
+        kind: "internal",
+        adoptionBound,
+      })),
+      ...(await generatedOverrideCandidates({
+        directory: join(projectDir, ".branch"),
+        kind: "branch",
+        adoptionBound,
+      }))
+    );
+  }
   candidates.push({
     path: join(projectRoot, PROJECT_ENV_KEY_FILENAME),
     holds: "the project env key",
@@ -343,6 +468,16 @@ function fileFindings(opts: {
   }
   if ((stats.mode & 0o077) === 0) {
     return [];
+  }
+  if (candidate.modeFixBlockedReason) {
+    return [
+      {
+        status: "warn",
+        path: candidate.path,
+        message: `${name} holds ${candidate.holds} and is readable or writable by other users (mode ${octal(stats.mode)}); ${candidate.modeFixBlockedReason}.`,
+        fix: null,
+      },
+    ];
   }
   const mode = stats.mode & 0o7700;
   return [
@@ -1282,4 +1417,227 @@ function describeApplied(opts: {
     default:
       return `Removed stale terminal-session env payload ${displayPath(opts.path)}`;
   }
+}
+
+export type ProjectEnvPermFixedItem = {
+  readonly path: string;
+  readonly previousMode: string;
+  readonly mode: string;
+};
+
+export type ProjectEnvPermAlreadyPrivateItem = {
+  readonly path: string;
+  readonly mode: string;
+};
+
+export type ProjectEnvPermSkippedItem = {
+  readonly path: string;
+  readonly mode: string | null;
+  readonly reason: string;
+};
+
+export type ProjectEnvPermsFixResult = {
+  readonly fixed: readonly ProjectEnvPermFixedItem[];
+  readonly alreadyPrivate: readonly ProjectEnvPermAlreadyPrivateItem[];
+  readonly skipped: readonly ProjectEnvPermSkippedItem[];
+  readonly errors: readonly ProjectEnvPermSkippedItem[];
+};
+
+const TARGET_PRIVATE_MODE = 0o600;
+
+async function projectEnvPermCandidates(opts: {
+  readonly project: NonNullable<SecretsHygieneScope["project"]>;
+  readonly errors: ProjectEnvPermSkippedItem[];
+}): Promise<Candidate[]> {
+  const { projectDir } = opts.project;
+  const recordReadError = (failure: {
+    readonly path: string;
+    readonly error: unknown;
+  }) => {
+    opts.errors.push({
+      path: shown(failure.path, opts.project),
+      mode: null,
+      reason:
+        failure.error instanceof Error
+          ? failure.error.message
+          : "failed to list directory",
+    });
+  };
+  let names: string[];
+  try {
+    names = await readdir(projectDir);
+  } catch (error: unknown) {
+    recordReadError({ path: projectDir, error });
+    names = [];
+  }
+  const candidates: Candidate[] = names.flatMap((name): Candidate[] => {
+    if (name === GENERATED_ENV_STATE_FILE) {
+      return [
+        {
+          path: join(projectDir, name),
+          holds: "generated env state",
+          ignore: null,
+        },
+      ];
+    }
+    const holds = holdsForProjectFile(name);
+    return holds ? [{ path: join(projectDir, name), holds, ignore: null }] : [];
+  });
+  const adoptionBound = await composeEnvOverrideAdoptionBound({
+    projectDir,
+  });
+  candidates.push(
+    ...(await generatedOverrideCandidates({
+      directory: join(projectDir, ".internal"),
+      kind: "internal",
+      adoptionBound,
+      onReadError: recordReadError,
+    })),
+    ...(await generatedOverrideCandidates({
+      directory: join(projectDir, ".branch"),
+      kind: "branch",
+      adoptionBound,
+      onReadError: recordReadError,
+    }))
+  );
+  return candidates.sort((left, right) => left.path.localeCompare(right.path));
+}
+
+async function fixProjectEnvPermCandidate(opts: {
+  readonly candidate: Candidate;
+  readonly project: NonNullable<SecretsHygieneScope["project"]>;
+  readonly uid: number | null;
+  readonly fixed: ProjectEnvPermFixedItem[];
+  readonly alreadyPrivate: ProjectEnvPermAlreadyPrivateItem[];
+  readonly skipped: ProjectEnvPermSkippedItem[];
+  readonly errors: ProjectEnvPermSkippedItem[];
+}): Promise<void> {
+  const label = shown(opts.candidate.path, opts.project);
+  let stats: Awaited<ReturnType<typeof lstat>>;
+  try {
+    stats = await lstat(opts.candidate.path);
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      opts.errors.push({
+        path: label,
+        mode: null,
+        reason:
+          error instanceof Error ? error.message : "failed to inspect file",
+      });
+    }
+    return;
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    opts.skipped.push({
+      path: label,
+      mode: null,
+      reason: "not a regular file",
+    });
+    return;
+  }
+  if (opts.uid !== null && stats.uid !== opts.uid) {
+    opts.skipped.push({
+      path: label,
+      mode: octal(stats.mode),
+      reason: "owned by another user",
+    });
+    return;
+  }
+  if ((stats.mode & 0o077) === 0) {
+    opts.alreadyPrivate.push({ path: label, mode: octal(stats.mode) });
+    return;
+  }
+  if (opts.candidate.modeFixBlockedReason) {
+    opts.skipped.push({
+      path: label,
+      mode: octal(stats.mode),
+      reason: opts.candidate.modeFixBlockedReason,
+    });
+    return;
+  }
+  try {
+    const updated = await tightenMode({
+      kind: "chmod",
+      path: opts.candidate.path,
+      stats,
+      mode: TARGET_PRIVATE_MODE,
+    });
+    if (updated) {
+      opts.fixed.push({
+        path: label,
+        previousMode: octal(stats.mode),
+        mode: octal(TARGET_PRIVATE_MODE),
+      });
+    } else {
+      opts.skipped.push({
+        path: label,
+        mode: octal(stats.mode),
+        reason: "file changed during permission update",
+      });
+    }
+  } catch (error: unknown) {
+    opts.errors.push({
+      path: label,
+      mode: octal(stats.mode),
+      reason:
+        error instanceof Error ? error.message : "failed to update file mode",
+    });
+  }
+}
+
+/**
+ * Focused permission repair (`hack env fix-perms`, HACK-3250): sets mode 0600
+ * on group/other-readable machine-local env layers, plaintext `.hack/.env*`
+ * files, and generated env/override files in `.hack/` owned by the current
+ * user. Never follows symlinks, never edits file contents or `.gitignore`, and
+ * leaves adoption-pinned overrides untouched until adoption is rolled back.
+ */
+export async function fixProjectEnvFilePerms(opts: {
+  readonly projectRoot: string;
+  readonly projectDir: string;
+  readonly throttleDir?: string;
+}): Promise<ProjectEnvPermsFixResult> {
+  const project = {
+    projectRoot: opts.projectRoot,
+    projectDir: opts.projectDir,
+  };
+  const fixed: ProjectEnvPermFixedItem[] = [];
+  const alreadyPrivate: ProjectEnvPermAlreadyPrivateItem[] = [];
+  const skipped: ProjectEnvPermSkippedItem[] = [];
+  const errors: ProjectEnvPermSkippedItem[] = [];
+
+  const dirInfo = await lstat(opts.projectDir).catch(() => null);
+  if (!(dirInfo?.isDirectory() && !dirInfo.isSymbolicLink())) {
+    errors.push({
+      path: shown(opts.projectDir, project),
+      mode: null,
+      reason: ".hack is a symlink or not a directory",
+    });
+    return { fixed, alreadyPrivate, skipped, errors };
+  }
+
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const candidates = await projectEnvPermCandidates({ project, errors });
+
+  for (const candidate of candidates) {
+    await fixProjectEnvPermCandidate({
+      candidate,
+      project,
+      uid,
+      fixed,
+      alreadyPrivate,
+      skipped,
+      errors,
+    });
+  }
+
+  if (errors.length === 0 && (fixed.length > 0 || skipped.length === 0)) {
+    await clearLooseEnvLayerWarningThrottle({
+      projectDir: opts.projectDir,
+      throttleDir: opts.throttleDir,
+    });
+  }
+
+  return { fixed, alreadyPrivate, skipped, errors };
 }

@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { HackCliError } from "../src/lib/cli-result.ts";
 import { isRecord } from "../src/lib/guards.ts";
 import type { NativeComposeIngressBinding } from "../src/lib/native-compose-ingress.ts";
 import { renderNativeCompose } from "../src/lib/native-compose-renderer.ts";
@@ -1154,4 +1155,70 @@ test("non-retiring saved stop proof respects a foreign handoff of a retired prev
     })
   ).rejects.toThrow();
   await foreign.rollback(handoff);
+});
+
+test("an admission without the global proxy reports the missing proxy, not a routing refusal (HACK-3016)", async () => {
+  const missing = new HackCliError({
+    code: "E_GLOBAL_INFRA_DOWN",
+    message:
+      "This project routes through Hack's global proxy, which is not installed on this Docker engine. Run `hack global install` once on this machine to start it, then retry.",
+    detail: { service: "caddy", next: "hack global install" },
+  });
+  const admit = async (answer: () => Promise<HackCliError | null>) => {
+    const checks = probes();
+    checks.loseIngress();
+    let asked = 0;
+    const result = prepareNativeComposeRouteOwner({
+      ...fixture(),
+      owner: OWNER,
+      previous: [],
+      io: {
+        ...checks.io,
+        missingProxy: () => {
+          asked += 1;
+          return answer();
+        },
+      },
+    });
+    return { result, asked: () => asked, events: checks.events };
+  };
+  const absent = await admit(async () => missing);
+  await expect(absent.result).rejects.toBe(missing);
+  expect(absent.asked()).toBe(1);
+  expect(absent.events).toEqual(["ingress-select"]);
+  // A present proxy, or a read that could not tell, keeps the routing refusal.
+  for (const answer of [
+    async () => null,
+    async () => {
+      throw new Error("engine unreadable");
+    },
+  ]) {
+    const kept = await admit(answer);
+    await expect(kept.result).rejects.toBeInstanceOf(NativeComposeRoutingError);
+    expect(kept.asked()).toBe(1);
+  }
+  await expect(readdir(join(root, "compose-routing"))).rejects.toThrow();
+});
+
+test("a claimed hostname keeps its own refusal and never asks about the global proxy (HACK-3016)", async () => {
+  await (await claims(OTHER)).acquire({
+    hostnames: ["fixture.dev.test"],
+    generationIdentity: NEXT,
+  });
+  const checks = probes();
+  let asked = 0;
+  const admission = prepareNativeComposeRouteOwner({
+    ...fixture(),
+    owner: OWNER,
+    previous: [],
+    io: {
+      ...checks.io,
+      missingProxy: async () => {
+        asked += 1;
+        return null;
+      },
+    },
+  });
+  await expect(admission).rejects.toBeInstanceOf(NativeComposeRouteClaimError);
+  expect(asked).toBe(0);
 });

@@ -26,6 +26,7 @@ export const MACHINE_SCHEMAS = {
   dataExport: "hack.data-export.v1",
   dataImport: "hack.data-import.v1",
   dataCleanup: "hack.data-cleanup.v1",
+  desktop: "hack.desktop.v1",
 } as const;
 
 export function machineSuccess<T extends object>(opts: {

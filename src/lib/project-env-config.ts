@@ -46,7 +46,11 @@ import {
 import { childEnvironment } from "./child-environment.ts";
 import { ClosedCliError, HackCliError } from "./cli-result.ts";
 import { resolveGlobalConfigPath } from "./config-paths.ts";
-import { parseDotEnv, serializeDotEnv } from "./env.ts";
+import {
+  parseDotEnv,
+  serializeDotEnv,
+  serializeGeneratedDotEnv,
+} from "./env.ts";
 import { withEnvLayerLock } from "./env-layer-lock.ts";
 import { readMigrationFile } from "./env-migration-files.ts";
 import {
@@ -66,7 +70,6 @@ import {
   readAtomicWriteTargetText,
   readOptionalTextFile,
   readTextFile,
-  writeTextFile,
   writeTextFileAtomicIfChanged,
   writeTextFileIfChanged,
 } from "./fs.ts";
@@ -6259,16 +6262,15 @@ export async function materializeProjectEnv(opts: {
     scopeName: opts.serviceName,
   });
   const envPath = resolve(opts.projectDir, PROJECT_ENV_FILENAME);
-  const text = serializeDotEnv(selectedEnv);
+  const text = serializeGeneratedDotEnv(selectedEnv);
   await ensureHackGitInfoExclude({ projectDir: opts.projectDir });
   await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
   // Mode 0600, atomic replace; a symlinked .env or .hack is refused.
   const changed = (
     await writePrivateEnvFileIfChanged({ envFile: envPath, text })
   ).changed;
-  await ensureDir(
-    dirname(resolveProjectEnvStatePath({ projectDir: opts.projectDir }))
-  );
+  const statePath = resolveProjectEnvStatePath({ projectDir: opts.projectDir });
+  await ensureDir(dirname(statePath));
   const stateText = `${JSON.stringify(
     {
       version: 1,
@@ -6281,11 +6283,7 @@ export async function materializeProjectEnv(opts: {
     2
   )}\n`;
   await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
-  await writeTextFile(
-    resolveProjectEnvStatePath({ projectDir: opts.projectDir }),
-    stateText,
-    0o600
-  );
+  await writePrivateEnvFileIfChanged({ envFile: statePath, text: stateText });
   return {
     envPath,
     changed,
@@ -12223,13 +12221,13 @@ export async function classifyMaterializedDotenv(opts: {
   if (!stateRead.ok) {
     return "unknown";
   }
-  const generated = serializeDotEnv(
-    selectProjectEnvValues({
-      resolved,
-      scopeName: stateRead.state.selectedService,
-    })
-  );
-  return generated === text ? "current" : "differs";
+  const selected = selectProjectEnvValues({
+    resolved,
+    scopeName: stateRead.state.selectedService,
+  });
+  const generated = serializeGeneratedDotEnv(selected);
+  const legacyGenerated = serializeDotEnv(selected);
+  return text === generated || text === legacyGenerated ? "current" : "differs";
 }
 
 /**

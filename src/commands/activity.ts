@@ -119,12 +119,20 @@ function formatActivityLine(entry: ActivityRecord): string {
   const target = entry.project
     ? `${entry.project}${entry.branch ? ` (${entry.branch})` : ""}`
     : "(unregistered project)";
-  const failed =
-    entry.failed_services.length > 0
-      ? `  failed: ${entry.failed_services.join(", ")}`
-      : "";
+  const backend = (entry.backend ?? "-").padEnd(7);
+  const details: string[] = [];
+  if (entry.error_code) {
+    details.push(`error: ${entry.error_code}`);
+  }
+  if (entry.phase) {
+    details.push(`phase: ${entry.phase}`);
+  }
+  if (entry.failed_services.length > 0) {
+    details.push(`failed: ${entry.failed_services.join(", ")}`);
+  }
+  const suffix = details.length > 0 ? `  ${details.join("  ")}` : "";
   const seconds = (entry.duration_ms / 1000).toFixed(1);
-  return `${entry.ts}  ${entry.action.padEnd(7)}  ${entry.outcome.padEnd(11)}  ${entry.origin.padEnd(9)}  ${seconds}s  ${target}${failed}`;
+  return `${entry.ts}  ${entry.action.padEnd(7)}  ${entry.outcome.padEnd(11)}  ${entry.origin.padEnd(9)}  ${backend}  ${seconds}s  ${target}${suffix}`;
 }
 
 export const activityCommand = withHandler(activitySpec, handleActivity);

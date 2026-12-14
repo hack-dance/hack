@@ -2626,7 +2626,8 @@ const nativeNetworkFixture = {
       await noForward(
         primary,
         ["up", "--detach", "--json"],
-        "Native execution inputs are invalid or changed",
+        // HACK-3020: `up` prints the diagnostic `config validate` reports.
+        "disconnected_endpoint_target",
         "disconnected_endpoint"
       );
       await Bun.write(primary.path, primary.text);

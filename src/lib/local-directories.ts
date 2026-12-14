@@ -3,7 +3,7 @@ import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, posix, relative, resolve, sep } from "node:path";
 import { YAML } from "bun";
 import { HackCliError } from "./cli-result.ts";
-import { ensureDir, readTextFile, writeTextFileIfChanged } from "./fs.ts";
+import { ensureDir, readTextFile, writeTextFileAtomicIfChanged } from "./fs.ts";
 import { isRecord } from "./guards.ts";
 
 /**
@@ -681,7 +681,12 @@ export async function withLocalDirectoriesOverride(opts: {
   const internalDir = resolve(opts.project.projectDir, ".internal");
   await ensureDir(internalDir, 0o700);
   const overridePath = resolve(internalDir, OVERRIDE_FILENAME);
-  await writeTextFileIfChanged(overridePath, YAML.stringify(override), 0o600);
+  await writeTextFileAtomicIfChanged(overridePath, YAML.stringify(override), {
+    createMode: 0o600,
+    tightenExisting: true,
+    noFollowTarget: true,
+    staging: "sibling",
+  });
   return [...opts.composeFiles, overridePath];
 }
 

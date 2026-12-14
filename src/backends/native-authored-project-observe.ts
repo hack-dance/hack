@@ -74,6 +74,7 @@ function observedItem(
   opts: {
     readonly includeReadiness: boolean | undefined;
     readonly httpsPort: number | null | undefined;
+    readonly preferredHostname: string | undefined;
   }
 ): Item {
   const observation = current.observations?.[service];
@@ -84,6 +85,7 @@ function observedItem(
   const address = nativeAuthoredRouteAddress({
     route: resource.routing,
     httpsPort: opts.httpsPort,
+    preferred: opts.preferredHostname,
   });
   return {
     service,
@@ -107,6 +109,11 @@ export async function nativeAuthoredProjectPs(input: {
   readonly includeReadiness?: boolean;
   /** The machine's native HTTPS port; a routed service's `address` needs it. */
   readonly httpsPort?: number | null;
+  /**
+   * The host `hack open` gives (HACK-3048). A routed service's `address`
+   * shows it when the run serves it, and the route's first host otherwise.
+   */
+  readonly preferredHostname?: string;
   readonly invoke?: typeof invokeNativeRuntime;
   /** Control seam; production always uses the held saved-status owner. */
   readonly withStatus?: typeof withNativeAuthoredProjectStatus;
@@ -220,6 +227,7 @@ export async function nativeAuthoredProjectPs(input: {
                 observedItem(current, service, {
                   includeReadiness: input.includeReadiness,
                   httpsPort: input.httpsPort,
+                  preferredHostname: input.preferredHostname,
                 })
             );
             await check();

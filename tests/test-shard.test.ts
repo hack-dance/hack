@@ -5,6 +5,12 @@ import { dirname, join, resolve } from "node:path";
 import { fullPushPlan } from "../scripts/ci-pr-plan.ts";
 import { CI_JOBS } from "../scripts/prerelease-plan.ts";
 import {
+  EMPTY_TEST_POOL_TABLE,
+  formatTestPoolTable,
+  TEST_POOL_TABLE_PATH,
+  type TestPoolTable,
+} from "../scripts/test-pools.ts";
+import {
   bunFilesRan,
   bunTestFile,
   classifyFileRun,
@@ -63,11 +69,20 @@ const FIXTURE_SUITES: readonly TestSuite[] = [
   { id: "db", cwd: "packages/db", root: "packages/db" },
 ];
 
-/** A throwaway Git work tree with test files; nothing is committed. */
+/** A pool table that names only the files of the given parts. */
+function poolTable(macos: Partial<TestPoolTable> = {}): TestPoolTable {
+  return { ...EMPTY_TEST_POOL_TABLE, ...macos };
+}
+
+/**
+ * A throwaway Git work tree with test files; nothing is committed. It holds
+ * an empty duration table and a pool table (empty unless `pools` is given).
+ */
 async function fixtureRepo(opts: {
   readonly files: readonly string[];
   readonly gitignore?: string;
   readonly durations?: Record<string, number>;
+  readonly pools?: Partial<TestPoolTable>;
 }): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "hack-test-shard-"));
   owned.push(root);
@@ -92,6 +107,10 @@ async function fixtureRepo(opts: {
   await writeFile(
     join(root, DURATION_TABLE_PATH),
     formatDurationTable({ source: "fixture", seconds: opts.durations ?? {} })
+  );
+  await writeFile(
+    join(root, TEST_POOL_TABLE_PATH),
+    formatTestPoolTable(poolTable(opts.pools))
   );
   return root;
 }
@@ -415,8 +434,11 @@ describe("test shard coverage check", () => {
 });
 
 describe("pooled layout and focused runs (HACK-1960)", () => {
-  async function sourceRepo(sources: Record<string, string>): Promise<string> {
-    const root = await fixtureRepo({ files: Object.keys(sources) });
+  async function sourceRepo(
+    sources: Record<string, string>,
+    pools?: Partial<TestPoolTable>
+  ): Promise<string> {
+    const root = await fixtureRepo({ files: Object.keys(sources), pools });
     for (const [path, text] of Object.entries(sources)) {
       await mkdir(dirname(join(root, path)), { recursive: true });
       await writeFile(join(root, path), text);
@@ -475,49 +497,96 @@ describe("pooled layout and focused runs (HACK-1960)", () => {
     ).toThrow("needs more than");
   });
 
-  test("keeps platform-sensitive files, directly or through test helpers, in the macOS pool", async () => {
-    const root = await sourceRepo({
-      "tests/direct.test.ts":
+  // Every word the retired pattern matched, in a comment and in a string.
+  const OLD_PATTERN_WORDS = [
+    "// process.platform platform() darwin macOS launchctl osascript",
+    "// sandbox-exec keychain /private/tmp /private/var lsof pgrep sysctl",
+    "// kqueue fsevents",
+    'export const words = "darwin macOS lsof pgrep /private/tmp keychain";',
+    "",
+  ].join("\n");
+
+  test("the pool table alone decides the pool: every macOS part, and nothing a source says", async () => {
+    const sources = {
+      "tests/platform.test.ts": "",
+      "tests/cli-paths.test.ts": "",
+      "tests/stated.test.ts": "",
+      "tests/unreviewed.test.ts": "",
+      "tests/linux-stated.test.ts": "",
+      "tests/linux-unreviewed.test.ts": "",
+      // Not in the table: Linux, whatever the source says.
+      "tests/gated-unlisted.test.ts":
         'test.skipIf(process.platform !== "darwin")("x", () => {});\n',
-      "tests/indirect.test.ts": 'import { lsofRows } from "./helpers/lsof";\n',
-      "tests/helpers/lsof.ts": 'export const lsofRows = ["lsof", "-nP"];\n',
-      "tests/product.test.ts": 'import { x } from "../src/x.ts";\n',
-      "src/x.ts": "export const x = process.platform;\n",
+      "tests/wordy.test.ts": `import "./helpers/wordy";\n${OLD_PATTERN_WORDS}`,
+      "tests/helpers/wordy.ts": OLD_PATTERN_WORDS,
       "tests/plain.test.ts": 'import { expect, test } from "bun:test";\n',
       "packages/db/tests/smoke.test.ts": "",
+    };
+    const root = await sourceRepo(sources, {
+      macos_platform: ["tests/platform.test.ts"],
+      macos_cli_paths: ["tests/cli-paths.test.ts"],
+      macos_stated: { "tests/stated.test.ts": "fixture reason" },
+      linux_stated: { "tests/linux-stated.test.ts": "fixture reason" },
+      macos_unreviewed: ["tests/unreviewed.test.ts"],
+      linux_unreviewed: ["tests/linux-unreviewed.test.ts"],
     });
-    const macos = await buildVerifiedPlan({
-      repoRoot: root,
-      count: 1,
-      suites: FIXTURE_SUITES,
-      pool: "macos",
+    const plans = async () => ({
+      macos: await buildVerifiedPlan({
+        repoRoot: root,
+        count: 1,
+        suites: FIXTURE_SUITES,
+        pool: "macos",
+      }),
+      linux: await buildVerifiedPlan({
+        repoRoot: root,
+        count: 2,
+        suites: FIXTURE_SUITES,
+        pool: "linux",
+      }),
     });
-    const linux = await buildVerifiedPlan({
-      repoRoot: root,
-      count: 2,
-      suites: FIXTURE_SUITES,
-      pool: "linux",
-    });
+    const { macos, linux } = await plans();
     expect(macos.scope).toEqual([
-      "tests/direct.test.ts",
-      "tests/indirect.test.ts",
+      "tests/cli-paths.test.ts",
+      "tests/platform.test.ts",
+      "tests/stated.test.ts",
+      "tests/unreviewed.test.ts",
     ]);
-    // Product code is not read: the test decides what it observes.
     expect(linux.scope).toEqual([
       "packages/db/tests/smoke.test.ts",
+      "tests/gated-unlisted.test.ts",
+      "tests/linux-stated.test.ts",
+      "tests/linux-unreviewed.test.ts",
       "tests/plain.test.ts",
-      "tests/product.test.ts",
+      "tests/wordy.test.ts",
     ]);
     expectExactPartition({ shards: linux.shards, files: linux.scope });
-    // An explicit entry moves a file the pattern misses.
+
+    // Adding or removing a comment or a string, in a test file or in a helper
+    // many tests import, moves nothing (HACK-3043).
+    await writeFile(join(root, "tests/helpers/wordy.ts"), "export {};\n");
+    await writeFile(
+      join(root, "tests/plain.test.ts"),
+      `import "./helpers/wordy";\n${OLD_PATTERN_WORDS}`
+    );
+    await writeFile(
+      join(root, "tests/platform.test.ts"),
+      "// no platform word left\n"
+    );
+    const after = await plans();
+    expect(after.macos.scope).toEqual(macos.scope);
+    expect(after.linux.scope).toEqual(linux.scope);
+
+    // The seam replaces the checked-in table.
     const pinned = await buildVerifiedPlan({
       repoRoot: root,
       count: 1,
       suites: FIXTURE_SUITES,
       pool: "macos",
-      macosFiles: { "tests/plain.test.ts": "fixture reason" },
+      pools: poolTable({
+        macos_stated: { "tests/plain.test.ts": "fixture reason" },
+      }),
     });
-    expect(pinned.scope).toContain("tests/plain.test.ts");
+    expect(pinned.scope).toEqual(["tests/plain.test.ts"]);
     // A both-pool entry runs on each host; the coverage check still holds.
     for (const pool of ["macos", "linux"] as const) {
       const both = await buildVerifiedPlan({
@@ -529,6 +598,31 @@ describe("pooled layout and focused runs (HACK-1960)", () => {
       });
       expect(both.scope).toContain("tests/plain.test.ts");
     }
+  });
+
+  test("a pooled plan refuses a checkout without a readable pool table; the full layout needs none", async () => {
+    const root = await sourceRepo({ "tests/a.test.ts": "" });
+    const pooled = () =>
+      buildVerifiedPlan({
+        repoRoot: root,
+        count: 1,
+        suites: FIXTURE_SUITES,
+        pool: "linux",
+      });
+    await writeFile(join(root, TEST_POOL_TABLE_PATH), "{}\n");
+    await expect(pooled()).rejects.toThrow(
+      "test shard: scripts/test-pools.json must carry the schema hack.test-pools.v1."
+    );
+    await rm(join(root, TEST_POOL_TABLE_PATH));
+    await expect(pooled()).rejects.toThrow(
+      "test shard: scripts/test-pools.json is missing."
+    );
+    const full = await buildVerifiedPlan({
+      repoRoot: root,
+      count: 1,
+      suites: FIXTURE_SUITES,
+    });
+    expect(full.scope).toEqual(["tests/a.test.ts"]);
   });
 
   test("focus selects files naming the sources directly, through helpers or scripts, not scenario fixtures", async () => {
@@ -1134,6 +1228,27 @@ describe("test shard per-file bun test process", () => {
     expect(failed.stopped).toBe(false);
   }, 30_000);
 
+  test("an early process exit fails the native-authored test file", async () => {
+    const root = await bunFixture();
+    const file = "tests/native-authored-exit.test.ts";
+    const runFile = bunTestFile({
+      repoRoot: root,
+      suites: FIXTURE_SUITES,
+      quiet: true,
+    });
+    for (const code of [1, 0]) {
+      await writeFile(
+        join(root, file),
+        `import { test } from "bun:test";\ntest("exit", () => process.exit(${code}));\n`
+      );
+      const run = await runFile({ file, signal: new AbortController().signal });
+      expect(run.exitCode).toBe(code);
+      expect(classifyFileRun({ run, stopReason: null })).toBe(
+        code === 0 ? "file-count" : "fail"
+      );
+    }
+  }, 30_000);
+
   test("stops a hung file when its signal aborts", async () => {
     const root = await bunFixture();
     const controller = new AbortController();
@@ -1220,6 +1335,73 @@ describe("hosted test CI fan-in", () => {
     );
     expect(wrong.exitCode).toBe(2);
   }, 30_000);
+  test("a ready native-authored PR runs that Mac family and reports only the other deferrals", async () => {
+    const selected = "tests/native-authored-project-start-recovery.test.ts";
+    const linux = "packages/db/tests/smoke.test.ts";
+    const other = "tests/local-network-hint.test.ts";
+    const env = {
+      ...process.env,
+      GITHUB_STEP_SUMMARY: "",
+      HACK_TEST_DRAFT: "false",
+      HACK_TEST_DEFER_MACOS: "true",
+      HACK_TEST_AUTHORED_MACOS: "true",
+      HACK_TEST_SELECTION: JSON.stringify([selected, linux, other]),
+    };
+    const target = (index: number, extra: Record<string, string> = {}) =>
+      Bun.spawnSync(
+        [
+          process.execPath,
+          "scripts/test-shard.ts",
+          "plan",
+          `--shard=${index}/8`,
+          "--layout=pooled",
+        ],
+        {
+          cwd: repoRoot,
+          env: { ...env, ...extra },
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 15_000,
+        }
+      );
+    const first = target(1);
+    const macos = await buildVerifiedPlan({
+      repoRoot,
+      count: 1,
+      pool: "macos",
+    });
+    const files = first.stdout.toString().trim().split("\n");
+    expect(first.exitCode, first.stderr.toString()).toBe(0);
+    expect(files.sort()).toEqual(
+      macos.scope
+        .filter((file) => file.startsWith("tests/native-authored-"))
+        .sort()
+    );
+    expect(files).toContain(selected);
+    expect(files).toContain("tests/native-authored-project-start.test.ts");
+    expect(target(2).exitCode).toBe(2);
+    expect(target(1, { HACK_TEST_DRAFT: "true" }).exitCode).toBe(2);
+    expect(
+      target(1, { HACK_TEST_SELECTION: JSON.stringify([selected, selected]) })
+        .exitCode
+    ).toBe(2);
+    const macTier: string[] = [];
+    for (let index = 1; index <= POOLED_MACOS_SHARDS; index++) {
+      const shard = target(index, { HACK_TEST_DEFER_MACOS: "false" });
+      expect(shard.exitCode, shard.stderr.toString()).toBe(0);
+      macTier.push(
+        ...shard.stdout.toString().trim().split("\n").filter(Boolean)
+      );
+    }
+    expect(macTier.sort()).toEqual([...files, other].sort());
+    const report = Bun.spawnSync(
+      [process.execPath, "scripts/test-shard.ts", "report-deferred"],
+      { cwd: repoRoot, env, stdout: "pipe", stderr: "pipe", timeout: 15_000 }
+    );
+    expect(report.exitCode, report.stderr.toString()).toBe(0);
+    expect(report.stdout.toString()).toContain(other);
+    expect(report.stdout.toString()).not.toContain(selected);
+  }, 30_000);
   test("the shard matrix covers 1..n, keeps the suite setup and runs its own slice", async () => {
     const shardJob = (await ciWorkflow()).jobs["test-shard"];
     expect(shardJob?.strategy?.matrix?.shard).toBe(
@@ -1256,6 +1438,14 @@ describe("hosted test CI fan-in", () => {
       );
     }
     const run = steps.find((step) => step.name === "Tests (shard)");
+    for (const step of [run, steps[reportIndex]]) {
+      expect(step?.env?.HACK_TEST_AUTHORED_MACOS).toBe(
+        "${{ needs.changes.outputs.authored_macos }}"
+      );
+      expect(step?.env?.HACK_TEST_DRAFT).toBe(
+        "${{ needs.changes.outputs.draft }}"
+      );
+    }
     expect(run?.env?.HACK_TEST_SHARD).toBe(`\${{ matrix.shard }}/${count}`);
     expect(run?.env?.HACK_TEST_LAYOUT).toBe(
       "${{ needs.changes.outputs.test_layout }}"
@@ -1313,7 +1503,15 @@ describe("hosted test CI fan-in", () => {
       "${{ needs.changes.outputs.claude_plugins != 'false' }}"
     );
     expect(validatePlugins?.run).toBe("bun run validate:claude-plugins");
-    for (const step of steps.slice(5)) {
+    expect(steps[5]?.name).toBe("Install dependencies");
+    expect(steps[5]?.if).toBe(
+      "${{ needs.changes.outputs.test_focus != '' || needs.changes.outputs.no_docker == 'true' }}"
+    );
+    expect(steps[6]?.name).toBe("Test global commands without Docker on PATH");
+    expect(steps[6]?.if).toBe(
+      "${{ needs.changes.outputs.no_docker == 'true' }}"
+    );
+    for (const step of steps.slice(7)) {
       expect(step.if).toBe("${{ needs.changes.outputs.test_focus != '' }}");
     }
     const run = steps.find((step) => step.name === "Focused tests");
@@ -1337,6 +1535,7 @@ describe("hosted test CI fan-in", () => {
       "config-compiler",
       "guest-protocol",
       "resource-e2e",
+      "docker-e2e",
     ]);
     expect(fanIn?.if).toBe("${{ always() }}");
     const gate = fanIn?.steps.find(
@@ -1359,12 +1558,16 @@ describe("hosted test CI fan-in", () => {
       "${{ needs.linux-process-lifetime.result }}"
     );
     expect(gate?.env?.LIFETIME_ENABLED).toBe(
-      "${{ needs.changes.outputs.docker_suite }}"
+      "${{ needs.changes.outputs.docker_tier }}"
     );
     expect(gate?.env?.RESOURCE_RESULT).toBe("${{ needs.resource-e2e.result }}");
     expect(gate?.env?.RESOURCE_ENABLED).toBe(
       "${{ needs.changes.outputs.resource_e2e }}"
     );
+    expect(gate?.env?.PR_DOCKER_ENABLED).toBe(
+      "${{ github.event_name == 'pull_request' && needs.changes.outputs.docker_suite == 'true' }}"
+    );
+    expect(gate?.env?.DOCKER_RESULT).toBe("${{ needs.docker-e2e.result }}");
     expect(gate?.run).toContain('if [ "$SHARD_RESULT" != "success" ]; then');
     expect(gate?.run).toContain("exit 1");
     if (!gate?.run) {
@@ -1411,6 +1614,7 @@ describe("hosted test CI fan-in", () => {
           LIFETIME_RESULT: "skipped",
           RESOURCE_ENABLED: "false",
           RESOURCE_RESULT: "skipped",
+          PR_DOCKER_ENABLED: "false",
         },
         stdout: "ignore",
         timeout: 5000,
@@ -1448,6 +1652,7 @@ describe("hosted test CI fan-in", () => {
             RESOURCE_RESULT: "skipped",
             COMPILER_ENABLED: "false",
             COMPILER_RESULT: "skipped",
+            PR_DOCKER_ENABLED: "false",
             [`${job}_ENABLED`]: enabled,
             [`${job}_RESULT`]: result,
           },

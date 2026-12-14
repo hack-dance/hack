@@ -39,13 +39,13 @@ const {
   fixture,
   artifacts,
   failure,
-  macTest,
+  nativeHostTest,
   test,
   confirmTestGroupAbsent,
   slowCompilerOnce,
 } = createNativeAuthoredStartHarness();
 
-macTest(
+nativeHostTest(
   "a runtime that stops during serve keeps the wrapped stopped-runtime cause",
   async () => {
     const selected = await fixture({ stoppedDuringServe: true });
@@ -63,7 +63,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "a wrapped stopped-runtime refusal from a runtime request keeps its cause code",
   async () => {
     const selected = await fixture({ runtimeStatusWrappedStop: true });
@@ -89,7 +89,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "cancel during the first runtime status check refuses before any hook or startup intent",
   async () => {
     const selected = await fixture({ runtimeStatusHangs: true });
@@ -130,7 +130,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "native frontend holds admission through exact ready publication and Removed retirement",
   async () => {
     const selected = await fixture({ branch: "feature" });
@@ -167,7 +167,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "a selection without managed keys digests an empty set and a throwing observer never fails startup",
   async () => {
     const selected = await fixture({ noManaged: true });
@@ -194,7 +194,7 @@ macTest(
 );
 
 for (const option of ["failedStatus", "changeDuringStatus"] as const) {
-  macTest(
+  nativeHostTest(
     `native frontend ${option} refuses ready publication and authenticates cleanup`,
     async () => {
       const selected = await fixture({ [option]: true });
@@ -222,7 +222,7 @@ for (const option of ["failedStatus", "changeDuringStatus"] as const) {
 
 for (const option of ["failedStatus", "changeDuringStatus"] as const) {
   for (const cleanup of ["foreign-id", "foreign-owner"] as const) {
-    macTest(
+    nativeHostTest(
       `pre-publication ${option} cannot retire from ${cleanup} cleanup`,
       async () => {
         const selected = await fixture({ [option]: true, cleanup });
@@ -272,7 +272,7 @@ for (const option of ["failedStatus", "changeDuringStatus"] as const) {
   }
 }
 
-macTest(
+nativeHostTest(
   "untyped asynchronous ready observation refuses and consumes private rejection",
   async () => {
     const selected = await fixture();
@@ -297,7 +297,7 @@ macTest(
   }
 );
 
-macTest(
+nativeHostTest(
   "missing storage bundle refuses before hooks, native planning, reservation or private delivery",
   async () => {
     const selected = await fixture({
@@ -324,7 +324,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "failed down.before retains the supervised runtime and cannot replay before explicit hard cancellation",
   async () => {
     const selected = await fixture({ finiteHooks: true, failDownBefore: true });
@@ -376,7 +376,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "known failed down.after retires the hook owner and bindings while preserving failure and permits a fresh run",
   async () => {
     const selected = await fixture({ finiteHooks: true, failDownAfter: true });
@@ -424,7 +424,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "unknown down.after completion keeps frontend bindings and hook intent together without replay",
   async () => {
     const selected = await fixture({
@@ -467,7 +467,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "no-host Removed with unconfirmed original group retains all frontend bindings",
   async () => {
     const selected = await fixture({ liveStop: true });
@@ -527,7 +527,7 @@ for (const [httpsPort, branch, url] of [
   [undefined, "main", "https://main.fixture.hack.local"],
   [8443, null, "https://fixture.hack.local:8443"],
 ] as const) {
-  macTest(
+  nativeHostTest(
     `authored native source carries public runtime host metadata (port ${httpsPort ?? "none"}, branch ${branch ?? "none"})`,
     async () => {
       const selected = await fixture({ branch });
@@ -564,7 +564,7 @@ for (const [httpsPort, branch, url] of [
 // cancel's down.before acquisition kept the compiler's fixed 10 s default, so
 // a slow compiler failed the graceful stop, and the start then retained the
 // live owner and host processes until a hard cancellation that never came.
-macTest(
+nativeHostTest(
   "HACK-1458: Source5 cancellation after readiness settles when its down acquisition compiler is slow",
   async () => {
     const selected = await fixture({ finiteHooks: true, hostProcesses: true });
@@ -735,25 +735,53 @@ async function standInOwner(
 // frontend's own validation and have the served shape, that a finite-hook
 // source carries the route under both permits, and that the stand-in owner's
 // routed ready receipt is one the frontend accepts.
-test("HACK-2947: the routed hook fixture compiles to the one served route, its hook sources carry the route and its stand-in owner reports it", async () => {
-  const selected = await fixture({ finiteHooks: true, route: true });
-  expect(selected.scope.branch).toBeNull();
+async function routedFixtureCase(expected: {
+  readonly route: true | "oauth";
+  /** The branch instance (`--branch`, HACK-3048); the base instance when absent. */
+  readonly branch?: string;
+  /** The project host of the instance. */
+  readonly hostname?: string;
+  /** The host OAuth uses, when the project derives one. */
+  readonly oauthHostname?: string;
+  /** Every host of the route, sorted, as the owner's receipt lists them. */
+  readonly hostnames: readonly string[];
+}) {
+  const branch = expected.branch ?? null;
+  const selected = await fixture({
+    finiteHooks: true,
+    route: expected.route,
+    ...(branch === null ? {} : { branch }),
+  });
+  expect(selected.scope.branch).toBe(branch);
   const inputs = await acquireNativeExecutionInputs({
     projectRoot: selected.scope.projectRoot,
-    runtimeMetadata: { branch: null, httpsPort: null },
+    ...(branch === null ? {} : { compilerBranch: branch }),
+    runtimeMetadata: { branch, httpsPort: null },
   });
   const plan = inputs.result.plan;
   const resolution = inputs.result.routing_resolution;
-  expect(nativeAuthoredRoute({ plan, resolution })).toEqual({
+  expect(nativeAuthoredRoute({ plan, resolution, instance: branch })).toEqual({
     service: "web",
-    hostname: "fixture.hack.local",
+    hostname: expected.hostname ?? "fixture.hack.local",
+    ...(expected.oauthHostname === undefined
+      ? {}
+      : { oauthHostname: expected.oauthHostname }),
+    hostnames: expected.hostnames,
     port: 80,
   });
   expect(
-    nativeStartRefusals(plan, resolution, { https: true, hostProcesses: false })
+    nativeStartRefusals(plan, resolution, {
+      https: true,
+      hostProcesses: false,
+      instance: branch,
+    })
   ).toEqual([]);
   expect(
-    nativeStartRefusals(plan, resolution, { https: true, hostProcesses: true })
+    nativeStartRefusals(plan, resolution, {
+      https: true,
+      hostProcesses: true,
+      instance: branch,
+    })
   ).toEqual([
     { setting: "routes", reason: NATIVE_ROUTE_HOST_PROCESSES_REASON },
   ]);
@@ -810,7 +838,7 @@ test("HACK-2947: the routed hook fixture compiles to the one served route, its h
       try {
         const receipt = parseNativeAuthoredReady(served.answer, review);
         expect(nativeAuthoredReceiptRoute(receipt)).toEqual({
-          hostnames: ["fixture.hack.local"],
+          hostnames: expected.hostnames,
           port: 80,
         });
       } finally {
@@ -823,9 +851,135 @@ test("HACK-2947: the routed hook fixture compiles to the one served route, its h
     ["frontend-plan", 3, true],
     ["frontend-serve", 3, true],
   ]);
-});
+}
 
-macTest(
+test("HACK-2947: the routed hook fixture compiles to the one served route, its hook sources carry the route and its stand-in owner reports it", () =>
+  routedFixtureCase({ route: true, hostnames: ["fixture.hack.local"] }));
+
+// HACK-3048: the same for a project with `oauth.enabled`. The route has the
+// project host and the alias host; the owner's receipt lists both, sorted.
+test("HACK-3048: the routed fixture with oauth.enabled compiles to the route with the alias host, and its stand-in owner reports both hosts", () =>
+  routedFixtureCase({
+    route: "oauth",
+    oauthHostname: "fixture.hack.gy",
+    hostnames: ["fixture.hack.gy", "fixture.hack.local"],
+  }));
+
+// HACK-3048: a branch instance (`--branch b1`) compiles to the same route on
+// its own branch-qualified hosts, and its owner reports those hosts.
+test("HACK-3048: a branch instance of the routed fixture compiles to the route on its branch-qualified host, and its stand-in owner reports it", () =>
+  routedFixtureCase({
+    route: true,
+    branch: "b1",
+    hostname: "b1.fixture.hack.local",
+    hostnames: ["b1.fixture.hack.local"],
+  }));
+
+test("HACK-3048: a branch instance with oauth.enabled has the branch-qualified project and alias hosts", () =>
+  routedFixtureCase({
+    route: "oauth",
+    branch: "b1",
+    hostname: "b1.fixture.hack.local",
+    oauthHostname: "b1.fixture.hack.gy",
+    hostnames: ["b1.fixture.hack.gy", "b1.fixture.hack.local"],
+  }));
+
+nativeHostTest(
+  "HACK-3048: a start of a project with oauth.enabled sees the project host and the alias host answer under one lease, and tells the ready observer the host hack open gives",
+  async () => {
+    const selected = await fixture({ finiteHooks: true, route: "oauth" });
+    const owner = routeOwner(selected);
+    let stop: Promise<void> | undefined;
+    let heldAtReady: string[] | undefined;
+    let opened: string | undefined;
+    let served: unknown;
+    const code = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      https: owner.https,
+      routeHttps: owner.routeHttps,
+      onReady: (selection, identity) => {
+        heldAtReady = leaseRecords(selected);
+        opened = identity.openHostname;
+        served = nativeAuthoredReceiptRoute(selection.record.receipt);
+        stop = stopNativeAuthoredProject({
+          scope: selected.scope,
+          timeoutMs: STOP_TIMEOUT_MS,
+        });
+        return undefined;
+      },
+    });
+    await stop;
+    expect(code).toBe(0);
+    // One lease for the run: taken once, each host asked, released once.
+    expect(owner.events).toEqual([
+      "acquire after [up-before]",
+      "verify fixture.hack.gy/",
+      "verify fixture.hack.local/",
+      "release after [up-before,up-after,down-before,down-after]",
+      "confirm",
+    ]);
+    expect(served).toEqual({
+      hostnames: ["fixture.hack.gy", "fixture.hack.local"],
+      port: 80,
+    });
+    expect(opened).toBe("fixture.hack.gy");
+    expect(heldAtReady).toHaveLength(1);
+    expect(leaseRecords(selected)).toEqual([]);
+    expect(await loadNativeAuthoredProjectRun(selected.scope)).toBeNull();
+  },
+  CASE_TIMEOUT_MS
+);
+
+nativeHostTest(
+  "HACK-3048: a start of a branch instance verifies its own branch-qualified host under its own lease, and tells the ready observer that host",
+  async () => {
+    const selected = await fixture({
+      finiteHooks: true,
+      route: true,
+      branch: "b1",
+    });
+    const owner = routeOwner(selected);
+    let stop: Promise<void> | undefined;
+    let heldAtReady: string[] | undefined;
+    let opened: string | undefined;
+    let served: unknown;
+    const code = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      https: owner.https,
+      routeHttps: owner.routeHttps,
+      onReady: (selection, identity) => {
+        heldAtReady = leaseRecords(selected);
+        opened = identity.openHostname;
+        served = nativeAuthoredReceiptRoute(selection.record.receipt);
+        stop = stopNativeAuthoredProject({
+          scope: selected.scope,
+          timeoutMs: STOP_TIMEOUT_MS,
+        });
+        return undefined;
+      },
+    });
+    await stop;
+    expect(code).toBe(0);
+    expect(owner.events).toEqual([
+      "acquire after [up-before]",
+      "verify b1.fixture.hack.local/",
+      "release after [up-before,up-after,down-before,down-after]",
+      "confirm",
+    ]);
+    expect(served).toEqual({ hostnames: ["b1.fixture.hack.local"], port: 80 });
+    expect(opened).toBe("b1.fixture.hack.local");
+    expect(heldAtReady).toHaveLength(1);
+    expect(leaseRecords(selected)).toEqual([]);
+    expect(await loadNativeAuthoredProjectRun(selected.scope)).toBeNull();
+  },
+  CASE_TIMEOUT_MS
+);
+
+nativeHostTest(
   "HACK-2947: a hook project with the served route publishes it; the lease is taken before up.after and released after down.after",
   async () => {
     const selected = await fixture({ finiteHooks: true, route: true });
@@ -872,7 +1026,7 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
-macTest(
+nativeHostTest(
   "HACK-2947: a failed up.before of a routed hook project publishes nothing: no owner starts and no lease is asked for",
   async () => {
     const selected = await fixture({
@@ -909,7 +1063,7 @@ macTest(
 // them, with the run still up. It now ends as a crash would, like a live-stop
 // owner (HACK-2908), so the dead-owner recovery stops the run and releases the
 // lease. `tests/native-authored-project-recovery.test.ts` covers that recovery.
-macTest(
+nativeHostTest(
   "HACK-2947: a ready routed hook owner whose graph owner was killed exits as a crash would, keeping its hook journal, lease record and admission lock",
   async () => {
     const selected = await fixture({

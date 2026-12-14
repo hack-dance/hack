@@ -29,7 +29,20 @@ frames. Diagnostics must omit request and response contents.
 Both versions in Hello are inclusive u16 values. Select the highest common
 version. A peer supporting 1 and 2 uses 1 with a v1-only peer in either role.
 A v2-only peer cannot communicate with a v1-only peer. The discovery envelope
-stays stable across command versions. V1 is the only implementation today.
+stays stable across command versions. V1 and V2 are implemented; V2 gates
+optional extensions behind the u64 capability bitmask negotiated in Hello and
+Welcome.
+
+## Capabilities (v2)
+
+| Bit | Constant | Scope |
+| --- | --- | --- |
+| `1 << 0` | `CAP_BOOTSTRAP` | Mount, network, Rosetta and owner bootstrap configuration |
+| `1 << 1` | `CAP_DAEMON` | Container runtime daemon lifecycle management |
+| `1 << 2` | `CAP_SOCKETS` | Expose and mount Unix sockets across the guest boundary |
+| `1 << 3` | `CAP_MEMORY` | Native memory telemetry (`MemoryStats`) and reclaim (`MemoryReclaim`) |
+| `1 << 4` | `CAP_POWER` | Clean shutdown (`Shutdown`) and post-thaw clock sync (`SyncClock`) |
+| `1 << 5` | `CAP_FS_NOTIFY` | Host filesystem event notifications to guest invalidation |
 
 ## Requests
 
@@ -43,6 +56,21 @@ stays stable across command versions. V1 is the only implementation today.
 | 6 | Output | handle, stream byte (1 stdout, 2 stderr), unsigned 64-bit byte offset |
 | 7 | Release | handle, only after recording the terminal result |
 | 8 | List | none; inventory of unreleased jobs on this private endpoint |
+| 9 | MemoryStats | none (v2, requires `CAP_MEMORY`) |
+| 10 | MemoryReclaim | `sync_first` flag, `drop_caches` byte (0–3), `compact` flag (v2, requires `CAP_MEMORY`) |
+| 11 | Shutdown | `sync_first` flag (v2, requires `CAP_POWER`) |
+| 12 | SyncClock | `host_unix_ns` u64 (v2, requires `CAP_POWER`) |
+| 13 | ConfigureMount | `tag` (1–64 ASCII `[A-Za-z0-9._-]`), `guest_path` (absolute path, max 4096), `readonly` flag (v2, requires `CAP_BOOTSTRAP`) |
+| 14 | ConfigureNetwork | `mtu` u16 (576–65535), `nameservers` list (0–8 valid IPv4/IPv6 strings, max 45 bytes each), `search_domains` list (0–8 RFC 1035 domain names, max 253 bytes each) (v2, requires `CAP_BOOTSTRAP`) |
+| 15 | EnableRosetta | `binfmt_path` (absolute path, max 4096, no `:`, control chars, or `..`) (v2, requires `CAP_BOOTSTRAP`) |
+| 16 | VerifyOwner | `expected_token` (1–128 bytes, no control chars or NUL) (v2, requires `CAP_BOOTSTRAP`) |
+| 17 | DaemonStart | `kind` byte (1 dockerd, 2 containerd, 3 buildkitd), `socket_path` (absolute, max 4096), `data_root` (absolute, max 4096), `args` list (0–128 strings, max 4096 bytes each) (v2, requires `CAP_DAEMON`) |
+| 18 | DaemonStatus | `kind` byte (1 dockerd, 2 containerd, 3 buildkitd) (v2, requires `CAP_DAEMON`) |
+| 19 | DaemonQuiesce | `kind` byte (1 dockerd, 2 containerd, 3 buildkitd), `timeout_ms` u32 (v2, requires `CAP_DAEMON`) |
+| 20 | ExposeUnixSocket | `guest_path` (absolute, max 4096), `vsock_port` u32 (`1..=u32::MAX-1`), `mode` u32 (`0o600..=0o770`, owner `rw`, zero world/special bits) (v2, requires `CAP_SOCKETS`) |
+| 21 | MountUnixSocket | `guest_path` (absolute, max 4096), `vsock_port` u32 (`1..=u32::MAX-1`), `mode` u32 (`0o600..=0o770`, owner `rw`, zero world/special bits) (v2, requires `CAP_SOCKETS`) |
+| 22 | RemoveSocket | `guest_path` (absolute, max 4096) (v2, requires `CAP_SOCKETS`) |
+| 23 | InvalidatePaths | `mount_tag` (1–64 ASCII `[A-Za-z0-9._-]`), `paths` list (0–128 non-empty relative paths, max 4096 bytes each, no leading `/`, no `..` component, no NUL) (v2, requires `CAP_FS_NOTIFY`) |
 
 A handle contains three text fields. The boot and agent-incarnation IDs each use
 36 lowercase UUID characters with hyphens at positions 8, 13, 18 and 23
@@ -50,7 +78,16 @@ A handle contains three text fields. The boot and agent-incarnation IDs each use
 before starting a command. Argv has 1–128 strings of at most 4096 bytes and a
 nonempty executable. Env has at most 128 pairs with unique, nonempty names
 of at most 255 bytes, no equals sign, and values of at most 4096 bytes. Cwd
-is at most 4096 bytes. Initial stdin is at most 32768 bytes.
+is at most 4096 bytes. Initial stdin uses the remaining space in the negotiated
+frame, including its two-byte length. Older agents capped this field at 32768 bytes.
+
+For v2 control-plane messages, every list count and string length is checked
+against its codec bound before heap allocation, and every frame remains bounded
+by `MAX_FRAME` (65536 bytes). Socket `mode` fields enforce
+`(mode & 0o600) == 0o600 && (mode & !0o770) == 0` on both encode and decode,
+preventing world-readable, world-writable, or special-bit Unix sockets on the
+wire. `InvalidatePaths` rejects absolute paths, `..` traversal segments, and
+NUL bytes on both encode and decode.
 
 ## Responses
 
@@ -67,10 +104,18 @@ is at most 4096 bytes. Initial stdin is at most 32768 bytes.
 | 9 | Output | absolute u64 start offset, up to 32768 raw bytes, EOF flag for this offset, truncation flag for this stream |
 | 10 | Ack | request accepted |
 | 11 | Unknown | uncertain outcome or wrong incarnation |
-| 12 | Conflict | duplicate start or incompatible state |
+| 12 | Conflict | duplicate start, owner token mismatch, or incompatible state |
 | 13 | Full | agent has reached its capacity |
-| 14 | Invalid | invalid request or unsupported handshake |
+| 14 | Invalid | invalid request, unnegotiated capability, or unsupported handshake |
 | 15 | Handles | counted list of up to 16 unreleased handles, including completed jobs awaiting collection |
+| 16 | MemoryStats | `total_kib`, `available_kib`, `free_kib`, `buffers_kib`, `cached_kib`, `reclaimable_kib` (u64 each), `psi_some_avg10_x100`, `psi_full_avg10_x100` (u32 each, 0–10000) |
+| 17 | MemoryReclaimed | `reclaimed_kib` (u64), `available_after_kib` (u64) |
+| 18 | ShuttingDown | graceful guest-agent shutdown accepted |
+| 19 | ClockSynced | `guest_unix_ns` (u64) after clock synchronization |
+| 20 | BootstrapOk | `detail` text (0–128 bytes) naming the completed bootstrap step (v2, `CAP_BOOTSTRAP`) |
+| 21 | DaemonState | `state` byte (1 stopped, 2 starting, 3 running, 4 quiescing), `pid` u32 (0 when stopped) (v2, `CAP_DAEMON`) |
+| 22 | SocketReady | `guest_path` (absolute, max 4096), `mode` u32 (`0o600..=0o770`, no world bits) (v2, `CAP_SOCKETS`) |
+| 23 | Invalidated | `count` u32 of revalidated/invalidated guest paths (v2, `CAP_FS_NOTIFY`) |
 
 A connection failure leaves the execution outcome uncertain. Reconnect, list
 and inspect the original handle. A previous Start can arrive after a new client
@@ -80,10 +125,20 @@ The host client returns `Error::StaleHandle` before sending a handle from a
 different boot or incarnation. This consumes no channel. An `Unknown` reply
 on a negotiated session is an observation received from the peer.
 
-V1 supplies buffered commands with bounded offset reads. Interactive input,
-PTY allocation and resize, output wakeups, file-change subscriptions, time sync,
-identity selection and per-process resource limits require negotiated extensions.
-The existing guest path continues to serve callers needing those operations.
+V1 supplies buffered commands with bounded offset reads. V2 completes the
+zero-fork guest control plane gated on six negotiated capability bits while
+preserving full V1 compatibility:
+- `CAP_BOOTSTRAP`: virtiofs mounts, MTU and `/etc/resolv.conf`, Rosetta `binfmt_misc`, owner verification.
+- `CAP_DAEMON`: shell-free `dockerd`/`containerd`/`buildkitd` lifecycle and quiesce.
+- `CAP_SOCKETS`: vsock ↔ Unix socket bridging with atomic non-world-writable permissions.
+- `CAP_MEMORY`: zero-fork `/proc/meminfo` & PSI telemetry and cache reclaim.
+- `CAP_POWER`: clean shutdown and post-thaw `CLOCK_REALTIME` sync.
+- `CAP_FS_NOTIFY`: targeted guest dentry revalidation for host filesystem changes.
+
+Every v2 request is gated on both sides of the connection: `Session` refuses
+unnegotiated capabilities locally with `Error::Invalid` without consuming a
+channel, and the guest agent rejects unnegotiated requests with
+`Response::Invalid`.
 
 The Guest protocol CI workflow runs the locked Rust tests and the bounded
 execution model registered under tests/models/tla/guest-execution. The lockfile and ignored

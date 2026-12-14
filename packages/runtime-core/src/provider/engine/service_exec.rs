@@ -33,6 +33,13 @@ pub(in crate::provider) struct ExecOutput {
     pub tail_lost: bool,
 }
 
+fn not_run_create() -> CandidateError {
+    CandidateError::new(
+        "graph_service_exec_not_run",
+        "Service exec stopped before the command ran: creating the exec instance failed. No request was replayed; it is safe to retry.",
+    )
+}
+
 fn uncertain() -> CandidateError {
     CandidateError::new(
         "graph_service_exec_uncertain",
@@ -40,8 +47,8 @@ fn uncertain() -> CandidateError {
     )
 }
 
-/// Where an exec's completion became uncertain (HACK-2759 review): each step has
-/// its own fixed message, so a report names the step without any value.
+/// Where an exec failed: `Connect` fails before `POST /exec/{id}/start` is sent
+/// (`graph_service_exec_not_run`); every later step is uncertain (`graph_service_exec_uncertain`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Connect,
@@ -52,12 +59,16 @@ enum Step {
     Running,
 }
 fn uncertain_at(step: Step) -> CandidateError {
+    if step == Step::Connect {
+        return CandidateError::new(
+            "graph_service_exec_not_run",
+            "Service exec stopped before the command ran: its output stream could not be opened. No request was replayed; it is safe to retry.",
+        );
+    }
     CandidateError::new(
         "graph_service_exec_uncertain",
         match step {
-            Step::Connect => {
-                "Service exec completion is uncertain: its output stream could not be opened. No request was replayed. Inspect the service before retrying."
-            }
+            Step::Connect => unreachable!(),
             Step::Upgrade => {
                 "Service exec completion is uncertain: the engine did not open the exec's output stream. No request was replayed. Inspect the service before retrying."
             }
@@ -476,17 +487,6 @@ const EXIT_POLL: Duration = if cfg!(test) {
 };
 
 impl Engine<'_> {
-    pub(in crate::provider) fn service_exec(
-        &self,
-        container: &str,
-        argv: &[String],
-        workdir: Option<&str>,
-        timeout: Duration,
-    ) -> Result<ExecOutput, CandidateError> {
-        self.service_exec_until(container, argv, workdir, Instant::now() + timeout, &|| {
-            Ok(())
-        })
-    }
     /// Caller-owned identity checks share the original observation deadline.
     pub(in crate::provider) fn service_exec_until(
         &self,
@@ -578,6 +578,14 @@ impl Engine<'_> {
             workdir,
             fresh,
             |method, path, body| {
+                let pre_start = method == Method::POST && path.ends_with("/exec");
+                let fail = || {
+                    if pre_start {
+                        not_run_create()
+                    } else {
+                        uncertain()
+                    }
+                };
                 self.guest.verify()?;
                 if method == Method::POST {
                     self.guest.before_effect()?;
@@ -585,12 +593,20 @@ impl Engine<'_> {
                 let remaining = deadline
                     .checked_duration_since(Instant::now())
                     .filter(|d| !d.is_zero())
-                    .ok_or_else(uncertain)?;
-                let transport = Transport::new(&self.guest.engine_socket()?, remaining)?;
-                let bytes = transport
-                    .request_bytes(method, path, body)
-                    .map_err(|_| uncertain())?;
-                self.guest.verify().map_err(|_| uncertain())?;
+                    .ok_or_else(fail)?;
+                let socket = self.guest.engine_socket()?;
+                let bytes = if self.is_fixture_active() {
+                    // Hybrid test fixtures mock `/version` and container inspects in-process
+                    // while serving `/exec` over a real Unix socket at `docker.sock`.
+                    Transport::new(&socket, remaining)?
+                        .request_bytes(method, path, body)
+                        .map_err(|_| fail())?
+                } else {
+                    self.transport
+                        .request_bytes_with_explicit_deadline(method, path, body, deadline)
+                        .map_err(|_| fail())?
+                };
+                self.guest.verify().map_err(|_| fail())?;
                 Ok(bytes)
             },
             |path, body| {
@@ -687,16 +703,28 @@ impl Engine<'_> {
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(one_off_uncertain)?;
-        let transport = Transport::new(&self.guest.engine_socket()?, remaining)?;
-        let bytes = transport
-            .request_bytes(method, path, body)
-            .map_err(|error| {
-                if error.code == "engine_not_found" {
-                    error
-                } else {
-                    one_off_uncertain()
-                }
-            })?;
+        let socket = self.guest.engine_socket()?;
+        let bytes = if self.is_fixture_active() {
+            Transport::new(&socket, remaining)?
+                .request_bytes(method, path, body)
+                .map_err(|error| {
+                    if error.code == "engine_not_found" {
+                        error
+                    } else {
+                        one_off_uncertain()
+                    }
+                })?
+        } else {
+            self.transport
+                .request_bytes_with_explicit_deadline(method, path, body, deadline)
+                .map_err(|error| {
+                    if error.code == "engine_not_found" {
+                        error
+                    } else {
+                        one_off_uncertain()
+                    }
+                })?
+        };
         self.guest.verify().map_err(|_| one_off_uncertain())?;
         Ok(bytes)
     }
@@ -992,11 +1020,11 @@ fn execute(
         &format!("/v1.53/containers/{container}/exec"),
         Some(&body),
     )?;
-    let created: Value = serde_json::from_slice(&created).map_err(|_| uncertain())?;
+    let created: Value = serde_json::from_slice(&created).map_err(|_| not_run_create())?;
     let id = created["Id"]
         .as_str()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(uncertain)?
+        .ok_or_else(not_run_create)?
         .to_owned();
     // HACK-2759: the started exec's output is read as a stream to its end, not
     // as one bounded response body, so its size never makes the outcome
@@ -2143,5 +2171,31 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(held.join().unwrap());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn pre_start_exec_failures_report_retryable_not_run() {
+        assert_eq!(
+            uncertain_at(Step::Connect).code,
+            "graph_service_exec_not_run"
+        );
+        assert_eq!(
+            uncertain_at(Step::Upgrade).code,
+            "graph_service_exec_uncertain"
+        );
+        assert_eq!(
+            uncertain_at(Step::Read).code,
+            "graph_service_exec_uncertain"
+        );
+        let invalid_create = execute(
+            &"a".repeat(64),
+            &["true".into()],
+            None,
+            |_, _, _| Ok(b"{}".to_vec()),
+            no_start,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(invalid_create.code, "graph_service_exec_not_run");
     }
 }

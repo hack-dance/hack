@@ -44,17 +44,18 @@ pub(super) fn call_within(
         };
         // One absolute deadline for the whole reply, not only its first byte.
         let by = Instant::now() + wait;
-        let body = frame::read_by(&mut stream, by, frame::CONTROL_FRAME_LIMIT).map_err(|e| {
-            let error = written.as_ref().err().unwrap_or(&e);
-            // `service_closed`: the connection went away without a reply,
-            // nothing more is known. Any other failure stays `service_io`.
-            let code = if connection_lost(error) {
-                "service_closed"
-            } else {
-                "service_io"
-            };
-            failure(code, format!("{error:?}"))
-        })?;
+        let body =
+            frame::read_by(&mut stream, by, super::response_frame_limit(op)).map_err(|e| {
+                let error = written.as_ref().err().unwrap_or(&e);
+                // `service_closed`: the connection went away without a reply,
+                // nothing more is known. Any other failure stays `service_io`.
+                let code = if connection_lost(error) {
+                    "service_closed"
+                } else {
+                    "service_io"
+                };
+                failure(code, format!("{error:?}"))
+            })?;
         let value: Value = serde_json::from_slice(&body).map_err(|e| failure("service_io", e))?;
         answer_for(id, value)
     };

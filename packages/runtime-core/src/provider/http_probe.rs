@@ -39,7 +39,7 @@ pub enum HttpProbePolicy {
     Route,
 }
 /// The cadence of every native HTTP probe until its first success, when it declares none.
-pub const DEFAULT_START_INTERVAL_MS: u64 = 250;
+pub const DEFAULT_START_INTERVAL_MS: u64 = 50;
 
 fn invalid() -> CandidateError {
     CandidateError::new(
@@ -391,7 +391,7 @@ mod tests {
         inferred.validate().unwrap();
         // Even a timeout on every startup sample exhausts grace and retries
         // before the frontend's 300-second graph budget. Startup cadence is the
-        // start interval (250 ms by default); the steady interval is thirty seconds.
+        // start interval (50 ms by default); the steady interval is thirty seconds.
         assert_eq!(inferred.interval_ms, 30_000);
         assert_eq!(inferred.start_interval(), DEFAULT_START_INTERVAL_MS);
         assert!(

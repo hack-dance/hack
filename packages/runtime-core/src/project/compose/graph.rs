@@ -26,6 +26,7 @@ pub(super) fn validate(
     }
     network_aliases(services, diagnostics);
     let mut publications = BTreeSet::new();
+    let mut missing_healthchecks = BTreeSet::new();
     for (name, service) in services {
         let field = format!("services.{name}");
         for network in &service.networks {
@@ -84,7 +85,14 @@ pub(super) fn validate(
                 } else {
                     "A healthy dependency needs an explicit enabled healthcheck; image health defaults are not assumed."
                 };
-                diagnostics.push(Diagnostic::error("missing_healthcheck", &field, message));
+                if missing_healthchecks.insert(dependency.clone()) {
+                    let target_field = format!("services.{dependency}.healthcheck");
+                    diagnostics.push(Diagnostic::error(
+                        "missing_healthcheck",
+                        &target_field,
+                        message,
+                    ));
+                }
             }
             if condition.condition == "service_completed_successfully"
                 && ["always", "unless-stopped"].contains(&target.restart.as_str())

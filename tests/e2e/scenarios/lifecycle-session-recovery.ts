@@ -14,6 +14,7 @@ import {
   type Scenario,
   type ScenarioContext,
 } from "../harness.ts";
+import { expectLifecycleGroupRetired } from "../lifecycle-assertions.ts";
 
 const SESSION_WAIT_TIMEOUT_MS = 10_000;
 
@@ -952,12 +953,13 @@ async function runNonUtf8LocaleCycle(opts: {
       message: `non-UTF-8 locale: ${phase} left lifecycle state behind`,
       result,
     });
-    const survivors = groups.filter(isProcessGroupAlive);
-    expect({
-      that: survivors.length === 0,
-      message: `non-UTF-8 locale: ${phase} left lifecycle process groups running: ${survivors.join(", ")}`,
-      result,
-    });
+    for (const processGroupId of groups) {
+      await expectLifecycleGroupRetired({
+        processGroupId,
+        message: `non-UTF-8 locale: ${phase} left a lifecycle process group running`,
+        result,
+      });
+    }
   };
 
   try {
@@ -986,15 +988,6 @@ async function runNonUtf8LocaleCycle(opts: {
       argv: ["tmux", "kill-session", "-t", `=${sessionName}`],
       cwd: fixture.root,
     });
-  }
-}
-
-function isProcessGroupAlive(processGroupId: number): boolean {
-  try {
-    process.kill(-processGroupId, 0);
-    return true;
-  } catch {
-    return false;
   }
 }
 

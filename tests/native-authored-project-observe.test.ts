@@ -202,6 +202,35 @@ test("HACK-3013: a routed service's item carries the route address; others carry
     ).not.toHaveProperty("address");
   }));
 
+test("HACK-3048: a route with two hosts shows the host hack open gives when the run serves it, and its first host otherwise", () =>
+  owned(async () => {
+    // A project on its own domain: the OAuth alias sorts after the project host.
+    const routed = await fixture(true, null, undefined, {
+      hostnames: ["fixture.acme.test", "fixture.hack.gy"],
+      port: 3000,
+    });
+    const address = async (preferredHostname?: string) =>
+      (
+        await nativeAuthoredProjectPs({
+          ...routed,
+          httpsPort: 8443,
+          ...(preferredHostname === undefined ? {} : { preferredHostname }),
+        })
+      ).items[0]?.address;
+    expect(await address("fixture.hack.gy")).toBe(
+      "https://fixture.hack.gy:8443"
+    );
+    expect(await address("fixture.acme.test")).toBe(
+      "https://fixture.acme.test:8443"
+    );
+    // The configuration changed since the run started, or was not read: the
+    // address is a host the run serves, never one it does not.
+    expect(await address("other.hack.gy")).toBe(
+      "https://fixture.acme.test:8443"
+    );
+    expect(await address()).toBe("https://fixture.acme.test:8443");
+  }));
+
 test("clean absence and retained start are distinct, readonly and invoke nothing", () =>
   owned(async () => {
     const f = await fixture(false);

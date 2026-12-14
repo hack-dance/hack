@@ -30,6 +30,7 @@ import {
 import {
   legacyRoutingStorageDocument,
   mapLegacyComposeRouting,
+  previewCheckoutRouting,
 } from "./native-config-import-routing.ts";
 import { mapLegacySettings } from "./native-config-import-settings.ts";
 import {
@@ -43,6 +44,11 @@ const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const RESTART = /^on-failure(?::([1-9]\d*))?$/;
 const OVERLAY_INPUT = /^[A-Za-z0-9]+(?:[-_ ][A-Za-z0-9]+)*$/;
+export const UNROUTED_STORAGE_CODE =
+  "dev_host_with_storage_requires_retained_route";
+export const UNROUTED_STORAGE_ADVICE =
+  "To keep dev_host and named volumes together, Hack needs a matching Compose route it can retain. Keep your existing files and volumes.";
+
 export type NativeImportReport = {
   readonly report_version: 1;
   readonly complete: boolean;
@@ -116,7 +122,8 @@ type MappingContext = {
   readonly refuse: (
     document: ImportDocument,
     pointer: string,
-    code: string
+    code: string,
+    descendants?: boolean
   ) => void;
 };
 
@@ -140,10 +147,14 @@ function mappingFields(
         }
       }
     },
-    refuse(document, pointer, code) {
+    refuse(document, pointer, code, descendants = false) {
       let found = false;
       for (const [index, item] of fields.entries()) {
-        if (item.document === document && item.pointer === pointer) {
+        if (
+          item.document === document &&
+          (item.pointer === pointer ||
+            (descendants && item.pointer.startsWith(`${pointer}/`)))
+        ) {
           fields[index] = { ...item, status: "refused", code };
           found = true;
         }
@@ -283,7 +294,10 @@ function mapLegacyNativeInput(opts: {
         true
       );
     }
-  } else {
+  } else if (
+    opts.purpose !== "preview" ||
+    !mapCheckoutRoute(context, compose.value)
+  ) {
     mapOwnedNetwork({
       project: name,
       compose: compose.value,
@@ -352,7 +366,113 @@ function mapLegacyNativeInput(opts: {
     freezeImportValue(policies);
     retainedFilePolicies.set(candidate, policies);
   }
+  if (
+    opts.purpose === "preview" ||
+    opts.purpose === "adoption-baseline" ||
+    opts.purpose === "completed-job-adoption"
+  ) {
+    explainUnroutedStorage({
+      config: config.value,
+      compose: compose.value,
+      fields,
+      preview: opts.purpose === "preview",
+    });
+  }
   return nativeImportResult({ fields, candidate });
+}
+
+/**
+ * File import maps the host but cannot take the volumes. Ordinary adoption
+ * can retain the volumes but needs a route to keep the host. Refine only an
+ * existing refusal, without changing either mapper's admission decision.
+ */
+function explainUnroutedStorage(opts: {
+  readonly config: Record<string, unknown>;
+  readonly compose: Record<string, unknown>;
+  readonly fields: ImportField[];
+  readonly preview: boolean;
+}) {
+  const { config, compose, fields, preview } = opts;
+  if (
+    typeof config.dev_host !== "string" ||
+    !config.dev_host ||
+    Object.hasOwn(config, "worktree") ||
+    !Object.hasOwn(compose, "volumes")
+  ) {
+    return;
+  }
+  const index = fields.findIndex(
+    (field) =>
+      field.document === (preview ? "compose" : "config") &&
+      field.pointer === (preview ? "/volumes" : "/dev_host") &&
+      field.status === "refused" &&
+      field.code === "unsupported_field"
+  );
+  const field = fields[index];
+  if (
+    field &&
+    mapLegacyComposeStorage({ config, compose })?.intent.volumes.length &&
+    !mapLegacyComposeRouting({ config, compose })
+  ) {
+    fields[index] = { ...field, code: UNROUTED_STORAGE_CODE };
+  }
+}
+
+/** Map declarations only. The original containers, networks and files are untouched. */
+function mapCheckoutRoute(
+  ctx: MappingContext,
+  compose: Record<string, unknown>
+): boolean {
+  const checkout = previewCheckoutRouting({ config: ctx.config, compose });
+  if (!(checkout && isRecord(ctx.candidate.services))) {
+    return false;
+  }
+  const service = ctx.candidate.services[checkout.name];
+  if (!isRecord(service) || Object.hasOwn(service, "mounts")) {
+    return false;
+  }
+  const base = `/services/${checkout.name}`;
+  // The literal .. source is the parent of the .hack directory containing
+  // both inputs. It cannot be a missing child that Compose would create.
+  service.mounts = [{ source: ".", target: "/app", access: "read-write" }];
+  ctx.mark(
+    "compose",
+    `${base}/volumes`,
+    `${base}/mounts`,
+    "compose_checkout_bind",
+    true
+  );
+  Object.assign(ctx.candidate, checkout.candidate);
+  if (checkout.httpProbe) {
+    ctx.refuse(
+      "compose",
+      `${base}/healthcheck`,
+      "http_probe_contract_unsupported",
+      true
+    );
+  }
+  // The Compose renderer derives hack-dev and the default attachment from
+  // the route. A private bridge is a separate policy the route cannot carry.
+  for (const pointer of checkout.pointers) {
+    const network = pointer.target.startsWith("/existing_ingress");
+    if (network && checkout.isolated) {
+      ctx.refuse(
+        pointer.document,
+        pointer.source,
+        "isolated_ingress_unsupported",
+        true
+      );
+      continue;
+    }
+    ctx.mark(
+      pointer.document,
+      pointer.source,
+      network ? `/routes/http/${checkout.name}` : pointer.target,
+      network ? "compose_route_ingress" : "compose_checkout_route",
+      true
+    );
+  }
+  return true;
 }
 
 function mapOwnedNetwork(

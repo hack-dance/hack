@@ -46,10 +46,12 @@ belong to their client adapters; shared behavior belongs to the canonical source
    gates while removing redundant confirmation and optional-warning completion gates.
 2. When canonical instruction sections change, update their SHA-256 content fingerprint
    in `src/agents/integration-revision.ts`: the first 12 hex characters of the SHA-256 of
-   `JSON.stringify(INSTRUCTION_SECTIONS)`. No test recomputes it today, so a stale value
-   passes CI; check it by hand. `hack upgrade check` compares it with the `Content revision`
-   marker in files that older releases wrote; ordinary `hack doctor` does not audit integration
-   freshness. CLI version alone is not a content revision.
+   `JSON.stringify(INSTRUCTION_SECTIONS)`. Run `bun test tests/agent-instruction-source.test.ts`.
+   The same test runs in CI. It prints the expected value when the two differ.
+   Update the constant and run `bun run generate:agent-plugins` to regenerate the bundle.
+   `hack upgrade check` compares the constant with the `Content revision` marker
+   in standalone files from older releases. Current plugin renders omit that
+   marker. Ordinary `hack doctor` leaves integration freshness to the upgrade check.
    Also append the new `hack-cli` skill and Cursor rule fingerprints to
    `KNOWN_RENDER_FINGERPRINTS` in `src/agents/integration-ownership.ts`;
    `tests/integration-ownership.test.ts` names the value to add.
@@ -99,9 +101,9 @@ at repository `docs/` or absolute paths, and external URLs appear only under a
 "Further reading" heading. `tests/skill-references.test.ts` enforces this.
 
 The first reference is the `hack-cli` pattern catalogue, rendered from the typed
-register in `src/agents/pattern-catalogue.ts`. It keeps all twelve HACK-P cards
-(HACK-1145..HACK-1156). A card that is not supported names its missing contract
-and domain owner; the disposition does not waive that owner's runtime gates.
+register in `src/agents/pattern-catalogue.ts`. It keeps all twelve HACK-P cards.
+A card that is not supported names its missing contract;
+the disposition does not waive the corresponding runtime gates.
 `tests/pattern-catalogue.test.ts` checks completeness, CLI_SPEC command
 resolution and the banned-recipe scan.
 
@@ -164,11 +166,11 @@ enum and number values the spec could validate.
 
 Skill candidates and where their patterns live now:
 
-| Candidate | Decision | Patterns live in | Promotion owner and missing contract |
+| Candidate | Decision | Patterns live in | Missing contract or promotion gate |
 | --- | --- | --- | --- |
-| lifecycle | Defer | `hack-cli` "Lifecycle + startup"; catalogue HACK-P01, P04, P05, P06 | WU29: identity-aware adoption and ownership-safe shared host lifecycles |
-| cleanup | Defer | `hack-cli` "Lifecycle + startup" (`--prune-caches`); catalogue HACK-P09, P10 | WU12/WU30: reference-aware retention and cache provenance |
-| checks | Defer | `hack-cli` "Running things"; catalogue HACK-P02, P10, P11 | WU11: qualified portable toolchain fixture with a distinct trigger |
-| sessions | Defer | `hack-cli` "Workspaces" and [sessions](sessions.md) | WU18: trigger evaluations showing `hack-cli` misroutes session work |
-| hack-run | Defer | `hack-cli` "Running things" | WU26: decides between a hack-run skill and references |
-| hack-feedback | Shipped | Plugin `hack-feedback` and its references | WU25: posting stays with the user's own tooling after review; no built-in sender |
+| lifecycle | Defer | `hack-cli` "Lifecycle + startup"; catalogue HACK-P01, P04, P05, P06 | Identity-aware adoption and ownership-safe shared host lifecycles |
+| cleanup | Defer | `hack-cli` "Lifecycle + startup" (`--prune-caches`); catalogue HACK-P09, P10 | Reference-aware retention and cache provenance |
+| checks | Defer | `hack-cli` "Running things"; catalogue HACK-P02, P10, P11 | Qualified portable toolchain fixture with a distinct trigger |
+| sessions | Defer | `hack-cli` "Workspaces" and [sessions](sessions.md) | Trigger evaluations showing `hack-cli` misroutes session work |
+| hack-run | Defer | `hack-cli` "Running things" | Decision between a dedicated `hack-run` skill and references |
+| hack-feedback | Shipped | Plugin `hack-feedback` and its references | Posting stays with the user's own tooling after review; no built-in sender |

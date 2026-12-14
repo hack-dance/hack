@@ -33,15 +33,18 @@ fail with `E_LOGGING_OFF`; they are unavailable in slim environments.
 `--services api,worker` reads several services at once. For scripts,
 `hack logs --json` is a stable line-per-event stream; `--max-line-bytes <n>`
 bounds each line. The stream's fields are in the "Logs JSON stream" reference
-page of the current source.
+page of the current source. A native-format project on the Compose backend
+writes the same stream for `hack logs --json`, with its service argument,
+`--follow`, `--no-follow` and `--tail`; `--services`, `--since`, `--until` and
+`--max-line-bytes` are not supported there yet.
 
 ## Stop
 
 Use `hack activity --json --project <name> --limit 50` to read recent lifecycle
 actions, newest first. The private log records registered project, branch and
-service names, origin, outcome and duration. It excludes environment values,
-command lines and paths. Logging failures do not change the lifecycle command's
-exit code.
+service names, origin, backend, outcome, error code, failure phase and duration.
+It excludes environment values, command lines and paths. Logging failures do not
+change the lifecycle command's exit code.
 
 ```sh
 hack down
@@ -50,6 +53,14 @@ hack down
 Use ordinary shutdown after review. Inspect reported failures rather than issuing
 broad cleanup commands. `hack projects prune --project <name>` scopes stale
 registry and container cleanup to one project family.
+
+`hack down` keeps the project's data. On the native backend, or for a
+native-format project on the Compose backend, `hack down --remove-data` deletes
+it as well. It asks first (`--yes` skips the question; `--json` needs `--yes`),
+stops the project, then removes only the data volumes Hack created for it.
+Nothing is removed if the stop cannot be confirmed. On the Compose backend,
+`--json` lists the removed volumes; see
+[removing the project's data](https://github.com/hack-dance/hack/blob/next/docs/reference/native-compose-commands.md#removing-the-projects-data).
 
 ## Back up and restore volume data
 
@@ -63,7 +74,8 @@ the restored files. It never overwrites a
 volume that holds data. Use `--from-project <name>` to restore a backup taken
 from another Compose project, such as a branch instance. If a refusal reports a
 helper container it could not track or confirm removed, run the `hack data cleanup --nonce …`
-command it prints: it reads the run's cleanup record under
+command it prints. This also applies to helpers checking whether a bind mount
+can reach the data. Cleanup reads the run's record under
 `~/.hack/data-cleanup/` and removes the container only on the same engine the
 export or import used. These commands work on Compose only; see
 [Data backup](https://github.com/hack-dance/hack/blob/next/docs/reference/data-backup.md).

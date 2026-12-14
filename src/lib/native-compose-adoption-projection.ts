@@ -1100,12 +1100,24 @@ export class LegacyComposeAdoptionProjection {
         effectiveScopes: values.effectiveMetadata,
       });
       const perService = renderComposeEnvReferenceOverride(projection);
+      const sharedWithoutHeader = renderComposeEnvReferenceOverride({
+        ...projection,
+        effectiveScopes: values.effectiveMetadata,
+        includeHeader: false,
+      });
+      const perServiceWithoutHeader = renderComposeEnvReferenceOverride({
+        ...projection,
+        includeHeader: false,
+      });
       const literalText = renderManagedComposeEnvOverride(projection);
       const [runtime, env] = context.generated.files;
       const envText = env?.text ?? null;
-      const reference = [shared, perService].find(
-        (candidate) => (candidate?.text ?? null) === envText
-      );
+      const reference = [
+        shared,
+        perService,
+        sharedWithoutHeader,
+        perServiceWithoutHeader,
+      ].find((candidate) => (candidate?.text ?? null) === envText);
       const emptyReference =
         shared === null && envText === EMPTY_COMPOSE_ENV_REFERENCE_OVERRIDE;
       if (

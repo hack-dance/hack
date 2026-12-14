@@ -184,6 +184,14 @@ distribution trust store and to browsers, after you confirm the root step. See
 [Linux certificate trust](linux-certificate-trust.md) for each distribution
 family.
 
+Project containers mount the exported root
+(`~/.hack/caddy/pki/caddy-local-authority.crt`) and the trust bundle read-only.
+A service that runs as a non-root user reads them as "others", so Hack keeps
+both files readable by others (mode 0644), whatever your umask. An export an earlier Hack left
+0600 is set to 0644 by the next `hack up`, `hack global ca` or
+`hack global trust`. Hack changes the mode only when the file holds
+certificates and nothing else, and never follows a symlink.
+
 ## Daemon
 
 The optional `hack daemon` speeds up JSON status. See the [CLI overview](../cli.md)

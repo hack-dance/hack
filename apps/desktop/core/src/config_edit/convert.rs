@@ -191,13 +191,10 @@ fn report_fields(value: &Value) -> Result<Report, String> {
 /// A conversion preview: how the files map, and whether the CLI would
 /// convert this project now.
 ///
-/// The two CLI previews don't agree (seen in real runs, see
-/// `tests/fixtures/convert`): import refuses named volumes, which adoption
-/// requires, and adoption refuses `dev_host`, which import maps. Only the
-/// adoption preview checks the exact operation Convert runs, so it alone
-/// decides whether Convert may run, and its fields are the table whenever it
-/// could look at the project. Import's fields explain a project adoption
-/// couldn't look at (no adoptable instance).
+/// Import maps files. Adoption also checks the existing instance, routes
+/// and named volumes. Only the adoption preview decides whether Convert
+/// can run. Import still explains the files if adoption refused the whole
+/// project before it could map any fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
     /// `hack config import --dry-run`: every field and how it maps.
@@ -402,21 +399,36 @@ pub fn blocker_message(code: &str) -> String {
         "candidate_compiler_refused" => {
             "The converted file wouldn't pass Hack config's own checks.".into()
         }
+        "isolated_ingress_unsupported" => {
+            "Keep docker-compose.yml to preserve network isolation. A route alone cannot preserve it.".into()
+        }
+        "http_probe_contract_unsupported" => {
+            "Keep healthcheck.x-hack-http in docker-compose.yml to preserve its HTTP startup timing.".into()
+        }
+        "native_application_pending" => {
+            "Hack config can store this setting but doesn't apply it yet. Keep your existing project files.".into()
+        }
         "invalid_syntax" => "The file doesn't parse. Fix it, then check again.".into(),
         "unsupported_yaml_reference" | "unsupported_yaml_directive" => {
             "YAML anchors, aliases and directives aren't converted. Write the values out.".into()
         }
         "unsafe_changed_or_unavailable_binding" => {
-            "Hack can't convert this project as it is now. Conversion needs the project started once with hack up (Compose), a project folder only you can write, and no dev_host in hack.config.json. Fix what applies, then check again.".into()
+            "Hack couldn't verify this checkout and its existing Compose resources. Check the files and permissions. If the project has never run, start it once with hack up on the Compose backend, then check again.".into()
+        }
+        "unsafe_adoption_directory_mode" => {
+            "Check who can write to the project, .hack, Git and mounted folders. Only you may write to them. Private adoption folders require mode 700.".into()
+        }
+        "dev_host_with_storage_requires_retained_route" => {
+            "To keep dev_host and named volumes together, Hack needs a matching Compose route it can retain. Keep your existing files and volumes.".into()
         }
         "original_containers_must_be_stopped" => {
             "The project is running. Converting stops it first.".into()
         }
         "explicit_identity_and_owned_storage_required" => {
-            "Conversion keeps each service's data in a named volume. Add one in docker-compose.yml, then check again.".into()
+            "Hack needs an explicit Compose project name and matching local named volumes. Check how the project stores its data before converting.".into()
         }
         "explicit_retained_routing_required" | "one_shot_label_contract_unsupported" => {
-            "Routes and labels in docker-compose.yml aren't converted yet.".into()
+            "Check the route host, labels, upstream and network in docker-compose.yml. Keep your current files if Hack cannot preserve the route.".into()
         }
         "generated_env_override_holds_values" => {
             "An older Hack wrote env values into a generated file. Run hack up once, then check again.".into()
@@ -454,6 +466,13 @@ mod tests {
         { "document": "compose", "pointer": "/services/db/environment", "line": 12, "column": 5, "status": "normalized", "code": "environment_map" }
       ]
     }"#;
+
+    #[test]
+    fn generated_compose_blockers_explain_what_conversion_cannot_keep() {
+        assert!(blocker_message("isolated_ingress_unsupported").contains("network isolation"));
+        assert!(blocker_message("http_probe_contract_unsupported").contains("HTTP startup timing"));
+        assert!(blocker_message("native_application_pending").contains("doesn't apply"));
+    }
 
     #[test]
     fn groups_fields_by_file_and_part_with_the_worst_status() {
@@ -519,13 +538,24 @@ mod tests {
             .collect();
         assert!(codes.contains(&"unsupported_network_policy".to_owned()));
         assert!(codes.contains(&"unsafe_changed_or_unavailable_binding".to_owned()));
-        assert!(blocker_message("unsafe_changed_or_unavailable_binding").contains("hack up"));
+        let hint = blocker_message("unsafe_changed_or_unavailable_binding");
+        assert!(hint.contains("hack up"));
+        assert!(!hint.contains("dev_host"));
+    }
+
+    #[test]
+    fn conversion_explains_the_specific_blocker_without_discarding_routes_or_data() {
+        let mode = blocker_message("unsafe_adoption_directory_mode");
+        assert!(mode.contains("Git") && mode.contains("700"));
+        let storage = blocker_message("dev_host_with_storage_requires_retained_route");
+        assert!(storage.contains("matching Compose route"));
+        assert!(storage.contains("Keep your existing files and volumes"));
+        assert!(blocker_message("explicit_retained_routing_required").contains("upstream"));
     }
 
     #[test]
     fn the_adoption_preview_decides_even_when_import_refuses_volumes() {
-        // The one shape adoption takes (a named volume) is refused by the
-        // import preview: Convert must still turn on.
+        // Only adoption checks the volumes against the existing instance.
         let preview = preview(
             fixture!("import-volumes-refused.json"),
             fixture!("adopt-dry-stop-ready.json"),
@@ -565,8 +595,7 @@ mod tests {
                 .iter()
                 .any(|field| field.code == "original_containers_must_be_stopped")
         );
-        // Import maps everything, but there's nothing adoptable (dev_host,
-        // no volume): still no Convert.
+        // Mapping every field does not prove an instance exists to adopt.
         let mapped = preview(
             fixture!("import-complete.json"),
             fixture!("adopt-dry-no-instance.json"),

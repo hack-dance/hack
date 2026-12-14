@@ -113,8 +113,66 @@ pub(super) fn immutable(receipt: &Receipt) -> Result<Value, CandidateError> {
     Ok(value)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn owned_container_id(receipt: &Receipt, id: &str) -> bool {
+    receipt
+        .resources
+        .values()
+        .any(|resource| resource.kind == Kind::Container && resource.id.as_deref() == Some(id))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn sleep_pending_progress_allowed(original: &Receipt, current: &Receipt) -> bool {
+    if current.sleep_pending == original.sleep_pending {
+        return true;
+    }
+    if !current.sleep_pending.is_subset(&original.sleep_pending) {
+        return false;
+    }
+    match current.phase.as_str() {
+        "sleep-intent" | "wake-intent" | "reconciled-cleanup-only" | "cleanup-intent" => true,
+        "stopped-data-retained" | "removed" => current.sleep_pending.is_empty(),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn wake_pending_progress_allowed(original: &Receipt, current: &Receipt) -> bool {
+    if current.wake_pending == original.wake_pending {
+        return true;
+    }
+    match current.phase.as_str() {
+        "sleep-intent" => current.wake_pending.is_subset(&original.wake_pending),
+        "wake-intent" | "reconciled-cleanup-only" | "cleanup-intent" => current
+            .wake_pending
+            .iter()
+            .all(|id| original.wake_pending.contains(id) || owned_container_id(original, id)),
+        "stopped-data-retained" | "removed" => current.wake_pending.is_empty(),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn normalize_pending_field(
+    selected: &mut serde_json::Map<String, Value>,
+    field: &str,
+    original: &BTreeSet<String>,
+) -> Result<(), CandidateError> {
+    if original.is_empty() {
+        selected.remove(field);
+    } else {
+        selected.insert(
+            field.into(),
+            serde_json::to_value(original).map_err(|_| refused())?,
+        );
+    }
+    Ok(())
+}
+
 /// An existing cleanup may advance an unacknowledged create to its observed
-/// ID. Keep every already-selected ID in the immutable comparison.
+/// ID, or settle/clear `sleep_pending` and `wake_pending` entries during
+/// cleanup/recovery progress. Keep every already-selected ID and immutable
+/// field in the comparison; foreign or newly forged pending entries are refused.
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn matches_cleanup_progress(
     original: &Receipt,
@@ -131,6 +189,20 @@ pub(super) fn matches_cleanup_progress(
             item.insert("id".into(), Value::Null);
             item.remove("cleanup_observed_create");
         }
+    }
+    if current.sleep_pending != original.sleep_pending {
+        if !sleep_pending_progress_allowed(original, current) {
+            return Ok(false);
+        }
+        let object = selected.as_object_mut().ok_or_else(refused)?;
+        normalize_pending_field(object, "sleep_pending", &original.sleep_pending)?;
+    }
+    if current.wake_pending != original.wake_pending {
+        if !wake_pending_progress_allowed(original, current) {
+            return Ok(false);
+        }
+        let object = selected.as_object_mut().ok_or_else(refused)?;
+        normalize_pending_field(object, "wake_pending", &original.wake_pending)?;
     }
     Ok(immutable(original)? == selected)
 }
@@ -274,5 +346,98 @@ mod tests {
         let mut encoded = serde_json::to_value(value).unwrap();
         encoded["extra"] = json!(true);
         assert!(serde_json::from_value::<RelayCleanup>(encoded).is_err());
+    }
+    #[test]
+    fn sleep_and_wake_pending_cleanup_progress_checks_proven_removal_only() {
+        let web_id = "1".repeat(64);
+        let db_id = "2".repeat(64);
+        let foreign_id = "9".repeat(64);
+        let mut original: Receipt = serde_json::from_value(json!({
+            "version": 1,
+            "run": "a".repeat(32),
+            "owner": "b".repeat(32),
+            "namespace": "c".repeat(64),
+            "plan_id": "d".repeat(64),
+            "phase": "sleep-intent",
+            "sleep_pending": [web_id, db_id],
+            "readiness": { "web": "started", "db": "started" },
+            "resources": {
+                "container:web": {
+                    "kind": "container",
+                    "key": "web",
+                    "name": "hkg-web",
+                    "phase": "started",
+                    "id": web_id
+                },
+                "container:db": {
+                    "kind": "container",
+                    "key": "db",
+                    "name": "hkg-db",
+                    "phase": "started",
+                    "id": db_id
+                }
+            }
+        }))
+        .unwrap();
+
+        // Cross-boot clearing of old-boot sleep_pending into wake-intent/cleanup-intent/stopped is valid progress.
+        for phase in [
+            "sleep-intent",
+            "wake-intent",
+            "cleanup-intent",
+            "stopped-data-retained",
+            "removed",
+        ] {
+            let mut cleared = original.clone();
+            cleared.phase = phase.into();
+            cleared.sleep_pending.clear();
+            assert!(
+                matches_cleanup_progress(&original, &cleared).unwrap(),
+                "cleared sleep_pending in phase {phase} must match cleanup progress"
+            );
+        }
+
+        // Partial subset removal in transition phases is allowed, but stopped/removed requires empty.
+        let mut partial = original.clone();
+        partial.phase = "cleanup-intent".into();
+        partial.sleep_pending.remove(&db_id);
+        assert!(matches_cleanup_progress(&original, &partial).unwrap());
+        partial.phase = "stopped-data-retained".into();
+        assert!(!matches_cleanup_progress(&original, &partial).unwrap());
+
+        // Adding a new/foreign ID or mutating in ready-observed/sleeping MUST be refused.
+        let mut forged = original.clone();
+        forged.phase = "cleanup-intent".into();
+        forged.sleep_pending.insert(foreign_id.clone());
+        assert!(!matches_cleanup_progress(&original, &forged).unwrap());
+
+        let mut wrong_phase = original.clone();
+        wrong_phase.phase = "ready-observed".into();
+        wrong_phase.sleep_pending.clear();
+        assert!(!matches_cleanup_progress(&original, &wrong_phase).unwrap());
+
+        // Thaw-for-cleanup arming an owned container ID in wake_pending is allowed during wake/cleanup-intent,
+        // while forging a foreign ID or leaving wake_pending non-empty in stopped-data-retained is refused.
+        let mut armed_wake = original.clone();
+        armed_wake.phase = "wake-intent".into();
+        armed_wake.sleep_pending.clear();
+        armed_wake.wake_pending.insert(web_id.clone());
+        assert!(matches_cleanup_progress(&original, &armed_wake).unwrap());
+
+        let mut forged_wake = armed_wake.clone();
+        forged_wake.wake_pending.insert(foreign_id);
+        assert!(!matches_cleanup_progress(&original, &forged_wake).unwrap());
+
+        let mut stopped_with_wake = armed_wake;
+        stopped_with_wake.phase = "stopped-data-retained".into();
+        assert!(!matches_cleanup_progress(&original, &stopped_with_wake).unwrap());
+
+        // Original with non-empty wake_pending cleared during cross-boot/cleanup is accepted.
+        original.wake_pending.insert(web_id);
+        let mut cleared_both = original.clone();
+        cleared_both.phase = "stopped-data-retained".into();
+        cleared_both.sleep_pending.clear();
+        cleared_both.wake_pending.clear();
+        assert!(matches_cleanup_progress(&original, &cleared_both).unwrap());
     }
 }

@@ -20,6 +20,10 @@ use std::{
 };
 const LIMIT: usize = 4096;
 const CLIENTS: usize = 32;
+/// Maximum time allowed for an in-flight request read or response flush.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+/// Maximum idle lifetime for an open HTTP/1.1 keep-alive connection between requests.
+const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(15);
 /// Test bound for how soon the serving loop notices a closed owner FIFO
 /// (HACK-2720). Production waits event-driven with zero idle wakeups via
 /// [`OwnerWatch`].
@@ -39,17 +43,20 @@ struct Client {
     request: Vec<u8>,
     response: Option<Vec<u8>>,
     sent: usize,
+    keep_alive: bool,
+    idle: bool,
     deadline: Instant,
 }
-fn response(code: u16, body: &[u8], endpoint: Option<&str>) -> Vec<u8> {
+fn response(code: u16, body: &[u8], endpoint: Option<&str>, keep_alive: bool) -> Vec<u8> {
     let status = match code {
         200 => "OK",
         403 => "Forbidden",
         503 => "Service Unavailable",
         _ => "Bad Request",
     };
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let mut out = format!(
-        "HTTP/1.1 {code} {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        "HTTP/1.1 {code} {status}\r\nConnection: {connection}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
     if let Some(endpoint) = endpoint {
@@ -60,8 +67,14 @@ fn response(code: u16, body: &[u8], endpoint: Option<&str>) -> Vec<u8> {
     bytes.extend_from_slice(body);
     bytes
 }
+struct ParsedRequest {
+    target: String,
+    route: bool,
+    keep_alive: bool,
+}
+#[cfg(test)]
 fn parse(bytes: &[u8]) -> Result<(String, bool), ()> {
-    parse_request(bytes, RequestMode::Read)
+    parse_request_full(bytes, RequestMode::Read).map(|req| (req.target, req.route))
 }
 #[derive(PartialEq, Eq)]
 enum RequestMode {
@@ -69,7 +82,7 @@ enum RequestMode {
     Stop,
     Certificate,
 }
-fn parse_request(bytes: &[u8], mode: RequestMode) -> Result<(String, bool), ()> {
+fn parse_request_full(bytes: &[u8], mode: RequestMode) -> Result<ParsedRequest, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
     if !text.is_ascii() || !text.ends_with("\r\n\r\n") {
         return Err(());
@@ -111,6 +124,10 @@ fn parse_request(bytes: &[u8], mode: RequestMode) -> Result<(String, bool), ()> 
     {
         return Err(());
     }
+    let keep_alive = !headers.get("connection").is_some_and(|val| {
+        val.split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("close"))
+    });
     if mode == RequestMode::Stop {
         let hash = first[1].strip_prefix("/stop?identity=").ok_or(())?;
         if hash.len() != 64
@@ -120,14 +137,19 @@ fn parse_request(bytes: &[u8], mode: RequestMode) -> Result<(String, bool), ()> 
         {
             return Err(());
         }
-        return Ok((hash.into(), false));
+        return Ok(ParsedRequest {
+            target: hash.into(),
+            route: false,
+            keep_alive: false,
+        });
     }
     if mode == RequestMode::Certificate {
         let name = first[1].strip_prefix("/ask?domain=").ok_or(())?;
-        return Ok((
-            publication::normalize_hostname(name).map_err(|_| ())?,
-            false,
-        ));
+        return Ok(ParsedRequest {
+            target: publication::normalize_hostname(name).map_err(|_| ())?,
+            route: false,
+            keep_alive,
+        });
     }
     let (name, route) = if first[1] == "/route" {
         let authority = headers.get("x-forwarded-host").ok_or(())?;
@@ -148,52 +170,72 @@ fn parse_request(bytes: &[u8], mode: RequestMode) -> Result<(String, bool), ()> 
     } else {
         return Err(());
     };
-    Ok((
-        publication::normalize_hostname(name).map_err(|_| ())?,
+    Ok(ParsedRequest {
+        target: publication::normalize_hostname(name).map_err(|_| ())?,
         route,
-    ))
+        keep_alive,
+    })
 }
 fn answer(
     candidate: &Candidate,
     bytes: &[u8],
     budget: &mut Option<certificates::Budget>,
     cache: &mut publication::PublicationLookupCache,
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
     if let Some(budget) = budget
-        && let Ok((name, _)) = parse_request(bytes, RequestMode::Certificate)
+        && let Ok(req) = parse_request_full(bytes, RequestMode::Certificate)
     {
         let admitted = (|| -> Result<(), CandidateError> {
-            let before = publication::lookup_hostname_cached(candidate, &name, cache)?;
-            budget.admit(&name)?;
-            let after = publication::lookup_hostname_cached(candidate, &name, cache)?;
+            let before = publication::lookup_hostname_cached(candidate, &req.target, cache)?;
+            budget.admit(&req.target)?;
+            let after = publication::lookup_hostname_cached(candidate, &req.target, cache)?;
             if before != after {
                 return Err(error());
             }
             Ok(())
         })();
-        return response(if admitted.is_ok() { 200 } else { 403 }, b"", None);
+        return (
+            response(
+                if admitted.is_ok() { 200 } else { 403 },
+                b"",
+                None,
+                req.keep_alive,
+            ),
+            req.keep_alive,
+        );
     }
 
-    let Ok((hostname, route)) = parse(bytes) else {
-        return response(400, b"{}", None);
+    let Ok(req) = parse_request_full(bytes, RequestMode::Read) else {
+        return (response(400, b"{}", None, false), false);
     };
-    let found = match publication::lookup_hostname_cached(candidate, &hostname, cache) {
+    let found = match publication::lookup_hostname_cached(candidate, &req.target, cache) {
         Ok(found) => found,
         Err(error) if matches!(error.code, "provider_busy" | "publication_changed") => {
-            return response(503, b"{}", None);
+            return (response(503, b"{}", None, req.keep_alive), req.keep_alive);
         }
-        Err(_) => return response(403, b"{}", None),
+        Err(_) => return (response(403, b"{}", None, req.keep_alive), req.keep_alive),
     };
-    if route {
+    if req.route {
         let Some(endpoint) = found["endpoint"]
             .as_str()
             .filter(|s| s.is_ascii() && !s.bytes().any(|b| b < 32 || b == 127))
         else {
-            return response(403, b"{}", None);
+            return (response(403, b"{}", None, req.keep_alive), req.keep_alive);
         };
-        response(200, b"", Some(endpoint))
+        (
+            response(200, b"", Some(endpoint), req.keep_alive),
+            req.keep_alive,
+        )
     } else {
-        response(200, &serde_json::to_vec(&found).expect("JSON value"), None)
+        (
+            response(
+                200,
+                &serde_json::to_vec(&found).expect("JSON value"),
+                None,
+                req.keep_alive,
+            ),
+            req.keep_alive,
+        )
     }
 }
 /// No background daemon or implicit socket adoption. End of file on the owner
@@ -662,6 +704,87 @@ fn serve_clients_inner(
     )
 }
 
+enum ClientStep {
+    Continue,
+    Done,
+    Stopped,
+}
+
+/// Drive a nonblocking client connection through read -> response -> immediate write.
+///
+/// Attempting both nonblocking `read()` and immediate `write()` in the same wakeup
+/// eliminates 2-3 `poll()` cycles per `.hack` request while preserving exact framing,
+/// `LIMIT`, slow-client deadline, and cooperative stop semantics.
+fn drive_client(
+    c: &mut Client,
+    candidate: &Candidate,
+    fingerprint: &str,
+    budget: &mut Option<certificates::Budget>,
+    lookup_cache: &mut publication::PublicationLookupCache,
+) -> ClientStep {
+    while c.response.is_none() {
+        let mut bytes = [0u8; 1024];
+        match c.stream.read(&mut bytes) {
+            Ok(0) => return ClientStep::Done,
+            Ok(n) => {
+                if c.idle {
+                    c.idle = false;
+                    c.deadline = Instant::now() + REQUEST_TIMEOUT;
+                }
+                c.request.extend_from_slice(&bytes[..n]);
+                if c.request.len() > LIMIT {
+                    return ClientStep::Done;
+                }
+                if let Some(end) = c.request.windows(4).position(|b| b == b"\r\n\r\n") {
+                    if end + 4 == c.request.len()
+                        && parse_request_full(&c.request, RequestMode::Stop)
+                            .is_ok_and(|req| req.target == fingerprint)
+                    {
+                        return ClientStep::Stopped;
+                    }
+                    let (out, keep_alive) = if end + 4 == c.request.len() {
+                        answer(candidate, &c.request, budget, lookup_cache)
+                    } else {
+                        (response(400, b"{}", None, false), false)
+                    };
+                    c.request.clear();
+                    c.response = Some(out);
+                    c.sent = 0;
+                    c.keep_alive = keep_alive;
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => return ClientStep::Done,
+        }
+    }
+
+    while let Some(out) = &c.response {
+        match c.stream.write(&out[c.sent..]) {
+            Ok(0) => return ClientStep::Done,
+            Ok(n) => {
+                c.sent += n;
+                if c.sent == out.len() {
+                    c.response = None;
+                    c.sent = 0;
+                    if !c.keep_alive {
+                        return ClientStep::Done;
+                    }
+                    c.idle = true;
+                    c.deadline = Instant::now() + KEEP_ALIVE_IDLE;
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => return ClientStep::Done,
+        }
+    }
+
+    ClientStep::Continue
+}
+
 fn serve_clients_with_watch(
     candidate: &Candidate,
     listener: &UnixListener,
@@ -704,7 +827,7 @@ fn serve_clients_with_watch(
                 c.deadline
                     .saturating_duration_since(now)
                     .as_millis()
-                    .clamp(1, 1000) as i32
+                    .clamp(1, i32::MAX as u128) as i32
             })
             .min();
         let timeout = match (client_timeout, owner_watch.poll_timeout_cap_ms()) {
@@ -735,52 +858,28 @@ fn serve_clients_with_watch(
         }
         for index in (0..clients.len()).rev() {
             let events = fds[index + 2].revents;
-            let c = &mut clients[index];
-            let mut done = false;
-            if events & (libc::POLLERR | libc::POLLNVAL) != 0 {
-                done = true;
-            } else if c.response.is_none() && events & (libc::POLLIN | libc::POLLHUP) != 0 {
-                let mut bytes = [0u8; 1024];
-                match c.stream.read(&mut bytes) {
-                    Ok(0) => done = true,
-                    Ok(n) => {
-                        c.request.extend_from_slice(&bytes[..n]);
-                        if c.request.len() > LIMIT {
-                            done = true;
-                        } else if let Some(end) =
-                            c.request.windows(4).position(|b| b == b"\r\n\r\n")
-                        {
-                            if end + 4 == c.request.len()
-                                && parse_request(&c.request, RequestMode::Stop)
-                                    .is_ok_and(|(hash, _)| hash == fingerprint)
-                            {
-                                return Ok(ServeEnd::Stopped);
-                            }
-                            c.response = Some(if end + 4 == c.request.len() {
-                                answer(candidate, &c.request, &mut budget, &mut lookup_cache)
-                            } else {
-                                response(400, b"{}", None)
-                            });
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => done = true,
-                }
-            } else if events & libc::POLLOUT != 0
-                && let Some(out) = &c.response
-            {
-                match c.stream.write(&out[c.sent..]) {
-                    Ok(0) => done = true,
-                    Ok(n) => {
-                        c.sent += n;
-                        done = c.sent == out.len();
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => done = true,
-                }
+            if events == 0 {
+                continue;
             }
-            if done {
+            if events & (libc::POLLERR | libc::POLLNVAL) != 0 {
                 clients.swap_remove(index);
+                continue;
+            }
+            let c = &mut clients[index];
+            let ready = if c.response.is_some() {
+                events & (libc::POLLOUT | libc::POLLHUP) != 0
+            } else {
+                events & (libc::POLLIN | libc::POLLHUP) != 0
+            };
+            if !ready {
+                continue;
+            }
+            match drive_client(c, candidate, fingerprint, &mut budget, &mut lookup_cache) {
+                ClientStep::Continue => {}
+                ClientStep::Done => {
+                    clients.swap_remove(index);
+                }
+                ClientStep::Stopped => return Ok(ServeEnd::Stopped),
             }
         }
         if fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
@@ -791,16 +890,43 @@ fn serve_clients_with_watch(
                 match listener.accept() {
                     Ok((stream, _)) => {
                         if clients.len() == CLIENTS {
-                            continue;
+                            // Evict the oldest idle keep-alive socket so pooled idle
+                            // connections can never starve active requests or stop.
+                            let victim = clients
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| {
+                                    c.idle && c.request.is_empty() && c.response.is_none()
+                                })
+                                .min_by_key(|(_, c)| c.deadline)
+                                .map(|(idx, _)| idx);
+                            if let Some(idx) = victim {
+                                clients.swap_remove(idx);
+                            } else {
+                                continue;
+                            }
                         }
                         stream.set_nonblocking(true).map_err(state::io)?;
-                        clients.push(Client {
+                        let mut client = Client {
                             stream,
                             request: Vec::new(),
                             response: None,
                             sent: 0,
-                            deadline: Instant::now() + Duration::from_secs(1),
-                        });
+                            keep_alive: false,
+                            idle: false,
+                            deadline: Instant::now() + REQUEST_TIMEOUT,
+                        };
+                        match drive_client(
+                            &mut client,
+                            candidate,
+                            fingerprint,
+                            &mut budget,
+                            &mut lookup_cache,
+                        ) {
+                            ClientStep::Continue => clients.push(client),
+                            ClientStep::Done => {}
+                            ClientStep::Stopped => return Ok(ServeEnd::Stopped),
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(e) => return Err(state::io(e)),
@@ -957,8 +1083,9 @@ mod tests {
             reply
         };
 
-        let missing =
-            send_request("GET /lookup?hostname=missing.demo.hack HTTP/1.1\r\nHost: local\r\n\r\n");
+        let missing = send_request(
+            "GET /lookup?hostname=missing.demo.hack HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+        );
         assert!(
             missing.starts_with("HTTP/1.1 403 Forbidden\r\n"),
             "{missing}"
@@ -1050,7 +1177,7 @@ mod tests {
             .unwrap();
         stream
             .write_all(
-                b"GET /lookup?hostname=still-alive.demo.hack HTTP/1.1\r\nHost: local\r\n\r\n",
+                b"GET /lookup?hostname=still-alive.demo.hack HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
             )
             .unwrap();
         let mut reply = String::new();
@@ -1071,6 +1198,110 @@ mod tests {
             eof_start.elapsed()
         );
 
+        drop(reader);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn serving_loop_supports_http11_keep_alive_and_fast_path_io() {
+        let root = crate::private_test_root(&crate::socket_test_parent(), "hack-auth-ka");
+        let candidate = Candidate::discover(&root).unwrap();
+        let sock_path = root.join("auth.sock");
+        let fifo_path = root.join("owner.fifo");
+        let (reader, writer) = open_named_fifo_pair(&fifo_path);
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let read_fd = reader.as_raw_fd();
+        let fingerprint = "d".repeat(64);
+        let fp_for_thread = fingerprint.clone();
+        let handle = std::thread::spawn(move || {
+            serve_clients_inner(&candidate, &listener, &fp_for_thread, None, read_fd, None)
+        });
+
+        // Read a single framed HTTP/1.1 response using Content-Length without waiting for EOF.
+        let read_http_response = |stream: &mut UnixStream| -> String {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 512];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "unexpected EOF while reading keep-alive response");
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(end) = raw.windows(4).position(|b| b == b"\r\n\r\n") {
+                    let headers = std::str::from_utf8(&raw[..end]).unwrap();
+                    let content_len: usize = headers
+                        .split("\r\n")
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap();
+                    if raw.len() >= end + 4 + content_len {
+                        return String::from_utf8(raw).unwrap();
+                    }
+                }
+            }
+        };
+
+        // Reuse ONE UnixStream across multiple sequential HTTP/1.1 requests.
+        let mut persistent = UnixStream::connect(&sock_path).unwrap();
+        persistent
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        for idx in 0..5 {
+            let req =
+                format!("GET /lookup?hostname=app-{idx}.demo.hack HTTP/1.1\r\nHost: local\r\n\r\n");
+            persistent.write_all(req.as_bytes()).unwrap();
+            let resp = read_http_response(&mut persistent);
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                "req {idx}: {resp}"
+            );
+            assert!(
+                resp.contains("Connection: keep-alive\r\n"),
+                "req {idx} missing keep-alive header: {resp}"
+            );
+        }
+
+        // Explicit Connection: close on the same persistent socket closes cleanly after reply.
+        persistent
+            .write_all(
+                b"GET /lookup?hostname=final.demo.hack HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut closing_reply = String::new();
+        persistent.read_to_string(&mut closing_reply).unwrap();
+        assert!(closing_reply.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(closing_reply.contains("Connection: close\r\n"));
+
+        // Malformed request always responds 400 with Connection: close and hits EOF promptly.
+        let mut bad = UnixStream::connect(&sock_path).unwrap();
+        bad.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        bad.write_all(b"GET /bad HTTP/1.1\r\nHost: local\r\n\r\n")
+            .unwrap();
+        let mut bad_reply = String::new();
+        bad.read_to_string(&mut bad_reply).unwrap();
+        assert!(bad_reply.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        assert!(bad_reply.contains("Connection: close\r\n"));
+
+        // Slow partial second request on a reused keep-alive connection still expires within REQUEST_TIMEOUT.
+        let mut slow_reuse = UnixStream::connect(&sock_path).unwrap();
+        slow_reuse
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        slow_reuse
+            .write_all(b"GET /lookup?hostname=first.demo.hack HTTP/1.1\r\nHost: local\r\n\r\n")
+            .unwrap();
+        let first = read_http_response(&mut slow_reuse);
+        assert!(first.contains("Connection: keep-alive\r\n"));
+        slow_reuse.write_all(b"GET /route").unwrap();
+        let mut eof_probe = [0u8; 1];
+        assert_eq!(slow_reuse.read(&mut eof_probe).unwrap(), 0);
+
+        drop(writer);
+        assert_eq!(handle.join().unwrap().unwrap(), ServeEnd::OwnerGone);
         drop(reader);
         let _ = fs::remove_dir_all(&root);
     }

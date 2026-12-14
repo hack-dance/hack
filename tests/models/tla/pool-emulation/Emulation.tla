@@ -1,7 +1,7 @@
 ---------------------------- MODULE Emulation ----------------------------
 \* One shared native VM pool and its Rosetta 2 x86_64 translation intent.
 \* intent: Owner.amd64_emulation (recorded before any provider effect).
-\* record: SmolVM's stored machine setting (`--rosetta` at create, `machine update`).
+\* record: hack-vmm's stored machine setting (`--rosetta` at create, `machine update`).
 \* config/registered: the running config and guest binfmt_misc registration of a boot.
 \* A foreign actor may change the stored setting while the pool is stopped.
 EXTENDS Naturals

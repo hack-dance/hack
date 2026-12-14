@@ -69,7 +69,9 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         "install-path"
         | "install-capabilities"
         | "install-home-version"
-        | "install-global-stack" => (Engine, Machine),
+        | "install-global-stack"
+        | "hack binaries"
+        | "mcp config" => (Engine, Machine),
         "install-daemon-version" | "install-shared-home" | "install-leftovers" => (Daemon, Machine),
         "docker"
         | "docker compose"
@@ -110,9 +112,11 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         | "browser local network" => (RoutingDns, Machine),
         // Each project's internal host mapping (doctor.ts checkCaddyHostMapping).
         "caddy hosts" | "DEV_HOST" => (RoutingDns, Project),
-        "caddy local ca" | "host tls trust" | "local ca trust" | "superseded caddy roots" => {
-            (Certificates, Machine)
-        }
+        "caddy local ca"
+        | "host tls trust"
+        | "host ca bundle"
+        | "local ca trust"
+        | "superseded caddy roots" => (Certificates, Machine),
         "daemon"
         | "daemon service"
         | "autostart login service"
@@ -127,7 +131,8 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         | "secret integrity"
         | "secrets hygiene"
         | "compose env at rest"
-        | "env override coverage" => (EnvSecrets, Project),
+        | "env override coverage"
+        | "env freshness" => (EnvSecrets, Project),
         "project registry" => (ProjectFiles, Machine),
         "project"
         | "runtime hygiene"

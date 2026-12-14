@@ -115,12 +115,13 @@ async function setupTempRepo(): Promise<string> {
   return repoRoot;
 }
 
-test("hack init --auto --with claude initializes and prints the prompt when no binary exists", async () => {
+test("hack init --auto --compose --with claude initializes and prints the prompt when no binary exists", async () => {
   const repoRoot = await setupTempRepo();
 
   const result = await runCliWithCapturedOutput([
     "init",
     "--auto",
+    "--compose",
     "--with",
     "claude",
     "--path",
@@ -148,12 +149,13 @@ test("hack init --auto --with claude initializes and prints the prompt when no b
   expect(result.stdout).toContain("- root (demo): dev -> bun run dev.ts");
 });
 
-test("hack init --auto --with proceeds to handoff when .hack already exists", async () => {
+test("hack init --auto --compose --with proceeds to handoff when .hack already exists", async () => {
   const repoRoot = await setupTempRepo();
 
   const first = await runCliWithCapturedOutput([
     "init",
     "--auto",
+    "--compose",
     "--dev-host",
     "existing.hack",
     "--path",
@@ -164,6 +166,7 @@ test("hack init --auto --with proceeds to handoff when .hack already exists", as
   const second = await runCliWithCapturedOutput([
     "init",
     "--auto",
+    "--compose",
     "--with",
     "codex",
     "--path",
@@ -190,7 +193,7 @@ for (const nativeKind of [
   "symlink",
 ] as const) {
   for (const auto of [false, true]) {
-    test(`hack init ${auto ? "--auto --with" : "interactive"} refuses ${nativeKind} native markers before prompting or handoff`, async () => {
+    test(`hack init --compose ${auto ? "--auto --with" : "interactive"} refuses ${nativeKind} native markers before prompting or handoff`, async () => {
       const repoRoot = await setupTempRepo();
       const nativeFile = join(repoRoot, ".hack", "hack.project.json");
       if (nativeKind === "directory") {
@@ -207,6 +210,7 @@ for (const nativeKind of [
 
       const result = await runCliWithCapturedOutput([
         "init",
+        "--compose",
         ...(auto ? ["--auto", "--with", "codex"] : []),
         "--path",
         repoRoot,
@@ -242,7 +246,7 @@ for (const nativeKind of [
 }
 
 for (const legacyDir of [".hack", ".dev"] as const) {
-  test(`hack init --auto --with refuses native plus ${legacyDir} inputs without changes`, async () => {
+  test(`hack init --auto --compose --with refuses native plus ${legacyDir} inputs without changes`, async () => {
     const repoRoot = await setupTempRepo();
     const nativeFile = join(repoRoot, ".hack", "hack.project.json");
     const composeFile = join(repoRoot, legacyDir, "docker-compose.yml");
@@ -256,6 +260,7 @@ for (const legacyDir of [".hack", ".dev"] as const) {
     const result = await runCliWithCapturedOutput([
       "init",
       "--auto",
+      "--compose",
       "--with",
       "claude",
       "--path",
@@ -281,7 +286,7 @@ for (const legacyDir of [".hack", ".dev"] as const) {
   });
 }
 
-test("hack init from a nested native project refuses before choosing an ancestor package root", async () => {
+test("hack init --compose from a nested native project refuses before choosing an ancestor package root", async () => {
   const outerRoot = await setupTempRepo();
   const nativeRoot = join(outerRoot, "native");
   const startDir = join(nativeRoot, "src", "nested");
@@ -291,6 +296,7 @@ test("hack init from a nested native project refuses before choosing an ancestor
   const result = await runCliWithCapturedOutput([
     "init",
     "--auto",
+    "--compose",
     "--with",
     "codex",
     "--path",
@@ -308,7 +314,7 @@ test("hack init from a nested native project refuses before choosing an ancestor
 });
 
 for (const discoveryCall of [1, 2]) {
-  test(`hack init rechecks native inputs after discovery pass ${discoveryCall} before any scaffold write`, async () => {
+  test(`hack init --compose rechecks native inputs after discovery pass ${discoveryCall} before any scaffold write`, async () => {
     const repoRoot = await setupTempRepo();
     discoveryMarkerRoot = repoRoot;
     markerDiscoveryCall = discoveryCall;
@@ -316,6 +322,7 @@ for (const discoveryCall of [1, 2]) {
     const result = await runCliWithCapturedOutput([
       "init",
       "--auto",
+      "--compose",
       "--with",
       "codex",
       "--path",
@@ -346,6 +353,7 @@ test("new default routes and README retain the canonical OAuth alias", async () 
   const result = await runCliWithCapturedOutput([
     "init",
     "--auto",
+    "--compose",
     "--oauth",
     "--path",
     repoRoot,
@@ -372,6 +380,7 @@ test("global default_domain drives new project config, routes and open without c
   const result = await runCliWithCapturedOutput([
     "init",
     "--auto",
+    "--compose",
     "--oauth",
     "--path",
     repoRoot,
@@ -410,6 +419,7 @@ test("explicit --dev-host wins over global default_domain", async () => {
   const result = await runCliWithCapturedOutput([
     "init",
     "--auto",
+    "--compose",
     "--dev-host",
     "app.example.test",
     "--path",
@@ -433,6 +443,7 @@ test("invalid configured default_domain refuses init before scaffold writes", as
   const result = await runCliWithCapturedOutput([
     "init",
     "--auto",
+    "--compose",
     "--path",
     repoRoot,
   ]);
@@ -447,6 +458,7 @@ test("explicit custom hosts are preserved without inventing OAuth aliases", asyn
   const result = await runCliWithCapturedOutput([
     "init",
     "--auto",
+    "--compose",
     "--oauth",
     "--dev-host",
     "demo.example.test",
@@ -471,6 +483,7 @@ test("hack init --with rejects unknown agents with a usage error", async () => {
   const result = await runCliWithCapturedOutput([
     "init",
     "--auto",
+    "--compose",
     "--with",
     "cursor",
     "--path",
@@ -491,6 +504,7 @@ test("hack init --with rejects removed both option before scaffolding with a usa
   const result = await runCliWithCapturedOutput([
     "init",
     "--auto",
+    "--compose",
     "--with",
     "both",
     "--path",

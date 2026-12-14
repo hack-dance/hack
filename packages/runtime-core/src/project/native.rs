@@ -10,7 +10,10 @@ use hack_config_compiler::{
         Source, SourceMode, Workload, WorktreePolicy,
     },
     process::{Entrypoint, Restart, ShutdownSignal},
-    routing::{HttpProtocol, OpenPreferenceOrigin, RoutingResolution},
+    routing::{
+        DERIVED_OAUTH_ALIAS, HttpProtocol, OpenPreferenceOrigin, ResolvedHttpRoute,
+        RoutingResolution,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -249,8 +252,9 @@ fn refused() -> CandidateError {
 ///
 /// This is intent only. It claims no slot, publication, readiness or HTTPS
 /// lease, and [`compile`] and [`review`] still refuse a project that sets
-/// `routes`: no native graph owner publishes a route yet, and a start whose
-/// host never answers is worse than the refusal.
+/// `routes`: only a graph owner that publishes the route admits it (see
+/// [`RoutePermit`]), because a start whose host never answers is worse than
+/// the refusal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteIntent {
@@ -259,22 +263,93 @@ pub struct RouteIntent {
     pub routing: super::RoutingPlan,
 }
 
-/// Lower the compiler's resolved routing into the one route shape the native
-/// graph will publish first: exactly one `routes.http` entry, on the project
-/// hostname, to a plain-HTTP port of a selected service, on an HTTPS origin
-/// with the default port.
+/// The second origin of the supported route (HACK-3048): the alias the
+/// compiler derives from `oauth.enabled`, or `None` when the route has the
+/// project origin only.
+///
+/// Admitted is exactly what the compiler writes for a derived alias: the
+/// resolution names it under `oauth`, selects it as the OAuth alias, and the
+/// route carries it under the same name with the same origin. A derived alias
+/// equal to the project origin is the same host and adds nothing. Every other
+/// alias refuses: one the project authors (`routes.aliases`,
+/// `routes.oauth_alias`), an alias in the resolution of a plan that does not
+/// enable `oauth`, and a resolution that disagrees with itself. A resolution
+/// without a derived alias adds no host, whatever the plan says.
+fn derived_alias_origin<'a>(
+    plan: &Plan,
+    resolution: &'a RoutingResolution,
+    resolved: &ResolvedHttpRoute,
+) -> Result<Option<&'a str>, CandidateError> {
+    let unaliased = resolution.aliases.is_empty()
+        && resolution.oauth_alias.is_none()
+        && resolved.aliases.is_empty();
+    let Some(derived) = resolution.derived_oauth_alias.as_deref() else {
+        return if unaliased { Ok(None) } else { Err(refused()) };
+    };
+    // Bind the alias to the authored plan, not only to the resolution.
+    if plan
+        .oauth
+        .as_ref()
+        .is_none_or(|oauth| oauth.enabled != Some(true))
+    {
+        return Err(refused());
+    }
+    if derived == resolution.project_origin {
+        return if unaliased { Ok(None) } else { Err(refused()) };
+    }
+    let only_derived = |aliases: &BTreeMap<String, String>| {
+        aliases.len() == 1 && aliases.get(DERIVED_OAUTH_ALIAS).map(String::as_str) == Some(derived)
+    };
+    if resolution.oauth_alias.as_deref() != Some(DERIVED_OAUTH_ALIAS)
+        || !only_derived(&resolution.aliases)
+        || !only_derived(&resolved.aliases)
+    {
+        return Err(refused());
+    }
+    Ok(Some(derived))
+}
+
+/// The canonical DNS name of an HTTPS origin on the default port. An origin
+/// with a port, path, userinfo, wildcard or IP address is not one, so the
+/// publication normalizer refuses it.
+fn origin_hostname(origin: &str) -> Result<&str, CandidateError> {
+    let host = origin.strip_prefix("https://").ok_or_else(refused)?;
+    if crate::provider::publication::normalize_hostname(host)
+        .ok()
+        .as_deref()
+        != Some(host)
+    {
+        return Err(refused());
+    }
+    Ok(host)
+}
+
+/// Lower the compiler's resolved routing into the route shape the native
+/// graph publishes: exactly one `routes.http` entry, on the project hostname,
+/// to a plain-HTTP port of a selected service, on an HTTPS origin with the
+/// default port. With `oauth.enabled` the route also has the alias origin the
+/// compiler derives (HACK-3048), so its hostnames are the project host and
+/// the alias host, sorted; see [`derived_alias_origin`].
+///
+/// A branch instance (HACK-3048) has the same shape on its own hosts: the
+/// compiler qualifies the project origin and the derived alias with the
+/// branch (`<branch>.<project>.<domain>`, `<branch>.<dev_host>`), and a
+/// pinned `routes.origin` stays pinned. The request's branch is the run's
+/// own (the selection writes `branch` from the instance it plans), so the
+/// hosts never name another instance of the project.
 ///
 /// `Ok(None)` means the project declares no routing at all. Every other shape
 /// refuses with `native_graph_subset`: more than one route, another hostname,
-/// an alias (authored or derived from `oauth`), an `open` preference (authored
-/// or worktree-local), a branch instance, an HTTPS upstream, an inactive or job
-/// target, or a missing resolution.
+/// an authored alias (`routes.aliases`, `routes.oauth_alias`), an `open`
+/// preference (authored or worktree-local), an HTTPS upstream, an inactive or
+/// job target, or a missing resolution.
 ///
 /// `plan` and `resolution` must come from the same compiler call, as
 /// [`review_route`] supplies them. The checks catch a pair that disagrees on
-/// the route's name, service, port, protocol or hostname kind, but two plans
-/// that differ only in their project origin accept each other's resolution;
-/// the caller's review identity binds that. Pure: no provider, DNS or TLS effect.
+/// the route's name, service, port, protocol, hostname kind or alias, but two
+/// plans that differ only in their project origin accept each other's
+/// resolution; the caller's review identity binds that. Pure: no provider,
+/// DNS or TLS effect.
 pub fn route_intent(
     plan: &Plan,
     resolution: Option<&RoutingResolution>,
@@ -298,10 +373,6 @@ pub fn route_intent(
         || name != resolved_name
         || !routes.aliases.is_empty()
         || routes.oauth_alias.is_some()
-        || !resolution.aliases.is_empty()
-        || resolution.oauth_alias.is_some()
-        || resolution.derived_oauth_alias.is_some()
-        || resolution.branch.is_some()
         // A worktree-local `open` preference never reaches `plan.open`.
         || !matches!(
             resolution.open_preference_origin,
@@ -309,7 +380,6 @@ pub fn route_intent(
         )
         // Bind the hostname to the authored plan, not only to the resolution.
         || authored.hostname != "project"
-        || !resolved.aliases.is_empty()
         || !matches!(authored.protocol, HttpProtocol::Http)
         || !matches!(resolved.protocol, HttpProtocol::Http)
         || authored.service != resolved.service
@@ -320,23 +390,17 @@ pub fn route_intent(
     {
         return Err(refused());
     }
-    // An origin with a port, path, userinfo, wildcard or IP address is not a
-    // canonical DNS name, so the publication normalizer refuses it.
-    let host = resolved
-        .origin
-        .strip_prefix("https://")
-        .ok_or_else(refused)?;
-    if crate::provider::publication::normalize_hostname(host)
-        .ok()
-        .as_deref()
-        != Some(host)
-    {
-        return Err(refused());
-    }
+    let alias = derived_alias_origin(plan, resolution, resolved)?;
+    // Sorted and distinct, as the publication and the frontend require them.
+    let hostnames: BTreeSet<String> = [Some(resolved.origin.as_str()), alias]
+        .into_iter()
+        .flatten()
+        .map(|origin| origin_hostname(origin).map(str::to_owned))
+        .collect::<Result<_, _>>()?;
     Ok(Some(RouteIntent {
         service: resolved.service.clone(),
         routing: super::RoutingPlan {
-            hostnames: vec![host.to_owned()],
+            hostnames: hostnames.into_iter().collect(),
             port: resolved.port,
         },
     }))

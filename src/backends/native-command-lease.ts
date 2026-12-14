@@ -155,8 +155,15 @@ const notRunRefusals = new WeakSet<object>();
  * command was not sent, so no guest process exists for it.
  */
 export function isNativeCommandNotRun(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  if (notRunRefusals.has(error)) {
+    return true;
+  }
   return (
-    typeof error === "object" && error !== null && notRunRefusals.has(error)
+    error instanceof NativeRuntimeRequestError &&
+    error.nativeCode === "graph_service_exec_not_run"
   );
 }
 

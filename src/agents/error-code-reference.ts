@@ -229,8 +229,15 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
     readFirst: "`hack ps --json`",
   },
   E_LIFECYCLE_FAILED: {
-    meaning: "A lifecycle hook or host process failed.",
+    meaning:
+      "A lifecycle hook or host process failed. On Compose, `error.detail.stderrTail` copies the hook's last stderr lines verbatim without redaction (hooks should not print secrets on stderr); on the native engine, raw stderr is omitted.",
     readFirst: "`hack projects --details`",
+  },
+  E_LIFECYCLE_HUMAN_REQUIRED: {
+    meaning:
+      "A lifecycle hook (`up.before`, `up.after`, `down.before`, or `down.after`) exited with the reserved human-action code (`80`), meaning a person must act (for example renewing an expired SSO or cloud sign-in) before retrying. Do not retry automatically; on Compose `error.detail.hint` and verbatim `error.detail.stderrTail` carry the hook's instructions, and on the native engine `error.detail.hint` is populated when the hook emits an explicit `HACK_HINT:` line on stderr.",
+    readFirst:
+      "Surface `error.detail.hint` (or `error.detail.stderrTail` when present) to the user and wait until they complete the required step before retrying.",
   },
   E_ENV_KEY_MISSING: {
     meaning:
@@ -259,7 +266,7 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
   },
   E_DATA_CLEANUP_RECORD: {
     meaning:
-      "`hack data cleanup --nonce` found no usable cleanup record for that nonce under `$HACK_HOME/data-cleanup/`, or the record's project, instance, env selection, engine endpoint or Docker daemon ID no longer matches what this project's managed env reaches (or the ID cannot be read, or the record has none); nothing was listed or removed.",
+      "Hack could not save its cleanup record before starting the storage check helper, so it did not create that helper. For `hack data cleanup --nonce`, the record is absent or unusable, the project, instance, env selection or engine endpoint differs, or the Docker daemon ID is missing, unreadable or different. In that case cleanup listed and removed nothing.",
     readFirst: "`ls $HACK_HOME/data-cleanup/`",
   },
   E_PATH_CONFLICT: {

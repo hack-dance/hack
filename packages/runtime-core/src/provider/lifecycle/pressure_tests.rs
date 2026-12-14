@@ -331,10 +331,6 @@ fn start_pool_takes_its_admission_steps_in_the_modelled_order() {
         ),
         (
             "ProveTrees",
-            "artifact::verify_witnessed(candidate, &artifact::SMOLVM)?",
-        ),
-        (
-            "ProveTrees",
             "artifact::verify_witnessed(candidate, &artifact::ENGINE)?",
         ),
         (
@@ -371,10 +367,14 @@ fn start_pool_takes_its_admission_steps_in_the_modelled_order() {
             "prepare_rootfs(candidate, &mut owner, leased_rootfs.as_ref())?",
         ),
         ("AdmitBoot", "admission_pool::admit_boot("),
+        (
+            "Verify boot agent",
+            "boot_agent::verify(candidate, &owner)?",
+        ),
         ("Start: final recheck", "boot.release(candidate, &lock)?"),
         (
             "Start",
-            "start_machine(&SmolvmCli::new(candidate, &owner), permit)?",
+            "start_machine(\n            &SelectedLifecycleBackend::resolve(candidate, &owner)?,\n            permit,\n            boot_agent,\n        )?",
         ),
     ];
     for pair in steps.windows(2) {
@@ -427,7 +427,7 @@ fn start_pool_takes_its_admission_steps_in_the_modelled_order() {
         "state::write(&root(candidate).join(\"admission.json\")",
         "if owner.phase == \"running\" {",
         "agent::require_engine_names_unshadowed(",
-        "create_machine(&SmolvmCli::new(candidate, &owner), &spec, fresh)?;",
+        "create_machine(\n            &SelectedLifecycleBackend::resolve(candidate, &owner)?,\n            &spec,\n            fresh,\n        )?;",
     ] {
         assert!(
             recheck < at(later),
@@ -478,7 +478,7 @@ fn start_pool_takes_its_admission_steps_in_the_modelled_order() {
         "state::write(&root(candidate).join(\"admission.json\")",
         "if owner.phase == \"running\" {",
         "enable_amd64_emulation(",
-        "create_machine(&SmolvmCli::new(candidate, &owner), &spec, fresh)?;",
+        "create_machine(\n            &SelectedLifecycleBackend::resolve(candidate, &owner)?,\n            &spec,\n            fresh,\n        )?;",
     ] {
         assert!(
             root_recheck < at(later),
@@ -492,14 +492,23 @@ fn start_pool_takes_its_admission_steps_in_the_modelled_order() {
     // reaches. Inside `prepare_rootfs` the walk decides before the content proof it falls
     // back to, which is the function's last expression.
     let used = at("let rootfs_metadata = prepare_rootfs(");
-    let started = at("start_machine(&SmolvmCli::new(candidate, &owner), permit)?");
+    let started = at(
+        "start_machine(\n            &SelectedLifecycleBackend::resolve(candidate, &owner)?,\n            permit,\n            boot_agent,\n        )?",
+    );
     assert!(at("enable_amd64_emulation(") < used);
     assert_eq!(body.matches("enable_amd64_emulation(").count(), 1);
-    // Provider commands go through the typed backend (`SmolvmCli`); none is invoked directly.
+    // Provider commands go through the typed backend (`SelectedLifecycleBackend`); none is invoked directly.
     assert!(!body[used..started].contains("invoke("));
-    assert_eq!(body[used..started].matches("SmolvmCli::new(").count(), 1);
+    assert_eq!(
+        body[used..started]
+            .matches("SelectedLifecycleBackend::resolve(")
+            .count(),
+        1
+    );
     assert_eq!(body.matches("create_machine(").count(), 1);
-    let create = at("create_machine(&SmolvmCli::new(candidate, &owner), &spec, fresh)?;");
+    let create = at(
+        "create_machine(\n            &SelectedLifecycleBackend::resolve(candidate, &owner)?,\n            &spec,\n            fresh,\n        )?;",
+    );
     assert!(used < at("if !owner.created {") && at("if !owner.created {") < create);
     assert!(create < started);
     let prepare = source.find("\nfn prepare_rootfs(").unwrap();
@@ -537,7 +546,7 @@ fn down_samples_the_host_beside_the_stop_and_settles_it_after() {
         "let mut owner = Owner::load(candidate)?;",
         "let stopped = provider_stopped(&owner.phase, initial.process_alive);",
         "admission::opening::StopSample::beside(",
-        "artifact::verify_for_stop(candidate)?;",
+        "artifact::verify_for_stop(candidate, &owner)?;",
         "super::hostname_authority::managed::stop(candidate, owner)?;",
         "super::publication::release(",
         "guest_stop(candidate, &mut owner)",

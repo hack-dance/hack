@@ -2,23 +2,23 @@ import { isIP } from "node:net";
 import { DEFAULT_INGRESS_NETWORK } from "../constants.ts";
 import { isRecord } from "./guards.ts";
 import { createNativeComposeEngineIdentityObserver } from "./native-compose-engine-identity.ts";
+import { NATIVE_COMPOSE_INGRESS_FORMATS } from "./native-compose-engine-reads.ts";
 import { createNativeComposeProbe } from "./native-compose-ownership.ts";
 import { NativeComposeRoutingError } from "./native-compose-routing.ts";
+import { nativeComposeStorageIdentityProbe } from "./native-compose-storage-witness-docker-identity.ts";
 
 const ENGINE_ID = /^[A-Za-z0-9:-]{1,128}$/;
 const OBJECT_ID = /^[a-f0-9]{64}$/;
 const PROJECT = "hack-dev-proxy";
 const CREATED = /^\d{4}-\d\d-\d\dT/;
-const NETWORK_FIELDS = '"id":{{json .Id}},"name":{{json .Name}}';
-const PROXY_FIELDS =
-  '"id":{{json .Id}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"running":{{json .State.Running}},"network":{{with (index .NetworkSettings.Networks "hack-dev")}}{{json .NetworkID}}{{else}}null{{end}},"ip":{{with (index .NetworkSettings.Networks "hack-dev")}}{{json .IPAddress}}{{else}}null{{end}}';
-const BIRTH_FIELD = ',"created":{{json .Created}}';
-const NETWORK_FORMAT = `{${NETWORK_FIELDS}}`;
-const PROXY_FORMAT = `{${PROXY_FIELDS}}`;
-/** The same object read, with its creation time: one inspect returns the
- * identity and the birth together, so the two cannot name different objects. */
-const NETWORK_BIRTH_FORMAT = `{${NETWORK_FIELDS}${BIRTH_FIELD}}`;
-const PROXY_BIRTH_FORMAT = `{${PROXY_FIELDS}${BIRTH_FIELD}}`;
+const {
+  network: NETWORK_FORMAT,
+  proxy: PROXY_FORMAT,
+  networkBirth: NETWORK_BIRTH_FORMAT,
+  proxyBirth: PROXY_BIRTH_FORMAT,
+} = NATIVE_COMPOSE_INGRESS_FORMATS;
+/** The probe's default budget for one ingress read; an admitted engine-ID read shares it. */
+const READ_TIMEOUT_MS = 15_000;
 
 export type NativeComposeIngressBinding = {
   readonly engineId: string;
@@ -122,7 +122,13 @@ export async function observeNativeComposeIngressBirths(
 }
 
 function reader(signal: AbortSignal | undefined, births: boolean) {
-  const probe = createNativeComposeProbe({ signal });
+  // A Docker context selection has no fixed observer: its engine-ID read is the
+  // CLI's until this command has compared it with the socket that context names.
+  const probe = nativeComposeStorageIdentityProbe({
+    probe: createNativeComposeProbe({ signal }),
+    signal,
+    timeoutMs: READ_TIMEOUT_MS,
+  });
   const identity = createNativeComposeEngineIdentityObserver({ signal });
   return () => inspectIngress(probe, identity, births);
 }

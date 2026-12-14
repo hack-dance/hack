@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { realpath } from "node:fs/promises";
+import { basename, resolve } from "node:path";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
 import {
@@ -33,6 +34,11 @@ import {
 } from "../lib/caddy-hosts.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
 import { readComposeProvider } from "../lib/compose-provider.ts";
+import {
+  formatStaleEnvSummary,
+  inspectNativeInstanceEnvFreshness,
+  serializePsEnvFreshness,
+} from "../lib/env-freshness.ts";
 import { isRecord } from "../lib/guards.ts";
 import { confirmSafe } from "../lib/interactivity.ts";
 import { noteBrowserTargetsForLocalNetworkHint } from "../lib/local-network-hint.ts";
@@ -53,6 +59,7 @@ import {
   AmbiguousProjectNameError,
   normalizeProjectName,
 } from "../lib/project-name.ts";
+import { observeNativeProject } from "../lib/project-native-observation.ts";
 import { assertPruneRuntimeOwnership } from "../lib/project-prune-ownership.ts";
 import {
   findOrphanRuntimeProjects,
@@ -71,6 +78,7 @@ import {
   findMissingWorktreeRecords,
   getDefaultAutostartGlobal,
   type MissingWorktreeRecord,
+  pruneMissingTempRootProjects,
   type RegisteredProject,
   readProjectsRegistry,
   removeProjectsById,
@@ -81,6 +89,7 @@ import {
 import {
   activeEngineLabel,
   activeRuntimeEngine,
+  runtimeEngineScope,
 } from "../lib/runtime-engine.ts";
 import type {
   RuntimeContainer,
@@ -94,14 +103,36 @@ import {
 } from "../lib/runtime-projects.ts";
 import { exec } from "../lib/shell.ts";
 import { display } from "../ui/display.ts";
+import { runDetachedWorktreeNativeStatus } from "./detached-worktree-status.ts";
 import { noteNativeBackendBeta } from "./native-beta-notice.ts";
 import { displayNativePs } from "./native-ps-display.ts";
+import {
+  applyNativeBranchObservation,
+  projectViewForBranch,
+  resolveBranchForProjectView,
+  resolveRawRequestedBranchFilter,
+  resolveRequestedBranchFilter,
+} from "./projects-branch-filter.ts";
+import {
+  buildStatusEnvFreshness,
+  overlayStatusEnvFreshness,
+  type ProjectStatusEnvFreshness,
+  statusEnvFields,
+} from "./projects-env-freshness.ts";
 
 const optDetails = defineOption({
   name: "details",
   type: "boolean",
   long: "--details",
   description: "Show per-project service tables",
+} as const);
+
+const optBranch = defineOption({
+  name: "branch",
+  type: "string",
+  long: "--branch",
+  valueHint: "<name>",
+  description: "Target a specific branch instance (implies --details)",
 } as const);
 
 const optIncludeGlobal = defineOption({
@@ -170,6 +201,7 @@ const optDryRun = defineOption({
 
 const options = [
   optProject,
+  optBranch,
   optDetails,
   optSummary,
   optTimings,
@@ -185,6 +217,7 @@ const positionals = [] as const;
 
 const statusOptions = [
   optProject,
+  optBranch,
   optIncludeGlobal,
   optAll,
   optMeta,
@@ -239,9 +272,14 @@ const handleProjects: CommandHandlerFor<typeof spec> = async ({
   if ((args.options.summary || args.options.timings) && !args.options.json) {
     throw new CliUsageError("--summary and --timings require --json.");
   }
-  if (args.options.summary && (args.options.meta || args.options.details)) {
+  const branch = resolveRequestedBranchFilter(args.options.branch);
+  const rawBranch = resolveRawRequestedBranchFilter(args.options.branch);
+  if (
+    args.options.summary &&
+    (args.options.meta || args.options.details || branch !== null)
+  ) {
     throw new CliUsageError(
-      "--summary cannot be combined with --meta or --details."
+      "--summary cannot be combined with --meta, --details, or --branch."
     );
   }
   const profiler = createOperationTimings();
@@ -255,15 +293,24 @@ const handleProjects: CommandHandlerFor<typeof spec> = async ({
   return await runProjects({
     profiler,
     started,
+    cwd: ctx.cwd,
+    branch,
+    rawBranch,
     summary: args.options.summary === true,
     timings: args.options.timings === true,
-    noDaemon: args.options.noDaemon === true || args.options.observe === true,
+    noDaemon:
+      args.options.noDaemon === true ||
+      args.options.observe === true ||
+      branch !== null,
     observe: args.options.observe === true,
     observeRuntime: args.options.runtime === true,
     selector,
     includeGlobal: args.options.includeGlobal === true,
     includeUnregistered: args.options.all === true,
-    details: args.options.details === true || args.options.meta === true,
+    details:
+      args.options.details === true ||
+      args.options.meta === true ||
+      branch !== null,
     meta: args.options.meta === true,
     json: args.options.json === true,
   });
@@ -562,6 +609,8 @@ const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
   ctx,
   args,
 }): Promise<number> => {
+  const branch = resolveRequestedBranchFilter(args.options.branch);
+  const rawBranch = resolveRawRequestedBranchFilter(args.options.branch);
   if (!args.options.json) {
     await display.kv({ entries: [["Engine", activeEngineLabel()]] });
   }
@@ -571,12 +620,17 @@ const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
       cwd: ctx.cwd,
       native,
       projectOpt: args.options.project,
+      branchOpt: args.options.branch,
       json: args.options.json === true,
     });
   }
   const selector = parseProjectFilter(args.options.project);
   await touchCwdProjectRegistration({ cwd: ctx.cwd });
   return await runProjects({
+    cwd: ctx.cwd,
+    branch,
+    rawBranch,
+    noDaemon: branch !== null,
     selector,
     includeGlobal: args.options.includeGlobal === true,
     includeUnregistered: args.options.all === true,
@@ -601,12 +655,14 @@ async function runNativeStatus(opts: {
   readonly cwd: string;
   readonly native: NativeRuntimeSelection;
   readonly projectOpt: string | undefined;
+  readonly branchOpt?: string;
   readonly json: boolean;
   readonly ps?: typeof nativeProjectPs;
   readonly authored?: typeof tryNativeComposeCommand;
   readonly readRegistry?: typeof readProjectsRegistry;
   readonly serviceReady?: typeof readAutostartServiceReady;
 }): Promise<number> {
+  const explicitBranch = resolveRequestedBranchFilter(opts.branchOpt);
   const engine = {
     engine: "native" as const,
     engine_source: activeRuntimeEngine().engine_source,
@@ -620,6 +676,9 @@ async function runNativeStatus(opts: {
   const authored = await (opts.authored ?? tryNativeComposeCommand)({
     cwd: opts.cwd,
     project: opts.projectOpt,
+    ...(explicitBranch !== null && opts.branchOpt !== undefined
+      ? { instance: opts.branchOpt }
+      : {}),
     operation: "ps",
     json: opts.json,
     statusMetadata: async () => {
@@ -669,16 +728,40 @@ async function runNativeStatus(opts: {
   }
   const cfg = await readProjectConfig(project);
   const resolved = await resolveEffectiveBranch({
-    explicitBranch: null,
+    explicitBranch,
     projectRoot: project.projectRoot,
     autoBranchEnabled: resolveWorktreeAutoBranch(cfg),
   });
+  const registry = await (opts.readRegistry ?? readProjectsRegistry)();
+  const registration = registry.projects.find(
+    (entry) =>
+      entry.projectDir === project.projectDir ||
+      entry.worktrees?.some((worktree) => worktree.path === project.projectRoot)
+  );
+  const global = serializeAutostartGlobal(
+    registry.autostartGlobal ?? getDefaultAutostartGlobal(),
+    await (opts.serviceReady ?? readAutostartServiceReady)()
+  );
+  const autostart = projectAutostartFromGlobal({
+    project: registration,
+    global,
+  });
   if (resolved.source === "detached-worktree") {
-    throw new CliUsageError(
-      "Detached linked worktree cannot auto-select an isolated instance; use hack ps --branch <name> for native status."
-    );
+    return await runDetachedWorktreeNativeStatus({
+      project,
+      native: opts.native,
+      baseProjectName: cfg.name ?? basename(project.projectRoot),
+      json: opts.json,
+      psFn: opts.ps,
+      readRegistry: opts.readRegistry,
+      statusMetadata: {
+        ...engine,
+        autostart,
+        autostart_global: global,
+      },
+    });
   }
-  const branch = resolved.source === "worktree" ? resolved.branch : null;
+  const branch = resolved.branch;
   const result = await (opts.ps ?? nativeProjectPs)({
     runtime: opts.native,
     scope: {
@@ -695,21 +778,34 @@ async function runNativeStatus(opts: {
         projectRoot: project.projectRoot,
         composeFile: project.composeFile,
       });
-  const withImageTags = imageTags.length ? { ...result, imageTags } : result;
-  const registry = await (opts.readRegistry ?? readProjectsRegistry)();
-  const registration = registry.projects.find(
-    (entry) =>
-      entry.projectDir === project.projectDir ||
-      entry.worktrees?.some((worktree) => worktree.path === project.projectRoot)
-  );
-  const global = serializeAutostartGlobal(
-    registry.autostartGlobal ?? getDefaultAutostartGlobal(),
-    await (opts.serviceReady ?? readAutostartServiceReady)()
-  );
-  const autostart = projectAutostartFromGlobal({
-    project: registration,
-    global,
-  });
+  const nativeRunningServices = [
+    ...new Set(
+      result.items.flatMap((item) =>
+        item.state === "running" ? [item.service] : []
+      )
+    ),
+  ];
+  const nativeEnvFreshness =
+    result.run && nativeRunningServices.length > 0
+      ? await inspectNativeInstanceEnvFreshness({
+          projectRoot: project.projectRoot,
+          projectDir: project.projectDir,
+          composeFile: project.composeFile,
+          owner: "image",
+          branch,
+          run: result.run,
+          projectName: cfg.name,
+          commandProject: opts.projectOpt ?? null,
+          runningServices: nativeRunningServices,
+        }).catch(() => null)
+      : null;
+  const withImageTags = {
+    ...result,
+    ...(imageTags.length ? { imageTags } : {}),
+    ...(nativeEnvFreshness
+      ? { env: serializePsEnvFreshness(nativeEnvFreshness) }
+      : {}),
+  };
   if (opts.json) {
     emitCliResult({
       result: okResult({
@@ -737,12 +833,52 @@ async function runNativeStatus(opts: {
   return 0;
 }
 
+async function resolveCwdProjectFilter(opts: {
+  readonly cwd: string;
+  readonly registryProjects: readonly RegisteredProject[];
+}): Promise<string | null> {
+  let project: Awaited<ReturnType<typeof findProjectContext>>;
+  try {
+    project = await findProjectContext(opts.cwd);
+  } catch (error: unknown) {
+    if (error instanceof ProjectInputSelectionError) {
+      return null;
+    }
+    throw error;
+  }
+  if (!project) {
+    return null;
+  }
+  const canonical = async (path: string) =>
+    await realpath(path).catch(() => resolve(path));
+  const targetDir = await canonical(project.projectDir);
+  const targetRoot = await canonical(project.projectRoot);
+  for (const entry of opts.registryProjects) {
+    if (
+      (await canonical(entry.projectDir)) === targetDir ||
+      (await canonical(entry.repoRoot)) === targetRoot
+    ) {
+      return normalizeProjectName(entry.name);
+    }
+    for (const worktree of entry.worktrees ?? []) {
+      if ((await canonical(worktree.path)) === targetRoot) {
+        return normalizeProjectName(entry.name);
+      }
+    }
+  }
+  const cfg = await readProjectConfig(project);
+  return cfg.name ? normalizeProjectName(cfg.name) : null;
+}
+
 async function runProjects(opts: {
   /**
    * Parsed `--project` filter. Its `name` is used only for in-process
    * matching; output and the daemon query see `resolveListingFilter` instead.
    */
   readonly selector: ProjectSelector | null;
+  readonly cwd?: string;
+  readonly branch?: string | null;
+  readonly rawBranch?: string | null;
   readonly status?: boolean;
   readonly includeGlobal: boolean;
   readonly includeUnregistered: boolean;
@@ -759,6 +895,8 @@ async function runProjects(opts: {
 }): Promise<number> {
   const profiler = opts.profiler ?? createOperationTimings();
   const started = opts.started ?? performance.now();
+  const branch = opts.branch ?? null;
+  const rawBranch = opts.rawBranch ?? null;
   const { filter, filterLabel, filterRedacted } = await resolveListingFilter(
     opts.selector
   );
@@ -780,6 +918,7 @@ async function runProjects(opts: {
   if (
     opts.json &&
     !opts.noDaemon &&
+    !branch &&
     !filterRedacted &&
     (await outputDaemonProjects({
       opts,
@@ -801,18 +940,86 @@ async function runProjects(opts: {
       autoRegisterRuntimeHackProjects({ runtime: runtime.runtime })
     );
   }
-  const registry = await profiler.measure("registry_ms", readProjectsRegistry);
+  const registry = await profiler.measure("registry_ms", async () =>
+    opts.observe
+      ? await readProjectsRegistry()
+      : (await pruneMissingTempRootProjects()).registry
+  );
+  const cwdProjectFilter =
+    branch && !filter && opts.cwd
+      ? await resolveCwdProjectFilter({
+          cwd: opts.cwd,
+          registryProjects: registry.projects,
+        })
+      : null;
+  const effectiveFilter = filter ?? cwdProjectFilter;
+  const scopedToProject = effectiveFilter !== null;
+  const observeNative = !opts.observe || opts.observeRuntime === true;
 
-  const views = await profiler.measure("project_views_ms", () =>
+  const rawViews = await profiler.measure("project_views_ms", () =>
     buildProjectViews({
-      observeNative: !opts.observe || opts.observeRuntime === true,
+      observeNative,
       registryProjects: registry.projects,
       runtime: runtime.runtime,
       runtimeOk: runtime.ok,
-      filter,
+      filter: effectiveFilter,
       includeUnregistered: opts.includeUnregistered,
     })
   );
+  const projectedViews = branch
+    ? rawViews
+        .map((view) =>
+          projectViewForBranch({
+            view,
+            branch,
+            rawBranch,
+            runtimeOk: runtime.ok,
+          })
+        )
+        .filter((projected) => scopedToProject || projected.hasBranch)
+        .map((projected) => projected.view)
+    : rawViews;
+  const views =
+    branch && observeNative
+      ? await Promise.all(
+          projectedViews.map(async (view) => {
+            if (
+              view.observation?.backend !== "native" ||
+              view.status === "missing"
+            ) {
+              return view;
+            }
+            const nativeEntry = view.nativeBranchRuntime?.[0];
+            const selection =
+              view.engineSelection?.engine === "native"
+                ? view.engineSelection
+                : ({ engine: "native", engine_source: "default" } as const);
+            const observation = await runtimeEngineScope.run(selection, () =>
+              observeNativeProject({
+                view,
+                branch: resolveBranchForProjectView({
+                  view,
+                  branch,
+                  rawBranch,
+                }),
+                projectRoot: nativeEntry?.identity.checkout?.root,
+                projectDir: nativeEntry?.identity.checkout?.projectDir,
+              })
+            );
+            return applyNativeBranchObservation({ view, observation });
+          })
+        )
+      : projectedViews;
+  const envFreshnessByView =
+    opts.status && !opts.summary && runtime.ok
+      ? await profiler.measure("env_freshness_ms", () =>
+          buildStatusEnvFreshness({
+            views,
+            branch,
+            cwd: opts.cwd ?? process.cwd(),
+          })
+        )
+      : new Map<ProjectView, ProjectStatusEnvFreshness>();
   const metaByName = opts.meta
     ? await profiler.measure("metadata_ms", () =>
         buildMetaByProjectName({ views })
@@ -825,6 +1032,7 @@ async function runProjects(opts: {
   if (opts.json) {
     outputProjectsJson({
       status: opts.status === true,
+      branch,
       provider: await directProvider,
       autostartGlobal: global,
       observe: opts.observe === true,
@@ -841,6 +1049,7 @@ async function runProjects(opts: {
       runtime,
       views,
       metaByName,
+      envFreshnessByView,
     });
     return 0;
   }
@@ -854,7 +1063,11 @@ async function runProjects(opts: {
     await display.panel({
       title: "Projects",
       tone: "warn",
-      lines: [noProjectsMessage({ filtered: filter !== null, filterLabel })],
+      lines: [
+        branch && !scopedToProject
+          ? `No projects found with branch instance: ${branch}`
+          : noProjectsMessage({ filtered: filter !== null, filterLabel }),
+      ],
     });
     return 0;
   }
@@ -881,11 +1094,15 @@ async function runProjects(opts: {
     ],
     rows: views.map((p) => {
       const definedCount = p.definedServices ? p.definedServices.length : null;
-      const runningCount = runtime.ok ? countRunningServices(p.runtime) : null;
+      const runningCount = listedRunningCount({
+        project: p,
+        runtimeOk: runtime.ok,
+      });
       const servicesCell = formatServicesCell({
         definedCount,
         runningCount,
-        runtimeOk: runtime.ok,
+        // A native observation can answer without the Compose runtime.
+        runtimeOk: runningCount !== null,
       });
       const autostartState = serializeProjectAutostart(p.autostart, {
         globallyPaused: global.paused,
@@ -918,9 +1135,11 @@ async function runProjects(opts: {
     for (const p of views) {
       await renderProjectDetails({
         project: p,
+        branch,
         caddyIp,
         runtimeOk: runtime.ok,
         meta: opts.meta ? (metaByName.get(p.name) ?? null) : null,
+        envFreshness: envFreshnessByView.get(p) ?? null,
       });
     }
   }
@@ -929,6 +1148,36 @@ async function runProjects(opts: {
   );
 
   return 0;
+}
+
+/**
+ * Running services for the Services column. A native-format project on the
+ * native engine has no Compose runtime; its count comes from the native
+ * observation (HACK-3022), and is unknown when that read had no answer.
+ */
+function listedRunningCount(opts: {
+  readonly project: ProjectView;
+  readonly runtimeOk: boolean;
+}): number | null {
+  const { observation } = opts.project;
+  if (
+    opts.project.projectFormat === "native" &&
+    observation?.backend === "native"
+  ) {
+    return observation.state === "unknown"
+      ? null
+      : observation.services.filter((service) => service.state === "running")
+          .length;
+  }
+  // An unverified native-format instance has no runtime to count, which is
+  // not the same as no running services.
+  if (
+    opts.project.projectFormat === "native" &&
+    opts.project.runtimeStatus === "unknown"
+  ) {
+    return null;
+  }
+  return opts.runtimeOk ? countRunningServices(opts.project.runtime) : null;
 }
 
 /** Socket contact can activate a stopped engine; default observation must not dial it. */
@@ -1024,22 +1273,32 @@ async function outputDaemonProjects({
     });
     const composeProvider =
       opts.status || hasComposeRow(payload.projects) ? await provider() : null;
+    const rawProjects = Array.isArray(payload.projects)
+      ? payload.projects.map((row: unknown) =>
+          isRecord(row)
+            ? {
+                ...row,
+                provider: row.engine === "compose" ? composeProvider : null,
+              }
+            : row
+        )
+      : payload.projects;
+    const projects =
+      opts.status && !opts.summary && Array.isArray(rawProjects)
+        ? await profiler.measure("env_freshness_ms", () =>
+            overlayStatusEnvFreshness({
+              rows: rawProjects,
+              cwd: opts.cwd ?? process.cwd(),
+            })
+          )
+        : rawProjects;
     writeProfiledProjects({
       payload: {
         ...payload,
         ...(opts.status
           ? { ...activeRuntimeEngine(), provider: composeProvider }
           : {}),
-        projects: Array.isArray(payload.projects)
-          ? payload.projects.map((row: unknown) =>
-              isRecord(row)
-                ? {
-                    ...row,
-                    provider: row.engine === "compose" ? composeProvider : null,
-                  }
-                : row
-            )
-          : payload.projects,
+        projects,
       },
       profiler,
       started,
@@ -1149,6 +1408,7 @@ type RuntimeRecoveryNotice = {
 
 function outputProjectsJson(opts: {
   readonly status: boolean;
+  readonly branch: string | null;
   readonly provider: string | null;
   readonly autostartGlobal: AutostartGlobalView;
   readonly observe: boolean;
@@ -1167,12 +1427,17 @@ function outputProjectsJson(opts: {
   readonly runtime: Awaited<ReturnType<typeof readRuntimeProjects>>;
   readonly views: readonly ProjectView[];
   readonly metaByName: ReadonlyMap<string, ProjectMeta>;
+  readonly envFreshnessByView?: ReadonlyMap<
+    ProjectView,
+    ProjectStatusEnvFreshness
+  >;
 }): void {
   const runtimeMeta = formatRuntimeMeta({ runtime: opts.runtime });
   const payload = {
     ...(opts.status
       ? { ...activeRuntimeEngine(), provider: opts.provider }
       : {}),
+    ...(opts.branch ? { branch: opts.branch } : {}),
     autostart_global: opts.autostartGlobal,
     ...(opts.observe
       ? { observe: true, runtime_requested: opts.observeRuntime }
@@ -1199,24 +1464,31 @@ function outputProjectsJson(opts: {
     runtime_repair_outcome: runtimeMeta.lastRepairOutcome,
     runtime_next_step: runtimeMeta.nextStep,
     projects: opts.profiler.measureSync("projection_ms", () =>
-      opts.views.map((view) => ({
-        ...(opts.summary
+      opts.views.map((view) => {
+        const serialized = opts.summary
           ? serializeProjectSummary(view)
-          : serializeProjectView(view)),
-        provider:
-          view.engineSelection?.engine === "compose" ? opts.provider : null,
-        autostart: serializeProjectAutostart(view.autostart, {
-          globallyPaused: opts.autostartGlobal.paused,
-          starting:
-            (opts.autostartGlobal.login_run.in_progress ||
-              opts.autostartGlobal.login_run.waiting_for_engine) &&
-            view.projectId !== undefined &&
-            opts.autostartGlobal.login_run.pending.includes(view.projectId),
-        }),
-        ...(opts.includeMeta
-          ? { meta: opts.metaByName.get(view.name) ?? null }
-          : {}),
-      }))
+          : serializeProjectView(view);
+        const freshness = opts.summary
+          ? undefined
+          : opts.envFreshnessByView?.get(view);
+        return {
+          ...serialized,
+          ...statusEnvFields(serialized, freshness),
+          provider:
+            view.engineSelection?.engine === "compose" ? opts.provider : null,
+          autostart: serializeProjectAutostart(view.autostart, {
+            globallyPaused: opts.autostartGlobal.paused,
+            starting:
+              (opts.autostartGlobal.login_run.in_progress ||
+                opts.autostartGlobal.login_run.waiting_for_engine) &&
+              view.projectId !== undefined &&
+              opts.autostartGlobal.login_run.pending.includes(view.projectId),
+          }),
+          ...(opts.includeMeta
+            ? { meta: opts.metaByName.get(view.name) ?? null }
+            : {}),
+        };
+      })
     ),
   };
   writeProfiledProjects({
@@ -1276,15 +1548,40 @@ async function renderRuntimeNotices(opts: {
 
 async function renderProjectDetails(opts: {
   readonly project: ProjectView;
+  readonly branch: string | null;
   readonly caddyIp: string | null;
   readonly runtimeOk: boolean;
   readonly meta: ProjectMeta | null;
+  readonly envFreshness?: ProjectStatusEnvFreshness | null;
 }): Promise<void> {
   const p = opts.project;
   await display.section(p.name);
 
   const meta: Array<readonly [string, string]> = [];
   meta.push(["Status", p.status]);
+  if (opts.branch) {
+    meta.push(["Branch", opts.branch]);
+  }
+  if (
+    opts.envFreshness?.base?.stale &&
+    opts.envFreshness.base.applyCommand !== null
+  ) {
+    meta.push([
+      "Env",
+      `stale (${formatStaleEnvSummary(opts.envFreshness.base)}) — apply with: ${opts.envFreshness.base.applyCommand}`,
+    ]);
+  }
+  for (const {
+    root,
+    freshness: env,
+  } of opts.envFreshness?.worktrees.values() ?? []) {
+    if (env.stale && env.applyCommand) {
+      meta.push([
+        `Env (${root})`,
+        `stale (${formatStaleEnvSummary(env)}) — apply with: ${env.applyCommand}`,
+      ]);
+    }
+  }
   if (p.inputDiagnostic) {
     meta.push(["Input diagnostic", p.inputDiagnostic.message]);
   }
@@ -1363,26 +1660,43 @@ async function renderProjectDetails(opts: {
   }
 
   if (opts.runtimeOk && p.branchRuntime.length > 0) {
-    const branchRows = p.branchRuntime
-      .slice()
-      .sort((a, b) => a.branch.localeCompare(b.branch))
-      .map((entry) => {
-        const running = countRunningServices(entry.runtime);
-        const total = entry.runtime.services.size;
-        const state = summarizeServiceState({ running, total });
-        return [
-          entry.branch,
-          state,
-          `${running}/${total}`,
-          entry.runtime.workingDir ?? "",
-        ] as const;
-      });
+    const sortedBranches = p.branchRuntime
+      .map((entry, index) => ({ entry, index }))
+      .sort((a, b) => a.entry.branch.localeCompare(b.entry.branch));
+    const branchRows = sortedBranches.map(({ entry }) => {
+      const running = countRunningServices(entry.runtime);
+      const total = entry.runtime.services.size;
+      const state = summarizeServiceState({ running, total });
+      return [
+        entry.branch,
+        state,
+        `${running}/${total}`,
+        entry.runtime.workingDir ?? "",
+      ] as const;
+    });
 
     await display.section("Branch instances");
     await display.table({
       columns: ["Branch", "State", "Services", "Working Dir"],
       rows: branchRows,
     });
+
+    const staleBranchLines = sortedBranches.flatMap(({ entry, index }) => {
+      const freshness = opts.envFreshness?.branches.get(index);
+      if (!(freshness?.stale && freshness.applyCommand)) {
+        return [];
+      }
+      return [
+        `Branch "${entry.branch}": ${formatStaleEnvSummary(freshness)}. Apply with: ${freshness.applyCommand}`,
+      ];
+    });
+    if (staleBranchLines.length > 0) {
+      await display.panel({
+        title: "Stale branch env",
+        tone: "warn",
+        lines: staleBranchLines,
+      });
+    }
   }
 }
 
@@ -1472,7 +1786,9 @@ async function buildMetaByProjectName(opts: {
         p.kind === "registered" &&
         p.repoRoot &&
         p.projectDir &&
-        !p.inputDiagnostic
+        !p.inputDiagnostic &&
+        // Metadata reads the Compose-format files a native-format project lacks.
+        p.projectFormat !== "native"
     )
     .map(async (p) => {
       if (!(p.repoRoot && p.projectDir)) {
@@ -1950,6 +2266,7 @@ export const __testOnlyProjectsCommand = {
   collectPruneWorktreeCandidates,
   parseDaemonRuntimeRecoveryMeta,
   applyPrune,
+  listedRunningCount,
 };
 
 /**

@@ -52,6 +52,7 @@ pub(super) fn create_link(
 #[cfg(any(target_os = "macos", test))]
 mod unix {
     use super::Report;
+    use crate::provider::state::LockFile;
     use std::{
         collections::BTreeSet,
         ffi::{CStr, CString, OsStr},
@@ -266,7 +267,7 @@ mod unix {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    pub(super) fn creation_lock(root: &Path) -> io::Result<File> {
+    pub(super) fn creation_lock(root: &Path) -> io::Result<LockFile> {
         let directory = open_directory(root)?;
         // SAFETY: geteuid has no preconditions.
         let uid = unsafe { libc::geteuid() };
@@ -305,7 +306,10 @@ mod unix {
         file.set_len(name.len() as u64)
     }
 
-    fn lock(directory: &File, uid: u32) -> io::Result<File> {
+    /// Take the sweep lease without waiting. The lease is released when the
+    /// returned value is dropped, also while a copy of its descriptor is still
+    /// open elsewhere (see [`LockFile`]).
+    fn lock(directory: &File, uid: u32) -> io::Result<LockFile> {
         let name =
             CString::new(format!(".hack-home-alias-sweep-{uid}.lock")).map_err(io::Error::other)?;
         // SAFETY: directory owns the descriptor and name is NUL-terminated.
@@ -325,7 +329,7 @@ mod unix {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: openat returned a new owned descriptor.
-        let file = unsafe { File::from_raw_fd(fd) };
+        let file = LockFile::new(unsafe { File::from_raw_fd(fd) });
         let info = file.metadata()?;
         if !info.is_file() || info.nlink() != 1 || info.uid() != uid || info.mode() & 0o077 != 0 {
             return Err(io::Error::new(
@@ -972,6 +976,27 @@ mod unix {
             })
             .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        /// HACK-3002: a child that another thread has just forked holds a copy of
+        /// the lease's descriptor until it execs. `try_clone` makes the same kind
+        /// of copy: a second descriptor of the one open file description.
+        #[test]
+        fn a_dropped_lease_is_free_while_a_copy_of_its_descriptor_is_open() {
+            with_root(|root| {
+                let directory = open_directory(root).unwrap();
+                let uid = fs::metadata(root).unwrap().uid();
+                let lease = lock(&directory, uid).unwrap();
+                let copy = lease.try_clone().unwrap();
+                // While the lease is held, the copy does not free it.
+                assert_eq!(
+                    lock(&directory, uid).map(|_| ()).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                drop(lease);
+                lock(&directory, uid).expect("a dropped lease is free at once");
+                drop(copy);
+            });
         }
 
         #[test]

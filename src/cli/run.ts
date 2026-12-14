@@ -547,10 +547,26 @@ export function usageHint(path: readonly string[]): string {
   return `See \`${["hack", ...path].join(" ")} --help\` for usage.`;
 }
 
-/** Known errors show their stack only on request (`HACK_DEBUG=1`). */
+/** The `at` lines of a stack, without its leading `Name: message` text. */
+const STACK_FRAME_LINE = /^\s+at /;
+
+/**
+ * Known errors show their stack only on request (`HACK_DEBUG=1`), and only its
+ * frames: the message was just printed, so the stack's own copy of it (which
+ * starts `HackCliError: ...`) would print the refusal a second time
+ * (HACK-3054). A stack with no frames prints nothing.
+ */
 function logDebugStack(error: Error): void {
-  if (isTruthyEnv(process.env.HACK_DEBUG) && error.stack) {
-    logger.error({ message: error.stack });
+  if (!(isTruthyEnv(process.env.HACK_DEBUG) && error.stack)) {
+    return;
+  }
+  const frames = error.stack
+    .split("\n")
+    .filter((line) => STACK_FRAME_LINE.test(line));
+  if (frames.length > 0) {
+    logger.error({
+      message: `${error.name} stack (HACK_DEBUG=1):\n${frames.join("\n")}`,
+    });
   }
 }
 

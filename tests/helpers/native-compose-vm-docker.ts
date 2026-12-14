@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { NATIVE_COMPOSE_OWNERSHIP_FORMATS } from "../../src/lib/native-compose-engine-reads.ts";
 import {
   NATIVE_COMPOSE_VM_FILE_IMAGE,
   VM_FILE_IMAGE_FORMAT,
@@ -107,23 +108,12 @@ function exact(expected: unknown) {
 }
 const helper = `sha256:${"a".repeat(64)}`,
   app = `sha256:${"b".repeat(64)}`;
-const ownershipSource = await readFile(
-  resolve(import.meta.dir, "../../src/lib/native-compose-ownership.ts"),
-  "utf8"
-);
-function ownershipFormat(kind: string, operation: string) {
-  const block = ownershipSource.match(
-    new RegExp(`${kind}: \\{([\\s\\S]*?)\\n  \\}`)
-  )?.[1];
-  const value = block?.match(
-    new RegExp(`${operation}: \\x60([^\\x60]+)\\x60`)
-  )?.[1];
-  if (!value) {
+// The ownership reads this fixture answers, in the exact formats the owner sends.
+function ownershipFormat(kind: string, operation: "list" | "inspect") {
+  if (!(kind === "container" || kind === "volume" || kind === "network")) {
     return refuse();
   }
-  return value
-    .replaceAll("${PROJECT_LABEL}", "com.docker.compose.project")
-    .replaceAll("${PREFIX}", "io.hack.native-config");
+  return NATIVE_COMPOSE_OWNERSHIP_FORMATS[kind][operation];
 }
 const appOwnership = (await has("app-ownership.json"))
   ? ((await Bun.file(`${root}/app-ownership.json`).json()) as {

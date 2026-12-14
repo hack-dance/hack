@@ -1,5 +1,5 @@
 import { pathExists } from "../lib/fs.ts";
-import type { DaemonPaths } from "./paths.ts";
+import { type DaemonPaths, resolveActiveDaemonSocketPath } from "./paths.ts";
 import { isProcessAlive, readDaemonPid } from "./process.ts";
 
 export interface DaemonStatus {
@@ -48,7 +48,9 @@ export async function readDaemonStatus({
   readonly paths: DaemonPaths;
 }): Promise<DaemonStatus> {
   const pid = await readDaemonPid({ pidPath: paths.pidPath });
-  const socketExists = await pathExists(paths.socketPath);
+  const socketExists = await pathExists(
+    resolveActiveDaemonSocketPath({ paths })
+  );
   const logExists = await pathExists(paths.logPath);
   // A zombie (exited, not yet reaped by a non-reaping init) is not running.
   const running = pid !== null && (await isProcessAlive({ pid }));

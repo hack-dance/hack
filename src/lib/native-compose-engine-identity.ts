@@ -198,12 +198,14 @@ function selectEndpoint(opts: {
       });
 }
 
-function readId(opts: {
+/** One bounded `GET` whose 200 response is strict JSON; anything else rejects. */
+function readJson(opts: {
   readonly socketPath: string;
+  readonly path: string;
   readonly signal?: AbortSignal;
   readonly deadline: number;
   readonly limit: number;
-}): Promise<{ readonly id: string; readonly bytes: number }> {
+}): Promise<{ readonly value: unknown; readonly bytes: number }> {
   check(opts.signal, opts.deadline);
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -212,7 +214,7 @@ function readId(opts: {
     const client = request({
       socketPath: opts.socketPath,
       method: "GET",
-      path: "/info",
+      path: opts.path,
       agent: false,
       headers: {
         Host: "docker",
@@ -222,7 +224,7 @@ function readId(opts: {
     });
     const fail = () => finish();
     const timer = setTimeout(fail, Math.max(1, opts.deadline - Date.now()));
-    function finish(id?: string): void {
+    function finish(result?: { readonly value: unknown }): void {
       if (settled) {
         return;
       }
@@ -230,10 +232,10 @@ function readId(opts: {
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", fail);
       client.destroy();
-      if (id === undefined) {
+      if (result === undefined) {
         reject(new NativeComposeEngineIdentityError());
       } else {
-        resolve({ id, bytes: size });
+        resolve({ value: result.value, bytes: size });
       }
     }
     opts.signal?.addEventListener("abort", fail, { once: true });
@@ -276,13 +278,7 @@ function readId(opts: {
               Buffer.concat(chunks, size)
             )
           );
-          requireValue(
-            isRecord(value) &&
-              Object.hasOwn(value, "ID") &&
-              typeof value.ID === "string" &&
-              ENGINE_ID.test(value.ID)
-          );
-          finish(value.ID);
+          finish({ value });
         } catch {
           fail();
         }
@@ -296,10 +292,34 @@ function readId(opts: {
   });
 }
 
+async function readId(opts: {
+  readonly socketPath: string;
+  readonly signal?: AbortSignal;
+  readonly deadline: number;
+  readonly limit: number;
+}): Promise<{ readonly id: string; readonly bytes: number }> {
+  const { value, bytes } = await readJson({ ...opts, path: "/info" });
+  requireValue(
+    isRecord(value) &&
+      Object.hasOwn(value, "ID") &&
+      typeof value.ID === "string" &&
+      ENGINE_ID.test(value.ID)
+  );
+  return { id: value.ID, bytes };
+}
+
+type EngineGet = (
+  path: string,
+  opts: { readonly limit: number; readonly signal?: AbortSignal }
+) => Promise<{ readonly value: unknown; readonly bytes: number }>;
 type BoundObserver = {
   /** Opaque digest of the exact selection, executable, config and socket binding. */
   readonly key: string;
+  /** An explicit Unix DOCKER_HOST with no context, TLS, header or version selection. */
+  readonly explicit: boolean;
   readonly read: () => Promise<string>;
+  /** One bounded JSON `GET` under the same binding checks as {@link read}. */
+  readonly get: EngineGet;
 };
 function bindObserver(opts: {
   readonly signal?: AbortSignal;
@@ -370,15 +390,27 @@ function bindObserver(opts: {
         JSON.stringify([selected, binary, config, endpoint, socket, executable])
       )
       .digest("hex");
+    const guarded = async <T>(send: () => Promise<T>): Promise<T> => {
+      if (reading) {
+        return refuse();
+      }
+      reading = true;
+      try {
+        recheck();
+        const result = await send();
+        recheck();
+        return result;
+      } catch {
+        return refuse();
+      } finally {
+        reading = false;
+      }
+    };
     return Object.freeze({
       key,
-      read: async () => {
-        if (reading) {
-          return refuse();
-        }
-        reading = true;
-        try {
-          recheck();
+      explicit: explicitEndpoint(environment) !== null,
+      read: () =>
+        guarded(async () => {
           const result = await readId({
             socketPath: socket.canonical,
             signal,
@@ -386,14 +418,18 @@ function bindObserver(opts: {
             limit: remaining,
           });
           remaining -= result.bytes;
-          recheck();
           return result.id;
-        } catch {
-          return refuse();
-        } finally {
-          reading = false;
-        }
-      },
+        }),
+      get: (path, request) =>
+        guarded(() =>
+          readJson({
+            socketPath: socket.canonical,
+            path,
+            signal: request.signal ?? signal,
+            deadline,
+            limit: request.limit,
+          })
+        ),
     });
   } catch {
     return refuse();
@@ -443,17 +479,67 @@ export function createNativeComposeEngineIdentityObserver(
  */
 export function createNativeComposeEngineIdentityAdmissions(
   options: { readonly defaultSocketPath?: string } = {}
-): (opts: {
+): NativeComposeEngineIdentityAdmission {
+  return createNativeComposeEngineAdmissions(options).identity;
+}
+
+type NativeComposeEngineIdentityAdmission = (opts: {
   readonly cli: () => Promise<string>;
   readonly signal?: AbortSignal;
   readonly timeoutMs: number;
   readonly environment: Environment;
-}) => Promise<string> {
+}) => Promise<string>;
+
+/** Bounded JSON reads on one admitted engine binding. */
+export type NativeComposeEngineReader = {
+  /** Opaque digest of the binding; equal keys name the same admitted engine socket. */
+  readonly key: string;
+  readonly get: EngineGet;
+};
+
+/**
+ * {@link createNativeComposeEngineIdentityAdmissions} together with the reader
+ * that other read-only Engine API requests use under the same admission table.
+ *
+ * `reader` returns a reader only for a binding this table trusts at that moment:
+ * an explicit Unix DOCKER_HOST (trusted without a CLI comparison, like the
+ * ingress observer) unless a comparison under that binding has failed, or any
+ * other eligible selection whose engine ID an `identity` fence has compared
+ * equal with the Docker CLI's. It never runs the CLI and never admits a binding
+ * itself; every other selection returns null and keeps the CLI. Each `get`
+ * checks the selection, executable, config and socket bindings before and after
+ * its one request, and its failures never fall back.
+ */
+export function createNativeComposeEngineAdmissions(
+  options: { readonly defaultSocketPath?: string } = {}
+): {
+  readonly identity: NativeComposeEngineIdentityAdmission;
+  readonly reader: (opts: {
+    readonly signal?: AbortSignal;
+    readonly timeoutMs: number;
+    readonly environment: Environment;
+  }) => NativeComposeEngineReader | null;
+} {
   const admitted = new Map<string, boolean>();
   const contexts = {
     defaultSocketPath: options.defaultSocketPath ?? DOCKER_DEFAULT_UNIX_SOCKET,
   };
-  return async (opts) => {
+  const reader = (opts: {
+    readonly signal?: AbortSignal;
+    readonly timeoutMs: number;
+    readonly environment: Environment;
+  }): NativeComposeEngineReader | null => {
+    let bound: BoundObserver | null;
+    try {
+      bound = bindObserver({ ...opts, contexts });
+    } catch {
+      bound = null;
+    }
+    return bound !== null && (admitted.get(bound.key) ?? bound.explicit)
+      ? Object.freeze({ key: bound.key, get: bound.get })
+      : null;
+  };
+  const identity: NativeComposeEngineIdentityAdmission = async (opts) => {
     let bound: BoundObserver | null;
     try {
       bound = bindObserver({
@@ -485,4 +571,9 @@ export function createNativeComposeEngineIdentityAdmissions(
     }
     return text;
   };
+  return Object.freeze({ identity, reader });
 }
+
+/** One admission table per CLI process; a process runs exactly one native command. */
+export const nativeComposeCommandEngineAdmissions =
+  createNativeComposeEngineAdmissions();

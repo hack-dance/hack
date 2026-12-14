@@ -63,12 +63,24 @@ function policyRefusals(
         },
       ],
     },
+    // HACK-3020: execution prints and carries the compiler's diagnostic.
     executionReport: {
       ok: false,
       error: {
         code: "E_CONFIG_INVALID",
-        message:
-          "Native execution inputs are invalid or changed; prepare a fresh generation. Values omitted.",
+        message: `The project file does not validate, so nothing was started or changed:\n  project unknown_field "/services/unsupported/${field}" (1:1): Unknown field.\nFix the file, check it with hack config validate, then run the command again.`,
+        detail: {
+          diagnostics: [
+            {
+              document: "project",
+              code: "unknown_field",
+              pointer: `/services/unsupported/${field}`,
+              line: 1,
+              column: 1,
+              message: "Unknown field.",
+            },
+          ],
+        },
       },
     },
   };
@@ -131,12 +143,33 @@ test("compiler refusal cannot substitute for a failed redacted execution refusal
       ok: false,
       error: { ...good.executionReport.error, message: "private-proof-canary" },
     },
+    {
+      ok: false,
+      error: {
+        ...good.executionReport.error,
+        message: `${good.executionReport.error.message} private-process-policy-refusal-canary`,
+      },
+    },
+    {
+      ok: false,
+      error: { ...good.executionReport.error, detail: { diagnostics: [] } },
+    },
+    {
+      ok: false,
+      error: {
+        ...good.executionReport.error,
+        message: good.executionReport.error.message.replace(
+          "/services/unsupported/logging",
+          "/services/unsupported/image"
+        ),
+      },
+    },
   ]) {
     try {
       verifyUnsupportedNativeProcessPolicy({ ...good, executionReport });
       throw new Error("Expected redacted execution refusal");
     } catch (error: unknown) {
-      expect(String(error)).toContain("fixed redacted input refusal");
+      expect(String(error)).toContain("compiler's diagnostic and no value");
       expect(String(error)).not.toContain("private-proof-canary");
       expect(String(error)).not.toContain(
         "Expected redacted execution refusal"

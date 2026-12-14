@@ -16,6 +16,7 @@ import {
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
 import { nativeLeaseHolderWords } from "./native-start-lease.ts";
+import { nativeVmmBackendEnvironment } from "./native-vmm-backend.ts";
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const CODE = /^[a-z][a-z0-9_]{0,63}$/;
@@ -220,7 +221,7 @@ function spawnInteractiveChild(
   opts: InteractiveOptions,
   session: string
 ): ChildProcess {
-  const env: Record<string, string> = {};
+  const env = nativeVmmBackendEnvironment(["graph", "exec-interactive"]);
   for (const key of ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME"]) {
     const value = process.env[key];
     if (value !== undefined) {

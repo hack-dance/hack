@@ -1,5 +1,7 @@
 # Qualify a fresh Linux host
 
+> Contributor reference: this page is a contributor Linux host qualification runbook rather than the end-user Linux setup guide.
+
 This runbook checks, on a clean Linux host, the Linux pieces that
 [Linux host setup](linux-setup.md) describes: the DNS route on Hack's Docker
 bridge, certificate trust, and the `hackd` systemd user service. It also checks
@@ -13,9 +15,9 @@ already provisioned (an estimate; the first run records real times). Every step 
 into the [result record](#result-record).
 
 It tests the CLI built from an exact commit of the `next` branch, so it builds
-`hack` from source. Published prereleases carry a Compose-only Linux bundle
-since `5.0.0-next.23`; the [first-run check](#first-run-check-without-sudo) can
-install one through its installer.
+`hack` from source. Published v5 prereleases carry a Compose-only Linux bundle;
+the [first-run check](#first-run-check-without-sudo) can install one through its
+installer.
 
 ## The host
 

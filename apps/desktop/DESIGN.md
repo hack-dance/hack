@@ -55,20 +55,27 @@ detail pane, status bar. Light and dark follow the system
 | Compose | Full detail | `/v1/projects` or `hack projects --json` (`runtime.services[].containers[]`) |
 | Native (beta) | State and services from native `ps`; Start for stopped native projects | `HACK_RUNTIME_BACKEND=native hack ps --json --path <root>` (`data.status`) |
 
-Project views read legacy inputs; a canonical native project comes back with
-`input_diagnostic`. The app recognises that code and asks `hack ps` instead
-rather than showing "Needs attention". Every command for a native project runs with
-`HACK_RUNTIME_BACKEND=native`, which is how the CLI selects that backend today.
-Native `up --json` already starts a detached owner and returns a JSON
-result, but native `restart` (and authored `down`/`restart`) stay in the
-foreground and refuse `--json`. The header offers Start through the detached
-JSON path when the native project is stopped or the runtime is off, and lists terminal commands for Stop and
-Restart. Native finite logs are a one-service snapshot,
-so the combined tail is replaced by a note until the Logs tab reads them per service. Docker's `runtime_ok` never changes a native row. Native `data.status` maps as:
-`not_started` → Stopped, `pending` → Starting, `observed` → Running or Degraded
-from `items[].state` and `items[].health` (`readiness` is not in ordinary `ps` output; until R2 an exited service with exit 0 is "exited (0), role unknown" and any other exit is down), `runtime_degraded` → Degraded, `runtime_not_running` and
-`runtime_busy` and `owner_unconfirmed` → Unknown (with the status as reason),
-`provider_pin_changed` → Needs attention.
+Desktop uses native `hack ps --json` for projects identified by the native
+input diagnostic. It sets `HACK_RUNTIME_BACKEND=native` when invoking the CLI.
+Docker's `runtime_ok` does not change a native row. The header offers Start
+through detached `up --json` when the project is stopped or the runtime is off.
+Stop and Restart use the terminal. The native Logs view gives a command for one
+service. Authored projects require a service name. Projects using Compose files
+can also show all services in one command.
+
+Desktop reads the following states from native `data.status`.
+
+- `not_started` means Stopped and `pending` means Starting.
+- With `observed`, a live `readiness: "warming"` means Warming unless the
+  observation also shows a failure or a service that is down. A running
+  service waiting for a required health check shows **warming**. When
+  readiness is absent, use each service's state, health and exit code.
+- `runtime_degraded` or a running project with an unhealthy or failed
+  service shows Degraded. When no service is running, a failed start
+  shows Failed to start. An exited service with code 0 counts as completed,
+  even when its role is unknown.
+- `runtime_not_running`, `runtime_busy` and `owner_unconfirmed` show Unknown
+  with the reason. `provider_pin_changed` shows Needs attention.
 
 ### Project detail: header per state
 
@@ -93,6 +100,7 @@ worktrees that were removed are listed under a collapsed Archived group.
 | Unknown | runtime unreadable, read failed, or an action timed out or was interrupted | grey "Status unknown" + reason | Start (disabled while engine down) |
 | Stopped | no running container and no failed one | grey "Stopped" | Start |
 | Starting | this app's `up` in flight, or native `pending` | blue "Starting…" | none (no cancel in v0) |
+| Warming | native `ps` observes startup still in progress without a failed service | "Warming…" in the header, "warming…" in the sidebar, "warming" on services waiting for health | none |
 | Running | every defined service has a running container | green "Running · 2 hours" (from Docker status text) | Open, Restart, Stop |
 | Running, some exited (0) | the rest run; some exited 0 and their completion role is unknown | green "Running · migrate exited (0)" with tooltip "completion role unknown" | Open, Restart, Stop |
 | Degraded | some running; a service with a container that is down, exited ≠ 0, or `(unhealthy)`. A defined service with no container is not counted: it may be in an inactive Compose profile (expected services need R2) | amber "Degraded · worker down" | Open, Restart, Stop |
@@ -405,9 +413,8 @@ The 24 numbered requests (R1–R18) this design needs from the CLI and daemon ar
 | Config | Edit the project's `hack.config.json` (and, on a legacy project, its `docker-compose.yml`) directly on disk: text patches that keep the file's formatting, an atomic save that refuses when the file changed since it was read, and Reload, Keep mine or Merge when it did. The CLI only checks (`hack config validate`). Source edits only Hack's own files. Convert to Hack config. |
 | Never | Write the generated Compose output; export or bulk-reveal Hack's secret values, or read one except by name through the CLI when the user asks; install, start or manage Docker itself; ask for or store a password; an embedded terminal, general code editor or agent; remote/gateway/tickets; its own database. |
 
-Menu bar: gpui-kit 0.9.1 and GPUI have no tray or status item API (only the app
-menu, dock menu and in-window menus). The popover needs a separate crate such as
-`tray-icon`, not yet checked against GPUI's event loop; hence "later".
+Menu bar: see [Section 11](#11-menu-bar-hack-3258) for the native macOS helper
+decision and Linux status.
 
 ## 9. Distribution
 
@@ -451,6 +458,63 @@ Requests (Appendix C): **R28** `emulated` (and the image and engine
 architectures) on each `usage --by-service` row, so one read gives both;
 **R29** native-backend usage per service; **R30** engine capacity (CPUs and
 memory) in the same payload, so a total can read as a share of the machine.
+
+## 11. Menu bar (HACK-3258)
+
+### Decision
+
+Ship a small, standalone native Swift AppKit/SwiftUI status-item helper
+(`apps/desktop/menubar`, bundle ID `dance.hack.menubar`, `LSUIElement = true`)
+embedded inside `Hack Desktop.app/Contents/Library/LoginItems/HackMenuBar.app`.
+
+| Criterion | Native Swift helper (`apps/desktop/menubar`) | Rust `tray-icon` in `apps/desktop` |
+|---|---|---|
+| Always-on footprint | Separate lightweight native AppKit/SwiftUI process with no Metal, GPUI, or `libghostty-vt` context; stays resident after Hack Desktop quits. | Same-process keeps the full GPUI window app resident; separate Rust binary still duplicates runtime/event-loop plumbing and ~30+ crates in `Cargo.lock`. |
+| GPUI event loop | Zero coupling: GPUI keeps owning `hack-desktop`'s `NSApplication` loop untouched. | `tray-icon` requires main-thread `NSApplication` ownership and is untested alongside GPUI's event loop. |
+| Visual polish & macOS UX | Native `NSStatusItem` with crisp monochrome template Hack mark + subtle status indicator, plus a transient `NSPopover` styled with `DESIGN-V1.md` tokens (Builtin Light & Merino Dark). | `tray-icon` / `muda` only provides standard text-only `NSMenu` items (no popover or DESIGN-V1 rows/dots). |
+| Start at login | Native `SMAppService.mainApp` invoked inside `HackMenuBar.app` (opt-in, no hand-written LaunchAgent plist). | Requires raw Objective-C FFI or a manual LaunchAgent plist. |
+| Release signing & notarization | Built with system Swift in `desktop-release.yml` (`macos-15` / `macos-15-intel`), signed inside-out before `Hack Desktop.app` in `package-macos.sh`, notarized and stapled with existing secrets and no extra release downloads. | Signs inside the same bundle, but adds Rust crate lockfile churn and cross-platform conditional deps. |
+
+Retained `apps/macos/` check: `apps/macos/Packages/Features/DashboardFeature/Sources/DashboardFeature/MenuBarView.swift`
+was reviewed for menu structure reference only. It is tightly coupled to the
+retired 13,800-line `DashboardModel`, `HackCLIService`, and Sparkle stack, so
+nothing from `apps/macos/` is reused or revived.
+
+### Linux
+
+No system tray in v1. Pulling `tray-icon` on Linux would add GTK3 and
+`libayatana-appindicator` runtime dependencies to the `.deb` and tarball while
+GNOME hides AppIndicators by default. On Linux, `hack desktop` opens Hack
+Desktop and `hack desktop --menubar` exits with a clear message noting that
+the menu bar helper is currently macOS-only. A future native StatusNotifierItem
+(D-Bus) helper can be added without changing the CLI contract.
+
+### Architecture, data contract and security
+
+The menu bar helper follows the same principles as Hack Desktop:
+
+- **View over `hack` and `hackd` only**: no stored project state, no database,
+  no credentials. It reads the same CLI selection file
+  (`~/Library/Application Support/dance.hack.desktop/settings.json`), checks
+  every symlink hop, resolved executable, `#!` script interpreter, ancestor
+  directory permissions, and macOS extended ACLs so another user cannot modify
+  the target, while keeping the verified launcher path so Homebrew symlinks
+  stay valid in `launchd` across upgrades.
+- **Cheap refresh**: connects read-only to the owner-verified `hackd` Unix
+  socket (`getpeereid` UID check + private directory permission check) and uses
+  R9 long-polling (`GET /v1/projects?wait=<state_token>&wait_timeout_ms=25000`)
+  when a compatible `hackd` is running, with backoff when a server replies
+  immediately without a token change and a 10-second retry timer when `hackd`
+  is off or unreachable. Observation passes `HACK_DAEMON_AUTOSTART_DISABLE=1`
+  so polls never start `hackd` or Docker.
+- **CLI as sole writer**: Start/Stop/Open project actions and Start/Stop/Restart
+  `hackd` invoke the selected CLI with `--no-interactive` (passing
+  `HACK_MCP_COMMAND` for daemon actions so `hackd` starts from the same CLI).
+- **Status icon states**: monochrome template Hack mark (`hack-mark.svg`) with
+  four quiet states: daemon off (dimmed outline), idle (clean mark), N running
+  (mark + compact running count), and attention/failure (mark + subtle warning
+  dot).
+- **Start at login**: opt-in toggle backed by `SMAppService.mainApp` (off by default).
 
 ## Open questions for the lead
 

@@ -3,6 +3,7 @@ import type { EnvironmentBinding } from "../packages/config-compiler/generated/n
 import {
   assertNativeComposeSupported,
   NativeComposeRenderError,
+  nativeComposeUnsupportedReadiness,
   renderNativeCompose,
 } from "../src/lib/native-compose-renderer.ts";
 import { composeFixture } from "./helpers/native-compose.ts";
@@ -731,6 +732,95 @@ test("HTTP/TCP readiness and unhealthy ready dependencies refuse instead of gues
     { service: "constructor", condition: "started" },
   ];
   refuses(() => renderNativeCompose(input), "E_COMPOSE_DEPENDENCY");
+});
+
+// HACK-3015: a refusal names the workload and, for readiness, the field and
+// its closed value, so `hack up` can say which one and `hack config validate`
+// can say the same before it.
+test("an unsupported readiness kind names its workload, field and kind", () => {
+  const http = {
+    kind: "http" as const,
+    port: 3000,
+    path: "/",
+    interval: "1000ms",
+    timeout: "1000ms",
+    retries: 1,
+  };
+  const tcp = {
+    kind: "tcp" as const,
+    port: 5432,
+    interval: "1000ms",
+    timeout: "1000ms",
+    retries: 1,
+  };
+  const input = composeFixture({
+    services: {
+      web: { image: "fixture/web:1", readiness: http },
+      // A dependent sorted before its target still names the target.
+      api: {
+        image: "fixture/api:1",
+        depends_on: [{ service: "web", condition: "ready" }],
+      },
+    },
+    jobs: { seed: { image: "fixture/seed:1", readiness: tcp } },
+  });
+  for (const run of [
+    () => renderNativeCompose(input),
+    () => assertNativeComposeSupported(input),
+  ]) {
+    let caught: unknown;
+    try {
+      run();
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(NativeComposeRenderError);
+    expect(caught).toHaveProperty("code", "E_COMPOSE_READINESS_UNSUPPORTED");
+    expect(caught).toHaveProperty("subject", {
+      workload: "web",
+      kind: "service",
+      field: "readiness.kind",
+      value: "http",
+    });
+  }
+  expect(nativeComposeUnsupportedReadiness(input.plan)).toEqual([
+    {
+      workload: "web",
+      kind: "service",
+      field: "readiness.kind",
+      value: "http",
+    },
+    { workload: "seed", kind: "job", field: "readiness.kind", value: "tcp" },
+  ]);
+  input.plan.services.web!.readiness = {
+    kind: "exec",
+    command: { exec: ["true"] },
+    interval: "1000ms",
+    timeout: "1000ms",
+    retries: 1,
+  };
+  input.plan.jobs = {};
+  expect(nativeComposeUnsupportedReadiness(input.plan)).toEqual([]);
+  expect(nativeComposeUnsupportedReadiness("not a plan")).toEqual([]);
+});
+
+test("a refusal inside one workload names that workload", () => {
+  const input = composeFixture();
+  input.plan.services.web!.mounts = [
+    { source: "../private-sentinel", target: "/app", access: "read-write" },
+  ];
+  let caught: unknown;
+  try {
+    renderNativeCompose(input);
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(NativeComposeRenderError);
+  expect(caught).toHaveProperty("subject", {
+    workload: "web",
+    kind: "service",
+  });
+  expect(String(caught)).not.toContain("private-sentinel");
 });
 
 test("nonempty host hooks/processes and authored routing require their separate owner", () => {

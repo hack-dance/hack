@@ -285,7 +285,7 @@ hack project task <subcommand> [options]
 
 ## `hack init`
 
-Initialize a repo (generate .hack/ with compose + config)
+Initialize a repo (generate native-format .hack/hack.config.json)
 
 ### Usage
 
@@ -298,15 +298,16 @@ hack init [options]
 | Option | Description |
 | --- | --- |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
-| `--manual` | Skip discovery and define services manually (or generate a minimal compose in --auto) |
+| `--manual` | Skip discovery and define services manually (or generate a minimal scaffold in --auto) |
 | `--auto` | Run non-interactive init with sensible defaults |
 | `--name <slug>` | Project slug (default: repo name) |
 | `--dev-host <host>` | DEV_HOST override (new projects use global default_domain, or hack.local) |
 | `--oauth` | Enable OAuth-safe alias host |
 | `--oauth-tld <tld>` | OAuth alias TLD override (default: gy) |
-| `--no-discovery` | Skip discovery and generate a minimal compose |
-| `--native` | Write the native-format project file (.hack/hack.config.json with schema_version) and no Compose file; not with --with |
-| `--with <claude|codex>` | After init, hand the onboarding prompt to an agent CLI (prints the prompt when the CLI is missing or the run is non-interactive) |
+| `--no-discovery` | Skip discovery and generate a minimal scaffold |
+| `--compose` | Legacy: write the Compose-format layout (.hack/docker-compose.yml plus settings-only .hack/hack.config.json) |
+| `--native` | Compatibility alias (default): write the native-format project file (.hack/hack.config.json with schema_version) |
+| `--with <claude|codex>` | With --compose: after init, hand the onboarding prompt to an agent CLI (prints the prompt when the CLI is missing or the run is non-interactive) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
@@ -368,6 +369,7 @@ hack up [services...] [options]
 | `--refresh-images` | Native backend: refresh the project's mutable image tags from the registry. |
 | `--offline` | Native backend: use recorded image resolutions and local archives without contacting a registry. |
 | `--wait` | Native: return once every service is ready and every route answers (default: once every container has started). Compose: passed to docker compose up --wait (needs -d) |
+| `--host-ca-bundle <auto|off|path>` | Compose backend: mount the host's CA bundle into every service and point the CA variables at it for this start (auto: SSL_CERT_FILE, else NODE_EXTRA_CA_CERTS); overrides containers.host_ca_bundle |
 | `--timings` | Native backend: print the startup timeline to stderr |
 | `--timings-file <file>` | Native backend: write startup timing records to a new JSONL file |
 | `--always` | Mark this project for machine-local autostart and start it |
@@ -400,7 +402,7 @@ hack down [options]
 | `--service <name>` | Stop only this local Compose service, keeping its containers and project resources |
 | `--timeout <seconds>` | Compose backend: container stop timeout in seconds (0-600) passed to docker compose down --timeout |
 | `--prune-caches` | After down, remove confirmed Compose-owned disposable cache volumes |
-| `--remove-data` | Native backend: delete owned data volumes after confirmed stop (can cancel a service append, asks first) |
+| `--remove-data` | Native backend, or a native-format project on Compose: delete owned data volumes after confirmed stop (can cancel a service append, asks first) |
 | `--yes` | Confirm --prune-caches or --remove-data without prompting |
 | `--json` | Output JSON (machine-readable) |
 | `--progress` | With --json: stream ndjson progress lines before the result envelope (Compose backend) |
@@ -445,6 +447,8 @@ hack restart [services...] [options]
 | `--recover-frontend` | Recover an interrupted native frontend after proving its owner and effects are gone |
 | `--expect-finalization-attempt <32-hex>` | Require this exact interrupted native frontend attempt |
 | `--expect-frontend-pid <pid>` | Previously observed frontend PID (required only for legacy v1 state) |
+| `--timings` | Native backend: print the command timeline to stderr |
+| `--timings-file <file>` | Native backend: write command timing records to a new JSONL file |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
@@ -1234,7 +1238,7 @@ Validate project configuration without starting workloads
 hack config validate [options]
 ```
 
-With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image may be a name:tag, a registry host, a name@sha256: digest or a sha256: image ID (the first three are resolved when the project starts); any other form is refused by service and reference with native_image_reference, and an image with a pull_policy with native_image_pull_policy (error.images in --json), and a native-format project whose routes are not the one shape the native engine serves, that sets open, or whose route needs native HTTPS that is not configured on this machine, is reported as not starting on the native engine yet (native_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.
+With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image may be a name:tag, a registry host, a name@sha256: digest or a sha256: image ID (the first three are resolved when the project starts); any other form is refused by service and reference with native_image_reference, and an image with a pull_policy with native_image_pull_policy (error.images in --json), and a native-format project whose routes are not the one shape the native engine serves, that sets open, or whose route needs native HTTPS that is not configured on this machine, is reported as not starting on the native engine yet (native_start in --json). With the Compose backend selected, a native-format project with an http or tcp readiness check is reported as not starting there yet, naming the service (compose_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.
 
 ### Options
 
@@ -2015,6 +2019,34 @@ hack global authorize [options]
 | `--version, -v` | Show version |
 
 
+## `hack desktop`
+
+Open or install Hack Desktop and its menu bar app
+
+### Usage
+
+```bash
+hack desktop [options]
+```
+
+Opens the installed Hack Desktop app, starts the menu bar helper (`--menubar`),
+or inspects the current desktop installation (`--json`).
+
+If Hack Desktop is not installed, prints installation guidance and—when running
+interactively—offers to download, verify (SHA-256 against SHA256SUMS-desktop),
+and install the desktop release matching this CLI version after confirmation.
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--menubar` | Start the Hack menu bar app (macOS only) |
+| `--json` | Output JSON (machine-readable) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+
 ## `hack status`
 
 Show project status (shortcut for `hack projects --details`)
@@ -2030,6 +2062,7 @@ hack status [options]
 | Option | Description |
 | --- | --- |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
+| `--branch <name>` | Target a specific branch instance (implies --details) |
 | `--include-global` | Include global infra projects under ~/.hack (e.g. logging stack) |
 | `--all` | Include unregistered docker compose projects (best-effort) |
 | `--meta` | Include git/worktree/session/env metadata (implies --details) |
@@ -2088,6 +2121,7 @@ hack projects <subcommand> [options]
 | Option | Description |
 | --- | --- |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
+| `--branch <name>` | Target a specific branch instance (implies --details) |
 | `--details` | Show per-project service tables |
 | `--summary` | Return compact project counts with --json; load details with --project |
 | `--timings` | Write numeric listing phase timings to stderr (requires --json) |
@@ -2243,7 +2277,6 @@ Verifies and resumes pinned downloads without starting a VM: the VM provider, th
 | --- | --- |
 | `--json` | Output JSON (machine-readable) |
 | `--accept-downloads` | Consent to the displayed pinned downloads |
-| `--archive <path>` | Offline pinned provider archive (requires the complete offline input set) |
 | `--engine-archive <path>` | Offline pinned engine archive |
 | `--network-tools-directory <path>` | Private directory containing all pinned networking packages |
 | `--builder <path>` | Offline pinned image builder file (optional; with the offline input set) |
@@ -2664,9 +2697,18 @@ hack update [options]
 
 Downloads and installs the latest stable hack release from GitHub.
 
+Refusals (installation left unchanged):
+- Refuses Homebrew installs (`brew upgrade hack-dance/tap/hack` or `brew reinstall hack-dance/tap/hack`), symlinks, local-dev wrappers, candidate launchers (`hack-next` / `hack-v5`), and non-writable binaries or directories.
+- Refuses downgrades via `--tag` (use `hack-install.sh` with `HACK_INSTALL_TAG`), missing platform assets, missing out-of-archive SHA-256 digests, checksum/version/companion handshake mismatches, and non-regular installation targets.
+
+Backups & retention:
+- Backups are written to private 0700 `.hack-update-backup-*` directories beside the assets directory (default `~/.hack/`, or `dirname(HACK_ASSETS_DIR)`), each with a 0600 `manifest.json`.
+- Keeps the 2 newest completed backups and all completed backups younger than 7 days; older completed backups beyond the newest 2, and incomplete backups (`staging`, `assets-published`, or already-recovered `assets-displaced`) older than 24 hours while the live assets directory exists, are reclaimed best-effort on subsequent updates.
+- Safety limits: never adopts or deletes legacy backups created before phase/identity tracking, `rollback-uncertain` backups, `assets-displaced` backups holding displaced assets, unrecognized/non-private/symlinked directories, or any backup holding `assets/` while the live assets directory is absent.
+
 Notes:
-- Refuses to self-update when running from a Homebrew install, local dev wrapper, or symlink install.
-- Updates the current hack binary and refreshes assets.
+- Updates the current hack binary, companion helpers (`hack-config-compiler`, `hack-lifecycle-supervisor`), and assets.
+- `--repair` reinstalls the current (or `--tag`) release from verified archive bytes to restore missing or mismatched helpers and asset modes (v5 standalone installs only).
 - `--check --json --observe` only reports: current, latest, availability, install kind and the upgrade command for this install.
 
 ### Options
@@ -2677,6 +2719,7 @@ Notes:
 | `--yes` | Apply update without prompting |
 | `--tag <tag>` | Update to a specific release tag (e.g. v1.4.0) |
 | `--observe` | With --check --json, report updates for any install kind without installing or refusing (one release read) |
+| `--repair` | Reinstall verified release binaries and assets to repair missing or mismatched helpers |
 | `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
@@ -3484,9 +3527,10 @@ hack env <subcommand> [options]
 | `hack env migrate` | Preview, resume or undo project env migration; cleanup is a separate later step |
 | `hack env list` | List env names, scopes, layers and set state |
 | `hack env protect [keys...]` | List plaintext keys, or encrypt chosen keys in their existing layers |
+| `hack env fix-perms` | Tighten permissions on project env files to 0600 |
 | `hack env get <key>` | Print one resolved env value without an added newline |
 | `hack env explain <key>` | Explain a resolved env value without revealing it |
-| `hack env apply` | Recreate one service with its resolved env |
+| `hack env apply` | Recreate services with their resolved env |
 | `hack env add [key] [value]` | Add or update an env value |
 | `hack env set [key] [value]` | Alias for env add |
 | `hack env hydrate` | Import many values into the machine-local env layer at once |
@@ -3589,6 +3633,29 @@ With no keys, list names, scopes and layers only. With keys, encrypt each matchi
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
 
+## `hack env fix-perms`
+
+Tighten permissions on project env files to 0600
+
+### Usage
+
+```bash
+hack env fix-perms [options]
+```
+
+Set mode 0600 on group/other-readable machine-local env layers, plaintext .hack/.env* files, and generated env/override files in .hack/ owned by the current user. Changes file permissions only and leaves file contents, .gitignore, symlinks, and adoption-pinned overrides untouched.
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
+| `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
+| `--json` | Output JSON (machine-readable) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
 ## `hack env get <key>`
 
 Print one resolved env value without an added newline
@@ -3653,7 +3720,7 @@ hack env explain <key> [options]
 
 ## `hack env apply`
 
-Recreate one service with its resolved env
+Recreate services with their resolved env
 
 ### Usage
 
@@ -3667,6 +3734,7 @@ hack env apply [options]
 | --- | --- |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
+| `--branch <name>` | Run against a branch-specific instance (compose name + hostnames) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--json` | Output JSON (machine-readable) |
 | `--service <global|service>` | Target scope (global or a discovered service name) |
@@ -3701,7 +3769,7 @@ Non-secret values may be passed as arguments. For secrets, pipe the value with -
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--secret` | Store value as an encrypted secure entry |
-| `--allow-secret-argv` | Unsafe compatibility: allow secret values in process arguments and shell history |
+| `--allow-secret-argv` | Accept a secret value passed as an argument without the shell-history warning |
 | `--value-stdin` | Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history |
 | `--local` | Write to the worktree-local env override file instead of the shared repo env file |
 | `--service <global|service>` | Target scope (global or a discovered service name) |
@@ -3739,7 +3807,7 @@ Same value rules as `hack env add`: pipe secrets with --value-stdin or use the h
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--secret` | Store value as an encrypted secure entry |
 | `--ref` | Store the value as a reference to a secret in an outside secret store, such as op://vault/item/field, instead of as a value. Checks the form only; contacts no provider |
-| `--allow-secret-argv` | Unsafe compatibility: allow secret values in process arguments and shell history |
+| `--allow-secret-argv` | Accept a secret value passed as an argument without the shell-history warning |
 | `--value-stdin` | Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history |
 | `--local` | Write to the worktree-local env override file instead of the shared repo env file |
 | `--service <global|service>` | Target scope (global or a discovered service name) |

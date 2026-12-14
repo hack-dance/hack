@@ -109,7 +109,7 @@ test.each(
 )("%s starts nothing and is reported as %s", async (_name, state, status) => {
   const { result, args, events } = await start({ status });
   expect(result).toBe(state);
-  expect(args).toEqual([["runtime", "status", "--json"]]);
+  expect(args).toEqual([["runtime", "status", "--json", "--start-hold"]]);
   expect(events).toEqual(["runtime status"]);
 });
 
@@ -131,7 +131,7 @@ test("a home with no VM creates one for the project and says so first", async ()
   });
   expect(result).toBe("started");
   expect(args).toEqual([
-    ["runtime", "status", "--json"],
+    ["runtime", "status", "--json", "--start-hold"],
     [
       "runtime",
       "up",
@@ -165,7 +165,7 @@ test("HACK-3007 review: a home with no VM and no machine settings creates none",
   // being created: a VM made without the machine's choices would get
   // unrestricted outbound access.
   expect(result).toBeInstanceOf(NativeAuthoredPoolSettingsUnknownError);
-  expect(args).toEqual([["runtime", "status", "--json"]]);
+  expect(args).toEqual([["runtime", "status", "--json", "--start-hold"]]);
   expect(events).toEqual(["runtime status", "starting:true"]);
   const report = nativeAuthoredPoolStartReport(result);
   expect(report).toStartWith(
@@ -185,7 +185,7 @@ test("HACK-3007 review: an existing VM starts as its record describes without ma
   });
   expect(result).toBe("started");
   expect(args).toEqual([
-    ["runtime", "status", "--json"],
+    ["runtime", "status", "--json", "--start-hold"],
     ["runtime", "up", "--json"],
   ]);
 });
@@ -209,7 +209,7 @@ test.each([
   });
   expect(result).toBe("started");
   expect(args).toEqual([
-    ["runtime", "status", "--json"],
+    ["runtime", "status", "--json", "--start-hold"],
     ["runtime", "up", "--json"],
   ]);
   expect(events).toEqual([
@@ -238,7 +238,7 @@ test("an exited provider is recovered before the VM is started", async () => {
   });
   expect(result).toBe("started");
   expect(args).toEqual([
-    ["runtime", "status", "--json"],
+    ["runtime", "status", "--json", "--start-hold"],
     ["runtime", "status", "--json"],
     ["runtime", "recover", "--json"],
     ["runtime", "up", "--json"],
@@ -301,7 +301,7 @@ test("a start canceled during the status check changes nothing", async () => {
     signal: controller.signal,
   });
   expect(result).toBe("unknown");
-  expect(args).toEqual([["runtime", "status", "--json"]]);
+  expect(args).toEqual([["runtime", "status", "--json", "--start-hold"]]);
   expect(events).toEqual(["runtime status"]);
 });
 

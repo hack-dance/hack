@@ -558,9 +558,13 @@ else console.log(JSON.stringify({id:${JSON.stringify(PROXY)}, project:"hack-dev-
     const observed = await observeNativeComposeIngress();
     expect(observed.engineId).toBe(ENGINE);
     expect(requests).toHaveLength(2);
-    expect(
-      (await readFile(join(root, "commands"), "utf8")).trim().split("\n")
-    ).toHaveLength(6);
+    // Two passes of three CLI reads, after one API version read that this
+    // executable cannot answer: its other reads then stay on the CLI.
+    const commands = (await readFile(join(root, "commands"), "utf8"))
+      .trim()
+      .split("\n");
+    expect(commands).toHaveLength(7);
+    expect(commands[0]).toContain('"version"');
     handler = (_req, res) =>
       res.end(
         JSON.stringify({

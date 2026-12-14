@@ -1,4 +1,5 @@
 import { isRecord } from "./guards.ts";
+import { NATIVE_COMPOSE_ROUTE_INVENTORY_FORMAT } from "./native-compose-engine-reads.ts";
 import { createNativeComposeProbe } from "./native-compose-ownership.ts";
 import { NativeComposeRoutingError } from "./native-compose-routing.ts";
 
@@ -9,10 +10,7 @@ import { NativeComposeRoutingError } from "./native-compose-routing.ts";
 export const NATIVE_COMPOSE_ROUTE_INVENTORY_ATTEMPTS = 8;
 const ID = /^[a-f0-9]{64}$/;
 const SITE_SEPARATOR = /[\s,]+/;
-// Read only root site labels. Never fetch full config, environment, images or
-// unrelated labels; site values are untrusted and never included in diagnostics.
-const FORMAT =
-  '{"id":{{json .Id}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},"owner":{{json (index .Config.Labels "io.hack.native-config.owner")}},"instance":{{json (index .Config.Labels "io.hack.native-config.instance")}},"generation":{{json (index .Config.Labels "io.hack.native-config.generation")}},"sites":[{{range $key,$value := .Config.Labels}}{{if or (eq $key "caddy") (and (ge (len $key) 7) (eq (slice $key 0 6) "caddy_") (eq (len (split $key ".")) 1) (ne $key "caddy_ingress_network"))}}{{json $value}},{{end}}{{end}}null]}';
+const FORMAT = NATIVE_COMPOSE_ROUTE_INVENTORY_FORMAT;
 
 function refused(): never {
   throw new NativeComposeRoutingError();

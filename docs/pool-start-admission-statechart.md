@@ -1,5 +1,7 @@
 # Pool start admission statechart
 
+> Contributor reference: this page documents the internal TLA+ statechart for pool start admission for Hack contributors rather than end-user CLI documentation.
+
 - Model: [PoolStart.tla](../tests/models/tla/pool-start-admission/PoolStart.tla).
   Checked properties, bounds and limits:
   [COVERAGE.md](../tests/models/tla/pool-start-admission/COVERAGE.md).
@@ -122,7 +124,7 @@ refusal below conjoins the model's `Refuse`, which returns the lease.
 | `Crash` | any | the process dies | none |
 
 Every `admission_rejected` refusal also carries the closed `admission`
-diagnostic (HACK-3001): `{ "version": 1, "reasons": [...] }`, one entry for each
+diagnostic: `{ "version": 1, "reasons": [...] }`, one entry for each
 predicate of the sample that failed (`host`, `memory`, `memory_pressure`, `load`,
 `disk`, `thermal`), or `swap` when the swapout count changed between samples.
 Memory and disk entries carry the observed and required byte counts and the

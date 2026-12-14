@@ -10,7 +10,7 @@ Update JSON is its own UpdateOutput union. Handled ok:false has a string error a
 
 Host ps emits a bare HostPsReport and returns 0 after gathering observations, including when the process snapshot is unavailable. It does not return an envelope. snapshotAvailable:false and nullable live metrics mean unknown observation, not proof of stopped processes. Command records carry no argv, environment or output. Record parsing strips unrecognized properties. All current serializer fields are documented below despite its broad inferred/Record return types.
 
-V4 setup sync has **no JSON flag and no targets[] payload**. It renders a status list. Its check exits 1 for missing/stale/deprecated/error entries; install/remove fail on error. Do not backport next.5 refresh-only statuses or installMissing/targets fields. V4 doctor has no supersededRoots/hackLocalRoute/envKey fields, and candidate validate/plan/import/adopt leaves are absent.
+V4 setup sync has **no JSON flag and no targets[] payload**. It renders a status list. Its check exits 1 for missing/stale/deprecated/error entries; install/remove fail on error. V4 doctor does not emit `supersededRoots`, `hackLocalRoute`, or `envKey` fields, and `config validate`, `plan`, `import`, and `adopt` commands are not present in v4.
 
 ## Host telemetry interpretation
 

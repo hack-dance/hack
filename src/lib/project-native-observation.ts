@@ -11,6 +11,9 @@ import type { ProjectView } from "./project-views.ts";
 
 type ObserveOptions = {
   readonly view: ProjectView;
+  readonly branch?: string | null;
+  readonly projectRoot?: string;
+  readonly projectDir?: string;
   readonly ps?: typeof nativeProjectPs;
   readonly authoredPs?: typeof nativeAuthoredProjectPs;
 };
@@ -47,24 +50,36 @@ async function withObservationSlot<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+/** A project read from its native-format file, or one refused for being in it. */
+function nativeFormat(view: ProjectView): boolean {
+  return (
+    view.projectFormat === "native" ||
+    view.inputDiagnostic?.code === "E_NATIVE_PROJECT_UNSUPPORTED"
+  );
+}
+
 /** Optional live native reads. The default observe-only CLI never calls this boundary. */
 export function observeNativeProject(
   opts: ObserveOptions
 ): Promise<ProjectObservation> {
   // Share only reads that would run the same reader for the same project.
-  const reader: object =
-    opts.view.inputDiagnostic?.code === "E_NATIVE_PROJECT_UNSUPPORTED"
-      ? (opts.authoredPs ?? nativeAuthoredProjectPs)
-      : (opts.ps ?? nativeProjectPs);
+  const reader: object = nativeFormat(opts.view)
+    ? (opts.authoredPs ?? nativeAuthoredProjectPs)
+    : (opts.ps ?? nativeProjectPs);
   let shared = inFlight.get(reader);
   if (!shared) {
     shared = new Map();
     inFlight.set(reader, shared);
   }
+  const projectRoot = opts.projectRoot ?? opts.view.repoRoot;
+  const projectDir = opts.projectDir ?? opts.view.projectDir;
+  const branch = opts.branch ?? null;
   const key = JSON.stringify([
-    opts.view.repoRoot,
-    opts.view.projectDir,
+    projectRoot,
+    projectDir,
+    branch,
     opts.view.inputDiagnostic?.code ?? null,
+    opts.view.projectFormat ?? null,
   ]);
   const existing = shared.get(key);
   if (existing) {
@@ -86,7 +101,9 @@ async function observeOnce(opts: ObserveOptions): Promise<ProjectObservation> {
     services: [],
   };
   const { view } = opts;
-  if (!(view.repoRoot && view.projectDir)) {
+  const projectRoot = opts.projectRoot ?? view.repoRoot;
+  const projectDir = opts.projectDir ?? view.projectDir;
+  if (!(projectRoot && projectDir)) {
     return unknown;
   }
   try {
@@ -95,23 +112,22 @@ async function observeOnce(opts: ObserveOptions): Promise<ProjectObservation> {
       return unknown;
     }
     const scope = {
-      projectRoot: view.repoRoot,
-      projectDir: view.projectDir,
+      projectRoot,
+      projectDir,
       nativeHome: runtime.home,
-      branch: null,
+      branch: opts.branch ?? null,
     };
-    const result =
-      view.inputDiagnostic?.code === "E_NATIVE_PROJECT_UNSUPPORTED"
-        ? await (opts.authoredPs ?? nativeAuthoredProjectPs)({
-            runtime,
-            scope,
-            includeReadiness: true,
-          })
-        : await (opts.ps ?? nativeProjectPs)({
-            runtime,
-            scope,
-            includeReadiness: true,
-          });
+    const result = nativeFormat(view)
+      ? await (opts.authoredPs ?? nativeAuthoredProjectPs)({
+          runtime,
+          scope,
+          includeReadiness: true,
+        })
+      : await (opts.ps ?? nativeProjectPs)({
+          runtime,
+          scope,
+          includeReadiness: true,
+        });
     if (result.status === "not_started" || result.status === "pending") {
       return {
         ...unknown,

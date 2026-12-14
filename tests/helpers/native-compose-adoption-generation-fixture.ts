@@ -336,7 +336,8 @@ else {
    if(fixture.jobObservation==='membership') observed.id='f'.repeat(64);
    console.log(JSON.stringify(observed)); continue;
   }
-  console.log(JSON.stringify({id,running,paused:false,status:running ? 'running' : 'exited', ...(args.join().includes('index .State "Health"') ? {health: fixture.health?.[id] ?? ''} : {})})); continue; }
+  const status=['paused','restarting','dead'].includes(fixture.mode) ? fixture.mode : running ? 'running' : 'exited';
+  console.log(JSON.stringify({id,running,paused:status==='paused',status, ...(args.join().includes('index .State "Health"') ? {health: fixture.health?.[id] ?? ''} : {})})); continue; }
  for (const row of rows) {
   if (kind === 'container') console.log(JSON.stringify({...row,running:fixture.states?.[id] ?? fixture.running ?? false}));
   else if (kind === 'network') console.log(JSON.stringify({...row,containers:row.containers.filter(id=>!fixture.container.some(container=>container.id===id) || (fixture.states?.[id] ?? fixture.running ?? false))}));

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -184,4 +184,24 @@ test("the bundle writer uses verified bytes instead of re-reading the export", a
     bundlePath: bundle,
   });
   expect(await Bun.file(bundle).text()).toBe("SYSTEM\nVERIFIED\n");
+});
+
+test("the bundle is readable by a container's non-root user under a strict umask", async () => {
+  const { dir, certPath, bundlePath } = await setup();
+  await writeFile(certPath, `${CURRENT_CA_PEM}\n`);
+  const system = join(dir, "ca-certificates.crt");
+  await writeFile(system, `${OLD_CA_PEM}\n`);
+  const previous = process.umask(0o077);
+  try {
+    expect(
+      await writeLinuxHostTrustBundle({
+        certPath,
+        systemBundleCandidates: [system],
+        bundlePath,
+      })
+    ).toBe(bundlePath);
+  } finally {
+    process.umask(previous);
+  }
+  expect((await stat(bundlePath)).mode & 0o777).toBe(0o644);
 });

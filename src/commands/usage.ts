@@ -21,6 +21,7 @@ import {
   observeHostCommand,
   readHostCommandRecords,
   readObservedProcesses,
+  reconcileHostCommandRecords,
 } from "../lib/host-command-observation.ts";
 import { parseJsonLines } from "../lib/json-lines.ts";
 import { MACHINE_SCHEMAS } from "../lib/machine-output.ts";
@@ -582,10 +583,12 @@ async function resolveTrackedPids(opts: {
   if (cloudflaredPid) {
     tracked.set(cloudflaredPid, "cloudflared");
   }
-  const [records, snapshot] = await Promise.all([
-    readHostCommandRecords(),
-    readObservedProcesses(),
-  ]);
+  const rawRecords = await readHostCommandRecords({ reconcile: false });
+  const snapshot = await readObservedProcesses();
+  const records = await reconcileHostCommandRecords({
+    records: rawRecords,
+    snapshot,
+  });
   for (const [pid, name] of collectTrackedHostPids({
     records,
     snapshot,

@@ -532,14 +532,9 @@ impl HostRelayRuntime {
         expected_generation: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<Value, CandidateError> {
-        let check_cancelled = || {
-            if cancelled() {
-                Err(stage_refused("graph_dependency_rebind_cancelled"))
-            } else {
-                Ok(())
-            }
-        };
-        check_cancelled()?;
+        if cancelled() {
+            return Err(stage_refused("graph_dependency_rebind_cancelled"));
+        }
         if self.candidate != candidate.checkout
             || self.run.as_deref() != Some(run)
             || !hex(expected_generation, 64)
@@ -552,8 +547,45 @@ impl HostRelayRuntime {
             Instant::now() + Duration::from_secs(15),
             &cancelled,
         )?;
-        let (mut receipt, root) = crate::provider::graph::load(candidate, &engine, run)?;
-        self.check(&engine, &receipt)?;
+        self.refresh_dependencies_with_engine(
+            candidate,
+            &engine,
+            run,
+            expected_generation,
+            cancelled,
+        )
+    }
+
+    /// Same as [`Self::refresh_dependencies`], reusing an Engine lease the
+    /// foreground owner has already acquired for this request.
+    pub(in crate::provider::graph) fn refresh_dependencies_with_engine(
+        &mut self,
+        candidate: &Candidate,
+        engine: &Engine<'_>,
+        run: &str,
+        expected_generation: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Value, CandidateError> {
+        let check_cancelled = || {
+            if cancelled() {
+                Err(stage_refused("graph_dependency_rebind_cancelled"))
+            } else {
+                Ok(())
+            }
+        };
+        check_cancelled()?;
+        // Any new pre-effect refusal or side effect added here must also be
+        // reflected in `HostRelayRuntime::dependency_refresh_noop` so the
+        // `owner_status` fast path never skips a non-noop refresh.
+        if self.candidate != candidate.checkout
+            || self.run.as_deref() != Some(run)
+            || !hex(expected_generation, 64)
+            || !self.job_targets.is_empty()
+        {
+            return Err(rejected());
+        }
+        let (mut receipt, root) = crate::provider::graph::load(candidate, engine, run)?;
+        self.check(engine, &receipt)?;
         require_complete(&root, &receipt)?;
         if receipt.phase != "ready-observed"
             || service_exec_generation(&receipt)? != expected_generation
@@ -575,7 +607,7 @@ impl HostRelayRuntime {
                 .resources
                 .get(&format!("container:{name}"))
                 .ok_or_else(rejected)?;
-            let observed = inspect_resource(&engine, &receipt, resource)?.ok_or_else(rejected)?;
+            let observed = inspect_resource(engine, &receipt, resource)?.ok_or_else(rejected)?;
             if service.phase != Phase::Completed && observed["State"]["Running"] == true {
                 continue;
             }
@@ -645,7 +677,7 @@ impl HostRelayRuntime {
                     .get(&format!("container:{}", key.0))
                     .ok_or_else(rejected)?;
                 let observed =
-                    inspect_resource(&engine, &receipt, resource)?.ok_or_else(rejected)?;
+                    inspect_resource(engine, &receipt, resource)?.ok_or_else(rejected)?;
                 let generation = host_relay::inspected_generation(
                     &receipt,
                     engine.guest().boot_id(),
@@ -819,7 +851,7 @@ impl HostRelayRuntime {
                         std::thread::sleep(Duration::from_millis(5));
                     };
                     let observed =
-                        inspect_resource(&engine, &receipt, resource)?.ok_or_else(rejected)?;
+                        inspect_resource(engine, &receipt, resource)?.ok_or_else(rejected)?;
                     if host_relay::inspected_generation(
                         &receipt,
                         engine.guest().boot_id(),
@@ -841,7 +873,7 @@ impl HostRelayRuntime {
             check_cancelled()?;
             for (name, (resource, generation)) in &terminal {
                 let observed =
-                    inspect_resource(&engine, &receipt, resource)?.ok_or_else(rejected)?;
+                    inspect_resource(engine, &receipt, resource)?.ok_or_else(rejected)?;
                 if completed_generation(
                     &receipt,
                     engine.guest().boot_id(),

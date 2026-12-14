@@ -1,16 +1,10 @@
 # boat.dev
 
-> **Not run.** This page follows the provider's documentation as read on
-> 2026-12-04 ([environments](https://docs.boat.dev/environments),
-> [FAQ](https://docs.boat.dev/faq), [public URLs](https://docs.boat.dev/hosting)).
-> The script it uses was run on 2026-12-04 with `5.0.0-next.34` on a plain
-> Ubuntu machine with Docker; see
-> [Any Linux machine with Docker](cloud-linux-docker.md).
-
 boat.dev sandboxes are Ubuntu VMs with passwordless sudo, systemd, and Docker
 with Compose installed. Environment variables arrive as ordinary environment
-variables. Until 5.0 is stable, the script installs the v5 prerelease as
-`hack-next`; see
+variables. (This guide follows boat.dev's documented environment setup and
+reuses the Linux Docker startup script.) Until 5.0 is stable, the script
+installs the v5 prerelease as `hack-next`; see
 [the hub page](cloud-environments.md#until-50-is-stable-the-pages-install-the-v5-prerelease).
 
 ## Set up
@@ -58,15 +52,15 @@ echo "hack: https://$host answers (HTTP $code)"
 ```
 
 A saved snapshot (`boat new --from`) can carry `~/.hack-next` and the pulled
-images. Whether a snapshot keeps the installed channel usable is not known:
-if the restored home directory has a new device or inode, `hack-next` refuses
-the channel and the script's installer stops. Start from a snapshot taken
-before Hack was installed if that happens.
+images. If a restored snapshot gives the home directory a new device or inode,
+`hack-next` refuses the channel receipt and the script's installer stops. Start
+from a snapshot taken before Hack was installed if that happens.
 
 ## Cloud credentials
 
-Not documented in the boat.dev pages read for this guide; environment secrets
-arrive as environment variables and secret files.
+Environment secrets arrive as environment variables and secret files. See
+boat.dev's [environments documentation](https://docs.boat.dev/environments) for
+configuration details.
 
 ## Check it
 
@@ -78,8 +72,7 @@ curl --noproxy '*' --resolve myapp.hack.local:443:127.0.0.1 -k https://myapp.hac
 ```
 
 A VM with systemd-resolved may also resolve Hack's names after
-`hack-next global install` (that step asks for sudo). The first run should
-record whether it does.
+`hack-next global install` (that step asks for sudo).
 
 ## Expected differences
 

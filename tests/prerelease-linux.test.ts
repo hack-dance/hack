@@ -441,6 +441,63 @@ fixtureTest(
 );
 
 fixtureTest(
+  "a Linux channel recovers a published Compose bundle without replacing it or inventing homes",
+  async () => {
+    const root = scratch();
+    const platform = "linux-x86_64";
+    const bundle = await composeBundle(root, platform);
+    const input = tar(join(root, "bundle.tar.gz"), bundle, [
+      ...COMPOSE_PAYLOAD,
+      "SHA256SUMS",
+    ]);
+    const source = join(root, "source-manager");
+    writeFileSync(source, "linux manager");
+    const open = (interrupt = false) =>
+      new Channel(
+        join(root, "channel"),
+        source,
+        {
+          checkpoint: (point) => {
+            if (interrupt && point === "version-published") {
+              throw new Error("interrupted before selection");
+            }
+          },
+        },
+        platform,
+        { command: "install", version: VERSION }
+      );
+    const writer = open(true);
+    writer.initialize();
+    const release = writer.lock();
+    try {
+      await expect(
+        writer.install(VERSION, input.archive, input.checksum)
+      ).rejects.toThrow("interrupted before selection");
+    } finally {
+      release();
+    }
+    const version = join(writer.root, "versions", VERSION);
+    const inode = statSync(version).ino;
+    const retry = open();
+    const releaseRetry = retry.lock();
+    try {
+      expect(retry.state.selected).toBeNull();
+      await retry.install(VERSION, input.archive, input.checksum);
+      retry.validate();
+      expect(retry.state.selected).toBe(VERSION);
+      expect(retry.state.previous).toBeNull();
+      expect(statSync(version).ino).toBe(inode);
+      expect(readdirSync(version).sort()).toEqual([".receipt.json", "bundle"]);
+      const receipt = join(version, ".receipt.json");
+      expect(retry.state.installed[VERSION]).toBe(digest(receipt));
+      expect(JSON.parse(readFileSync(receipt, "utf8")).homes).toEqual({});
+    } finally {
+      releaseRetry();
+    }
+  }
+);
+
+fixtureTest(
   "a Linux channel keeps no private homes, runs Compose and refuses native",
   async () => {
     const root = scratch();

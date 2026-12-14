@@ -1255,11 +1255,21 @@ export class Channel {
       }
       this.validate();
       const destination = this.path(`versions/${version}`);
+      // A crash after directory publication can leave a complete version
+      // outside the selection receipt. Never replace it, and never trust
+      // its self-reported hash alone. The stage above is independent proof.
+      const retained = lexists(destination);
       requireThat(
-        !lexists(destination),
+        !Object.hasOwn(this.state.installed, version),
         "Refusing to overwrite a retained candidate version."
       );
-      const sha256 = digest(join(installation, ".receipt.json"));
+      const sha256 = retained
+        ? this.verifyInterruptedInstall(
+            version,
+            installation,
+            shared ? homeOwner : version
+          )
+        : digest(join(installation, ".receipt.json"));
       // Bootstrap selects its first version. Later installs only retain bytes;
       // forward upgrades atomically select them for subsequent launches.
       const selecting =
@@ -1290,8 +1300,13 @@ export class Channel {
       }
       publishAndSync(
         destination,
-        () => renameSync(installation, destination),
         () => {
+          if (!retained) {
+            renameSync(installation, destination);
+          }
+        },
+        () => {
+          // Also finish a previous publication whose parent sync failed.
           this.hooks.checkpoint?.("sync:version");
           syncDirectory(dirname(destination));
         }
@@ -1325,6 +1340,37 @@ export class Channel {
         /* Cleanup cannot replace the original failure or undo publication. */
       }
     }
+  }
+  /** Called under the publication and selection locks, after validation. */
+  private verifyInterruptedInstall(
+    version: string,
+    installation: string,
+    expectedOwner: string
+  ): string {
+    const path = this.path(`versions/${version}/.receipt.json`);
+    const sha256 = digest(path);
+    const directory = this.verifyVersion(version, sha256, expectedOwner);
+    const actual = privateJson(path);
+    const expected = privateJson(join(installation, ".receipt.json"));
+    if (expectedOwner === version) {
+      // A fresh, independent home could never have served a launch before
+      // registration. Its recorded inodes were checked by verifyVersion.
+      for (const name of versionHomes(this.platform)) {
+        requireThat(
+          readdirSync(join(directory, name)).length === 0,
+          "Refusing to select a populated unregistered candidate home."
+        );
+      }
+      expected.homes = actual.homes;
+    }
+    requireThat(
+      sameJson(actual, expected) &&
+        digest(join(directory, "bundle/SHA256SUMS")) ===
+          digest(join(installation, "bundle/SHA256SUMS")),
+      "The retained candidate does not match the verified archive. No files were replaced."
+    );
+    this.signatures(join(directory, "bundle"));
+    return sha256;
   }
   /** Forward selection only: immutable bundles and shared homes stay in place.
    * Native compatibility/admission remains the executor's responsibility; this

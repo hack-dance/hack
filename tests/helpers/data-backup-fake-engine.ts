@@ -264,8 +264,12 @@ export class FakeEngine {
       root === "/" || path === root || path.startsWith(`${root}/`);
     const owned = binds.filter((bind) => bind.dst.startsWith("/o/"));
     const results: Record<string, string[]> = {};
+    const roots: Record<string, string> = {};
     for (const bind of binds.filter((one) => one.dst.startsWith("/c/"))) {
       const candidate = this.daemonRealpath(bind.src);
+      roots[bind.dst.slice(3)] = createHash("sha256")
+        .update(candidate)
+        .digest("hex");
       results[bind.dst.slice(3)] = owned
         .filter((own) => {
           const real = this.daemonRealpath(own.src);
@@ -273,7 +277,7 @@ export class FakeEngine {
         })
         .map((own) => own.dst.slice(3));
     }
-    return ok(`${JSON.stringify({ results })}\n`);
+    return ok(`${JSON.stringify({ results, roots })}\n`);
   }
 
   /** IDs of the containers that still exist. */

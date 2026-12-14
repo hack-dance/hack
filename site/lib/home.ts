@@ -33,7 +33,7 @@ const prereleaseLabel = /\(next\.(\d+)\)$/;
 
 /**
  * The native preview release the v5 docs are pinned to, from the manifest label
- * (`v5 (next.16)` gives `v5.0.0-next.16`). The homepage eyebrow links to it.
+ * (`v5 (next.38)` gives `v5.0.0-next.38`). The homepage eyebrow links to it.
  *
  * A label this cannot read (for example a stable `v5.0.0`) throws, so the build
  * fails until the eyebrow is updated for that pin; it never guesses a tag.

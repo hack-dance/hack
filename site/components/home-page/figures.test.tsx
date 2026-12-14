@@ -89,7 +89,7 @@ test("the console starts a copy, lists it, and stops cleanly", async () => {
 
   // Strict mode mounts twice; the second mount starts from an empty terminal.
   expect(lines()).toEqual([
-    "a pretend terminal. try hack up, or the keys below.",
+    "a pretend terminal. try hack up -d, or the keys below.",
   ]);
   expect(host.querySelectorAll(".scene .tip").length).toBe(1);
   expect(host.querySelector(".prompt span")?.textContent).toBe(
@@ -98,17 +98,17 @@ test("the console starts a copy, lists it, and stops cleanly", async () => {
   expect(drawn.get("stroke") ?? 0).toBeGreaterThan(0);
 
   await act(async () => {
-    button(host, "hack up").click();
+    button(host, "hack up -d").click();
     await wait(2000);
   });
   expect(lines().slice(1)).toEqual([
-    "~/code/myapp $ hack up",
-    "✓ engine  ready         0.3s",
-    "✓ db      postgres:17   0.5s",
-    "✓ api     healthy       0.7s",
-    "✓ jobs    running       0.6s",
-    "✓ web     healthy       0.6s",
-    "https://myapp.hack.local  up in 2.1s · hack engine",
+    "~/code/myapp $ hack up -d",
+    "✓ runtime ready         started",
+    "✓ db      postgres:17   ready",
+    "✓ api     healthy       ready",
+    "✓ jobs    running       ready",
+    "✓ web     healthy       ready",
+    "https://myapp.hack.local  up · illustrative demo",
   ]);
   expect(host.querySelector(".hud.bl")?.textContent).toBe("main");
 
@@ -127,12 +127,30 @@ test("the console starts a copy, lists it, and stops cleanly", async () => {
   });
   expect(lines().slice(-4)).toEqual([
     "~/code/myapp-fix-login $ hack status",
-    "BRANCH            STATE   ADDRESS",
-    "main              up      https://myapp.hack.local",
-    "fix-login         up      https://fix-login.myapp.hack.local  db → remote",
+    "BRANCH            STATE    ADDRESS",
+    "main              up       https://myapp.hack.local",
+    "fix-login         up       https://fix-login.myapp.hack.local  db → remote",
   ]);
   // The tunnel to the remote database carries its bits as text.
   expect(drawn.get("fillText") ?? 0).toBeGreaterThan(0);
+
+  await act(async () => {
+    button(host, "hack down").click();
+    await wait(50);
+  });
+  expect(lines().at(-1)).toBe("✓ stopped · data retained");
+
+  // No unmeasured speed or memory claims leak into the demo output.
+  const allOutput = lines().join("\n");
+  for (const forbidden of [
+    "0.3s",
+    "2.1s",
+    "500ms",
+    "14 ms",
+    "memory returned",
+  ]) {
+    expect(allOutput).not.toContain(forbidden);
+  }
 
   const input = host.querySelector("input") as HTMLInputElement;
   input.value = "hack deploy";

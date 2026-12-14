@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   timedNativeSpawn,
+  timedPhase,
   withCommandTimings,
 } from "../src/lib/command-timings.ts";
 import { readTimingLine } from "../src/lib/timing-record.ts";
@@ -75,6 +76,40 @@ test("child timing is opt-in, nonblocking, validated and capped across children"
     expect(records.at(-1)?.step).toBe("timings.truncated");
     expect(records.at(-1)?.attrs.dropped).toBe(156);
     await withCommandTimings(file, () => run(false));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("timedPhase records a successful phase, none on failure, and nothing without a collector", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-timings-phase-"));
+  const file = join(root, "timings.jsonl");
+  try {
+    // Without a collector the action runs unchanged and nothing is written.
+    expect(await timedPhase("cli.restart.down", async () => 7)).toBe(7);
+    expect(await readdir(root)).toEqual([]);
+    await withCommandTimings(file, async () => {
+      expect(
+        await timedPhase("cli.restart.preflight", async () => {
+          await Bun.sleep(5);
+          return "ok";
+        })
+      ).toBe("ok");
+      await expect(
+        timedPhase("cli.down.cleanup", () => Promise.reject(new Error("x")))
+      ).rejects.toThrow("x");
+      return 0;
+    });
+    const records = (await Bun.file(file).text())
+      .trim()
+      .split("\n")
+      .map(readTimingLine);
+    const steps = records.map((record) => record?.step);
+    expect(steps).toContain("cli.restart.preflight");
+    expect(steps).not.toContain("cli.down.cleanup");
+    const phase = records.find((r) => r?.step === "cli.restart.preflight");
+    expect(phase?.proc).toBe("cli");
+    expect(phase?.dur_us).toBeGreaterThanOrEqual(4000);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

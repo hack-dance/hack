@@ -1,5 +1,6 @@
 import { mkdir, realpath, rm } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { curateChannelGuide } from "./curate-channel-guide";
 import { curateCliReference } from "./curate-cli";
 import { embedDiagrams } from "./diagrams";
 import { pinInstallerExamples } from "./installer-pin";
@@ -394,6 +395,21 @@ function stageFolderNavigation(
   }
 }
 
+function channelGuideSource(
+  version: "v4" | "v5",
+  entry: { editorial: boolean; slug: string },
+  raw: string
+): string {
+  if (
+    version !== "v5" ||
+    entry.editorial ||
+    versions[version].label !== "v5 (next.38)"
+  ) {
+    return raw;
+  }
+  return curateChannelGuide(entry.slug, raw);
+}
+
 async function stageVersion(
   version: "v4" | "v5",
   staged: Map<string, string>,
@@ -455,8 +471,9 @@ async function stageVersion(
       entry.snapshot,
       entry.editorial ? undefined : entry.sha256
     );
+    const prose = channelGuideSource(version, entry, raw);
     let text = publishedTerminology(
-      await rewriteLinks(raw, resolvePublicSource(entry.file))
+      await rewriteLinks(prose, resolvePublicSource(entry.file))
     );
     if (entry.slug === "reference/cli") {
       text = publishedCliText(text, version);
@@ -465,9 +482,10 @@ async function stageVersion(
     const additions = recipeLinksForPage(version, entry.slug);
     text += additions.markdown;
     const url = `https://hack.foo/docs/${version}${entry.slug === "index" ? "" : `/${entry.slug}`}`;
+    const channelNote = prose === raw ? "" : "; channel guidance updated";
     const provenance = entry.editorial
       ? `Editorial source: ${entry.snapshot}; based on ${entry.source.revision}${editorialProvenanceLabel(entry.source)}`
-      : `Original: ${entry.file}; revision: ${manifest.revision}; SHA-256: ${entry.sha256}${additions.provenance}`;
+      : `Original: ${entry.file}; revision: ${manifest.revision}; SHA-256: ${entry.sha256}${channelNote}${additions.provenance}`;
     const page = await embedDiagrams(
       stripLeadingMarkdownH1(text),
       diagrams,

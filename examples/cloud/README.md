@@ -15,5 +15,5 @@ which says where the files go, what was run and where.
 | `daytona/` | Daytona | `Dockerfile` for the snapshot, `hack-start.sh` after each start |
 
 Until Hack 5.0 is stable, every script installs the v5 prerelease
-`5.0.0-next.34` as `hack-next` under `~/.hack-next`. Each script ends with a
+`5.0.0-next.38` as `hack-next` under `~/.hack-next`. Each script ends with a
 one-line health check.

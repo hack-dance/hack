@@ -16,7 +16,9 @@ import {
   lifecycleConfig,
   lifecycleUp,
   logs,
+  nativePreviewPanel,
   remotesConfig,
+  resourcesPanel,
   servicesTable,
   signInExpired,
   toolMissing,
@@ -39,6 +41,7 @@ import {
   headline,
   idleComparison,
   idleComparisonMarkup,
+  NUMBERS_MEASURED,
   sample,
   usageMarkup,
 } from "@/lib/home-numbers";
@@ -115,7 +118,9 @@ function InstallAndDoors() {
     <div className="cta">
       <div className="install">
         <div className="install-head">
-          <span className="micro">install</span>
+          <span className="micro">
+            install {stable ? `· stable ${stable}` : "· stable"}
+          </span>
           <CopyButton label="Copy the install commands" text={install} />
         </div>
         <pre>
@@ -142,7 +147,8 @@ function InstallAndDoors() {
           </code>
         </pre>
         <p className="micro">
-          Without Homebrew: <DocLink href="/docs/v5/install" />
+          Without Homebrew: <DocLink href="/docs/v5/install" /> &nbsp;·&nbsp; v5
+          candidate ({nextTag}): <DocLink href="/docs/v5/native/start" />
         </p>
       </div>
       <div className="doors">
@@ -192,11 +198,11 @@ export default function Home() {
           <div className="hero-meta micro">
             {stable ? (
               <a href={releaseUrl(stable)}>
-                <b>hack</b> &nbsp;{stable}
+                <b>stable</b> &nbsp;{stable}
               </a>
             ) : null}
             <a href={releaseUrl(nextTag)}>
-              <b>native preview</b> &nbsp;{nextTag}
+              <b>v5 candidate</b> &nbsp;{nextTag}
             </a>
           </div>
           <h1>
@@ -211,14 +217,16 @@ export default function Home() {
 
           <HomeConsole />
 
-          <div className="nums">
-            {headline.map((figure) => (
-              <div key={figure.label}>
-                <b>{figure.value}</b>
-                <span>{figure.label}</span>
-              </div>
-            ))}
-          </div>
+          {NUMBERS_MEASURED ? (
+            <div className="nums">
+              {headline.map((figure) => (
+                <div key={figure.label}>
+                  <b>{figure.value}</b>
+                  <span>{figure.label}</span>
+                </div>
+              ))}
+            </div>
+          ) : null}
         </div>
 
         <section className="wrap">
@@ -539,8 +547,9 @@ export default function Home() {
               <li>
                 <b>your machine</b>
                 <span>
-                  macOS or Linux, on Docker Compose. Hack's own engine is a
-                  preview on Apple Silicon.
+                  macOS or Linux on Docker Compose (published stable{" "}
+                  {stable ?? "v4"} runs Compose). The opt-in Hack VMM native
+                  preview ships in the {nextTag} candidate on Apple Silicon.
                 </span>
               </li>
               <li>
@@ -642,9 +651,14 @@ export default function Home() {
                 <code>hack tools plan</code>.
               </p>
               <p className="vs-note">
-                On a Mac or a Linux box, Docker Compose, or Hack's own engine
-                preview on Apple Silicon. In a sandbox, the machine's Docker.
-                Same config either way.
+                Published stable {stable ?? "v4"} uses Docker Compose. Opting
+                into the separate {nextTag} <code>hack-next</code> command (
+                <code>"$HOME/.hack-next/bin/hack-next"</code>) selects Hack VMM
+                native on Apple Silicon unless overridden (
+                <code>HACK_RUNTIME_BACKEND=compose</code>) and uses Compose on
+                Linux. Existing Compose users can keep Compose and their data;
+                the future stable v5 default on Apple Silicon remains
+                conditional on qualification. Same config either way.
               </p>
             </div>
           </div>
@@ -727,28 +741,78 @@ export default function Home() {
         <section className="wrap">
           <div className="split flip">
             <div className="text">
-              <Fig number="12">the engine (preview)</Fig>
-              <h2>Its own engine. Built to not wait.</h2>
+              <Fig number="12">hack vmm (apple silicon preview)</Fig>
+              <h2>Hack VMM on Apple Silicon. Opt-in preview.</h2>
               <p>
-                On Apple Silicon, the opt-in native preview runs your containers
-                in Hack's own small Linux VM. The engine is written in Rust.
-                Compose stays the default.
+                Published stable ({stable ?? "v4"}) uses Docker Compose.
+                Choosing the separate {nextTag} candidate command (
+                <code>"$HOME/.hack-next/bin/hack-next"</code>, abbreviated{" "}
+                <code>hack-next</code> below; the installer does not edit{" "}
+                <code>PATH</code>) bundles <b>Hack VMM</b> (
+                <code>hack-vmm</code> with <code>libkrun</code>) and selects{" "}
+                <b>native on Apple Silicon macOS unless overridden</b> with its
+                own receipt-owned homes — pass{" "}
+                <code>HACK_RUNTIME_BACKEND=compose</code> to run the candidate
+                on Compose (shares <code>~/.hack</code>; stop stable{" "}
+                <code>hackd</code> first). On Linux, <code>hack-next</code> uses
+                Compose only. Existing Compose users can keep Compose and their
+                existing data; the future stable v5 default on Apple Silicon
+                stays conditional on qualification.
               </p>
               <ul className="plus">
                 <li>
-                  <b>Parallel.</b> Everything that can start together does.
+                  <b>Config format vs engine choice.</b> Native-format{" "}
+                  <code>.hack/hack.config.json</code> (
+                  <code>schema_version: 1</code>) and legacy{" "}
+                  <code>.hack/docker-compose.yml</code> are file formats;{" "}
+                  <code>runtime.engine</code> (<code>compose</code> or{" "}
+                  <code>native</code>) is a separate setting (ignored under{" "}
+                  <code>hack-next</code> and not supported by v4.3.1).
                 </li>
                 <li>
-                  <b>Skips what didn't change.</b> Plan, images, routes.
+                  <b>
+                    Readiness with <code>-d --wait</code>.
+                  </b>{" "}
+                  On v5, native <code>hack-next up -d</code> returns once
+                  containers start while health checks and routes finish
+                  warming. Pass <code>hack-next up -d --wait</code> when a
+                  script or hook needs ready routes before continuing (Compose
+                  requires <code>-d</code> with <code>--wait</code>).
+                </li>
+                <li>
+                  <b>Explicit setup and recovery.</b>{" "}
+                  <code>"$HOME/.hack-next/bin/hack-next" native setup</code>{" "}
+                  verifies bundled Hack VMM files and asks once before
+                  downloading pinned dependencies;{" "}
+                  <code>
+                    "$HOME/.hack-next/bin/hack-next" doctor --native-preflight
+                  </code>{" "}
+                  checks Compose compatibility first, and{" "}
+                  <code>"$HOME/.hack-next/bin/hack-next" down --recover</code>{" "}
+                  reconciles interrupted stops without deleting unowned data.
+                </li>
+                <li>
+                  <b>No unverified benchmarks.</b> Speed and resource figures
+                  stay off this page until reproducible measurements tied to a
+                  public build are published. On native, run{" "}
+                  <code>hack-next up -d --timings</code> to measure your own
+                  project.
                 </li>
               </ul>
               <p className="more">
-                <DocLink href="/docs/v5/native/overview" />
+                <DocLink href="/docs/v5/native/overview" /> &nbsp;{" "}
+                <DocLink href="/docs/v5/native/start" />
               </p>
             </div>
             <div className="box">
-              <span className="title">same project, warm start</span>
-              <Term>{engineChartMarkup()}</Term>
+              <span className="title">
+                {NUMBERS_MEASURED
+                  ? "same project, warm start"
+                  : "hack-vmm preview (apple silicon)"}
+              </span>
+              <Term>
+                {NUMBERS_MEASURED ? engineChartMarkup() : nativePreviewPanel}
+              </Term>
             </div>
           </div>
         </section>
@@ -756,46 +820,79 @@ export default function Home() {
         <section className="wrap">
           <div className="head2">
             <div className="text">
-              <Fig number="13">resources</Fig>
-              <h2>Easy on your machine.</h2>
-              <p>Ten branches shouldn't cost ten times the memory and disk.</p>
+              <Fig number="13">resources and data</Fig>
+              <h2>Retained data. Clear ownership.</h2>
+              <p>
+                Stopping a project keeps your volumes. Cleanup removes only what
+                Hack can prove is unused.
+              </p>
             </div>
             <div className="text side">
               <ul className="plus">
                 <li>
-                  <b>Memory follows use.</b> The native engine grows with your
-                  services and hands memory back when they stop needing it.
+                  <b>Compose and native keep separate data.</b>{" "}
+                  <code>hack down</code> retains volumes on both engines (in
+                  both stable {stable ?? "v4"} and the v5 candidate). Trying
+                  native does not migrate or delete Docker/Compose volumes; on
+                  v5 (<code>hack-next</code>), back up and restore stopped
+                  Compose volumes with <code>hack-next data export</code> and{" "}
+                  <code>hack-next data import</code>.
                 </li>
                 <li>
-                  <b>Idle projects sleep.</b> On the native engine: no CPU,
-                  memory returned, awake in {sample.idleWake.value}.
+                  <b>Guest memory and opt-in pause.</b> On the v5 native engine,
+                  plain <code>hack-next down</code> stops containers, retains
+                  volumes, and lets the idle VM return freed guest memory to
+                  macOS (stopping the VM itself uses the native executor's{" "}
+                  <code>runtime down</code> command).{" "}
+                  {NUMBERS_MEASURED ? (
+                    <>Opt-in sleep wakes in {sample.idleWake.value}.</>
+                  ) : (
+                    <>
+                      Opt-in <code>HACK_NATIVE_SLEEP=1 hack-next down</code>{" "}
+                      pauses containers in guest memory to resume without
+                      recreating them.
+                    </>
+                  )}
                 </li>
                 <li>
-                  <b>Copies share.</b> A second copy reuses images and caches,
-                  and costs {idleComparison.secondCopyDisk.value}.
-                </li>
-                <li>
-                  <b>Cleanup leaves yours alone.</b> Hack removes only what it
-                  started and can prove it owns.
+                  <b>Cleanup leaves yours alone.</b> On v5 (
+                  <code>hack-next</code>),{" "}
+                  <code>hack-next resources remove</code> previews with{" "}
+                  <code>--dry-run</code> and removes only confirmed unused
+                  resources
+                  {NUMBERS_MEASURED
+                    ? `; a second copy costs ${idleComparison.secondCopyDisk.value}`
+                    : ""}
+                  .
                 </li>
                 <li>
                   <b>It says why your machine is slow.</b>{" "}
-                  <code>hack doctor</code> names the emulated image and the file
-                  watcher that polls.
+                  <code>hack doctor</code> flags setup issues, and v5 adds
+                  emulated-image, polling-watcher, and native start-capacity
+                  checks alongside{" "}
+                  <code>hack-next usage --json --by-service</code>.
                 </li>
               </ul>
             </div>
           </div>
-          <div className={COMPARISONS_MEASURED ? "below cols" : "below"}>
-            {COMPARISONS_MEASURED ? (
+          <div
+            className={
+              NUMBERS_MEASURED && COMPARISONS_MEASURED ? "below cols" : "below"
+            }
+          >
+            {NUMBERS_MEASURED && COMPARISONS_MEASURED ? (
               <div className="box">
                 <span className="title">idle, one project up</span>
                 <Term>{idleComparisonMarkup()}</Term>
               </div>
             ) : null}
             <div className="box">
-              <span className="title">hack usage</span>
-              <Term>{usageMarkup()}</Term>
+              <span className="title">
+                {NUMBERS_MEASURED
+                  ? "hack usage"
+                  : "v5 inspect, back up and keep data"}
+              </span>
+              <Term>{NUMBERS_MEASURED ? usageMarkup() : resourcesPanel}</Term>
             </div>
           </div>
         </section>
@@ -806,9 +903,14 @@ export default function Home() {
               <Fig number="14">compatibility</Fig>
               <h2>Bring what you have.</h2>
               <p>
-                Keep your Compose file and your Dockerfiles. Hack reads the
-                Compose file or runs it as it is, on Docker Compose or on the
-                native engine preview.
+                Published stable ({stable ?? "v4"}) runs your Compose file and
+                Dockerfiles under <code>.hack/</code>. The v5 candidate (
+                <code>hack-next</code>) keeps Compose projects working with{" "}
+                <code>hack-next init --compose</code> and adds a single
+                native-format <code>.hack/hack.config.json</code> via{" "}
+                <code>hack-next init</code>, kept separate from your{" "}
+                <code>runtime.engine</code> choice (Compose on every platform,
+                or Hack VMM preview on Apple Silicon).
               </p>
               <p className="more">
                 <DocLink href="/docs/v5/native/existing-compose-project" />
@@ -939,29 +1041,34 @@ export default function Home() {
                 <span className="f">$</span> hack init
               </h3>
               <p>
-                Reads your repo, and your Compose file if you have one, and
-                writes the config. Commit it.
+                Creates your project's <code>.hack/</code> config so you can
+                review and commit it (the v5 candidate{" "}
+                <code>hack-next init</code> writes native-format{" "}
+                <code>.hack/hack.config.json</code> by default and checks it
+                with <code>hack-next config validate</code>).
               </p>
             </div>
             <div className="box">
               <span className="title">2</span>
               <h3 className="cmd">
-                <span className="f">$</span> hack up
+                <span className="f">$</span> hack up --detach
               </h3>
               <p>
-                Starts the whole project and gives it an address.{" "}
+                Starts the project and gives it an address (v5 adds{" "}
+                <code>-d --wait</code> to wait for readiness).{" "}
                 <code>hack down</code> stops it and keeps your data.
               </p>
             </div>
             <div className="box">
               <span className="title">3</span>
               <h3 className="cmd">
-                <span className="f">$</span> hack up{" "}
-                <span className="f"># somewhere else</span>
+                <span className="f">$</span> hack up --detach{" "}
+                <span className="f"># anywhere</span>
               </h3>
               <p>
-                A worktree, a teammate's laptop, CI, a sandbox. Same file, same
-                project.
+                Run the same folder in a worktree, CI, or sandbox — or test the
+                v5 upgrade with reversible snapshots and rollback in{" "}
+                <DocLink href="/docs/v5/upgrade" />.
               </p>
             </div>
           </div>
@@ -1041,7 +1148,9 @@ export default function Home() {
 
       <footer>
         <div className="wrap">
-          <span className="micro">hack 5.0 · end of sheet</span>
+          <span className="micro">
+            hack · {stable ?? "stable"} · {nextTag} candidate
+          </span>
           <nav aria-label="Footer">
             <Link href="/docs">docs</Link>
             <a href={GITHUB}>github</a>

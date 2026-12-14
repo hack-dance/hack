@@ -1,0 +1,14 @@
+sequenceDiagram
+  participant Old as Running launch
+  participant Manager as Candidate manager
+  participant Disk as Retained bundles
+  participant New as New launch
+  Note over Old: Version A with lifetime lease held
+  Manager->>Manager: Acquire publication mutex
+  Manager->>Disk: Download and verify version B
+  Note over Manager,New: New launches may still start A
+  Manager->>Disk: Publish B and selection under snapshot lock
+  Manager->>Manager: Release locks
+  New->>Disk: Pin selected B under snapshot lock
+  New->>New: Spawn B and release snapshot lock
+  Note over Old,New: Each keeps its bundle and lifetime lease until exit

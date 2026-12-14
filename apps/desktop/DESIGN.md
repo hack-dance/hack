@@ -55,20 +55,27 @@ detail pane, status bar. Light and dark follow the system
 | Compose | Full detail | `/v1/projects` or `hack projects --json` (`runtime.services[].containers[]`) |
 | Native (beta) | State and services from native `ps`; Start for stopped native projects | `HACK_RUNTIME_BACKEND=native hack ps --json --path <root>` (`data.status`) |
 
-Project views read legacy inputs; a canonical native project comes back with
-`input_diagnostic`. The app recognises that code and asks `hack ps` instead
-rather than showing "Needs attention". Every command for a native project runs with
-`HACK_RUNTIME_BACKEND=native`, which is how the CLI selects that backend today.
-Native `up --json` already starts a detached owner and returns a JSON
-result, but native `restart` (and authored `down`/`restart`) stay in the
-foreground and refuse `--json`. The header offers Start through the detached
-JSON path when the native project is stopped or the runtime is off, and lists terminal commands for Stop and
-Restart. Native finite logs are a one-service snapshot,
-so the combined tail is replaced by a note until the Logs tab reads them per service. Docker's `runtime_ok` never changes a native row. Native `data.status` maps as:
-`not_started` → Stopped, `pending` → Starting, `observed` → Running or Degraded
-from `items[].state` and `items[].health` (`readiness` is not in ordinary `ps` output; until R2 an exited service with exit 0 is "exited (0), role unknown" and any other exit is down), `runtime_degraded` → Degraded, `runtime_not_running` and
-`runtime_busy` and `owner_unconfirmed` → Unknown (with the status as reason),
-`provider_pin_changed` → Needs attention.
+Desktop uses native `hack ps --json` for projects identified by the native
+input diagnostic. It sets `HACK_RUNTIME_BACKEND=native` when invoking the CLI.
+Docker's `runtime_ok` does not change a native row. The header offers Start
+through detached `up --json` when the project is stopped or the runtime is off.
+Stop and Restart use the terminal. The native Logs view gives a command for one
+service. Authored projects require a service name. Projects using Compose files
+can also show all services in one command.
+
+Desktop reads the following states from native `data.status`.
+
+- `not_started` means Stopped and `pending` means Starting.
+- With `observed`, a live `readiness: "warming"` means Warming unless the
+  observation also shows a failure or a service that is down. A running
+  service waiting for a required health check shows **warming**. When
+  readiness is absent, use each service's state, health and exit code.
+- `runtime_degraded` or a running project with an unhealthy or failed
+  service shows Degraded. When no service is running, a failed start
+  shows Failed to start. An exited service with code 0 counts as completed,
+  even when its role is unknown.
+- `runtime_not_running`, `runtime_busy` and `owner_unconfirmed` show Unknown
+  with the reason. `provider_pin_changed` shows Needs attention.
 
 ### Project detail: header per state
 
@@ -93,6 +100,7 @@ worktrees that were removed are listed under a collapsed Archived group.
 | Unknown | runtime unreadable, read failed, or an action timed out or was interrupted | grey "Status unknown" + reason | Start (disabled while engine down) |
 | Stopped | no running container and no failed one | grey "Stopped" | Start |
 | Starting | this app's `up` in flight, or native `pending` | blue "Starting…" | none (no cancel in v0) |
+| Warming | native `ps` observes startup still in progress without a failed service | "Warming…" in the header, "warming…" in the sidebar, "warming" on services waiting for health | none |
 | Running | every defined service has a running container | green "Running · 2 hours" (from Docker status text) | Open, Restart, Stop |
 | Running, some exited (0) | the rest run; some exited 0 and their completion role is unknown | green "Running · migrate exited (0)" with tooltip "completion role unknown" | Open, Restart, Stop |
 | Degraded | some running; a service with a container that is down, exited ≠ 0, or `(unhealthy)`. A defined service with no container is not counted: it may be in an inactive Compose profile (expected services need R2) | amber "Degraded · worker down" | Open, Restart, Stop |

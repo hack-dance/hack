@@ -13,6 +13,9 @@ on:
       - 'src/lib/proxy-*.ts'
       - 'src/ui/**'
       - 'scripts/linux-first-run-check.ts'
+      - 'scripts/linux-v4-upgrade-qualification.ts'
+      - 'tests/linux-v4-upgrade-qualification.test.ts'
+      - 'docs/qualification/v4-upgrade.md'
       - 'scripts/build-release.ts'
       - 'scripts/build-*-candidate.sh'
       - 'scripts/build-config-compiler.ts'
@@ -20,10 +23,17 @@ on:
       - 'scripts/install*'
       - 'scripts/installer/**'
       - 'scripts/build-prerelease-manager.ts'
-      - 'src/lib/release-install.ts'
+      - 'src/commands/update.ts'
+      - 'src/commands/upgrade.ts'
+      - 'src/lib/self-update.ts'
+      - 'src/lib/release-*.ts'
+      - 'src/lib/install-companions.ts'
+      - 'src/lib/upgrade-*.ts'
       - 'scripts/prerelease-*.ts'
       - 'scripts/hack-v5.sh'
       - 'install*.sh'
+      - 'tests/v4-updater-compat.test.ts'
+      - 'tests/upgrade-installer.test.ts'
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -35,6 +45,11 @@ on:
         type: boolean
         required: true
         default: true
+      v4_upgrade:
+        description: Also run Linux v4.3.0/v4.3.1 -> v5 upgrade qualification
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -51,11 +66,12 @@ jobs:
         github.event.workflow_run.event == 'workflow_dispatch' &&
         github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - uses: oven-sh/setup-bun@v1
         with:
@@ -104,5 +120,63 @@ jobs:
         with:
           name: linux-first-run-report
           path: ${{ runner.temp }}/first-run/report.md
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Decide Linux v4 upgrade qualification scope
+        id: v4_upgrade_gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_V4_UPGRADE: ${{ inputs.v4_upgrade }}
+        run: |
+          set -euo pipefail
+          run_v4=false
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$DISPATCH_V4_UPGRADE" == "true" ]]; then
+              run_v4=true
+            fi
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            parents=$(git rev-list --parents -n 1 HEAD) || parents=""
+            read -r _tip base head extra <<< "$parents"
+            if [[ -n "${base:-}" && -n "${head:-}" && -z "${extra:-}" ]]; then
+              while IFS= read -r -d '' path; do
+                case "$path" in
+                  scripts/linux-v4-upgrade-qualification.ts | \
+                  tests/linux-v4-upgrade-qualification.test.ts | \
+                  docs/qualification/v4-upgrade.md | \
+                  .github/workflows/linux-first-run.yml | \
+                  src/commands/update.ts | \
+                  src/commands/upgrade.ts | \
+                  src/lib/self-update.ts | \
+                  src/lib/release-*.ts | \
+                  src/lib/install-companions.ts | \
+                  src/lib/upgrade-*.ts | \
+                  scripts/build-release.ts | \
+                  scripts/build-config-compiler.ts | \
+                  scripts/build-lifecycle-supervisor.ts | \
+                  scripts/install* | \
+                  install*.sh | \
+                  tests/v4-updater-compat.test.ts | \
+                  tests/upgrade-installer.test.ts)
+                    run_v4=true
+                    break
+                    ;;
+                esac
+              done < <(git diff --name-only --no-renames -z "$base" HEAD)
+            fi
+          fi
+          printf 'run=%s\n' "$run_v4" >> "$GITHUB_OUTPUT"
+      - name: Run Linux v4 -> v5 upgrade qualification (opt-in)
+        if: ${{ steps.v4_upgrade_gate.outputs.run == 'true' }}
+        timeout-minutes: 20
+        run: |
+          bun scripts/linux-v4-upgrade-qualification.ts \
+            --scratch "$RUNNER_TEMP/v4-upgrade"
+      - name: Retain Linux v4 upgrade qualification report
+        if: ${{ always() && steps.v4_upgrade_gate.outputs.run == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-v4-upgrade-qualification-report
+          path: ${{ runner.temp }}/v4-upgrade/report.md
           if-no-files-found: ignore
           retention-days: 7

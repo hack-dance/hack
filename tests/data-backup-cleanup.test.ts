@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -234,8 +234,59 @@ describe("a newly created records directory is made durable", () => {
       });
       const record = await readDataCleanupRecord({ hackHome, nonce: NONCE });
       expect(record.nonce).toBe(NONCE);
+      // Fail after the exclusive open and before replacement. The previous
+      // durable record must survive and the partial file must disappear.
+      const broken = {
+        ...record,
+        toJSON() {
+          throw new Error("record encoding failed");
+        },
+      };
+      await expect(
+        writeDataCleanupRecord({ hackHome, record: broken })
+      ).rejects.toThrow("record encoding failed");
+      expect(await readdir(join(hackHome, "data-cleanup"))).toEqual([
+        `${NONCE}.json`,
+      ]);
+      expect(await readDataCleanupRecord({ hackHome, nonce: NONCE })).toEqual(
+        record
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a failed record rename removes only this writer's temporary file", async () => {
+    const hackHome = await mkdtemp(join(tmpdir(), "hack-data-record-"));
+    try {
+      const directory = join(hackHome, "data-cleanup");
+      await mkdir(join(directory, `${NONCE}.json`), { recursive: true });
+      const sibling = `${NONCE}.json.earlier.tmp`;
+      await writeFile(join(directory, sibling), "retained");
+      await expect(
+        writeDataCleanupRecord({
+          hackHome,
+          record: {
+            version: 1,
+            nonce: NONCE,
+            command: "export",
+            project: "shop",
+            branch: null,
+            envName: null,
+            envDefault: true,
+            engine: { kind: "caller" },
+            endpointSha256: "0".repeat(64),
+            daemonId: "ABCD:0001",
+            createdAt: new Date(0).toISOString(),
+          },
+        })
+      ).rejects.toMatchObject({ syscall: "rename" });
+      expect((await readdir(directory)).sort()).toEqual([
+        `${NONCE}.json`,
+        sibling,
+      ]);
+    } finally {
+      await rm(hackHome, { recursive: true, force: true });
     }
   });
 });

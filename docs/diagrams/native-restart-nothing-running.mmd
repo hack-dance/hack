@@ -1,0 +1,9 @@
+flowchart TD
+  A["hack restart in a native-format project"] --> B["Ask the run's owner to stop"]
+  B -- "stopped and confirmed" --> C["Note: project stopped, data retained"]
+  B -- "no owner, no request sent" --> D{"Anything retained?"}
+  B -- "any other refusal" --> R["E_LIFECYCLE_FAILED: nothing restarted"]:::fail
+  D -- "nothing" --> E["Note: nothing is running, starting it"]
+  D -- "yes, or check failed" --> R
+  C --> S["Start, as hack up does"]:::ok
+  E --> S

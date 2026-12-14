@@ -4,13 +4,13 @@
 //! (macOS) or `/dev/kvm` (Linux). Admission, leases, durable intent, identity checks,
 //! and crash recovery remain owned by `lifecycle`.
 
-use super::{FreshCreate, MachineSpec, StartPermit, VmBackend, root as pool_root};
+use super::{BootAgent, FreshCreate, MachineSpec, StartPermit, VmBackend, root as pool_root};
 use crate::provider::vm_backend::{HackVmmBackend, VmBackendKind};
 use crate::provider::{NetworkIntent, identity, process, state, state::Owner};
 use crate::{Candidate, CandidateError};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -64,12 +64,28 @@ pub(in crate::provider) fn provider_binary_for_owner(
     candidate: &Candidate,
     owner: &Owner,
 ) -> PathBuf {
-    if let Some(legacy_bin) =
-        crate::provider::artifact::legacy_smolvm_owner_binary(candidate, owner)
+    let active = provider_binary_for_offline_recovery(candidate, owner);
+    // An upgrade changes the launch target, not the running process. An
+    // unproven alternate path must still mismatch the active expectation.
+    if let Some(process) = &owner.process
+        && process.executable != active
+        && owner.checkout == candidate.checkout
+        && let Some(retained) =
+            crate::provider::artifact::retained_vmm::resolve(candidate, &process.executable)
     {
-        return legacy_bin;
+        return retained;
     }
-    active_provider_binary_path(candidate)
+    active
+}
+
+/// Offline repairs rely on absence scans covering the active and legacy
+/// executables only. A retained bundle must not widen their authority.
+pub(in crate::provider) fn provider_binary_for_offline_recovery(
+    candidate: &Candidate,
+    owner: &Owner,
+) -> PathBuf {
+    crate::provider::artifact::legacy_smolvm_owner_binary(candidate, owner)
+        .unwrap_or_else(|| active_provider_binary_path(candidate))
 }
 
 /// Deterministic provider binary path for read-only identity inspection when no `Owner`
@@ -91,10 +107,7 @@ pub(in crate::provider::lifecycle) fn any_provider_executable_running(
         return Ok(true);
     }
     let legacy = crate::provider::artifact::legacy_smolvm_root(candidate).join("smolvm-bin");
-    if legacy.try_exists().map_err(state::io)? {
-        return identity::executable_running(&legacy);
-    }
-    Ok(false)
+    identity::executable_running(&legacy)
 }
 
 /// Resolve the static `hack-vm-agent` binary staged alongside `hack-vmm` or in the provider tree.
@@ -665,20 +678,27 @@ impl HackVmmCli<'_> {
     }
 
     fn create_machine_record(&self, spec: &MachineSpec) -> Result<(), CandidateError> {
+        self.invoke(&self.create_arguments(spec)?).map(drop)
+    }
+
+    pub(in crate::provider::lifecycle) fn create_arguments(
+        &self,
+        spec: &MachineSpec,
+    ) -> Result<Vec<String>, CandidateError> {
         let socket_data_dir = self.owner.data_dir();
         let disk_data_dir = self.owner.real_data_dir(self.candidate)?;
-        let agent_bin = resolve_agent_binary(self.candidate, self.backend.binary());
-        let args = build_create_arguments(
+        let agent_bin =
+            super::super::boot_agent::for_create(self.candidate, self.backend.binary())?;
+        build_create_arguments(
             &vmm_root(self.candidate),
             &pool_root(self.candidate).join("rootfs"),
             &socket_data_dir,
             &disk_data_dir,
             &self.owner.machine,
             &self.owner.token,
-            agent_bin.as_deref(),
+            Some(&agent_bin),
             spec,
-        )?;
-        self.invoke(&args).map(drop)
+        )
     }
 }
 
@@ -687,11 +707,15 @@ impl VmBackend for HackVmmCli<'_> {
         self.create_machine_record(spec)
     }
 
-    fn start(&self, _permit: StartPermit) -> Result<(), CandidateError> {
+    fn start(&self, _permit: StartPermit, agent: BootAgent) -> Result<(), CandidateError> {
         prepare_machine_disks(self.candidate, self.owner)?;
         let mut args = vec![
             "machine".to_owned(),
             "start".to_owned(),
+            "--boot-agent".to_owned(),
+            agent.path,
+            agent.sha256,
+            agent.machine_sha256,
             "--root".to_owned(),
             vmm_root(self.candidate).display().to_string(),
             "--name".to_owned(),
@@ -726,10 +750,10 @@ impl VmBackend for HackVmmCli<'_> {
     }
 
     fn delete_forced(&self) -> Result<(), CandidateError> {
-        let machine_json = vmm_root(self.candidate)
+        let machine_dir = vmm_root(self.candidate)
             .join("machines")
-            .join(&self.owner.machine)
-            .join("machine.json");
+            .join(&self.owner.machine);
+        let machine_json = machine_dir.join("machine.json");
         let has_vmm_record = match fs::symlink_metadata(&machine_json) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => true,
             Ok(_) => {
@@ -753,6 +777,8 @@ impl VmBackend for HackVmmCli<'_> {
                 "--json".to_owned(),
             ];
             self.invoke(&args).map(drop)?;
+        } else {
+            remove_incomplete_machine_directory(self.candidate, self.owner)?;
         }
         // Clean up any pre-Phase-3 (`next.36`) legacy SmolVM database record left by an
         // interrupted first `up` before `owner.created` was persisted (HACK-3388).
@@ -783,6 +809,58 @@ impl VmBackend for HackVmmCli<'_> {
     }
 }
 
+/// Remove only an empty, user-owned incomplete machine directory. Caller holds the pool
+/// lease and has proven no provider process is acting on it; unverified content is retained.
+pub(in crate::provider::lifecycle) fn remove_incomplete_machine_directory(
+    candidate: &Candidate,
+    owner: &Owner,
+) -> Result<(), CandidateError> {
+    let machine_dir = vmm_root(candidate).join("machines").join(&owner.machine);
+    crate::reject_aliased_state(machine_dir.parent().expect("machine parent"))?;
+    // Never recursively remove unverified content, including partial create files or disks.
+    match fs::symlink_metadata(&machine_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(state::io(error)),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(CandidateError::new(
+                "provider_config_invalid",
+                "Machine directory must be a real non-symlink directory; inspect and remove the unexpected path under run/smolvm/hack-vmm/machines/ before retrying.",
+            ));
+        }
+        Ok(meta) => {
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if meta.uid() != unsafe { libc::geteuid() } {
+                return Err(CandidateError::new(
+                    "provider_config_invalid",
+                    "Incomplete hack-vmm machine directory is not owned by the current user; inspect and remove it before retrying.",
+                ));
+            }
+            match fs::remove_dir(&machine_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                        || matches!(error.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) =>
+                {
+                    return Err(CandidateError::new(
+                        "recovery_required",
+                        "Incomplete hack-vmm machine directory exists without machine.json and still contains files or disks; inspect any leftover files under run/smolvm/hack-vmm/machines/, remove the incomplete directory once verified, and retry.",
+                    ));
+                }
+                Err(error) => return Err(state::io(error)),
+            }
+        }
+    }
+    // Make removal durable before the owner can commit initializing. Also sync an existing
+    // parent on replay when a process died after rmdir but before this sync.
+    match File::open(machine_dir.parent().expect("machine parent")) {
+        Ok(parent) => parent.sync_all().map_err(state::io)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(state::io(error)),
+    }
+    Ok(())
+}
+
 /// Dispatches lifecycle VM effects to `HackVmmCli`.
 pub(in crate::provider::lifecycle) enum SelectedLifecycleBackend<'a> {
     HackVmm(HackVmmCli<'a>),
@@ -806,9 +884,9 @@ impl VmBackend for SelectedLifecycleBackend<'_> {
         }
     }
 
-    fn start(&self, permit: StartPermit) -> Result<(), CandidateError> {
+    fn start(&self, permit: StartPermit, agent: BootAgent) -> Result<(), CandidateError> {
         match self {
-            Self::HackVmm(vmm) => vmm.start(permit),
+            Self::HackVmm(vmm) => vmm.start(permit, agent),
         }
     }
 
@@ -1438,5 +1516,109 @@ mod tests {
         assert_eq!(fs::metadata(&big_raw_path).unwrap().len(), big_target);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn delete_forced_handles_missing_machine_json_with_empty_nonempty_and_symlink_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let setup = |label: &str| {
+            let dir = crate::private_test_root(
+                &std::env::temp_dir().canonicalize().unwrap(),
+                &format!("hack-delete-forced-{label}"),
+            );
+            let candidate = Candidate::discover(&dir).unwrap();
+            let owner = Owner::create_with_project_share(
+                &candidate,
+                crate::provider::Profile::Development,
+                None,
+                NetworkIntent::Isolated,
+                None,
+                None,
+            )
+            .unwrap();
+            let stub_vmm = candidate.state_root.join("providers/hack-vmm/bin/hack-vmm");
+            fs::create_dir_all(stub_vmm.parent().unwrap()).unwrap();
+            fs::write(&stub_vmm, b"#!/bin/sh\nexit 99\n").unwrap();
+            fs::set_permissions(&stub_vmm, fs::Permissions::from_mode(0o700)).unwrap();
+            let db_path = smolvm_database_path(&candidate);
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE vms(name TEXT PRIMARY KEY, data BLOB NOT NULL)")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO vms VALUES (?1, ?2)",
+                rusqlite::params![&owner.machine, b"{}".to_vec()],
+            )
+            .unwrap();
+            drop(conn);
+            (dir, candidate, owner)
+        };
+
+        // 1. Empty leftover machine_dir without machine.json is removed cleanly and legacy DB cleared.
+        let (dir_empty, candidate_empty, owner_empty) = setup("empty");
+        let empty_machine_dir = vmm_root(&candidate_empty)
+            .join("machines")
+            .join(&owner_empty.machine);
+        fs::create_dir_all(&empty_machine_dir).unwrap();
+        HackVmmCli::resolve(&candidate_empty, &owner_empty)
+            .unwrap()
+            .delete_forced()
+            .unwrap();
+        assert!(!empty_machine_dir.exists());
+        assert!(
+            !crate::provider::config_audit::machine_recorded(&candidate_empty, &owner_empty)
+                .unwrap()
+        );
+        let _ = fs::remove_file(&owner_empty.short_home);
+        let _ = fs::remove_dir_all(&dir_empty);
+
+        // 2. Non-empty machine_dir without machine.json (e.g. leftover disk) refuses with
+        //    `recovery_required` and an actionable way out without deleting disks or legacy DB.
+        let (dir_disks, candidate_disks, owner_disks) = setup("disks");
+        let disks_machine_dir = vmm_root(&candidate_disks)
+            .join("machines")
+            .join(&owner_disks.machine);
+        fs::create_dir_all(&disks_machine_dir).unwrap();
+        let disk_path = disks_machine_dir.join("storage.raw");
+        fs::write(&disk_path, b"disk-bytes").unwrap();
+        let err = HackVmmCli::resolve(&candidate_disks, &owner_disks)
+            .unwrap()
+            .delete_forced()
+            .unwrap_err();
+        assert_eq!(err.code, "recovery_required");
+        assert!(err.message.contains("machine.json"), "{}", err.message);
+        assert!(
+            err.message.contains("run/smolvm/hack-vmm/machines/"),
+            "{}",
+            err.message
+        );
+        assert_eq!(fs::read(&disk_path).unwrap(), b"disk-bytes");
+        assert!(
+            crate::provider::config_audit::machine_recorded(&candidate_disks, &owner_disks)
+                .unwrap()
+        );
+        let _ = fs::remove_file(&owner_disks.short_home);
+        let _ = fs::remove_dir_all(&dir_disks);
+
+        // 3. Symlink machine_dir without machine.json refuses with `provider_config_invalid`
+        //    without touching the target directory.
+        let (dir_sym, candidate_sym, owner_sym) = setup("symlink");
+        let target_dir = dir_sym.join("external-target");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("keep.txt"), b"keep").unwrap();
+        let sym_machine_dir = vmm_root(&candidate_sym)
+            .join("machines")
+            .join(&owner_sym.machine);
+        fs::create_dir_all(sym_machine_dir.parent().unwrap()).unwrap();
+        symlink(&target_dir, &sym_machine_dir).unwrap();
+        let err = HackVmmCli::resolve(&candidate_sym, &owner_sym)
+            .unwrap()
+            .delete_forced()
+            .unwrap_err();
+        assert_eq!(err.code, "provider_config_invalid");
+        assert_eq!(fs::read(target_dir.join("keep.txt")).unwrap(), b"keep");
+        let _ = fs::remove_file(&owner_sym.short_home);
+        let _ = fs::remove_dir_all(&dir_sym);
     }
 }

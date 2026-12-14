@@ -441,6 +441,63 @@ fixtureTest(
 );
 
 fixtureTest(
+  "a Linux channel recovers a published Compose bundle without replacing it or inventing homes",
+  async () => {
+    const root = scratch();
+    const platform = "linux-x86_64";
+    const bundle = await composeBundle(root, platform);
+    const input = tar(join(root, "bundle.tar.gz"), bundle, [
+      ...COMPOSE_PAYLOAD,
+      "SHA256SUMS",
+    ]);
+    const source = join(root, "source-manager");
+    writeFileSync(source, "linux manager");
+    const open = (interrupt = false) =>
+      new Channel(
+        join(root, "channel"),
+        source,
+        {
+          checkpoint: (point) => {
+            if (interrupt && point === "version-published") {
+              throw new Error("interrupted before selection");
+            }
+          },
+        },
+        platform,
+        { command: "install", version: VERSION }
+      );
+    const writer = open(true);
+    writer.initialize();
+    const release = writer.lock();
+    try {
+      await expect(
+        writer.install(VERSION, input.archive, input.checksum)
+      ).rejects.toThrow("interrupted before selection");
+    } finally {
+      release();
+    }
+    const version = join(writer.root, "versions", VERSION);
+    const inode = statSync(version).ino;
+    const retry = open();
+    const releaseRetry = retry.lock();
+    try {
+      expect(retry.state.selected).toBeNull();
+      await retry.install(VERSION, input.archive, input.checksum);
+      retry.validate();
+      expect(retry.state.selected).toBe(VERSION);
+      expect(retry.state.previous).toBeNull();
+      expect(statSync(version).ino).toBe(inode);
+      expect(readdirSync(version).sort()).toEqual([".receipt.json", "bundle"]);
+      const receipt = join(version, ".receipt.json");
+      expect(retry.state.installed[VERSION]).toBe(digest(receipt));
+      expect(JSON.parse(readFileSync(receipt, "utf8")).homes).toEqual({});
+    } finally {
+      releaseRetry();
+    }
+  }
+);
+
+fixtureTest(
   "a Linux channel keeps no private homes, runs Compose and refuses native",
   async () => {
     const root = scratch();
@@ -1505,6 +1562,20 @@ test("Linux pins are separate, so the macOS pins stay the reviewed pairs", () =>
           "314aa3ba57505f37f0d836246000b2ba8706ef85e1486ced1ed211483b83e67c",
         archive:
           "500e72202401460627f0cc4c59837ffeb56c729175243e7c5c63a2649f96c208",
+      },
+    },
+    "5.0.0-next.38": {
+      "linux-x86_64": {
+        manager:
+          "c7ee706ece6768f50279ce5737fb75309ad1906a0364fd3071bee6ed0a63827e",
+        archive:
+          "5df3743f413bd0ef6df33ae5adb4fac7915c06b4bbe8c298294bb646580b248c",
+      },
+      "linux-arm64": {
+        manager:
+          "fa4add6117cde2369f7d9ec2801c310bc7ceecdca1524c6293578dd00900e4b7",
+        archive:
+          "95b80ff01e1d7c050a22f22b523b5050d856f4a82040d2821d6d19c7d3375061",
       },
     },
   });

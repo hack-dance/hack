@@ -1038,18 +1038,27 @@ describe("authored native command wiring", () => {
           fingerprint: fingerprint({ web: { [KEY]: SECRET_BEFORE } }),
         })
       );
+      const events: string[] = [];
       await expect(
         tryNativeAuthoredCommand({
           selected: selected.selected,
           env: selected.env,
           options: { cwd: selected.root, operation: "restart" },
-          stop: async () => undefined,
+          setup: async () => {
+            events.push("setup");
+            return 0;
+          },
+          stop: async () => {
+            events.push("stop");
+          },
           serve: async (request) => {
+            events.push("start");
             request.onEnvironmentSelected?.(fingerprint({ web: {} }));
             throw new Error("synthetic start failure");
           },
         })
       ).rejects.toThrow();
+      expect(events).toEqual(["setup", "stop", "start"]);
       expect(await loadNativeEnvFingerprint(scope)).toBeNull();
     }
   );

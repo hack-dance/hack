@@ -693,6 +693,7 @@ fn maximum_private_text_roundtrips_with_bounded_escaped_frame() {
             generation: "c".repeat(32),
             environment: PrivateText::from_bytes(private.as_bytes()).unwrap(),
         }),
+        timings: None,
     };
     let (mut writer, mut reader) = UnixStream::pair().unwrap();
     let child = std::thread::spawn(move || {

@@ -591,6 +591,12 @@ pub struct NativePs {
     pub status: String,
     #[serde(deserialize_with = "null_default")]
     pub items: Vec<NativePsItem>,
+    /// Project readiness, distinct from each item's goal. Older CLIs omit it.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<String>,
+    /// Startup phase distinguishes a pending reservation from a missing service.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     /// The run failed after `hack up` returned at started and was stopped
     /// with its data retained. `None` when absent, `null` or malformed.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
@@ -605,6 +611,13 @@ pub struct NativePs {
 }
 
 impl NativePs {
+    /// Only a live observation can establish that a start is still warming.
+    pub(crate) fn warming(&self) -> bool {
+        self.status == "observed"
+            && self.readiness.as_deref() == Some("warming")
+            && self.failure.is_none()
+    }
+
     /// The services the failure record names: `failed`, `failure.service`
     /// and `failure.services`, sorted, deduplicated, without empty names.
     /// Empty when there is no failure record.

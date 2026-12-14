@@ -10,12 +10,14 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { withNativeAuthoredProjectAdmission } from "../src/backends/native-authored-project-run.ts";
 import { nativeBetaNotice } from "../src/backends/native-beta.ts";
 import {
   NATIVE_EXEC_SELECTION_REFUSAL,
   NATIVE_RUN_EMPTY_SELECTION_REFUSAL,
 } from "../src/backends/native-project-one-off.ts";
 import { isRecord } from "../src/lib/guards.ts";
+import { NATIVE_AUTHORED_RESTART_NOTHING_RUNNING } from "../src/lib/native-authored-command.ts";
 import { nativeSetupScriptReply } from "./helpers/native-setup-inspection.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
@@ -41,13 +43,15 @@ afterEach(async () => {
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))
   );
 });
-async function fixture() {
+async function fixture(setup: "ready" | "not_set_up" = "ready") {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), "native-authored-dispatch-"))
   );
   roots.push(root);
   await mkdir(join(root, ".hack"), { mode: 0o700 });
-  await mkdir(join(root, "candidate"), { mode: 0o700 });
+  if (setup === "ready") {
+    await mkdir(join(root, "candidate"), { mode: 0o700 });
+  }
   await Bun.write(
     join(root, ".hack/hack.project.json"),
     "{malformed authored input"
@@ -56,7 +60,7 @@ async function fixture() {
   await Bun.write(
     native,
     `#!${process.execPath}
-${nativeSetupScriptReply()}
+${nativeSetupScriptReply(setup)}
 await Bun.write(${JSON.stringify(join(root, "runtime-called"))}, "unexpected-runtime-call");
 process.exit(2);
 `
@@ -72,7 +76,7 @@ else console.log(JSON.stringify({transport_version:1,ok:false,diagnostics:[{code
 `
   );
   await chmod(compiler, 0o700);
-  return { root, native, compiler };
+  return { root, native, compiler, setup };
 }
 test("timed setup inspection leaves the runtime effect marker absent", async () => {
   const selected = await fixture();
@@ -191,7 +195,11 @@ async function invokeSourceCli(opts: Invocation, controller: AbortController) {
     expect(stdout.length + stderr.length).toBeLessThan(64 * 1024);
     expect(stdout + stderr).not.toContain(PRIVATE);
     expect(await Bun.file(join(root, "runtime-called")).exists()).toBe(false);
-    expect(await readdir(join(root, "candidate"))).toEqual([]);
+    if (opts.selected.setup === "ready") {
+      expect(await readdir(join(root, "candidate"))).toEqual([]);
+    } else {
+      expect(await readdir(root)).not.toContain("candidate");
+    }
     signal.throwIfAborted();
     return { stdout, stderr, code };
   } finally {
@@ -538,27 +546,116 @@ test("ordinary source CLI down in a project that was never started says nothing 
   ]);
 });
 
-macTest(
-  "source CLI restart with no live hook owner refuses the stop half without compiler or runtime work",
-  async () => {
+test.each([
+  false,
+  true,
+])("restart with no native home requires consent before a start or detached launch (json=%s)", async (json) => {
+  const selected = await fixture("not_set_up");
+  const result = await invoke({
+    selected,
+    args: json ? ["restart", "--json"] : ["restart"],
+    backend: "native",
+    platform: "darwin",
+  });
+  expect(result.code).toBe(1);
+  if (json) {
+    expect(JSON.parse(result.stdout).error).toMatchObject({
+      code: "E_NATIVE_SETUP_REQUIRED",
+      detail: { runtime_setup: "not_set_up" },
+    });
+  } else {
+    expect(result.stdout + result.stderr).toContain("hack native setup");
+  }
+  for (const marker of ["compiler-called", "runtime-called"]) {
+    expect(await Bun.file(join(selected.root, marker)).exists()).toBe(false);
+  }
+});
+
+// The malformed project trips a marker in the start's real compiler path.
+// A refusal from the stop half or launcher cannot satisfy that assertion.
+macTest.each(["new", "retired"] as const)(
+  "restart --json reaches startup from a %s run store and prints one result",
+  async (state) => {
     const selected = await fixture();
-    const value = await invoke({
+    if (state === "retired") {
+      // Leave the same empty store as a clean stop, through normal admission.
+      await withNativeAuthoredProjectAdmission(
+        {
+          projectRoot: selected.root,
+          projectDir: join(selected.root, ".hack"),
+          nativeHome: join(selected.root, "candidate"),
+          branch: null,
+        },
+        () => Promise.resolve()
+      );
+    }
+    const reply = await invoke({
       selected,
-      args: ["restart"],
+      args: ["restart", "--json"],
       backend: "native",
     });
-    expect(value.code).toBe(1);
-    expect(value.stdout + value.stderr).toContain("E_LIFECYCLE_FAILED");
-    expect(value.stdout + value.stderr).toContain("nothing was restarted");
-    expect(value.stdout + value.stderr).not.toContain("E_STARTUP_INCOMPLETE");
-    expect(
-      await Bun.file(join(selected.root, "compiler-called")).exists()
-    ).toBe(false);
-    expect(await readdir(join(selected.root, ".hack"))).toEqual([
-      "hack.project.json",
-    ]);
+    expect(reply.code).toBe(1);
+    // The detached owner knows why the start failed. A closed channel alone
+    // also gives E_STARTUP_INCOMPLETE, but would lose the compiler refusal.
+    expect(JSON.parse(reply.stdout)).toMatchObject({
+      ok: false,
+      error: {
+        code: "E_STARTUP_INCOMPLETE",
+        message: expect.stringContaining("Native authored startup failed"),
+        detail: { outcome: "not-started", stage: "inputs" },
+      },
+    });
+    expect(reply.stdout + reply.stderr).not.toContain("was not confirmed");
+    expect(reply.stdout + reply.stderr).not.toContain(PRIVATE);
+    expect(await Bun.file(join(selected.root, "compiler-called")).text()).toBe(
+      "pure-compiler-call"
+    );
+    expect(await Bun.file(join(selected.root, "runtime-called")).exists()).toBe(
+      false
+    );
   }
 );
+
+// HACK-3004: this project was never started, so `restart` has nothing to stop
+// and starts it. With this fixture's malformed project file the start fails,
+// and it fails as `hack up` does: same exit code and same error line, never
+// the stop refusal. Off macOS both commands get the platform refusal and no
+// note. The darwin child shows macOS's dispatch branches on any host.
+test.each(
+  PLATFORMS
+)("source CLI restart of a never-started project starts it on %s and reports what hack up reports", async (platform) => {
+  const up = await invoke({
+    selected: await fixture(),
+    args: ["up"],
+    backend: "native",
+    logger: "console",
+    platform,
+  });
+  const restart = await invoke({
+    selected: await fixture(),
+    args: ["restart"],
+    backend: "native",
+    logger: "console",
+    platform,
+  });
+  const upOutput = up.stdout + up.stderr;
+  const restartOutput = restart.stdout + restart.stderr;
+  const upError = FOREGROUND_ERROR.exec(upOutput)?.[1];
+  expect(upError).toBeDefined();
+  expect(restart.code).toBe(up.code);
+  expect(restart.code).toBe(1);
+  // A platform refusal may name its command.
+  expect(FOREGROUND_ERROR.exec(restartOutput)?.[1]).toBe(
+    upError?.replace("hack up:", "hack restart:")
+  );
+  expect(restartOutput).not.toContain("E_LIFECYCLE_FAILED");
+  expect(restartOutput).not.toContain("nothing was restarted");
+  const darwin = platform === "darwin" || process.platform === "darwin";
+  expect(restartOutput.includes(NATIVE_AUTHORED_RESTART_NOTHING_RUNNING)).toBe(
+    darwin
+  );
+  expect(upOutput).not.toContain(NATIVE_AUTHORED_RESTART_NOTHING_RUNNING);
+});
 
 macTest.each([
   // HACK-1312: with nothing retained, omitted-profile recovery is a no-op.

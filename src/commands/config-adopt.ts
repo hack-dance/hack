@@ -16,6 +16,7 @@ import {
 } from "../lib/native-compose-adoption-generation.ts";
 import { inspectLegacyComposeAdoptionSelectionDetail } from "../lib/native-compose-adoption-marker.ts";
 import {
+  LEGACY_ADOPTION_DIRECTORY_MODE_CODE,
   LEGACY_ADOPTION_LITERAL_ENV_OVERRIDE_CODE,
   legacyAdoptionEnvOverrideHoldsValues,
   previewLegacyComposeAdoption,
@@ -24,6 +25,10 @@ import { legacyComposePublicationRefusal } from "../lib/native-compose-adoption-
 import { legacyComposeRetainedOrdered } from "../lib/native-compose-adoption-readiness.ts";
 import { runLegacyComposeRetainedRoutingOperation } from "../lib/native-compose-adoption-routing-execution.ts";
 import { requireNativeComposeBackend } from "../lib/native-compose-selection.ts";
+import {
+  UNROUTED_STORAGE_ADVICE,
+  UNROUTED_STORAGE_CODE,
+} from "../lib/native-config-import-plan.ts";
 import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { run } from "../lib/shell.ts";
 
@@ -236,6 +241,18 @@ async function dryRun(
       )
     ) {
       process.stdout.write(`${LITERAL_ENV_OVERRIDE_REFUSAL}\n`);
+    }
+    if (
+      report.fields.some(
+        (field) => field.code === LEGACY_ADOPTION_DIRECTORY_MODE_CODE
+      )
+    ) {
+      process.stdout.write(
+        "Check write permissions on the project, .hack, Git and mounted folders. Only you may write to them. Private adoption folders require mode 700.\n"
+      );
+    }
+    if (report.fields.some((field) => field.code === UNROUTED_STORAGE_CODE)) {
+      process.stdout.write(`${UNROUTED_STORAGE_ADVICE}\n`);
     }
   }
   return report.complete ? 0 : 1;

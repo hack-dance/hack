@@ -1,9 +1,7 @@
 # The hack-next prerelease channel
 
-Stable v5 `hack` uses the Compose backend by default. The native backend is an
-opt-in preview on Apple Silicon macOS. The standard stable Apple Silicon install
-includes it, chosen with the `runtime.engine` setting; see
-[turn on the native engine](../versions/v5/install.md#turn-on-the-native-engine-preview).
+Stable v4.3.1 uses Compose only. The Apple Silicon v5 preview includes
+[Hack VMM](../versions/v5/install.md#turn-on-the-native-engine-preview).
 The separate `hack-next` channel is for testing one prerelease build beside
 stable. On Apple Silicon the .38 launcher selects native unless you set
 `HACK_RUNTIME_BACKEND=compose`. When both the manager and the bundle support

@@ -136,7 +136,27 @@ pub fn stage_minimal_rootfs(
     out_dir: &Path,
     owner_token: Option<&str>,
 ) -> Result<StageRootfsReport, VmmError> {
-    let meta = fs::metadata(agent_path).map_err(|source| VmmError::Io {
+    stage_verified_rootfs(agent_path, out_dir, owner_token, None)
+}
+
+/// Verify and stage the very same bytes. Never reopen a verified path or
+/// publish a partial init when the agent changed after runtime admission.
+pub(crate) fn stage_verified_rootfs(
+    agent_path: &Path,
+    out_dir: &Path,
+    owner_token: Option<&str>,
+    pin: Option<&str>,
+) -> Result<StageRootfsReport, VmmError> {
+    let mut open = OpenOptions::new();
+    open.read(true).custom_flags(libc::O_NONBLOCK);
+    if pin.is_some() {
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open.open(agent_path).map_err(|source| VmmError::Io {
+        context: "opening agent binary for rootfs staging",
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| VmmError::Io {
         context: "stat agent binary for rootfs staging",
         source,
     })?;
@@ -156,6 +176,32 @@ pub fn stage_minimal_rootfs(
         ));
     }
 
+    let mut src: Box<dyn Read> = if let Some(pin) = pin {
+        use std::os::unix::fs::MetadataExt;
+        if !agent_path.is_absolute()
+            || meta.nlink() != 1
+            || meta.mode() & 0o7777 != 0o755
+            || meta.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(VmmError::invalid_input("agent", "unsafe boot agent"));
+        }
+        let mut bytes = Vec::with_capacity(agent_len as usize);
+        file.take(agent_len + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|source| VmmError::Io {
+                context: "reading boot agent",
+                source,
+            })?;
+        if bytes.len() as u64 != agent_len || crate::initramfs::sha256_hex(&bytes) != pin {
+            return Err(VmmError::invalid_input(
+                "agent",
+                "boot agent digest mismatch",
+            ));
+        }
+        Box::new(io::Cursor::new(bytes))
+    } else {
+        Box::new(file)
+    };
     if let Some(token) = owner_token
         && (token.trim().is_empty() || token.len() > 256 || token.contains('\0'))
     {
@@ -187,10 +233,6 @@ pub fn stage_minimal_rootfs(
         created_dirs.push(format!("/{dir}"));
     }
 
-    let mut src = File::open(agent_path).map_err(|source| VmmError::Io {
-        context: "opening agent binary for rootfs staging",
-        source,
-    })?;
     let mut magic = [0u8; 4];
     let magic_read = src.read(&mut magic).map_err(|source| VmmError::Io {
         context: "reading agent binary header",
@@ -2754,14 +2796,17 @@ impl Drop for HostTcpVsockProxy {
 }
 
 fn splice_tcp_to_uds(tcp: TcpStream, vsock_socket: &Path) -> io::Result<()> {
+    // Darwin can inherit O_NONBLOCK from the listener. Both io::copy loops
+    // need blocking I/O or a quiet client can see EOF before its first write.
+    tcp.set_nonblocking(false)?;
     let io_timeout = Some(Duration::from_secs(5));
     let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(io_timeout);
-    let _ = tcp.set_write_timeout(io_timeout);
+    tcp.set_read_timeout(io_timeout)?;
+    tcp.set_write_timeout(io_timeout)?;
 
     let uds = UnixStream::connect(vsock_socket)?;
-    let _ = uds.set_read_timeout(io_timeout);
-    let _ = uds.set_write_timeout(io_timeout);
+    uds.set_read_timeout(io_timeout)?;
+    uds.set_write_timeout(io_timeout)?;
 
     let mut tcp_read = tcp.try_clone()?;
     let mut uds_write = uds.try_clone()?;
@@ -4893,6 +4938,51 @@ mod tests {
         let chosen = select_control_bridge(&cfg).unwrap();
         assert_eq!(chosen.port, 5000);
         assert_eq!(chosen.host_socket_path, PathBuf::from("/tmp/ctl.sock"));
+    }
+
+    #[test]
+    fn bench_proxy_accepts_a_request_after_the_backend_connects() {
+        let dir = temp_test_dir("hvm-bench-proxy");
+        let path = dir.join("vsock.sock");
+        let backend = UnixListener::bind(&path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        // Force the inherited listener mode even on systems that clear it.
+        accepted.set_nonblocking(true).unwrap();
+        let witness = accepted.try_clone().unwrap();
+        let splice = thread::spawn(move || splice_tcp_to_uds(accepted, &path));
+        let mut pending = libc::pollfd {
+            fd: backend.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the listener and poll entry are live until the call returns.
+        let ready = unsafe { libc::poll(&mut pending, 1, 5000) };
+        assert_eq!(ready, 1, "proxy did not connect to the guest");
+        let (mut guest, _) = backend.accept().unwrap();
+        let timeout = Some(Duration::from_secs(5));
+        client.set_read_timeout(timeout).unwrap();
+        guest.set_read_timeout(timeout).unwrap();
+
+        // The duplicate sees the same file status flags. Check these before
+        // sending bytes so a lucky scheduling order cannot hide WouldBlock.
+        // SAFETY: witness owns a valid descriptor for the duration of fcntl.
+        let flags = unsafe { libc::fcntl(witness.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        client.write_all(b"ping").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut request = String::new();
+        guest.read_to_string(&mut request).unwrap();
+        assert_eq!(request, "ping");
+        guest.write_all(b"pong").unwrap();
+        guest.shutdown(Shutdown::Write).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert_eq!(response, "pong");
+        splice.join().unwrap().unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -36,12 +36,12 @@ export function nativeSetupShellReply(): string {
 fi`;
 }
 
-export function nativeSetupScriptReply(): string {
+export function nativeSetupScriptReply(state = "ready"): string {
   return `{
   const setupArgs = process.argv.slice(2);
   if (setupArgs[0]?.startsWith("--internal-timings=")) setupArgs.shift();
   if (setupArgs.length === 6 && setupArgs[0] === "--candidate-root" && setupArgs.slice(2).join(" ") === "runtime setup inspect --json") {
-    console.log(${JSON.stringify(JSON.stringify(nativeSetupInspection()))});
+    console.log(${JSON.stringify(JSON.stringify(nativeSetupInspection(state)))});
     process.exit(0);
   }
 }`;

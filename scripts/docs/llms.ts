@@ -767,7 +767,7 @@ const sharedSlugDescriptions: Readonly<Record<string, string>> = {
   "native/preflight":
     "Run `--native-preflight` to inspect Compose compatibility blockers.",
   "native/setup":
-    "Prepare native runtime assets and prerequisites on Apple Silicon.",
+    "Prepare bundled `hack-vmm` and pinned native runtime prerequisites on Apple Silicon.",
   "native/log-follow":
     "Follow live native service logs and understand idle-stop behavior.",
   "native/limits":

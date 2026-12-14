@@ -44,6 +44,7 @@ pub enum Fixture {
     // Detail states (selected project).
     Stopped,
     Starting,
+    NativeWarming,
     Running,
     Remotes,
     Files,
@@ -148,6 +149,7 @@ impl Fixture {
         Self::ManyProjects,
         Self::Stopped,
         Self::Starting,
+        Self::NativeWarming,
         Self::Running,
         Self::Remotes,
         Self::Files,
@@ -237,6 +239,7 @@ impl Fixture {
             Self::ManyProjects => "many-projects",
             Self::Stopped => "stopped",
             Self::Starting => "starting",
+            Self::NativeWarming => "native-warming",
             Self::Running => "running",
             Self::Remotes => "remotes",
             Self::Files => "files",
@@ -600,6 +603,21 @@ pub fn project(f: Fixture) -> ProjectsPayload {
             let mut r = storefront(vec![], "unknown");
             r.runtime = None;
             r
+        }
+        Fixture::NativeWarming => {
+            let mut row = simple("storefront", "running", "native", false);
+            row.native = Some(
+                serde_json::from_str(
+                    r#"{"status":"observed","phase":"started-observed","readiness":"warming",
+                        "items":[
+                          {"service":"api","state":"running","readiness":"healthy","health":"starting"},
+                          {"service":"db","state":"running","readiness":"healthy","health":"healthy"},
+                          {"service":"web","state":"running","readiness":"started"}
+                        ]}"#,
+                )
+                .expect("native warming fixture"),
+            );
+            row
         }
         Fixture::Running | Fixture::Files => {
             let mut r = storefront(all_up(), "running");

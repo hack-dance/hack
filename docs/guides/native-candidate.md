@@ -6,7 +6,7 @@ The [overview](../native/README.md) and
 [known limits](../native/limits.md) explain its scope. The
 [reference map](../native/reference.md) lists this page's sections by topic.
 
-Stable v5 runs projects on the Compose backend through `hack`. The native backend
+Stable v4.3.1 runs projects through Compose. The native backend
 is an opt-in beta for Apple Silicon macOS only, delivered by the separate
 `hack-next` channel; see
 [Turn on the native engine (preview)](https://hack.foo/docs/v5/install#turn-on-the-native-engine-preview).
@@ -1756,6 +1756,13 @@ pending recovery or an open session is left running and the upgrade refuses with
 Until the upgrade, starts in that home refuse with `provider_pin_changed` and name the setup
 command.
 
+**The prepared engine tree omits `ctr`.** The pinned Docker engine archive ships containerd's
+`ctr` debugging client, which nothing in Hack runs. Preparation, repair and in-place upgrade
+remove it right after extraction and record the digest of the pruned tree, saving about
+20 MiB per home. The retained archive is unchanged, so repair stays reproducible, and a home
+prepared before this change keeps its recorded tree: repair re-creates exactly what that
+record names.
+
 **Other provider pin changes need a fresh candidate home.** A home's guest rootfs copy,
 disks and VM state are created by the VM provider release it was prepared with. When
 an executor pins a different release, every start and `runtime prepare` in that home
@@ -1803,6 +1810,9 @@ Preparation keeps each archive it extracted (`providers/vmm-installing/release.t
 and `providers/docker-installing/release.tgz`). If something outside Hack changes a
 prepared tree, for example a cleanup or backup tool that prunes empty directories,
 every start refuses with `artifact_digest_mismatch` and the message names the repair.
+Hack checks directory listings even when it can reuse a cached digest. An added
+file, including a hidden file, can change the tree without changing its directory's
+timestamps.
 A stopped runtime's `runtime status` and `runtime down` still work, because they run
 nothing from the tree, so an installer quiescence check is not blocked. To repair the
 tree, stop the runtime and run:

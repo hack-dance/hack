@@ -996,7 +996,7 @@ async function invokeCompiler(opts: {
   } catch {
     throw failure(
       "E_COMPILER_MISSING",
-      "Native configuration compiler is unavailable. Install its matching bundle."
+      "Native configuration compiler is unavailable. Install its matching bundle, or run `hack update --repair` (for standalone installs) or reinstall with hack-install.sh."
     );
   }
   let timedOut = false;

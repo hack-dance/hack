@@ -967,7 +967,7 @@ impl HackApp {
             NewTab::Logs => match (&hack, &root) {
                 (_, Some((_, true, _))) => note_core(&format!(
                     "{}\r\n",
-                    hack_desktop_core::source::NATIVE_LOGS_NOTE
+                    hack_desktop_core::source::NATIVE_LOGS_NOTE.replace('\n', "\r\n")
                 ))
                 .map_err(io),
                 (Some(hack), Some((root, false, branch))) => TerminalCore::session(for_cli(

@@ -346,209 +346,278 @@ test(
   SPAWN_TIMEOUT_MS
 );
 
+const TARGETED_READY_MS = 10_000;
+const UNCONFIRMED_LIMIT_MS = 54_000;
+// A timeout sends SIGTERM, which could act as the second interrupt. Keep it
+// outside the entire startup and cancellation observation window.
+const UNCONFIRMED_CHILD_MS = TARGETED_READY_MS + UNCONFIRMED_LIMIT_MS + 1000;
+
+type TargetedInterrupt = {
+  readonly outcome:
+    | "rollback"
+    | "slow-rollback"
+    | "serial-rollback"
+    | "force"
+    | "unconfirmed"
+    | "committed";
+  readonly json: boolean;
+};
+
 test.each([
   { json: false, outcome: "rollback" },
   { json: true, outcome: "rollback" },
-  { json: false, outcome: "slow-rollback" },
-  { json: true, outcome: "slow-rollback" },
   { json: true, outcome: "serial-rollback" },
   { json: false, outcome: "force" },
   { json: true, outcome: "force" },
-  { json: false, outcome: "unconfirmed" },
-  { json: true, outcome: "unconfirmed" },
   { json: true, outcome: "committed" },
-])(
+] as const)(
   "Ctrl-C on targeted up with $outcome (JSON: $json)",
-  async ({ json, outcome }) => {
-    const image = `sha256:${"e".repeat(64)}`;
-    const shortGrace = outcome === "unconfirmed";
-    const serial = outcome === "serial-rollback";
-    const f = await fixture(
-      JSON.stringify({
-        services: {
-          web: { image, stop_grace_period: "30s" },
-          slow: {
-            image,
-            depends_on: ["web"],
-            ...(shortGrace ? { stop_grace_period: "1s" } : {}),
-          },
-          ...(serial ? { other: { image } } : {}),
-        },
-      })
+  interruptTargetedUp,
+  SPAWN_TIMEOUT_MS
+);
+
+// Overlap the 8 s rollback and 46 s grace period across output modes.
+// Each CLI has its own fixture and process group. Wait for both to finish
+// before afterEach removes either fixture, even if one assertion fails.
+test.each(["slow-rollback", "unconfirmed"] as const)(
+  "Ctrl-C on targeted up with %s (human and JSON)",
+  async (outcome) => {
+    const modes = [
+      { label: "Human", json: false },
+      { label: "JSON", json: true },
+    ] as const;
+    const results = await Promise.allSettled(
+      modes.map(({ json }) => interruptTargetedUp({ outcome, json }))
     );
-    await saveNativeProjectRun({ ...f.scope, run });
-    await f.reply("graph inspect", {
-      journal_incomplete: false,
+    const errors: Error[] = [];
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") {
+        const cause: unknown = result.reason;
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        errors.push(
+          new Error(`${modes[index]?.label} ${outcome} failed. ${detail}`, {
+            cause,
+          })
+        );
+      }
+    }
+    if (errors.length === 1) {
+      throw errors[0];
+    }
+    if (errors.length > 1) {
+      throw new AggregateError(errors, `Both ${outcome} checks failed`);
+    }
+  },
+  UNCONFIRMED_CHILD_MS + 10_000
+);
+
+// On an early assertion failure, let the launcher cancel its detached owner
+// and append client before falling back to the fixture's own process group.
+async function settleTargetedCli(child: Bun.Subprocess) {
+  for (const signal of ["SIGINT", "SIGINT", "SIGKILL"] as const) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      break;
+    }
+    try {
+      process.kill(-child.pid, signal);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+        break;
+      }
+      throw error;
+    }
+    if (signal === "SIGINT") {
+      await Promise.race([child.exited, Bun.sleep(1500)]);
+    }
+  }
+  await child.exited;
+}
+
+async function interruptTargetedUp({ json, outcome }: TargetedInterrupt) {
+  const image = `sha256:${"e".repeat(64)}`;
+  const shortGrace = outcome === "unconfirmed";
+  const serial = outcome === "serial-rollback";
+  const f = await fixture(
+    JSON.stringify({
+      services: {
+        web: { image, stop_grace_period: "30s" },
+        slow: {
+          image,
+          depends_on: ["web"],
+          ...(shortGrace ? { stop_grace_period: "1s" } : {}),
+        },
+        ...(serial ? { other: { image } } : {}),
+      },
+    })
+  );
+  await saveNativeProjectRun({ ...f.scope, run });
+  await f.reply("graph inspect", {
+    journal_incomplete: false,
+    receipt: {
+      run: run.run,
+      owner: run.owner,
+      namespace: run.namespace,
+      plan_id: run.planId,
+      phase: "ready-observed",
+      readiness: { web: "started" },
+    },
+    observations: { "container:web": { state: "running", health: "none" } },
+  });
+  await f.reply("graph owner-status", {
+    ok: true,
+    run: run.run,
+    plan: run.planId,
+    phase: "ready-observed",
+    foreground_alive: true,
+    runtime_verified: true,
+    generation: "1".repeat(64),
+    service_images: { web: image },
+  });
+  await f.reply("runtime status", { phase: "running", process_alive: true });
+  await scriptUpThroughReview(f, {
+    services: {
+      web: { active: true, stop_grace_period_nanos: 30_000_000_000 },
+      slow: {
+        active: true,
+        stop_grace_period_nanos: shortGrace ? 1_000_000_000 : null,
+      },
+      ...(serial ? { other: { active: true } } : {}),
+    },
+  });
+  if (outcome === "committed") {
+    await f.reply("graph extend", {
+      ok: true,
+      phase: "ready-observed",
       receipt: {
         run: run.run,
         owner: run.owner,
         namespace: run.namespace,
         plan_id: run.planId,
         phase: "ready-observed",
-        readiness: { web: "started" },
+        readiness: { web: "started", slow: "started" },
       },
-      observations: { "container:web": { state: "running", health: "none" } },
+      started: ["slow"],
+      changed: [],
     });
-    await f.reply("graph owner-status", {
-      ok: true,
-      run: run.run,
-      plan: run.planId,
-      phase: "ready-observed",
-      foreground_alive: true,
-      runtime_verified: true,
-      generation: "1".repeat(64),
-      service_images: { web: image },
-    });
-    await f.reply("runtime status", { phase: "running", process_alive: true });
-    await scriptUpThroughReview(f, {
-      services: {
-        web: { active: true, stop_grace_period_nanos: 30_000_000_000 },
-        slow: {
-          active: true,
-          stop_grace_period_nanos: shortGrace ? 1_000_000_000 : null,
-        },
-        ...(serial ? { other: { active: true } } : {}),
-      },
-    });
-    if (outcome === "committed") {
-      await f.reply("graph extend", {
-        ok: true,
-        phase: "ready-observed",
-        receipt: {
-          run: run.run,
-          owner: run.owner,
-          namespace: run.namespace,
-          plan_id: run.planId,
-          phase: "ready-observed",
-          readiness: { web: "started", slow: "started" },
-        },
-        started: ["slow"],
-        changed: [],
-      });
+  }
+  await writeFile(join(f.root, "stub", "append-cancel"), outcome);
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      entrypoint,
+      "--path",
+      f.project,
+      "up",
+      "slow",
+      ...(serial ? ["other"] : []),
+      ...(json ? ["--json"] : []),
+    ],
+    {
+      cwd: f.project,
+      env: f.env(SHARED),
+      detached: true,
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: shortGrace ? UNCONFIRMED_CHILD_MS : SPAWN_TIMEOUT_MS - 5000,
     }
-    await writeFile(join(f.root, "stub", "append-cancel"), outcome);
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        entrypoint,
-        "--path",
-        f.project,
-        "up",
-        "slow",
-        ...(serial ? ["other"] : []),
-        ...(json ? ["--json"] : []),
-      ],
-      {
-        cwd: f.project,
-        env: f.env(SHARED),
-        detached: true,
-        stdout: "pipe",
-        stderr: "pipe",
-        timeout: SPAWN_TIMEOUT_MS - 5000,
-      }
-    );
-    const stderr = new Response(child.stderr).text();
-    const stdout = new Response(child.stdout).text();
-    try {
+  );
+  const stderr = new Response(child.stderr).text();
+  const stdout = new Response(child.stdout).text();
+  try {
+    await waitForFileContent({
+      path: join(f.project, "interrupt-ready"),
+      complete: (value) => (value === "ready" ? value : undefined),
+      what: "targeted owner request",
+      budgetMs: TARGETED_READY_MS,
+    });
+    const interruptedAt = performance.now();
+    process.kill(-child.pid, "SIGINT");
+    if (outcome === "force") {
       await waitForFileContent({
-        path: join(f.project, "interrupt-ready"),
-        complete: (value) => (value === "ready" ? value : undefined),
-        what: "targeted owner request",
-        budgetMs: 10_000,
+        path: join(f.project, "interrupt-seen"),
+        complete: (value) => (value === "received" ? value : undefined),
+        what: "append cancellation signal",
+        budgetMs: 4000,
       });
-      const interruptedAt = performance.now();
       process.kill(-child.pid, "SIGINT");
-      if (outcome === "force") {
-        await waitForFileContent({
-          path: join(f.project, "interrupt-seen"),
-          complete: (value) => (value === "received" ? value : undefined),
-          what: "append cancellation signal",
-          budgetMs: 4000,
-        });
-        process.kill(-child.pid, "SIGINT");
-      }
-      const code = await child.exited;
-      const confirmed =
-        serial || outcome === "rollback" || outcome === "slow-rollback";
-      expect(code, await stderr).toBe(confirmed ? 130 : 1);
-      expect(await stderr).toContain(
-        serial
-          ? "Cancelling, rolling back 2 services"
-          : "Cancelling, rolling back 1 service"
-      );
-      const defaultGraceWait = serial ? 65_000 : 55_000;
-      expect(
-        await readFile(join(f.project, "append-cancel-wait"), "utf8")
-      ).toBe(String(shortGrace ? 46_000 : defaultGraceWait));
-      expect(await readFile(join(f.project, "interrupt-seen"), "utf8")).toBe(
-        "received"
-      );
-      if (outcome === "force" || outcome === "unconfirmed") {
-        await waitForFileContent({
-          path: join(f.project, "interrupt-pid"),
-          complete: (value) => {
-            // A positive fixture PID is required before probing liveness.
-            const pid = Number(value);
-            if (!Number.isSafeInteger(pid) || pid < 2) {
-              return undefined;
+    }
+    const code = await child.exited;
+    const confirmed =
+      serial || outcome === "rollback" || outcome === "slow-rollback";
+    expect(code, await stderr).toBe(confirmed ? 130 : 1);
+    expect(await stderr).toContain(
+      serial
+        ? "Cancelling, rolling back 2 services"
+        : "Cancelling, rolling back 1 service"
+    );
+    const defaultGraceWait = serial ? 65_000 : 55_000;
+    expect(await readFile(join(f.project, "append-cancel-wait"), "utf8")).toBe(
+      String(shortGrace ? 46_000 : defaultGraceWait)
+    );
+    expect(await readFile(join(f.project, "interrupt-seen"), "utf8")).toBe(
+      "received"
+    );
+    if (outcome === "force" || outcome === "unconfirmed") {
+      await waitForFileContent({
+        path: join(f.project, "interrupt-pid"),
+        complete: (value) => {
+          // A positive fixture PID is required before probing liveness.
+          const pid = Number(value);
+          if (!Number.isSafeInteger(pid) || pid < 2) {
+            return undefined;
+          }
+          try {
+            process.kill(pid, 0);
+            return undefined;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+              return pid;
             }
-            try {
-              process.kill(pid, 0);
-              return undefined;
-            } catch (error) {
-              if ((error as NodeJS.ErrnoException).code === "ESRCH") {
-                return pid;
-              }
-              throw error;
-            }
-          },
-          what: "forced native append client exit",
-          budgetMs: 4000,
-        });
-        const elapsed = performance.now() - interruptedAt;
-        if (shortGrace) {
-          expect(elapsed).toBeGreaterThanOrEqual(45_900);
-        }
-        expect(elapsed).toBeLessThan(shortGrace ? 54_000 : 14_000);
+            throw error;
+          }
+        },
+        what: "forced native append client exit",
+        budgetMs: 4000,
+      });
+      const elapsed = performance.now() - interruptedAt;
+      if (shortGrace) {
+        expect(elapsed).toBeGreaterThanOrEqual(45_900);
       }
-      if (confirmed) {
-        if (json) {
-          expect(JSON.parse(await stdout)).toMatchObject({
-            ok: false,
-            error: {
-              code: "E_CANCELLED",
-              message: "Native project startup interrupted.",
-            },
-          });
-        } else {
-          expect(await stderr).toContain("Native project startup interrupted.");
-        }
-        expect(await stderr).not.toContain("The start may have completed");
-        expect(await stdout).not.toContain("E_NATIVE_START_OUTCOME_UNKNOWN");
-      } else if (json) {
+      expect(elapsed).toBeLessThan(shortGrace ? UNCONFIRMED_LIMIT_MS : 14_000);
+    }
+    if (confirmed) {
+      if (json) {
         expect(JSON.parse(await stdout)).toMatchObject({
           ok: false,
           error: {
-            code: "E_NATIVE_START_OUTCOME_UNKNOWN",
-            message: "The start may have completed; check hack ps",
+            code: "E_CANCELLED",
+            message: "Native project startup interrupted.",
           },
         });
       } else {
-        expect(await stderr).toContain(
-          "The start may have completed; check hack ps"
-        );
+        expect(await stderr).toContain("Native project startup interrupted.");
       }
-      expect(await loadNativeProjectRun(f.scope)).toEqual(run);
-      expect(await f.calls()).not.toContain("graph cleanup");
-    } finally {
-      if (child.exitCode === null) {
-        child.kill("SIGKILL");
-      }
-      await child.exited;
+      expect(await stderr).not.toContain("The start may have completed");
+      expect(await stdout).not.toContain("E_NATIVE_START_OUTCOME_UNKNOWN");
+    } else if (json) {
+      expect(JSON.parse(await stdout)).toMatchObject({
+        ok: false,
+        error: {
+          code: "E_NATIVE_START_OUTCOME_UNKNOWN",
+          message: "The start may have completed; check hack ps",
+        },
+      });
+    } else {
+      expect(await stderr).toContain(
+        "The start may have completed; check hack ps"
+      );
     }
-  },
-  SPAWN_TIMEOUT_MS
-);
+    expect(await loadNativeProjectRun(f.scope)).toEqual(run);
+    expect(await f.calls()).not.toContain("graph cleanup");
+  } finally {
+    await settleTargetedCli(child);
+  }
+}
 
 test.each(["missing", "exited"] as const)(
   "plain native up reaches the owner extension for %s services",

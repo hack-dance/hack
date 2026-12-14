@@ -1547,12 +1547,50 @@ mod tests {
 
     #[test]
     fn backlog_saturated_unix_listener_respects_connect_deadline_and_live_probe() {
+        use crate::live_boot::ChildGuard;
+        use std::process::{Command, Stdio};
+
+        // Parallel libtest siblings can fork with our listener open. CLOEXEC
+        // only closes that copy at exec. Keep the last-close assertion strict
+        // by creating the sockets in a process with no sibling tests.
+        const CASE: &str = "control_client::tests::isolated_listener_backlog";
+        let dir = TestSocketDir::new("hack-vmm-ctl-child");
+        let log = dir.path.join("result");
+        // Save the test output to disk so the parent can wait without draining stdout.
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                CASE,
+                "--test-threads=1",
+                "--color=never",
+            ])
+            .stdin(Stdio::null())
+            .stdout(fs::File::create_new(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let status = ChildGuard::new(child)
+            .wait_graceful(Duration::from_secs(30))
+            .unwrap();
+        let output = fs::read_to_string(log).unwrap();
+        // libtest also exits successfully if an exact filter matches nothing.
+        assert!(
+            status.success()
+                && output.contains(&format!("test {CASE} ... ok"))
+                && output.contains("test result: ok. 1 passed"),
+            "isolated listener test failed ({status}): {output}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by backlog_saturated_unix_listener_respects_connect_deadline_and_live_probe"]
+    fn isolated_listener_backlog() {
         let dir = TestSocketDir::new("hack-vmm-ctl-backlog");
 
         // 1. Live silent listener (never accepts/replies): probe reports live,
         // and control RPC fails within the configured total deadline.
         let silent_sock = dir.socket("silent.sock");
-        let _silent_listener = UnixListener::bind(&silent_sock).expect("bind silent listener");
+        let silent_listener = UnixListener::bind(&silent_sock).expect("bind silent listener");
         assert!(probe_unix_socket_live(&silent_sock).expect("probe silent listener"));
 
         let silent_client = UnixControlClient::new(&silent_sock)
@@ -1578,6 +1616,15 @@ mod tests {
             stall_elapsed < Duration::from_secs(2),
             "stalled RPC exceeded deadline bound: {stall_elapsed:?}"
         );
+
+        // Model a fork retaining the same open file description. Use the
+        // unsaturated listener because XNU refuses connects to a full queue.
+        let inherited = silent_listener.try_clone().unwrap();
+        drop(silent_listener);
+        assert!(probe_unix_socket_live(&silent_sock).expect("probe inherited listener"));
+        drop(inherited);
+        assert!(silent_sock.exists());
+        assert!(!probe_unix_socket_live(&silent_sock).expect("probe after last close"));
 
         // 2. Bind a raw AF_UNIX listener with backlog = 1 and never call accept().
         let sock_path = dir.socket("full.sock");
@@ -1708,6 +1755,7 @@ mod tests {
         // probe_unix_socket_live reports false (ECONNREFUSED).
         drop(fillers);
         drop(listener_fd);
+        assert!(sock_path.exists());
         assert!(!probe_unix_socket_live(&sock_path).expect("probe stale socket"));
         assert!(
             !probe_unix_socket_live(&dir.socket("absent.sock")).expect("probe nonexistent socket")

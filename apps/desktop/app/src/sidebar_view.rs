@@ -1,6 +1,9 @@
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
 use gpui_kit::base::{Popover, TestSupportExt as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{Context, Div, Stateful, Window, div, prelude::*, px};
+use hack_desktop_core::sidebar::SidebarOpen;
 use hack_desktop_core::state::{Action, ProjectState, ServiceView};
 use hack_desktop_core::viewmodel::{DetailView, InstanceKey, ListView, Row};
 
@@ -52,6 +55,50 @@ fn caret(
             cx.notify();
         }))
         .test_support()
+}
+
+// Focus belongs to the checkout, even when a refresh reorders the copies.
+// Keep paths out of element IDs and the accessibility label.
+fn copy_row_id(key: &InstanceKey) -> String {
+    let mut id = DefaultHasher::new();
+    key.hash(&mut id);
+    format!("sidebar-copy-{:x}", id.finish())
+}
+
+/// Enter and Space use the ordinary GPUI click handler. Only unmodified
+/// horizontal arrows change expansion, without selecting or opening a service.
+fn keyboard_row(
+    row: Stateful<Div>,
+    label: String,
+    expanded: bool,
+    set_open: impl Fn(&mut SidebarOpen, bool) + 'static,
+    ui: &Ui,
+    cx: &mut Context<HackApp>,
+) -> Stateful<Div> {
+    let ring = gpui_kit::BoxShadow::new(px(0.), px(0.), ui.p.accent)
+        .spread_radius(px(1.))
+        .inset();
+    row.focusable()
+        .tab_stop(true)
+        .role(gpui_kit::Role::Button)
+        .aria_label(label)
+        .aria_expanded(expanded)
+        .focus_visible(move |row| row.shadow(vec![ring]))
+        .on_key_down(
+            cx.listener(move |app, event: &gpui_kit::KeyDownEvent, _, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let open = match event.keystroke.key.as_str() {
+                    "left" => false,
+                    "right" => true,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                set_open(&mut app.sidebar_open, open);
+                cx.notify();
+            }),
+        )
 }
 
 fn tree_dot(status: Status, ui: &Ui) -> Div {
@@ -236,9 +283,21 @@ impl HackApp {
                 row.branches.iter().map(|branch| &branch.state),
                 row.running_services,
             );
+            let keyboard_project = project.clone();
+            let entry = keyboard_row(
+                sidebar_row(ui).id(format!("project-{project}")),
+                project.clone(),
+                opened,
+                move |sidebar, open| {
+                    if sidebar.project_open(&keyboard_project) != open {
+                        sidebar.toggle_project(&keyboard_project);
+                    }
+                },
+                ui,
+                cx,
+            );
             tree = tree.child(
-                sidebar_row(ui)
-                    .id(format!("project-{project}"))
+                entry
                     .px(space::S4)
                     .gap(space::S4)
                     .cursor_pointer()
@@ -291,25 +350,44 @@ impl HackApp {
                     // A worktree with no instance has no services to show.
                     None => div().size(px(18.)).flex_none().into_any_element(),
                 };
+                let id = copy
+                    .key
+                    .map_or_else(|| format!("worktree-{}-{i}", row.name), copy_row_id);
                 let mut entry = sidebar_row(ui)
-                    .id(format!("copy-{}-{i}", row.name))
+                    .id(id)
                     .pl(space::S7)
                     .pr(space::S4)
                     .gap(space::S4)
                     .when(selected, |row| row.bg(p.surface_2))
                     .child(disclosure_el)
                     .child(icon(copy.glyph, size::ICON, p.text_muted))
-                    .child(name(copy.name.to_owned(), selected, ui))
+                    .child(
+                        name(copy.name.to_owned(), selected, ui)
+                            .id(format!("copy-{}-{i}", row.name))
+                            .test_support(),
+                    )
                     .child(tag(copy.tag, ui))
                     .child(tree_dot(copy.state.map_or(Status::Unknown, Status::of), ui));
                 if let Some(key) = copy.key.cloned() {
-                    entry = entry
-                        .cursor_pointer()
-                        .hover(move |row| row.bg(p.surface_1))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_instance(key.clone(), cx);
-                            this.sidebar_open.reveal(&key);
-                        }));
+                    let keyboard_key = key.clone();
+                    entry = keyboard_row(
+                        entry,
+                        format!("{} · {}", row.name, copy.name),
+                        expanded,
+                        move |sidebar, open| {
+                            if sidebar.copy_open(&keyboard_key) != open {
+                                sidebar.toggle_copy(&keyboard_key);
+                            }
+                        },
+                        ui,
+                        cx,
+                    )
+                    .cursor_pointer()
+                    .hover(move |row| row.bg(p.surface_1))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_instance(key.clone(), cx);
+                        this.sidebar_open.reveal(&key);
+                    }));
                 }
                 tree = tree.child(entry.test_support());
                 // An open copy lists its services, selected or not.
@@ -796,7 +874,6 @@ fn service_url(service: &ServiceView) -> Option<String> {
     Some(url)
 }
 
-/// HACK-2848: a caret toggles its row; only a row click selects.
 #[cfg(test)]
 mod summary_tests {
     use super::*;
@@ -837,6 +914,7 @@ mod summary_tests {
     }
 }
 
+/// Carets and arrows toggle rows. Only an activation changes the selection.
 #[cfg(all(test, feature = "screenshots"))]
 mod caret_tests {
     use std::sync::Arc;
@@ -936,6 +1014,149 @@ mod caret_tests {
         assert_eq!(selected(&mut cx, &app), Some(main));
         assert!(shown(&mut cx, window, "copy-storefront-0"));
         assert!(shown(&mut cx, window, "service-api"));
+    }
+
+    #[test]
+    fn tab_and_arrows_change_only_the_focused_row() {
+        let (mut cx, window, app) = open();
+        let main = InstanceKey::project("storefront");
+        let copy = super::copy_row_id(&main);
+        click(&mut cx, window, "project-storefront");
+        cx.update_window(window, |_, window, cx| {
+            let project = "project-storefront";
+            let row = window.find(project);
+            assert_eq!(row.role(), Some(gpui_kit::Role::Button));
+            assert_eq!(row.label(), Some("storefront"));
+            assert_eq!(row.expanded(), Some(true));
+
+            window.press("tab", cx);
+            let row = window.find(copy.clone());
+            assert_eq!(row.label(), Some("storefront · main"));
+            assert_eq!(row.role(), Some(gpui_kit::Role::Button));
+            window.press("shift-left", cx);
+            assert_eq!(window.find(copy.clone()).expanded(), Some(true));
+            for _ in 0..2 {
+                window.press("left", cx);
+                assert_eq!(window.find(copy.clone()).expanded(), Some(false));
+                assert!(window.try_find("service-api").is_none());
+            }
+            window.press("shift-tab", cx);
+            window.press("left", cx);
+            assert_eq!(window.find(project).expanded(), Some(false));
+            assert!(window.try_find(copy.clone()).is_none());
+            for _ in 0..2 {
+                window.press("right", cx);
+                assert_eq!(window.find(project).expanded(), Some(true));
+                assert_eq!(window.find(copy.clone()).expanded(), Some(false));
+            }
+            window.press("tab", cx);
+            window.press("right", cx);
+            assert_eq!(window.find(copy.clone()).expanded(), Some(true));
+            assert!(window.try_find("service-api").is_some());
+        })
+        .expect("navigate the project and main copy");
+        assert_eq!(selected(&mut cx, &app), Some(main));
+    }
+
+    #[test]
+    fn arrows_leave_another_project_selected_until_activation() {
+        let (mut cx, window, app) = open();
+        let docs = InstanceKey::project("docs-site");
+        click(&mut cx, window, "project-caret-docs-site");
+        cx.update_window(window, |_, window, cx| {
+            window.press("left", cx);
+            assert!(window.try_find("copy-docs-site-0").is_none());
+            window.press("right", cx);
+            assert!(window.try_find("copy-docs-site-0").is_some());
+            window.press("tab", cx);
+            window.press("right", cx);
+            let id = super::copy_row_id(&docs);
+            assert_eq!(window.find(id.clone()).expanded(), Some(true));
+            window.press("left", cx);
+            assert_eq!(window.find(id.clone()).expanded(), Some(false));
+            assert_eq!(
+                app.read(cx).model.selected_key(),
+                Some(InstanceKey::project("storefront"))
+            );
+            window.press("enter", cx);
+            assert_eq!(window.find(id).expanded(), Some(true));
+        })
+        .expect("activate the other copy");
+        assert_eq!(selected(&mut cx, &app), Some(docs));
+        click(&mut cx, window, "copy-storefront-1");
+        assert_eq!(
+            selected(&mut cx, &app)
+                .and_then(|key| key.branch)
+                .as_deref(),
+            Some("feature-search")
+        );
+    }
+
+    #[test]
+    fn focus_follows_a_reordered_copy_and_skips_a_detached_worktree() {
+        use hack_desktop_core::models::{BranchRuntime, Worktree};
+        use hack_desktop_core::viewmodel::Event;
+
+        let (mut cx, window, app) = open();
+        click(&mut cx, window, "copy-caret-storefront-1");
+        cx.update_window(window, |_, window, cx| {
+            window.press("left", cx);
+            let feature = app.update(cx, |app, cx| {
+                let mut snapshot = app.model.snapshot().unwrap().clone();
+                let project = snapshot
+                    .projects
+                    .projects
+                    .iter_mut()
+                    .find(|row| row.name == "storefront")
+                    .unwrap();
+                project.branch_runtime.push(BranchRuntime {
+                    branch: "alpha".into(),
+                    ..Default::default()
+                });
+                project.worktrees.push(Worktree {
+                    path: Some("/work/detached".into()),
+                    branch: None,
+                });
+                app.model.apply(Event::Refreshed(Ok(snapshot)));
+                cx.notify();
+                app.model
+                    .list()
+                    .running
+                    .into_iter()
+                    .find(|row| row.name == "storefront")
+                    .unwrap()
+                    .branches
+                    .into_iter()
+                    .find(|b| b.branch == "feature-search")
+                    .unwrap()
+                    .key
+            });
+            window.render_frame(cx);
+            // The new branch sorted ahead of the focused copy.
+            let id = super::copy_row_id(&feature);
+            window.within(id.clone()).find("copy-storefront-2");
+            assert_eq!(window.find(id.clone()).expanded(), Some(false));
+            // Tab passes fix-login and skips the detached worktree in
+            // both directions. Activating a copy reloads Fixture::Running,
+            // so test the refreshed order before pressing Space.
+            assert!(window.try_find("worktree-storefront-4").is_some());
+            assert!(window.try_find("copy-caret-storefront-4").is_none());
+            assert_eq!(window.find("project-docs-site").expanded(), Some(false));
+            window.press("tab", cx);
+            window.press("tab", cx);
+            window.press("right", cx);
+            assert_eq!(window.find("project-docs-site").expanded(), Some(true));
+            assert_eq!(
+                app.read(cx).model.selected_key(),
+                Some(InstanceKey::project("storefront"))
+            );
+            window.press("shift-tab", cx);
+            window.press("shift-tab", cx);
+            window.press("space", cx);
+            assert_eq!(app.read(cx).model.selected_key(), Some(feature));
+            assert_eq!(window.find(id).expanded(), Some(true));
+        })
+        .expect("stay on the same checkout across refresh");
     }
 
     #[test]

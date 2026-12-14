@@ -148,6 +148,12 @@ The Worktrees section shows effective branch and inheritance settings,
 including camelCase keys in existing project files. To override an inherited
 env value with an empty string, open its cell, clear the input, and press Enter.
 
+On macOS, Desktop asks about unsaved Config drafts before Dock Quit,
+logout or shutdown. It cancels the system request while you decide. **Save
+all** uses the usual checks. **Discard** quits without writing the drafts.
+After saving or discarding, repeat logout or shutdown if needed. Force Quit
+cannot offer this protection. Desktop keeps drafts in memory only.
+
 ## Fixtures, screenshots and drives
 
 Every designed state has a fixture; `--list-fixtures` lists them, including

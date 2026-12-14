@@ -414,6 +414,20 @@ and named declared routes select only origins present in the saved routing repor
 pending effects, arbitrary URL targets and logs targets refuse. A stopped instance
 may still return its saved origin; this does not assert application reachability.
 
+An `open` preference without a `routes` section does not create a route.
+The Compose backend can start this file without the global proxy. If the
+instance previously owned a route, the usual retirement checks still apply.
+For a start with no HTTP route, `open --json` returns
+`E_NATIVE_PROJECT_UNSUPPORTED` with `error.detail.reason` set to
+`no_http_route`. Add a route under `routes.http` and start the instance
+again to save an address.
+
+If this checkout or branch has no Compose store or has a settled store
+without a saved start, `open --json` returns `E_CONFIG_INVALID` with `error.detail.reason` set to `not_started`.
+The command suggests a start on the same backend. It does not run the
+compiler or start services. A damaged store or an operation still in
+progress needs its own recovery and never gets this reason.
+
 `ps`, `logs`, `exec`, and `down` use the retained generation. They do not reparse
 authored contents or decrypt the current environment. Profile and overlay changes
 require `up` or `restart`; an existing `run` also refuses inputs that differ from

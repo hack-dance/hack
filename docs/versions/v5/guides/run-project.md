@@ -54,6 +54,12 @@ Use ordinary shutdown after review. Inspect reported failures rather than issuin
 broad cleanup commands. `hack projects prune --project <name>` scopes stale
 registry and container cleanup to one project family.
 
+If a native-format project on Compose reports a pending first start, check the
+original Docker engine and run `hack ps --json` for the same project and branch.
+Even an empty service list can leave private file helpers. To stop the pending
+start, use `hack down --recover` with the same selection. Recovery skips project
+shutdown hooks and keeps data volumes.
+
 `hack down` keeps the project's data. On the native backend, or for a
 native-format project on the Compose backend, `hack down --remove-data` deletes
 it as well. It asks first (`--yes` skips the question; `--json` needs `--yes`),

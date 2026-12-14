@@ -24,6 +24,12 @@ hack --version
 "$HOME/.hack-next/bin/hack-next" --version
 ```
 
+If a candidate install stops before the new version is selected, check
+`"$HOME/.hack-next/bin/hack-next" --manager status` and keep both versions.
+Follow the [candidate recovery steps](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md)
+for your manager version. Deleting an older version can also remove the
+data a newer version uses.
+
 ## Before you install
 
 For [native on Apple Silicon](#turn-on-the-native-engine-preview), you can skip

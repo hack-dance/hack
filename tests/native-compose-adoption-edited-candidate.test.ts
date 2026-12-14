@@ -237,6 +237,124 @@ test("the edited-candidate refusal names only existing hack config adopt options
   }
 });
 
+boundedTest(
+  "rollback of a running conversion names down and succeeds after it stops",
+  async () => {
+    const original = await originalSnapshots();
+    const binary = await compiler();
+    const { store, generation } = await prepared(binary);
+    try {
+      await store.publish({ generation, binary });
+    } finally {
+      await store.close();
+    }
+    context.fixture.running = true;
+    await context.save();
+    const before = await readReceipt();
+    const published = await readFile(activePath(), "utf8");
+    // The new inode would normally be pinned when an adopted command runs.
+    await renameOverSave(published);
+    expect((await lstat(activePath())).ino).not.toEqual(
+      before.publication.native.ino
+    );
+    const result = await adoptCli(["--rollback"], binary);
+    expect(result.code).not.toBe(0);
+    expect(await readReceipt()).toEqual(before);
+    expect(await context.mutationCommands()).toEqual([]);
+    expect(result.output).toContain("still running");
+    expect(result.output).toContain("hack down");
+    expect(result.output).toContain("hack config adopt --rollback");
+    expect(result.output).not.toContain(CANARY);
+    expect(result.output).not.toContain(context.projectRoot);
+
+    await withCompiler(binary, async () => {
+      expect(
+        await tryLegacyComposeAdoptedCommand({
+          cwd: context.projectRoot,
+          operation: "down",
+        })
+      ).toBe(0);
+    });
+    expect((await adoptCli(["--rollback"], binary)).code).toBe(0);
+    await expectOriginals(original);
+  },
+  retainedOperationCaseTimeout(1)
+);
+
+test("running rollback preserves an edit and avoids a refused down", async () => {
+  const original = await originalSnapshots();
+  const binary = await compiler();
+  const { store, generation } = await prepared(binary);
+  try {
+    await store.publish({ generation, binary });
+  } finally {
+    await store.close();
+  }
+  context.fixture.running = true;
+  await context.save();
+  await renameOverSave(CANARY);
+  const before = await readReceipt();
+  const result = await adoptCli(["--rollback", "--json"], binary);
+  expect(result.code).not.toBe(0);
+  const report = JSON.parse(result.stdout);
+  expect(report).toEqual({
+    ok: false,
+    error: { code: "E_CONFIG_INVALID", message: expect.any(String) },
+  });
+  expect(result.output).not.toContain(context.projectRoot);
+  expect(result.output).toContain("still running");
+  expect(result.output).toContain("without removing them");
+  expect(result.output).not.toContain("hack down");
+  expect(result.output).not.toContain(CANARY);
+  expect(await readFile(activePath(), "utf8")).toBe(CANARY);
+  expect(await readReceipt()).toEqual(before);
+  expect(await context.mutationCommands()).toEqual([]);
+
+  // Simulate stopping just the retained containers outside Hack.
+  context.fixture.running = false;
+  await context.save();
+  const archive = await artifactPath("originals/native.edited");
+  expect((await adoptCli(["--rollback"], binary)).code).toBe(0);
+  expect(await readFile(archive, "utf8")).toBe(CANARY);
+  await expectOriginals(original);
+});
+
+test("rollback keeps the generic refusal for other container states and recovery", async () => {
+  const binary = await compiler();
+  const { store, generation } = await prepared(binary);
+  try {
+    await store.publish({ generation, binary });
+  } finally {
+    await store.close();
+  }
+  const generic = new LegacyComposeAdoptedGenerationError(
+    "E_LEGACY_ADOPTION_UNSUPPORTED"
+  ).message;
+  const before = await readReceipt();
+  for (const mode of ["paused", "restarting", "dead"]) {
+    context.fixture.running = mode !== "dead";
+    context.fixture.mode = mode;
+    await context.save();
+    const result = await adoptCli(["--rollback", "--json"], binary);
+    expect(result.code).not.toBe(0);
+    expect(JSON.parse(result.stdout).error.message).toBe(generic);
+    expect(await readReceipt()).toEqual(before);
+  }
+  Reflect.deleteProperty(context.fixture, "mode");
+  context.fixture.running = true;
+  await context.save();
+  const pending = await journalRollingBack();
+  const recovery = await adoptCli(
+    ["--recover", "--rollback", "--json"],
+    binary
+  );
+  expect(recovery.code).not.toBe(0);
+  expect(JSON.parse(recovery.stdout).error.message).toBe(generic);
+  expect(recovery.output).not.toContain("hack down");
+  expect(await readReceipt()).toEqual(pending);
+  expect(await context.mutationCommands()).toEqual([]);
+});
+
 test("CLI rollback of an edited candidate names the archive path, never its contents", async () => {
   const original = await originalSnapshots();
   const binary = await compiler();

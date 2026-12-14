@@ -264,6 +264,9 @@ test("unsupported primary refuses even if checkout shadows its effective selecti
   await refusal(() => admission(checkout));
 });
 test("refusal report preserves duplicate role/pointer without literal selection or private candidate", async () => {
+  // Preview verifies the checkout before parsing the private local input.
+  await mkdirOwnedFixture(join(root, ".git"));
+  await git(["init", "--quiet", "-b", "main"]);
   await writeOwnedFixture(
     localPath(),
     `{"schema_version":1,"environment":{"default_overlay":"${CANARY}","default_overlay":"qa"}}`

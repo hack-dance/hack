@@ -131,7 +131,8 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         | "secret integrity"
         | "secrets hygiene"
         | "compose env at rest"
-        | "env override coverage" => (EnvSecrets, Project),
+        | "env override coverage"
+        | "env freshness" => (EnvSecrets, Project),
         "project registry" => (ProjectFiles, Machine),
         "project"
         | "runtime hygiene"

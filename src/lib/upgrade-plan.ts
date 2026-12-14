@@ -82,6 +82,7 @@ export type UpgradePlanStep = {
 /** Machine fixes in the order they should run. */
 const MACHINE_ORDER = [
   "host-probes",
+  "install-companions",
   "registry",
   "registry-unchecked",
   "secret-store",

@@ -19,6 +19,10 @@ import {
 import { resolveGlobalHackDir } from "./config-paths.ts";
 import { pathExists } from "./fs.ts";
 import { resolveUserHomeDir } from "./home-dir.ts";
+import {
+  type InstallCompanionsReport,
+  inspectInstallCompanions,
+} from "./install-companions.ts";
 import type { LinuxDnsInspection } from "./linux-dns-setup.ts";
 import {
   inspectProxyLoopback,
@@ -37,6 +41,8 @@ export type UpgradeCheckProbes = {
   /** True for the refusing stand-ins; the report is then incomplete. */
   readonly disabled?: boolean;
   readonly candidateProcesses?: () => Promise<CandidateProcessReport | null>;
+  /** Adjacent v5 companion binaries (`hack-config-compiler`, `hack-lifecycle-supervisor`). */
+  readonly companions?: () => Promise<InstallCompanionsReport | null>;
   /** The first `hack` on PATH: where it is, how it was installed, its version. */
   readonly pathHack: () => Promise<PathHackProbe>;
   /** Who runs hackd and whether a login service is registered. */
@@ -131,6 +137,13 @@ export function defaultUpgradeCheckProbes(
   return {
     candidateProcesses: () =>
       inspectCandidateProcesses({ homeDir: resolveUserHomeDir() }),
+    ...(Bun.main.startsWith("/$bunfs/") &&
+    (env.HACK_CANDIDATE_ENTRYPOINT ?? "").trim() === ""
+      ? {
+          companions: () =>
+            inspectInstallCompanions({ binaryPath: process.execPath }),
+        }
+      : {}),
     pathHack: probePathHack,
     daemon: probeDaemon,
     docker: probeDocker,

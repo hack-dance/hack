@@ -163,14 +163,16 @@ macOS:
 ## What `hack global install` plans
 
 The initial user steps prepare optional tools, ensure shared networks and
-materialize the Compose files and schemas. When Docker is stopped, the plan uses
-the same detected startup backend as the command. Linux system-service startup
-is a conditional root step (`sudo systemctl start docker`); desktop-backend
-startup is a user step. Unknown status leaves startup incomplete. Docker
-confirmed down with no detected backend is refused with install/start guidance.
-Compose startup and the optional
-user daemon need no administrator rights. Homebrew formula installation is a
-user step; any separate Homebrew authentication is outside Hack's root argv.
+materialize the Compose files, Corefile, logging configs and schemas (grouping
+older Hack-rendered files behind one confirmation prompt with `.bak-<UTC>`
+backups, while prompting per file for hand-edited copies). When Docker is
+stopped, the plan uses the same detected startup backend as the command. Linux
+system-service startup is a conditional root step (`sudo systemctl start docker`);
+desktop-backend startup is a user step. Unknown status leaves startup incomplete.
+Docker confirmed down with no detected backend is refused with install/start
+guidance. Compose startup and the optional user daemon need no administrator
+rights. Homebrew formula installation is a user step; any separate Homebrew
+authentication is outside Hack's root argv.
 
 On Linux, the planner reads the existing ingress network and host resolver. With
 a host-visible bridge and a static subnet, it uses the same DNS plan and stdin
@@ -183,18 +185,16 @@ resolvers have no automatic root steps.
 
 On macOS, the plan includes these phases in execution order:
 
-1. Before Compose startup, restart dnsmasq if Homebrew reports it installed but
-   not started as root. A recovery helper is tried first when installed, with
-   Homebrew as its fallback.
-2. After Compose startup, update the user-owned dnsmasq configuration, offer the
-   managed resolver files, restart dnsmasq and flush the DNS cache. Existing custom
-   resolver files are retained. If dnsmasq is not yet installed, its dependent
-   phase is incomplete until the formula and prefix can be read.
-3. Export the CA and prepare System keychain trust and the user TLS environment.
+1. After Compose startup, update the user-owned dnsmasq configuration, offer the
+   managed resolver files, restart dnsmasq once (using the recovery helper first
+   when installed, with Homebrew as its fallback) and flush the DNS cache.
+   Existing custom resolver files are retained. If dnsmasq is not yet installed,
+   its dependent phase is incomplete until the formula and prefix can be read.
+2. Export the CA and prepare System keychain trust and the user TLS environment.
    Install must find a running Caddy container: unlike `global trust`, it never
    falls back to an old export. A new or unreadable CA leaves the keychain phase
    incomplete until its exact bytes are known.
-4. When the recovery sudoers rule is absent, offer recovery authorization. The
+3. When the recovery sudoers rule is absent, offer recovery authorization. The
    plan lists the helper and sudoers installs, validation, `sudo -k` and the
    passwordless verification probe. They run only after explicit confirmation,
    user-level validation and the root-controlled-path checks. The per-user daemon

@@ -43,7 +43,6 @@ import {
 } from "../lib/runtime-guidance.ts";
 import {
   macAuthorizationArgv,
-  macDnsmasqNeedsStart,
   macFlushCommands,
   macPrivilegedAttempts,
   macResolverArgv,
@@ -169,7 +168,6 @@ function plan(opts: {
 export type MacInstallSnapshot = {
   readonly brew: string | null;
   readonly dnsmasqInstalled: boolean | "unknown";
-  readonly services: string | null;
   readonly helperPath: string;
   readonly helperInstalled: boolean;
   /** Existing custom resolver files are retained; built-in ones are offered again. */
@@ -272,54 +270,21 @@ export async function planGlobalInstall(
     ),
     userStep(
       "global-files",
-      "Materialize global Compose files and schemas; replace the proxy Compose file rendered from settings (backing up a hand-edited copy) and prompt before overwriting other different files",
+      "Materialize global Compose files and schemas; replace the proxy Compose file rendered from settings (backing up a hand-edited copy), offer one batched update with .bak-<UTC> backups for files matching older Hack renderings, and prompt individually for hand-edited files",
       "after network setup"
     )
   );
   const mac = deps.platform === "darwin" ? await deps.macSnapshot() : null;
-  if (mac) {
-    appendMacStartup(mac, steps, blocked);
-  }
   steps.push(
     userStep(
       "global-stack",
       "Start Caddy, the opt-in logging stack when it is on, and the optional user daemon",
-      "after global-up dnsmasq on macOS; no administrator rights for this step"
+      "after global files are ready; no administrator rights for this step"
     )
   );
   return mac
     ? await finishMacInstallPlan(deps, mac, steps, blocked)
     : await finishLinuxInstallPlan(deps, steps, blocked);
-}
-
-function appendMacStartup(
-  mac: MacInstallSnapshot,
-  steps: StepInput[],
-  blocked: AdminPlan["blocked"][number][]
-): void {
-  const block = (phase: string, reason: string, prerequisite: string) =>
-    blocked.push({ phase, reason, prerequisite });
-  if (
-    mac.dnsmasqInstalled === "unknown" ||
-    (mac.brew && mac.dnsmasqInstalled && mac.services === null)
-  ) {
-    block(
-      "global-up dnsmasq",
-      "Homebrew's installed formula or service state could not be read",
-      "Readable Homebrew formula and service state, then plan again"
-    );
-  } else if (
-    mac.brew &&
-    mac.dnsmasqInstalled &&
-    macDnsmasqNeedsStart(mac.services ?? "")
-  ) {
-    appendMacRestart(
-      steps,
-      mac,
-      "global-up",
-      "when global up checks dnsmasq before starting Compose; failures warn and continue"
-    );
-  }
 }
 
 async function finishMacInstallPlan(

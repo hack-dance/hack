@@ -161,6 +161,27 @@ and daemon. Check the supported version and install the matching CLI first.
 [Install Hack Desktop](guides/install-desktop.md) shows which download to pick,
 how to install it and how to check it.
 
+## Refresh shared Compose files after an upgrade
+
+Use the same Compose CLI as in [Set up the machine](#set-up-the-machine)
+and review `global install --plan --json` first. The following changes
+apply to the updated v5 installer under development. They are absent from
+v4.3.1 and `5.0.0-next.38`.
+
+When you rerun `global install`, Hack asks once before replacing older
+files it generated. It asks separately about each file you edited. Hack
+saves a `.bak-<UTC>` copy before each replacement. Noninteractive runs
+keep the existing files.
+
+Hack checks proxy DNS and HTTPS after the host DNS step. If host DNS is
+not configured, Hack checks CoreDNS and loopback HTTPS directly. This
+includes Linux setups with a dynamic IP or manual DNS.
+
+On macOS, Homebrew can fail to upgrade `dnsmasq` if the service ran as
+root. Use the same CLI to run `doctor` before upgrading. If you see
+a warning about root-owned files, review the listed files and the suggested
+repair. Hack leaves the decision to you.
+
 ## Update
 
 Follow the channel you installed.

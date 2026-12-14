@@ -339,7 +339,12 @@ failure prevents engine startup. An after failure leaves startup pending without
 reporting ready; an owned engine can be stopped with saved `down --recover`.
 Text output for `up` and `restart` prints that command with the selection the user
 typed. It skips authored down hooks (see below), so their cleanup does not run.
-Plain `down` finds no saved generation, and a new `up` refuses the pending one.
+If the first start is still pending and no hook has an unknown outcome, plain
+`down` and `exec` report `E_RECOVERY_REQUIRED`. In JSON, `down` includes
+`detail.reason: "pending_operation"` and the operation name. Check the original
+Docker engine and the same project and branch with `hack ps --json`. An empty
+service list can still leave private file helpers to retire. Use
+`hack down --recover` to stop that instance before retrying the start.
 Cancellation and timeout forward signals to the owned process group. Completion
 requires the group to be absent; a hook that leaves descendants is uncertain.
 

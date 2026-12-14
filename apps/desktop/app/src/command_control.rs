@@ -211,23 +211,48 @@ fn command_core(
     .map_err(|e| e.to_string())
 }
 
-fn diagnosis(output: &str) -> Option<String> {
-    // Use the most recent CLI hint or error. Terminal formatting has
-    // already stripped ANSI escapes and joined soft wraps.
-    ["hint ", "error "].into_iter().find_map(|prefix| {
-        output.lines().rev().find_map(|line| {
-            line.trim_start()
-                .strip_prefix(prefix)
-                .or_else(|| {
-                    line.trim_start()
-                        .strip_prefix(prefix.trim_end())?
-                        .strip_prefix(':')
-                })
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.chars().take(300).collect())
-        })
-    })
+fn diagnosis(output: &str, control: &str) -> Option<String> {
+    // The terminal has removed ANSI escapes and joined soft wraps. Only
+    // pair adjacent CLI messages from this run, never arbitrary output.
+    fn message<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+        let rest = line.trim_start().strip_prefix(prefix)?;
+        let text = rest
+            .strip_prefix(' ')
+            .or_else(|| rest.strip_prefix(':'))?
+            .trim();
+        (!text.is_empty()).then_some(text)
+    }
+
+    let setup = control.starts_with(crate::setup_command::CONTROL_PREFIX);
+    let mut lines = output.lines().rev();
+    let mut last_error = None;
+    while let Some(line) = lines.next() {
+        if let Some(hint) = message(line, "hint") {
+            // A hint like "Stop the other app" loses its meaning as soon
+            // as the drawer closes. Keep a short matching cause with it.
+            if setup
+                && let Some(error) = lines.next().and_then(|l| message(l, "error"))
+                && !hint.contains(error)
+            {
+                let separator = if error.ends_with(['.', '!', '?']) {
+                    " "
+                } else {
+                    ". "
+                };
+                if error.chars().count() + separator.len() + hint.chars().count() <= 300 {
+                    return Some(format!("{error}{separator}{hint}"));
+                }
+            }
+            return Some(hint.chars().take(300).collect());
+        }
+        if let Some(error) = message(line, "error") {
+            last_error.get_or_insert(error);
+            if setup {
+                break;
+            }
+        }
+    }
+    last_error.map(|text| text.chars().take(300).collect())
 }
 
 impl HackApp {
@@ -358,7 +383,10 @@ impl HackApp {
             Some(ExitInfo::Unknown) | None => CommandExit::StatusUnavailable,
         };
         let reason = exit_failed(&exit)
-            .then(|| term.output_text().and_then(|output| diagnosis(&output)))
+            .then(|| {
+                term.output_text()
+                    .and_then(|output| diagnosis(&output, &run.props.id))
+            })
             .flatten();
         self.finish_drawer_command(id, exit, reason, cx);
     }
@@ -830,6 +858,8 @@ pub(crate) fn render_with_run(
                 }
                 _ => diagnosis.as_ref(),
             };
+            let reason = reason
+                .filter(|text| !crate::setup_screen::shows_failure_note(app, &props.id, text));
             control = control.when_some(reason, |control, reason| {
                 control.child(
                     div()
@@ -1260,15 +1290,47 @@ mod tests {
     }
 
     #[test]
+    fn setup_pairs_a_short_error_only_with_its_own_hint() {
+        let note = |output: &str| diagnosis(output, "setup:routing");
+        assert_eq!(
+            note("error: Busy\nhint: Try again\nexit 1").as_deref(),
+            Some("Busy. Try again")
+        );
+        assert_eq!(
+            note("error Busy\nnext step\nhint Retry").as_deref(),
+            Some("Retry")
+        );
+        assert_eq!(
+            note("error Busy\nhint Busy. Try again").as_deref(),
+            Some("Busy. Try again")
+        );
+        assert_eq!(
+            note("hint Old advice\nerror New failure").as_deref(),
+            Some("New failure")
+        );
+        assert_eq!(
+            note(&format!("error {}\nhint Retry", "é".repeat(300))).as_deref(),
+            Some("Retry")
+        );
+        assert_eq!(
+            note(&format!("hint {}", "é".repeat(301)))
+                .unwrap()
+                .chars()
+                .count(),
+            300
+        );
+    }
+
+    #[test]
     fn failure_diagnosis_prefers_the_last_cli_hint() {
         assert_eq!(
-            diagnosis("error: something failed\nhint Try again\nexit 1").as_deref(),
+            diagnosis("error: something failed\nhint Try again\nexit 1", "health").as_deref(),
             Some("Try again")
         );
         assert_eq!(
-            diagnosis("error Failed to run").as_deref(),
+            diagnosis("error Failed to run", "health").as_deref(),
             Some("Failed to run")
         );
-        assert_eq!(diagnosis("errors reported\nexit 1"), None);
+        assert_eq!(diagnosis("errors reported\nexit 1", "health"), None);
     }
 }

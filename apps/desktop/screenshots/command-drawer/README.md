@@ -1,8 +1,10 @@
 # Command drawer captures
 
-The current frames were captured at 2× from the native macOS app built at
-`f60ac2e0e60be157cf84d2340ce6aff3867e6213`. The fixture runner uses synthetic
-Setup reports and real embedded terminal sessions with the built-in palette.
+The native macOS app captured these frames at 2× with synthetic Setup reports
+and real embedded terminal sessions using the built-in palette. The h11 and
+failed h13 frames show the same port 53 error and suggested fix before and
+after closing the drawer. The other frames in the table come from
+`f60ac2e0e60be157cf84d2340ce6aff3867e6213`.
 
 | State | Light | Dark |
 | --- | --- | --- |

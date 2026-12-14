@@ -33,8 +33,10 @@ flowchart TD
 
 ## What changes
 
-- **Compose stays the default backend.** Nothing moves to the native backend
-  unless you opt in to the [native preview](native/start.md) on Apple Silicon.
+- **You can keep using Compose.** Upgrading the CLI does not migrate your
+  Docker data or move existing projects to the [native preview](native/start.md).
+  On Apple Silicon, the default for new projects in stable v5 still depends on
+  release testing.
 - **Sessions need tmux.** zellij is no longer supported.
 - **Env files move to a YAML layout.** Migration is a separate, reversible step,
   and it keeps your old files until you ask it to remove them.

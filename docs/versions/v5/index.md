@@ -61,17 +61,24 @@ each page distinguishes the compatibility audit from its original execution note
 
 ## Native engine (preview)
 
-An opt-in preview included in the standard Apple Silicon install. It runs the
-same Compose file in a lightweight Linux VM
-that Hack manages, without a Docker app. Compose stays the default. We make no
-speed, memory or battery claim for native.
+An opt-in preview for Apple Silicon Macs powered by bundled **Hack VMM**
+(`hack-vmm` with `libkrun`). Published stable (`v4.3.1`) uses Docker Compose.
+The separate `v5.0.0-next.38` `hack-next` command
+(`"$HOME/.hack-next/bin/hack-next"`, installed under `~/.hack-next` without
+editing `PATH`) selects **native on Apple Silicon macOS unless overridden**
+with its receipt-owned homes (pass `HACK_RUNTIME_BACKEND=compose` to run the
+candidate on Compose, sharing `~/.hack` with stable — stop stable `hackd`
+first; on Linux, `hack-next` uses Compose only). Existing Compose users can
+keep Compose and their existing data; the future stable v5 default on Apple
+Silicon stays conditional on qualification. We make no speed, memory or
+battery claim for native.
 
-- [Try native on Apple Silicon](native/start.md): enable, prepare, start and return to Compose.
-- [Overview](native/overview.md): what it is, what it is not, and why to try it.
+- [Try native on Apple Silicon](native/start.md): enable, prepare, start, wait for readiness (`--wait`), recover and return to Compose.
+- [Overview](native/overview.md): what Hack VMM is, config format vs engine choice, and why to try it.
 - [Native preflight](native/preflight.md): list blockers before starting a Compose project on native.
 - [Run an existing Compose project on native](native/existing-compose-project.md): the settings file, opt-ins, HTTPS beside the Compose proxy and the native CA.
-- [Prepare the runtime](native/setup.md): explicit setup, under verification.
-- [Follow native service logs](native/log-follow.md): live observation, under verification.
+- [Prepare the runtime](native/setup.md): explicit setup for bundled Hack VMM and pinned dependencies (real-VM acceptance under verification).
+- [Follow native service logs](native/log-follow.md): live observation (real-VM acceptance under verification).
 - [What works and known limits](native/limits.md)
 
 ## Work with an agent

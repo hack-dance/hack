@@ -5,8 +5,8 @@ existing setup — instead of doing it by hand. One canonical onboarding prompt 
 every entry point below; the content lives in the CLI, so it is always current for
 your installed version.
 
-Every entry point calls the same builder with the same repo inventory. For the same
-repo, `hack init --with`, `hack agent onboard`, `hack agent init`, and the
+Every entry point calls the same builder with the same repo inventory (Compose format). For the same
+repo, `hack init --compose --with`, `hack agent onboard`, `hack agent init`, and the
 `hack-init` MCP prompt (with `repoRoot`) produce byte-identical prompt content; each
 adds at most a fixed framing line. The mode follows the repo: `existing-project`
 when `.hack/` exists (project name and dev host come from its config),
@@ -16,16 +16,16 @@ when `.hack/` exists (project name and dev host come from its config),
 
 | You have | Use |
 | --- | --- |
-| A fresh repo + an agent CLI installed | `hack init --with claude` or `hack init --with codex` |
+| A fresh repo + an agent CLI installed (Compose format) | `hack init --compose --with claude` or `hack init --compose --with codex` |
 | An existing hack project | `hack agent onboard` (prints the prompt) |
 | An agent session with the `hack` plugin installed | `/hack-init` |
 | A no-shell client with Hack MCP explicitly installed (`hack-mcp` plugin or `hack setup mcp`) | the `hack-init` MCP prompt |
 
-## New repo: `hack init --with`
+## New repo: `hack init --compose --with`
 
 ```bash
 cd /path/to/repo
-hack init --auto --with claude   # or: --with codex
+hack init --auto --compose --with claude   # or: --with codex
 ```
 
 - Runs the normal init, then launches the agent CLI interactively with the full

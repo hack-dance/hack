@@ -14,7 +14,7 @@ Docker Compose v2.
 
 ## Until 5.0 is stable: the pages install the v5 prerelease
 
-These pages install the v5 prerelease (`5.0.0-next.34`) with its own installer,
+These pages install the v5 prerelease (`5.0.0-next.38`) with its own installer,
 `hack-next-install.sh`. It needs `curl` and no sudo, installs the command
 `hack-next` under `~/.hack-next`, and does not change PATH or your shell
 profile. Every command on these pages is therefore `hack-next`, run as
@@ -151,7 +151,9 @@ guide as a starting point.
   fresh Docker engine. On restore, run `hack-next global up --no-interactive`
   before `hack-next up` if the proxy is already installed. Recipes that run
   `global install` on each start also restart the proxy. Check the route after
-  starting the project. The pinned `up` can report success with the proxy stopped.
+  starting the project. Earlier `5.0.0-next.34` and `5.0.0-next.35` builds could
+  report success with the proxy stopped; `5.0.0-next.38` refuses here until the
+  proxy is up.
 
 For env-only use without containers (resolving values, running host commands),
 see [Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
@@ -204,5 +206,5 @@ When something is missing, it stops with one line that says what and what to do
 | `E_DOCKER_UNAVAILABLE` "The Docker engine is not reachable…" | The CLI is there, but no engine answers (not started, or `DOCKER_HOST` points elsewhere). | Start the engine (in a container sandbox, `dockerd` must already run or be started by the environment's setup), then retry. |
 | `E_DOCKER_UNAVAILABLE` "…Hack needs the Docker Compose v2 plugin" | `docker compose version` fails. | Install the Compose plugin (`docker-compose-v2` or `docker-compose-plugin` on Ubuntu and Debian). |
 | `E_GLOBAL_INFRA_DOWN` "This project joins Hack's shared network hack-dev…" | A service that this `up` starts joins Hack's shared network, and `hack global install` has not run on this Docker engine yet. | Run `hack global install` once. Creating the network and starting the proxy need no sudo; its DNS and certificate trust steps can ask for it and can be skipped. |
-| `E_GLOBAL_INFRA_DOWN` "Global proxy is stopped (caddy, coredns)…" | Hack's proxy containers exist but are stopped, as after a sandbox restart or snapshot restore. `5.0.0-next.34` (which these pages install) and `5.0.0-next.35` do not refuse here: they start the project anyway, and nothing answers on ports 80 and 443. Later releases refuse. | Run `hack global up`, then retry and check the route. |
+| `E_GLOBAL_INFRA_DOWN` "Global proxy is stopped (caddy, coredns)…" | Hack's proxy containers exist but are stopped, as after a sandbox restart or snapshot restore. Earlier `5.0.0-next.34` and `5.0.0-next.35` builds started the project anyway without ports 80/443 answering; `5.0.0-next.38` refuses here until the proxy is up. | Run `hack global up`, then retry and check the route. |
 | `E_ENV_KEY_MISSING` "Missing project env key at …" | The project has encrypted values and this checkout has no key. | Provide the same key as `HACK_ENV_SECRET_KEY` through the environment's secret settings, or copy `.hack.secret.key` from a checkout that has it. A new key cannot decrypt existing values. |

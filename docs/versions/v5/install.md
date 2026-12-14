@@ -1,13 +1,28 @@
 # Install
 
 Start here: **1. Install** → [2. First project](getting-started.md).
-Using v4? Follow [Upgrade from v4](upgrade.md) instead of a fresh install.
 
-For an opt-in `hack-next` channel, see [candidate installation](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md).
-The candidate manager can install and upgrade while MCP servers or host exec
-sessions run. Existing processes keep their version; new launches use the upgraded
-selection. `hack-next upgrade check` and `hack-next doctor` report observed processes
-still running older bundles.
+**Choose the version you want to run.**
+
+- **Stable v4.3.1** uses Docker Compose. Install `hack` below, then follow
+  [the v4 guide](/docs/v4). If you already use v4, read
+  [Upgrade from v4](upgrade.md) before changing versions.
+- **v5.0.0-next.38** is a separate download. Follow
+  [Install the prerelease](native/install.md). On Apple Silicon macOS the
+  launcher selects Hack VMM and private CLI and runtime homes by default.
+  Set `HACK_RUNTIME_BACKEND=compose` to use Compose and your regular Hack
+  home. On Linux it runs Compose only.
+  The default for a future stable v5 on Apple Silicon is still under review.
+
+After installation, check the version for your channel. The candidate installer
+leaves `PATH` alone.
+
+```sh
+# Stable
+hack --version
+# Prerelease
+"$HOME/.hack-next/bin/hack-next" --version
+```
 
 If a candidate install stops before the new version is selected, check
 `"$HOME/.hack-next/bin/hack-next" --manager status` and keep both versions.
@@ -17,165 +32,177 @@ data a newer version uses.
 
 ## Before you install
 
-Hack runs your project's services with Docker Compose. You need a running
-Docker-compatible engine with Docker Compose:
+For [native on Apple Silicon](#turn-on-the-native-engine-preview), you can skip
+Docker and the Compose machine setup. For Compose, check the engine and plugin.
 
 ```sh
 docker info
 docker compose version
 ```
 
-Hack supports macOS (Apple Silicon and Intel) and Linux (x86_64 and arm64,
-glibc). On Linux, read [Linux host setup](../guides/linux-setup.md) and
-[Linux certificate trust](../guides/linux-certificate-trust.md) before the
-machine setup step below.
+Choose the download for your system.
+
+| Release | macOS | Linux |
+| --- | --- | --- |
+| Stable v4.3.1 | Apple Silicon or Intel | x86_64 |
+| v5.0.0-next.38 | Apple Silicon only | glibc x86_64 or arm64, Compose only |
+
+See [Linux host setup](../guides/linux-setup.md) and
+[certificate trust](../guides/linux-certificate-trust.md).
 
 ## Install the CLI
 
-With Homebrew (macOS or Linux):
+These commands install **stable**. For Homebrew, run
 
 ```sh
 brew install hack-dance/tap/hack
-```
-
-Without Homebrew, use the release installer. It installs `~/.hack/bin/hack`,
-offers to add that directory to your `PATH`, and offers to run
-`hack global install` for you:
-
-```sh
-curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh | bash
-```
-
-To review the script before it runs, download it first:
-
-```sh
-curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh \
-  --output hack-install.sh
-less hack-install.sh
-bash hack-install.sh
-```
-
-The installer checks the downloaded archive against a SHA-256 before it unpacks
-or runs anything, and stops on a mismatch. The digest never comes from inside
-the archive. It is, in order:
-
-1. `HACK_INSTALL_SHA256`, if you set it;
-2. the digest written into the installer for the release it was published with;
-3. the `hack-<version>-SHA256SUMS` file of that release, fetched from GitHub.
-
-Which release it installs: a version you pass as its argument
-(`bash hack-install.sh 5.0.0`, or `curl ... | bash -s -- 5.0.0`), else
-`HACK_INSTALL_TAG` or `HACK_INSTALL_VERSION`, else the release the installer
-was downloaded from. So an installer fetched from one release's download URL
-installs that release; only the `releases/latest` copy follows the latest
-release. The same holds for `hack-codex-install.sh`.
-
-`HACK_RELEASE_BASE_URL` points the archive download at a mirror. It does not
-change where the digest comes from, so a mirror cannot swap the archive. This
-protects against a changed archive; it still trusts the GitHub release itself.
-
-On a host that cannot reach GitHub, set all three: the mirror, the version and
-the digest (lowercase hex) from the release's `hack-<version>-SHA256SUMS` file:
-
-```sh
-HACK_RELEASE_BASE_URL=https://mirror.example/hack \
-HACK_INSTALL_VERSION=<version> \
-HACK_INSTALL_SHA256=<sha256> \
-  bash hack-install.sh
-```
-
-Releases published before this check have no checksum file, and their own
-installers do not verify the archive. To install one, run the current installer
-with `HACK_INSTALL_VERSION` and a `HACK_INSTALL_SHA256` from a source you trust.
-
-The installer keeps its download in a temporary folder under `TMPDIR` (`/tmp` when
-unset), on Linux and macOS, and removes it when it exits.
-
-Check the install:
-
-```sh
 hack --version
 ```
 
+For the standalone install, download and read the script first.
+
+```sh
+curl -fsSL https://github.com/hack-dance/hack/releases/download/v4.3.1/hack-install.sh \
+  --output hack-install.sh
+less hack-install.sh
+```
+
+The [v4.3.1 installer](https://github.com/hack-dance/hack/releases/tag/v4.3.1)
+downloads the archive and unpacks it **without checking its SHA-256**.
+It uses `HACK_INSTALL_TAG`, then `HACK_INSTALL_VERSION`, then the latest stable
+release. A version passed as an argument and `HACK_INSTALL_SHA256` have no
+effect in this script. Downloading the script from a tagged release alone
+does not pin the archive. If you need archive verification, use Homebrew or
+verify the archive against the release digest yourself before unpacking it.
+
+To install that version with the reviewed v4 script, run
+
+```sh
+HACK_INSTALL_TAG=v4.3.1 bash hack-install.sh
+"$HOME/.hack/bin/hack" --version
+```
+
+On a Mac, the installer may ask to install Homebrew dependencies. It can
+also offer to edit your shell profile for `PATH` and `HACK_ASSETS_DIR`
+and run `hack global install`. Review each prompt before accepting.
+
+### Archive verification in the v5 stable installer
+
+These instructions apply only to an installer distributed with a stable v5
+release. The separate `hack-next` bootstrap verifies its own pinned manager.
+
+The v5 installer checks the archive before unpacking it. It uses
+`HACK_INSTALL_SHA256` if set, then the embedded digest for its own release,
+then the requested release's `hack-<version>-SHA256SUMS` file from GitHub.
+The first version argument takes precedence over `HACK_INSTALL_TAG` and
+`HACK_INSTALL_VERSION`. If you omit all three, it uses the release that
+supplied the installer. The same rules apply to `hack-codex-install.sh`.
+
+`HACK_RELEASE_BASE_URL` changes the archive URL only. For an offline mirror,
+set it along with `HACK_INSTALL_VERSION` and `HACK_INSTALL_SHA256`. Use the
+lowercase hex digest from a trusted source. Older releases may have no
+checksum file. The v5 installer removes its temporary download on exit.
+
 ## Set up the machine
 
-Run this once per machine. It creates `~/.hack`, starts the shared proxy and
-local DNS, and trusts Hack's local certificate authority so
-`https://*.hack.local` works in your browser:
+Skip this section for Hack VMM. For Compose, use the CLI that will run
+your projects. Start Docker first. Setting up the shared proxy, DNS and
+certificate trust can require your administrator password.
+
+**Stable v4.3.1** uses `.hack` and `.hack.gy`. If the installer skipped
+setup, run this command once with stable Hack.
 
 ```sh
 hack global install
 ```
 
-Read the prompts for DNS and certificate trust. Some steps need your
-administrator password.
+Continue with [the v4 guide](/docs/v4). This version does not set up
+`.hack.local` for new v5 projects.
 
-- To see every step, including the exact commands that run as root, without
-  running anything: `hack global install --plan --json`. For certificate trust
-  alone: `hack global trust --plan --json`.
-- On macOS, a non-interactive run skips the optional `chafa` and `mkcert` and
-  prints how to install them. If DNS needs `dnsmasq`, it stops with
-  `E_INTERACTIVE_REQUIRED` and prints `brew install dnsmasq`. Pass
-  `--install-brew-deps` to let Hack install them with Homebrew.
-- Log history (Loki, Alloy and Grafana) is opt-in. Add it any time with
-  `hack global up --logging`.
+**v5.0.0-next.38** uses `.hack.local` for new projects. You can start with
+the prerelease alone, including on Linux arm64. On a machine with v4,
+[stop the stable daemon](native/install.md#stop-stable-hackd-before-a-compose-run)
+before using the candidate on Compose. Both use the same Hack home by
+default. Do not run them against it at the same time.
 
-If something looks wrong, run `hack doctor`. Then continue to
-[First project](getting-started.md).
+Preview the v5 changes first. Run the last command only after reviewing
+the plan and the changes to your shared setup.
+
+```sh
+HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" global install --plan --json
+HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" global trust --plan --json
+HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" global install
+```
+
+For a standard v5 build on Compose, use `hack` in place of the candidate
+launcher. In both cases, keep the Compose selection for every command.
+If setup reports a problem, run `doctor` with that same CLI.
+
+On macOS, a noninteractive v5 install skips optional `chafa` and `mkcert`.
+If setup reports `E_INTERACTIVE_REQUIRED` for DNS, run `brew install dnsmasq`
+and retry, or use `global install --install-brew-deps` to allow Homebrew
+installation. For optional log history use `global up --logging`.
+
+Continue to [First project](getting-started.md) for v5.
 
 ## Desktop app
 
-Hack Desktop is a preview app for macOS and Linux. It is a window over the
-`hack` CLI and `hackd` you installed above, so install the CLI first.
+Hack Desktop is a preview app for macOS and Linux. It uses the local CLI
+and daemon. Check the supported version and install the matching CLI first.
 [Install Hack Desktop](guides/install-desktop.md) shows which download to pick,
 how to install it and how to check it.
 
 ## Update
 
-Compose is the default backend on every platform. Updates keep your projects,
-settings and Docker volumes.
+Follow the channel you installed.
 
-- Homebrew: `brew upgrade hack-dance/tap/hack`
-- Release installer: `hack update`. It checks the archive against the SHA-256
-  that GitHub records for the release file, and refuses a release that has none.
+- Homebrew uses `brew upgrade hack-dance/tap/hack`.
+- The standalone stable install uses `hack update`. On v4.3.1,
+  `hack update --check --json` checks for updates. A stable update does not
+  select a prerelease. Read [Upgrade from v4](upgrade.md) before upgrading
+  across major versions.
+- For a prerelease, [use the candidate manager](native/install.md#upgrade-roll-back-and-return-to-stable).
+  The .38 manager requires running candidate commands to finish before switching
+  versions.
 
-To check for a newer release without changing anything, run
-`hack update --check --json --observe`. It prints the right upgrade command for
-your install.
-
-Installing a new CLI does not replace a running daemon. If `hackd` was running,
-run `hack daemon start --json` after a Homebrew upgrade; it restarts the daemon
-on the new version. `hack update` does this for you when the daemon runs as a
-login service.
+The v5 CLI adds `hack update --check --json --observe` to show the upgrade
+command for your installation. Its stable updater checks GitHub's SHA-256
+digest and refuses an archive without one. A CLI update can leave the old
+daemon running. On v4.3.1, restart it with `hack daemon stop` followed by
+`hack daemon start`. For a standard v5 installation run `hack daemon start --json`
+to start the current version.
 
 ## Remove Hack
 
-Stop your projects with `hack down` first. If you installed the login daemon,
+For a standard installation, stop your projects with `hack down` first. If you installed the login daemon,
 run `hack daemon stop` and `hack daemon uninstall`.
 
 - Homebrew: `brew uninstall hack-dance/tap/hack`
 - Release installer: remove `~/.hack/bin/hack`. Keep the rest of `~/.hack` if
   you want its configuration and keys.
 
-Removing the CLI does not undo host DNS or certificate trust, and does not
-remove project files or Docker volumes.
+Removing the CLI leaves host DNS, certificate trust, project files and Docker
+volumes in place. For the separate prerelease installation, follow
+[Return to stable](native/install.md#upgrade-roll-back-and-return-to-stable).
 
 ## Turn on the native engine (preview)
 
-The standard Apple Silicon macOS install includes the native engine. Hack uses
-Compose by default. Stop a running project on its current engine before changing
-the setting. Native and Compose keep separate volumes and images.
+Use the [v5 candidate](native/install.md) on an Apple Silicon Mac. Stop the
+project on its current engine first. Native and Compose use separate volumes
+and images. Switching engines does not copy data.
 
 ```sh
-hack config set runtime.engine native          # current project
-hack native setup                             # prepare the VM runtime once
-hack status
+"$HOME/.hack-next/bin/hack-next" native setup
 ```
 
-Native projects do not need Docker. Without a `docker` executable on the current `PATH`,
-`hack global install` skips its Docker steps (networks, proxy, DNS and logging
-containers) in one line and still succeeds. Until `hack native setup` has run,
-`hack status` and `hack doctor` say the native runtime is not set up yet.
+Review the download prompt. From a project with a native-format
+`.hack/hack.config.json`, run `"$HOME/.hack-next/bin/hack-next" config validate`.
+For a project with a Compose file, run
+`"$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project`.
+[Try native](native/start.md) explains how to read that preflight report.
+The launcher selects native by default, including for `doctor` and `config`.
+It needs no change to `runtime.engine`. Stable
+v4.3.1 has no Hack VMM and cannot run `hack config set runtime.engine native`.
 
 ### What the native engine needs
 
@@ -184,13 +211,19 @@ checks the Mac and refuses the start if there is not enough room:
 
 | What | Needs | Why |
 | --- | --- | --- |
-| Free disk, first start | 58 GiB | 42 GiB reserved for the VM's two disks (32 GiB storage and 10 GiB overlay), plus a 16 GiB reserve for macOS. |
-| Free disk, later starts | 16 GiB | The VM's disks are already in place, so only the reserve is needed. |
+| Free disk, first start or full disk check | 58 GiB | 42 GiB for the VM's disks (32 GiB storage and 10 GiB overlay), plus a 16 GiB reserve for macOS. |
+| Free disk, verified VM | 16 GiB | Hack verified a running VM or a clean stop, its owner and its disks. |
 | Available memory | 10 GiB | Free memory plus file cache: 6 GiB for the VM, 2 GiB for the process that runs it and 2 GiB left for macOS. |
 | Machine state | settled | Critical or unreadable memory pressure, a thermal or performance warning, or swapping while the start is checked refuses it. |
 
-A VM that is already running is not checked again: a start joins it and needs
-no new disk or memory.
+Starting another project normally joins the running VM.
+
+After an upgrade, rollback or interrupted stop, Hack may be unable to
+verify a clean stop with the current runtime. It then asks for the full
+58 GiB even if both disks exist. The words “first native start” describe
+the space check. Hack can still reuse the existing disks once the check
+passes. Free the space in the message and keep the VM files and receipts
+in place.
 
 A refused start says which number fell short, and starts nothing:
 
@@ -198,11 +231,13 @@ A refused start says which number fell short, and starts nothing:
 Native start refused (admission_rejected): the native VM was not started. Free disk is 55.7 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run the command again.
 ```
 
-`hack doctor` reports the same check, with the same numbers, as
-`native start capacity`, so you can see it before you try a start. The numbers
-are fixed in this release; there is no setting or flag that skips the check.
+Before starting the VM, run `"$HOME/.hack-next/bin/hack-next" doctor` and
+look for `native start capacity`. Doctor estimates the space needed from the
+recorded VM state. The launcher checks again before starting the VM. There
+is no setting or flag that skips the check.
 
-Use `hack config set --global runtime.engine native` to set the machine default.
-A project setting overrides the machine default. Set
-`HACK_RUNTIME_BACKEND=compose` or `HACK_RUNTIME_BACKEND=native` to override both
-settings for one command. See [native setup and first start](native/start.md).
+On a standard v5 build that includes the native engine, `runtime.engine` in
+the project overrides the machine setting. `HACK_RUNTIME_BACKEND=compose`
+or `HACK_RUNTIME_BACKEND=native` overrides both for one command. The
+[prerelease launcher](native/install.md#test-both-backends) sets this selector
+for you.

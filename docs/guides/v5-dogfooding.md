@@ -2,8 +2,9 @@
 
 > Contributor reference: this page documents internal project-qualification procedures for Hack contributors rather than general end-user CLI documentation.
 
-Test the native backend on Apple Silicon macOS through the separate
-`hack-next` channel. The [release qualification plan](v5-release-readiness.md)
+Stable v4.3.1 `hack` uses Compose. Test the native backend on Apple Silicon
+macOS through the separate `hack-next` channel.
+The [release qualification plan](v5-release-readiness.md)
 covers the intended stable default and its fallback. Use native only for
 projects you have qualified. Keep running other projects on stable `hack` until
 each project's actual workflow passes on native. Publishing a prerelease or passing hosted CI does not establish application

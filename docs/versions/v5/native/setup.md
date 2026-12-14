@@ -1,13 +1,26 @@
 # Prepare the native runtime
 
-The native backend is an opt-in preview for Apple Silicon Macs. Prepare its
-runtime with `hack native setup`. Setup success does not prove that a VM
-or your application works. Use a disposable project and synthetic data. Read
-[the limits](limits.md) first.
+The native backend is an Apple Silicon preview using bundled **Hack VMM**
+(`hack-vmm`). Published stable (`v4.3.1`) uses Docker Compose. On the separate
+`v5.0.0-next.38` `hack-next` candidate channel (`"$HOME/.hack-next/bin/hack-next"`),
+Apple Silicon selects native unless overridden (`HACK_RUNTIME_BACKEND=compose`
+uses Compose and shares `~/.hack` with stable — stop stable `hackd` first);
+Linux uses Compose only. Existing Compose users can keep Compose and their data,
+and the future stable v5 default on Apple Silicon remains conditional on
+qualification. Native setup and real-VM acceptance remain **under verification**:
+setup success does not prove that a VM or your application works. Use a
+disposable project and synthetic data. Read [the limits](limits.md) first.
 
-The [standard Apple Silicon installation](../install.md#turn-on-the-native-engine-preview)
-includes the native executor and VM provider. Run `hack native setup` to
-prepare your native runtime home.
+```sh
+"$HOME/.hack-next/bin/hack-next" native setup
+# Noninteractive runs require explicit download consent:
+"$HOME/.hack-next/bin/hack-next" native setup --accept-downloads --json
+```
+
+Use the same launcher for setup and project commands. The examples below
+use `hack native setup` as shorthand for the v5 command above. In a shell,
+set `CANDIDATE="$HOME/.hack-next/bin/hack-next"` for examples that use
+`"$CANDIDATE"`. The [stable v4 installation](../install.md) runs Compose.
 
 Apple Silicon release and candidate builds automatically assemble and verify the
 standalone `hack-vmm` provider archive (`scripts/prepare-vmm-provider-archive.ts`),
@@ -101,7 +114,7 @@ nothing and prints one line saying that the image builder is not installed. To
 add it, give the download consent:
 
 ```sh
-hack native setup --accept-downloads
+"$HOME/.hack-next/bin/hack-next" native setup --accept-downloads
 ```
 
 On such a home this adds the pinned builder and Caddy if missing. The provider, engine and
@@ -129,7 +142,7 @@ record `.hack-local/providers/buildx.json`). Remove them, then run
 Supply both inputs from the matching pinned release (`hack-vmm`, `libkrun`, `libkrunfw.5.dylib`, and its guest rootfs and disk templates ship directly inside both `hack-next` prerelease bundles and stable native bundles):
 
 ```sh
-hack native setup \
+"$HOME/.hack-next/bin/hack-next" native setup \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools
 ```
@@ -138,7 +151,7 @@ To prepare the image builder too, add the pinned `buildx` release file that
 `provider-pins.json` names:
 
 ```sh
-hack native setup \
+"$HOME/.hack-next/bin/hack-next" native setup \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools \
   --builder /absolute/docker-buildx
@@ -169,14 +182,12 @@ move receipts, disks or project data. Keep each home with its matching executor.
 
 ## Older setup-only homes
 
-This applies only to a `hack-next` home from next.16. If you ran next.16's `runtime setup` and never started a project, finish setup,
-run `up` then `down` with that same next.16 launcher, and confirm its runtime is
-`stopped` before upgrading or uninstalling. Older executors cannot prove
-setup-only quiescence; do not delete receipts to bypass a refusal. See the
+If an older `hack-next` home ran setup before the `hack native setup` frontend
+command existed and never started a project, finish setup, run `up` then `down`
+with that same launcher, and confirm its runtime is `stopped` before upgrading
+or uninstalling. Older executors cannot prove setup-only quiescence; do not
+delete receipts to bypass a refusal. See the
 [upgrade and recovery reference](full-reference.md#manual-candidate-upgrade-and-rollback).
-
-The frontend command above needs next.17 or later; an installed next.16 keeps
-the [older setup procedure](https://github.com/hack-dance/hack/blob/b21c3b189841c1a3cbb8af2b76414fa347dc7057/docs/native/try-it.md).
 
 After preparation, continue with [Check before starting](start.md#check-before-starting).
 Setup success is not proof that the project starts, retains data or switches

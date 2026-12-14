@@ -7,7 +7,7 @@ set -eu
 export HACK_NO_INTERACTIVE=1
 repo=$(pwd -P)
 tools="$(dirname "$repo")/.$(basename "$repo")-tools"
-hack_version=5.0.0-next.34
+hack_version=5.0.0-next.38
 hack="$tools/hack-next/bin/hack-next"
 mkdir -p "$tools"
 
@@ -18,10 +18,10 @@ else
   # The installer is checked against the release's INSTALLER-SHA256SUMS; it
   # then checks the manager it downloads and the bundle against their digests.
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
     --output "$tmp/hack-next-install.sh"
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/INSTALLER-SHA256SUMS \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/INSTALLER-SHA256SUMS \
     --output "$tmp/INSTALLER-SHA256SUMS"
   (cd "$tmp" && grep ' hack-next-install.sh$' INSTALLER-SHA256SUMS | sha256sum --check --quiet)
   sh "$tmp/hack-next-install.sh" --root "$tools/hack-next"

@@ -126,8 +126,8 @@ export const INSTRUCTION_SECTIONS: readonly InstructionSection[] = [
     title: "Native engine (preview)",
     surfaces: [],
     bullets: [
-      "The native engine is an opt-in preview on Apple Silicon macOS. It runs services in Hack's own Linux VM, needs no Docker, and ships in the standard Apple Silicon install. Compose stays the default everywhere; on Linux and Intel macOS the native engine is unavailable.",
-      "Select it with `hack config set runtime.engine native` (this project) or `hack config set --global runtime.engine native` (machine default; a project setting wins). `HACK_RUNTIME_BACKEND=compose` or `HACK_RUNTIME_BACKEND=native` overrides both for one command. `hack config get runtime.engine --json` shows the configured and active engine.",
+      'The native engine is a preview on Apple Silicon macOS powered by Hack\'s bundled Hack VMM (`hack-vmm` with `libkrun`). It runs services in a Linux VM without Docker. Hack v4 stable releases run Compose only; existing Compose users can keep Compose and their existing data, and the future stable v5 default on Apple Silicon remains conditional on qualification. On the separate `hack-next` v5 candidate channel (`5.0.0-next.N`, invoked via `"$HOME/.hack-next/bin/hack-next"` because installation does not edit `PATH`), Apple Silicon selects native unless overridden (`HACK_RUNTIME_BACKEND=compose` runs the candidate on Compose and shares `~/.hack` with stable — stop stable `hackd` first), while Linux `hack-next` uses Compose only. On Linux and Intel macOS the native engine is unavailable.',
+      "On v5 builds where `runtime.engine` selects the backend, choose it with `hack config set runtime.engine native` or `hack config set runtime.engine compose` (project, or `--global` for machine default; a project setting wins) — do not write `runtime.engine` with Hack v4 stable. Under `hack-next`, `runtime.engine` is ignored because the launcher sets `HACK_RUNTIME_BACKEND`; Compose mode (`HACK_RUNTIME_BACKEND=compose`) shares `~/.hack` with stable (stop stable `hackd` first). `HACK_RUNTIME_BACKEND=compose` or `HACK_RUNTIME_BACKEND=native` overrides settings for one command. `hack config get runtime.engine --json` shows the configured and active engine.",
       "Stop a running project on its current engine before changing the setting. Native and Compose keep separate volumes and images; switching moves no data.",
       "`hack native setup` prepares the pinned runtime once per machine home and starts no VM. It shows the downloads and asks for consent; a non-interactive run needs `--accept-downloads`, which is the user's consent to give.",
       "Before the first start of a Compose-format project, run `hack doctor --native-preflight --path <project-root> --json`. It is read-only and lists every blocker with a fix. Continue only when it reports `ready: true` and `runtime_review.status` is `completed`; exit 0 alone is not enough. Preflight refuses a native-format project; check that one with `hack config validate`.",
@@ -411,8 +411,8 @@ export const INSTRUCTION_SECTIONS: readonly InstructionSection[] = [
     title: "Hack documentation",
     surfaces: ["docs", "skill"],
     bullets: [
-      "Pages: `https://hack.foo/docs/v5/<page>` (for example `/docs/v5/install`, `/docs/v5/env`, `/docs/v5/reference/cli`).",
-      "As plain text: `https://hack.foo/v5/llms.txt` lists every v5 page and `https://hack.foo/v5/llms-full.txt` holds them all in one file.",
+      "Pages: `https://hack.foo/docs/v5/<page>` (for example `/docs/v5/install`, `/docs/v5/env`, `/docs/v5/reference/cli`). Append `.md` to any page URL for raw Markdown (for example `https://hack.foo/docs/v5/install.md`).",
+      "As plain text: `https://hack.foo/v5/llms.txt` lists every v5 page with `.md` links and `https://hack.foo/v5/llms-full.txt` holds them all in one file.",
       "`hack <command> --help` is the authority for the installed version's flags.",
     ],
   },

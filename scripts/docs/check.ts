@@ -358,14 +358,29 @@ if (
 
 /** v5 explains the Compose examples and the native engine selection. */
 for (const [file, facts] of [
-  ["getting-started.md", ["hack up --detach", "Compose", "native"]],
+  [
+    "getting-started.md",
+    [
+      "hack up --detach",
+      "Compose",
+      "native",
+      "HACK_RUNTIME_BACKEND=compose",
+      "hack_v5_compose init",
+    ],
+  ],
   ["core.md", ["Compose backend", "native backend", "runtime.engine"]],
   ["upgrade.md", ["Compose", "native", "Retired", "Hack Tickets", "dashboard"]],
   [
     "install.md",
     [
+      "v4.3.1 installer",
+      "without checking its SHA-256",
+      "HACK_INSTALL_TAG=v4.3.1",
       "brew install hack-dance/tap/hack",
-      "releases/latest/download/hack-install.sh",
+      "releases/download/v4.3.1/hack-install.sh",
+      'HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" global install --plan --json',
+      "brew install dnsmasq",
+      "hack daemon stop",
       "Turn on the native engine (preview)",
       "hack config set runtime.engine native",
       "HACK_RUNTIME_BACKEND=compose",
@@ -476,7 +491,9 @@ for (const text of [
   "releases/download/v4.2.4/hack-next-install.sh?download=1",
   "releases/download/unexpected/hack-next-manager-darwin-arm64)",
   "releases/download/v5.0.0-next.1/INSTALLER-SHA256SUMS",
+  "The example names `v5.0.0-next.1`",
   "V=5.0.0-next.1 # installed version",
+  "hack_version=5.0.0-next.1",
 ]) {
   let rejected = false;
   try {
@@ -494,6 +511,10 @@ for (const text of [
 }
 
 if (
+  pinnedBootstrapText(
+    "The example names `v5.0.0-next.1`.\nUpgrades from `v5.0.0-next.1`.",
+    "v5 (next.9)"
+  ) !== "The example names `v5.0.0-next.9`.\nUpgrades from `v5.0.0-next.1`." ||
   pinnedBootstrapText(
     "releases/download/v5.0.0-next.1/hack-next-install.sh",
     `v5 (next.${prerelease})`
@@ -536,7 +557,11 @@ if (
   pinnedBootstrapText(
     "V=5.0.0-next.1 # installed version",
     `v5 (next.${prerelease})`
-  ) !== `V=5.0.0-next.${prerelease} # installed version`
+  ) !== `V=5.0.0-next.${prerelease} # installed version` ||
+  pinnedBootstrapText(
+    "hack_version=5.0.0-next.1",
+    `v5 (next.${prerelease})`
+  ) !== `hack_version=5.0.0-next.${prerelease}`
 ) {
   throw new Error("Installer version-variable pinning failed");
 }
@@ -586,7 +611,24 @@ for (const [file, facts] of [
   ["reference/cli.md", ["--native-preflight"]],
   ["native/preflight.md", ["runtime_review.status", "ready: false"]],
   ["guides/proxy-network-repair.md", ["hack global up", "ok: null"]],
-  ["native/setup.md", ["under verification", "runtime setup", "next.16"]],
+  [
+    "native/setup.md",
+    [
+      "under verification",
+      "hack-vmm",
+      '"$HOME/.hack-next/bin/hack-next" native setup',
+      "hack native setup",
+      "--accept-downloads",
+    ],
+  ],
+  [
+    "native/start.md",
+    [
+      '"$HOME/.hack-next/bin/hack-next" native setup',
+      '"$HOME/.hack-next/bin/hack-next" doctor --native-preflight',
+      "HACK_RUNTIME_BACKEND=compose",
+    ],
+  ],
   [
     "native/log-follow.md",
     ["under verification", "--follow", "native_log_stopped_idle"],
@@ -598,6 +640,69 @@ for (const [file, facts] of [
       throw new Error(`Pinned release feature missing: ${file}/${fact}`);
     }
   }
+}
+for (const file of [
+  "index.md",
+  "install.md",
+  "getting-started.md",
+  "architecture.md",
+  "guides/prereleases.md",
+  "native/full-reference.md",
+  "native/install.md",
+  "native/try-it.md",
+  "core.md",
+  "release-notes.md",
+  "upgrade.md",
+  "native/overview.md",
+  "native/setup.md",
+  "native/start.md",
+  "native/existing-compose-project.md",
+] as const) {
+  const text = await Bun.file(resolve(v5Root, file)).text();
+  for (const contradiction of [
+    "uses the Compose backend by default",
+    "The standard stable Apple Silicon install includes it",
+    "Stable v5 runs projects on the Compose backend",
+    "Compose is the default for stable v5",
+    "default backend everywhere",
+    "default execution backend on every platform",
+    "default on every platform",
+    "standard stable Apple Silicon install also includes",
+    "Compose stays the default everywhere",
+    "Compose by default everywhere",
+    "will default to Compose",
+    "default backend on every platform",
+    "by default on every platform",
+    "Compose stays the default backend",
+  ]) {
+    if (text.replace(/\s+/g, " ").includes(contradiction)) {
+      throw new Error(
+        `v5 doc contradicts current hack-next / conditional v5 default policy: ${file} contains "${contradiction}"`
+      );
+    }
+  }
+}
+for (const file of [
+  "index.md",
+  "native/overview.md",
+  "native/setup.md",
+  "native/start.md",
+] as const) {
+  const text = await Bun.file(resolve(v5Root, file)).text();
+  if (!text.includes("HACK_RUNTIME_BACKEND=compose")) {
+    throw new Error(
+      `v5 doc must explain HACK_RUNTIME_BACKEND=compose for the Apple Silicon hack-next candidate: ${file}`
+    );
+  }
+}
+if (
+  (await Bun.file(resolve(v5Root, "native/start.md")).text()).includes(
+    "```sh\nhack config set runtime.engine native"
+  )
+) {
+  throw new Error(
+    "native/start.md must not lead candidate setup with bare hack config set runtime.engine native"
+  );
 }
 if (
   JSON.stringify(recipeNavigation.pages) !==

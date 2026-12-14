@@ -1,9 +1,14 @@
 # What's new in Hack 5.0
 
 Hack 5 keeps the v4 project model. Your `.hack/` folder, your encrypted env
-values, branch instances and lifecycle processes carry over. Compose is the
-default backend on every platform. Native is an opt-in preview on Apple Silicon
-macOS, included in the standard install.
+values, branch instances and lifecycle processes carry over. Published stable
+`v4.3.1` uses Docker Compose, and existing Compose users can keep Compose and
+their existing data in v5. The separate `v5.0.0-next.38` `hack-next` candidate
+(`"$HOME/.hack-next/bin/hack-next"`) bundles Hack VMM (`hack-vmm` with `libkrun`)
+and selects native on Apple Silicon macOS unless overridden
+(`HACK_RUNTIME_BACKEND=compose`, which shares `~/.hack` — stop stable `hackd`
+first), while using Compose on Linux. The future stable v5 default on Apple
+Silicon stays conditional on qualification.
 
 In short:
 

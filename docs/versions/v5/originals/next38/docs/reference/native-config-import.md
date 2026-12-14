@@ -266,9 +266,10 @@ ownership, named volumes, checkout/worktree identity or saved runtime generation
 Existing managed environment files remain untouched; their values are not copied
 into the authored candidate.
 
-NC04 adoption remains open. Locked publication, input-family transition, local and
-linked-worktree policy, unsupported intent conversion, existing resource ownership,
-volume reuse and recovery require separate implementation and acceptance.
+Full adoption remains separate from import preview. Locked publication,
+input-family transition, local and linked-worktree policy, unsupported intent
+conversion, existing resource ownership, volume reuse and recovery require
+separate implementation and acceptance.
 A successful preview is neither execution admission nor application acceptance.
 
 The separate private [legacy Compose binding prerequisite](native-compose-adoption.md)

@@ -192,8 +192,8 @@ Use `hack` as the primary interface for local-first development.
 
 ## Hack documentation
 
-- Pages: `https://hack.foo/docs/v5/<page>` (for example `/docs/v5/install`, `/docs/v5/env`, `/docs/v5/reference/cli`).
-- As plain text: `https://hack.foo/v5/llms.txt` lists every v5 page and `https://hack.foo/v5/llms-full.txt` holds them all in one file.
+- Pages: `https://hack.foo/docs/v5/<page>` (for example `/docs/v5/install`, `/docs/v5/env`, `/docs/v5/reference/cli`). Append `.md` to any page URL for raw Markdown (for example `https://hack.foo/docs/v5/install.md`).
+- As plain text: `https://hack.foo/v5/llms.txt` lists every v5 page with `.md` links and `https://hack.foo/v5/llms-full.txt` holds them all in one file.
 - `hack <command> --help` is the authority for the installed version's flags.
 
 ## Agent integration maintenance

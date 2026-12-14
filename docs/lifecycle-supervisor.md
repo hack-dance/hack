@@ -141,6 +141,13 @@ The guard leads a new session in its own process group. The authored command
 starts in a separate group within that session. Cleanup covers every live group
 in the session, so a command moving into another process group stays owned.
 
+If the guard hits an internal error while stopping, it retains the command
+lock through cleanup. It can still record `killed` if it observes SIGKILL
+when waiting for the direct command and confirms no live session members
+remain. A signal attempt, an empty census alone or a descendant's exit cannot
+supply that wait status. Otherwise the previous receipt can remain on disk.
+The guard still reports an error. Use `status` to check current liveness.
+
 The log uses the existing lifecycle reader contract:
 `UTC timestamp<TAB>service<TAB>stdout|stderr|meta<TAB>message<LF>`.
 Stdout and stderr drain independently; tabs in messages become four spaces. Lines
@@ -235,6 +242,7 @@ fixture or test supervisor process survives the suites.
 | Stopping | No non-zombie members remain | Reap child; retain terminal evidence | Exited | `stop_after_caller_closed` |
 | Stopping | Five-second grace expires, identity still matches | KILL authored session members, keeping the guard alive | KillPending | `term_ignoring_command_is_killed_after_grace` |
 | KillPending | Census confirms no live members | Guard reaps and releases command lock | Exited | `term_ignoring_command_is_killed_after_grace`, `stop_confirms_kill_after_guard_is_delayed_past_old_budget` |
+| Stopping/KillPending | Internal error, direct SIGKILL wait status and confirmed empty session | Record the command's signal before releasing its lock | Killed | `guard_records_kill_after_stop_error`, `guard_does_not_attribute_a_descendant_kill_to_the_command` |
 | Stopping/KillPending | Confirmation deadline expires with live members | Retain identity and command lock; report uncertainty | StopUnknown | `unresponsive_guard_stop_remains_unknown` |
 | Running | Project supervisor dies | Guard and durable identity remain | Running/recoverable | `supervisor_kill_then_recover_stop` |
 | Recoverable | Another start sees held command lock or live old identity | Refuse duplicate; preserve original | Recoverable | `supervisor_kill_then_recover_stop` |

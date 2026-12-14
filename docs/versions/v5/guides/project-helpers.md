@@ -26,3 +26,8 @@ existing healthy listener only when the configuration explicitly supports adopti
 shutdown must preserve externally owned processes. Confirm the helper's expected
 connection and the app's health after startup. No tunnel, public endpoint or cloud
 login is created by reading this guide.
+
+If a helper uses the supervisor and shutdown is interrupted, check
+`hack host ps` before restarting it. A saved `stopping` phase can outlast
+the helper. The supervisor can still record a forced stop during cleanup
+when it confirms that the command died from SIGKILL and its session is empty.

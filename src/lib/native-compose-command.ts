@@ -633,7 +633,7 @@ async function waitReady(opts: {
     observed: NativeComposeOwnershipObservation
   ) => void;
 }): Promise<NativeComposeOwnershipObservation | null> {
-  let retried: NativeComposeReadTimeout | undefined;
+  const retries: NativeComposeReadTimeout[] = [];
   try {
     return await waitNativeComposeStartupOwned({
       ownership: opts.ownership,
@@ -641,7 +641,7 @@ async function waitReady(opts: {
       deadline: opts.deadline,
       observed: opts.observeStorage,
       onReadRetry: (timeout) => {
-        retried = timeout;
+        retries.push(timeout);
       },
       settleNetworkMembers: true,
       ready: (state) => ready(opts.document, state, opts.generation),
@@ -649,9 +649,9 @@ async function waitReady(opts: {
         nativeComposeStartupJobFailed(opts.document, state, opts.generation),
     });
   } finally {
-    if (retried) {
-      // Report after the wait so writing diagnostics cannot consume retry time.
-      reportNativeComposeReadRetry(retried);
+    // Defer diagnostics so stderr cannot consume time needed for a fresh scan.
+    for (const timeout of retries) {
+      reportNativeComposeReadRetry(timeout);
     }
   }
 }
@@ -2532,8 +2532,7 @@ async function prepareCommand(opts: {
         options,
         current,
         previous,
-        inputs.result.plan.routes !== undefined ||
-          inputs.result.plan.open !== undefined
+        inputs.result.plan.routes !== undefined
       );
       const operation = options.operation;
       if (!startupOperation(operation)) {
@@ -2649,8 +2648,7 @@ async function unchangedUnroutedUp(opts: {
     !generation ||
     generation.inputRevision !== opts.inputs.inputRevision ||
     nativeFilePlanningRequired(opts.inputs.result.plan) ||
-    opts.inputs.result.plan.routes !== undefined ||
-    opts.inputs.result.plan.open !== undefined
+    opts.inputs.result.plan.routes !== undefined
   ) {
     return null;
   }

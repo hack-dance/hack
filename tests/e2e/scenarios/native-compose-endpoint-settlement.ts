@@ -9,6 +9,7 @@ import { openNativeComposeGenerationStore } from "../../../src/lib/native-compos
 import { READINESS_RETRY_PREFIX } from "../../../src/lib/native-compose-read-timeout.ts";
 import { createMonorepoFixture } from "../fixture.ts";
 import {
+  type CliResult,
   expect,
   expectExit,
   resolveCliSpawnArgs,
@@ -61,6 +62,38 @@ function verifyContainer(opts: {
       "Each iteration must recreate all containers and observe exactly two retry failures",
   });
   opts.previous.set(row.service, row.id);
+}
+
+/** A failed start remains a failure. Only its owned cleanup may use recovery. */
+export function profileStopArgs(
+  result?: Pick<CliResult, "exitCode" | "timedOut" | "stdout">
+): string[] {
+  const down = ["down", "--json"];
+  if (result?.exitCode !== 1 || result.timedOut) {
+    return down;
+  }
+  try {
+    const report: unknown = JSON.parse(result.stdout);
+    if (
+      isRecord(report) &&
+      report.ok === false &&
+      isRecord(report.error) &&
+      report.error.code === "E_RECOVERY_REQUIRED" &&
+      isRecord(report.error.detail)
+    ) {
+      const refusal = report.error.detail.native_compose_effect_refusal;
+      if (
+        isRecord(refusal) &&
+        refusal.stage === "compose-readiness" &&
+        refusal.reason === "probe-timeout"
+      ) {
+        return ["down", "--recover", "--json"];
+      }
+    }
+  } catch {
+    // A truncated or unrecognized report never requests recovery.
+  }
+  return down;
 }
 
 /** Fifty fresh --profile starts exercise attachment without repeating unrelated grace/storage checks. */
@@ -168,11 +201,30 @@ export const nativeComposeEndpointSettlementScenario: Scenario = {
     let identity: { composeProject: string; ownerToken: string } | null = null;
     const previous = new Map<string, string>();
     let needsStop = false;
+    let lastStart: CliResult | undefined;
     const cleanup = async () => {
       if (!needsStop) {
         return;
       }
-      const down = await cli(["down", "--json"]);
+      const stop = profileStopArgs(lastStart);
+      if (stop.includes("--recover") && !identity) {
+        // A timeout in the very first iteration still needs an inventory
+        // check for the exact fixture after the CLI performs its owned stop.
+        const store = await openNativeComposeGenerationStore({
+          projectRoot: root,
+          instance: null,
+          mode: "saved",
+        });
+        try {
+          identity = {
+            composeProject: store.identity.composeProject,
+            ownerToken: store.identity.ownerToken,
+          };
+        } finally {
+          await store.close();
+        }
+      }
+      const down = await cli(stop);
       expectExit({
         result: down,
         codes: [0],
@@ -201,6 +253,7 @@ export const nativeComposeEndpointSettlementScenario: Scenario = {
       run: async () => {
         for (let iteration = 1; iteration <= repeats; iteration++) {
           needsStop = true;
+          lastStart = undefined;
           const up = await cli([
             "--profile",
             "exercise",
@@ -208,15 +261,15 @@ export const nativeComposeEndpointSettlementScenario: Scenario = {
             "--detach",
             "--json",
           ]);
+          lastStart = up;
           expectExit({
             result: up,
             codes: [0],
             message: `Profile startup ${iteration}/${repeats}`,
           });
-          const retry = up.stderr
+          for (const retry of up.stderr
             .split("\n")
-            .find((line) => line.startsWith(READINESS_RETRY_PREFIX));
-          if (retry) {
+            .filter((line) => line.startsWith(READINESS_RETRY_PREFIX))) {
             ctx.log(`Profile startup ${iteration}/${repeats}: ${retry}`);
           }
           const store = await openNativeComposeGenerationStore({

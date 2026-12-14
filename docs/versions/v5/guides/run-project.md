@@ -38,6 +38,26 @@ writes the same stream for `hack logs --json`, with its service argument,
 `--follow`, `--no-follow` and `--tail`; `--services`, `--since`, `--until` and
 `--max-line-bytes` are not supported there yet.
 
+## Open a saved route
+
+For a native-format project on Compose, `hack open` uses the route saved by
+the last start of that instance. If `hack open --json` reports
+`not_started` in `error.detail.reason`, start it from the project root.
+
+```sh
+HACK_RUNTIME_BACKEND=compose hack up -d
+HACK_RUNTIME_BACKEND=compose hack open
+```
+
+Use your installed v5 launcher for both commands. If you selected a branch,
+repeat the same `--branch` on both. A saved address can still exist after a
+stop, so check the app separately.
+
+An `open` preference can stay in the file after you remove the last
+`routes` section. Services can still start. If `hack open --json` reports
+`no_http_route`, add an HTTP route under `routes.http` and start that
+instance again to give it an address.
+
 ## Stop
 
 Use `hack activity --json --project <name> --limit 50` to read recent lifecycle

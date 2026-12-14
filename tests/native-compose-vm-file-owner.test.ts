@@ -91,8 +91,20 @@ async function withStore<T>(
     await store.close();
   }
 }
+function inventoryBatches(commands: string[][]) {
+  return commands
+    .filter(
+      (args) =>
+        args[0] === "container" &&
+        args[1] === "inspect" &&
+        args[3]?.startsWith('{"id":{{json .Id}},"image":')
+    )
+    .map((args) => args.slice(4));
+}
+
 test("issued VM material uses pinned images/exact single files and earns only singleton nonforce rollback", async () => {
   const fixture = await vmFileFixture();
+  await fixture.mark("many-containers");
   await withStore(fixture, async (mutation) => {
     const selected = await staged(fixture, mutation);
     try {
@@ -151,6 +163,16 @@ test("issued VM material uses pinned images/exact single files and earns only si
       expect(isRecord(state) && state.volume).toBeNull();
       expect(isRecord(state) && state.containers).toEqual({});
       const commands = await fixture.commands();
+      // Re-list on each side of a mutation. The 64 unrelated containers
+      // remain present even after the last helper has been removed.
+      const batches = inventoryBatches(commands);
+      expect(batches.map((ids) => ids.length)).toEqual([
+        64, 1, 64, 1, 64, 1, 64, 1, 64, 1, 64, 64,
+      ]);
+      expect(batches.filter((ids) => ids.length === 1).flat()).toEqual([
+        "c".repeat(64),
+        ...new Array<string>(4).fill("d".repeat(64)),
+      ]);
       expect(
         commands.filter((args) => args[0] === "container" && args[1] === "rm")
       ).toEqual([
@@ -189,6 +211,9 @@ test.each([
 ] as const)("VM %s refuses before publication and never sweeps its partial resources", async (marker) => {
   const fixture = await vmFileFixture();
   await fixture.mark(marker);
+  if (marker === "foreign-consumer") {
+    await fixture.mark("many-containers");
+  }
   await withStore(fixture, async (mutation) => {
     await expect(staged(fixture, mutation)).rejects.toThrow();
     const commands = await fixture.commands();
@@ -197,11 +222,39 @@ test.each([
     ).toBe(false);
     expect(commands.some((args) => args[0] === "compose")).toBe(false);
     if (marker === "foreign-consumer") {
+      const batches = inventoryBatches(commands);
+      expect(batches.map((ids) => ids.length)).toEqual([64, 2]);
+      expect(batches[1]).toEqual(["c".repeat(64), "e".repeat(64)]);
       expect(commands.some((args) => args[1] === "start")).toBe(false);
     }
     if (marker === "named-user" || marker === "image-label-collision") {
       expect(commands.some((args) => args[1] === "create")).toBe(false);
     }
+  });
+}, 45_000);
+
+test("a late consumer in the last batch blocks verification without sweeping the observer", async () => {
+  const fixture = await vmFileFixture();
+  await fixture.mark("many-containers");
+  await fixture.mark("consumer-after-writer");
+  await withStore(fixture, async (mutation, store) => {
+    await expect(staged(fixture, mutation)).rejects.toMatchObject({
+      code: "E_NATIVE_COMPOSE_STATE",
+    });
+    expect((await store.loadCurrent()).generation).toBeNull();
+    expect(await store.loadPending()).toBeNull();
+    const commands = await fixture.commands();
+    const batches = inventoryBatches(commands);
+    expect(batches.map((ids) => ids.length)).toEqual([64, 1, 64, 2, 64, 2]);
+    expect(batches.at(-1)).toEqual(["d".repeat(64), "e".repeat(64)]);
+    expect(
+      commands.filter((args) => ["rm", "stop", "exec"].includes(args[1] ?? ""))
+    ).toEqual([["container", "rm", "c".repeat(64)]]);
+    const state = await fixture.state();
+    expect(isRecord(state) && state.containers).toMatchObject({
+      ["d".repeat(64)]: { running: true },
+    });
+    expect(isRecord(state) && state.volume).toMatchObject({ driver: "local" });
   });
 }, 45_000);
 

@@ -1032,8 +1032,41 @@ fn supervisor_kill_then_recover_stop() {
 
 #[test]
 fn term_ignoring_command_is_killed_after_grace() {
+    assert_forced_stop(None);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn guard_records_kill_after_stop_error() {
+    assert_forced_stop(Some("after-stop-term"));
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn guard_does_not_attribute_a_descendant_kill_to_the_command() {
     let f = Fixture::new();
-    let (mut caller, _) = f.start(vec![f.process("worker", "ignore-term")]);
+    let mut process = f.process("worker", "wrapper-term-child");
+    process["env"]["SUPERVISOR_TEST_CHECKPOINT"] = json!("after-stop-term");
+    let (mut caller, _) = f.start(vec![process]);
+    f.await_log("fixture-ready");
+    eventually(|| f.root.join("wrapper-child-ready").exists().then_some(()));
+    f.stop();
+    assert!(wait(&mut caller, TIMEOUT).success());
+    assert!(f.log().contains("test-hook: error after stop TERM"));
+    // TERM ended the wrapper. Only its child needed KILL. A wait for that
+    // child (adopted by the Linux subreaper) cannot prove the wrapper's KILL.
+    let state = f.state("worker");
+    assert_eq!(state["phase"], "stopping", "{state}");
+    assert!(state["signal"].is_null(), "{state}");
+}
+
+fn assert_forced_stop(checkpoint: Option<&str>) {
+    let f = Fixture::new();
+    let mut process = f.process("worker", "ignore-term");
+    if let Some(checkpoint) = checkpoint {
+        process["env"]["SUPERVISOR_TEST_CHECKPOINT"] = json!(checkpoint);
+    }
+    let (mut caller, _) = f.start(vec![process]);
     f.await_log("fixture-ready");
     let start = Instant::now();
     f.stop();
@@ -1042,9 +1075,13 @@ fn term_ignoring_command_is_killed_after_grace() {
         "TERM grace was shortened"
     );
     assert!(wait(&mut caller, TIMEOUT).success());
+    if checkpoint.is_some() {
+        assert!(f.log().contains("test-hook: error after stop TERM"));
+    }
     let state = f.state("worker");
     assert_eq!(state["phase"], "killed", "{state}");
     assert_eq!(state["signal"], libc::SIGKILL, "{state}");
+    assert!(state["exitCode"].is_null(), "{state}");
 }
 
 #[test]
@@ -2859,6 +2896,12 @@ fn adopted_orphan_is_reaped_while_direct_command_lives() {
     assert!(identity(pid(&state, "commandPid")).is_some());
     f.stop();
     assert!(wait(&mut caller, TIMEOUT).success());
+    // The adopted child was reaped first, with exit code 0. Neither that
+    // exit nor its PID can stand in for the still-running command's wait.
+    let terminal = f.state("worker");
+    assert_eq!(terminal["phase"], "exited", "{terminal}");
+    assert_eq!(terminal["signal"], libc::SIGTERM, "{terminal}");
+    assert!(terminal["exitCode"].is_null(), "{terminal}");
 }
 
 #[test]

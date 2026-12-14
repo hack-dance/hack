@@ -53,9 +53,9 @@ child proves work remains without a machine-wide census. After its exit, a 500 m
 fallback session census detects surviving descendants. EOF descriptors leave the poll set. A slow census still
 finds descendants whose exit does not generate SIGCHLD for this guard. Stop uses
 20 ms confirmation intervals and keeps its five-second TERM grace. Immediate
-restart retries the instance lock for at most one second. Command-lock admission
+restart retries the instance lock for at most ten seconds. Command-lock admission
 waits at most ten seconds for a previous owner to finish releasing its lock. Stop
-and launch wait up to sixteen seconds for `.stop.lock`; a stop whose wait expires
+and launch wait up to nineteen seconds for `.stop.lock`. A stop whose wait expires
 still answers with an `unknown` receipt (reason `stop-lock-wait-expired`).
 
 The project supervisor passes its launch/stop flock lease to each guard on startup
@@ -72,6 +72,10 @@ unreadable process is skipped only after proving its UID is foreign; inaccessibl
 same-user identities fail closed. Darwin uses the short BSD identity query to
 prove a protected process has a foreign UID; failure to establish that also refuses.
 A post-launch census error retains the guard and command lock during cleanup.
+If the normal stop path fails, cleanup can still record `killed` after it
+observes the direct command's SIGKILL wait status and confirms that no live
+session member remains. A descendant's wait status cannot supply that proof.
+The guard still exits with an error. Check status for current liveness.
 This is not qualification of hidepid, PID namespaces, sandboxed/filtered process
 views, or a process view that silently omits same-user members. Those views remain
 unsupported. Same-user hostile receipt mutation and commands escaping their SID
@@ -99,5 +103,6 @@ over 60 seconds; its kernel idle/interrupt wakeups differ from Linux context swi
 Descriptor-limit and functional prepublication lease tests run on both platforms.
 
 Deterministic crash checkpoints are available only with the test-hooks feature.
-Run cargo test --features test-hooks guard_killed_after_ to exercise both save/spawn
-windows. Never enable this feature in shipped/default/release artifacts.
+Run `cargo test --features test-hooks --test fake_caller -- --test-threads=1 guard_killed_after_ guard_records_kill_after_stop_error guard_does_not_attribute_a_descendant_kill_to_the_command`
+to exercise the save and spawn windows and both stop-error cases.
+Never enable this feature in shipped/default/release artifacts.

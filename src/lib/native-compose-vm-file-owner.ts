@@ -3,6 +3,7 @@ import { open } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
+import { inspectNativeComposeContainers } from "./native-compose-batch-inspect.ts";
 import {
   type NativeComposeEffectRefusal,
   nativeComposeEffectReason,
@@ -473,39 +474,39 @@ async function allContainers(client: Client): Promise<
     "--format",
     "{{json .ID}}",
   ]);
-  const ids =
-    text.trim() === "" ? [] : text.trim().split("\n").map(parseVmFileJson);
-  requireValue(
-    ids.every((id) => typeof id === "string" && ID.test(id)) &&
-      new Set(ids).size === ids.length
-  );
+  const resources = (text.trim() ? text.trim().split("\n") : []).map((line) => {
+    const id = parseVmFileJson(line);
+    requireValue(typeof id === "string");
+    return { id };
+  });
   const rows: {
     id: string;
     image: string;
     user: string;
     mounts: readonly unknown[];
   }[] = [];
-  for (const id of ids) {
-    requireValue(typeof id === "string");
-    const row = parseVmFileJson(
-      await client.call([
-        "container",
-        "inspect",
-        "--format",
-        '{"id":{{json .Id}},"image":{{json .Image}},"user":{{json .Config.User}},"mounts":{{json .Mounts}}}',
-        id,
-      ])
-    );
+  // Each scan lists every container again, including stopped ones. The VM
+  // client checks the daemon, lease and sources around each bounded batch.
+  for (const { resource, row } of await inspectNativeComposeContainers({
+    resources,
+    format:
+      '{"id":{{json .Id}},"image":{{json .Image}},"user":{{json .Config.User}},"mounts":{{json .Mounts}}}',
+    probe: (args) => client.call(args),
+    refuse: refuseNativeComposeFile,
+  })) {
     requireValue(
-      isRecord(row) &&
-        keys(row, "id,image,mounts,user") &&
-        row.id === id &&
+      keys(row, "id,image,mounts,user") &&
         typeof row.image === "string" &&
         IMAGE_ID.test(row.image) &&
         typeof row.user === "string" &&
         Array.isArray(row.mounts)
     );
-    rows.push({ id, image: row.image, user: row.user, mounts: row.mounts });
+    rows.push({
+      id: resource.id,
+      image: row.image,
+      user: row.user,
+      mounts: row.mounts,
+    });
   }
   return rows;
 }

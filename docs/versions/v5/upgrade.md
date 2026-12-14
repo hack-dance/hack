@@ -1,10 +1,9 @@
 # Upgrade from v4
 
 This is the one guide for moving a machine and its projects from Hack v4 to v5.
-Your projects keep their `.hack/` folder and Docker volumes. Nothing moves to
-native automatically, and you can keep Compose. Read
-[Breaking changes from v4](guides/breaking-changes.md) first if you have
-scripts that call `hack`.
+Your projects keep their `.hack/` folder and Docker volumes, and Compose stays
+the backend. Read [Breaking changes from v4](guides/breaking-changes.md) first if
+you have scripts that call `hack`.
 
 Still need v4? The [v4 docs](/docs/v4) stay available.
 
@@ -27,11 +26,10 @@ flowchart TD
 
 ## What changes
 
-- **Existing Compose projects can stay on Compose.** Your projects keep their
-  `.hack/` folder and Docker volumes; nothing moves to the
-  [native preview](native/start.md) on Apple Silicon automatically, and the
-  future stable v5 default on Apple Silicon remains conditional on
-  qualification.
+- **You can keep using Compose.** Upgrading the CLI does not migrate your
+  Docker data or move existing projects to the [native preview](native/start.md).
+  On Apple Silicon, the default for new projects in stable v5 still depends on
+  release testing.
 - **Sessions need tmux.** zellij is no longer supported.
 - **Env files move to a YAML layout.** Migration is a separate, reversible step,
   and it keeps your old files until you ask it to remove them.

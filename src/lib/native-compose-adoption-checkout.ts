@@ -67,6 +67,27 @@ async function source(path: string, signal?: AbortSignal): Promise<Source> {
 }
 
 /**
+ * Preview and preparation check the same project and Git folders. The caller
+ * closes every descriptor added to directories, including on partial failure.
+ */
+export async function holdLegacyComposeAdoptionProject(opts: {
+  readonly projectRoot: string;
+  readonly signal?: AbortSignal;
+  readonly directories: HeldDirectory[];
+}) {
+  const { projectRoot, signal, directories } = opts;
+  for (const path of [projectRoot, join(projectRoot, ".hack")]) {
+    directories.push(await holdProjectDirectory(path));
+  }
+  const git = await acquireLegacyComposeAdoptionCheckout({
+    projectRoot,
+    signal,
+  });
+  directories.push(...git.directories);
+  return git;
+}
+
+/**
  * Private checkout authority for the durable adoption owner and selector.
  * Directory receipts retain their original identity contract. Linked receipts
  * additionally bind the verified Git family and the raw pointer files; no path,

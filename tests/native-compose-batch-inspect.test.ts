@@ -2,12 +2,15 @@ import { expect, test } from "bun:test";
 import { inspectNativeComposeContainers } from "../src/lib/native-compose-batch-inspect.ts";
 import { NativeComposeRoutingError } from "../src/lib/native-compose-routing.ts";
 
-test("routing membership refusal preserves the routing error class", async () => {
+test.each([
+  "{}",
+  "{invalid",
+])("routing membership refusal for %s preserves the routing error class", async (reply) => {
   await expect(
     inspectNativeComposeContainers({
       resources: [{ id: "a".repeat(64) }],
       format: "projection",
-      probe: async () => "{}",
+      probe: async () => reply,
       refuse: () => {
         throw new NativeComposeRoutingError();
       },

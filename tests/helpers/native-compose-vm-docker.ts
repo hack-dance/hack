@@ -108,6 +108,53 @@ function exact(expected: unknown) {
 }
 const helper = `sha256:${"a".repeat(64)}`,
   app = `sha256:${"b".repeat(64)}`;
+const neighbors = (await has("many-containers"))
+  ? Array.from({ length: 64 }, (_, i) => i.toString(16).padStart(64, "0"))
+  : [];
+const inventoryFormat =
+  '{"id":{{json .Id}},"image":{{json .Image}},"user":{{json .Config.User}},"mounts":{{json .Mounts}}}';
+
+async function inventoryRow(id: string) {
+  if (neighbors.includes(id)) {
+    return { id, image: app, user: "", mounts: [] };
+  }
+  if (
+    id === "f".repeat(64) &&
+    (await has("app-present")) &&
+    state.volume &&
+    state.facts
+  ) {
+    return {
+      id,
+      image: app,
+      user: "",
+      mounts: state.facts.members.map((member) => ({
+        Type: "bind",
+        Source: `${state.volume?.mountpoint}/${member.id}`,
+        Destination: member.target,
+        RW: false,
+      })),
+    };
+  }
+  if (id === "e".repeat(64) && (await has("foreign-consumer"))) {
+    return {
+      id,
+      image: app,
+      user: "",
+      mounts: [
+        {
+          Type: "bind",
+          Source: "/var/lib/docker/volumes",
+          Destination: "/foreign",
+          RW: false,
+        },
+      ],
+    };
+  }
+  const row = state.containers[id] ?? refuse();
+  return { id, image: row.image, user: row.user, mounts: row.mounts };
+}
+
 // The ownership reads this fixture answers, in the exact formats the owner sends.
 function ownershipFormat(kind: string, operation: "list" | "inspect") {
   if (!(kind === "container" || kind === "volume" || kind === "network")) {
@@ -489,6 +536,9 @@ if (
     "{{json .ID}}",
   ])
 ) {
+  for (const id of neighbors) {
+    console.log(JSON.stringify(id));
+  }
   if ((await has("app-present")) && state.facts) {
     console.log(JSON.stringify("f".repeat(64)));
   }
@@ -501,6 +551,16 @@ if (
   process.exit(0);
 }
 if (args[0] === "container" && args[1] === "inspect") {
+  if (args[2] === "--format" && args[3] === inventoryFormat) {
+    const ids = args.slice(4);
+    if (ids.length === 0 || ids.length > 64) {
+      refuse();
+    }
+    for (const id of ids.toReversed()) {
+      console.log(JSON.stringify(await inventoryRow(id)));
+    }
+    process.exit(0);
+  }
   if (
     args[2] === "--format" &&
     args[3] === '{"id":{{json .Id}},"mounts":{{json .Mounts}}}'
@@ -541,59 +601,6 @@ if (args[0] === "container" && args[1] === "inspect") {
     refuse();
   }
   const row = state.containers[id];
-  if (
-    id === "f".repeat(64) &&
-    (await has("app-present")) &&
-    state.volume &&
-    state.facts
-  ) {
-    exact([
-      "container",
-      "inspect",
-      "--format",
-      '{"id":{{json .Id}},"image":{{json .Image}},"user":{{json .Config.User}},"mounts":{{json .Mounts}}}',
-      id,
-    ]);
-    console.log(
-      JSON.stringify({
-        id,
-        image: app,
-        user: "",
-        mounts: state.facts.members.map((member) => ({
-          Type: "bind",
-          Source: `${state.volume?.mountpoint}/${member.id}`,
-          Destination: member.target,
-          RW: false,
-        })),
-      })
-    );
-    process.exit(0);
-  }
-  if (id === "e".repeat(64) && (await has("foreign-consumer"))) {
-    exact([
-      "container",
-      "inspect",
-      "--format",
-      '{"id":{{json .Id}},"image":{{json .Image}},"user":{{json .Config.User}},"mounts":{{json .Mounts}}}',
-      id,
-    ]);
-    console.log(
-      JSON.stringify({
-        id,
-        image: app,
-        user: "",
-        mounts: [
-          {
-            Type: "bind",
-            Source: "/var/lib/docker/volumes",
-            Destination: "/foreign",
-            RW: false,
-          },
-        ],
-      })
-    );
-    process.exit(0);
-  }
   if (!row) {
     refuse();
   }
@@ -612,18 +619,6 @@ if (args[0] === "container" && args[1] === "inspect") {
         ...((await has("observer-drift")) && id === "d".repeat(64)
           ? { image: `sha256:${"f".repeat(64)}` }
           : {}),
-      })
-    );
-  } else if (
-    args[3] ===
-    '{"id":{{json .Id}},"image":{{json .Image}},"user":{{json .Config.User}},"mounts":{{json .Mounts}}}'
-  ) {
-    console.log(
-      JSON.stringify({
-        id,
-        image: row.image,
-        user: row.user,
-        mounts: row.mounts,
       })
     );
   } else {
@@ -740,6 +735,9 @@ if (args[0] === "container" && args[1] === "rm") {
   }
   delete state.containers[id];
   await save();
+  if (id === "c".repeat(64) && (await has("consumer-after-writer"))) {
+    await writeFile(`${root}/foreign-consumer`, "synthetic");
+  }
   console.log(id);
   process.exit(0);
 }

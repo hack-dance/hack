@@ -247,6 +247,13 @@ trait Backend {
     ) -> Result<(), CandidateError> {
         Err(refused())
     }
+    fn stop_timed(
+        &self,
+        selected: &[(String, u64)],
+        admitted: &BTreeMap<&str, &str>,
+    ) -> Result<BTreeMap<String, crate::provider::engine::StopTiming>, CandidateError> {
+        self.stop(selected, admitted).map(|()| BTreeMap::new())
+    }
 }
 /// Recovery authority must survive every bounded engine call, including failed
 /// observations. Losing it stops this attempt before another engine operation.
@@ -381,6 +388,16 @@ impl<B: Backend> Backend for GuardedBackend<'_, B> {
     ) -> Result<(), CandidateError> {
         check_startup(self.guard)?;
         let result = self.backend.stop(selected, admitted);
+        check_startup(self.guard)?;
+        result
+    }
+    fn stop_timed(
+        &self,
+        selected: &[(String, u64)],
+        admitted: &BTreeMap<&str, &str>,
+    ) -> Result<BTreeMap<String, crate::provider::engine::StopTiming>, CandidateError> {
+        check_startup(self.guard)?;
+        let result = self.backend.stop_timed(selected, admitted);
         check_startup(self.guard)?;
         result
     }
@@ -578,8 +595,15 @@ impl Backend for OwnedBackend<'_> {
         selected: &[(String, u64)],
         admitted: &BTreeMap<&str, &str>,
     ) -> Result<(), CandidateError> {
+        self.stop_timed(selected, admitted).map(|_| ())
+    }
+    fn stop_timed(
+        &self,
+        selected: &[(String, u64)],
+        admitted: &BTreeMap<&str, &str>,
+    ) -> Result<BTreeMap<String, crate::provider::engine::StopTiming>, CandidateError> {
         self.engine
-            .stop_containers_diagnosed(selected)
+            .stop_containers_timed(selected)
             .map_err(|failure| super::super::shutdown::stop_error(failure, admitted))
     }
 }
@@ -2128,21 +2152,29 @@ fn cleanup_using_guarded<B: Backend>(
         .filter(|(_, prepared)| prepared.running)
         .map(|(key, prepared)| (prepared.id.as_str(), receipt.resources[key].key.as_str()))
         .collect::<BTreeMap<_, _>>();
-    if !stopped {
+    let timings = if !stopped {
         backend.verify_source(receipt, false)?;
         backend.verify_data(receipt, Instant::now() + Duration::from_secs(40), &|| {
             check_startup(guard)
         })?;
-        backend.stop(&stops, &admitted)?;
-    }
+        backend.stop_timed(&stops, &admitted)?
+    } else {
+        BTreeMap::new()
+    };
     backend.verify_source(receipt, false)?;
     for (key, prepared) in &prepared {
         let resource = &receipt.resources[key];
         let value = inspected(backend, receipt, resource)?.ok_or_else(refused)?;
-        let terminal = super::super::shutdown::terminal(resource, &value, prepared.running)?;
+        let mut terminal = super::super::shutdown::terminal(resource, &value, prepared.running)?;
         if terminal.id != prepared.id {
             return Err(refused());
         }
+        terminal.kill_timeout_ms = super::super::shutdown::detect_kill_timeout_ms(
+            prepared.grace_seconds,
+            terminal.exit_code,
+            terminal.oom_killed,
+            timings.get(&prepared.id).copied(),
+        );
         super::super::shutdown::record_terminal(&mut receipt.terminal, key.clone(), terminal);
     }
     if !stopped {

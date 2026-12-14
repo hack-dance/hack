@@ -36,6 +36,10 @@ import {
   resolveNativeStorageTimeoutMs,
   runNativeComposeWorkloadPhases,
 } from "./compose-startup-budget.ts";
+import {
+  collectComposeKillTimeouts,
+  type StopKillTimeoutEntry,
+} from "./down-kill-timeouts.ts";
 import { isRecord } from "./guards.ts";
 import { confirmSafe } from "./interactivity.ts";
 import {
@@ -977,6 +981,7 @@ function reportNativeComposeStopped(opts: {
   readonly hooksSkipped: boolean;
   readonly unchanged: boolean;
   readonly durationMs: number;
+  readonly killTimeouts?: readonly StopKillTimeoutEntry[];
 }): void {
   if (opts.options.json) {
     emitCliResult({
@@ -986,6 +991,9 @@ function reportNativeComposeStopped(opts: {
           composeProject: opts.generation.identity.composeProject,
           dataRetained: true,
           ...(opts.hooksSkipped ? { hostHooksSkipped: true } : {}),
+          ...(opts.killTimeouts && opts.killTimeouts.length > 0
+            ? { killTimeouts: [...opts.killTimeouts] }
+            : {}),
         },
       }),
     });
@@ -996,6 +1004,7 @@ function reportNativeComposeStopped(opts: {
     // Volumes are never removed here; say so only when the project has any.
     retained: isRecord(volumes) && Object.keys(volumes).length > 0,
     unchanged: opts.unchanged,
+    killTimeouts: opts.killTimeouts,
   });
   if (opts.hooksSkipped) {
     process.stderr.write(
@@ -1030,6 +1039,7 @@ function reportNativeComposeDataRemoved(opts: {
   readonly absent?: readonly string[];
   readonly unchanged: boolean;
   readonly durationMs: number;
+  readonly killTimeouts?: readonly StopKillTimeoutEntry[];
 }): void {
   const absent = opts.absent ?? [];
   if (opts.options.json) {
@@ -1041,6 +1051,9 @@ function reportNativeComposeDataRemoved(opts: {
           dataRetained: false,
           removedVolumes: [...opts.removed],
           absentVolumes: [...absent],
+          ...(opts.killTimeouts && opts.killTimeouts.length > 0
+            ? { killTimeouts: [...opts.killTimeouts] }
+            : {}),
         },
       }),
     });
@@ -1052,7 +1065,10 @@ function reportNativeComposeDataRemoved(opts: {
     );
     return;
   }
-  writeLifecycleStopped(opts.durationMs, { unchanged: opts.unchanged });
+  writeLifecycleStopped(opts.durationMs, {
+    unchanged: opts.unchanged,
+    killTimeouts: opts.killTimeouts,
+  });
   writeLifecycleDataRemoved(opts.removed.length);
   if (absent.length > 0) {
     process.stderr.write(
@@ -1206,6 +1222,7 @@ async function savedCommand(opts: {
         await assertNativeComposeSavedFileEngines({ saved, store, signal });
       };
       let finalizationError: HackCliError | null = null;
+      let stopWindowSinceMs = Date.now();
       const result = await mutation
         .runEffect({
           generation,
@@ -1251,7 +1268,8 @@ async function savedCommand(opts: {
             } = { files: null };
             try {
               const stopBudgetMs = resolveComposeStartupTimeoutMs();
-              const stopDeadline = Date.now() + stopBudgetMs;
+              stopWindowSinceMs = Date.now();
+              const stopDeadline = stopWindowSinceMs + stopBudgetMs;
               const code = await runNativeComposeOwnedFileChild({
                 command: [
                   ...composeArgs(generation),
@@ -1335,6 +1353,16 @@ async function savedCommand(opts: {
           removesData(options)
         );
       }
+      const killTimeouts =
+        state.stopped && pending === null
+          ? []
+          : await collectComposeKillTimeouts({
+              composeProject: generation.identity.composeProject,
+              sinceMs: stopWindowSinceMs,
+              untilMs: Date.now(),
+              cwd: base.cwd,
+              env: base.env,
+            });
       if (removesData(options)) {
         const { removed } = await removeNativeComposeStoppedData({
           identity: store.identity,
@@ -1353,6 +1381,7 @@ async function savedCommand(opts: {
             removed.length === 0 &&
             absent.length === 0,
           durationMs: performance.now() - startedAt,
+          killTimeouts,
         });
         return result.value;
       }
@@ -1364,6 +1393,7 @@ async function savedCommand(opts: {
         // Already stopped with nothing pending: the stop only confirmed it.
         unchanged: state.stopped && pending === null,
         durationMs: performance.now() - startedAt,
+        killTimeouts,
       });
       return result.value;
     });

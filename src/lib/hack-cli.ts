@@ -27,9 +27,12 @@ export async function resolveHackInvocation(opts?: {
     return { bin: override, args: [] };
   }
 
-  const fromPath = opts?.self
-    ? null
-    : Bun.which("hack", { PATH: env.PATH ?? "", cwd: opts?.cwd });
+  // A deferred candidate launch belongs to this CLI. An unrelated stable
+  // executable on PATH cannot interpret its verified home selection.
+  const fromPath =
+    opts?.self || env.HACK_CANDIDATE_DEFAULT === "native"
+      ? null
+      : Bun.which("hack", { PATH: env.PATH ?? "", cwd: opts?.cwd });
   if (fromPath) {
     return { bin: fromPath, args: [] };
   }

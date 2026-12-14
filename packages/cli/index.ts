@@ -6,6 +6,8 @@
 export async function runCli(args: readonly string[]): Promise<number> {
   if (args.length === 2 && args[0] === "mcp" && args[1] === "serve") {
     try {
+      // Keep the launch environment intact. Each MCP tool can target a
+      // different project and resolves its engine in its own CLI process.
       const { setNoInteractiveFlag } = await import(
         "../../src/lib/interactivity.ts"
       );

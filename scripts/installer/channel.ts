@@ -9,6 +9,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -280,6 +281,22 @@ function refuseMovedRoot(opts: {
     (marker.device !== info.dev || marker.inode !== info.ino)
   ) {
     throw new Error(MOVED_ROOT_MESSAGE);
+  }
+}
+
+// Only a matching launcher and CLI understand deferred selection. Inspect
+// the verified bundle, never the installed manager's own release number.
+function supportsSelection(directory: string): boolean {
+  const marker = Buffer.from("#!/bin/sh\n# hack-candidate-selection-v1\n");
+  const header = Buffer.alloc(marker.length);
+  const fd = openSync(
+    join(directory, "bundle/hack-v5"),
+    constants.O_RDONLY | constants.O_NOFOLLOW
+  );
+  try {
+    return readSync(fd, header) === header.length && header.equals(marker);
+  } finally {
+    closeSync(fd);
   }
 }
 
@@ -913,6 +930,27 @@ export class Channel {
       ...process.env,
       HACK_CANDIDATE_ENTRYPOINT: "hack-next",
     };
+    for (const key of [
+      "HACK_CANDIDATE_DEFAULT",
+      "HACK_CANDIDATE_CLI_HOME",
+      "HACK_CANDIDATE_NATIVE_HOME",
+    ]) {
+      Reflect.deleteProperty(environment, key);
+    }
+    if (backend === "select") {
+      // Preserve the caller's config and registry for engine selection. Only
+      // the CLI that owns this invocation can commit to one of the two homes.
+      return {
+        ...environment,
+        HACK_DAEMON_AUTOSTART_DISABLE: "1",
+        HACK_CANDIDATE_DEFAULT: "native",
+        HACK_CANDIDATE_CLI_HOME: this.path(
+          `versions/${this.homeOwner(version)}/cli-home`
+        ),
+        HACK_CANDIDATE_NATIVE_HOME: this.nativeHome(version),
+        HACK_NATIVE_BINARY: this.path(`versions/${version}/bundle/hack-native`),
+      };
+    }
     if (backend === "compose") {
       Reflect.deleteProperty(environment, "HACK_NATIVE_BINARY");
       Reflect.deleteProperty(environment, "HACK_NATIVE_HOME");
@@ -1584,6 +1622,9 @@ export class Channel {
    */
   async run(arguments_: string[], childUmask?: number) {
     const compose = composeOnly(this.platform);
+    const nativeCommand =
+      arguments_.filter((argument) => argument !== "--no-interactive")[0] ===
+      "native";
     let backend =
       process.env.HACK_RUNTIME_BACKEND || (compose ? "compose" : "native");
     requireThat(
@@ -1594,11 +1635,8 @@ export class Channel {
       // `native ...` commands still reach the CLI on Compose, which answers
       // them itself (`native setup` refuses with E_UNSUPPORTED_PLATFORM).
       requireThat(backend === "compose", COMPOSE_ONLY_NATIVE_REFUSAL);
-    } else if (
+    } else if (nativeCommand) {
       // Explicit native operations select native setup even from a Compose shell.
-      arguments_.filter((argument) => argument !== "--no-interactive")[0] ===
-      "native"
-    ) {
       backend = "native";
     }
     const version = this.state.selected;
@@ -1606,21 +1644,11 @@ export class Channel {
       version !== null,
       "No candidate selected. Use your ordinary stable hack command."
     );
-    if (backend === "native") {
-      const override = process.env.HACK_NATIVE_HOME?.trim();
-      requireThat(
-        !override || override === this.nativeHome(version),
-        // Name the selected bundle's script by path: it is not on PATH (HACK-2251).
-        `hack-next uses its receipt-owned native home for safe upgrades; for a custom HACK_NATIVE_HOME run the bundle's launcher directly: ${quoteShellWord(this.path(`versions/${version}/bundle/hack-v5`))}`
-      );
-    }
     const entry = this.state.installed[version];
     requireThat(entry, "Missing selected receipt.");
     const checksum = receiptHash(entry);
-    // `lock()` hashed every file of this version against this receipt
-    // checksum, under the lock this launch still holds and with no change to
-    // the channel since. Hashing it again here would only repeat that read.
-    // Any other launch is verified now.
+    // Reuse only the receipt verified under this launch's lock. Any other
+    // launch must hash the version before inspecting the launcher.
     const verified = this.lockVerified?.get(version);
     this.lockVerified?.delete(version);
     const directory =
@@ -1628,6 +1656,21 @@ export class Channel {
         ? verified.directory
         : this.verifyVersion(version, checksum, this.homeOwner(version));
     this.signatures(join(directory, "bundle"));
+    if (
+      backend === "native" &&
+      !nativeCommand &&
+      supportsSelection(directory)
+    ) {
+      backend = "select";
+    }
+    if (backend === "native") {
+      const override = process.env.HACK_NATIVE_HOME?.trim();
+      requireThat(
+        !override || override === this.nativeHome(version),
+        // Name the selected bundle's script by path because it is outside PATH.
+        `hack-next uses its receipt-owned native home for safe upgrades; for a custom HACK_NATIVE_HOME run the bundle's launcher directly: ${quoteShellWord(this.path(`versions/${version}/bundle/hack-v5`))}`
+      );
+    }
     // The child takes its umask when it is spawned; the manager's own is put
     // back straight after, before anything else can create a file.
     const spawnChild = () =>
@@ -1635,7 +1678,7 @@ export class Channel {
         [
           join(
             directory,
-            backend === "compose" ? "bundle/hack-cli" : "bundle/hack-v5"
+            backend === "native" ? "bundle/hack-v5" : "bundle/hack-cli"
           ),
           ...arguments_,
         ],

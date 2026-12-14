@@ -1,7 +1,8 @@
 #!/bin/sh
+# hack-candidate-selection-v1
 # Relocatable frontend for an explicitly selected candidate bundle.
 #
-# Backend selection: an unset or empty HACK_RUNTIME_BACKEND selects the native
+# Backend selection: an unset or empty HACK_RUNTIME_BACKEND proposes the native
 # runtime with this bundle's adjacent executor and the explicit private
 # HACK_NATIVE_HOME (default: $HACK_HOME/native-runtime or ~/.hack/native-runtime).
 # An explicit HACK_RUNTIME_BACKEND=compose runs this bundle's
@@ -15,6 +16,7 @@
 # commands reach the CLI, which answers them itself. Any other bundle without
 # hack-native is incomplete and still refuses.
 set -eu
+unset HACK_CANDIDATE_DEFAULT HACK_CANDIDATE_CLI_HOME HACK_CANDIDATE_NATIVE_HOME
 bundle=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 compose_only=0
 if [ -f "$bundle/prerelease.json" ]; then
@@ -33,6 +35,9 @@ if [ "$compose_only" -eq 1 ]; then
   esac
 else
   backend=${HACK_RUNTIME_BACKEND:-native}
+  if [ -z "${HACK_RUNTIME_BACKEND:-}" ]; then
+    export HACK_CANDIDATE_DEFAULT=native
+  fi
   case "$backend" in
     native|compose) ;;
     *) echo "HACK_RUNTIME_BACKEND must be native or compose (unset selects native)." >&2; exit 64 ;;
@@ -42,12 +47,12 @@ else
   for task_argument in "$@"; do
     case "$task_argument" in
       --no-interactive) continue ;;
-      native) backend=native ;;
+      native) backend=native; unset HACK_CANDIDATE_DEFAULT ;;
     esac
     break
   done
 fi
-if [ "$backend" = native ]; then
+if [ "$backend" = native ] && [ -z "${HACK_CANDIDATE_DEFAULT:-}" ]; then
   trim_path() {
     path_value=$1
     path_value=${path_value#"${path_value%%[![:space:]]*}"}
@@ -97,7 +102,11 @@ export HACK_CANDIDATE_ENTRYPOINT
 # candidate on the same Hack home (HACK-1368).
 export HACK_DAEMON_AUTOSTART_DISABLE=1
 if [ "$backend" = native ]; then
-  export HACK_RUNTIME_BACKEND=native
+  if [ -n "${HACK_CANDIDATE_DEFAULT:-}" ]; then
+    unset HACK_RUNTIME_BACKEND
+  else
+    export HACK_RUNTIME_BACKEND=native
+  fi
   export HACK_NATIVE_BINARY="$bundle/hack-native"
 else
   unset HACK_NATIVE_BINARY HACK_NATIVE_HOME

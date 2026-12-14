@@ -285,6 +285,35 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "candidate-engine",
+    module: "CandidateEngine",
+    states: 204,
+    invariant: "Preserve",
+    fields: ['pin = "auto"', 'evidence = "volume"', 'engine = "native"'],
+    additionalControls: [
+      {
+        name: "unknown",
+        negative: true,
+        fields: ['pin = "auto"', 'evidence = "unknown"', 'engine = "native"'],
+      },
+      {
+        name: "home",
+        negative: true,
+        fields: [
+          'pc = "Bound"',
+          "managed = TRUE",
+          'engine = "native"',
+          'home = "caller"',
+        ],
+      },
+      {
+        name: "retry",
+        negative: true,
+        fields: ['first = "native"', 'engine = "compose"'],
+      },
+    ],
+  },
+  {
     name: "native-pool-layout",
     module: "PoolLayout",
     states: 38,

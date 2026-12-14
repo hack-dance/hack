@@ -27,6 +27,7 @@ export function selectRuntimeEngine(opts: {
   readonly environment?: string;
   readonly project?: RuntimeEngine;
   readonly global?: RuntimeEngine;
+  readonly defaultEngine?: RuntimeEngine;
 }): EngineSelection {
   const override = parseRuntimeEngine(opts.environment?.trim());
   if (override) {
@@ -38,7 +39,7 @@ export function selectRuntimeEngine(opts: {
   if (opts.global) {
     return { engine: opts.global, engine_source: "global" };
   }
-  return { engine: "compose", engine_source: "default" };
+  return { engine: opts.defaultEngine ?? "compose", engine_source: "default" };
 }
 
 // Keep the resolved selection local to one invocation, without exporting an

@@ -15,10 +15,13 @@ import {
 } from "../cli/command.ts";
 import { optJson, optProject } from "../cli/options.ts";
 import {
+  commandRegistration,
+  commandRegistrations,
   type ProjectSelector,
   parseProjectSelectorOption,
   resolveRegisteredProjectOption,
 } from "../cli/project-selector.ts";
+import { selectedRegistration } from "../cli/selected-checkout.ts";
 import { PROJECT_COMPOSE_FILENAME } from "../constants.ts";
 import { requestDaemonJson } from "../daemon/client.ts";
 import {
@@ -324,6 +327,9 @@ const handleProjects: CommandHandlerFor<typeof spec> = async ({
 async function touchCwdProjectRegistration(opts: {
   readonly cwd: string;
 }): Promise<void> {
+  if (selectedRegistration.getStore()) {
+    return;
+  }
   let project: Awaited<ReturnType<typeof findProjectContext>>;
   try {
     project = await findProjectContext(opts.cwd);
@@ -920,6 +926,7 @@ async function runProjects(opts: {
     !opts.noDaemon &&
     !branch &&
     !filterRedacted &&
+    !selectedRegistration.getStore() &&
     (await outputDaemonProjects({
       opts,
       filterLabel,
@@ -935,13 +942,17 @@ async function runProjects(opts: {
 
   const runtime = await readListingRuntime(opts, profiler);
 
-  if (runtime.ok && !opts.observe) {
+  // A named lookup across homes observes the live containers but must not
+  // let inventory discovery register them in the other home.
+  const readOnlyRegistry =
+    opts.observe || selectedRegistration.getStore() !== undefined;
+  if (runtime.ok && !readOnlyRegistry) {
     await profiler.measure("auto_register_ms", () =>
       autoRegisterRuntimeHackProjects({ runtime: runtime.runtime })
     );
   }
   const registry = await profiler.measure("registry_ms", async () =>
-    opts.observe
+    readOnlyRegistry
       ? await readProjectsRegistry()
       : (await pruneMissingTempRootProjects()).registry
   );
@@ -959,7 +970,10 @@ async function runProjects(opts: {
   const rawViews = await profiler.measure("project_views_ms", () =>
     buildProjectViews({
       observeNative,
-      registryProjects: registry.projects,
+      registryProjects: commandRegistrations(
+        registry.projects,
+        effectiveFilter
+      ),
       runtime: runtime.runtime,
       runtimeOk: runtime.ok,
       filter: effectiveFilter,
@@ -2156,10 +2170,7 @@ async function resolveListingFilter(selector: ProjectSelector | null): Promise<{
   if (!selector) {
     return { filter: null, filterLabel: null, filterRedacted: false };
   }
-  const registered = selectRegisteredProjectByName({
-    projects: (await readProjectsRegistry()).projects,
-    name: selector.name,
-  });
+  const registered = await commandRegistration(selector.name);
   const nameable = selector.canonical || registered !== null;
   return {
     filter: selector.name,

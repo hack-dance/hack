@@ -42,6 +42,10 @@ import {
   nativeStartLeaseWaitLine,
 } from "../backends/native-start-lease.ts";
 import { CliUsageError } from "../cli/command.ts";
+import {
+  ownerCheckoutArgs,
+  runWithOwnerCheckout,
+} from "../cli/selected-checkout.ts";
 import { writeLifecycleStarted } from "../ui/lifecycle-closing.ts";
 import { formatDuration } from "../ui/text-output.ts";
 import {
@@ -1354,7 +1358,10 @@ export async function runNativeDetachedOwner(opts: {
     });
   };
   try {
-    const code = await opts.run(await acceptUpTimingOwnerRelay(args));
+    const code = await runWithOwnerCheckout(
+      await acceptUpTimingOwnerRelay(args),
+      opts.run
+    );
     // A targeted append returns while the original graph owner stays alive.
     // Keep this IPC channel until the launcher acknowledges its ready frame.
     if (ready) {
@@ -1459,7 +1466,7 @@ export function nativeDetachedOwnerArgs(opts: {
   if (opts.options.wait) {
     args.push("--wait");
   }
-  return args;
+  return ownerCheckoutArgs(args);
 }
 
 const LOOPBACK_ADDRESS = /^127\.0\.0\.1:([1-9]\d{0,4})$/;

@@ -148,6 +148,37 @@ not that the kernel/provider produces the modeled condition. No model establishe
 full Compose parity, lower CPU/memory, end-to-end latency, 1/8/32 branch safety or
 safe deletion of every retained resource.
 
+### Compose evidence before engine selection
+
+[CandidateEngine](../../tests/models/tla/candidate-engine/CandidateEngine.tla)
+checks `Preserve` over 204 distinct states. The [state chart](../diagrams/candidate-engine.svg)
+([PNG](../diagrams/candidate-engine.png), [source](../diagrams/candidate-engine.mmd))
+shows one invocation in a direct or managed candidate. The model takes three
+effective choices (auto or either explicit engine) and eight observations.
+It checks that only auto inspects Docker, a retained volume keeps Compose,
+uncertainty cannot select native, only managed native binds the verified homes,
+and dispatch cannot switch engines. Four controls break these rules by ignoring
+a volume, guessing on unknown, binding the wrong home or retrying on Compose.
+
+[Launcher fixtures](../../tests/candidate-engine.test.ts) exercise the shell
+and manager through CLI dispatch. The stdio MCP server defers selection to
+each tool invocation, which starts at Caller. Machine-wide and offline listing
+commands have no project inventory step. `resolveCliEngine` checks the caller's settings,
+`observeComposeProject` reads evidence for the selected copy and
+`activateCandidate` binds the home before the handler runs. The
+[resolver fixtures](../../tests/compose-project-evidence.test.ts) cover branch
+and worktree identity, while the [Docker client fixture](../../tests/compose-project-evidence-docker.test.ts)
+checks filter and label formats against a private socket. A project label alone
+cannot identify a checkout. An unresolved override or conflicting owner blocks
+an automatic switch.
+
+The model assumes stable files, verified launch inputs and one observation
+per stage. It omits registry races, lost receipts, renamed copies, concurrent
+starts and daemon changes that reverse between identity reads. It does not
+check installation, VM availability or real data retention. The standard CLI
+still defaults to Compose. Qualify both installed paths with a fresh project
+and a retained volume containing known data before changing that default.
+
 ## Maintained finite instances
 
 Bounds below are reviewed registry contracts, not claims of universal proof. A

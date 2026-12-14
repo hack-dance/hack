@@ -1,0 +1,30 @@
+---
+title: CandidateEngine · Choose once
+---
+stateDiagram-v2
+    direction TB
+    [*] --> Caller
+    Caller --> Selected : Resolve [pin or local]
+    Caller --> Inspect : Resolve [legacy auto]
+    Inspect --> Selected : Containers [owned]
+    Inspect --> Volumes : Containers [none owned]
+    Inspect --> Refused : Containers [unknown]
+    Volumes --> Selected : Storage [retained]
+    Volumes --> Refused : Storage [uncertain]
+    Volumes --> Recheck : Storage [empty]
+    Recheck --> Selected : Identity [same daemon]
+    Recheck --> Refused : Identity [changed]
+    Selected --> Bound : Bind
+    Bound --> Dispatched : Dispatch
+    Dispatched --> [*] : Finish
+    Refused --> [*] : Finish
+    note right of Bound
+      INV Only managed native
+      uses the verified homes
+    end note
+    classDef live stroke-width:1.6px
+    classDef ok stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+    class Bound live
+    class Dispatched ok
+    class Refused fail

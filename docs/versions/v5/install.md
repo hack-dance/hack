@@ -30,6 +30,15 @@ Follow the [candidate recovery steps](https://github.com/hack-dance/hack/blob/ne
 for your manager version. Deleting an older version can also remove the
 data a newer version uses.
 
+Newer Apple Silicon prereleases can choose an engine by project when both
+the manager and the bundle support it. They check explicit settings and
+existing Compose data first. If only one home registers a name, the command
+can use that checkout for a detached start or restart without copying the
+registration or automatic start settings. For `up --always` on Compose,
+use `--path` if only the other home knows the name. Also use `--path` if
+the name identifies different checkouts. These rules do not change how
+the .38 bundle launches.
+
 ## Before you install
 
 For [native on Apple Silicon](#turn-on-the-native-engine-preview), you can skip

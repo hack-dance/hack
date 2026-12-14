@@ -241,9 +241,11 @@ import {
   optUse,
 } from "../cli/options.ts";
 import {
+  commandRegistrations,
   parseProjectSelectorOption,
   resolveRegisteredProjectOption,
 } from "../cli/project-selector.ts";
+import { selectedRegistration } from "../cli/selected-checkout.ts";
 import { globalUp } from "../commands/global.ts";
 import {
   DEFAULT_GRAFANA_HOST,
@@ -1466,7 +1468,9 @@ export async function resolveProjectForArgs(opts: {
     const fromRegistry = await resolveRegisteredProjectOption({
       projectOpt: opts.projectOpt,
     });
-    if (opts.touchRegistration !== false) {
+    // A name borrowed for this command must not register the checkout in
+    // the other home, even when startup refuses after project resolution.
+    if (opts.touchRegistration !== false && !selectedRegistration.getStore()) {
       await touchProjectRegistration(fromRegistry);
     }
     return fromRegistry;
@@ -8884,6 +8888,13 @@ async function updateAutostartIntent(opts: {
     };
   };
 }): Promise<void> {
+  // A name from another home can identify a checkout for this command.
+  // It cannot supply the local registration that --always marks at login.
+  if (opts.args.options.always && selectedRegistration.getStore()) {
+    throw new CliUsageError(
+      "The selected home has no registration for this name. To use --always on Compose, select the checkout with --path."
+    );
+  }
   const login = process.env.HACK_AUTOSTART_LOGIN === "1";
   const registry = await readProjectsRegistry();
   const selector =
@@ -8895,7 +8906,7 @@ async function updateAutostartIntent(opts: {
     () => requestedStartDir
   );
   const marked = findAutostartRegistration({
-    projects: registry.projects,
+    projects: commandRegistrations(registry.projects, selector?.name ?? null),
     selectorName: selector?.name,
     startDir,
   });

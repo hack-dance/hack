@@ -1,9 +1,16 @@
 # Upgrade from v4
 
-This is the one guide for moving a machine and its projects from Hack v4 to v5.
-Your projects keep their `.hack/` folder and Docker volumes, and Compose stays
-the backend. Read [Breaking changes from v4](guides/breaking-changes.md) first if
-you have scripts that call `hack`.
+This is the one guide for moving a machine and its projects from Hack v4 to v5
+once stable v5 is available. Your projects keep their `.hack/` folder and Docker
+volumes, and Compose stays the backend. Read
+[Breaking changes from v4](guides/breaking-changes.md) first if you have scripts
+that call `hack`.
+
+> **Before stable v5 is published:** `hack update` targets stable releases only
+> and stays on v4.3.x until stable v5 ships. To test v5 today, use the separate
+> opt-in `hack-next` channel (managed with
+> `hack-next --manager upgrade --version <newer prerelease>`, not `hack update`).
+> Neither published v4.3.1 nor `5.0.0-next.38` includes `hack update --repair`.
 
 Still need v4? The [v4 docs](/docs/v4) stay available.
 
@@ -62,20 +69,79 @@ hack daemon stop
 
 ## 2. Upgrade the CLI
 
-Use the same install method you used for v4.
+Once stable v5 is available, upgrade using the same install method you used for
+v4 (the separate `hack-next` prerelease channel uses
+`hack-next --manager upgrade --version <newer prerelease>`, not `hack update`):
 
 ```sh
 # Homebrew
 brew upgrade hack-dance/tap/hack
 
-# Release installer
+# Standalone release install
 hack update
 ```
 
-Check the version, then restart the daemon on the new version if you use it:
+Verify the new CLI version before running any v5-only flag or restarting services:
 
 ```sh
 hack --version
+```
+
+Confirm `hack --version` reports `v5.x`.
+
+### Repair missing helpers after a v4.3.0 / v4.3.1 `hack update` (only if needed)
+
+The published v4.3.0 and v4.3.1 updaters copy `hack`, `assets/`, and `binaries/`
+only; they do not install v5's companion binaries (`hack-config-compiler` and
+`hack-lifecycle-supervisor`) beside `hack` or set `0700` on `assets/native/`.
+
+Only **after** `hack --version` confirms v5 is installed (published v4.3.1 and
+`5.0.0-next.38` do not have `--repair`), if `hack update --check` or
+`hack upgrade check` reports missing helpers, run:
+
+```sh
+hack update --repair
+```
+
+Or recover/upgrade directly using the verified v5 release installer (`hack-install.sh`):
+
+```sh
+curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh \
+  --output hack-install.sh
+less hack-install.sh
+bash hack-install.sh
+```
+
+Homebrew installs use `brew update && brew reinstall hack-dance/tap/hack` if
+repair is needed.
+
+### What `hack update` refuses and how update backups work
+
+- **Refused (installation unchanged):** Homebrew installs, symlinks, local-dev
+  wrappers, candidate launchers (`hack-next` / `hack-v5`), non-writable binaries
+  or bin directories, downgrades via `--tag`, missing platform assets, missing
+  out-of-archive SHA-256 digests, checksum/version/companion handshake
+  mismatches, and non-regular target files.
+- **Backup location:** Each v5 `hack update` / `hack update --repair` writes a
+  private (`0700`) `.hack-update-backup-*` directory beside the assets directory
+  (default `~/.hack/.hack-update-backup-*`, or beside `HACK_ASSETS_DIR` when
+  overridden), containing a `0600` `manifest.json` and the previous `hack`,
+  companions, and assets.
+- **Retention:** Keeps at least the **2 newest completed** backups and every
+  completed backup younger than **7 days**. Older completed backups beyond the
+  newest 2, and incomplete backups (`staging`, `assets-published`, or
+  already-recovered `assets-displaced`) older than **24 hours** while the live
+  assets directory exists, are reclaimed best-effort on subsequent updates.
+- **Older-backup & safety limitations:** Automatic cleanup never adopts or
+  deletes legacy backups written before phase/identity metadata existed,
+  `rollback-uncertain` backups, `assets-displaced` backups still holding
+  displaced assets, unrecognized/non-private/symlinked directories, or any
+  backup holding `assets/` while the live assets directory is absent. Legacy or
+  skipped backups stay on disk for manual inspection.
+
+Restart the daemon on the new version if you use it:
+
+```sh
 hack daemon start --json
 ```
 
@@ -224,7 +290,7 @@ entries. If the key is gone for good, `hack secrets retire-store` moves the stor
 aside without deleting it and prints how to put it back.
 
 **Go back to v4.** Rolling back files does not undo database changes or the CLI
-version. Stop your projects with `hack down`, restore the snapshot and your
+version (`hack update` refuses downgrades via `--tag`). Stop your projects with `hack down`, restore the snapshot and your
 application data, then reinstall v4 with the release installer:
 
 ```sh

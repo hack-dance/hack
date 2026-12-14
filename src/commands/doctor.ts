@@ -3659,7 +3659,7 @@ async function describeLifecycleExecutable(
       failure: {
         name: "lifecycle supervisor",
         status: "warn",
-        message: `${resolveLifecycleSupervisorBinary()}: missing or incompatible executable`,
+        message: `${resolveLifecycleSupervisorBinary()}: missing or incompatible executable (run 'hack update --repair' for standalone installs)`,
       },
     };
   }

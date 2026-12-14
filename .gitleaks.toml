@@ -71,3 +71,10 @@ condition = "AND"
 paths = ['''^packages/hack-vmm/tests/end_to_end_agent_v2\.rs$''']
 regexTarget = "line"
 regexes = ['''^\s*let expected_token = "initramfs-owner-secret-b25";\s*$''']
+
+[[rules.allowlists]]
+description = "Linux v4 upgrade qualification fixture declares a synthetic env var name (key field in hack.env.json), not a credential"
+condition = "AND"
+paths = ['''^scripts/linux-v4-upgrade-qualification\.ts$''']
+regexTarget = "line"
+regexes = ['''^\s*vars: \[\{ key: "QUAL_V4_SECRET", source: "keychain", required: true \}\],\s*$''']

@@ -110,7 +110,9 @@ export function planNativeComposeRouting(
     indexes.set(route.service, index + 1);
   }
   if (seen.size === 0) {
-    return refused();
+    // A validated open preference chooses among routes. By itself it creates
+    // no ingress. Keep refusing declared routes without a selected origin.
+    return opts.plan.routes === undefined ? null : refused();
   }
   return Object.freeze({
     labels: Object.freeze(

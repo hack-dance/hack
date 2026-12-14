@@ -2504,8 +2504,7 @@ async function prepareCommand(opts: {
         options,
         current,
         previous,
-        inputs.result.plan.routes !== undefined ||
-          inputs.result.plan.open !== undefined
+        inputs.result.plan.routes !== undefined
       );
       const operation = options.operation;
       if (!startupOperation(operation)) {
@@ -2621,8 +2620,7 @@ async function unchangedUnroutedUp(opts: {
     !generation ||
     generation.inputRevision !== opts.inputs.inputRevision ||
     nativeFilePlanningRequired(opts.inputs.result.plan) ||
-    opts.inputs.result.plan.routes !== undefined ||
-    opts.inputs.result.plan.open !== undefined
+    opts.inputs.result.plan.routes !== undefined
   ) {
     return null;
   }

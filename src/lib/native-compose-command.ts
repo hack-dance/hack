@@ -653,6 +653,20 @@ function legacyEngineIds(
   return ids;
 }
 
+function assertStopStorageAvailable(state: Current, recover?: boolean) {
+  if (state.storageWitnessesPending && !recover) {
+    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+  }
+}
+
+/** Select once at the first operation that needs a daemon. Local storage and
+ * file refusals can then finish without Docker. Subsequent boundaries still
+ * recheck the selected identity, never replace it with a fresh selection. */
+function deferredCommandEngine(select: () => Promise<NativeComposeEngine>) {
+  let selection: Promise<NativeComposeEngine> | undefined;
+  return () => (selection ??= select());
+}
+
 /** Older receipts have no daemon fingerprint. A saved engine ID or a live
  * resource belonging to this generation can identify it. Absence cannot.
  * A completed stop with no retained material has nothing left to identify. */
@@ -664,6 +678,9 @@ async function commandEngine(opts: {
   readonly recover?: boolean;
 }): Promise<NativeComposeEngine> {
   const { store, state, signal } = opts;
+  if (opts.operation === "down") {
+    assertStopStorageAvailable(state, opts.recover);
+  }
   const released = await stoppedWithoutEngineResources(store, state);
   const engine = await selectNativeComposeEngine({
     identity: store.identity,
@@ -735,6 +752,18 @@ async function commandEngine(opts: {
   }
   await engine.assertCurrent();
   return engine;
+}
+
+/** A preceding guard can exhaust admission without starting an identity probe.
+ * Only a probe that actually got a budget can time out. */
+async function assertGuardEngine(
+  engine: NativeComposeEngine,
+  timeoutMs?: number
+) {
+  if (timeoutMs !== undefined && timeoutMs < 1) {
+    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+  }
+  await engine.assertCurrent({ timeoutMs });
 }
 
 function runtimeOptions(
@@ -1485,9 +1514,7 @@ async function runSavedCommand(
                     store,
                     signal,
                   });
-                  await engine.assertCurrent({
-                    timeoutMs: guardDeadline - Date.now(),
-                  });
+                  await assertGuardEngine(engine, guardDeadline - Date.now());
                 },
                 options: {
                   cwd: base.cwd,
@@ -1620,15 +1647,16 @@ async function runSavedCommand(
       ) {
         throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_STATE");
       }
-      const engine = await selectEngine();
+      const selectStorageEngine = deferredCommandEngine(selectEngine);
       const storage = await prepareNativeComposeCommandStorage({
         store,
         mutation,
         operation: "exec",
         selected,
         signal,
-        assertEngineId: engine.assertId,
+        selectEngine: selectStorageEngine,
       });
+      const engine = await selectStorageEngine();
       const assertSaved = async (
         proof: NativeComposeCommandStorageVerifyOptions
       ) => {
@@ -1748,9 +1776,7 @@ async function prepareSavedStop(opts: {
   const { store, generation, document, selection, saved, options, signal } =
     opts;
   const current = await store.loadCurrent();
-  if (current.storageWitnessesPending && !options.recover) {
-    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
-  }
+  assertStopStorageAvailable(current, options.recover);
   const hasDownHooks = Object.hasOwn(document, "x-hack-native-down-hooks");
   let engineStopped = false;
   let storage: readonly NativeComposeRetainedVolume[] | null = null;
@@ -2168,9 +2194,7 @@ async function executePreparedNativeWorkloads(opts: {
   // A one-off run and its builds have no separate phase deadline.
   const guard = (deadline?: () => number) => async () => {
     await opts.assertOwned();
-    await opts.engine.assertCurrent({
-      timeoutMs: deadline && deadline() - Date.now(),
-    });
+    await assertGuardEngine(opts.engine, deadline && deadline() - Date.now());
   };
   return await runNativeComposeWorkloadPhases({
     phases: opts.phases,
@@ -2783,25 +2807,27 @@ async function runPreparedCommand(
         storage: inputs.result.plan.storage,
         runtimeIdentity: store.identity.composeProject,
       });
-      // A fresh project with no storage has no engine effects before its
-      // before hooks. Preserve their refusal path without contacting Docker.
-      const selectEngine = () =>
-        commandEngine({ store, state: current, signal, operation });
-      const existingEngine =
-        current.engine || current.generation || selected.length
-          ? await selectEngine()
-          : null;
+      const selectEngine = deferredCommandEngine(() =>
+        commandEngine({ store, state: current, signal, operation })
+      );
       const storage = await prepareNativeComposeCommandStorage({
         store,
         mutation,
         operation,
         signal,
         selected,
-        assertEngineId: existingEngine?.assertId,
+        selectEngine,
         assertFresh: async () => {
           await inputs.assertFresh();
         },
       });
+      // Check the saved binding before an authored hook can act. A fresh
+      // project without storage still needs no Docker access for its hooks.
+      const hookEngine =
+        (current.engine || current.generation || storage) &&
+        selectNativeComposeBeforeHooks(inputs.result.plan).length
+          ? await selectEngine()
+          : null;
       const prepared = await prepareBeforeHooks({
         inputs,
         acquire,
@@ -2815,13 +2841,7 @@ async function runPreparedCommand(
         return prepared.code;
       }
       inputs = prepared.inputs;
-      const engine = existingEngine ?? (await selectEngine());
-      if (
-        existingEngine &&
-        selectNativeComposeBeforeHooks(inputs.result.plan).length
-      ) {
-        await engine.assertCurrent();
-      }
+      await hookEngine?.assertCurrent();
       const reusableUp = await unchangedUnroutedUp({
         options,
         current,
@@ -2839,7 +2859,7 @@ async function runPreparedCommand(
       }
       const files = reservation
         ? await prepareNativeComposeCommandFiles({
-            assertEngineId: engine.assertId,
+            selectEngine,
             mutation,
             store,
             reservation,
@@ -2852,7 +2872,7 @@ async function runPreparedCommand(
         : null;
       try {
         return await prepareNativeComposeDelivery({
-          engine,
+          engine: await selectEngine(),
           options,
           mutation,
           store,

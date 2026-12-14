@@ -8,6 +8,7 @@ import {
   nativeComposeEffectReason,
   retainNativeComposeEffectRefusal,
 } from "./native-compose-effect-diagnostics.ts";
+import type { NativeComposeEngine } from "./native-compose-engine-binding.ts";
 import { refuseNativeComposeFile } from "./native-compose-file-bytes.ts";
 import {
   assertNativeComposeFileMounts,
@@ -278,7 +279,7 @@ export type NativeComposeCommandFiles = Awaited<
 
 /** Stage after known before hooks, using the actual mutation and the same selected managed owner. */
 export async function prepareNativeComposeCommandFiles(opts: {
-  readonly assertEngineId?: (id: string) => void;
+  readonly selectEngine?: () => Promise<NativeComposeEngine>;
   readonly mutation: NativeComposeMutation;
   readonly store: NativeComposeGenerationStore;
   readonly reservation: NativeComposeReservation;
@@ -329,8 +330,9 @@ export async function prepareNativeComposeCommandFiles(opts: {
     ) {
       refuseNativeComposeFile();
     }
+    const engine = await opts.selectEngine?.();
     const engineId = await observeNativeComposeFileEngine({ signal });
-    opts.assertEngineId?.(engineId);
+    engine?.assertId(engineId);
     await assertNativeComposeFileRootUnbound({ root, engineId, signal });
     const attempt = await owner.prepare({ reservation, sources });
     let projection = await owner.projection(attempt);

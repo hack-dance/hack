@@ -342,8 +342,9 @@ test.each([
   privateOutput(result, after.document);
   await assertFileTransport(fixture);
 }, 120_000);
-test("an encrypted managed file with an unavailable project key refuses before staging, hooks or Docker", async () => {
-  const fixture = await fileCommandFixture();
+async function installUnreadableFileEnv(
+  fixture: Awaited<ReturnType<typeof fileCommandFixture>>
+) {
   const cipher = join(fixture.parent, "cipher");
   await mkdir(join(cipher, ".hack"), { recursive: true, mode: 0o755 });
   const keyPath = join(cipher, PROJECT_ENV_KEY_FILENAME);
@@ -359,10 +360,25 @@ test("an encrypted managed file with an unavailable project key refuses before s
     value: FILE_CANARY,
     secret: true,
   });
+  // Keep both declared references present so symbolic planning succeeds. Only
+  // acquiring the encrypted bytes should discover the missing project key.
+  await setProjectEnvValue({
+    projectRoot: cipher,
+    projectDir: join(cipher, ".hack"),
+    envName: null,
+    scope: "global",
+    key: "EMPTY",
+    value: "",
+    secret: false,
+  });
   await writeFile(
     join(fixture.root, ".hack/hack.env.default.yaml"),
     await readFile(join(cipher, ".hack/hack.env.default.yaml"))
   );
+}
+test("an encrypted managed file with an unavailable project key refuses before staging, hooks or Docker", async () => {
+  const fixture = await fileCommandFixture();
+  await installUnreadableFileEnv(fixture);
   const result = await invokeFiles(fixture);
   expect(result.code).not.toBe(0);
   expect(await Bun.file(join(fixture.parent, "requests")).exists()).toBe(false);
@@ -370,6 +386,18 @@ test("an encrypted managed file with an unavailable project key refuses before s
     lstat(join(fixture.parent, "home/compose-files"))
   ).rejects.toMatchObject({ code: "ENOENT" });
   expect(result.stdout + result.stderr).not.toContain(FILE_CANARY);
+}, 120_000);
+test("file restart refuses an unavailable project key before contacting the saved daemon", async () => {
+  const fixture = await fileCommandFixture();
+  expect((await invokeFiles(fixture)).code).toBe(0);
+  const before = await fileCommandState(fixture.root);
+  const requests = await assertFileTransport(fixture);
+  await installUnreadableFileEnv(fixture);
+  const result = await invokeFiles(fixture, ["restart", "--json"]);
+  expect(result.code).not.toBe(0);
+  expect(result.stdout + result.stderr).not.toContain(FILE_CANARY);
+  expect(await assertFileTransport(fixture)).toEqual(requests);
+  expect(await fileCommandState(fixture.root)).toEqual(before);
 }, 120_000);
 test("a naturally reaped failed startup keeps pending and its exact material reference until verified saved stop", async () => {
   const fixture = await fileCommandFixture();

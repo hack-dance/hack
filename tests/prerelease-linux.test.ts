@@ -1883,6 +1883,7 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
     "build",
     "desktop",
     "publish",
+    "site-pin",
     "publish-images",
     "publish-devcontainer-feature",
   ]);

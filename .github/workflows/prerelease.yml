@@ -422,6 +422,43 @@ jobs:
           HACK_PRERELEASE_DESKTOP_ASSETS: ${{ runner.temp }}/desktop
         run: bun scripts/prerelease-plan.ts publish
 
+  # Publication is complete. A stale site needs a docs PR, never another release.
+  site-pin:
+    name: Check the published prerelease against the site
+    if: ${{ inputs.publish }}
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: next
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: "1.4.4"
+      - name: Check the live docs branch and release tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases" \
+            | bun scripts/docs/check-prerelease-pin.ts "v$HACK_PRERELEASE_VERSION"
+      - name: Report the docs follow-up separately
+        if: failure()
+        run: |
+          echo "::error::The prerelease is published. Check the site pin and tag. Do not republish."
+          {
+            echo 'The prerelease is public. Do not republish.'
+            echo 'If the release or its tag is missing, verify GitHub has made both available.'
+            echo 'If the tag and site pin differ, follow site/prerelease-pinning.md and open a docs PR.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   publish-images:
     if: ${{ inputs.publish }}
     needs: [plan, publish]

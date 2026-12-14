@@ -821,3 +821,51 @@ fn split_release_drops_host_only_slots_without_deferred_guest_work() {
     );
     assert_eq!(guest.phases(), "5=running");
 }
+
+#[test]
+fn split_release_failed_phase2_guest_stop_retains_durable_stopping_and_recovers_on_retry() {
+    let fixture = super::super::tests::Fixture::new();
+    let candidate = Candidate::discover(&fixture.0).unwrap();
+    let mut store = release_store(&candidate);
+    let guest = Release {
+        candidate: Candidate::discover(&fixture.0).unwrap(),
+        calls: RefCell::default(),
+        fail_stop: Cell::new(true),
+    };
+    let selected = owned_slots(&store, RUN);
+    let plan = begin_release_slots_in_place(&candidate, &guest, &mut store, RUN, selected)
+        .unwrap()
+        .expect("same-boot relays need deferred guest teardown");
+    assert_eq!(
+        guest.phases(),
+        "0=stopping,1=stopping,2=stopped,3=stopped,4=reserved,5=running"
+    );
+
+    // Phase 2 fails during guest relay stop (as can happen while concurrent container shutdown
+    // finishes): every slot remains durable on disk at `stopping` for later fenced recovery.
+    assert_eq!(
+        finish_release_slots_in_place(&candidate, &guest, &mut store, &plan)
+            .unwrap_err()
+            .code,
+        "bridge_relay"
+    );
+    assert_eq!(
+        guest.phases(),
+        "0=stopping,1=stopping,2=stopped,3=stopped,4=reserved,5=running"
+    );
+
+    // Recovery reloads the durable store from disk and completes serial `release_selected`.
+    guest.fail_stop.set(false);
+    guest.calls.borrow_mut().clear();
+    let mut recovered = read_owner_registry(&candidate, OWNER, 8, false).unwrap();
+    release_selected(&candidate, &guest, &mut recovered, RUN).unwrap();
+    assert_eq!(
+        *guest.calls.borrow(),
+        [
+            "publications 5 [0=stopping,1=stopping,2=stopped,3=stopped,4=reserved,5=running]",
+            "stop 0 1 [0=stopping,1=stopping,2=stopped,3=stopped,4=reserved,5=running]",
+            "remove 0 1 2 [0=stopped,1=stopped,2=stopped,3=stopped,4=reserved,5=running]",
+        ]
+    );
+    assert_eq!(guest.phases(), "5=running");
+}

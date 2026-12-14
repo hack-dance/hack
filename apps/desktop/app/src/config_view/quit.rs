@@ -126,6 +126,22 @@ impl HackApp {
         self.request_leave(Intent::CloseWindow, window, cx)
     }
 
+    /// macOS asks synchronously. Cancel this request while the ordinary
+    /// prompt or a save is active, including a repeated Dock Quit. An idle,
+    /// clean window must answer directly instead of calling cx.quit() again.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn system_quit_allowed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.quit == Flow::Idle && self.dirty_drafts().is_empty() {
+            return true;
+        }
+        self.request_quit(window, cx);
+        false
+    }
+
     /// Cmd-Q.
     pub(crate) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.request_leave(Intent::Quit, window, cx);
@@ -176,6 +192,18 @@ impl HackApp {
 
     fn quit_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(intent) = self.quit.discard() {
+            // GPUI asks AppKit to quit asynchronously. Discard only the
+            // drafts this click approved. Keep the window alive for the
+            // terminal and clipboard shutdown handlers. Any new edit gets
+            // its own prompt when AppKit asks again.
+            #[cfg(target_os = "macos")]
+            if intent == Intent::Quit {
+                for pane in [&mut self.config, &mut self.parked_config] {
+                    for buffer in pane.buffers.values_mut() {
+                        buffer.revert();
+                    }
+                }
+            }
             self.leave(intent, window, cx);
         }
         cx.notify();
@@ -649,6 +677,113 @@ mod tests {
 
         fn is_open(cx: &mut HeadlessAppContext, handle: AnyWindowHandle) -> bool {
             cx.update_window(handle, |_, _, _| ()).is_ok()
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn system_quit_rechecks_drafts_and_does_not_replace_a_pending_prompt() {
+            let root = checkout();
+            let (mut cx, handle, app) = open(&root, false);
+            let request = |cx: &mut HeadlessAppContext| {
+                cx.update_window(handle, |_, window, cx| {
+                    app.update(cx, |app, cx| app.system_quit_allowed(window, cx))
+                })
+                .unwrap()
+            };
+            assert!(!request(&mut cx));
+            assert!(!request(&mut cx));
+            cx.update(|cx| {
+                assert_eq!(
+                    app.read(cx).quit,
+                    Flow::Asking {
+                        intent: Intent::Quit,
+                        files: 1
+                    }
+                );
+                app.update(cx, |app, cx| app.quit_cancel(cx));
+                assert_eq!(app.read(cx).dirty_drafts(), [config_path(&root)]);
+            });
+            assert!(!close(&mut cx, handle, &app));
+            assert!(!request(&mut cx));
+            cx.update(|cx| {
+                assert_eq!(
+                    app.read(cx).quit,
+                    Flow::Asking {
+                        intent: Intent::CloseWindow,
+                        files: 1
+                    }
+                );
+                app.update(cx, |app, cx| {
+                    app.quit_cancel(cx);
+                    app.config.buffers.clear();
+                });
+            });
+            assert!(request(&mut cx));
+            assert!(is_open(&mut cx, handle));
+            assert_eq!(std::fs::read_to_string(config_path(&root)).unwrap(), LEGACY);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn system_quit_leaves_an_active_save_in_charge() {
+            let root = checkout();
+            let (mut cx, handle, app) = open(&root, false);
+            cx.update_window(handle, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    assert!(!app.system_quit_allowed(window, cx));
+                    app.quit_save_all(window, cx);
+                    assert!(!app.system_quit_allowed(window, cx));
+                    assert_eq!(app.quit.current(), Some(config_path(&root).as_path()));
+                    assert!(matches!(
+                        app.quit,
+                        Flow::Saving {
+                            intent: Intent::Quit,
+                            attempted: false,
+                            waits: 0,
+                            ..
+                        }
+                    ));
+                    assert!(app.quit_task.is_some());
+                });
+            })
+            .unwrap();
+            assert!(is_open(&mut cx, handle));
+            assert_eq!(std::fs::read_to_string(config_path(&root)).unwrap(), LEGACY);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn discard_keeps_quit_handlers_alive_and_does_not_approve_later_edits() {
+            let root = checkout();
+            let (mut cx, handle, app) = open(&root, false);
+            cx.update_window(handle, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    let earlier = root.join("other/hack.config.json");
+                    let mut draft = Buffer::from_text(&earlier, Format::Json, "{}\n");
+                    draft.set_text("{ \"sessions\": {} }\n");
+                    app.parked_config.buffers.insert(earlier, draft);
+                    assert_eq!(app.dirty_drafts().len(), 2);
+                    assert!(!app.system_quit_allowed(window, cx));
+                    app.quit_discard(window, cx);
+                    assert!(app.dirty_drafts().is_empty());
+                    assert!(app.system_quit_allowed(window, cx));
+                    assert!(!app.quit_close_allowed);
+                });
+            })
+            .unwrap();
+            assert!(is_open(&mut cx, handle));
+            cx.update_window(handle, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.config.buffer_mut().unwrap().set_text("{}\n");
+                    assert!(!app.system_quit_allowed(window, cx));
+                    assert_eq!(app.dirty_drafts(), [config_path(&root)]);
+                });
+            })
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(config_path(&root)).unwrap(), LEGACY);
+            std::fs::remove_dir_all(root).unwrap();
         }
 
         #[test]

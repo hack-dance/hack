@@ -905,7 +905,9 @@ with 50 fresh image-only `--profile exercise up`/`down` cycles in CI. Each cycle
 starts three ordinary services plus one service that exits 17 twice before
 staying running. Independent Docker inspections require four new immutable IDs,
 the exact fixture owner, running state, and a retry count of two; cleanup must
-leave no selected containers or networks. No ports, shared networks, persistent
+leave no selected containers or networks. A pending readiness probe timeout still
+fails the scenario. Its cleanup uses `down --recover` on the same isolated project
+and checks for remaining containers and networks. No ports, shared networks, persistent
 storage, host mounts, DNS or trust are declared. Locally,
 `HACK_E2E_ENDPOINT_SETTLE_RUNS=1..50` bounds a shorter debugging run; acceptance
 uses the default 50.

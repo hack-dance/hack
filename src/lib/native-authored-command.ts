@@ -100,6 +100,7 @@ import {
   resolveNativeRuntimeSelection,
 } from "../backends/native-runtime-client.ts";
 import { CliUsageError } from "../cli/command.ts";
+import { selectedRegistration } from "../cli/selected-checkout.ts";
 import { display } from "../ui/display.ts";
 import { writeLifecycleStopped } from "../ui/lifecycle-closing.ts";
 import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
@@ -2206,7 +2207,9 @@ export async function tryNativeAuthoredCommand(
         args: nativeDetachedOwnerArgs({
           action: "restart",
           options: {
-            path: projectRoot,
+            ...(selectedRegistration.getStore() && options.project !== undefined
+              ? { project: options.project }
+              : { path: projectRoot }),
             branch: options.instance,
             profile: options.profiles?.join(","),
             env: options.overlay,

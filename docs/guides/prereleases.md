@@ -5,10 +5,11 @@ opt-in preview on Apple Silicon macOS. The standard stable Apple Silicon install
 includes it, chosen with the `runtime.engine` setting; see
 [turn on the native engine](../versions/v5/install.md#turn-on-the-native-engine-preview).
 The separate `hack-next` channel is for testing one prerelease build beside
-stable. On Apple Silicon, candidates with
-[project selection](candidate-install.md#test-both-backends) use native for
-new projects and preserve existing Compose data. An explicit environment,
-project or global engine choice takes precedence. Linux
+stable. On Apple Silicon the .38 launcher selects native unless you set
+`HACK_RUNTIME_BACKEND=compose`. When both the manager and the bundle support
+[project selection](candidate-install.md#project-selection-in-newer-builds),
+explicit engine choices take precedence. Without a setting, a new native-format
+project uses native and existing Compose data keeps the project on Compose. Linux
 candidates run Compose.
 
 Installing a candidate leaves your stable `hack` in place. Installation

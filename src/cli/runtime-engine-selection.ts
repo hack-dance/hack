@@ -26,11 +26,13 @@ import { candidateScope } from "./candidate-engine.ts";
 import { CliUsageError } from "./command.ts";
 import type { EngineProjectOptions } from "./compose-project-evidence.ts";
 import { parseProjectSelectorOption } from "./project-selector.ts";
+import type { SelectedRegistration } from "./selected-checkout.ts";
 
 export async function selectEngineProject(opts: {
   readonly cwd: string;
   readonly path?: string;
   readonly project?: string;
+  readonly onRegistration?: (selection: SelectedRegistration) => void;
 }): Promise<ProjectInputSelection | null> {
   if (opts.project === undefined) {
     return await discoverProjectInputs({
@@ -64,6 +66,13 @@ export async function selectEngineProject(opts: {
   const registered = caller ?? managed;
   if (!registered) {
     return null;
+  }
+  if (home && !(caller && managed)) {
+    opts.onRegistration?.({
+      name,
+      project: registered,
+      missingFrom: caller ? "native" : "compose",
+    });
   }
   const selected = await inspectProjectInputsAtRoot({
     projectRoot: registered.repoRoot,

@@ -1,6 +1,9 @@
 import { dirname, resolve } from "node:path";
 import { CliUsageError } from "../cli/command.ts";
-import { parseProjectSelectorOption } from "../cli/project-selector.ts";
+import {
+  commandRegistration,
+  parseProjectSelectorOption,
+} from "../cli/project-selector.ts";
 import { psServiceState, renderPs } from "../ui/ps-output.ts";
 import { assertAutostartAdoptionAllowed } from "./autostart-refusal.ts";
 import { HackCliError } from "./cli-result.ts";
@@ -23,10 +26,6 @@ import type { NativeComposeCommandOptions } from "./native-compose-command.ts";
 import { requireNativeComposeBackend } from "./native-compose-selection.ts";
 import type { NativeRoutingResolution } from "./native-routing-plan-protocol.ts";
 import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
-import {
-  readProjectsRegistry,
-  selectRegisteredProjectByName,
-} from "./projects-registry.ts";
 import { activeRuntimeEngine } from "./runtime-engine.ts";
 import { run } from "./shell.ts";
 
@@ -96,11 +95,7 @@ function cancelled(signal: AbortSignal) {
 }
 async function registeredAdoptedRoot(project: string) {
   const { name } = parseProjectSelectorOption({ projectOpt: project });
-  const registry = await readProjectsRegistry(),
-    registered = selectRegisteredProjectByName({
-      projects: registry.projects,
-      name,
-    });
+  const registered = await commandRegistration(name);
   if (!registered) {
     throw new UnregisteredProjectError();
   }

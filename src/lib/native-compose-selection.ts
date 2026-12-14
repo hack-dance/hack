@@ -1,6 +1,9 @@
 import { resolve } from "node:path";
 import { CliUsageError } from "../cli/command.ts";
-import { parseProjectSelectorOption } from "../cli/project-selector.ts";
+import {
+  commandRegistration,
+  parseProjectSelectorOption,
+} from "../cli/project-selector.ts";
 import { HackCliError } from "./cli-result.ts";
 import { UnregisteredProjectError } from "./missing-project-error.ts";
 import {
@@ -8,10 +11,6 @@ import {
   inspectProjectInputsAtRoot,
   ProjectInputSelectionError,
 } from "./project-input-selection.ts";
-import {
-  readProjectsRegistry,
-  selectRegisteredProjectByName,
-} from "./projects-registry.ts";
 
 export type NativeComposeSelection = {
   readonly kind: "native";
@@ -49,11 +48,7 @@ async function selectRegisteredNativeInputs(opts: {
   readonly project: string;
 }) {
   const { name } = parseProjectSelectorOption({ projectOpt: opts.project });
-  const registry = await readProjectsRegistry();
-  const registered = selectRegisteredProjectByName({
-    projects: registry.projects,
-    name,
-  });
+  const registered = await commandRegistration(name);
   if (!registered) {
     throw new UnregisteredProjectError();
   }

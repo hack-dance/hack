@@ -62,6 +62,10 @@ import {
   resolveCliEngine,
   selectEngineProject,
 } from "./runtime-engine-selection.ts";
+import {
+  type SelectedRegistration,
+  selectedRegistration,
+} from "./selected-checkout.ts";
 import { CLI_SPEC } from "./spec.ts";
 
 function isTruthyEnv(value: string | undefined): boolean {
@@ -181,7 +185,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (selection.settings) {
       return await candidateScope.run(selection.settings, invoke);
     }
-    return await (engine ? runtimeEngineScope.run(engine, invoke) : invoke());
+    const dispatch = () =>
+      engine ? runtimeEngineScope.run(engine, invoke) : invoke();
+    return await (selection.registration
+      ? selectedRegistration.run(selection.registration, dispatch)
+      : dispatch());
   } catch (error: unknown) {
     const sensitiveError = resolveSensitiveOutputError(argv);
     if (sensitiveError !== undefined) {
@@ -227,6 +235,7 @@ type Invocation = {
   readonly handlerPath: readonly string[];
   readonly cwd: string;
   readonly opts: Readonly<Record<string, unknown>>;
+  readonly onRegistration?: (selection: SelectedRegistration) => void;
 };
 
 async function prepareInvocation(input: Invocation, configKey: unknown) {
@@ -246,13 +255,28 @@ async function prepareInvocation(input: Invocation, configKey: unknown) {
   ) {
     return { settings: candidate, engine: undefined };
   }
+  let registration: SelectedRegistration | undefined;
   const engine = await (candidate
-    ? candidateScope.run(candidate, () => resolveInvocationEngine(input))
+    ? candidateScope.run(candidate, () =>
+        resolveInvocationEngine({
+          ...input,
+          onRegistration: (selection) => {
+            registration = selection;
+          },
+        })
+      )
     : resolveInvocationEngine(input));
   if (candidate) {
     await activateCandidate(candidate, engine?.engine ?? "native");
   }
-  return { engine, settings: undefined };
+  // Keep the usual registry and daemon path when the selected home
+  // already knows this checkout.
+  return {
+    engine,
+    registration:
+      registration?.missingFrom === engine?.engine ? registration : undefined,
+    settings: undefined,
+  };
 }
 
 function selectsCandidateProject(command: string, opts: Invocation["opts"]) {
@@ -308,6 +332,7 @@ async function resolveInvocationEngine(
                   cwd,
                   path: stringOption(opts.path),
                   project: stringOption(opts.project),
+                  onRegistration: input.onRegistration,
                 });
               } catch (error: unknown) {
                 // Doctor and config adopt own pending-adoption diagnostics

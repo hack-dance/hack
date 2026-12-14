@@ -1,12 +1,26 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Channel } from "../scripts/installer/channel.ts";
+import { commandRegistrations } from "../src/cli/project-selector.ts";
+import {
+  runWithOwnerCheckout,
+  selectedRegistration,
+} from "../src/cli/selected-checkout.ts";
 import { resolveDaemonPaths } from "../src/daemon/paths.ts";
 import { quoteShellWord } from "../src/lib/logs.ts";
+import { nativeDetachedOwnerArgs } from "../src/lib/native-detached-up.ts";
 import { fixtureArchive } from "./helpers/candidate-archive.ts";
+import { nativeSetupShellReply } from "./helpers/native-setup-inspection.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const manager = resolve(import.meta.dir, "../scripts/installer/channel.ts");
@@ -43,6 +57,8 @@ exec ${quoteShellWord(process.execPath)} -e ${quoteShellWord(entry)} -- "$@"
       version,
       `#!/bin/sh
 test -z "$HACK_ENV_SECRET_KEY" || exit 96
+case "$1" in --internal-timings=*) shift;; esac
+${nativeSetupShellReply()}
 echo "$2" >> "$HOME/native-calls"
 read scenario < "$HOME/scenario"
 [ "$scenario" != fail-native ] || exit 70
@@ -104,7 +120,15 @@ case "$*" in
   "compose "*" ps --all --format json") echo '[]'; exit 0 ;;
   "context show") echo fixture; exit 0 ;;
   "info --format {{.OperatingSystem}}") echo fixture; exit 0 ;;
-  "ps -a --no-trunc --filter label=com.docker.compose.project --format json") exit 0 ;;
+  "ps -a --no-trunc --filter label=com.docker.compose.project --format json")
+    read scenario < "$HOME/scenario"
+    if [ "$scenario" = live ]; then
+      printf '{"ID":"active-fixture","Names":"example-web-1","State":"running","Status":"Up","Labels":"com.docker.compose.project=example,com.docker.compose.service=web,com.docker.compose.project.working_dir=%s"}\\n' "$HOME/repo/.hack"
+    fi
+    exit 0 ;;
+  "inspect --format "*" active-fixture")
+    printf '{"Id":"active-fixture","Config":{"Labels":{"com.docker.compose.project":"example","com.docker.compose.service":"web","com.docker.compose.project.working_dir":"%s"}},"State":{"Status":"running"}}\\n' "$HOME/repo/.hack"
+    exit 0 ;;
 esac
 if [ -n "$APP_FIXTURE_VALUE" ]; then echo leaked >> "$HOME/calls"; exit 97; fi
 read scenario < "$HOME/scenario"
@@ -117,7 +141,7 @@ case "$1" in
     esac ;;
   volume)
     case "$scenario:$4" in
-      down:label=com.docker.compose.project=example) echo '"example"' ;;
+      down:label=com.docker.compose.project=example|live:label=com.docker.compose.project=example) echo '"example"' ;;
       branch:label=com.docker.compose.project=example--feature-api) echo '"example--feature-api"' ;;
       override:name=other_db) echo other_db ;;
     esac ;;
@@ -189,7 +213,11 @@ async function commandResult(
   ]);
 }
 
-async function fixture(root: string, managed: boolean) {
+async function fixture(
+  root: string,
+  managed: boolean,
+  opts?: { readonly outsideProject?: boolean }
+) {
   const script = await install(root);
   const cwd = join(root, "repo");
   const dir = join(cwd, ".hack");
@@ -223,7 +251,9 @@ async function fixture(root: string, managed: boolean) {
         compose,
         input.scenario === "dynamic"
           ? "name: $APP_FIXTURE_VALUE\nservices: {}\n"
-          : "name: example\nservices: {}\nvolumes:\n  db: {}\n"
+          : input.scenario === "targeted"
+            ? "name: example\nservices:\n  web:\n    image: example.invalid/fixture\n"
+            : "name: example\nservices: {}\nvolumes:\n  db: {}\n"
       );
     }
     await Bun.write(
@@ -255,7 +285,12 @@ async function fixture(root: string, managed: boolean) {
         APP_FIXTURE_VALUE: "synthetic-fixture-only",
       },
     });
-    const [exit, stdout, stderr] = await commandResult(launch, input, cwd, env);
+    const [exit, stdout, stderr] = await commandResult(
+      launch,
+      input,
+      opts?.outsideProject ? root : cwd,
+      env
+    );
     expect(stdout + stderr).not.toContain("synthetic-fixture-only");
     const calls = await Bun.file(join(root, "calls")).text();
     expect(calls).not.toContain("leaked");
@@ -507,29 +542,40 @@ async function checkGlobalSettings(
   });
 }
 
+const registerFixture = (home: string, repoRoot: string, automatic = false) =>
+  Bun.write(
+    join(home, "projects.json"),
+    JSON.stringify({
+      version: 1,
+      projects: [
+        {
+          id: "fixture",
+          name: "fixture",
+          repoRoot,
+          projectDir: join(repoRoot, ".hack"),
+          projectDirName: ".hack",
+          ...(automatic
+            ? {
+                autostart: {
+                  branch: null,
+                  paused: false,
+                  lastResult: null,
+                  lastAttemptBootId: null,
+                },
+              }
+            : {}),
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    })
+  );
+
 async function checkRegistries(
   root: string,
   run: Awaited<ReturnType<typeof fixture>>
 ) {
-  const register = (home: string, repoRoot: string) =>
-    Bun.write(
-      join(home, "projects.json"),
-      JSON.stringify({
-        version: 1,
-        projects: [
-          {
-            id: "fixture",
-            name: "fixture",
-            repoRoot,
-            projectDir: join(repoRoot, ".hack"),
-            projectDirName: ".hack",
-            createdAt: "2026-01-01T00:00:00.000Z",
-          },
-        ],
-      })
-    );
   const args = ["ps", "--project", "fixture"];
-  await register(root, join(root, "repo"));
+  await registerFixture(root, join(root, "repo"));
   const retained = await run({ scenario: "down", args });
   expect(retained.state).toMatchObject({ caller: true, backend: "compose" });
   const listing = await run({
@@ -540,14 +586,230 @@ async function checkRegistries(
   expect(listing.state).toMatchObject({ caller: true, backend: "compose" });
   expect(listing.calls).toContain("volume ls --filter label=");
   const home = join(root, "channel/versions/5.0.0-next.1/cli-home");
-  await register(home, join(root, "other"));
+  await registerFixture(home, join(root, "other"));
   const conflict = await run({ scenario: "down", args });
   expect(conflict.exit).toBe(1);
   expect(conflict.json.error.message).toContain("different checkouts");
   expect(conflict.calls).toBe("");
   await rm(join(root, "projects.json"));
-  await register(home, join(root, "repo"));
+  await registerFixture(home, join(root, "repo"));
   const fresh = await run({ scenario: "authored", args });
   expect(fresh.state).toMatchObject({ owner: true, backend: "native" });
   expect(fresh.calls).toBe("");
 }
+
+test("managed commands keep the named checkout after the runtime home changes", async () => {
+  const root = await realpath(await mkdtemp("/tmp/hcl-"));
+  try {
+    const run = await fixture(root, true, { outsideProject: true });
+    const home = join(root, "channel/versions/5.0.0-next.1/cli-home");
+    const repo = join(root, "repo");
+    const args = ["ps", "--project", "fixture"];
+    const status = ["status", "--project", "fixture"];
+    const listing = [
+      "projects",
+      "--project",
+      "fixture",
+      "--observe",
+      "--runtime",
+    ];
+    const callerRegistry = join(root, "projects.json");
+    const managedRegistry = join(home, "projects.json");
+
+    // Only the caller owns the registration. Authored input selects native.
+    await registerFixture(root, repo, true);
+    const original = await readFile(callerRegistry, "utf8");
+    const native = await run({ scenario: "authored", args });
+    expect(native.state).toMatchObject({ owner: true, backend: "native" });
+    expect(native.calls).toBe("");
+    expect(native.exit, native.json?.error?.code).toBe(0);
+    const nativeProjects = await run({ scenario: "authored", args: listing });
+    expect(nativeProjects.exit, nativeProjects.json?.error?.code).toBe(0);
+    expect(nativeProjects.json.data.projects).toMatchObject([
+      {
+        name: "fixture",
+        repo_root: repo,
+        project_id: "fixture",
+        autostart: { enabled: false, state: "off" },
+      },
+    ]);
+    const nativeStatus = await run({ scenario: "authored", args: status });
+    expect(nativeStatus.exit, nativeStatus.json?.error?.code).toBe(0);
+    expect(nativeStatus.json.data).toMatchObject({
+      engine: "native",
+      autostart: { enabled: false, state: "off" },
+    });
+    expect(nativeStatus.calls).toBe("");
+    expect(await Bun.file(managedRegistry).exists()).toBe(false);
+    expect(await readFile(callerRegistry, "utf8")).toBe(original);
+
+    // A different registration must still refuse before any Docker query.
+    await registerFixture(home, join(root, "unrelated"));
+    const conflict = await run({ scenario: "down", args });
+    expect(conflict.exit).toBe(1);
+    expect(conflict.json.error.message).toContain("different checkouts");
+    expect(conflict.calls).toBe("");
+
+    // Only the private home owns the registration. A retained volume selects Compose.
+    await rm(join(root, "projects.json"));
+    await registerFixture(home, repo, true);
+    const compose = await run({ scenario: "down", args });
+    expect(compose.state).toMatchObject({ caller: true, backend: "compose" });
+    expect(compose.exit, compose.json?.error?.code).toBe(0);
+    expect(compose.calls).toContain(
+      "volume ls --filter label=com.docker.compose.project=example "
+    );
+    expect(compose.calls).toContain("ps --all --format json");
+    const composeProjects = await run({ scenario: "down", args: listing });
+    expect(composeProjects.exit, composeProjects.json?.error?.code).toBe(0);
+    expect(composeProjects.json.data.projects).toMatchObject([
+      {
+        name: "fixture",
+        repo_root: repo,
+        project_id: "fixture",
+        autostart: { enabled: false, state: "off" },
+      },
+    ]);
+    const composeStatus = await run({ scenario: "down", args: status });
+    expect(composeStatus.exit, composeStatus.json?.error?.code).toBe(0);
+    expect(composeStatus.json).toMatchObject({
+      engine: "compose",
+      projects: [
+        {
+          project_id: "fixture",
+          repo_root: repo,
+          autostart: { enabled: false, state: "off" },
+        },
+      ],
+    });
+    expect(await Bun.file(callerRegistry).exists()).toBe(false);
+    expect(await readFile(managedRegistry, "utf8")).toBe(original);
+
+    const live = await run({ scenario: "live", args: status });
+    expect(live.exit, live.json?.error?.code).toBe(0);
+    expect(live.json.projects).toMatchObject([
+      {
+        project_id: "fixture",
+        repo_root: repo,
+        runtime: { services: [{ containers: [{ id: "active-fixture" }] }] },
+        autostart: { enabled: false, state: "off" },
+      },
+    ]);
+    expect(await Bun.file(callerRegistry).exists()).toBe(false);
+    expect(await readFile(managedRegistry, "utf8")).toBe(original);
+
+    // A usage refusal after Compose resolves the checkout must not register it.
+    const refused = await run({
+      scenario: "down",
+      args: ["up", "--project", "fixture", "--use", "db=local", "web"],
+    });
+    expect(refused.state).toMatchObject({ caller: true, backend: "compose" });
+    expect(refused.exit).toBe(1);
+    expect(refused.json.error.message).toContain(
+      "--use requires whole-project up"
+    );
+    expect(await Bun.file(callerRegistry).exists()).toBe(false);
+    expect(await readFile(managedRegistry, "utf8")).toBe(original);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test.each([
+  "native",
+  "compose",
+] as const)("a borrowed name cannot enable automatic start in the %s home", async (engine) => {
+  const root = await realpath(await mkdtemp("/tmp/hcl-"));
+  try {
+    const run = await fixture(root, true, { outsideProject: true });
+    const home = join(root, "channel/versions/5.0.0-next.1/cli-home");
+    const source = engine === "native" ? root : home;
+    const target = engine === "native" ? home : root;
+    await registerFixture(source, join(root, "repo"));
+    const registry = join(source, "projects.json");
+    const before = await readFile(registry, "utf8");
+    const result = await run({
+      scenario: engine === "native" ? "targeted" : "down",
+      args: ["up", "--always", "--project", "fixture", "missing"],
+    });
+    expect(result.state.backend).toBe(engine);
+    expect(await Bun.file(join(target, "projects.json")).exists()).toBe(false);
+    expect(await readFile(registry, "utf8")).toBe(before);
+    expect(result.exit).toBe(1);
+    expect(result.json.error.code).toBe("E_USAGE");
+    expect(result.json.error.message).toContain("--always");
+    expect(result.json.error.message).toContain("--path");
+    expect(await Bun.file(join(root, "native-calls")).exists()).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("a detached native owner can resolve a checkout named only in the caller home", async () => {
+  const root = await realpath(await mkdtemp("/tmp/hcl-"));
+  try {
+    const run = await fixture(root, true, { outsideProject: true });
+    const home = join(root, "channel/versions/5.0.0-next.1/cli-home");
+    await registerFixture(root, join(root, "repo"), true);
+    const original = await readFile(join(root, "projects.json"), "utf8");
+    // The real child must reach the project's service check before any start.
+    const result = await run({
+      scenario: "targeted",
+      args: ["up", "--project", "fixture", "missing"],
+    });
+    expect(result.state).toMatchObject({ owner: true, backend: "native" });
+    expect(result.exit).toBe(1);
+    expect(result.json.error.code, result.json.error.message).toBe(
+      "E_SERVICE_NOT_FOUND"
+    );
+    expect(await Bun.file(join(root, "native-calls")).exists()).toBe(false);
+    expect(await Bun.file(join(home, "projects.json")).exists()).toBe(false);
+    expect(await readFile(join(root, "projects.json"), "utf8")).toBe(original);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("detached restart keeps the exact registered directory and refuses a different owner", async () => {
+  const project = {
+    name: "two-words",
+    id: "fixture-id",
+    repoRoot: "/fixture/parent/nested repo",
+    projectDirName: ".dev",
+    projectDir: "/fixture/parent/nested repo/.dev",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    autostart: {
+      branch: null,
+      paused: false,
+      lastResult: null,
+      lastAttemptBootId: null,
+    },
+  } as const;
+  const options = { project: "Two_Words", branch: "topic", env: "qa" };
+  const ordinary = nativeDetachedOwnerArgs({ action: "restart", options });
+  const args = selectedRegistration.run(
+    { name: project.name, project, missingFrom: "native" },
+    () => nativeDetachedOwnerArgs({ action: "restart", options })
+  );
+  expect(selectedRegistration.getStore()).toBeUndefined();
+  expect(args).not.toContain(project.id);
+  expect(
+    await runWithOwnerCheckout(args, async (argv) => {
+      expect(argv).toEqual(ordinary);
+      expect(selectedRegistration.getStore()).toEqual({
+        name: project.name,
+        project: { repoRoot: project.repoRoot, projectDirName: ".dev" },
+      });
+      for (const other of [
+        { ...project, repoRoot: "/fixture/parent" },
+        { ...project, projectDirName: ".hack" as const },
+      ]) {
+        expect(() => commandRegistrations([other], project.name)).toThrow(
+          "registered checkout changed"
+        );
+      }
+      return 17;
+    })
+  ).toBe(17);
+  expect(selectedRegistration.getStore()).toBeUndefined();
+});

@@ -3,6 +3,15 @@
 Start here: **1. Install** → [2. First project](getting-started.md).
 Using v4? Follow [Upgrade from v4](upgrade.md) instead of a fresh install.
 
+Newer Apple Silicon prereleases can choose an engine by project when both
+the manager and the bundle support it. They check explicit settings and
+existing Compose data first. If only one home registers a name, the command
+can use that checkout for a detached start or restart without copying the
+registration or automatic start settings. For `up --always` on Compose,
+use `--path` if only the other home knows the name. Also use `--path` if
+the name identifies different checkouts. These rules do not change how
+the .38 bundle launches.
+
 ## Before you install
 
 Hack runs your project's services with Docker Compose. You need a running
@@ -120,9 +129,7 @@ how to install it and how to check it.
 
 ## Update
 
-The standard install defaults to Compose on every platform. The separate
-[prerelease channel](../guides/prereleases.md) has its own engine selection.
-Updates keep your projects,
+Compose is the default backend on every platform. Updates keep your projects,
 settings and Docker volumes.
 
 - Homebrew: `brew upgrade hack-dance/tap/hack`

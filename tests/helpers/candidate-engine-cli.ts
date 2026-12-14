@@ -14,22 +14,23 @@ if (Bun.argv.includes("mcp")) {
   // Keep stdio alive. The tool's CLI child records its own engine below.
   await exitWhenDone(code);
 }
-const env = process.env;
 await Bun.write(
   join(root, "outcome"),
   JSON.stringify({
-    backend: env.HACK_RUNTIME_BACKEND,
-    caller: env.HACK_HOME === join(root, "caller"),
+    backend: process.env.HACK_RUNTIME_BACKEND,
+    caller: process.env.HACK_HOME === join(root, "caller"),
     owner:
-      env.HACK_HOME === join(root, "channel/versions/5.0.0-next.1/cli-home"),
+      process.env.HACK_HOME ===
+      join(root, "channel/versions/5.0.0-next.1/cli-home"),
     native:
-      env.HACK_NATIVE_HOME ===
+      process.env.HACK_NATIVE_HOME ===
       join(root, "channel/versions/5.0.0-next.1/native-home"),
-    direct: env.HACK_NATIVE_HOME === join(root, "caller/native-runtime"),
-    global: env.HACK_GLOBAL_CONFIG_PATH === join(root, "settings.json"),
+    direct:
+      process.env.HACK_NATIVE_HOME === join(root, "caller/native-runtime"),
+    global: process.env.HACK_GLOBAL_CONFIG_PATH === join(root, "settings.json"),
     privateDomain: (await resolveDefaultDomain()) === "private.example",
-    clean: !(env.HACK_NATIVE_BINARY || env.HACK_NATIVE_HOME),
-    pending: Object.keys(env).some((key) =>
+    clean: !(process.env.HACK_NATIVE_BINARY || process.env.HACK_NATIVE_HOME),
+    pending: Object.keys(process.env).some((key) =>
       [
         "HACK_CANDIDATE_DEFAULT",
         "HACK_CANDIDATE_NATIVE_HOME",

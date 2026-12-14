@@ -25,6 +25,10 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const manager = resolve(import.meta.dir, "../scripts/installer/channel.ts");
 const cli = resolve(import.meta.dir, "helpers/candidate-engine-cli.ts");
+const darwinPreload = resolve(
+  import.meta.dir,
+  "helpers/darwin-platform-preload.ts"
+);
 const launcher = resolve(import.meta.dir, "../scripts/hack-v5.sh");
 
 async function install(root: string, legacy = false) {
@@ -75,6 +79,9 @@ exit 23
 `
         : await Bun.file(launcher).text(),
       `#!/bin/sh
+if [ "\${FIXTURE_DARWIN_CLI-}" = 1 ]; then
+  exec ${quoteShellWord(process.execPath)} --preload ${quoteShellWord(darwinPreload)} ${quoteShellWord(cli)} "$@"
+fi
 exec ${quoteShellWord(process.execPath)} ${quoteShellWord(cli)} "$@"
 `
     );
@@ -157,6 +164,7 @@ type Input = {
   readonly environment?: string;
   readonly override?: string;
   readonly human?: boolean;
+  readonly darwin?: boolean;
 };
 
 async function mcpStatus(
@@ -283,6 +291,7 @@ async function fixture(
         HACK_NATIVE_HOME: input.override,
         HACK_ENV_SECRET_KEY: "synthetic-fixture-only",
         APP_FIXTURE_VALUE: "synthetic-fixture-only",
+        FIXTURE_DARWIN_CLI: input.darwin ? "1" : undefined,
       },
     });
     const [exit, stdout, stderr] = await commandResult(
@@ -542,7 +551,12 @@ async function checkGlobalSettings(
   });
 }
 
-const registerFixture = (home: string, repoRoot: string, automatic = false) =>
+const registerFixture = (
+  home: string,
+  repoRoot: string,
+  automatic = false,
+  projectDirName: ".hack" | ".dev" = ".hack"
+) =>
   Bun.write(
     join(home, "projects.json"),
     JSON.stringify({
@@ -552,8 +566,8 @@ const registerFixture = (home: string, repoRoot: string, automatic = false) =>
           id: "fixture",
           name: "fixture",
           repoRoot,
-          projectDir: join(repoRoot, ".hack"),
-          projectDirName: ".hack",
+          projectDir: join(repoRoot, projectDirName),
+          projectDirName,
           ...(automatic
             ? {
                 autostart: {
@@ -598,6 +612,128 @@ async function checkRegistries(
   expect(fresh.calls).toBe("");
 }
 
+test("managed engine writes keep the private registration and reject conflicts", async () => {
+  const root = await realpath(await mkdtemp("/tmp/hcl-"));
+  try {
+    const run = await fixture(root, true, { outsideProject: true });
+    const home = join(root, "channel/versions/5.0.0-next.1/cli-home");
+    const repo = join(root, "repo");
+    const config = Bun.file(join(repo, ".hack/hack.config.json"));
+    const managed = Bun.file(join(home, "projects.json"));
+    const caller = Bun.file(join(root, "projects.json"));
+    const args = [
+      "config",
+      "set",
+      "runtime.engine",
+      "compose",
+      "--project",
+      "fixture",
+    ];
+    await registerFixture(home, repo, true);
+    const before = await managed.text();
+    const write = await run({ scenario: "offline", args });
+    expect(write.exit, write.json?.error?.message).toBe(0);
+    expect(write.json.data).toMatchObject({
+      engine: "compose",
+      engine_source: "project",
+      configured: "compose",
+      changed: true,
+    });
+    expect(await config.json()).toEqual({
+      name: "fixture",
+      runtime: { engine: "compose" },
+    });
+    expect(write.calls).toBe("");
+    expect(await caller.exists()).toBe(false);
+    expect(await managed.text()).toBe(before);
+
+    await registerFixture(root, join(root, "unrelated"));
+    const other = await caller.text();
+    const conflict = await run({ scenario: "offline", args });
+    expect(conflict.exit).toBe(1);
+    expect(conflict.json.error.message).toContain("different checkouts");
+    expect(conflict.calls).toBe("");
+    expect(await config.json()).toEqual({ name: "fixture", runtime: {} });
+    expect(await managed.text()).toBe(before);
+    expect(await caller.text()).toBe(other);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("engine writes recheck the registered directory without falling back to .hack", async () => {
+  const root = await realpath(await mkdtemp("/tmp/hcl-"));
+  try {
+    const run = await fixture(root, true, { outsideProject: true });
+    const home = join(root, "channel/versions/5.0.0-next.1/cli-home");
+    const repo = join(root, "repo");
+    const args = [
+      "config",
+      "set",
+      "runtime.engine",
+      "compose",
+      "--project",
+      "fixture",
+    ];
+    const dir = join(repo, ".dev");
+    await registerFixture(home, repo, false, ".dev");
+    const decoy = Bun.file(join(repo, ".hack/hack.config.json"));
+    const missing = await run({ scenario: "offline", args });
+    expect(missing.exit).toBe(1);
+    expect(missing.json.error.message).toContain('Unknown project "fixture"');
+    expect(await decoy.json()).toEqual({ name: "fixture", runtime: {} });
+    expect(await Bun.file(join(dir, "hack.config.json")).exists()).toBe(false);
+
+    await mkdir(dir);
+    await Bun.write(join(dir, "docker-compose.yml"), "services: {}\n");
+    const uninitialized = await run({ scenario: "offline", args });
+    expect(uninitialized.exit).toBe(1);
+    expect(uninitialized.json.error.message).toContain(
+      "Missing hack.config.json"
+    );
+    expect(await decoy.json()).toEqual({ name: "fixture", runtime: {} });
+    expect(await Bun.file(join(dir, "hack.config.json")).exists()).toBe(false);
+    await Bun.write(join(dir, "hack.config.json"), '{"name":"fixture"}');
+    const write = await run({ scenario: "offline", args });
+    expect(write.exit, write.json?.error?.message).toBe(0);
+    expect(write.json.data).toMatchObject({
+      configured: "compose",
+      changed: true,
+    });
+    expect(await Bun.file(join(dir, "hack.config.json")).json()).toEqual({
+      name: "fixture",
+      runtime: { engine: "compose" },
+    });
+    expect(await decoy.json()).toEqual({ name: "fixture", runtime: {} });
+    expect(write.calls).toBe("");
+    expect(await Bun.file(join(root, "projects.json")).exists()).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+// Both ps and status reach the authored ps observer. Check the real
+// platform refusal first, then exercise the Mac dispatch in a child on
+// every host. The manager, launcher and registry lookup stay unchanged.
+async function namedAuthoredObserver(
+  run: Awaited<ReturnType<typeof fixture>>,
+  args: readonly string[]
+) {
+  const input = { scenario: "authored", args };
+  const actual = await run(input);
+  if (process.platform === "darwin") {
+    return actual;
+  }
+  expect(actual.exit).toBe(1);
+  expect(actual.state).toMatchObject({ owner: true, backend: "native" });
+  expect(actual.calls).toBe("");
+  expect(actual.json.error.code).toBe("E_NATIVE_PROJECT_UNSUPPORTED");
+  expect(actual.json.error.message).toContain(
+    "a native-format project runs on the native engine on macOS only"
+  );
+  return await run({ ...input, darwin: true });
+}
+
 test("managed commands keep the named checkout after the runtime home changes", async () => {
   const root = await realpath(await mkdtemp("/tmp/hcl-"));
   try {
@@ -619,7 +755,7 @@ test("managed commands keep the named checkout after the runtime home changes", 
     // Only the caller owns the registration. Authored input selects native.
     await registerFixture(root, repo, true);
     const original = await readFile(callerRegistry, "utf8");
-    const native = await run({ scenario: "authored", args });
+    const native = await namedAuthoredObserver(run, args);
     expect(native.state).toMatchObject({ owner: true, backend: "native" });
     expect(native.calls).toBe("");
     expect(native.exit, native.json?.error?.code).toBe(0);
@@ -633,7 +769,7 @@ test("managed commands keep the named checkout after the runtime home changes", 
         autostart: { enabled: false, state: "off" },
       },
     ]);
-    const nativeStatus = await run({ scenario: "authored", args: status });
+    const nativeStatus = await namedAuthoredObserver(run, status);
     expect(nativeStatus.exit, nativeStatus.json?.error?.code).toBe(0);
     expect(nativeStatus.json.data).toMatchObject({
       engine: "native",

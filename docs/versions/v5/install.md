@@ -12,7 +12,9 @@ Start here: **1. Install** → [2. First project](getting-started.md).
   launcher selects Hack VMM and private CLI and runtime homes by default.
   Set `HACK_RUNTIME_BACKEND=compose` to use Compose and your regular Hack
   home. On Linux it runs Compose only.
-  The default for a future stable v5 on Apple Silicon is still under review.
+- **Standard v5 builds with automatic engine selection** use the rules
+  [below](#check-the-selected-engine). These builds are still being qualified.
+  Neither download above installs this version.
 
 After installation, check the version for your channel. The candidate installer
 leaves `PATH` alone.
@@ -41,8 +43,9 @@ the .38 bundle launches.
 
 ## Before you install
 
-For [native on Apple Silicon](#turn-on-the-native-engine-preview), you can skip
-Docker and the Compose machine setup. For Compose, check the engine and plugin.
+A fresh native-format project on [Hack VMM](#turn-on-the-native-engine-preview)
+needs no Docker setup. For Compose, or to check an existing Compose project
+before selecting an engine, verify Docker and its Compose plugin.
 
 ```sh
 docker info
@@ -112,9 +115,41 @@ set it along with `HACK_INSTALL_VERSION` and `HACK_INSTALL_SHA256`. Use the
 lowercase hex digest from a trusted source. Older releases may have no
 checksum file. The v5 installer removes its temporary download on exit.
 
+## Check the selected engine
+
+These rules apply to standard v5 builds with automatic selection. On Apple
+Silicon, Hack checks for the matching native bundle and asks macOS whether
+it supports virtualization. With both checks satisfied, a new native-format
+project defaults to native without querying Docker. Intel Macs and Linux
+keep Compose. The standard CLI reads your regular Hack registry for both
+engines. A separate native runtime home does not change that registry.
+
+Run `hack config get runtime.engine --json` in the checkout. Add `--global`
+to inspect the machine choice. `HACK_RUNTIME_BACKEND` overrides the project’s
+`runtime.engine`, which overrides the global setting. `engine_source` tells
+you which choice won. For an automatic Apple Silicon choice, `engine_reason`
+explains why. `native_available` describes the installed files. It cannot
+tell you whether setup is complete or a VM can start.
+
+For an unpinned project, a saved Compose launch, a matching running or stopped
+container, or a labelled volume left after `down` keeps the instance on
+Compose. For a legacy checkout Hack may need to inspect the selected Docker
+daemon. If that read fails or ownership is unclear, restore access and check
+the checkout, branch and Docker context. Hack stops before starting services
+when it cannot tell which store to use.
+
+If the bundle or virtualization check fails, Hack checks Docker and Compose
+v2 before choosing Compose. Existing native data can prevent that fallback.
+Hack respects an explicit choice and never retries a failed start on another
+engine. Stop services before you change engines. Images and volumes stay
+with the engine that created them.
+
 ## Set up the machine
 
-Skip this section for Hack VMM. For Compose, use the CLI that will run
+For a standard v5 build that selects native, run `hack native setup` and
+review the download prompt. The native installer path skips the Compose
+proxy. See [Prepare the native runtime](native/setup.md) for sharing and
+HTTPS. For Compose, use the CLI that will run
 your projects. Start Docker first. Setting up the shared proxy, DNS and
 certificate trust can require your administrator password.
 
@@ -230,7 +265,7 @@ Review the download prompt. From a project with a native-format
 For a project with a Compose file, run
 `"$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project`.
 [Try native](native/start.md) explains how to read that preflight report.
-The launcher selects native by default, including for `doctor` and `config`.
+The .38 launcher selects native by default, including for `doctor` and `config`.
 It needs no change to `runtime.engine`. Stable
 v4.3.1 has no Hack VMM and cannot run `hack config set runtime.engine native`.
 
@@ -266,8 +301,6 @@ look for `native start capacity`. Doctor estimates the space needed from the
 recorded VM state. The launcher checks again before starting the VM. There
 is no setting or flag that skips the check.
 
-On a standard v5 build that includes the native engine, `runtime.engine` in
-the project overrides the machine setting. `HACK_RUNTIME_BACKEND=compose`
-or `HACK_RUNTIME_BACKEND=native` overrides both for one command. The
-[prerelease launcher](native/install.md#test-both-backends) sets this selector
-for you.
+Use the CLI that owns your runtime. For a standard v5 build, see
+[Check the selected engine](#check-the-selected-engine). For a managed
+prerelease, see [Test both backends](native/install.md#test-both-backends).

@@ -314,6 +314,39 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "standard-engine",
+    module: "StandardEngine",
+    states: 443,
+    invariant: "Preserve",
+    negativeWorkers: 1,
+    fields: ['pin = "auto"', 'docker = "unknown"', 'pc = "Bound"'],
+    additionalControls: [
+      {
+        name: "offline",
+        negative: true,
+        fields: [
+          'pin = "auto"',
+          "capable = FALSE",
+          "viable = FALSE",
+          'engine = "compose"',
+        ],
+      },
+      {
+        name: "state",
+        negative: true,
+        fields: ['local = "home"', 'docker = "absent"', 'engine = "compose"'],
+        alternativeWitnesses: [
+          ['local = "project"', 'docker = "absent"', 'engine = "compose"'],
+        ],
+      },
+      {
+        name: "retry",
+        negative: true,
+        fields: ['dispatched = "native"', 'engine = "compose"'],
+      },
+    ],
+  },
+  {
     name: "native-pool-layout",
     module: "PoolLayout",
     states: 38,

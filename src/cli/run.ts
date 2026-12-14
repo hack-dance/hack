@@ -19,13 +19,18 @@ import {
   UnregisteredProjectError,
 } from "../lib/missing-project-error.ts";
 import { LegacyComposeAdoptionSelectionError } from "../lib/native-compose-adoption-marker.ts";
-import { nativeDetachedUpFailure } from "../lib/native-detached-up.ts";
+import {
+  isNativeDetachedOwnerProcess,
+  nativeDetachedUpFailure,
+} from "../lib/native-detached-up.ts";
 import { canPrintPathSelector } from "../lib/printed-shell-command.ts";
 import { ProjectEnvValueDecryptError } from "../lib/project-env-decrypt-error.ts";
 import {
   ENGINE_CONFIG_KEY,
   type EngineSelection,
   runtimeEngineScope,
+  STANDARD_REASONS,
+  standardNativeIdentity,
 } from "../lib/runtime-engine.ts";
 import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import {
@@ -61,6 +66,7 @@ import {
 import {
   resolveCliEngine,
   selectEngineProject,
+  standardInvocationMode,
 } from "./runtime-engine-selection.ts";
 import {
   type SelectedRegistration,
@@ -173,6 +179,15 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       pos.key
     );
     engine = selection.engine;
+    if (
+      engine?.engine_reason &&
+      engine.engine === "compose" &&
+      opts.plan !== true &&
+      !jsonRequested &&
+      START_COMMANDS.has(handlerPath.join(" "))
+    ) {
+      process.stderr.write(`${STANDARD_REASONS[engine.engine_reason]}\n`);
+    }
     const invoke = () =>
       handler({
         ctx: { cwd, cli },
@@ -212,6 +227,14 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   }
 }
 
+const START_COMMANDS = new Set([
+  "up",
+  "restart",
+  "run",
+  "global up",
+  "global install",
+]);
+
 const PROJECT_ENGINE_COMMANDS = new Set([
   "up",
   "down",
@@ -240,6 +263,13 @@ type Invocation = {
 
 async function prepareInvocation(input: Invocation, configKey: unknown) {
   const { handlerPath } = input;
+  if (standardNativeIdentity !== undefined && isNativeDetachedOwnerProcess()) {
+    const engine = runtimeEngineScope.getStore();
+    if (engine?.engine !== "native") {
+      throw new ClosedCliError("Missing detached native engine decision.");
+    }
+    return { engine, settings: undefined };
+  }
   // As with the exact stdio fast path, leave selection to each tool's CLI.
   if (handlerPath.join(" ") === "mcp serve") {
     return { engine: undefined, settings: undefined };
@@ -279,8 +309,8 @@ async function prepareInvocation(input: Invocation, configKey: unknown) {
   };
 }
 
-function selectsCandidateProject(command: string, opts: Invocation["opts"]) {
-  if (!candidateScope.getStore()) {
+function selectsImplicitProject(command: string, opts: Invocation["opts"]) {
+  if (!candidateScope.getStore() && standardNativeIdentity === undefined) {
     return false;
   }
   // A machine-wide listing has no single project. Offline observation must
@@ -304,15 +334,27 @@ async function resolveInvocationEngine(
   const { handlerPath, cwd, opts } = input;
   const command = handlerPath.join(" ");
   const root = handlerPath[0] ?? "";
+  if (standardNativeIdentity !== undefined && !candidateScope.getStore()) {
+    const mode = standardInvocationMode(command, opts);
+    if (mode === "host") {
+      return;
+    }
+    if (mode === "native") {
+      // Like the native subcommands, these target the native runtime even
+      // when the project normally uses Compose or needs mapping recovery.
+      return { engine: "native", engine_source: "default" };
+    }
+  }
   if (
     (PROJECT_ENGINE_COMMANDS.has(command) ||
-      selectsCandidateProject(command, opts) ||
+      selectsImplicitProject(command, opts) ||
       root === "files" ||
       root === "data") &&
     opts.disk !== true
   ) {
     const recovery = command === "config adopt" && opts.recover === true;
     return await resolveCliEngine({
+      starting: START_COMMANDS.has(command),
       defaultEngine:
         command === "config adopt" || opts.expectComposeProject !== undefined
           ? "compose"
@@ -354,7 +396,19 @@ async function resolveInvocationEngine(
     (candidateScope.getStore() &&
       ["config get", "config set"].includes(command))
   ) {
-    return await resolveCliEngine({});
+    const starting = START_COMMANDS.has(command) && opts.plan !== true;
+    const selection = await resolveCliEngine({ starting });
+    if (
+      standardNativeIdentity !== undefined &&
+      starting &&
+      root === "global" &&
+      selection.engine === "native"
+    ) {
+      throw new CliUsageError(
+        `Use hack native setup for native. For the shared Compose proxy, run HACK_RUNTIME_BACKEND=compose hack ${command}.`
+      );
+    }
+    return selection;
   }
   return undefined;
 }

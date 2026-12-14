@@ -78,6 +78,7 @@ import {
   parseRuntimeEngine,
   type RuntimeEngine,
   readEngineSetting,
+  standardNativeIdentity,
 } from "../lib/runtime-engine.ts";
 import { parseSessionsMuxMode } from "../mux/mux-config.ts";
 import { logger } from "../ui/logger.ts";
@@ -364,13 +365,23 @@ async function engineConfigData(selected: ProjectInputSelection | null) {
   const configured = selected
     ? await readProjectEngine(selected)
     : parseRuntimeEngine(await readGlobalConfig({ path: ENGINE_CONFIG_KEY }));
+  let installed: boolean | undefined;
   const effective = await resolveCliEngine({
     selectProject: selected ? async () => selected : undefined,
+    onStandardBundle: (available) => {
+      installed = available;
+    },
   });
+  if (standardNativeIdentity !== undefined && installed === undefined) {
+    const { standardBundleInstalled } = await import(
+      "../lib/standard-native-bundle.ts"
+    );
+    installed = await standardBundleInstalled(standardNativeIdentity);
+  }
   return {
     ...effective,
     configured: configured ?? null,
-    native_available: installedNativeAvailable(),
+    native_available: installed ?? installedNativeAvailable(),
     native_preview: true,
   };
 }

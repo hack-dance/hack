@@ -7,8 +7,9 @@ their existing data in v5. The separate `v5.0.0-next.38` `hack-next` candidate
 (`"$HOME/.hack-next/bin/hack-next"`) bundles Hack VMM (`hack-vmm` with `libkrun`)
 and selects native on Apple Silicon macOS unless overridden
 (`HACK_RUNTIME_BACKEND=compose`, which shares `~/.hack` — stop stable `hackd`
-first), while using Compose on Linux. The future stable v5 default on Apple
-Silicon stays conditional on qualification.
+first), while using Compose on Linux. The following standard v5
+selection rules are under qualification. Neither published version above
+changes its behavior.
 
 In short:
 
@@ -38,6 +39,24 @@ flowchart LR
 ```
 
 ## 1. What you meet first when you upgrade
+
+### How a standard v5 build chooses an engine
+
+On Apple Silicon, builds with automatic selection prefer native when the
+installed bundle matches and macOS reports virtualization support. Linux
+and Intel Macs keep Compose. A stopped container or labelled volume left
+after `hack down` can keep an existing project on Compose. Hack refuses to
+guess when it cannot verify ownership. Check Docker access and the selected
+checkout before starting.
+
+Run `hack config get runtime.engine --json` in the checkout. The environment
+overrides the project setting, which overrides the machine setting. Use
+`hack config set runtime.engine compose` to keep a project on Compose.
+The [install guide](install.md#check-the-selected-engine) explains when
+Hack can fall back before startup. Hack never moves volumes or retries a
+failed start on the other engine.
+
+### Other upgrade changes
 
 | Change | What to do |
 | --- | --- |

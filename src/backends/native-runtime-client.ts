@@ -31,7 +31,10 @@ import {
   type NativeProcessRefusal,
   readNativeProcessRefusals,
 } from "../lib/native-process-wrappers.ts";
-import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
+import {
+  activeRuntimeEngine,
+  standardNativeBinding,
+} from "../lib/runtime-engine.ts";
 import { stepStoreRuntimeArgs } from "../lib/step-store/location.ts";
 import type { SubprocessSignal } from "../lib/subprocess-signal.ts";
 import {
@@ -833,6 +836,10 @@ export function resolveNativeSetupSelection(
       code: "E_UNSUPPORTED_PLATFORM",
       message: platformRefusal,
     });
+  }
+  const bound = standardNativeBinding();
+  if (bound) {
+    return bound;
   }
   const binary = env.HACK_NATIVE_BINARY?.trim() || bundledNativeBinary(env);
   if (!(binary && isAbsolute(binary))) {

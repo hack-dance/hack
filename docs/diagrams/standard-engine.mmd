@@ -1,0 +1,27 @@
+---
+title: StandardEngine · Choose once
+---
+stateDiagram-v2
+  direction TB
+  [*] --> Caller
+  Caller --> Bound : Choose [explicit]
+  Caller --> Refused : Choose [unknown state]
+  Caller --> Inspect : Choose [implicit]
+  Inspect --> Refused : Inspect [uncertain]
+  Inspect --> Bound : Inspect [capable]
+  Inspect --> Fallback : Inspect [unavailable]
+  Fallback --> Refused : Fallback [unsafe]
+  Fallback --> Bound : Fallback [safe, ready]
+  Bound --> Started : Dispatch
+  Started --> [*] : Finish
+  Refused --> [*] : Finish
+  note right of Bound
+    INV Keep the selected engine
+    through dispatch
+  end note
+  classDef live stroke-width:1.6px
+  classDef ok stroke-width:1.6px
+  classDef fail stroke-width:1.6px
+  class Bound live
+  class Started ok
+  class Refused fail

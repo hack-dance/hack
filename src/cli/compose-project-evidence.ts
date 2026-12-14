@@ -20,6 +20,7 @@ import {
 } from "../lib/data-backup-volumes.ts";
 import {
   createProjectDockerExec,
+  projectDockerTransportCommand,
   readDockerDaemonIdentity,
 } from "../lib/docker-helper-environment.ts";
 import { isRecord } from "../lib/guards.ts";
@@ -28,7 +29,7 @@ import { openSavedNativeComposeGenerationStoreIfPresent } from "../lib/native-co
 import { withProcessDeadline } from "../lib/process-deadline.ts";
 import { buildProjectContext, readProjectConfig } from "../lib/project.ts";
 import type { ProjectInputSelection } from "../lib/project-input-selection.ts";
-import type { exec } from "../lib/shell.ts";
+import { exec } from "../lib/shell.ts";
 
 export type ComposeEvidence = "present" | "absent" | "unknown";
 export type EngineProjectOptions = {
@@ -44,7 +45,8 @@ export type EngineProjectOptions = {
  */
 export async function observeComposeProject(
   selected: ProjectInputSelection,
-  options: EngineProjectOptions
+  options: EngineProjectOptions,
+  fallback: "none" | "inspect" | "start" = "none"
 ): Promise<ComposeEvidence> {
   try {
     const { projectRoot } = selected;
@@ -54,8 +56,20 @@ export async function observeComposeProject(
     if (adoption === "pending") {
       return "unknown";
     }
+    // Authored Compose uses the caller's Docker transport. Legacy starts
+    // below must use the selected launch's transport, including its overlay.
+    if (
+      fallback === "start" &&
+      selected.kind === "native" &&
+      !(await reachableCompose(projectRoot, {}))
+    ) {
+      return "unknown";
+    }
     if (adoption === "active" || adoption === "prepared") {
-      return "present";
+      // A prepared legacy adoption may not yet have a stable Docker target.
+      return fallback === "start" && selected.kind !== "native"
+        ? "unknown"
+        : "present";
     }
     if (selected.kind === "native") {
       // Authored Compose uses the raw instance and a checkout-bound receipt.
@@ -97,6 +111,12 @@ export async function observeComposeProject(
     if (!(target.selected && isComposeProjectName(composeProject))) {
       return "unknown";
     }
+    if (
+      fallback === "start" &&
+      !(await reachableCompose(project.projectDir, target.selected.env))
+    ) {
+      return "unknown";
+    }
     if (target.selected.hasSavedLaunch) {
       return "present";
     }
@@ -109,6 +129,7 @@ export async function observeComposeProject(
         env,
         executeDocker,
         composeProject,
+        allowForeign: fallback === "none",
       })
     );
   } catch {
@@ -117,7 +138,51 @@ export async function observeComposeProject(
   }
 }
 
+/** Check the daemon and plugin without loading project interpolation values.
+ * This is a pre-dispatch observation, never an authorization to retry. */
+export async function reachableCompose(
+  cwd: string,
+  env: Readonly<Record<string, string>>
+): Promise<boolean> {
+  const identity = await readDockerDaemonIdentity({
+    cwd,
+    env,
+    executeDocker: boundedInventory(createProjectDockerExec()),
+  });
+  if (identity.kind !== "verified") {
+    return false;
+  }
+  const transport = await projectDockerTransportCommand(
+    ["compose", "version", "--short"],
+    { cwd, overrides: env }
+  );
+  if (!transport) {
+    return false;
+  }
+  try {
+    const result = await exec(transport.argv, {
+      cwd,
+      env: transport.env,
+      unsetEnvKeys: Object.keys(process.env),
+      stdin: "ignore",
+      timeoutMs: 1500,
+      maxStdoutBytes: 256,
+      maxStderrBytes: 256,
+    });
+    return (
+      result.exitCode === 0 &&
+      !result.stderr &&
+      COMPOSE_VERSION.test(result.stdout.trim())
+    );
+  } finally {
+    await transport.release?.();
+  }
+}
+
+const COMPOSE_VERSION = /^v?(?:[2-9]|[1-9]\d+)\.\d+\.\d+(?:[-+][\w.+-]+)?$/;
+
 type Copy = {
+  readonly allowForeign: boolean;
   readonly cwd: string;
   readonly branch: string | null;
   readonly composeFile: string;
@@ -169,6 +234,9 @@ async function observeDockerCopy(copy: Copy): Promise<ComposeEvidence> {
     )
   );
   if (owners.has("unknown") || owners.size > 1) {
+    return "unknown";
+  }
+  if (!copy.allowForeign && owners.has("foreign")) {
     return "unknown";
   }
   if (owners.has("owned")) {

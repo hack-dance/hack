@@ -239,6 +239,23 @@ async function checkInstallation(opts: {
   await Bun.write(join(legacy, ".hack/hack.config.json"), legacyConfig);
   await Bun.write(join(legacy, ".hack/docker-compose.yml"), "services: {}\n");
   await validatedAndPlanned({ binary: join(bin, "hack"), project, env });
+  // Normal and slim installed CLIs on Intel Macs and Linux retain Compose.
+  // Use the same isolated, offline environment as the compiler checks.
+  if (process.platform !== "darwin" || process.arch !== "arm64") {
+    const report = await run({
+      command: [join(bin, "hack"), "config", "get", "runtime.engine", "--json"],
+      cwd: project,
+      env,
+      offline: true,
+    });
+    const data = record(report.stdout).data;
+    require(isRecord(data) &&
+      data.engine === "compose" &&
+      data.engine_source === "default" &&
+      !(
+        "engine_reason" in data
+      ), "ordinary Compose default outside Apple Silicon macOS");
+  }
   // The archive name, the release tag and the compiled CLI must agree (HACK-1978):
   // an archive labeled with one version that installs another is a broken release.
   const reported = await run({

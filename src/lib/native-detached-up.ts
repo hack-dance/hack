@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isNativeAdmissionRefusal,
@@ -116,8 +117,73 @@ import {
   nativeStartOutcomeUnknown,
 } from "./native-up-refusals.ts";
 
+import {
+  activeRuntimeEngine,
+  bindStandardNative,
+  type EngineSelection,
+  runtimeEngineScope,
+  standardNativeBinding,
+  standardNativeIdentity,
+} from "./runtime-engine.ts";
+
 export const NATIVE_DETACHED_OWNER_ARGUMENT =
   "--internal-native-detached-owner";
+
+// The private owner consumes this once before loading the CLI. Do not make
+// the decision an environment override for hooks or nested Hack commands.
+const OWNER_SELECTION = "HACK_INTERNAL_NATIVE_OWNER_SELECTION";
+
+export function sendOwnerSelection(env: Record<string, string>): void {
+  const { engine, engine_source } = activeRuntimeEngine();
+  if (engine !== "native") {
+    throw new Error("Missing native owner selection.");
+  }
+  env[OWNER_SELECTION] = JSON.stringify({
+    source: engine_source,
+    binding: standardNativeBinding(),
+  });
+}
+
+export function takeOwnerSelection(
+  env: Record<string, string | undefined>
+): EngineSelection {
+  const raw = env[OWNER_SELECTION];
+  Reflect.deleteProperty(env, OWNER_SELECTION);
+  let value: unknown;
+  try {
+    value = JSON.parse(raw ?? "");
+  } catch {
+    value = null;
+  }
+  if (isRecord(value)) {
+    const { source, binding } = value;
+    if (
+      source === "default" &&
+      isRecord(binding) &&
+      typeof binding.binary === "string" &&
+      isAbsolute(binding.binary) &&
+      typeof binding.home === "string" &&
+      isAbsolute(binding.home)
+    ) {
+      return bindStandardNative(binding.binary, binding.home);
+    }
+    if (
+      binding === undefined &&
+      (source === "environment" || source === "project" || source === "global")
+    ) {
+      return { engine: "native", engine_source: source };
+    }
+  }
+  throw new Error("Invalid native owner selection.");
+}
+
+function detachedOwnerEnvironment() {
+  const env = hackReexecEnvironment(process.env);
+  if (standardNativeIdentity !== undefined) {
+    sendOwnerSelection(env);
+  }
+  return env;
+}
 const SHELL_VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 type Ready = {
@@ -1156,6 +1222,10 @@ export async function runNativeDetachedOwner(opts: {
   if (!(process.send && process.connected) || publishReady) {
     return 1;
   }
+  const selection =
+    standardNativeIdentity === undefined
+      ? undefined
+      : takeOwnerSelection(process.env);
   const carriesStderr = opts.args[0] === OWNER_STDERR_ARGUMENT;
   const args = carriesStderr ? opts.args.slice(1) : opts.args;
   let drain: ReturnType<typeof discardNativeOwnerStderr> | undefined;
@@ -1358,10 +1428,11 @@ export async function runNativeDetachedOwner(opts: {
     });
   };
   try {
-    const code = await runWithOwnerCheckout(
-      await acceptUpTimingOwnerRelay(args),
-      opts.run
-    );
+    const run = async () =>
+      runWithOwnerCheckout(await acceptUpTimingOwnerRelay(args), opts.run);
+    const code = await (selection
+      ? runtimeEngineScope.run(selection, run)
+      : run());
     // A targeted append returns while the original graph owner stays alive.
     // Keep this IPC channel until the launcher acknowledges its ready frame.
     if (ready) {
@@ -1628,7 +1699,7 @@ export async function startNativeDetachedUp(opts: {
         ...(stderr ? [stderr.reader] : []),
       ],
       serialization: "json",
-      env: hackReexecEnvironment(process.env),
+      env: detachedOwnerEnvironment(),
     });
     stderr?.spawned();
   } catch (error) {

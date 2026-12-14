@@ -131,9 +131,8 @@ drift. Review each repair before `hack doctor --fix`.
 
 ## Native backend
 
-The native backend is an opt-in preview for Apple Silicon Macs. It needs more
-than `hack init`: a prepared native runtime, an explicitly adapted project and a
-private native home. Read [Try native on Apple Silicon](../native/start.md)
+On eligible Apple Silicon Macs the standard install selects native for new
+projects. Run `hack native setup` to prepare the runtime and private home. Read [Try native on Apple Silicon](../native/start.md)
 first. `hack config validate`,
 `config plan` and `config import --dry-run` preview native configuration without
 starting anything; see [Native config import](../../reference/native-config-import.md).

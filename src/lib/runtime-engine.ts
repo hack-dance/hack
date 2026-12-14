@@ -1,13 +1,62 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isRecord } from "./guards.ts";
 
+declare const __HACK_STANDARD_NATIVE__: string | undefined;
+
+// No environment switch. Source runs, candidate launchers and other targets
+// retain their own defaults, even if the caller has a working native home.
+export const standardNativeIdentity =
+  typeof __HACK_STANDARD_NATIVE__ === "string"
+    ? __HACK_STANDARD_NATIVE__
+    : undefined;
+
 export const ENGINE_CONFIG_KEY = "runtime.engine";
 export const ENGINE_VALUES = ["compose", "native"] as const;
 export type RuntimeEngine = (typeof ENGINE_VALUES)[number];
+export const STANDARD_REASONS = {
+  eligible:
+    "The installed native bundle matches and this host supports virtualization.",
+  compose_data: "This project has Compose state. Keeping its data on Compose.",
+  bundle_missing:
+    "The matching native bundle is missing or incomplete. Using Compose.",
+  vm_unavailable: "This host does not support virtualization. Using Compose.",
+  vm_unverified: "Hack could not verify virtualization support. Using Compose.",
+} as const;
+
 export type EngineSelection = {
+  readonly engine_reason?: keyof typeof STANDARD_REASONS;
   readonly engine: RuntimeEngine;
   readonly engine_source: "environment" | "project" | "global" | "default";
 };
+
+// Keep paths out of JSON, project environments and user-facing messages.
+const bindings = new WeakMap<
+  EngineSelection,
+  {
+    readonly binary: string;
+    readonly home: string;
+  }
+>();
+
+export function bindStandardNative(
+  binary: string,
+  home: string
+): EngineSelection {
+  const selection: EngineSelection = {
+    engine: "native",
+    engine_source: "default",
+    engine_reason: "eligible",
+  };
+  bindings.set(selection, { binary, home });
+  return selection;
+}
+
+export function standardNativeBinding() {
+  return bindings.get(activeRuntimeEngine());
+}
+
+// A machine choice cannot stand in for evidence about a registered row.
+export const inspectedProjectRoots = new WeakMap<EngineSelection, string>();
 
 export const ENGINE_DATA_NOTICE =
   "Compose and Native (preview) keep separate data. Volumes and images stay with their original engine.";

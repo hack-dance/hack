@@ -21,6 +21,7 @@ import {
   parseRuntimeEngine,
   type RuntimeEngine,
   selectRuntimeEngine,
+  standardNativeIdentity,
 } from "../lib/runtime-engine.ts";
 import { candidateScope } from "./candidate-engine.ts";
 import { CliUsageError } from "./command.ts";
@@ -113,9 +114,37 @@ export async function readProjectEngine(
   return requireEngineValue(read?.settings.runtimeEngineSetting);
 }
 
+/** Classify commands before even looking for a checkout or a Docker context. */
+export function standardInvocationMode(
+  command: string,
+  opts: Readonly<Record<string, unknown>>
+): "host" | "native" | "select" {
+  if (
+    command === "dev" ||
+    (command === "projects" &&
+      opts.observe === true &&
+      opts.runtime !== true) ||
+    (command === "doctor" && opts.installChecks === true)
+  ) {
+    return "host";
+  }
+  if (
+    command === "doctor" &&
+    (opts.nativePreflight === true ||
+      opts.nativeCleanup !== undefined ||
+      opts.nativeRunMapping !== undefined)
+  ) {
+    return "native";
+  }
+  return "select";
+}
+
 export async function resolveCliEngine(opts: {
   readonly selectProject?: () => Promise<ProjectInputSelection | null>;
   readonly options?: EngineProjectOptions;
+  readonly starting?: boolean;
+  /** Reuse the implicit bundle read for config output. Pins skip this read. */
+  readonly onStandardBundle?: (available: boolean) => void;
   /** Platform default supplied by the caller, after checking availability. */
   readonly defaultEngine?: RuntimeEngine;
 }): Promise<EngineSelection> {
@@ -131,6 +160,19 @@ export async function resolveCliEngine(opts: {
   const global = requireEngineValue(
     await readGlobalConfig({ path: ENGINE_CONFIG_KEY })
   );
+  if (
+    !(global || opts.defaultEngine || candidateScope.getStore()) &&
+    standardNativeIdentity !== undefined
+  ) {
+    const { resolveStandardEngine } = await import("./standard-engine.ts");
+    return await resolveStandardEngine({
+      identity: standardNativeIdentity,
+      selected,
+      options: opts.options,
+      starting: opts.starting,
+      onStandardBundle: opts.onStandardBundle,
+    });
+  }
   const choice = selectRuntimeEngine({
     global,
     defaultEngine:

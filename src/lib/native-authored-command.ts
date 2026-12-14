@@ -456,7 +456,7 @@ export function nativeAuthoredEndedAfterReadyExit(
  * confirmed cleanup (HACK-2946) were sent, and every failure after the pool
  * was ready read "startup was not confirmed". The phase that lets the error
  * cross is opened for `up` in `tryNativeAuthoredCommand` and is left open
- * here; restart never enters it and keeps its own report.
+ * here. Restart opens it only for the start owner's closed error.
  */
 export function nativeAuthoredStartFailureExit(error: unknown): number {
   // HACK-2972: a ready run stopped for a lost HTTPS owner is not a refusal.
@@ -631,6 +631,9 @@ function restartFailure(error: unknown): number {
     error.phase === "start"
   ) {
     if (error.startup) {
+      // Only the start owner's typed refusal may reach the launcher. Keep
+      // stop uncertainty, cancellation and unreported exits distinct.
+      nativeDetachedUpPrestart(true);
       return nativeAuthoredStartFailureExit(error.startup);
     }
     if (error.canceled) {
@@ -2177,7 +2180,8 @@ export async function tryNativeAuthoredCommand(
   if (options.operation === "up") {
     // HACK-2909, HACK-3012: from here on, a detached owner's closed refusal
     // is what the foreground prints, whatever the failed start left behind
-    // (see `nativeAuthoredStartFailureExit`). Restart keeps its own reports.
+    // (see `nativeAuthoredStartFailureExit`). Restart waits for a typed
+    // failure from the new start before enabling the same report.
     nativeDetachedUpPrestart(true);
   }
   const mode = commandMode(options, process.platform);

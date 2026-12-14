@@ -595,7 +595,17 @@ macTest.each(["new", "retired"] as const)(
       backend: "native",
     });
     expect(reply.code).toBe(1);
-    expect(JSON.parse(reply.stdout).error.code).toBe("E_STARTUP_INCOMPLETE");
+    // The detached owner knows why the start failed. A closed channel alone
+    // also gives E_STARTUP_INCOMPLETE, but would lose the compiler refusal.
+    expect(JSON.parse(reply.stdout)).toMatchObject({
+      ok: false,
+      error: {
+        code: "E_STARTUP_INCOMPLETE",
+        message: expect.stringContaining("Native authored startup failed"),
+        detail: { outcome: "not-started", stage: "inputs" },
+      },
+    });
+    expect(reply.stdout + reply.stderr).not.toContain("was not confirmed");
     expect(reply.stdout + reply.stderr).not.toContain(PRIVATE);
     expect(await Bun.file(join(selected.root, "compiler-called")).text()).toBe(
       "pure-compiler-call"

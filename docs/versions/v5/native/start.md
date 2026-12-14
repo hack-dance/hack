@@ -345,7 +345,9 @@ If you’ve never started a native-format project or you stopped it cleanly with
 `hack down`, `hack restart` starts it with the same checks and machine settings
 as `hack up`. Hack asks before downloading runtime files. With `--json`, Hack
 runs the project in the background and prints one result. If setup still needs
-your consent, run `hack native setup` first.
+your consent, run `hack native setup` first. When the new start reports a
+failure, the JSON result includes the reason. If the background process exits
+without a report, run `hack ps` to check the project before trying again.
 
 If Hack can’t verify that the previous run stopped, or an interrupted run left
 a pending start or HTTPS lease, `hack restart` refuses to start another copy.

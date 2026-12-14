@@ -381,6 +381,11 @@ absence again before publication. Only the first attempt of a workflow run can
 publish. If publication fails after creating a tag, preserve it for inspection
 and use a new version; do not force-push or overwrite it.
 
+After publication, the read-only `site-pin` job compares the v5 docs on `next`
+with the published tag and commit. If it reports a stale pin, update the
+[site manifest and installer examples](../../site/prerelease-pinning.md).
+The release is already public. Do not publish it again.
+
 The verifier reads classic check requirements from the branch's protection
 summary and combines them with effective ruleset requirements. These reads use
 the workflow's existing repository read permissions. Missing policy metadata or

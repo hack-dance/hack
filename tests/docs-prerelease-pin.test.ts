@@ -46,6 +46,64 @@ test("unknown, malformed or empty metadata cannot report a fresh pin", () => {
   ).toThrow("Invalid v5 prerelease metadata");
 });
 
+test("a stale API page or draft cannot certify the newly published tag", () => {
+  const previous = release("v5.0.0-next.37");
+  const tag = "v5.0.0-next.38";
+  for (const invalid of ["v", "v5.1.0-next.1", "v5.0.0-next.038"]) {
+    expect(() => latestPublishedPrerelease([previous], invalid)).toThrow(
+      "Expected a v5.0.0-next.N prerelease tag"
+    );
+  }
+  for (const list of [
+    [previous],
+    [previous, { ...release(tag), draft: true }],
+    [previous, { ...release(tag), prerelease: false }],
+    [previous, { ...release(tag), published_at: null }],
+    [previous, release("v5.0.0-next.39")],
+  ]) {
+    expect(() => latestPublishedPrerelease(list, tag)).toThrow("absent");
+  }
+  expect(latestPublishedPrerelease([[previous], [release(tag)]], tag)).toBe(
+    tag
+  );
+});
+
+test("only publication schedules the read-only site check, independently of asset jobs", async () => {
+  const { jobs } = Bun.YAML.parse(
+    await Bun.file(".github/workflows/prerelease.yml").text()
+  ) as {
+    jobs: Record<
+      string,
+      {
+        needs?: string | string[];
+        permissions?: Record<string, string>;
+        steps?: { run?: string }[];
+      }
+    >;
+  };
+  const check = jobs["site-pin"];
+  expect(check).toMatchObject({
+    if: "${{ inputs.publish }}",
+    needs: "publish",
+    "runs-on": "ubuntu-latest",
+    "continue-on-error": true,
+    permissions: { contents: "read" },
+  });
+  expect(Object.keys(check?.permissions ?? {})).toEqual(["contents"]);
+  expect(check?.steps?.[0]).toMatchObject({
+    with: { ref: "next", "fetch-depth": 0, "persist-credentials": false },
+  });
+  const commands = check?.steps?.map((step) => step.run ?? "").join("\n");
+  expect(commands).toContain("gh api --paginate --slurp");
+  expect(commands).toContain(
+    'bun scripts/docs/check-prerelease-pin.ts "v$HACK_PRERELEASE_VERSION"'
+  );
+  expect(commands).toContain("::error::");
+  for (const job of Object.values(jobs)) {
+    expect([job.needs].flat()).not.toContain("site-pin");
+  }
+});
+
 const current = {
   label: "v5 (next.15)",
   pinnedRevision: "a".repeat(40),

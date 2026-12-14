@@ -9,6 +9,7 @@ import {
   renderLlmsIndex,
   renderMarkdownDocument,
   rewriteMarkdownLinks,
+  sourceFooter,
   stripLeadingMarkdownH1,
 } from "./llms";
 import versions from "./versions.json";
@@ -270,7 +271,8 @@ interface EditorialSource {
 /** An explicit editorial source labels one page, never the runtime corpus. */
 export function resolveEditorialSource(
   page: EditorialSource,
-  defaults: { readonly revision: string; readonly label: string }
+  defaults: { readonly revision: string; readonly label: string },
+  defaultFile = "README.md"
 ): { revision: string; label: string; file: string; explicit: boolean } {
   const { sourceRevision, sourceLabel, sourceFile } = page;
   if (
@@ -278,7 +280,12 @@ export function resolveEditorialSource(
     sourceLabel === undefined &&
     sourceFile === undefined
   ) {
-    return { ...defaults, file: "README.md", explicit: false };
+    return {
+      revision: defaults.revision,
+      label: defaults.label,
+      file: defaultFile,
+      explicit: false,
+    };
   }
   if (
     typeof sourceRevision !== "string" ||
@@ -456,15 +463,23 @@ async function stageVersion(
         explicit: false,
       },
     })),
-    ...manifest.editorial.map((page) => ({
-      file: `docs/site/${page.slug}.md`,
-      slug: page.slug,
-      title: page.title,
-      snapshot: `docs/versions/${version}/${page.slug}.md`,
-      sha256: "",
-      editorial: true,
-      source: resolveEditorialSource(page, manifest),
-    })),
+    ...manifest.editorial.map((page) => {
+      const snapshot = `docs/versions/${version}/${page.slug}.md`;
+      return {
+        // Relative links follow site slugs, independently of the release source.
+        file: `docs/site/${page.slug}.md`,
+        slug: page.slug,
+        title: page.title,
+        snapshot,
+        sha256: "",
+        editorial: true,
+        source: resolveEditorialSource(
+          page,
+          manifest,
+          version === "v5" ? snapshot : undefined
+        ),
+      };
+    }),
   ];
   for (const entry of pages) {
     const raw = await readSnapshot(
@@ -493,7 +508,7 @@ async function stageVersion(
     );
     staged.set(
       `${version}/${entry.slug}.md`,
-      `---\ntitle: ${JSON.stringify(entry.title)}\n---\n\n${page}\n\n---\n\nSource: [${entry.source.label} · ${entry.source.explicit ? entry.source.file : entry.file}](https://github.com/hack-dance/hack/blob/${entry.source.revision}/${entry.source.file}).\n`
+      `---\ntitle: ${JSON.stringify(entry.title)}\n---\n\n${page}\n\n---\n\n${sourceFooter(entry)}\n`
     );
     markdownExports.set(
       `${version}${entry.slug === "index" ? "" : `/${entry.slug}`}.md`,

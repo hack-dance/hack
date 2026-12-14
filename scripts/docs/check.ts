@@ -16,6 +16,7 @@ import {
   renderMarkdownDocument,
   rewriteMarkdownExportLinks,
   rewriteMarkdownExportTarget,
+  sourceFooter,
   stripLeadingMarkdownH1,
 } from "./llms";
 import {
@@ -229,17 +230,29 @@ function assertExplicitAgentContent(text: string): void {
   }
 }
 
+function assertCurrentProviderSetup(text: string, file: string): void {
+  // prepare-engine, prepare-network-tools, prepare-builder and prepared-base are valid.
+  if (
+    /\bruntime\s+prepare(?![\w-])/.test(text) ||
+    text.includes("provider-smolvm-")
+  ) {
+    throw new Error(`Retired provider setup in v5 guide: ${file}`);
+  }
+}
+
 const v5Root = resolve(repositoryRoot, "site/content/docs/v5");
 for (const file of new Bun.Glob("**/*.md").scanSync({ cwd: v5Root })) {
-  assertExplicitAgentContent(await Bun.file(resolve(v5Root, file)).text());
+  const content = await Bun.file(resolve(v5Root, file)).text();
+  assertExplicitAgentContent(content);
+  assertCurrentProviderSetup(content, file);
 }
 for (const file of [
   "site/public/v5/llms-full.txt",
   "site/public/llms-full.txt",
 ]) {
-  assertExplicitAgentContent(
-    await Bun.file(resolve(repositoryRoot, file)).text()
-  );
+  const content = await Bun.file(resolve(repositoryRoot, file)).text();
+  assertExplicitAgentContent(content);
+  assertCurrentProviderSetup(content, file);
 }
 const integrations = await Bun.file(resolve(v5Root, "integrations.md")).text();
 for (const fact of [
@@ -733,6 +746,53 @@ for (const file of ["site/public/llms.txt", "site/public/v5/llms.txt"]) {
 console.log(
   "Pinned installer, navigation and release-export contracts passed."
 );
+
+// Check the final citation, since a page can have inline source links too.
+for (const version of ["v4", "v5"] as const) {
+  const manifest = versions[version];
+  for (const page of manifest.editorial) {
+    const source = "sourceFile" in page ? page : undefined;
+    const legacy = version === "v4" && !source;
+    const file =
+      source?.sourceFile ??
+      (legacy ? "README.md" : `docs/versions/v5/${page.slug}.md`);
+    const display = legacy ? `docs/site/${page.slug}.md` : file;
+    const revision = source?.sourceRevision ?? manifest.revision;
+    const label = source?.sourceLabel ?? manifest.label;
+    if (
+      revision === manifest.revision &&
+      !manifest.publicFiles.includes(file)
+    ) {
+      throw new Error(
+        `Missing editorial source at the ${version} pin: ${file}`
+      );
+    }
+    const footer = sourceFooter({
+      file: display,
+      source: { file, revision, label, explicit: Boolean(source) },
+    });
+    if (
+      !(
+        footer.startsWith(`Source: [${label} · ${display}](`) &&
+        footer.endsWith(`/blob/${revision}/${file}).`)
+      )
+    ) {
+      throw new Error(`Incorrect source label or revision for ${page.slug}`);
+    }
+    const route = documentMarkdownRoute(version, page.slug);
+    for (const path of [
+      resolve(repositoryRoot, "site/content/docs", version, `${page.slug}.md`),
+      resolve(repositoryRoot, "site/public", route.slice(1)),
+    ]) {
+      const pageText = await Bun.file(path).text();
+      if (!pageText.trimEnd().endsWith(footer)) {
+        throw new Error(
+          `Incorrect ${version} editorial source footer: ${path}`
+        );
+      }
+    }
+  }
+}
 
 // A guide present at the release pin still needs an explicit publication entry.
 for (const slug of ["linux-setup", "linux-certificate-trust"]) {
@@ -1535,6 +1595,7 @@ for (const version of ["v4", "v5"] as const) {
     }
     if (version === "v5") {
       assertExplicitAgentContent(text);
+      assertCurrentProviderSetup(text, route);
       assertNoObsoleteInstallRecipe(text);
       assertPinnedInstallers({
         text,

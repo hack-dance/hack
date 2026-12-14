@@ -280,7 +280,10 @@ import {
   requireCapturedNativeSourceWithinLimit,
   requireNativeSourceWithinLimit,
 } from "./native-project-source-size.ts";
-import { requireNativeStaticStartReview } from "./native-project-start-preflight.ts";
+import {
+  type NativeVerifiedStaticStartReview,
+  requireNativeStaticStartReview,
+} from "./native-project-start-preflight.ts";
 import {
   nativePublishedPortReached,
   waitPublishedPortsForward,
@@ -3263,6 +3266,12 @@ type NativeProjectStartOptions = {
    * those services are pinned as they are and never built again (HACK-2533).
    */
   readonly verifiedBuildImages?: ReadonlyMap<string, NativeVerifiedBuild>;
+  /**
+   * Strictly invalidated static review witness verified by restart preflight
+   * before stopping the old graph. Reused only if the freshly prepared start
+   * input matches its digest byte-for-byte.
+   */
+  readonly verifiedStaticReview?: NativeVerifiedStaticStartReview;
   readonly runtime: NativeRuntimeSelection;
   /** Test seams for the pool watch: whether it runs (default on), and how the start ends. */
   readonly watchPool?: boolean;
@@ -4350,12 +4359,21 @@ async function startNativeProjectAttempt(
   const staticSelection = await deps.staticReview({
     runtime: opts.runtime,
     projectRoot: opts.scope.projectRoot,
+    projectDir: opts.scope.projectDir,
     composeFile: opts.composeFile,
     input: reviewInput,
     profiles,
     branch: opts.scope.branch,
     deferredRestore: restore !== undefined,
     buildServices,
+    hasDependencySelection:
+      selectedDependencyFile !== undefined ||
+      opts.dependencyFile !== undefined ||
+      opts.dependencyFileByEnv !== undefined,
+    runtimeMetadata,
+    httpsPort: opts.https?.httpsPort ?? null,
+    verified:
+      selection.aws || selection.gcloud ? undefined : opts.verifiedStaticReview,
     invoke: deps.invoke,
     signal: opts.signal,
   });

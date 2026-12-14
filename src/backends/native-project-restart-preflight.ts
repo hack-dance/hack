@@ -100,6 +100,10 @@ import {
   prepareNativeProjectServices,
 } from "./native-project-start.ts";
 import {
+  computeNativeStaticStartReviewKey,
+  type NativeVerifiedStaticStartReview,
+} from "./native-project-start-preflight.ts";
+import {
   invokeNativeRuntime,
   isNativeRuntimeStopError,
   type NativeRuntimeSelection,
@@ -109,6 +113,7 @@ import {
   type NativeRuntimeMetadataSelection,
   verifyNativeRuntimeMetadataRoutes,
 } from "./native-runtime-metadata.ts";
+import { readNativeStartRefusals } from "./native-start-refusals.ts";
 
 const DEFAULTS = {
   prepare: prepareNativeProjectInput,
@@ -486,6 +491,16 @@ export async function preflightNativeRestart(opts: {
   readonly httpsPort?: number | null;
   /** The restart's stop request: it cancels a build check before anything is stopped. */
   readonly signal?: AbortSignal;
+  /**
+   * Optional witness callback fired only when this preflight's review proved
+   * zero static start refusals, `enrollment_compatible === true`, shell
+   * delivery fit, and no rebuilt image changed the plan, allowing the
+   * replacement start to skip its duplicate pre-hook `staticReview` if its
+   * freshly prepared input still matches byte-for-byte.
+   */
+  readonly onStaticReviewVerified?: (
+    witness: NativeVerifiedStaticStartReview
+  ) => void;
   readonly dependencies?: Partial<typeof DEFAULTS>;
 }): Promise<ReadonlyMap<string, NativeVerifiedBuild>> {
   const deps = { ...DEFAULTS, ...opts.dependencies };
@@ -590,6 +605,7 @@ export async function preflightNativeRestart(opts: {
   if (selected.gcloud) {
     input = (await deps.gcloud({ input, mode: selected.gcloud.mode })).input;
   }
+  const preMetadataInput = input;
   const metadata = runtimeMetadata
     ? applyNativeRuntimeMetadata({
         input,
@@ -712,6 +728,33 @@ export async function preflightNativeRestart(opts: {
   });
   const compose = JSON.parse(input.normalizedComposeJson);
   compose.services = specs;
+  let staticReviewWitness: NativeVerifiedStaticStartReview | undefined;
+  const canReuseStaticReview =
+    !(opts.scope.branch || selected.aws || selected.gcloud) &&
+    dependencyFile === undefined &&
+    opts.dependencyFile === undefined &&
+    opts.dependencyFileByEnv === undefined &&
+    dependencies.length === 0 &&
+    builds.size === 0 &&
+    reviewIdentity === undefined &&
+    opts.onStaticReviewVerified !== undefined;
+  const staticReviewKeyOpts = {
+    runtime: opts.runtime,
+    projectRoot: opts.scope.projectRoot,
+    projectDir: opts.scope.projectDir,
+    composeFile: opts.composeFile,
+    input: preMetadataInput,
+    profiles: selected.profiles ?? [],
+    branch: opts.scope.branch,
+    deferredRestore: true,
+    buildServices: new Set<string>(),
+    hasDependencySelection: false,
+    runtimeMetadata,
+    httpsPort: opts.httpsPort ?? null,
+  };
+  const staticReviewKeyBefore = canReuseStaticReview
+    ? await computeNativeStaticStartReviewKey(staticReviewKeyOpts)
+    : undefined;
   await deps.review({
     runtime: opts.runtime,
     projectRoot: opts.scope.projectRoot,
@@ -797,8 +840,37 @@ export async function preflightNativeRestart(opts: {
           );
         }
       }
+      if (staticReviewKeyBefore !== undefined) {
+        const plan = review.report.plan;
+        if (
+          isRecord(plan) &&
+          isRecord(plan.services) &&
+          plan.enrollment_compatible === true
+        ) {
+          const refusals = readNativeStartRefusals(
+            review.report.start_refusals,
+            Object.keys(plan.services)
+          );
+          if (refusals !== null && refusals.length === 0) {
+            const staticReviewKeyAfter =
+              await computeNativeStaticStartReviewKey(staticReviewKeyOpts);
+            if (
+              staticReviewKeyAfter !== undefined &&
+              staticReviewKeyAfter === staticReviewKeyBefore
+            ) {
+              staticReviewWitness = {
+                key: staticReviewKeyAfter,
+                ...(review.selection ? { selection: review.selection } : {}),
+              };
+            }
+          }
+        }
+      }
     },
   });
+  const replacementChanged = [...verifiedBuilds].some(
+    ([service, build]) => retainedImages.get(service) !== build.imageId
+  );
   await verifyNativeRestartReplacement({
     runtime: opts.runtime,
     projectRoot: opts.scope.projectRoot,
@@ -815,6 +887,9 @@ export async function preflightNativeRestart(opts: {
     review: deps.review,
     invoke: deps.invoke,
   });
+  if (staticReviewWitness && !replacementChanged) {
+    opts.onStaticReviewVerified?.(staticReviewWitness);
+  }
   return verifiedBuilds;
 }
 

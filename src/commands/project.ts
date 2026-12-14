@@ -202,6 +202,7 @@ import {
   routeNativeLostVm,
   startNativeProject,
 } from "../backends/native-project-start.ts";
+import type { NativeVerifiedStaticStartReview } from "../backends/native-project-start-preflight.ts";
 import {
   invokeNativeRuntime,
   resolveNativeRuntimeSelection,
@@ -8699,6 +8700,7 @@ async function restartNativeImageProject({
   let verifiedBuildImages:
     | Awaited<ReturnType<typeof preflightNativeRestart>>
     | undefined;
+  let verifiedStaticReview: NativeVerifiedStaticStartReview | undefined;
   return await restartNativeProject({
     scope: startup.scope,
     envName: startup.envName,
@@ -8766,6 +8768,7 @@ async function restartNativeImageProject({
           });
           // The replacement start pins exactly the build images checked here,
           // so nothing is built after the old graph stopped (HACK-2533).
+          verifiedStaticReview = undefined;
           verifiedBuildImages = await preflightNativeRestart({
             signal,
             runtime: native,
@@ -8785,6 +8788,9 @@ async function restartNativeImageProject({
             cleanedRetry,
             preparedRetry,
             recoverStopped: recovery !== undefined,
+            onStaticReviewVerified: (witness) => {
+              verifiedStaticReview = witness;
+            },
           });
         },
       });
@@ -8845,6 +8851,7 @@ async function restartNativeImageProject({
         ...nativeRestartSelection({ run }),
         restore: run,
         verifiedBuildImages,
+        verifiedStaticReview,
         // A replacement that ends the process on a lost VM must not leave the
         // restart's operation lock held (HACK-2096).
         beforeLostExit: releaseLock,

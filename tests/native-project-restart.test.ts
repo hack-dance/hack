@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readNativeHostDependencies } from "../src/backends/native-project-dependencies.ts";
 import { nativeProjectDown } from "../src/backends/native-project-down.ts";
+import { prepareNativeProjectInput } from "../src/backends/native-project-input.ts";
 import {
   nativeRestartStopSignals,
   restartNativeProject,
@@ -32,6 +33,10 @@ import {
   withNativeRestartLock,
 } from "../src/backends/native-project-run.ts";
 import { NativeStartupCanceledError } from "../src/backends/native-project-start.ts";
+import {
+  type NativeVerifiedStaticStartReview,
+  requireNativeStaticStartReview,
+} from "../src/backends/native-project-start-preflight.ts";
 import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
 import { ClosedCliError, HackCliError } from "../src/lib/cli-result.ts";
 import { withCommandTimings } from "../src/lib/command-timings.ts";
@@ -3173,6 +3178,220 @@ test("a replacement that ends the process on a lost VM leaves the restart lock f
     expect(await loadNativeRestartIntent(lostScope)).toBeNull();
     // The restart's own release after the start returned is a no-op.
     expect(await withNativeRestartLock(lostScope, async () => true)).toBe(true);
+  } finally {
+    await rm(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("preflightNativeRestart drops the static review witness when config mutates inside the review callback", async () => {
+  const projectRoot = await mkdtemp(join(tmpdir(), "hack-restart-witness-"));
+  const projectDir = join(projectRoot, ".hack");
+  const composeFile = join(projectDir, "docker-compose.yml");
+  const configFile = join(projectDir, "hack.config.json");
+  const image = `sha256:${"9".repeat(64)}`;
+  const runtimeMetadata = {
+    projectName: "witness-demo",
+    devHost: "witness-demo.hack.local",
+    aliasHost: null,
+  };
+  try {
+    await mkdir(projectDir, { recursive: true });
+    await writeFile(
+      composeFile,
+      JSON.stringify({ services: { app: { image } } })
+    );
+    await writeFile(
+      configFile,
+      JSON.stringify({ name: "witness-demo", native: { sourceLimitMiB: 16 } })
+    );
+    const prepared = await prepareNativeProjectInput({
+      projectRoot,
+      projectDir,
+      composeFile,
+      profiles: ["app"],
+    });
+    const restartRun = {
+      ...run,
+      runtimeMetadata: true as const,
+    };
+    const restartScope = {
+      projectRoot,
+      projectDir,
+      nativeHome: "/candidate",
+      branch: null,
+    };
+    const activeProof = {
+      run: restartRun.run,
+      owner: restartRun.owner,
+      namespace: restartRun.namespace,
+      plan: restartRun.planId,
+      service: "app",
+      container: "2".repeat(64),
+      boot: "owned-boot",
+      generation: "3".repeat(64),
+    };
+    const invokeBase: NonNullable<
+      NonNullable<
+        Parameters<typeof preflightNativeRestart>[0]["dependencies"]
+      >["invoke"]
+    > = async ({ args }) => {
+      if (args[1] === "status") {
+        return { network: "internet" };
+      }
+      if (args[1] === "probe") {
+        return { admitted: true };
+      }
+      if (args[1] === "run-selection") {
+        return { ok: true, ...activeProof };
+      }
+      throw new Error(`Unexpected invoke: ${args.join(" ")}`);
+    };
+
+    // 1. Mutating .hack/hack.config.json inside deps.review before witness issuance
+    //    must suppress witness issuance (beforeKey !== afterKey).
+    let mutatedWitness: NativeVerifiedStaticStartReview | undefined;
+    await preflightNativeRestart({
+      runtime: { binary: "/unused", home: "/candidate" },
+      scope: restartScope,
+      composeFile,
+      run: restartRun,
+      runtimeMetadata,
+      httpsPort: 443,
+      onStaticReviewVerified: (witness) => {
+        mutatedWitness = witness;
+      },
+      dependencies: {
+        activeImages: async () => ({
+          images: new Map<string, string>(),
+          proof: activeProof,
+        }),
+        prepare: async () => prepared,
+        adapt: async ({ input }) => input,
+        dependencies: async () => [],
+        invoke: invokeBase,
+        review: async (reviewOptions) => {
+          await writeFile(
+            configFile,
+            JSON.stringify({
+              name: "witness-demo",
+              native: { sourceLimitMiB: 32 },
+            })
+          );
+          return await reviewOptions.run({
+            planId: restartRun.planId,
+            namespace: restartRun.namespace,
+            report: {
+              start_refusals: [],
+              plan: {
+                enrollment_compatible: true,
+                services: { app: { active: true } },
+              },
+            },
+            projectArgs: [],
+          });
+        },
+      },
+    });
+    expect(mutatedWitness).toBeUndefined();
+
+    // 2. Stable snapshot issues a witness that requireNativeStaticStartReview reuses
+    //    with zero native calls when runtimeMetadata and httpsPort match.
+    let stableWitness: NativeVerifiedStaticStartReview | undefined;
+    await preflightNativeRestart({
+      runtime: { binary: "/unused", home: "/candidate" },
+      scope: restartScope,
+      composeFile,
+      run: restartRun,
+      runtimeMetadata,
+      httpsPort: 443,
+      onStaticReviewVerified: (witness) => {
+        stableWitness = witness;
+      },
+      dependencies: {
+        activeImages: async () => ({
+          images: new Map<string, string>(),
+          proof: activeProof,
+        }),
+        prepare: async () => prepared,
+        adapt: async ({ input }) => input,
+        dependencies: async () => [],
+        invoke: invokeBase,
+        review: async (reviewOptions) =>
+          await reviewOptions.run({
+            planId: restartRun.planId,
+            namespace: restartRun.namespace,
+            report: {
+              start_refusals: [],
+              plan: {
+                enrollment_compatible: true,
+                services: { app: { active: true } },
+              },
+            },
+            projectArgs: [],
+          }),
+      },
+    });
+    expect(stableWitness).toBeDefined();
+
+    let startPlanCalls = 0;
+    await requireNativeStaticStartReview({
+      runtime: { binary: "/unused", home: "/candidate" },
+      projectRoot,
+      projectDir,
+      composeFile,
+      input: prepared,
+      profiles: ["app"],
+      deferredRestore: true,
+      buildServices: new Set(),
+      runtimeMetadata,
+      httpsPort: 443,
+      verified: stableWitness,
+      invoke: async () => {
+        startPlanCalls += 1;
+        throw new Error("should reuse witness on stable snapshot");
+      },
+    });
+    expect(startPlanCalls).toBe(0);
+
+    // 3. A configured dependencyFile suppresses witness issuance even when zero
+    //    host dependencies resolve.
+    let depWitness: NativeVerifiedStaticStartReview | undefined;
+    await preflightNativeRestart({
+      runtime: { binary: "/unused", home: "/candidate" },
+      scope: restartScope,
+      composeFile,
+      run: restartRun,
+      runtimeMetadata,
+      httpsPort: 443,
+      dependencyFile: join(projectDir, "deps.json"),
+      onStaticReviewVerified: (witness) => {
+        depWitness = witness;
+      },
+      dependencies: {
+        activeImages: async () => ({
+          images: new Map<string, string>(),
+          proof: activeProof,
+        }),
+        prepare: async () => prepared,
+        adapt: async ({ input }) => input,
+        dependencies: async () => [],
+        invoke: invokeBase,
+        review: async (reviewOptions) =>
+          await reviewOptions.run({
+            planId: restartRun.planId,
+            namespace: restartRun.namespace,
+            report: {
+              start_refusals: [],
+              plan: {
+                enrollment_compatible: true,
+                services: { app: { active: true } },
+              },
+            },
+            projectArgs: [],
+          }),
+      },
+    });
+    expect(depWitness).toBeUndefined();
   } finally {
     await rm(projectRoot, { recursive: true, force: true });
   }

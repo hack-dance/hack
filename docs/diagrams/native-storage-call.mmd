@@ -1,0 +1,29 @@
+---
+title: StorageCall · interruptions
+---
+stateDiagram-v2
+  direction TB
+  [*] --> Pending
+  Pending --> Sent : Dispatch [same]
+  Sent --> Reply : Validate
+  Reply --> Done : Complete [same]
+  Pending --> Failed : Fail [before start]
+  Sent --> Failed : Fail [uncertain]
+  Reply --> Failed : Fail [check]
+  state Failed <<choice>>
+  Failed --> Released : Settle [idle and same]
+  Failed --> Retained : Settle [unproved]
+  Released --> Recovery : Reopen [fresh lease]
+  note right of Retained
+    INV Safe
+    A crash keeps the record.
+    Change invalidates proof.
+  end note
+  note right of Reply
+    Only an unstarted call
+    or a confirmed read is
+    idle after a failed check.
+  end note
+  class Pending,Sent,Reply live
+  class Retained fail
+  class Done,Recovery ok

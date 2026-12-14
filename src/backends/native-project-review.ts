@@ -30,6 +30,8 @@ export interface NativeProjectReview {
   readonly report: Readonly<Record<string, unknown>>;
   /** Exact legacy fallback selection; restore must observe it again after review. */
   readonly retainedGeneration?: string;
+  /** Reusable unbranched original-input identity for same-request follow-up reviews. */
+  readonly selection?: NativeProjectReviewSelection;
   /** Reuse unchanged for source publication and admission within the callback. */
   readonly projectArgs: readonly string[];
 }
@@ -355,8 +357,10 @@ export async function withNativeProjectReview<T>(opts: {
   readonly selectedIdentity?: NativeProjectReviewSelection;
   readonly run: (review: NativeProjectReview) => Promise<T>;
 }): Promise<T> {
+  const request = selectionRequest(opts);
   const identity =
     reusableSelection(opts) ?? (await selectNativeProjectReviewIdentity(opts));
+  const selection = request !== undefined ? { identity, request } : undefined;
   if (
     opts.reviewIdentity &&
     JSON.stringify(opts.reviewIdentity) !== JSON.stringify(identity)
@@ -426,6 +430,7 @@ export async function withNativeProjectReview<T>(opts: {
       namespace,
       report,
       ...(retainedGeneration ? { retainedGeneration } : {}),
+      ...(selection ? { selection } : {}),
       projectArgs: normalizedArgs,
     });
   } finally {

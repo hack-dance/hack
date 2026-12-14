@@ -6,8 +6,8 @@
 //! never auto-starting a VM on connect failure.
 
 use super::agent::{
-    GUEST_EXEC_TIMED_OUT, GUEST_IDENTITY_REFUSED, GUEST_PATH, ReclaimMode, SettledExec,
-    connect_until,
+    ExecFailure, GUEST_EXEC_TIMED_OUT, GUEST_IDENTITY_REFUSED, GUEST_PATH, ReclaimMode,
+    SettledExec, connect_until,
 };
 use crate::CandidateError;
 use hack_vm_protocol::client::{GuestClient, MemoryStats, Session};
@@ -408,25 +408,55 @@ pub(super) fn exec_input_until(
     input: Option<&str>,
     deadline: Instant,
 ) -> Result<String, CandidateError> {
+    exec_input_tracked_until(path, script, arguments, background, input, deadline)
+        .map_err(ExecFailure::cause)
+}
+
+/// Hello and Facts cannot launch work. A Full reply rejects admission before
+/// the job table changes. Any loss of a Start reply is unconfirmed.
+pub(super) fn exec_input_tracked_until(
+    path: &Path,
+    script: &str,
+    arguments: &[&str],
+    background: bool,
+    input: Option<&str>,
+    deadline: Instant,
+) -> Result<String, ExecFailure> {
     if script.contains('\0') || arguments.iter().any(|a| a.contains('\0')) {
-        return Err(CandidateError::new(
+        return Err(ExecFailure::BeforeStart(CandidateError::new(
             "guest_command_invalid",
             "Guest script or argument contains a NUL byte.",
-        ));
+        )));
     }
 
-    let stream = connect_until(path, deadline)?;
-    let rem = remaining_until(deadline, "Guest exec handshake deadline exceeded.")?;
+    let stream = connect_until(path, deadline).map_err(ExecFailure::BeforeStart)?;
+    let rem = remaining_until(deadline, "Guest exec handshake deadline exceeded.")
+        .map_err(ExecFailure::BeforeStart)?;
     let mut session = Session::ready(&stream, rem).map_err(|err| {
-        protocol_uncertain(format!("hack-vm-agent session handshake failed: {err:?}"))
+        ExecFailure::BeforeStart(protocol_uncertain(format!(
+            "hack-vm-agent session handshake failed: {err:?}"
+        )))
     })?;
 
-    let (argv, stdin_bytes) = prepare_launcher_payload(&session, script, arguments, input)?;
+    let (argv, stdin_bytes) = prepare_launcher_payload(&session, script, arguments, input)
+        .map_err(ExecFailure::BeforeStart)?;
     let (handle, start_reply) = match admit_start(path, &mut session, argv, stdin_bytes, deadline) {
         AdmitStartOutcome::Reply(handle, reply) => (handle, reply),
-        AdmitStartOutcome::PreSendErr(err) | AdmitStartOutcome::SendErr(err) => return Err(err),
+        AdmitStartOutcome::PreSendErr(err) => return Err(ExecFailure::BeforeStart(err)),
+        AdmitStartOutcome::SendErr(err) => return Err(ExecFailure::Unconfirmed(err)),
     };
 
+    finish_exec(session, handle, start_reply, background, deadline)
+        .map_err(ExecFailure::Unconfirmed)
+}
+
+fn finish_exec(
+    mut session: Session<'_>,
+    handle: Handle,
+    start_reply: Response,
+    background: bool,
+    deadline: Instant,
+) -> Result<String, CandidateError> {
     if background {
         return match start_reply {
             Response::Running {} => Ok(String::new()),
@@ -1464,6 +1494,46 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn tracked_exec_distinguishes_prestart_rejection_from_a_lost_reply() {
+        // Prove metadata validation happens before any Start frame.
+        let (invalid, server) = spawn_v2_mock(MAX_FRAME, |_| panic!("unexpected command"));
+        let input = "x".repeat(MAX_FRAME);
+        let result = exec_input_tracked_until(
+            &invalid,
+            "cat",
+            &[],
+            false,
+            Some(&input),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(
+            matches!(result, Err(ExecFailure::BeforeStart(error)) if error.code == "guest_command_too_large")
+        );
+        server.join().unwrap();
+        std::fs::remove_dir_all(invalid.parent().unwrap()).unwrap();
+
+        let (lost, server) = spawn_v2_mock(MAX_FRAME, |req| {
+            assert!(matches!(req, Request::Start { .. }));
+            None
+        });
+        std::fs::write(lost.parent().unwrap().join("agent.protocol"), "v2\n").unwrap();
+        let result = super::super::agent::exec_input_until(
+            &lost,
+            "cat",
+            &[],
+            Some("check"),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(matches!(result, Err(ExecFailure::Unconfirmed(_))));
+        server.join().unwrap();
+        std::fs::remove_dir_all(lost.parent().unwrap()).unwrap();
+
+        let expired =
+            super::super::agent::exec_input_until(&lost, "cat", &[], Some("check"), Instant::now());
+        assert!(matches!(expired, Err(ExecFailure::BeforeStart(_))));
     }
 
     #[test]

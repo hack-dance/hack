@@ -98,8 +98,13 @@ struct Fake {
     removals: usize,
     invocations: usize,
     fail_check: Option<usize>,
+    expired_check: Option<usize>,
+    owner_changed: Option<usize>,
+    wrong_reply: bool,
     bad_identity: bool,
     inspect_error: bool,
+    refuse_inspect_before_start: Option<usize>,
+    refuse_invoke_before_start: bool,
     remove_error: bool,
     malformed_remove: bool,
     invoke_error: bool,
@@ -112,7 +117,7 @@ impl Port for Fake {
     fn lifetime(&self) -> &guest_tool::Lifetime {
         &self.lifetime
     }
-    fn check(&mut self, guest: &GuestIdentity) -> Result<(), CandidateError> {
+    fn checkpoint(&mut self, guest: &GuestIdentity) -> Result<Checkpoint, CandidateError> {
         if guest.owner != OWNER || guest.boot_id != BOOT || guest.storage.inode != 21 {
             return Err(refused());
         }
@@ -125,25 +130,35 @@ impl Port for Fake {
             let (_, change) = self.during_check.take().unwrap();
             change();
         }
-        if self.fail_check == Some(self.checks) {
-            Err(refused())
-        } else {
-            Ok(())
+        if self.owner_changed == Some(self.checks) {
+            return Err(refused());
         }
+        let deadline = if self.expired_check == Some(self.checks) {
+            Instant::now()
+        } else {
+            Instant::now() + Duration::from_secs(60)
+        };
+        Ok(Checkpoint::at(
+            self.fail_check != Some(self.checks),
+            deadline,
+        ))
     }
-    fn inspect(&mut self, installed: &Installed) -> Result<String, CandidateError> {
+    fn inspect(&mut self, installed: &Installed) -> Result<String, ExecFailure> {
         assert!(
             installed.run == RUN
                 && installed.owner == OWNER
                 && installed.reference.artifact == "a".repeat(64)
                 && installed.reference.bytes == 8192
         );
+        if self.refuse_inspect_before_start == Some(self.reads + 1) {
+            return Err(ExecFailure::BeforeStart(refused()));
+        }
         self.reads += 1;
         if let Some(change) = self.during_inspect.take() {
             change();
         }
         if self.inspect_error || self.removed {
-            return Err(refused());
+            return Err(refused().into());
         }
         Ok(if self.bad_identity {
             "0:1:0:3\n"
@@ -170,7 +185,10 @@ impl Port for Fake {
         installed: &Installed,
         input: &str,
         seed: bool,
-    ) -> Result<String, CandidateError> {
+    ) -> Result<String, ExecFailure> {
+        if self.refuse_invoke_before_start {
+            return Err(ExecFailure::BeforeStart(refused()));
+        }
         self.invocations += 1;
         assert!(
             installed
@@ -184,10 +202,16 @@ impl Port for Fake {
             seed
         );
         if self.invoke_error {
-            return Err(refused());
+            return Err(refused().into());
         }
         if self.invalid_reply {
             return Ok("unknown\n".into());
+        }
+        if self.wrong_reply {
+            return Ok(if seed { "verified\n" } else { "seeded\n" }.into());
+        }
+        if input.lines().nth(1) == Some("root") {
+            return Ok("root:1:2:0:0\n".into());
         }
         Ok(if seed { "seeded\n" } else { "verified\n" }.into())
     }
@@ -213,7 +237,6 @@ fn saved_reopen_is_read_only_and_requires_complete_same_guest_reference() {
 }
 #[test]
 fn changed_or_unknown_guest_observation_never_issues_a_handle_or_effect() {
-    let f = Fixture::new();
     for mut port in [
         Fake {
             bad_identity: true,
@@ -228,7 +251,9 @@ fn changed_or_unknown_guest_observation_never_issues_a_handle_or_effect() {
             ..Fake::default()
         },
     ] {
+        let f = Fixture::new();
         assert!(reopen_with(&f.candidate, &f.receipt, &mut port).is_err());
+        assert_eq!(port.reads, 1);
         assert_eq!(port.removals, 0);
     }
 }
@@ -578,6 +603,167 @@ fn lease_binds_one_run_before_transport_without_a_cross_lease_run_budget() {
         lifetime.enter(&lifetime, &run).unwrap().complete();
         lifetime.retire(&lifetime, &run).unwrap();
         assert!(lifetime.enter(&lifetime, &run).is_err());
+    }
+}
+
+#[test]
+fn interrupted_check_releases_only_unsent_or_confirmed_read_calls() {
+    // Three checks around the initial identity read, one before dispatch,
+    // one after the reply, then three around the second identity read.
+    for expired in [false, true] {
+        for seed in [false, true] {
+            for stop in 1..=8 {
+                let f = Fixture::new();
+                let mut port = Fake::default();
+                let installed = f.issued(&mut port);
+                let before = port.checks;
+                if expired {
+                    port.expired_check = Some(before + stop);
+                } else {
+                    port.fail_check = Some(before + stop);
+                }
+                assert!(invoke(&installed, &mut port, request(seed)).is_err());
+                assert_eq!(port.checks, before + stop);
+                assert_eq!(port.invocations, usize::from(stop >= 5));
+                assert_eq!(port.removals, 0);
+                assert!(port.lifetime.check(&port.lifetime, RUN).is_err());
+                let blocked = seed && stop >= 5;
+                assert_eq!(
+                    require_idle(&f.root).is_err(),
+                    blocked,
+                    "seed={seed} stop={stop} expired={expired}"
+                );
+                let mut recovery = Fake::default();
+                assert_eq!(
+                    reopen_with(&f.candidate, &f.receipt, &mut recovery).is_err(),
+                    blocked
+                );
+                assert_eq!(recovery.reads, usize::from(!blocked));
+                assert_eq!((recovery.invocations, recovery.removals), (0, 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn prestart_failures_need_the_same_owner_and_no_outstanding_seed() {
+    for seed in [false, true] {
+        for owner_changed in [false, true] {
+            // Initial helper inspection, request, then post-call inspection.
+            for (position, recheck) in [(0, 2), (1, 5), (2, 7)] {
+                let f = Fixture::new();
+                let mut port = Fake::default();
+                let installed = f.issued(&mut port);
+                let reads = port.reads;
+                let stop = port.checks + recheck;
+                match position {
+                    0 => port.refuse_inspect_before_start = Some(reads + 1),
+                    1 => port.refuse_invoke_before_start = true,
+                    _ => port.refuse_inspect_before_start = Some(reads + 2),
+                }
+                port.expired_check = Some(stop);
+                port.owner_changed = owner_changed.then_some(stop);
+                assert!(invoke(&installed, &mut port, request(seed)).is_err());
+                assert_eq!(port.checks, stop);
+                assert_eq!(port.reads, reads + usize::from(position > 0));
+                assert_eq!(port.invocations, usize::from(position == 2));
+                assert!(port.lifetime.check(&port.lifetime, RUN).is_err());
+                let retain = owner_changed || (seed && position == 2);
+                assert_eq!(require_idle(&f.root).is_err(), retain);
+                let mut recovery = Fake::default();
+                assert_eq!(
+                    reopen_with(&f.candidate, &f.receipt, &mut recovery).is_err(),
+                    retain
+                );
+                assert_eq!(recovery.reads, usize::from(!retain));
+                assert_eq!((recovery.invocations, recovery.removals), (0, 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn deadline_after_root_reply_allows_only_a_fresh_lease_with_unchanged_owner() {
+    for owner_changed in [false, true] {
+        let f = Fixture::new();
+        let mut port = Fake::default();
+        let installed = f.issued(&mut port);
+        let stop = port.checks + 5;
+        port.expired_check = Some(stop);
+        port.owner_changed = owner_changed.then_some(stop);
+        let request = helper::Request::root(&f.receipt.data["database"].name()).unwrap();
+        assert!(invoke(&installed, &mut port, request).is_err());
+        assert_eq!((port.checks, port.invocations), (stop, 1));
+        assert!(port.lifetime.check(&port.lifetime, RUN).is_err());
+        assert_eq!(require_idle(&f.root).is_err(), owner_changed);
+        let mut recovery = Fake::default();
+        assert_eq!(
+            reopen_with(&f.candidate, &f.receipt, &mut recovery).is_err(),
+            owner_changed
+        );
+        assert_eq!(recovery.reads, usize::from(!owner_changed));
+        assert_eq!((recovery.invocations, recovery.removals), (0, 0));
+    }
+}
+
+#[test]
+fn canceled_check_must_still_prove_guest_receipt_and_fence_identity() {
+    for case in 0..4 {
+        let f = Fixture::new();
+        let mut port = Fake::default();
+        let installed = f.issued(&mut port);
+        let stop = port.checks + 4;
+        port.fail_check = Some(stop);
+        if case == 0 {
+            port.owner_changed = Some(stop);
+        } else {
+            let path = f.root.join(match case {
+                1 => "state.pending",
+                2 => "state.json",
+                _ => "storage-call.pending",
+            });
+            port.during_check = Some((
+                stop,
+                Box::new(move || {
+                    if case == 1 {
+                        fs::write(path, b"pending").unwrap();
+                    } else {
+                        let other = path.with_extension("substitute");
+                        fs::write(&other, fs::read(&path).unwrap()).unwrap();
+                        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+                        fs::rename(other, path).unwrap();
+                    }
+                }),
+            ));
+        }
+        assert!(invoke(&installed, &mut port, request(true)).is_err());
+        assert_eq!(port.checks, stop);
+        assert_eq!(port.invocations, 0);
+        assert!(require_idle(&f.root).is_err());
+        assert!(reopen_with(&f.candidate, &f.receipt, &mut Fake::default()).is_err());
+    }
+}
+
+#[test]
+fn valid_reply_for_another_operation_does_not_clear_the_fence() {
+    for request in [
+        request(true),
+        request(false),
+        helper::Request::root(&format!(
+            "hkp-{}-{}-database",
+            "a".repeat(64),
+            "9".repeat(32)
+        ))
+        .unwrap(),
+    ] {
+        let f = Fixture::new();
+        let mut port = Fake::default();
+        let installed = f.issued(&mut port);
+        port.wrong_reply = true;
+        assert!(invoke(&installed, &mut port, request).is_err());
+        assert_eq!(port.invocations, 1);
+        assert!(require_idle(&f.root).is_err());
+        assert!(reopen_with(&f.candidate, &f.receipt, &mut Fake::default()).is_err());
     }
 }
 

@@ -398,6 +398,14 @@ setup` never ran), for a project with no native run state; `hack down` does not
 create the home. It still fails when a stop could not be confirmed or the run's
 ownership changed.
 
+If `up` or `restart` stops a running startup process because its deadline expires
+before Hack confirms readiness, the JSON error can include
+`error.detail.cause.code: "native_startup_timeout"`. A specific runtime or
+route error takes priority. Check `hack ps` and the reported startup outcome.
+For slow starts, check `native.startTimeoutSeconds` (60–300 seconds).
+`HACK_COMPOSE_STARTUP_TIMEOUT_MS` overrides this setting for the invocation.
+A longer timeout cannot resolve a storage operation whose result is unknown.
+
 If a native pool stop reports `guest_identity_mismatch`, Hack retains the
 current stop phase and refuses to stop the provider. Check runtime status
 before attempting recovery.
@@ -500,6 +508,13 @@ If a native-authored project's recovery was interrupted and its pool stopped,
 `status` is `runtime_not_running`, `recovery_pending` is true, and `items`
 is empty. Run the printed `down --recover` command to resume the selected
 project and branch. Reading status leaves the pool stopped.
+
+If startup stops during a storage check, Hack can release the pending record
+when it can verify that the command never started or a read finished, and
+that the same run still owns the storage. If Hack cannot confirm the result,
+or a write still needs verification, it keeps the record to prevent a second
+write. Keep the original project and native home. Do not delete pending
+records or edit the storage files.
 
 If the foreground owner exited during startup, run the same `down --recover`
 while the original pool is still running. Recovery retains project data and

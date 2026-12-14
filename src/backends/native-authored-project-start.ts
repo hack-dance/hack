@@ -1598,7 +1598,7 @@ async function runPreparedLifecycle(ctx: {
   readonly removed: () => void;
   readonly unreserved: () => void;
   readonly hookRetired: () => void;
-  readonly nativeCode: (diagnostic: NativeAuthoredOwnerFailure) => void;
+  readonly nativeCode: (diagnostic: NativeExitDiagnostic) => void;
   /** The shared HTTPS lease of the run's one route, when it has one. */
   readonly routeHttps: NativeAuthoredRouteHttps;
 }): Promise<number> {
@@ -2144,7 +2144,14 @@ export async function serveNativeAuthoredProject(
   if (opts.forceSignal?.aborted) {
     force();
   }
-  let timer = setTimeout(abort, remaining());
+  // The whole-start budget and the graph process each have a timer. Only
+  // claim this frontend's signal if its timer was the first to send it.
+  let deadlineSignaled = false;
+  const expire = () => {
+    deadlineSignaled = !(published || graphSignal.signal.aborted);
+    abort();
+  };
+  let timer = setTimeout(expire, remaining());
   let stage: Stage = "admission";
   try {
     const result = await withNativeAuthoredProjectAdmission(
@@ -2305,7 +2312,7 @@ export async function serveNativeAuthoredProject(
           };
           const resumeClock = () => {
             deadline += performance.now() - pausedAt;
-            timer = setTimeout(abort, remaining());
+            timer = setTimeout(expire, remaining());
           };
           const images = await resolveImagesForStart({
             options: opts,
@@ -2512,7 +2519,12 @@ export async function serveNativeAuthoredProject(
             nativeCode: (value) => {
               nativeCode = value.nativeCode;
               nativeCauseCode = value.nativeCauseCode;
-              ownerFailure = value;
+              ownerFailure = {
+                ...value,
+                startupTimedOut:
+                  value.startupInterrupt === "deadline" ||
+                  (value.startupInterrupt === "signal" && deadlineSignaled),
+              };
             },
             routeHttps: createNativeAuthoredRouteHttps({
               runtime: opts.runtime,

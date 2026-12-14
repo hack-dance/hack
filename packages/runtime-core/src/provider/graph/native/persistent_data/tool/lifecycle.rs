@@ -1,6 +1,6 @@
 //! Re-admit exact saved tools; consume an issued handle for dependency-free retirement.
 use super::*;
-use crate::provider::{graph::storage_inventory, state};
+use crate::provider::{agent::ExecFailure, graph::storage_inventory, state};
 use std::{fs, os::unix::fs::MetadataExt};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -39,18 +39,40 @@ pub(in crate::provider::graph::native) fn reopen(
     )
 }
 
+/// Only an interrupted deadline or freshness check can end a known-idle call.
+/// An error proving guest identity is never retried as an interruption.
+pub(super) enum Checkpoint {
+    Ready,
+    Interrupted,
+}
+impl Checkpoint {
+    fn at(fresh: bool, deadline: Instant) -> Self {
+        if fresh && Instant::now() < deadline {
+            Self::Ready
+        } else {
+            Self::Interrupted
+        }
+    }
+}
+
 // Private ports exercise the same sequencing as the original OwnedGuest transport.
 // Neither a decoded reference nor a caller-provided callback can issue a handle.
 pub(super) trait Port {
     fn lifetime(&self) -> &guest_tool::Lifetime;
-    fn check(&mut self, guest: &GuestIdentity) -> Result<(), CandidateError>;
-    fn inspect(&mut self, installed: &Installed) -> Result<String, CandidateError>;
+    fn checkpoint(&mut self, guest: &GuestIdentity) -> Result<Checkpoint, CandidateError>;
+    fn check(&mut self, guest: &GuestIdentity) -> Result<(), CandidateError> {
+        match self.checkpoint(guest)? {
+            Checkpoint::Ready => Ok(()),
+            Checkpoint::Interrupted => Err(refused()),
+        }
+    }
+    fn inspect(&mut self, installed: &Installed) -> Result<String, ExecFailure>;
     fn invoke(
         &mut self,
         installed: &Installed,
         input: &str,
         seed: bool,
-    ) -> Result<String, CandidateError>;
+    ) -> Result<String, ExecFailure>;
     fn remove(&mut self, installed: &Installed) -> Result<String, CandidateError>;
 }
 pub(super) struct Live<'a, 'guest> {
@@ -62,8 +84,10 @@ impl Port for Live<'_, '_> {
     fn lifetime(&self) -> &guest_tool::Lifetime {
         self.engine.tool_lifetime()
     }
-    fn check(&mut self, guest: &GuestIdentity) -> Result<(), CandidateError> {
-        check(self.engine, self.deadline, self.fresh)?;
+    fn checkpoint(&mut self, guest: &GuestIdentity) -> Result<Checkpoint, CandidateError> {
+        let fresh = (self.fresh)().is_ok();
+        // persistent_identity verifies the live provider before returning the
+        // owner, boot and backing disk. Do this even if the caller canceled.
         if self
             .engine
             .guest()
@@ -73,22 +97,21 @@ impl Port for Live<'_, '_> {
         {
             return Err(refused());
         }
-        Ok(())
+        Ok(Checkpoint::at(fresh, self.deadline))
     }
-    fn inspect(&mut self, installed: &Installed) -> Result<String, CandidateError> {
-        self.engine
-            .guest()
-            .execute_until(
-                INSPECT,
-                &[
-                    &installed.run,
-                    &installed.owner,
-                    &installed.reference.artifact,
-                    &installed.reference.bytes.to_string(),
-                ],
-                self.deadline,
-            )
-            .map_err(|_| refused())
+    fn inspect(&mut self, installed: &Installed) -> Result<String, ExecFailure> {
+        self.engine.guest().execute_tracked_until(
+            INSPECT,
+            &[
+                &installed.run,
+                &installed.owner,
+                &installed.reference.artifact,
+                &installed.reference.bytes.to_string(),
+            ],
+            None,
+            self.deadline,
+            false,
+        )
     }
     fn remove(&mut self, installed: &Installed) -> Result<String, CandidateError> {
         let script = format!(
@@ -118,23 +141,20 @@ impl Port for Live<'_, '_> {
         installed: &Installed,
         input: &str,
         seed: bool,
-    ) -> Result<String, CandidateError> {
-        self.engine
-            .guest()
-            .execute_input_until(
-                INVOKE,
-                &[
-                    &installed.run,
-                    &installed.owner,
-                    &installed.reference.artifact,
-                    &installed.reference.bytes.to_string(),
-                    &installed.identity_string()?,
-                ],
-                Some(input),
-                self.deadline,
-                seed,
-            )
-            .map_err(|_| refused())
+    ) -> Result<String, ExecFailure> {
+        self.engine.guest().execute_tracked_until(
+            INVOKE,
+            &[
+                &installed.run,
+                &installed.owner,
+                &installed.reference.artifact,
+                &installed.reference.bytes.to_string(),
+                &installed.identity_string()?,
+            ],
+            Some(input),
+            self.deadline,
+            seed,
+        )
     }
 }
 fn reopen_with(
@@ -188,28 +208,86 @@ fn reopen_with(
     verify(&installed, port)?;
     Ok(installed)
 }
+/// Only a live caller can give up its exact fence. No request is in flight at
+/// these checks: either none was sent, or a read returned a validated reply.
+/// After a seed, require the complete post-effect proof even if canceled.
+struct Call {
+    intent: intent::Intent,
+    seed_dispatched: bool,
+}
+impl Call {
+    fn begin(installed: &Installed) -> Result<Self, CandidateError> {
+        Ok(Self {
+            intent: intent::Intent::begin(installed.saved.root())?,
+            seed_dispatched: false,
+        })
+    }
+
+    fn check(self, installed: &Installed, port: &mut impl Port) -> Result<Self, CandidateError> {
+        if let Checkpoint::Interrupted = port.checkpoint(&installed.guest)? {
+            self.release_idle(installed, port)?;
+            return Err(refused());
+        }
+        Ok(self)
+    }
+
+    fn failed<T>(
+        self,
+        installed: &Installed,
+        port: &mut impl Port,
+        failure: ExecFailure,
+    ) -> Result<T, CandidateError> {
+        match failure {
+            ExecFailure::BeforeStart(_) => {
+                // Even a connection failure needs an independent live ownership
+                // check. Expiry still ends this attempt and revokes its lease.
+                port.checkpoint(&installed.guest)?;
+                self.release_idle(installed, port)?;
+            }
+            ExecFailure::Unconfirmed(_) => installed.lifetime.uncertain(&installed.run),
+        }
+        Err(refused())
+    }
+
+    fn release_idle(self, installed: &Installed, port: &impl Port) -> Result<(), CandidateError> {
+        if !self.seed_dispatched {
+            installed.saved.verify()?;
+            installed.lifetime.check(port.lifetime(), &installed.run)?;
+            self.intent.complete()?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn verify(installed: &Installed, port: &mut impl Port) -> Result<(), CandidateError> {
     let admitted = installed.lifetime.enter(port.lifetime(), &installed.run)?;
     installed.saved.verify()?;
-    let transport = intent::Intent::begin(installed.saved.root())?;
-    verify_inflight(installed, port, &transport)?;
-    transport.complete()?;
+    let call = Call::begin(installed)?;
+    verify_inflight(installed, port, call)?.intent.complete()?;
     admitted.complete();
     Ok(())
 }
 fn verify_inflight(
     installed: &Installed,
     port: &mut impl Port,
-    transport: &intent::Intent,
-) -> Result<(), CandidateError> {
+    call: Call,
+) -> Result<Call, CandidateError> {
     installed.reference.validate()?;
     installed.saved.verify()?;
-    observe_inflight(installed, port, Some(transport))?;
+    installed.lifetime.check(port.lifetime(), &installed.run)?;
+    let call = call.check(installed, port)?;
     installed.saved.verify()?;
-    port.check(&installed.guest)?;
+    call.intent.verify()?;
+    if let Err(failure) = inspect_identity(installed, port) {
+        return call.failed(installed, port, failure);
+    }
+    let call = call.check(installed, port)?;
+    installed.saved.verify()?;
+    let call = call.check(installed, port)?;
     installed.saved.verify()?;
     installed.lifetime.check(port.lifetime(), &installed.run)?;
-    transport.verify()
+    call.intent.verify()?;
+    Ok(call)
 }
 pub(super) fn invoke(
     installed: &Installed,
@@ -220,49 +298,40 @@ pub(super) fn invoke(
     verify(installed, port)?;
     let seed = request.is_seed();
     let mut input = Zeroizing::new(String::from_utf8(request.encode()).map_err(|_| refused())?);
-    let transport = intent::Intent::begin(installed.saved.root())?;
-    port.check(&installed.guest)?;
+    let mut call = Call::begin(installed)?.check(installed, port)?;
     // This is the final caller callback before transport, including a seed.
     installed.saved.verify()?;
     installed.lifetime.check(port.lifetime(), &installed.run)?;
-    transport.verify()?;
+    call.intent.verify()?;
     let result = port.invoke(installed, &input, seed);
     input.zeroize();
-    let output = result.map_err(|_| {
+    let output = match result {
+        Ok(output) => output,
+        Err(failure) => return call.failed(installed, port, failure),
+    };
+    call.seed_dispatched = seed;
+    let observation = request.decode_reply(output.as_bytes()).map_err(|_| {
         installed.lifetime.uncertain(&installed.run);
         refused()
     })?;
-    port.check(&installed.guest)?;
-    verify_inflight(installed, port, &transport)?;
-    let observation = helper::Observation::decode(output.as_bytes()).map_err(|_| {
-        installed.lifetime.uncertain(&installed.run);
-        refused()
-    })?;
-    transport.complete()?;
+    let call = call.check(installed, port)?;
+    verify_inflight(installed, port, call)?.intent.complete()?;
     admitted.complete();
     Ok(observation)
 }
 fn observe(installed: &Installed, port: &mut impl Port) -> Result<(), CandidateError> {
-    observe_inflight(installed, port, None)
-}
-fn observe_inflight(
-    installed: &Installed,
-    port: &mut impl Port,
-    transport: Option<&intent::Intent>,
-) -> Result<(), CandidateError> {
     installed.lifetime.check(port.lifetime(), &installed.run)?;
     port.check(&installed.guest)?;
-    if let Some(transport) = transport {
-        installed.saved.verify()?;
-        transport.verify()?;
-    }
-    let output = port.inspect(installed).map_err(|_| {
+    inspect_identity(installed, port).map_err(|_| {
         installed.lifetime.uncertain(&installed.run);
         refused()
     })?;
-    port.check(&installed.guest)?;
+    port.check(&installed.guest)
+}
+fn inspect_identity(installed: &Installed, port: &mut impl Port) -> Result<(), ExecFailure> {
+    let output = port.inspect(installed)?;
     if identity(&output)? != identity(&format!("{}\n", installed.identity_string()?))? {
-        return Err(refused());
+        return Err(refused().into());
     }
     Ok(())
 }

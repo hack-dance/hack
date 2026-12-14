@@ -3,7 +3,10 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { isRecord } from "../../../src/lib/guards.ts";
-import { openNativeComposeGenerationStore } from "../../../src/lib/native-compose-generation.ts";
+import {
+  NativeComposeNotStartedError,
+  openNativeComposeGenerationStore,
+} from "../../../src/lib/native-compose-generation.ts";
 import { gitInitAndCommit, randomProjectName } from "../fixture.ts";
 import {
   buildCliEnv,
@@ -172,6 +175,66 @@ function envelope(result: CliResult): Record<string, unknown> {
     throw new Error("Expected one successful CLI envelope; values omitted");
   }
   return value.data;
+}
+
+/** Inspect the running container independently of the CLI's saved state. */
+async function checkNoIngress(opts: {
+  readonly ids: readonly string[];
+  readonly service: string;
+  readonly docker: (args: readonly string[]) => Promise<string>;
+}): Promise<void> {
+  const [id] = opts.ids;
+  if (!id || opts.ids.length !== 1) {
+    throw new Error("Expected one running container for the unrouted service");
+  }
+  const inspect = async (field: string): Promise<unknown> =>
+    JSON.parse(
+      await opts.docker([
+        "inspect",
+        "--type",
+        "container",
+        "--format",
+        `{{json .${field}}}`,
+        id,
+      ])
+    );
+  const labels = await inspect("Config.Labels");
+  const networks = await inspect("NetworkSettings.Networks");
+  expect({
+    that:
+      isRecord(labels) &&
+      labels["com.docker.compose.service"] === opts.service &&
+      !Object.keys(labels).some((key) => key.startsWith("caddy")) &&
+      isRecord(networks) &&
+      Object.keys(networks).length > 0 &&
+      !Object.hasOwn(networks, "hack-dev"),
+    message:
+      "A saved open preference alone must not attach the service to ingress",
+  });
+}
+
+function checkNoAddress(
+  result: CliResult,
+  reason: "not_started" | "no_http_route"
+): void {
+  const value = extractJsonObject({ text: result.stdout });
+  expect({
+    that:
+      result.exitCode === 1 &&
+      isRecord(value) &&
+      value.ok === false &&
+      isRecord(value.error) &&
+      value.error.code ===
+        (reason === "not_started"
+          ? "E_CONFIG_INVALID"
+          : "E_NATIVE_PROJECT_UNSUPPORTED") &&
+      isRecord(value.error.detail) &&
+      value.error.detail.reason === reason &&
+      !Object.hasOwn(value, "url") &&
+      !result.stdout.includes("https://"),
+    message: `Opening this instance must report ${reason}`,
+    result,
+  });
 }
 
 /** The registered project's row in `hack projects --json`, or null. */
@@ -366,10 +429,11 @@ export const initNativeComposeBackendScenario: Scenario = {
     await cli(["config", "validate"]);
 
     let runtime: Runtime | null = null;
+    let instance: string | null = null;
     const readRuntime = async (): Promise<Runtime> => {
       const store = await openNativeComposeGenerationStore({
         projectRoot: root,
-        instance: null,
+        instance,
         mode: "saved",
       });
       try {
@@ -420,13 +484,25 @@ export const initNativeComposeBackendScenario: Scenario = {
           join(hackDir, ".internal/native-compose/.gitignore")
         ).exists())
       ) {
-        runtime = await readRuntime();
+        try {
+          runtime = await readRuntime();
+        } catch (error: unknown) {
+          // The base store can exist before the fresh branch ever starts.
+          if (
+            error instanceof NativeComposeNotStartedError &&
+            instance !== null
+          ) {
+            return;
+          }
+          throw error;
+        }
       }
       if (!runtime) {
         return;
       }
       // Exact owner labels only, never a daemon-wide prune.
-      const recovered = await raw(["down", "--recover", "--json"]);
+      const selected = instance ? ["--branch", instance] : [];
+      const recovered = await raw(["down", ...selected, "--recover", "--json"]);
       expectExit({
         result: recovered,
         codes: [0],
@@ -561,11 +637,81 @@ export const initNativeComposeBackendScenario: Scenario = {
         expect({
           that:
             stopped.status === "stopped" &&
-            (await owned("container", true)).length === 0,
+            (await owned("container", true)).length === 0 &&
+            (await owned("network", true)).length === 0,
           message: "CLI down must stop the MCP-started service",
         });
+        // 7. Keep a preference after removing the last route. No proxy runs here.
+        const preferenceOnly = `${JSON.stringify({ ...unrouted, services, open: { prefer: "auto" } }, null, 2)}\n`;
+        await Bun.write(configPath, preferenceOnly);
+        await cli(["config", "validate"]);
+        runtime = null;
+        // A stopped instance retains its last generation. Start a fresh branch
+        // so run cannot satisfy the check by reusing the preceding generation.
+        instance = "preference-only";
+        const branch = ["--branch", instance];
+        checkNoAddress(await raw(["open", ...branch, "--json"]), "not_started");
+        const oneOff = await cli([
+          "run",
+          ...branch,
+          service,
+          "--",
+          "bun",
+          "--version",
+        ]);
+        runtime = await readRuntime();
+        const branchProject = runtime.composeProject;
+        expect({
+          that:
+            oneOff.stdout.trim() === "1.4.4" &&
+            branchProject !== composeProject &&
+            (await owned("container", true)).length === 0,
+          message:
+            "A cold one-off without routes must run and remove its container",
+          result: oneOff,
+        });
+        const started = envelope(
+          await cli(["up", ...branch, "--detach", "--json"])
+        );
+        runtime = await readRuntime();
+        const ids = await owned("container", false);
+        expect({
+          that:
+            started.status === "ready" &&
+            started.composeProject === branchProject &&
+            runtime.composeProject === branchProject,
+          message: "An open preference without routes must allow startup",
+        });
+        await checkNoIngress({ ids, service, docker });
+        checkNoAddress(
+          await raw(["open", ...branch, "--json"]),
+          "no_http_route"
+        );
+        const repeated = envelope(
+          await cli(["up", ...branch, "--detach", "--json"])
+        );
+        expect({
+          that:
+            repeated.status === "ready" &&
+            repeated.composeProject === branchProject &&
+            JSON.stringify(await owned("container", true)) ===
+              JSON.stringify(ids) &&
+            !(await readdir(hackDir)).includes("docker-compose.yml") &&
+            (await Bun.file(configPath).text()) === preferenceOnly,
+          message:
+            "Repeating up must reuse the same unrouted service without changing its config",
+        });
+        const final = envelope(await cli(["down", ...branch, "--json"]));
+        expect({
+          that:
+            final.status === "stopped" &&
+            (await owned("container", true)).length === 0 &&
+            (await owned("network", true)).length === 0,
+          message:
+            "The unrouted service must stop without leaving owned resources",
+        });
         ctx.log(
-          "Default init on Compose passed CLI validation, up, ps, projects and down, then MCP up, status, log tail and snapshot"
+          "Default init passed CLI and MCP checks, then cold run, up, open refusal, repeated up and down with a preference but no routes"
         );
       },
       cleanup: async () => {

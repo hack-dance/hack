@@ -31,6 +31,7 @@ import {
   NativeComposeOwnershipError,
   nativeComposeProbeFailure,
 } from "../src/lib/native-compose-ownership.ts";
+import { nativeComposeReadTimeout } from "../src/lib/native-compose-read-timeout.ts";
 import { nativeComposeStorageIdentityProbe } from "../src/lib/native-compose-storage-witness-docker-identity.ts";
 import { restoreEnv } from "./helpers/env.ts";
 
@@ -898,6 +899,54 @@ test("a direct read keeps the probe's timeout and cancellation", async () => {
   expect(pending).toHaveLength(2);
   expect(await commands()).toEqual([[...NATIVE_COMPOSE_API_VERSION_QUERY]]);
 });
+
+test("a direct container inspection can use most of the retry window but cannot spend the final reserve", async () => {
+  // Warm the API version read before timing the Unix socket alone.
+  await createNativeComposeProbe({})(ALL_IDS);
+  const args = ["container", "inspect", "--format", INGRESS.proxy, A];
+  const timeoutMs = 4200;
+  // 2450 ms is past the old half-window cut. The second delayed response
+  // would finish inside the full window but beyond the 2800 ms retry cut.
+  for (const delay of [2450, 3500]) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    respond = (path, res) => {
+      timer = setTimeout(() => engine(path, res), delay);
+      res.once("close", () => clearTimeout(timer));
+    };
+    const deadline = Date.now() + timeoutMs;
+    try {
+      const read = createNativeComposeProbe({
+        timeoutMs,
+        reserveTimeoutRetry: "container inspect",
+        readiness: {
+          deadline,
+          clock: { now: Date.now, sleep: (ms) => Bun.sleep(ms) },
+          attempt: 1,
+        },
+      })(args);
+      if (delay === 2450) {
+        expect(rows(await read)).toMatchObject([{ id: A, running: true }]);
+      } else {
+        const error = await read.catch((cause: unknown) => cause);
+        expect(nativeComposeProbeFailure(error)).toBe("timeout");
+        const detail = nativeComposeReadTimeout(error);
+        expect(detail).toMatchObject({
+          read: "container inspect",
+          targets: [A.slice(0, 12)],
+          target_count: 1,
+          attempt: 1,
+        });
+        expect(detail?.remaining_ms).toBeGreaterThan(0);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  expect(requests.slice(1)).toEqual(
+    new Array(2).fill(`GET /v1.47/containers/${A}/json`)
+  );
+  expect(await commands()).toEqual([[...NATIVE_COMPOSE_API_VERSION_QUERY]]);
+}, 15_000);
 
 test("a Docker context selection reads directly only after its engine ID matched the CLI's", async () => {
   await selectByContext();

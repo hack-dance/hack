@@ -126,9 +126,14 @@ generation's readiness.
 Each readiness scan uses the remaining start-phase budget in whole milliseconds,
 capped at 60 seconds per scan. Until a timeout has been retried, each Docker
 read gets at most half the time left in its scan, up to 15 seconds. This
-leaves time for one fresh scan if a read stalls. A timeout discards the partial
-scan and retries the complete read-only proof once within the same start deadline. Only an owned,
-ready observation made before that deadline can advance startup. The existing
+leaves time to discard a partial scan and check ownership again if a read
+stalls. If `container inspect` times out, the next scan reserves up to two
+seconds (at most a third of the time left) on container inspections for one
+final scan. An inspection that would finish inside that reserve times out
+early. Hack then requires a fresh, complete proof, even if the previous
+inspection would have finished by the original deadline. All scans share
+that deadline. Hack starts Compose only once. Only an
+owned, ready observation before the deadline can advance startup. The existing
 post-deadline check for a transient restart endpoint can diagnose a topology
 refusal and cannot report readiness.
 
@@ -414,6 +419,20 @@ and named declared routes select only origins present in the saved routing repor
 pending effects, arbitrary URL targets and logs targets refuse. A stopped instance
 may still return its saved origin; this does not assert application reachability.
 
+An `open` preference without a `routes` section does not create a route.
+The Compose backend can start this file without the global proxy. If the
+instance previously owned a route, the usual retirement checks still apply.
+For a start with no HTTP route, `open --json` returns
+`E_NATIVE_PROJECT_UNSUPPORTED` with `error.detail.reason` set to
+`no_http_route`. Add a route under `routes.http` and start the instance
+again to save an address.
+
+If this checkout or branch has no Compose store or has a settled store
+without a saved start, `open --json` returns `E_CONFIG_INVALID` with `error.detail.reason` set to `not_started`.
+The command suggests a start on the same backend. It does not run the
+compiler or start services. A damaged store or an operation still in
+progress needs its own recovery and never gets this reason.
+
 `ps`, `logs`, `exec`, and `down` use the retained generation. They do not reparse
 authored contents or decrypt the current environment. Profile and overlay changes
 require `up` or `restart`; an existing `run` also refuses inputs that differ from
@@ -559,10 +578,11 @@ A readiness read timeout that leaves engine intent pending reports
 `error.detail.native_compose_effect_refusal` in JSON. When a Docker read stalls,
 `read` names the command (for example, `container inspect`), `duration_ms` measures
 the read through its timeout, and `remaining_ms` is the time left in the start
-budget at that instant. `attempt` is 0 before the retry and 1 after it. Inspect
-reads include `target_count` and the first eight `targets` as 12-character Docker
+budget at that instant. `attempt` starts at 0 and increases with each new scan
+after a timeout. It reaches 2 only after two consecutive `container inspect`
+timeouts. Inspect reads include `target_count` and the first eight `targets` as 12-character Docker
 IDs or SHA-256 prefixes of volume names. You can match a known volume name by
-hashing it and comparing the prefix. A retried read writes the same fields to
+hashing it and comparing the prefix. Each timeout that triggered a retry writes the same fields to
 stderr even when startup succeeds. Inspect with
 `hack ps --json` or run `hack down --recover` before trying another start.
 When Docker responds and workloads remain unready through the deadline,

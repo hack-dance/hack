@@ -660,27 +660,28 @@ pub fn subreaper() -> Result<()> {
     Ok(())
 }
 
-pub fn reap() -> Result<Vec<(i32, std::process::ExitStatus)>> {
+/// Deliver each status before the next wait. A later wait error must not
+/// discard the only record of a child we have already reaped.
+pub fn reap(mut record: impl FnMut(i32, std::process::ExitStatus)) -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
-    let mut reaped = Vec::new();
     loop {
         let mut status = 0;
         // SAFETY: waitpid writes one live integer; WNOHANG never blocks.
         let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
         if pid == 0 {
-            return Ok(reaped);
+            return Ok(());
         }
         if pid < 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(libc::ECHILD) {
-                return Ok(reaped);
+                return Ok(());
             }
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(error);
         }
-        reaped.push((pid, std::process::ExitStatus::from_raw(status)));
+        record(pid, std::process::ExitStatus::from_raw(status));
     }
 }
 

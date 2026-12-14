@@ -13,6 +13,17 @@ standalone Rust binary exercised by a fake caller; the CLI remains unchanged.
 | `ProcessExit`, `Reap` | Session census ignores zombies; reap direct/adopted children; release lock after no live members | Zombie liveness; child changes process group within session |
 | `StopUnknown` | Bounded confirmation can report uncertainty while live members remain | `unresponsive_guard_stop_remains_unknown` checks a frozen guard. `stop_confirms_kill_after_guard_is_delayed_past_old_budget` checks a resumed guard and confirmed absence. |
 
+The model abstracts the direct command and descendants into one liveness
+flag. It does not model wait statuses, internal cleanup errors or file writes.
+The `guard_records_kill_after_stop_error` real-process regression covers
+publication after an injected failure following TERM. Cleanup needs both the
+command's SIGKILL wait status and a session census with no live members.
+`guard_does_not_attribute_a_descendant_kill_to_the_command` checks that a
+TERM-terminated wrapper cannot inherit its descendant's SIGKILL result.
+On Linux, `adopted_orphan_is_reaped_while_direct_command_lives` checks the
+opposite order. The guard reaps an adopted child that exits with code zero
+before the command receives TERM. Only the latter signal belongs in the receipt.
+
 Positive TLC exploration: 426 distinct states, queue exhausted, depth 14. Negative
 control sets `SkipLiveFence = TRUE`; `Retry` then violates `NoDuplicate` with live,
 durable and duplicate all true in the same state. Both guard-loss and project-loss

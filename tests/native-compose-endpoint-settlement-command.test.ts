@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { expectExit } from "./e2e/harness.ts";
+import { profileStopArgs } from "./e2e/scenarios/native-compose-endpoint-settlement.ts";
 import { fixture, invoke, state } from "./helpers/native-compose-command.ts";
 
 /**
@@ -62,7 +63,7 @@ for (const phase of ["readiness", "prepared-guard"] as const) {
   }, 30_000);
 }
 
-for (const mode of ["once", "always"] as const) {
+for (const mode of ["once", "twice", "always"] as const) {
   test(`source CLI up handles a Docker readiness read that stalls ${mode}`, async () => {
     const root = await fixture("", false, {
       noHooks: true,
@@ -70,7 +71,8 @@ for (const mode of ["once", "always"] as const) {
         const stalls=root+"/stalled-readiness-reads";
         if (args[0]===${JSON.stringify(mode === "once" ? "network" : "container")} && args[1]===${JSON.stringify(mode === "once" ? "ls" : "inspect")} &&
             await Bun.file(engine).exists() && await Bun.file(root+"/stall-readiness").exists() &&
-            (${mode === "always"} || !await Bun.file(stalls).exists())) {
+            (${mode === "always"} || !await Bun.file(stalls).exists() ||
+              (${mode === "twice"} && await Bun.file(stalls).text()==="inspect\\n"))) {
           await appendFile(stalls,args[1]+"\\n");
           // Hold the fake read until the CLI times it out and reaps it.
           await Bun.sleep(60_000);
@@ -82,13 +84,13 @@ for (const mode of ["once", "always"] as const) {
     const args = ["up", "--detach", "--json"];
     const result = await invoke(root, args, 6000, 25_000);
     const stalls = await Bun.file(join(root, "stalled-readiness-reads")).text();
-    const retry = result.stderr
+    const prefix = "Native Compose readiness retry: ";
+    const retries = result.stderr
       .split("\n")
-      .find((line) => line.startsWith("Native Compose readiness retry: "));
-    expect(retry).toBeDefined();
-    const initial = JSON.parse(
-      retry?.slice("Native Compose readiness retry: ".length) ?? "null"
-    );
+      .filter((line) => line.startsWith(prefix))
+      .map((line) => JSON.parse(line.slice(prefix.length)));
+    expect(retries, result.stdout).toHaveLength(mode === "once" ? 1 : 2);
+    const [initial, second] = retries;
     expect(initial).toEqual({
       ...(mode === "once"
         ? { read: "network ls" }
@@ -106,13 +108,24 @@ for (const mode of ["once", "always"] as const) {
     expect(initial.duration_ms + initial.remaining_ms).toBeLessThanOrEqual(
       6000
     );
-    if (mode === "once") {
+    if (mode !== "once") {
+      expect(second).toEqual({
+        ...initial,
+        duration_ms: expect.any(Number),
+        remaining_ms: expect.any(Number),
+        attempt: 1,
+      });
+      expect(second.duration_ms).toBeGreaterThan(0);
+      expect(second.remaining_ms).toBeGreaterThan(0);
+      expect(second.remaining_ms).toBeLessThan(initial.remaining_ms);
+    }
+    if (mode !== "always") {
       expect(result.code, result.stderr + result.stdout).toBe(0);
       expect(JSON.parse(result.stdout)).toMatchObject({
         ok: true,
         data: { status: "ready" },
       });
-      expect(stalls).toBe("ls\n");
+      expect(stalls).toBe(mode === "once" ? "ls\n" : "inspect\ninspect\n");
       expect(await state(root)).toMatchObject({
         pending: false,
         stopped: false,
@@ -130,7 +143,7 @@ for (const mode of ["once", "always"] as const) {
               read: "container inspect",
               targets: ["c".repeat(12)],
               target_count: 1,
-              attempt: 1,
+              attempt: 2,
             },
           },
         },
@@ -138,9 +151,9 @@ for (const mode of ["once", "always"] as const) {
       const refusal = JSON.parse(result.stdout).error.detail
         .native_compose_effect_refusal;
       expect(refusal.duration_ms).toBeGreaterThan(0);
-      // The retry takes the rest of the 6 s startup budget.
+      // The final scan is bounded by the original 6 s startup budget.
       expect(refusal.remaining_ms).toBeGreaterThanOrEqual(0);
-      expect(refusal.remaining_ms).toBeLessThan(initial.remaining_ms);
+      expect(refusal.remaining_ms).toBeLessThan(second.remaining_ms);
       // Exercise the same formatter that reports a failed fresh profile start in CI.
       expect(() =>
         expectExit({
@@ -156,7 +169,7 @@ for (const mode of ["once", "always"] as const) {
           message: "Profile startup 1/50",
         })
       ).toThrow(result.stdout.trim());
-      expect(stalls).toBe("inspect\ninspect\n");
+      expect(stalls).toBe("inspect\ninspect\ninspect\n");
       const replay = await invoke(root, args, 6000);
       expect(replay.code, replay.stderr + replay.stdout).toBe(1);
       expect(JSON.parse(replay.stdout)).toMatchObject({
@@ -165,7 +178,13 @@ for (const mode of ["once", "always"] as const) {
       });
       await rm(fault);
       expect(await state(root)).toMatchObject({ pending: true });
-      const down = await invoke(root, ["down", "--recover", "--json"], 6000);
+      const stop = profileStopArgs({
+        exitCode: result.code,
+        timedOut: false,
+        stdout: result.stdout,
+      });
+      expect(stop).toEqual(["down", "--recover", "--json"]);
+      const down = await invoke(root, stop, 6000);
       expect(down.code, down.stderr + down.stdout).toBe(0);
       expect(await state(root)).toMatchObject({
         pending: false,
@@ -181,5 +200,70 @@ for (const mode of ["once", "always"] as const) {
         (args: string[]) => args[0] === "compose" && args.includes("up")
       )
     ).toHaveLength(1);
+    if (mode !== "once") {
+      // Every timeout invalidates the entire scan. A local retry of just
+      // the failed inspect would reuse inventory and miss a changed owner.
+      const afterUp = requests.slice(
+        1 +
+          requests.findIndex(
+            (args: string[]) => args[0] === "compose" && args.includes("up")
+          )
+      );
+      expect(
+        afterUp.slice(0, 6).map((args: string[]) => args.slice(0, 2))
+      ).toEqual(
+        Array.from({ length: 3 }, () => [
+          ["container", "ls"],
+          ["container", "inspect"],
+        ]).flat()
+      );
+    }
   }, 40_000);
 }
+
+test("the profile fixture uses ordinary cleanup for unrelated or unconfirmed failures", () => {
+  const refusal = { stage: "compose-readiness", reason: "probe-timeout" };
+  const report = (detail: typeof refusal) =>
+    JSON.stringify({
+      ok: false,
+      error: {
+        code: "E_RECOVERY_REQUIRED",
+        detail: { native_compose_effect_refusal: detail },
+      },
+    });
+  const result = { exitCode: 1, timedOut: false, stdout: report(refusal) };
+  for (const other of [
+    undefined,
+    { ...result, exitCode: 0 },
+    { ...result, timedOut: true },
+    { ...result, stdout: "{" },
+    { ...result, stdout: report({ ...refusal, stage: "compose-child" }) },
+    { ...result, stdout: report({ ...refusal, reason: "resource-ownership" }) },
+  ]) {
+    expect(profileStopArgs(other)).toEqual(["down", "--json"]);
+  }
+});
+
+test("successful slow Docker reads keep the first readiness scan", async () => {
+  const root = await fixture("", false, {
+    noHooks: true,
+    onDocker: `
+      if (args[0]==="container" && args[1]==="inspect" && await Bun.file(engine).exists()) {
+        const file = Bun.file(root+"/slow-reads");
+        if (!await file.exists() || await file.text()==="read\\n") {
+          await appendFile(root+"/slow-reads","read\\n");
+          await Bun.sleep(1000);
+        }
+      }
+    `,
+  });
+  const result = await invoke(root, ["up", "--detach", "--json"], 6000, 25_000);
+  expect(result.code, result.stderr + result.stdout).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    ok: true,
+    data: { status: "ready" },
+  });
+  expect(await Bun.file(join(root, "slow-reads")).text()).toBe("read\nread\n");
+  expect(result.stderr).not.toContain("Native Compose readiness retry: ");
+  expect(await state(root)).toMatchObject({ pending: false, stopped: false });
+}, 35_000);

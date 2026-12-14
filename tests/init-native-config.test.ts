@@ -340,8 +340,7 @@ test(
       })
     ).toBeNull();
 
-    // Why `open` is left out: with it and no route, the Compose backend
-    // plans routing, finds no origin and refuses `hack up`.
+    // Hand-written files can keep a preference after the last route is removed.
     const withOpen = await resolveNativeConfig({
       input: new TextEncoder().encode(
         JSON.stringify({ ...config, open: { prefer: "auto" } })
@@ -352,13 +351,23 @@ test(
     if (!withOpen.ok) {
       throw new Error("the compiler refused the control file");
     }
-    expect(() =>
-      planNativeComposeRouting({
-        plan: withOpen.plan,
-        resolution: withOpen.routing_resolution,
-        declared: withOpen.declared_workloads,
-      })
-    ).toThrow(NativeComposeRoutingError);
+    const preferenceOnly = {
+      plan: withOpen.plan,
+      resolution: withOpen.routing_resolution,
+      declared: withOpen.declared_workloads,
+    };
+    expect(withOpen.routing_resolution?.routes).toEqual({});
+    expect(planNativeComposeRouting(preferenceOnly)).toBeNull();
+    // Omitted or inconsistent resolution must still fail before ingress.
+    for (const resolution of [
+      undefined,
+      { ...withOpen.routing_resolution, routes: null },
+      { ...withOpen.routing_resolution, open_origin: "https://stale.test" },
+    ]) {
+      expect(() =>
+        planNativeComposeRouting({ ...preferenceOnly, resolution })
+      ).toThrow(NativeComposeRoutingError);
+    }
   },
   COMPILER_TEST_TIMEOUT_MS
 );

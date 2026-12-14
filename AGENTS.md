@@ -113,7 +113,7 @@ or unresolved concern. Do not skip a required gate or weaken an assertion to get
 - Before source CLI tests, assert fixture daemon sockets under `HACK_HOME`/`HOME` fit `sun_path` (macOS ~104 bytes, Linux ~108, including NUL; leave margin).
   Long fixture `HOME` can silently route the client away from the fake under `HACK_HOME`; keep sockets inside the fixture.
   Verify calls reach the fake; a provider label alone cannot prove a Docker fake answered if another engine returns the same label.
-- For source CLI benchmarks, use `privateCliEnv` in the test harness and set timeouts even in generated fixtures.
+- In benchmark tests that launch the source CLI, use `privateCliEnv` and set timeouts even in generated fixtures.
   Run `bun test tests/sync-spawn-bound.test.ts tests/cli-spawn-env-isolation.test.ts` with focused checks.
 
 For release-critical lifecycle or concurrency changes, use the TLA+ guide and

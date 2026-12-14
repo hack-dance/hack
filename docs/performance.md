@@ -125,12 +125,6 @@ Inspect `inconclusive.json` and the saved samples before retrying in a fresh dir
 The `hack-native-perf-matched/1` result retains raw samples, per-pair ratios
 and distribution summaries. The table divides the two arm medians.
 
-For native upgrades, use releases with distinct guest agent builds. Check the
-retained live provider, then stop the pool fully and boot it again. Also upgrade
-an already stopped pool. Verify the expected agent identity at each stage and
-the new build on fresh boots. Check SQL readback, command execution, rejection
-of tampered artifacts and teardown where applicable.
-
 CLI CPU, VM CPU and physical footprint have different scopes. The loop CPU
 window includes both arms and idle time. Short-lived helpers may escape the
 snapshots. Each window reports the largest footprint observed during that
@@ -233,6 +227,14 @@ begin while any provider VM process is running. Without the `cold` phase it need
 `--attached`, and then the `warm`, `restart` and `stop` phases stop the project that was
 already running. One run is one sample of a shared
 machine: repeat it and compare medians before drawing a conclusion.
+
+### Native upgrade qualification
+
+Test upgrades separately from timing runs. Use releases with distinct guest
+agent builds. Check the retained live provider, then stop the pool fully and
+boot it again. Also upgrade an already stopped pool. Verify the expected agent
+identity at each stage and the new build on fresh boots. Check SQL readback,
+command execution, rejection of tampered artifacts and teardown where applicable.
 
 ## Project listing
 

@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -15,7 +17,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   buildVmmProviderArchive,
+  checkoutLibkrun,
   loadVmmRecipe,
+  normalizeLibkrunRepository,
+  type VmmProviderRecipe,
   verifyVmmProviderArchive,
 } from "../scripts/build-vmm-provider-archive.ts";
 import {
@@ -25,8 +30,16 @@ import {
   type TarEntry,
   writeTar,
 } from "../scripts/lib/deterministic-tar.ts";
+import {
+  downloadVerifiedSourceArchive,
+  PINNED_VMM_PROVIDER_SOURCE,
+  type PinnedVmmProviderSource,
+  parsePrepareArgs,
+  prepareVmmProviderArchive,
+} from "../scripts/prepare-vmm-provider-archive.ts";
 import { stageVmmLibraries } from "../scripts/stage-vmm-libraries.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
+import { runFixtureGitSync } from "./helpers/fixture-git.ts";
 
 const repoRoot = resolve(import.meta.dir, "..");
 const patchesDir = join(repoRoot, "packages/runtime-core/provider-patches");
@@ -34,6 +47,11 @@ const SEMVER_V_PREFIX = /^v\d/;
 const GIT_SHA_40 = /^[0-9a-f]{40}$/;
 const ROOT_OWNER = / root(?:\/| +)root /;
 const WHITESPACE_SPLIT = /\s+/;
+const SHA256_64 = /^[a-f0-9]{64}$/;
+
+function sha256Hex(data: Buffer | Uint8Array | string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
 
 function writeStagedInputs(dir: string) {
   mkdirSync(dir, { recursive: true });
@@ -111,11 +129,34 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       checksums: "checksums.txt",
     });
     expect("upstream" in raw).toBe(false);
+    expect(recipe.libkrun.commit).toBe(
+      "477593c9e2cc4aaac3effa228244aaf4ab6f6970"
+    );
     expect(recipe.libkrun.commit).toMatch(GIT_SHA_40);
-    expect(recipe.libkrun.patches.length).toBeGreaterThan(0);
+    expect(recipe.libkrun.package).toBe("libkrun");
+    expect(recipe.libkrun.cargo_features).toEqual(["blk", "net"]);
+    expect(recipe.libkrun.patches).toContain(
+      "libkrun/0001-vsock-unix-drain-queued-guest-output-before-shutdown.patch"
+    );
     for (const patch of recipe.libkrun.patches) {
       expect(existsSync(join(patchesDir, patch))).toBe(true);
     }
+    expect(recipe.libkrunfw.provenance).toBe("pinned_binary");
+    expect(recipe.libkrunfw.abi_version).toBe(5);
+    expect(recipe.libkrunfw.install_name).toBe("libkrunfw.5.dylib");
+    expect(recipe.libkrunfw.upstream_reference_repository).toBe(
+      "https://github.com/smol-machines/libkrunfw.git"
+    );
+    expect(recipe.libkrunfw.upstream_reference_commit).toBe(
+      "cb2901f882a30f923da88e8310006d3ea5a71f79"
+    );
+    expect(recipe.libkrunfw.correspondence).toBe(
+      "unverified_upstream_provenance_record"
+    );
+    expect(recipe.libkrunfw.pinned_archive.member_sha256).toBe(
+      "33f12be46065231ebaae6f03afd2926a5911b3deec17de2ec4bd9bc8618ad3f6"
+    );
+    expect(recipe.libkrunfw.remaining_gap).toContain("Not built from source");
     expect(recipe.agent).toEqual({
       manifest: "packages/hack-vm-agent/Cargo.toml",
       binary: "hack-vm-agent",
@@ -123,6 +164,55 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
     });
     expect(recipe.forbidden_entries).toContain("legacy-vm-bin");
     expect(recipe.forbidden_entries).toContain("legacy-vm-agent");
+  });
+
+  test("loadVmmRecipe refuses false libkrunfw source_build provenance or install-name drift", () => {
+    const root = mkdtempSync(join(tmpdir(), "hack-vmm-recipe-neg-"));
+    try {
+      const baseRecipe = JSON.parse(
+        readFileSync(join(patchesDir, "hack-vmm.json"), "utf8")
+      ) as Record<string, unknown>;
+      const badProvPath = join(root, "bad-prov.json");
+      writeFileSync(
+        badProvPath,
+        JSON.stringify({
+          ...baseRecipe,
+          libkrunfw: {
+            ...(baseRecipe.libkrunfw as Record<string, unknown>),
+            provenance: "source_build",
+          },
+        })
+      );
+      expect(() => loadVmmRecipe(badProvPath)).toThrow("pinned_binary");
+
+      const badNamePath = join(root, "bad-name.json");
+      writeFileSync(
+        badNamePath,
+        JSON.stringify({
+          ...baseRecipe,
+          libkrunfw: {
+            ...(baseRecipe.libkrunfw as Record<string, unknown>),
+            install_name: "libkrunfw.6.dylib",
+          },
+        })
+      );
+      expect(() => loadVmmRecipe(badNamePath)).toThrow("install_name");
+
+      const badCorrPath = join(root, "bad-corr.json");
+      writeFileSync(
+        badCorrPath,
+        JSON.stringify({
+          ...baseRecipe,
+          libkrunfw: {
+            ...(baseRecipe.libkrunfw as Record<string, unknown>),
+            correspondence: "verified_reproducible",
+          },
+        })
+      );
+      expect(() => loadVmmRecipe(badCorrPath)).toThrow("correspondence");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("buildVmmProviderArchive produces byte-identical deterministic archives across two independent runs with zero host paths", () => {
@@ -228,6 +318,18 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       expect(first.buildInfo.schema).toBe("hack.vmm-provider-build-info/v1");
       expect(first.buildInfo.mode).toBe("staged");
       expect(first.buildInfo.archive_sha256).toBe(first.archiveSha256);
+      expect(first.buildInfo.libkrun.provenance).toBe("staged_input");
+      expect(first.buildInfo.libkrun.patches_applied).toBe(false);
+      expect(first.buildInfo.libkrun.package).toBe("libkrun");
+      expect(first.buildInfo.libkrun.cargo_features).toEqual(["blk", "net"]);
+      expect(first.buildInfo.libkrunfw.provenance).toBe("staged_input");
+      expect(first.buildInfo.libkrunfw.built_from_source).toBe(false);
+      expect(first.buildInfo.libkrunfw.abi_version).toBe(5);
+      expect(first.buildInfo.libkrunfw.pinned_archive).toBeUndefined();
+      expect(first.buildInfo.libkrunfw.remaining_gap).toContain(
+        "Not built from source"
+      );
+      expect(first.buildInfo.agent.provenance).toBe("staged_input");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -369,6 +471,19 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
           agentPath: forbiddenAgent,
         })
       ).toThrow("Refusing forbidden legacy input");
+
+      // 9. Refuse pinned_binary provenance on libkrunfw digest mismatch (cross-platform fail-fast before creating outDir).
+      const badPinnedOut = join(root, "out-bad-pinned-fw");
+      expect(() =>
+        buildVmmProviderArchive({
+          outDir: badPinnedOut,
+          libkrunPath: inputs.libkrunPath,
+          libkrunfwPath: inputs.libkrunfwPath,
+          libkrunfwProvenance: "pinned_binary",
+          agentPath: inputs.agentPath,
+        })
+      ).toThrow("libkrunfw SHA-256 mismatch for pinned_binary provenance");
+      expect(existsSync(badPinnedOut)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -443,9 +558,10 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
       mkdirSync(join(agentRootfsPath, "bin"), { recursive: true });
       mkdirSync(join(agentRootfsPath, "var/empty"), { recursive: true });
       mkdirSync(join(agentRootfsPath, "lib/apk/db"), { recursive: true });
-      writeFileSync(join(agentRootfsPath, "bin/busybox"), "elf-bytes\n", {
-        mode: 0o755,
-      });
+      const busybox = join(agentRootfsPath, "bin/busybox");
+      writeFileSync(busybox, "elf-bytes\n");
+      // Match the pinned guest input even when the host creates files under 077.
+      chmodSync(busybox, 0o755);
       writeFileSync(join(agentRootfsPath, "lib/apk/db/lock"), "");
       symlinkSync("/bin/busybox", join(agentRootfsPath, "bin/sh"));
       chmodSync(join(agentRootfsPath, "var/empty"), 0o500);
@@ -579,20 +695,40 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
     }
   });
 
-  test("prepare-vmm-provider-archive pins exact source SHA-256 and refuses tampered local source archives", async () => {
-    const { PINNED_VMM_PROVIDER_SOURCE, prepareVmmProviderArchive } =
-      await import("../scripts/prepare-vmm-provider-archive.ts");
+  test("prepare-vmm-provider-archive pins libkrunfw/guest inputs without prebuilt libkrun and matches hack-vmm.json", async () => {
+    const recipe = loadVmmRecipe();
     expect(PINNED_VMM_PROVIDER_SOURCE.url).toStartWith(
       "https://github.com/hack-dance/hack/releases/download/"
     );
-    expect(PINNED_VMM_PROVIDER_SOURCE.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(PINNED_VMM_PROVIDER_SOURCE.sha256).toMatch(SHA256_64);
+    expect("libkrun" in PINNED_VMM_PROVIDER_SOURCE.members).toBe(false);
+    expect(PINNED_VMM_PROVIDER_SOURCE.releaseTag).toBe(
+      recipe.libkrunfw.pinned_archive.release_tag
+    );
+    expect(PINNED_VMM_PROVIDER_SOURCE.asset).toBe(
+      recipe.libkrunfw.pinned_archive.asset
+    );
+    expect(PINNED_VMM_PROVIDER_SOURCE.url).toBe(
+      recipe.libkrunfw.pinned_archive.url
+    );
+    expect(PINNED_VMM_PROVIDER_SOURCE.sha256).toBe(
+      recipe.libkrunfw.pinned_archive.sha256
+    );
+    expect(PINNED_VMM_PROVIDER_SOURCE.directory).toBe(
+      recipe.libkrunfw.pinned_archive.directory
+    );
+    expect(PINNED_VMM_PROVIDER_SOURCE.members.libkrunfw.path).toBe(
+      recipe.libkrunfw.pinned_archive.member_path
+    );
+    expect(PINNED_VMM_PROVIDER_SOURCE.members.libkrunfw.sha256).toBe(
+      recipe.libkrunfw.pinned_archive.member_sha256
+    );
     for (const member of [
-      PINNED_VMM_PROVIDER_SOURCE.members.libkrun,
       PINNED_VMM_PROVIDER_SOURCE.members.libkrunfw,
       PINNED_VMM_PROVIDER_SOURCE.members.storageTemplate,
       PINNED_VMM_PROVIDER_SOURCE.members.overlayTemplate,
     ]) {
-      expect(member.sha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(member.sha256).toMatch(SHA256_64);
     }
 
     const root = mkdtempSync(join(tmpdir(), "hack-vmm-prep-neg-"));
@@ -611,5 +747,481 @@ describe("standalone hack-vmm provider recipe and deterministic archive builder"
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test("prepareVmmProviderArchive never forwards prebuilt libkrun from base archive and passes pinned libkrunfw + source build options", async () => {
+    const root = mkdtempSync(join(tmpdir(), "hack-vmm-prep-prov-"));
+    try {
+      const fwBytes = Buffer.from("fixture-pinned-libkrunfw-bytes\n");
+      const storageBytes = Buffer.from("fixture-storage-template\n");
+      const overlayBytes = Buffer.from("fixture-overlay-template\n");
+      const decoyLibkrunBytes = Buffer.from("DO-NOT-COPY-PREBUILT-LIBKRUN\n");
+      const dir = "fixture-base-1.0.0-darwin-arm64";
+      const archiveBytes = deterministicGzip(
+        writeTar(
+          [
+            {
+              path: dir,
+              type: "directory",
+              mode: 0o755,
+              mtime: 1_700_000_000,
+              linkname: "",
+              data: new Uint8Array(),
+            },
+            {
+              path: `${dir}/lib`,
+              type: "directory",
+              mode: 0o755,
+              mtime: 1_700_000_000,
+              linkname: "",
+              data: new Uint8Array(),
+            },
+            {
+              path: `${dir}/lib/libkrun.dylib`,
+              type: "file",
+              mode: 0o755,
+              mtime: 1_700_000_000,
+              linkname: "",
+              data: new Uint8Array(decoyLibkrunBytes),
+            },
+            {
+              path: `${dir}/lib/libkrunfw.5.dylib`,
+              type: "file",
+              mode: 0o755,
+              mtime: 1_700_000_000,
+              linkname: "",
+              data: new Uint8Array(fwBytes),
+            },
+            {
+              path: `${dir}/storage-template.ext4.zst`,
+              type: "file",
+              mode: 0o644,
+              mtime: 1_700_000_000,
+              linkname: "",
+              data: new Uint8Array(storageBytes),
+            },
+            {
+              path: `${dir}/overlay-template.ext4.zst`,
+              type: "file",
+              mode: 0o644,
+              mtime: 1_700_000_000,
+              linkname: "",
+              data: new Uint8Array(overlayBytes),
+            },
+            {
+              path: `${dir}/agent-rootfs`,
+              type: "directory",
+              mode: 0o755,
+              mtime: 1_700_000_000,
+              linkname: "",
+              data: new Uint8Array(),
+            },
+            {
+              path: `${dir}/agent-rootfs/bin`,
+              type: "directory",
+              mode: 0o755,
+              mtime: 1_700_000_000,
+              linkname: "",
+              data: new Uint8Array(),
+            },
+            {
+              path: `${dir}/agent-rootfs/bin/busybox`,
+              type: "file",
+              mode: 0o755,
+              mtime: 1_700_000_000,
+              linkname: "",
+              data: new Uint8Array(Buffer.from("busybox\n")),
+            },
+          ],
+          1_700_000_000
+        )
+      );
+      const sourceArchivePath = join(root, "base.tar.gz");
+      writeFileSync(sourceArchivePath, archiveBytes);
+      const agentPath = join(root, "hack-vm-agent");
+      writeFileSync(agentPath, "fresh-agent-bytes\n");
+
+      const sourceSpec: PinnedVmmProviderSource = {
+        releaseTag: "provider-fixture-1.0.0",
+        asset: "base.tar.gz",
+        url: "https://example.invalid/base.tar.gz",
+        sha256: sha256Hex(archiveBytes),
+        directory: dir,
+        members: {
+          libkrunfw: {
+            path: "lib/libkrunfw.5.dylib",
+            sha256: sha256Hex(fwBytes),
+          },
+          storageTemplate: {
+            path: "storage-template.ext4.zst",
+            sha256: sha256Hex(storageBytes),
+          },
+          overlayTemplate: {
+            path: "overlay-template.ext4.zst",
+            sha256: sha256Hex(overlayBytes),
+          },
+          agentRootfs: "agent-rootfs",
+        },
+      };
+
+      let capturedBuildOptions:
+        | Parameters<typeof buildVmmProviderArchive>[0]
+        | undefined;
+      const stubLibkrunPath = join(root, "built-from-source-libkrun.dylib");
+      writeFileSync(stubLibkrunPath, "built-from-source-libkrun\n");
+
+      const result = await prepareVmmProviderArchive({
+        agentPath,
+        outDir: join(root, "out-ok"),
+        sourceArchive: sourceArchivePath,
+        libkrunRepository: "/local/mirror/libkrun.git",
+        sourceSpec,
+        buildArchive: (buildOpts) => {
+          capturedBuildOptions = buildOpts;
+          // Prove libkrunPath was NOT supplied from the historical base archive.
+          expect(buildOpts.libkrunPath).toBeUndefined();
+          expect(buildOpts.libkrunfwProvenance).toBe("pinned_binary");
+          expect(buildOpts.libkrunRepository).toBe("/local/mirror/libkrun.git");
+          expect(readFileSync(buildOpts.libkrunfwPath)).toEqual(fwBytes);
+          return buildVmmProviderArchive({
+            ...buildOpts,
+            libkrunPath: stubLibkrunPath,
+            libkrunfwProvenance: "staged_input",
+          });
+        },
+      });
+      expect(capturedBuildOptions).toBeDefined();
+      expect(result.checksums["lib/libkrun.dylib"]).toBe(
+        sha256Hex("built-from-source-libkrun\n")
+      );
+      expect(result.checksums["lib/libkrun.dylib"]).not.toBe(
+        sha256Hex(decoyLibkrunBytes)
+      );
+      expect(result.checksums["lib/libkrunfw.5.dylib"]).toBe(
+        sha256Hex(fwBytes)
+      );
+      const extractedBusybox = readTar(
+        gunzip(new Uint8Array(readFileSync(result.archivePath)))
+      ).find((entry) => entry.path.endsWith("/agent-rootfs/bin/busybox"));
+      expect(extractedBusybox?.type).toBe("file");
+      expect(extractedBusybox?.mode).toBe(0o755);
+
+      // Tampered member SHA-256 inside the archive must be refused.
+      await expect(
+        prepareVmmProviderArchive({
+          agentPath,
+          outDir: join(root, "out-bad-member"),
+          sourceArchive: sourceArchivePath,
+          sourceSpec: {
+            ...sourceSpec,
+            members: {
+              ...sourceSpec.members,
+              libkrunfw: {
+                path: "lib/libkrunfw.5.dylib",
+                sha256: "0".repeat(64),
+              },
+            },
+          },
+        })
+      ).rejects.toThrow("Pinned member lib/libkrunfw.5.dylib SHA-256 mismatch");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("checkoutLibkrun checks out immutable commit, applies committed patch, and refuses commit/patch/symlink errors", () => {
+    const root = mkdtempSync(join(tmpdir(), "hack-vmm-checkout-"));
+    try {
+      const originRepo = join(root, "origin-libkrun");
+      mkdirSync(join(originRepo, "src"), { recursive: true });
+      const gitOrigin = (args: string[]) => {
+        const res = runFixtureGitSync({ cwd: originRepo, args });
+        expect(res.exitCode, res.stderr).toBe(0);
+        return res.stdout.trim();
+      };
+      gitOrigin(["init", "-q"]);
+      writeFileSync(
+        join(originRepo, "src/proxy.rs"),
+        "fn shutdown() {\n    close_now();\n}\n"
+      );
+      gitOrigin(["add", "src/proxy.rs"]);
+      gitOrigin(["commit", "-q", "-m", "initial"]);
+      const commitSha = gitOrigin(["rev-parse", "HEAD"]);
+
+      const fixturePatchesDir = join(root, "patches");
+      mkdirSync(join(fixturePatchesDir, "libkrun"), { recursive: true });
+      const patchFile = "libkrun/0001-drain.patch";
+      writeFileSync(
+        join(fixturePatchesDir, patchFile),
+        [
+          "diff --git a/src/proxy.rs b/src/proxy.rs",
+          "--- a/src/proxy.rs",
+          "+++ b/src/proxy.rs",
+          "@@ -1,3 +1,3 @@",
+          " fn shutdown() {",
+          "-    close_now();",
+          "+    drain_then_close();",
+          " }",
+          "",
+        ].join("\n")
+      );
+
+      const baseRecipe = loadVmmRecipe();
+      const fixtureRecipe: VmmProviderRecipe = {
+        ...baseRecipe,
+        libkrun: {
+          ...baseRecipe.libkrun,
+          repository: originRepo,
+          commit: commitSha,
+          patches: [patchFile],
+        },
+      };
+
+      const checkoutDir = join(root, "checked-out");
+      checkoutLibkrun({
+        recipe: fixtureRecipe,
+        source: originRepo,
+        directory: checkoutDir,
+        patchesDir: fixturePatchesDir,
+      });
+      expect(readFileSync(join(checkoutDir, "src/proxy.rs"), "utf8")).toContain(
+        "drain_then_close();"
+      );
+
+      // Symlinked patch must be refused before any git fetch.
+      const symlinkPatch = "libkrun/symlink.patch";
+      symlinkSync(
+        join(fixturePatchesDir, patchFile),
+        join(fixturePatchesDir, symlinkPatch)
+      );
+      expect(() =>
+        checkoutLibkrun({
+          recipe: {
+            ...fixtureRecipe,
+            libkrun: { ...fixtureRecipe.libkrun, patches: [symlinkPatch] },
+          },
+          source: originRepo,
+          directory: join(root, "checked-out-symlink"),
+          patchesDir: fixturePatchesDir,
+        })
+      ).toThrow("regular non-symlink file");
+
+      // Patch that fails to apply must fail closed.
+      const badPatch = "libkrun/0002-bad.patch";
+      writeFileSync(
+        join(fixturePatchesDir, badPatch),
+        [
+          "diff --git a/src/proxy.rs b/src/proxy.rs",
+          "--- a/src/proxy.rs",
+          "+++ b/src/proxy.rs",
+          "@@ -1,3 +1,3 @@",
+          " fn shutdown() {",
+          "-    nonexistent_line();",
+          "+    drain_then_close();",
+          " }",
+          "",
+        ].join("\n")
+      );
+      expect(() =>
+        checkoutLibkrun({
+          recipe: {
+            ...fixtureRecipe,
+            libkrun: { ...fixtureRecipe.libkrun, patches: [badPatch] },
+          },
+          source: originRepo,
+          directory: join(root, "checked-out-bad-patch"),
+          patchesDir: fixturePatchesDir,
+        })
+      ).toThrow("git -C");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("downloadVerifiedSourceArchive keeps abort timeout armed across response.arrayBuffer() after 200 headers (negative stall + positive success + retry)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "hack-vmm-dl-timeout-"));
+    const payload = Buffer.from("verified-provider-archive-payload-bytes\n");
+    const expectedSha = sha256Hex(payload);
+    let stallAfter200Attempts = 0;
+    let flakeyAttempts = 0;
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const { pathname } = new URL(req.url);
+        if (pathname === "/stall-after-200") {
+          stallAfter200Attempts += 1;
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("partial-"));
+              // Intentionally never close the stream to simulate post-200 body stall.
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          });
+        }
+        if (pathname === "/stall-before-headers") {
+          return new Promise<Response>(() => {
+            // Intentionally never resolve headers.
+          });
+        }
+        if (pathname === "/ok-streamed") {
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              const midpoint = Math.floor(payload.length / 2);
+              controller.enqueue(new Uint8Array(payload.subarray(0, midpoint)));
+              await Bun.sleep(25);
+              controller.enqueue(new Uint8Array(payload.subarray(midpoint)));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          });
+        }
+        if (pathname === "/flaky-then-ok") {
+          flakeyAttempts += 1;
+          if (flakeyAttempts === 1) {
+            const stream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("stalled-first"));
+              },
+            });
+            return new Response(stream, { status: 200 });
+          }
+          return new Response(payload, { status: 200 });
+        }
+        if (pathname === "/bad-sha") {
+          return new Response("wrong-archive-bytes\n", { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    try {
+      const baseUrl = `http://127.0.0.1:${server.port}`;
+
+      // 1. Negative control: exhaustion after two post-200 body stalls must abort during
+      //    arrayBuffer() with bounded elapsed time and leave the temp directory empty.
+      const stalledDest = join(root, "stalled.tar.gz");
+      const startedAt = Date.now();
+      let stallError: unknown = null;
+      try {
+        await downloadVerifiedSourceArchive({
+          destination: stalledDest,
+          url: `${baseUrl}/stall-after-200`,
+          expectedSha256: expectedSha,
+          timeoutMs: 150,
+          maxAttempts: 2,
+          retryDelayMs: () => 10,
+        });
+      } catch (error) {
+        stallError = error;
+      }
+      expect(stallError).toBeInstanceOf(Error);
+      const stallMessage =
+        stallError instanceof Error ? stallError.message : String(stallError);
+      expect(stallMessage).toContain("after 2 attempts");
+      expect(stallMessage).toContain("Download timed out after 150ms");
+      expect(stallAfter200Attempts).toBe(2);
+      expect(Date.now() - startedAt).toBeLessThan(3000);
+      expect(existsSync(stalledDest)).toBe(false);
+      expect(readdirSync(root)).toEqual([]);
+
+      // 2. Negative control: stall BEFORE headers must abort within timeout.
+      const headerStallDest = join(root, "header-stall.tar.gz");
+      await expect(
+        downloadVerifiedSourceArchive({
+          destination: headerStallDest,
+          url: `${baseUrl}/stall-before-headers`,
+          expectedSha256: expectedSha,
+          timeoutMs: 120,
+          maxAttempts: 1,
+        })
+      ).rejects.toThrow("Download timed out after 120ms");
+      expect(existsSync(headerStallDest)).toBe(false);
+
+      // 3. Positive control: streamed 200 response completes within timeout and verifies SHA-256.
+      const okDest = join(root, "ok.tar.gz");
+      const saved = await downloadVerifiedSourceArchive({
+        destination: okDest,
+        url: `${baseUrl}/ok-streamed`,
+        expectedSha256: expectedSha,
+        timeoutMs: 2000,
+        maxAttempts: 1,
+      });
+      expect(saved).toBe(okDest);
+      expect(readFileSync(okDest)).toEqual(payload);
+      expect(lstatSync(okDest).mode & 0o777).toBe(0o600);
+      expect(
+        readdirSync(root).filter((name) => name.includes(".part-"))
+      ).toEqual([]);
+
+      // 4. Retry recovery: first attempt stalls after 200 headers, second succeeds.
+      const retryDest = join(root, "retry.tar.gz");
+      const recovered = await downloadVerifiedSourceArchive({
+        destination: retryDest,
+        url: `${baseUrl}/flaky-then-ok`,
+        expectedSha256: expectedSha,
+        timeoutMs: 150,
+        maxAttempts: 2,
+        retryDelayMs: () => 0,
+      });
+      expect(recovered).toBe(retryDest);
+      expect(flakeyAttempts).toBe(2);
+      expect(readFileSync(retryDest)).toEqual(payload);
+
+      // 5. Negative control: completed 200 body with wrong SHA-256 fails closed without leaving temp files.
+      const badShaDest = join(root, "bad-sha.tar.gz");
+      await expect(
+        downloadVerifiedSourceArchive({
+          destination: badShaDest,
+          url: `${baseUrl}/bad-sha`,
+          expectedSha256: expectedSha,
+          timeoutMs: 2000,
+          maxAttempts: 1,
+        })
+      ).rejects.toThrow("SHA-256 mismatch");
+      expect(existsSync(badShaDest)).toBe(false);
+      expect(
+        readdirSync(root).filter((name) => name.includes(".part-"))
+      ).toEqual([]);
+    } finally {
+      server.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("parsePrepareArgs and normalizeLibkrunRepository resolve relative local mirrors and preserve remote URLs", () => {
+    const parsed = parsePrepareArgs([
+      "--agent",
+      "/tmp/hack-vm-agent",
+      "--out-dir",
+      "/tmp/out",
+      "--libkrun-repository",
+      "./local/libkrun-mirror",
+    ]);
+    expect(parsed.agentPath).toBe("/tmp/hack-vm-agent");
+    expect(parsed.outDir).toBe("/tmp/out");
+    expect(parsed.libkrunRepository).toBe(resolve("./local/libkrun-mirror"));
+    expect(
+      normalizeLibkrunRepository("https://github.com/smol-machines/libkrun.git")
+    ).toBe("https://github.com/smol-machines/libkrun.git");
+    expect(
+      normalizeLibkrunRepository("git@github.com:smol-machines/libkrun.git")
+    ).toBe("git@github.com:smol-machines/libkrun.git");
+    expect(() =>
+      parsePrepareArgs([
+        "--agent",
+        "/tmp/a",
+        "--out-dir",
+        "/tmp/o",
+        "--libkrun-repository",
+      ])
+    ).toThrow("requires a value");
   });
 });

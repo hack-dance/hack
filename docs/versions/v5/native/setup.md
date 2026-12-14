@@ -10,18 +10,25 @@ includes the native executor and VM provider. Run `hack native setup` to
 prepare your native runtime home.
 
 Apple Silicon release and candidate builds automatically assemble and verify the
-standalone `hack-vmm` provider archive (`scripts/prepare-vmm-provider-archive.ts`)
-from the pinned `provider-smolvm-1.35.4-hack.1` base archive and the freshly built
-`hack-vm-agent`, then stage `libkrun.dylib`, `libkrunfw.5.dylib`,
-`storage-template.ext4.zst`, `overlay-template.ext4.zst`, and `agent-rootfs.tar.gz`
-as flat regular files beside `hack-vmm` (`assets/native/` in stable bundles and
-the top-level bundle directory in `hack-next` prereleases). Release workflows sign
-and notarize the `libkrun`/`libkrunfw` dylibs alongside `hack-vmm` and
-`hack-image-store`; `hack native setup` and `hack native up` unpack
-`agent-rootfs.tar.gz` atomically into `.hack-local/providers/hack-vmm/agent-rootfs`.
-Local builds can still override the staged archive explicitly with
-`HACK_VMM_PROVIDER_ARCHIVE` and `HACK_VMM_PROVIDER_SHA256`, or pass a pre-verified
-local base archive via `HACK_VMM_PROVIDER_SOURCE_ARCHIVE`.
+standalone `hack-vmm` provider archive (`scripts/prepare-vmm-provider-archive.ts`),
+building `libkrun.dylib` from the immutable pinned `libkrun` commit and committed
+vsock drain patch in `packages/runtime-core/provider-patches/hack-vmm.json`
+(`--package libkrun --features blk --features net`) and combining it with the
+freshly built `hack-vm-agent` plus the SHA-256-pinned `libkrunfw.5.dylib`
+(ABI 5; retained as a pinned binary until a reproducible `libkrunfw` source
+pipeline exists) and pinned guest inputs (`agent-rootfs/`,
+`storage-template.ext4.zst`, `overlay-template.ext4.zst`). The build then
+stages `libkrun.dylib`, `libkrunfw.5.dylib`, `storage-template.ext4.zst`,
+`overlay-template.ext4.zst`, and `agent-rootfs.tar.gz` as flat regular files
+beside `hack-vmm` (`assets/native/` in stable bundles and the top-level bundle
+directory in `hack-next` prereleases). Release workflows sign and notarize the
+`libkrun`/`libkrunfw` dylibs alongside `hack-vmm` and `hack-image-store`;
+`hack native setup` and `hack native up` unpack `agent-rootfs.tar.gz` atomically
+into `.hack-local/providers/hack-vmm/agent-rootfs`. Local builds can still
+override the staged archive explicitly with `HACK_VMM_PROVIDER_ARCHIVE` and
+`HACK_VMM_PROVIDER_SHA256`, pass a local git mirror via
+`HACK_VMM_LIBKRUN_REPOSITORY`, or pass a pre-verified local base archive via
+`HACK_VMM_PROVIDER_SOURCE_ARCHIVE`.
 
 Setup lists the pinned files, exact compressed sizes, source hosts, hashes and
 destinations before asking once for consent. It verifies the bundled VM provider and downloads and verifies the engine,

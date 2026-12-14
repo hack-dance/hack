@@ -69,6 +69,7 @@
     "tests/native-interactive-launcher.test.ts",
     "tests/native-runtime-client.test.ts",
     "tests/native-vm-file-acceptance.test.ts",
+    "tests/native-vmm-provider-source.test.ts",
     "tests/nodes-registry.test.ts",
     "tests/nss-read-safety.test.ts",
     "tests/pattern-examples.test.ts",

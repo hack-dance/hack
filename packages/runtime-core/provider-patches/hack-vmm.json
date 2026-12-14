@@ -29,12 +29,31 @@
   "libkrun": {
     "repository": "https://github.com/smol-machines/libkrun.git",
     "commit": "477593c9e2cc4aaac3effa228244aaf4ab6f6970",
+    "package": "libkrun",
     "patches": [
       "libkrun/0001-vsock-unix-drain-queued-guest-output-before-shutdown.patch"
     ],
-    "cargo_features": ["blk", "net", "input"],
+    "cargo_features": ["blk", "net"],
     "install_name": "@rpath/libkrun.dylib",
     "macos_deployment_target": "11.0"
+  },
+  "libkrunfw": {
+    "provenance": "pinned_binary",
+    "abi_version": 5,
+    "install_name": "libkrunfw.5.dylib",
+    "upstream_reference_repository": "https://github.com/smol-machines/libkrunfw.git",
+    "upstream_reference_commit": "cb2901f882a30f923da88e8310006d3ea5a71f79",
+    "correspondence": "unverified_upstream_provenance_record",
+    "pinned_archive": {
+      "release_tag": "provider-smolvm-1.35.4-hack.1",
+      "asset": "smolvm-1.35.4-hack.1-darwin-arm64.tar.gz",
+      "url": "https://github.com/hack-dance/hack/releases/download/provider-smolvm-1.35.4-hack.1/smolvm-1.35.4-hack.1-darwin-arm64.tar.gz",
+      "sha256": "c1059a1c82c4313d831c129efe4f97f244b73f65e9297a3964e05d3f85ed7542",
+      "directory": "smolvm-1.35.4-darwin-arm64",
+      "member_path": "lib/libkrunfw.5.dylib",
+      "member_sha256": "33f12be46065231ebaae6f03afd2926a5911b3deec17de2ec4bd9bc8618ad3f6"
+    },
+    "remaining_gap": "Not built from source on macOS release runners: smol-machines/smolvm@v1.35.4 lib/libkrun.provenance cites smol-machines/libkrunfw@cb2901f882a30f923da88e8310006d3ea5a71f79 (Linux 6.18.60 via build_on_krunvm.sh), which Hack has not independently reproduced from source. Release builds retain this SHA-256-pinned ABI-5 binary until a reproducible libkrunfw source build pipeline is established."
   },
   "agent": {
     "manifest": "packages/hack-vm-agent/Cargo.toml",

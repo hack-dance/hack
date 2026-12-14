@@ -278,6 +278,7 @@ export type NativeComposeCommandFiles = Awaited<
 
 /** Stage after known before hooks, using the actual mutation and the same selected managed owner. */
 export async function prepareNativeComposeCommandFiles(opts: {
+  readonly assertEngineId?: (id: string) => void;
   readonly mutation: NativeComposeMutation;
   readonly store: NativeComposeGenerationStore;
   readonly reservation: NativeComposeReservation;
@@ -329,6 +330,7 @@ export async function prepareNativeComposeCommandFiles(opts: {
       refuseNativeComposeFile();
     }
     const engineId = await observeNativeComposeFileEngine({ signal });
+    opts.assertEngineId?.(engineId);
     await assertNativeComposeFileRootUnbound({ root, engineId, signal });
     const attempt = await owner.prepare({ reservation, sources });
     let projection = await owner.projection(attempt);

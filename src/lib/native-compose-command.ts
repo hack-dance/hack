@@ -88,6 +88,11 @@ import {
   retainNativeComposeEffectRefusal,
 } from "./native-compose-effect-diagnostics.ts";
 import {
+  type NativeComposeEngine,
+  selectNativeComposeEngine,
+} from "./native-compose-engine-binding.ts";
+import { nativeComposeDockerDirectory } from "./native-compose-engine-identity.ts";
+import {
   assertNativeComposeFileRunSupported,
   assertNativeComposeSavedFileEngines,
   type NativeComposeCommandFiles,
@@ -97,6 +102,10 @@ import {
   retireNativeComposeSavedFiles,
   runNativeComposeOwnedFileChild,
 } from "./native-compose-file-command.ts";
+import {
+  NATIVE_COMPOSE_FILE_ENGINE_EXTENSION,
+  readNativeComposeFileEngine,
+} from "./native-compose-file-inventory.ts";
 import {
   type ForegroundSignalExit,
   type NativeComposeForegroundUpSteps,
@@ -591,6 +600,141 @@ async function ownershipSelection(opts: {
       : {}),
     signal: opts.signal,
   };
+}
+
+type Current = Awaited<ReturnType<NativeComposeGenerationStore["loadCurrent"]>>;
+
+/** Only a confirmed stop can release a binding. A project that declared a
+ * volume, file material or ingress may still depend on the original daemon. */
+async function stoppedWithoutEngineResources(
+  store: NativeComposeGenerationStore,
+  state: Current
+) {
+  if (
+    !(state.stopped && state.generation) ||
+    state.pending ||
+    state.beforeHooksPending ||
+    state.storageWitnessesPending ||
+    state.storageWitnesses?.length ||
+    state.retainedStorage?.length
+  ) {
+    return false;
+  }
+  const document = await store.readGenerationDocument(state.generation);
+  return (
+    !(
+      volumeSelections(document).length ||
+      nativeComposeSavedFilesPresent([
+        { generation: state.generation, document },
+      ]) ||
+      Object.hasOwn(document, NATIVE_COMPOSE_FILE_ENGINE_EXTENSION)
+    ) &&
+    readNativeComposeRouteMetadata({
+      document,
+      generationId: state.generation.generationId,
+    }) === null
+  );
+}
+
+function legacyEngineIds(
+  state: Current,
+  saved: Awaited<ReturnType<typeof savedRouteDocuments>>
+) {
+  const ids = (state.storageWitnesses ?? []).map((entry) => entry.engineId);
+  for (const entry of saved) {
+    const routing = readNativeComposeRouteMetadata(entry);
+    if (routing) {
+      ids.push(routing.binding.engineId);
+    }
+    if (Object.hasOwn(entry.document, NATIVE_COMPOSE_FILE_ENGINE_EXTENSION)) {
+      ids.push(readNativeComposeFileEngine(entry.document));
+    }
+  }
+  return ids;
+}
+
+/** Older receipts have no daemon fingerprint. A saved engine ID or a live
+ * resource belonging to this generation can identify it. Absence cannot.
+ * A completed stop with no retained material has nothing left to identify. */
+async function commandEngine(opts: {
+  readonly store: NativeComposeGenerationStore;
+  readonly state: Current;
+  readonly signal: AbortSignal;
+  readonly operation: Operation;
+  readonly recover?: boolean;
+}): Promise<NativeComposeEngine> {
+  const { store, state, signal } = opts;
+  const released = await stoppedWithoutEngineResources(store, state);
+  const engine = await selectNativeComposeEngine({
+    identity: store.identity,
+    expected: released ? null : state.engine,
+    signal,
+  });
+  if (released && state.engine && state.generation) {
+    return Object.freeze({
+      ...engine,
+      replaces: Object.freeze({
+        generationId: state.generation.generationId,
+        binding: state.engine,
+      }),
+    });
+  }
+  if (released || state.engine || !(state.generation || state.pending)) {
+    return engine;
+  }
+  const saved = await savedRouteDocuments(store);
+  const generationId =
+    state.pending?.generationId ?? state.generation?.generationId;
+  const selected = saved.find((entry) => entry.generationId === generationId);
+  if (!selected) {
+    return invalid();
+  }
+  const ids = legacyEngineIds(state, saved);
+  for (const id of ids) {
+    engine.assertId(id);
+  }
+  if (ids.length) {
+    return engine;
+  }
+  const selection = await ownershipSelection({
+    store,
+    signal,
+    operation: opts.operation,
+    recover: opts.recover,
+    generation: selected.generation,
+    document: selected.document,
+  });
+  // A legacy status or log read can still show an owned container in
+  // "created" state. That evidence must never authorize a mutation.
+  const observed =
+    opts.operation === "ps" || opts.operation === "logs"
+      ? await observeSavedNativeComposeOwned(selection)
+      : await assertNativeComposeOwned(selection);
+  if (
+    !(
+      observed.containers.some((item) => item.generationId === generationId) ||
+      observed.volumes.some((volume) =>
+        state.retainedStorage?.some(
+          (fact) =>
+            fact.name === volume.name && fact.createdAt === volume.createdAt
+        )
+      )
+    )
+  ) {
+    throw new HackCliError({
+      code: "E_RECOVERY_REQUIRED",
+      message:
+        "Cannot identify the Docker daemon for this older Compose project. Restore its original daemon and project resources. If none remain, verify the original daemon independently before using the previous client for recovery.",
+      detail: {
+        reason: "compose_engine_unknown",
+        pendingOperation: state.pending?.operation ?? null,
+        hasCurrentGeneration: state.generation !== null,
+        beforeHooksPending: state.beforeHooksPending,
+      },
+    });
+  }
+  await engine.assertCurrent();
+  return engine;
 }
 
 function runtimeOptions(
@@ -1115,6 +1259,15 @@ async function savedCommand(opts: {
   /** `logs` only: see `SavedLogsCancelled`. */
   readonly onLogsCancelled?: SavedLogsCancelled;
 }): Promise<number> {
+  return await nativeComposeDockerDirectory.run(
+    opts.store.identity.checkoutRoot,
+    () => runSavedCommand(opts)
+  );
+}
+
+async function runSavedCommand(
+  opts: Parameters<typeof savedCommand>[0]
+): Promise<number> {
   const { options, store, signal } = opts;
   const startedAt = performance.now();
   if (options.recover) {
@@ -1192,6 +1345,23 @@ async function savedCommand(opts: {
     ...runtimeOptions(generation),
     routeStdoutToStderr: options.json === true,
   };
+  const selectEngine = async () => {
+    const latest = await store.loadCurrent();
+    if (
+      latest.generation?.generationId !== state.generation?.generationId ||
+      latest.pending?.token !== state.pending?.token ||
+      latest.stopped !== state.stopped
+    ) {
+      return invalid();
+    }
+    return await commandEngine({
+      store,
+      state: latest,
+      signal,
+      operation: options.operation,
+      recover: options.recover,
+    });
+  };
   if (options.operation === "down") {
     if (removesData(options) && !options.yes && !(await confirmRemoveData())) {
       process.stderr.write(
@@ -1200,10 +1370,15 @@ async function savedCommand(opts: {
       return 0;
     }
     return await store.withMutation(async (mutation) => {
+      const engine = await selectEngine();
       // A retry after a removal whose outcome was lost: a volume already gone
       // would otherwise refuse the stop's ownership check.
       const absent = removesData(options)
-        ? await forgetNativeComposeAbsentData({ mutation, signal })
+        ? await forgetNativeComposeAbsentData({
+            mutation,
+            signal,
+            assertEngine: engine.assertCurrent,
+          })
         : [];
       // The selection above still requires the forgotten volumes.
       const stopSelection =
@@ -1236,6 +1411,7 @@ async function savedCommand(opts: {
       let finalizationError: HackCliError | null = null;
       const result = await mutation
         .runEffect({
+          engine,
           generation,
           operation: "down",
           recoverPending:
@@ -1297,6 +1473,7 @@ async function savedCommand(opts: {
                   });
                 },
                 assertOwned: async (admittedMs) => {
+                  const guardDeadline = Date.now() + admittedMs;
                   await prepared.assertOwned({
                     timeoutMs: nativeComposePreSpawnOwnershipTimeoutMs({
                       stopBudgetMs,
@@ -1308,6 +1485,9 @@ async function savedCommand(opts: {
                     store,
                     signal,
                   });
+                  await engine.assertCurrent({
+                    timeoutMs: guardDeadline - Date.now(),
+                  });
                 },
                 options: {
                   cwd: base.cwd,
@@ -1318,6 +1498,7 @@ async function savedCommand(opts: {
                 hooks: () => stopping.files?.hooks ?? {},
               });
               const observed = await assertNativeComposeOwned(stopSelection);
+              await engine.assertCompletion();
               prepared.setStopped(
                 code === 0 &&
                   (stopping.files === null || stopping.files.known()) &&
@@ -1368,6 +1549,7 @@ async function savedCommand(opts: {
           identity: store.identity,
           mutation,
           signal,
+          assertEngine: engine.assertCurrent,
         });
         reportNativeComposeDataRemoved({
           options,
@@ -1414,9 +1596,11 @@ async function savedCommand(opts: {
             }
           };
           await assertImageOnly();
+          const engine = await selectEngine();
           await store.readGenerationDocument(generation);
           await assertNativeComposeOwned(selection);
           await assertImageOnly();
+          await engine.assertCurrent();
           return await runSavedProcess({
             options,
             generation,
@@ -1436,12 +1620,14 @@ async function savedCommand(opts: {
       ) {
         throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_STATE");
       }
+      const engine = await selectEngine();
       const storage = await prepareNativeComposeCommandStorage({
         store,
         mutation,
         operation: "exec",
         selected,
         signal,
+        assertEngineId: engine.assertId,
       });
       const assertSaved = async (
         proof: NativeComposeCommandStorageVerifyOptions
@@ -1461,18 +1647,28 @@ async function savedCommand(opts: {
       return await runNativeComposeStorageVerifiedExec({
         signal,
         assertSaved,
-        run: () =>
-          runSavedProcess({ options, generation, document, base, signal }),
+        run: async () => {
+          await engine.assertCurrent();
+          return await runSavedProcess({
+            options,
+            generation,
+            document,
+            base,
+            signal,
+          });
+        },
       });
     });
   }
   return await store.withLease({
     generation,
     run: async () => {
+      const engine = await selectEngine();
       const observed =
         options.operation === "ps" || options.operation === "logs"
           ? await observeSavedNativeComposeOwned(selection)
           : await assertNativeComposeOwned(selection);
+      await engine.assertCurrent();
       if (options.operation === "ps") {
         const addresses =
           options.psWide === undefined
@@ -1755,6 +1951,7 @@ function startupOperation(
 }
 
 export async function runOneOff(opts: {
+  readonly engine?: NativeComposeEngine;
   readonly options: NativeComposeCommandOptions;
   readonly generation: NativeComposeGeneration;
   readonly document: PrivateDocument;
@@ -1796,6 +1993,7 @@ export async function runOneOff(opts: {
     }
   );
   const observed = await assertNativeComposeOwned(selection);
+  await opts.engine?.assertCurrent();
   opts.observeStorage(observed);
   const completed = nativeComposeCompletedOneoff({
     observed,
@@ -1815,6 +2013,7 @@ export async function runOneOff(opts: {
   }
   // Its exact stopped ID was just verified under the retained owner.
   // Never force removal, match a name alone, or infer completion from absence.
+  await opts.engine?.assertCurrent();
   const removed = await run(["docker", "container", "rm", completed.id], {
     cwd: base.cwd,
     env: base.env,
@@ -1845,6 +2044,7 @@ export async function runOneOff(opts: {
 }
 
 async function startNativeComposeWorkloads(opts: {
+  readonly engine: NativeComposeEngine;
   readonly options: NativeComposeCommandOptions;
   readonly generation: NativeComposeGeneration;
   readonly document: PrivateDocument;
@@ -1922,6 +2122,10 @@ async function startNativeComposeWorkloads(opts: {
       await files?.assertReady(selection, generation);
       stage = "compose-routing-readiness";
       await routing?.verifyTransition({ deadline: deadline() });
+      // Readiness must arrive in time. Confirm the identity of that result
+      // under the separate, bounded postcondition check, even on the last tick.
+      stage = "compose-readiness";
+      await opts.engine.assertCompletion();
       opts.routeTransitionVerified?.();
     }
     return {
@@ -1938,6 +2142,7 @@ async function startNativeComposeWorkloads(opts: {
 }
 
 async function executePreparedNativeWorkloads(opts: {
+  readonly engine: NativeComposeEngine;
   readonly options: NativeComposeCommandOptions;
   readonly generation: NativeComposeGeneration;
   readonly document: PrivateDocument;
@@ -1959,6 +2164,14 @@ async function executePreparedNativeWorkloads(opts: {
   /** Image phase, then start phase; each excludes its own guard proof time. */
   readonly phases: NativeComposeWorkloadPhases;
 }) {
+  // Read the moving deadline after storage has excluded its bounded proof.
+  // A one-off run and its builds have no separate phase deadline.
+  const guard = (deadline?: () => number) => async () => {
+    await opts.assertOwned();
+    await opts.engine.assertCurrent({
+      timeoutMs: deadline && deadline() - Date.now(),
+    });
+  };
   return await runNativeComposeWorkloadPhases({
     phases: opts.phases,
     boundedBuilds: opts.options.operation !== "run",
@@ -1966,6 +2179,7 @@ async function executePreparedNativeWorkloads(opts: {
       opts.builds.length > 0
         ? (deadline) =>
             buildNativeComposeImages({
+              assertEngineId: opts.engine.assertId,
               intents: opts.builds,
               projectRoot: opts.projectRoot,
               deadline,
@@ -1973,7 +2187,7 @@ async function executePreparedNativeWorkloads(opts: {
               env: opts.base.env,
               json: opts.options.json === true,
               assertFresh: opts.assertFresh,
-              assertOwned: opts.assertOwned,
+              assertOwned: guard(deadline),
             })
         : null,
     // No separate post-build guard: the build ends with a full guard after its
@@ -1981,8 +2195,12 @@ async function executePreparedNativeWorkloads(opts: {
     // (Compose `up` or one-off `run`) still runs its own full guard first.
     start: (deadline) =>
       opts.options.operation === "run"
-        ? runOneOff(opts)
-        : startNativeComposeWorkloads({ ...opts, deadline }),
+        ? runOneOff({ ...opts, assertOwned: guard() })
+        : startNativeComposeWorkloads({
+            ...opts,
+            deadline,
+            assertOwned: guard(deadline),
+          }),
     failed: (code) => ({ value: code, outcome: "uncertain" as const }),
   });
 }
@@ -2023,6 +2241,7 @@ async function publishPreparedGeneration(opts: {
 type SavedRouteDocuments = Awaited<ReturnType<typeof savedRouteDocuments>>;
 
 async function prepareExecutionRouting(opts: {
+  readonly engine: NativeComposeEngine;
   readonly options: NativeComposeCommandOptions;
   readonly store: NativeComposeGenerationStore;
   readonly existingRun: NativeComposeGeneration | null;
@@ -2063,6 +2282,7 @@ async function prepareExecutionRouting(opts: {
     options.operation === "run"
       ? null
       : await prepareNativeComposeRouteOwner({
+          assertEngineId: opts.engine.assertId,
           owner: store.identity,
           generationId,
           document,
@@ -2088,6 +2308,7 @@ async function prepareExecutionRouting(opts: {
 }
 
 async function executePreparedGeneration(opts: {
+  readonly engine: NativeComposeEngine;
   readonly options: NativeComposeCommandOptions;
   readonly mutation: NativeComposeMutation;
   readonly store: NativeComposeGenerationStore;
@@ -2256,6 +2477,7 @@ async function executePreparedGeneration(opts: {
     routing === null &&
     files === null;
   const result = await mutation.runEffect({
+    engine: opts.engine,
     generation,
     operation,
     ...(projection ? { projection } : {}),
@@ -2276,6 +2498,7 @@ async function executePreparedGeneration(opts: {
         // per phase by a multiple of the storage budget.
         const phases = createNativeComposeWorkloadPhases(budgets);
         return await executePreparedNativeWorkloads({
+          engine: opts.engine,
           options,
           generation,
           document,
@@ -2339,6 +2562,7 @@ async function executePreparedGeneration(opts: {
 }
 
 async function prepareNativeComposeDelivery(opts: {
+  readonly engine: NativeComposeEngine;
   readonly options: NativeComposeCommandOptions;
   readonly mutation: NativeComposeMutation;
   readonly store: NativeComposeGenerationStore;
@@ -2400,6 +2624,7 @@ async function prepareNativeComposeDelivery(opts: {
     runRouting,
     document: routedDocument,
   } = await prepareExecutionRouting({
+    engine: opts.engine,
     options,
     store,
     existingRun,
@@ -2428,6 +2653,7 @@ async function prepareNativeComposeDelivery(opts: {
       assertFresh: inputs.assertFresh,
     });
     return await executePreparedGeneration({
+      engine: opts.engine,
       options,
       mutation,
       store,
@@ -2455,6 +2681,14 @@ async function prepareCommand(opts: {
   readonly projectRoot: string;
   readonly signal: AbortSignal;
 }): Promise<number> {
+  return await nativeComposeDockerDirectory.run(opts.projectRoot, () =>
+    runPreparedCommand(opts)
+  );
+}
+
+async function runPreparedCommand(
+  opts: Parameters<typeof prepareCommand>[0]
+): Promise<number> {
   const { options, projectRoot, signal } = opts;
   // Generated runtime host metadata reports the instance's actual Compose project.
   // The opened store's identity is authoritative and is compared below.
@@ -2545,15 +2779,25 @@ async function prepareCommand(opts: {
           previous,
         });
       }
+      const selected = nativeComposePlanStorage({
+        storage: inputs.result.plan.storage,
+        runtimeIdentity: store.identity.composeProject,
+      });
+      // A fresh project with no storage has no engine effects before its
+      // before hooks. Preserve their refusal path without contacting Docker.
+      const selectEngine = () =>
+        commandEngine({ store, state: current, signal, operation });
+      const existingEngine =
+        current.engine || current.generation || selected.length
+          ? await selectEngine()
+          : null;
       const storage = await prepareNativeComposeCommandStorage({
         store,
         mutation,
         operation,
         signal,
-        selected: nativeComposePlanStorage({
-          storage: inputs.result.plan.storage,
-          runtimeIdentity: store.identity.composeProject,
-        }),
+        selected,
+        assertEngineId: existingEngine?.assertId,
         assertFresh: async () => {
           await inputs.assertFresh();
         },
@@ -2571,6 +2815,13 @@ async function prepareCommand(opts: {
         return prepared.code;
       }
       inputs = prepared.inputs;
+      const engine = existingEngine ?? (await selectEngine());
+      if (
+        existingEngine &&
+        selectNativeComposeBeforeHooks(inputs.result.plan).length
+      ) {
+        await engine.assertCurrent();
+      }
       const reusableUp = await unchangedUnroutedUp({
         options,
         current,
@@ -2588,6 +2839,7 @@ async function prepareCommand(opts: {
       }
       const files = reservation
         ? await prepareNativeComposeCommandFiles({
+            assertEngineId: engine.assertId,
             mutation,
             store,
             reservation,
@@ -2600,6 +2852,7 @@ async function prepareCommand(opts: {
         : null;
       try {
         return await prepareNativeComposeDelivery({
+          engine,
           options,
           mutation,
           store,

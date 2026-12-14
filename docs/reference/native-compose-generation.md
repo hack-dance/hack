@@ -34,8 +34,23 @@ Container resources carry the reserved workload discriminator `service` or `job`
 for the adapter's saved readiness checks. The store does not infer readiness.
 A verified private `.gitignore` excludes generated state from normal Git staging.
 
+Version `4` binds an operation to a Docker daemon and client selection. The
+private receipt stores two fingerprints keyed by the instance owner. It keeps
+the existing storage format in `stateVersion` so a missing witness cannot be
+interpreted as an earlier storage format. A command checks the binding before
+publishing intent, dispatching work and recording completion. A failed check
+after intent leaves the operation pending. Older clients refuse version `4`,
+so use a client that understands this format for shutdown and recovery.
+Do not remove or edit the receipt to make a downgrade work.
+
+A confirmed stop keeps its version `4` receipt. A new operation may change
+the binding only when there is no pending operation or hook, storage
+declaration, retained volume, storage witness, saved file material or ingress
+binding. A read alone never changes it. The mutation rechecks the stopped
+generation and both prior fingerprints before saving the next intent.
+
 The first verified persistent-volume observation upgrades the private instance
-receipt to version `2`. It records each physical name, logical storage key and
+storage format to version `2`. It records each physical name, logical storage key and
 Docker `CreatedAt` value under the existing mutation lock. These facts survive
 `down`, new generations and removed mount declarations. Later observations may
 add volumes, but cannot forget or replace recorded storage. Intent publication

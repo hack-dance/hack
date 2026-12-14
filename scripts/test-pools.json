@@ -139,6 +139,7 @@
     "tests/native-authored-start-admission.test.ts",
     "tests/native-compose-adoption-search-depth.test.ts",
     "tests/native-compose-after-command.test.ts",
+    "tests/native-compose-engine-binding.test.ts",
     "tests/native-compose-open.test.ts",
     "tests/native-config-command.test.ts",
     "tests/native-dev-host-parity.test.ts",

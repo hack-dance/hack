@@ -12,6 +12,14 @@ hack open
 hack restart web
 ```
 
+For a native-format project on Compose, keep using the same Docker context
+and daemon. If Hack reports a change, restore the original Docker settings
+and daemon, then run `hack ps --json` for the same project and branch.
+An empty list on another daemon can hide services that are still running.
+After a confirmed stop, a project without storage, private files or routes
+can start on a new daemon. If an older project reports
+`compose_engine_unknown`, follow the [saved project recovery steps](../../reference/native-compose-commands.md#saved-operations-and-recovery).
+
 Replace `web` with a declared service. Restarting one service skips the project
 lifecycle; read the [command reference](../../reference/cli.md) before relying on
 hooks or implicit dependencies. Check the app after a restart.

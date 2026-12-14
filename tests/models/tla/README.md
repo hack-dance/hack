@@ -2754,6 +2754,42 @@ takeover and a settled recovery.
 mapping, the controls, the regressions, the bounds and what is not modelled.
 Nothing here ran on a real VM.
 
+## Keeping a Compose generation on its original daemon
+
+[`ComposeEngine.tla`](native-compose-engine/ComposeEngine.tla) covers HACK-3550.
+One checkout has one generation running on daemon A, with or without a retained volume.
+The endpoint can switch between A, an empty daemon B, an unreadable ID and a
+different client selection before any transition. A failed start can lose its
+reply. A removal can finish before its result is saved.
+
+| Model step | Implementation and regression |
+| --- | --- |
+| `Arm`, `Dispatch` | `selectNativeComposeEngine` in `native-compose-engine-binding.ts` checks the selected client and daemon. `runEffect` in `native-compose-generation.ts` saves that binding with the pending operation. `native-compose-command.ts` checks again before starting a workload. |
+| `Observe`, `Commit` | `startNativeComposeWorkloads` checks the daemon after observing readiness. `finalizeEffect` checks before saving the result. The switch cases in `tests/native-compose-engine-binding.test.ts` cover both boundaries. |
+| `Stop`, `StopChild`, `Stopped` | The saved down command checks the receipt, checks before dispatch and verifies the daemon after the inventory read. The lost-reply case proves recovery can finish on A after B is refused. |
+| `Remove`, `Forget` | `native-compose-remove-data.ts` checks the daemon when confirming an old removal or saving a new one. See `tests/native-compose-down-remove-data-command.test.ts` and the separate volume ownership model below. |
+
+After a confirmed stop, `Rebind` models the first intent on B for a project
+without retained resources. In the CLI, `stoppedWithoutEngineResources`
+also checks for saved file and route bindings and pending work. `admitEngine`
+checks the predecessor under the mutation lock. The clean-stop regression
+in `tests/native-compose-engine-binding.test.ts` verifies that inspecting
+the replacement leaves the receipt untouched until a new command starts.
+
+The positive run covers 84 distinct states. `OnlyOriginal` forbids starting the
+same live generation on B. `VerifiedReady` and `ConfirmedStop` require readiness
+and stop to agree with A. `KeepFacts` retains evidence while A's volume
+exists. `Released` requires a new binding to leave no workload or retained
+volume on A. `negative`, `final`, `recovery`, `forget` and `rebind` each remove
+one check and violate the corresponding invariant. With every check enabled,
+`ready`, `reset` and `rebound` reach normal startup, complete removal and
+an intent on the replacement after a clean stop.
+
+The model assumes distinct and truthful daemon IDs and treats an effect and its
+adjacent check as one step. A switch and return entirely between observations
+can escape detection. The model omits older receipts, transport parsing, host
+hooks, per-volume ownership, real Docker and installed upgrades.
+
 ## Removing a native-format project's data on Compose
 
 `native-compose-remove-data/RemoveData.tla` checks HACK-3019: `hack down --remove-data` for a native-format project on the Compose backend. The model covers the user's answer (confirmed or declined), the owned stop (confirmed or not), each retained volume (present, removed, or replaced by another owner at the same name), a foreign volume with a similar name, the receipt's retained facts, each volume's private witness slot, an interruption between a target's two writes, and what the command reports.

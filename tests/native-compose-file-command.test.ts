@@ -201,8 +201,10 @@ test("first file up without saved file material keeps the completion step, post-
   ];
   expect(phases.slice(phases.indexOf("finalize.fresh"))).toEqual([
     ...pass,
+    "engine.identity",
     "finalize.before-complete",
     ...pass,
+    "engine.identity",
     "finalize.save",
   ]);
   // Exact file-mount observations after the engine start: workload readiness,

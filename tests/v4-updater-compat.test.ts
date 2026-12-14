@@ -145,6 +145,12 @@ async function createV5ReleaseFixture(opts: {
       `  printf '%s\\n' '${LIFECYCLE_SUPERVISOR_VERSION}'`,
       "  exit 0",
       "fi",
+      // The bundled installer asks the newly installed CLI which setup to offer.
+      'if [ "$#" = 4 ] && [ "$*" = "config get --global runtime.engine" ]; then',
+      "  echo native",
+      "  exit 0",
+      "fi",
+      'if [ "$*" = "global install" ]; then echo "unexpected proxy setup" >&2; exit 1; fi',
       `printf '%s\\n' 'hack v${opts.version}'`,
     ].join("\n"),
     { mode: 0o755 }
@@ -645,12 +651,14 @@ test("fresh v5 installation (publishRelease and bundled install.sh) yields verif
     stderr: "pipe",
     timeout: 15_000,
   });
-  const [code, , stderr] = await Promise.all([
+  const [code, stdout, stderr] = await Promise.all([
     child.exited,
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
   ]);
   expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+  expect(stdout).toContain("Next: hack native setup");
+  expect(stdout).not.toContain("Next: hack global install");
   expect(
     (await inspectInstallCompanions({ binaryPath: join(scriptBin, "hack") })).ok
   ).toBe(true);

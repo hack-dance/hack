@@ -5,8 +5,11 @@ import {
   DEFAULT_OAUTH_ALIAS_ROOT,
   DEFAULT_PROJECT_TLD,
 } from "../constants.ts";
+import { isCaddySiteLabel } from "./branch-hosts.ts";
 import { isRecord } from "./guards.ts";
 import { isLoopbackAddress } from "./proxy-loopback.ts";
+import { concreteCaddySiteUrls } from "./runtime-host-metadata.ts";
+import type { RuntimeContainer } from "./runtime-projects.ts";
 import { exec } from "./shell.ts";
 
 const WHITESPACE = /\s+/;
@@ -595,6 +598,20 @@ function parseCaddyHostTokens(raw: string): readonly string[] {
   return hosts;
 }
 
+function siteUpstream(opts: {
+  readonly labels: Readonly<Record<string, string>>;
+  readonly prefix: string;
+  readonly value: string;
+}): RouteUpstream | null {
+  const { labels, prefix, value } = opts;
+  const transportTls = Object.keys(labels).some(
+    (key) =>
+      key === `${prefix}.reverse_proxy.transport.tls` ||
+      key.startsWith(`${prefix}.reverse_proxy.transport.tls_`)
+  );
+  return parseReverseProxyUpstream({ value, transportTls });
+}
+
 function extractSingleServiceRouteUpstreams(
   labelsRaw: unknown
 ): ServiceRouteUpstreams | null {
@@ -607,12 +624,7 @@ function extractSingleServiceRouteUpstreams(
     if (!prefix) {
       continue;
     }
-    const transportTls = Object.keys(labels).some(
-      (labelKey) =>
-        labelKey === `${prefix}.reverse_proxy.transport.tls` ||
-        labelKey.startsWith(`${prefix}.reverse_proxy.transport.tls_`)
-    );
-    const upstream = parseReverseProxyUpstream({ value, transportTls });
+    const upstream = siteUpstream({ labels, prefix, value });
     if (!upstream) {
       continue;
     }
@@ -740,6 +752,55 @@ export function selectDirectLoopbackEndpoint(opts: {
   return opts.upstream?.protocol === "https"
     ? { host: preferred.host, port: preferred.port, protocol: "https" }
     : { host: preferred.host, port: preferred.port };
+}
+
+/**
+ * Branch labels can differ from the primary checkout. Keep each full site URL
+ * with the same container's state, matching reverse_proxy and published ports.
+ */
+export function observedBranchRoutes(opts: {
+  readonly containers: readonly RuntimeContainer[];
+  readonly devHost: string | null;
+  readonly serving: RouteServingState;
+}): readonly RouteCandidate[] {
+  const routes = new Map<string, RouteCandidate>();
+  for (const container of opts.containers) {
+    const labels = container.labels ?? {};
+    const serving =
+      opts.serving === true ? container.state === "running" : opts.serving;
+    const publications =
+      serving === true
+        ? extractLoopbackPublicationsFromDockerPorts(container.ports)
+        : [];
+    for (const [prefix, label] of Object.entries(labels)) {
+      if (!isCaddySiteLabel(prefix)) {
+        continue;
+      }
+      const value = labels[`${prefix}.reverse_proxy`];
+      const upstream = value ? siteUpstream({ labels, prefix, value }) : null;
+      const directLoopback =
+        value && !upstream
+          ? null
+          : selectDirectLoopbackEndpoint({ publications, upstream });
+      for (const url of concreteCaddySiteUrls({ label })) {
+        const previous = routes.get(url);
+        if (
+          previous?.serving === true &&
+          (!directLoopback || previous.directLoopback)
+        ) {
+          continue;
+        }
+        routes.set(url, {
+          url,
+          service: container.service,
+          serving,
+          directLoopback,
+          devHost: opts.devHost,
+        });
+      }
+    }
+  }
+  return [...routes.values()];
 }
 
 function isLocalHostname(hostname: string): boolean {
@@ -910,7 +971,7 @@ export function buildRouteHint(route: RouteStatus): string | null {
   const parts: string[] = [];
   if (route.serving === false) {
     parts.push(
-      `${route.url} is not serving right now (project is stopped; start it with \`hack up\`).`
+      `${route.url} is not serving right now. Check \`hack ps\` for the service state.`
     );
   }
   if (route.dns === "unconfigured") {

@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises";
-import { basename, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
 import { resolveNativeStatusHttpsPort } from "../backends/native-project-settings.ts";
@@ -101,6 +101,7 @@ import {
   formatRouteStatusLines,
   type HostAddressLookupResult,
   inspectRoutesStatus,
+  observedBranchRoutes,
   type RouteCandidate,
   type RouteServingState,
   type RouteStatus,
@@ -799,11 +800,6 @@ async function runNativeStatus(opts: {
       branch,
     },
   });
-  const routes = await inspectNativeStatusRoutes({
-    project,
-    branch,
-    result,
-  });
   const imageTags = opts.ps
     ? []
     : await nativeImageTagStatuses({
@@ -839,6 +835,11 @@ async function runNativeStatus(opts: {
       ? { env: serializePsEnvFreshness(nativeEnvFreshness) }
       : {}),
   };
+  const routes = await inspectNativeStatusRoutes({
+    project,
+    branch,
+    result,
+  });
   if (opts.json) {
     emitCliResult({
       result: okResult({
@@ -1024,7 +1025,7 @@ async function runProjects(opts: {
         .filter((projected) => scopedToProject || projected.hasBranch)
         .map((projected) => projected.view)
     : rawViews;
-  const views =
+  const observedViews =
     branch && observeNative
       ? await Promise.all(
           projectedViews.map(async (view) => {
@@ -1055,6 +1056,26 @@ async function runProjects(opts: {
           })
         )
       : projectedViews;
+  const statusCaddyIp =
+    opts.status && !opts.summary ? await resolveGlobalCaddyIp() : null;
+  const views: readonly ProjectView[] =
+    opts.status && !opts.summary
+      ? await profiler.measure("routes_ms", async () => {
+          const lookup = createRouteDnsLookupPool({ concurrency: 4 });
+          return await Promise.all(
+            observedViews.map(async (view) => ({
+              ...view,
+              routes: await inspectProjectViewRoutes({
+                view,
+                branch,
+                runtimeOk: runtime.ok,
+                caddyIp: statusCaddyIp,
+                lookup,
+              }),
+            }))
+          );
+        })
+      : observedViews;
   const envFreshnessByView =
     opts.status && !opts.summary && runtime.ok
       ? await profiler.measure("env_freshness_ms", () =>
@@ -1070,25 +1091,6 @@ async function runProjects(opts: {
         buildMetaByProjectName({ views })
       )
     : new Map<string, ProjectMeta>();
-  const statusCaddyIp =
-    opts.status && !opts.summary ? await resolveGlobalCaddyIp() : null;
-  if (opts.status && !opts.summary) {
-    await profiler.measure("routes_ms", async () => {
-      const lookup = createRouteDnsLookupPool({ concurrency: 4 });
-      await Promise.all(
-        views.map(async (view) => {
-          const routes = await inspectProjectViewRoutes({
-            view,
-            runtimeOk: runtime.ok,
-            caddyIp: statusCaddyIp,
-            lookup,
-          });
-          // Keep each result on the same project view used by the status maps.
-          Object.assign(view, { routes });
-        })
-      );
-    });
-  }
   const global = serializeAutostartGlobal(
     registry.autostartGlobal ?? getDefaultAutostartGlobal(),
     await readAutostartServiceReady()
@@ -1327,7 +1329,7 @@ async function outputDaemonProjects({
     ) {
       return false;
     }
-    const raw = overlayAutostartPolicy({
+    const payload = overlayAutostartPolicy({
       cached,
       projects: registry.projects,
       global: serializeAutostartGlobal(
@@ -1335,48 +1337,42 @@ async function outputDaemonProjects({
         await readAutostartServiceReady()
       ),
     });
-    const caddyIp = opts.status ? await resolveGlobalCaddyIp() : null;
+    const composeProvider =
+      opts.status || hasComposeRow(payload.projects) ? await provider() : null;
+    const caddyIp =
+      opts.status && !opts.summary ? await resolveGlobalCaddyIp() : null;
     const enrichRows = async () => {
-      const lookup = opts.status
-        ? createRouteDnsLookupPool({ concurrency: 4 })
-        : undefined;
-      return Array.isArray(raw.projects)
+      const lookup =
+        opts.status && !opts.summary
+          ? createRouteDnsLookupPool({ concurrency: 4 })
+          : undefined;
+      return Array.isArray(payload.projects)
         ? await Promise.all(
-            raw.projects.map(async (row: unknown) => {
+            payload.projects.map(async (row: unknown) => {
               if (!isRecord(row)) {
                 return row;
               }
-              const routes = opts.status
-                ? await inspectSerializedStatusRowRoutes({
-                    row,
-                    caddyIp,
-                    lookup,
-                  })
-                : undefined;
+              const routes =
+                opts.status && !opts.summary
+                  ? await inspectSerializedStatusRowRoutes({
+                      row,
+                      caddyIp,
+                      lookup,
+                    })
+                  : undefined;
               return {
                 ...row,
+                provider: row.engine === "compose" ? composeProvider : null,
                 ...(routes ? { routes } : {}),
               };
             })
           )
-        : raw.projects;
+        : payload.projects;
     };
-    const enrichedProjects = opts.status
-      ? await profiler.measure("routes_ms", enrichRows)
-      : await enrichRows();
-    const payload = { ...raw, projects: enrichedProjects };
-    const composeProvider =
-      opts.status || hasComposeRow(payload.projects) ? await provider() : null;
-    const rawProjects = Array.isArray(payload.projects)
-      ? payload.projects.map((row: unknown) =>
-          isRecord(row)
-            ? {
-                ...row,
-                provider: row.engine === "compose" ? composeProvider : null,
-              }
-            : row
-        )
-      : payload.projects;
+    const rawProjects =
+      opts.status && !opts.summary
+        ? await profiler.measure("routes_ms", enrichRows)
+        : await enrichRows();
     const projects =
       opts.status && !opts.summary && Array.isArray(rawProjects)
         ? await profiler.measure("env_freshness_ms", () =>
@@ -2140,6 +2136,7 @@ function resolveViewServiceServing(opts: {
 
 async function inspectProjectViewRoutes(opts: {
   readonly view: ProjectView;
+  readonly branch?: string | null;
   readonly runtimeOk: boolean;
   readonly caddyIp: string | null;
   readonly nativeHttpsPort?: number | null;
@@ -2154,17 +2151,42 @@ async function inspectProjectViewRoutes(opts: {
       : "compose";
   const projectRunning =
     view.status === "running" && (backend === "native" || opts.runtimeOk);
+  const inspect = (routes: readonly RouteCandidate[]) =>
+    inspectRoutesStatus({
+      routes,
+      backend,
+      expectedAddresses:
+        backend === "compose" && opts.caddyIp ? [opts.caddyIp] : undefined,
+      lookup: opts.lookup,
+    });
+  if (opts.branch && backend === "compose" && view.runtime) {
+    const unknown =
+      !opts.runtimeOk ||
+      view.status === "unknown" ||
+      view.runtimeStatus === "unknown";
+    const routes = observedBranchRoutes({
+      containers: [...view.runtime.services.values()].flatMap(
+        (svc) => svc.containers
+      ),
+      devHost: view.devHost,
+      serving: unknown ? "unknown" : projectRunning,
+    });
+    if (routes.length > 0) {
+      return await inspect(routes);
+    }
+  }
   const httpsPort = await resolveGlobalNativeHttpsPort({
     backend,
     projectName: view.composeProject ?? view.name,
     projectRoot:
-      view.repoRoot ??
-      (view.projectDir ? resolve(view.projectDir, "..") : null),
+      view.repoRoot ?? (view.projectDir ? dirname(view.projectDir) : null),
     nativeHttpsPort: opts.nativeHttpsPort,
   });
   const { serviceUrls: composeServiceUrls, upstreams } =
     await readComposeRouteMetadata({
-      projectDir: view.projectDir,
+      // A branch view already has the owning checkout's projected hosts.
+      // The primary Compose file can describe a different, stopped instance.
+      projectDir: opts.branch ? null : view.projectDir,
       devHost: view.devHost,
       httpsPort,
       includeUpstreams: projectRunning && backend === "compose",
@@ -2185,7 +2207,7 @@ async function inspectProjectViewRoutes(opts: {
       service,
     });
     const publications =
-      serving === true
+      serving === true && !opts.branch
         ? runningContainers.flatMap((container) =>
             extractLoopbackPublicationsFromDockerPorts(container.ports)
           )
@@ -2195,19 +2217,14 @@ async function inspectProjectViewRoutes(opts: {
         continue;
       }
       seenUrls.add(url);
-      const upstream = resolveRouteUpstream({
-        upstreams,
-        service,
-        url,
-      });
       candidates.push({
         url,
         service,
         serving,
-        directLoopback:
-          serving === true
-            ? selectDirectLoopbackEndpoint({ publications, upstream })
-            : null,
+        directLoopback: selectDirectLoopbackEndpoint({
+          publications,
+          upstream: resolveRouteUpstream({ upstreams, service, url }),
+        }),
         devHost: view.devHost,
       });
     }
@@ -2249,7 +2266,7 @@ async function inspectProjectViewRoutes(opts: {
         serving = projectRunning && runningContainers.length > 0;
       }
       const fallbackPubs =
-        serving === true
+        serving === true && !opts.branch
           ? runningContainers.flatMap((container) =>
               extractLoopbackPublicationsFromDockerPorts(container.ports)
             )
@@ -2270,16 +2287,7 @@ async function inspectProjectViewRoutes(opts: {
     }
   }
 
-  if (candidates.length === 0) {
-    return [];
-  }
-  return await inspectRoutesStatus({
-    routes: candidates,
-    backend,
-    expectedAddresses:
-      backend === "compose" && opts.caddyIp ? [opts.caddyIp] : undefined,
-    lookup: opts.lookup,
-  });
+  return await inspect(candidates);
 }
 
 function collectSerializedRunningContainers(
@@ -2367,7 +2375,7 @@ async function inspectSerializedStatusRowRoutes(opts: {
   if (typeof opts.row.repo_root === "string") {
     projectRoot = opts.row.repo_root;
   } else if (projectDir) {
-    projectRoot = resolve(projectDir, "..");
+    projectRoot = dirname(projectDir);
   }
   const httpsPort = await resolveGlobalNativeHttpsPort({
     backend,

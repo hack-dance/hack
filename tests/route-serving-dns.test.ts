@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { NativeProjectPsResult } from "../src/backends/native-project-observe.ts";
 import { __testOnlyProjectsCommand } from "../src/commands/projects.ts";
+import { DEFAULT_NEW_PROJECT_TLD } from "../src/constants.ts";
+import { daemonSocketsFitInDir } from "../src/daemon/paths.ts";
 import { inspectNativeDetachedReadyRoutes } from "../src/lib/native-detached-up.ts";
 import type { ProjectView } from "../src/lib/project-views.ts";
 import {
@@ -28,6 +30,10 @@ import {
   resolveRouteUpstream,
   selectDirectLoopbackEndpoint,
 } from "../src/lib/route-status.ts";
+import { HOST_LOOPBACK } from "../src/lib/vetted-env.ts";
+
+const PROJECT_HOST = `route-demo.${DEFAULT_NEW_PROJECT_TLD}`;
+const COPY_HOST = `feat.${PROJECT_HOST}`;
 
 const CLI = resolve(import.meta.dir, "../index.ts");
 const SHELL_MODULE = resolve(import.meta.dir, "../src/lib/shell.ts");
@@ -125,6 +131,10 @@ test("route-status classifies resolves, unconfigured, wrong_address, and unknown
   expect(unconfiguredStopped.dns).toBe("unconfigured");
   expect(unconfiguredStopped.dns_fix_command).toBe("hack global install");
   expect(unconfiguredStopped.loopback_url).toBeUndefined();
+  expect(buildRouteHint(unconfiguredStopped)).toContain("hack ps");
+  expect(buildRouteHint(unconfiguredStopped)).not.toContain(
+    "project is stopped"
+  );
 
   const unknownDns = await inspectRouteStatus({
     route: {
@@ -429,12 +439,16 @@ async function createRouteCliFixture(opts: {
   readonly composeYaml?: string;
   readonly nativePs?: NativeProjectPsResult;
   readonly webPublishedPorts?: boolean;
+  readonly branchOnly?: boolean;
 }) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "hack-route-dns-")));
+  const root = await realpath(await mkdtemp("/tmp/hack-route-dns-"));
   tempRoots.push(root);
   const home = join(root, "home");
   const hackHome = join(home, ".hack");
   const binDir = join(root, "bin");
+  expect(
+    daemonSocketsFitInDir({ dir: join(hackHome, "daemon"), platform: "darwin" })
+  ).toBe(true);
   const projectRoot = join(root, "route-demo");
   const projectDir = join(projectRoot, ".hack");
   await mkdir(hackHome, { recursive: true });
@@ -503,10 +517,13 @@ if [ "$1" = "info" ]; then
 fi
 if [ "$1" = "ps" ]; then
   ${
-    opts.running
-      ? `printf '%s\\n' '{"ID":"cid-web","Names":"route-demo-web-1","Image":"example/web:1","State":"running","Status":"Up 2 minutes","Ports":"${webPortsValue}","Labels":"com.docker.compose.project=route-demo,com.docker.compose.service=web,com.docker.compose.project.working_dir=${projectDir},caddy=route-demo.hack.local"}'
+    opts.branchOnly
+      ? `printf '%s\\n' '{"ID":"cid-exited","Names":"route-demo--feat-web-2","Image":"example/web:1","State":"exited","Status":"Exited (0)","Ports":"${HOST_LOOPBACK}:9999->3000/tcp","Labels":"com.docker.compose.project=route-demo--feat,com.docker.compose.service=web,com.docker.compose.project.working_dir=${projectDir},caddy=retired.${COPY_HOST},caddy.reverse_proxy=web:3000,caddy_1=extra.${COPY_HOST},caddy_1.reverse_proxy=web:3000"}'
+  printf '%s\\n' '{"ID":"cid-branch","Names":"route-demo--feat-web-1","Image":"example/web:1","State":"running","Status":"Up 2 minutes","Ports":"${HOST_LOOPBACK}:3456->3000/tcp, ${HOST_LOOPBACK}:4443->8443/tcp","Labels":"com.docker.compose.project=route-demo--feat,com.docker.compose.service=web,com.docker.compose.project.working_dir=${projectDir},caddy=${COPY_HOST},caddy.reverse_proxy=https://web:8443,caddy_1=extra.${COPY_HOST},caddy_1.reverse_proxy=web:3000,caddy_2=http://${COPY_HOST}:8088,caddy_2.reverse_proxy=web:3000,caddy_3=grpc.${COPY_HOST},caddy_3.reverse_proxy=h2c://web:3000"}'`
+      : opts.running
+        ? `printf '%s\\n' '{"ID":"cid-web","Names":"route-demo-web-1","Image":"example/web:1","State":"running","Status":"Up 2 minutes","Ports":"${webPortsValue}","Labels":"com.docker.compose.project=route-demo,com.docker.compose.service=web,com.docker.compose.project.working_dir=${projectDir},caddy=${PROJECT_HOST}"}'
   printf '%s\\n' '{"ID":"cid-api","Names":"route-demo-api-1","Image":"example/api:1","State":"running","Status":"Up 2 minutes","Ports":"","Labels":"com.docker.compose.project=route-demo,com.docker.compose.service=api,com.docker.compose.project.working_dir=${projectDir},caddy=api.route-demo.hack.local"}'`
-      : ":"
+        : ":"
   }
   exit 0
 fi
@@ -608,6 +625,85 @@ ${nativePreloadBlock}
 
   return { root, projectRoot, runCli };
 }
+
+test("branch status reports the serving copy's routes without claiming a stopped base", async () => {
+  const fixture = await createRouteCliFixture({
+    running: true,
+    branchOnly: true,
+    dnsMode: "unconfigured",
+  });
+  const status = async (extra: readonly string[]) => {
+    const result = await fixture.runCli([
+      "status",
+      "--project",
+      "route-demo",
+      "--json",
+      ...extra,
+    ]);
+    expect(result.code, result.stderr).toBe(0);
+    const parsed = JSON.parse(result.stdout) as {
+      readonly projects: readonly {
+        readonly status: string;
+        readonly routes: readonly RouteStatus[];
+      }[];
+    };
+    expect(parsed.projects).toHaveLength(1);
+    return parsed.projects[0];
+  };
+
+  const base = await status([]);
+  expect(base?.status).toBe("stopped");
+  expect(base?.routes.map((route) => route.host).sort()).toEqual([
+    `api.${PROJECT_HOST}`,
+    PROJECT_HOST,
+  ]);
+  expect(base?.routes.every((route) => route.serving === false)).toBe(true);
+
+  const copy = await status(["--branch", "feat"]);
+  expect(copy?.status).toBe("running");
+  const routes = new Map(copy?.routes.map((route) => [route.url, route]));
+  expect(copy?.routes).toHaveLength(5);
+  expect([...routes.keys()].sort()).toEqual([
+    `http://${COPY_HOST}:8088`,
+    `https://extra.${COPY_HOST}`,
+    `https://${COPY_HOST}`,
+    `https://grpc.${COPY_HOST}`,
+    `https://retired.${COPY_HOST}`,
+  ]);
+  expect(routes.get(`https://${COPY_HOST}`)).toMatchObject({
+    serving: true,
+    loopback_url: `https://${HOST_LOOPBACK}:4443`,
+  });
+  for (const url of [
+    `https://extra.${COPY_HOST}`,
+    `http://${COPY_HOST}:8088`,
+  ]) {
+    expect(routes.get(url)).toMatchObject({
+      serving: true,
+      loopback_url: `http://${HOST_LOOPBACK}:3456`,
+    });
+  }
+  const grpc = routes.get(`https://grpc.${COPY_HOST}`);
+  expect(grpc?.serving).toBe(true);
+  expect(grpc?.loopback_url).toBeUndefined();
+  const retired = routes.get(`https://retired.${COPY_HOST}`);
+  expect(retired?.serving).toBe(false);
+  expect(retired?.loopback_url).toBeUndefined();
+  const details = await fixture.runCli([
+    "status",
+    "--project",
+    "route-demo",
+    "--branch",
+    "feat",
+  ]);
+  expect(details.code, details.stderr).toBe(0);
+  expect(details.stdout).toContain(`https://${COPY_HOST}`);
+  expect(details.stdout).toContain(`https://extra.${COPY_HOST}`);
+  expect(details.stdout).toContain(`http://${COPY_HOST}:8088`);
+  expect(details.stdout).not.toContain(`${HOST_LOOPBACK}:9999`);
+  expect(details.stdout).not.toContain(`https://${PROJECT_HOST}`);
+  expect(details.stdout).not.toContain(`https://api.${PROJECT_HOST}`);
+}, 90_000);
 
 test("HACK-3261: with the project stopped, status and open never show any route as live", async () => {
   const fixture = await createRouteCliFixture({

@@ -32,6 +32,10 @@ or times out).
   URL preserving the published bind address (for example `http://127.0.0.1:<port>`
   or `http://[::1]:<port>`).
 - Failed or timed-out lookups report `dns: "unknown"` with no repair command.
+- `hack status --branch feat` shows the selected copy's routes. On Compose,
+  Hack reads the scheme, port and serving state from each branch container.
+  Routes unique to a stopped replica stay marked as stopped even when another
+  replica is running.
 - Stopped projects never mark routes as serving and omit loopback URLs.
   `hack open` warns without launching a browser only when a project route is
   positively observed as stopped (`serving: false`); when serving is `true` or

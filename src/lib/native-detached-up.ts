@@ -1930,9 +1930,8 @@ export async function startNativeDetachedUp(opts: {
       } else if (data.readiness === "warming") {
         status = "Project restarted; services and routes warm up now.";
       }
-      const address = nativeReadyAddress(data.address);
       process.stdout.write(
-        `${address ? `${address}  ` : ""}${status} Use ${currentLauncherCommand(["ps"])}, ${currentLauncherCommand(["logs", "SERVICE", "--no-follow"])}, and ${currentLauncherCommand(["down"])}.\n`
+        `${readyUrl ? `${readyUrl}  ` : ""}${status} Use ${currentLauncherCommand(["ps"])}, ${currentLauncherCommand(["logs", "SERVICE", "--no-follow"])}, and ${currentLauncherCommand(["down"])}.\n`
       );
       for (const line of formatRouteStatusLines(routes)) {
         process.stdout.write(`${line}\n`);

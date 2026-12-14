@@ -190,7 +190,10 @@ A separate fixed-inode journal arms every guest observation before exec. Unknown
 writer or observation results retain material and never earn deletion. Only the
 host owner's known-child or unarmed-rollback journal can issue VM retirement.
 Fresh same-engine checks bind the exact volume, observer, members and all current
-consumers. Retirement stops and nonforce-removes that exact observer, proves full
+consumers. Each check lists running and stopped containers afresh and inspects
+up to 64 full container IDs per Docker call. Every requested ID must appear
+exactly once. An incomplete reply or an unexpected mount blocks the operation.
+Retirement stops and nonforce-removes that exact observer, proves full
 consumer absence, then nonforce-removes the singleton owned volume. If interruption
 loses the observer witness while its volume remains, a later invocation retains
 the volume rather than deleting from its name and birth alone. Saved owned stop
@@ -202,6 +205,12 @@ rechecks the original sources, host projection, tools and guest material. After
 pending publication, admission requires the saved generation reference. Generic
 inspection never accepts an unpublished generation, and copying a reservation or
 projection does not grant preparation authority.
+
+If file preparation stops before Hack saves a pending generation, a private
+observer and volume can remain even when `hack down` reports
+`E_PROJECT_NOT_FOUND`. Keep the project, its private state and Docker resources
+intact. Check that you selected the same Docker engine and project instance.
+Avoid pruning volumes or removing a helper based on its name alone.
 
 After the original file preparation earns complete app readiness, its final
 ownership checks repeat the same full app, material and source proof. This

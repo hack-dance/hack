@@ -6,13 +6,14 @@
 //! its lifetime, and all existing method implementations in GPUI's hands.
 
 use std::cell::RefCell;
+use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::rc::Rc;
 
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity};
-use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, MethodImplementation as _, Sel};
-use objc2::{MainThreadMarker, ffi, sel};
+use objc2::runtime::{AnyClass, AnyObject, MethodImplementation as _, Sel};
+use objc2::{Encode, MainThreadMarker, ffi, sel};
 use objc2_app_kit::{NSApplication, NSApplicationTerminateReply as Reply};
 
 use crate::view::HackApp;
@@ -103,21 +104,20 @@ pub(crate) fn install() -> bool {
     let Some(class) = AnyClass::get(c"GPUIApplicationDelegate") else {
         return false;
     };
-    let Some(protocol) = AnyProtocol::get(c"NSApplicationDelegate") else {
-        return false;
-    };
     let selector = sel!(applicationShouldTerminate:);
     if class.instance_method(selector).is_some() {
         // A future GPUI might implement this itself. Never replace it.
         return false;
     }
-    // SAFETY: the runtime owns both registered objects. Ask the AppKit
-    // protocol for this optional instance method's exact type encoding.
-    let description =
-        unsafe { ffi::protocol_getMethodDescription(protocol, selector, Bool::NO, Bool::YES) };
-    if description.name != Some(selector) || description.types.is_null() {
-        return false;
-    }
+    // Encode the bound AppKit signature, just as objc2's ClassBuilder does.
+    // This does not depend on runtime metadata for an optional protocol method.
+    let object = <*mut AnyObject>::ENCODING;
+    let types = CString::new(format!(
+        "{}{object}{}{object}",
+        Reply::ENCODING,
+        Sel::ENCODING
+    ))
+    .expect("Objective-C type encodings contain no NUL");
     let callback: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Reply =
         should_terminate;
     // SAFETY: applicationShouldTerminate: takes the delegate, selector and
@@ -128,7 +128,7 @@ pub(crate) fn install() -> bool {
             ptr::from_ref(class).cast_mut(),
             selector,
             callback.__imp(),
-            description.types,
+            types.as_ptr(),
         )
         .as_bool()
     }
@@ -140,11 +140,19 @@ mod tests {
 
     #[test]
     fn delegate_supports_a_termination_decision_without_replacing_an_existing_method() {
-        assert!(install());
-        let delegate = AnyClass::get(c"GPUIApplicationDelegate").unwrap();
-        let method = delegate
-            .instance_method(sel!(applicationShouldTerminate:))
-            .unwrap();
+        // libtest replaces main. Keep the platform entry point linked so
+        // GPUI's constructor registers its real delegate in this binary too.
+        // Do not create an application on the test worker thread.
+        std::hint::black_box(gpui_kit::application as fn() -> _);
+        let delegate = AnyClass::get(c"GPUIApplicationDelegate")
+            .expect("GPUI must register its delegate before main");
+        let selector = sel!(applicationShouldTerminate:);
+        assert!(delegate.instance_method(selector).is_none());
+        assert!(install(), "register the missing termination method");
+        delegate
+            .verify_sel::<(&NSApplication,), Reply>(selector)
+            .expect("match the AppKit applicationShouldTerminate: signature");
+        let method = delegate.instance_method(selector).unwrap();
         let installed = method.implementation();
         assert!(!install());
         assert!(std::ptr::fn_addr_eq(installed, method.implementation()));

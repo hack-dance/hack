@@ -56,9 +56,11 @@ the Hack VMM (`hack-vmm`) release, moving `native/setup` and `native/log-follow`
 source provenance from the stale next.16 commit to next.38, and aligning live
 installer pins and cloud setup examples to `v5.0.0-next.38`.
 
-Editorial pages state their own provenance: the pinned revision by default, or an
-explicit `sourceRevision` and `sourceLabel` when a page was written against a
-different source, as the next.5 field audits were.
+The footer of each v5 editorial page links to `docs/versions/v5/<slug>.md`
+at the pinned revision. For a guide based on a different file or revision, set
+`sourceFile`, `sourceRevision` and `sourceLabel` together in the manifest.
+Review these exceptions when updating the pin. The v4 pin predates its editorial
+pages, so those links still point to the release README.
 
 ## Checks
 

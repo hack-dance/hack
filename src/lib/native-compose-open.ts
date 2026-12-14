@@ -1,5 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { CliUsageError } from "../cli/command.ts";
+import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { HackCliError } from "./cli-result.ts";
 import { nativeAuthoredCommandEnvironment } from "./native-authored-command.ts";
 import { nativeAuthoredOpenTarget } from "./native-authored-open.ts";
@@ -8,7 +9,10 @@ import {
   LegacyComposeAdoptedGenerationError,
   openLegacyComposeAdoptedGenerationStore,
 } from "./native-compose-adoption-generation.ts";
-import { openNativeComposeGenerationStore } from "./native-compose-generation.ts";
+import {
+  NativeComposeNotStartedError,
+  openNativeComposeGenerationStore,
+} from "./native-compose-generation.ts";
 import { isDirectoryModeRefusal } from "./native-compose-private-state.ts";
 import { readNativeComposeRouteMetadata } from "./native-compose-route-owner.ts";
 import {
@@ -35,9 +39,22 @@ function unsupported(): never {
   });
 }
 
+// An absent store or an empty, settled receipt has no saved start.
+// Neither case can supply an origin. Never infer one from the source file.
+function notStarted(): never {
+  throw new HackCliError({
+    code: "E_CONFIG_INVALID",
+    message: `This Compose instance has no saved start. From the project root, run HACK_RUNTIME_BACKEND=compose ${currentLauncherCommand(["up", "-d"])} with the same --branch if you selected one. Then retry open.`,
+    detail: { reason: "not_started" },
+  });
+}
+
 function invalidSavedRouting(error: unknown): never {
   if (error instanceof HackCliError || error instanceof CliUsageError) {
     throw error;
+  }
+  if (error instanceof NativeComposeNotStartedError) {
+    return notStarted();
   }
   if (
     isDirectoryModeRefusal(error) ||
@@ -258,7 +275,11 @@ export async function tryNativeComposeOpenResult(
     });
     try {
       const state = await store.loadCurrent();
-      if (state.pending || state.beforeHooksPending) {
+      if (
+        state.pending ||
+        state.beforeHooksPending ||
+        state.storageWitnessesPending
+      ) {
         throw new HackCliError({
           code: "E_CONFIG_INVALID",
           message:
@@ -267,7 +288,7 @@ export async function tryNativeComposeOpenResult(
       }
       const generation = state.generation;
       if (!generation) {
-        return unsupported();
+        return notStarted();
       }
       const url = await store.withLease({
         generation,
@@ -278,7 +299,12 @@ export async function tryNativeComposeOpenResult(
             document,
           });
           if (!metadata?.resolution) {
-            return unsupported();
+            throw new HackCliError({
+              code: "E_NATIVE_PROJECT_UNSUPPORTED",
+              message:
+                "This Compose instance has no saved HTTP route. To open it, add a route under routes.http and start the same instance again.",
+              detail: { reason: "no_http_route" },
+            });
           }
           return resolveNativeComposeOpenOrigin({
             resolution: metadata.resolution,

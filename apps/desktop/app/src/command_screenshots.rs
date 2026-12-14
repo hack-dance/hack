@@ -1,9 +1,9 @@
 //! Native screenshots of the shared control and drawer with harmless PTY fixtures.
+use crate::setup_frames::MacDns;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, HeadlessAppContext, WindowBounds, WindowOptions, size};
 use hack_desktop_core::fixtures::Fixture;
-use hack_desktop_core::setup::{Remedy, Status};
 use hack_desktop_core::setup_fixtures;
 
 use super::*;
@@ -79,17 +79,19 @@ fn fixture(index: usize, window: &mut Window, cx: &mut Context<HackApp>) -> Hack
     let id = step.id();
     let mut report =
         setup_fixtures::load(if daemon { "partial" } else { "ready" }).expect("setup fixture");
-    report.cli_program = Some("/usr/bin/true".into());
+    report.cli_program = Some(crate::setup_frames::FIXTURE_CLI.into());
     let card = report
         .cards
         .iter_mut()
         .find(|card| card.id == id)
         .expect("fixture card");
     if !daemon {
+        *card = match index {
+            3 | 5 => MacDns::PortInUse,
+            _ => MacDns::NeedsSetup,
+        }
+        .card();
         card.title = "Set up local domains".into();
-        card.detail = "5 of 8 DNS pieces are set up.".into();
-        card.status = Status::NeedsAttention;
-        card.remedy = Remedy::Admin(vec!["global".into(), "install".into()]);
     }
     app.show_setup_now(report);
     for visited in Step::ALL.into_iter().take(step.index() + 1) {
@@ -148,8 +150,7 @@ fn fixture(index: usize, window: &mut Window, cx: &mut Context<HackApp>) -> Hack
                     .iter_mut()
                     .find(|card| card.id == id)
                     .expect("fixture card");
-                card.status = Status::Passed;
-                card.detail = "All 8 DNS pieces are set up.".into();
+                *card = MacDns::Ready.card();
                 // Deliver a synthetic fresh check through the actual Setup
                 // completion path used by the command control.
                 let generation = app.setup.begin();
@@ -222,6 +223,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::setup_flow::StepState;
     use gpui_kit::AnyWindowHandle;
+    use hack_desktop_core::setup::{Remedy, Status};
     use std::sync::Arc;
 
     pub(crate) fn open(index: usize) -> (HeadlessAppContext, AnyWindowHandle, Entity<HackApp>) {
@@ -299,6 +301,104 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn setup_examples_show_the_checked_platform_and_launcher() {
+        for frame in ["h09", "h11", "h12", "h21", "h27", "h30", "h34"] {
+            let (mut cx, window, app) = open_with(|window, cx| {
+                let mut app =
+                    HackApp::new(crate::source_for(Some(Fixture::Empty)), false, window, cx);
+                crate::setup_frames::load(&mut app, frame);
+                app
+            });
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let app = app.read(cx);
+                let report = &app.setup.report;
+                if frame == "h27" {
+                    let launcher = report.cli_program.as_deref().unwrap();
+                    assert!(launcher.ends_with("/bin/hack-next"));
+                    let runtime = Step::Docker.remedy_card(report).unwrap();
+                    assert!(
+                        runtime
+                            .detail
+                            .ends_with(&format!("{launcher} native setup."))
+                    );
+                    return;
+                }
+                assert!(report.cli_program.as_deref().unwrap().ends_with("/hack"));
+                let dns = Step::Domains.card(report).unwrap();
+                let checked: Vec<_> = dns.checks.iter().filter(|c| !c.not_checked).collect();
+                assert_eq!(checked.len(), 8, "{frame}");
+                let local_resolver = checked
+                    .iter()
+                    .find(|c| c.id.starts_with("resolver:") && c.id.ends_with(".local"))
+                    .expect("default local resolver");
+                assert!(checked.iter().all(|c| c.id != "linux dns route"));
+                let port = checked.iter().find(|c| c.id == "dnsmasq:53").unwrap();
+                if frame == "h11" {
+                    assert_eq!(port.status, Status::NeedsAttention);
+                } else {
+                    assert_eq!(port.status, Status::Passed);
+                }
+                let passed = checked
+                    .iter()
+                    .filter(|c| c.status == Status::Passed)
+                    .count();
+                match frame {
+                    "h12" => assert_eq!(passed, 8),
+                    "h34" => {
+                        assert_eq!(passed, 5);
+                        assert_eq!(dns.status, Status::Unknown);
+                        let note = window.find("setup-step-note");
+                        let reason = note.label().unwrap();
+                        assert!(reason.contains("writable by everyone (mode 777)"));
+                        assert!(reason.contains("ls -ld"));
+                        assert!(Step::Domains.remedy_card(report).is_none());
+                        assert_eq!(
+                            checked
+                                .iter()
+                                .filter(|check| {
+                                    check.id.starts_with("dnsmasq.conf:")
+                                        && check.status == Status::Unknown
+                                        && check.detail.contains("writable by everyone (mode 777)")
+                                })
+                                .count(),
+                            3
+                        );
+                    }
+                    "h30" => {
+                        assert_eq!(passed, 7);
+                        assert_eq!(dns.checks.len() - checked.len(), 2);
+                        assert_eq!(local_resolver.status, Status::NeedsAttention);
+                        let domain = local_resolver.id.strip_prefix("resolver:").unwrap();
+                        assert_eq!(
+                            local_resolver.detail,
+                            format!("/etc/resolver/{domain} is missing")
+                        );
+                        assert_eq!(
+                            window.find("setup-step-note").label(),
+                            Some(local_resolver.detail.as_str())
+                        );
+                    }
+                    _ => assert_eq!(passed, 5),
+                }
+                if frame == "h21" {
+                    assert_eq!(app.setup_step_state(Step::Domains), StepState::Failed);
+                    let failure = app.setup_flow.outcome.as_ref().unwrap();
+                    assert!(
+                        failure
+                            .diagnosis
+                            .as_ref()
+                            .unwrap()
+                            .contains("Administrator")
+                    );
+                    assert_eq!(dns.status, Status::NeedsAttention);
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn setup_run_opens_the_drawer_on_daemon_dns_and_skipped_https_screens() {
         for (frame, step, args) in [
             (
@@ -313,6 +413,8 @@ pub(crate) mod tests {
                 let mut app =
                     HackApp::new(crate::source_for(Some(Fixture::Empty)), false, window, cx);
                 crate::setup_frames::load(&mut app, frame);
+                // This is the only setup-frame test that presses Run.
+                app.setup.report.cli_program = Some("/usr/bin/true".into());
                 app
             });
             cx.update_window(window, |_, window, cx| {
@@ -397,6 +499,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn setup_keeps_the_failed_command_and_hint_when_the_drawer_closes() {
+        let (mut cx, window, app) = open(5);
+        cx.update_window(window, |_, window, cx| {
+            assert!(app.read(cx).panels.command.visible());
+            app.update(cx, |app, cx| app.close_command_drawer(cx));
+            window.render_frame(cx);
+            assert!(!app.read(cx).panels.command.visible());
+            assert_eq!(
+                window.find("setup-step-note").label(),
+                Some("Port 53 is already used by another app. Stop the other app, then try again.")
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn fresh_success_closes_after_the_delay_and_nonzero_exit_stays_open() {
         let (mut cx, window, app) = open(4);
         cx.update(|cx| {
@@ -444,12 +562,33 @@ pub(crate) mod tests {
             app.update(cx, |app, cx| {
                 let run = app.panels.command.last.as_ref().unwrap();
                 assert_eq!(app.setup_step_state(Step::Domains), StepState::Failed);
+                let dns = Step::Domains.card(&app.setup.report).unwrap();
+                assert!(dns.checks.iter().any(
+                    |check| check.id == "dnsmasq:53" && check.status == Status::NeedsAttention
+                ));
                 assert!(matches!(
                     run.phase,
                     Phase::Ended {
                         exit: CommandExit::Code(1),
                         ..
                     }
+                ));
+                let hint =
+                    "Port 53 is already used by another app. Stop the other app, then try again.";
+                assert!(crate::setup_screen::shows_failure_note(
+                    app,
+                    &run.props.id,
+                    hint
+                ));
+                assert!(!crate::setup_screen::shows_failure_note(
+                    app,
+                    "setup:trust",
+                    hint
+                ));
+                assert!(!crate::setup_screen::shows_failure_note(
+                    app,
+                    &run.props.id,
+                    "Different hint"
                 ));
                 let id = run.id;
                 app.command_checked(id, Ok(()), cx);

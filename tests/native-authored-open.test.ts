@@ -784,7 +784,9 @@ test(
       ok: false,
       error: {
         code: "E_CONFIG_INVALID",
-        message: "Saved native routing selection is invalid; values omitted.",
+        message:
+          "This Compose instance has no saved start. From the project root, run HACK_RUNTIME_BACKEND=compose hack up -d with the same --branch if you selected one. Then retry open.",
+        detail: { reason: "not_started" },
       },
     });
     expect(compose.stdout).not.toContain("routed-example.hack.local");

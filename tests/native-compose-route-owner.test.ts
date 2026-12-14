@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DEFAULT_NEW_PROJECT_TLD } from "../src/constants.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import { isRecord } from "../src/lib/guards.ts";
 import type { NativeComposeIngressBinding } from "../src/lib/native-compose-ingress.ts";
@@ -984,12 +985,36 @@ test("unarmed replacement failure preserves adopted prior claims and rolls back 
   await foreign.rollback(acquired);
 });
 
-test("removing all routing keeps private cleanup metadata until verified retirement", async () => {
+function unroutedInput(preference: boolean) {
+  const input = composeFixture();
+  if (!preference) {
+    return { input, resolution: undefined };
+  }
+  input.plan.open = { prefer: "auto" };
+  const resolution: NativeRoutingResolution = {
+    domain: DEFAULT_NEW_PROJECT_TLD,
+    domain_origin: "default",
+    project_origin: `https://fixture.${DEFAULT_NEW_PROJECT_TLD}`,
+    aliases: {},
+    oauth_alias: null,
+    open_preference: "auto",
+    open_preference_origin: "project",
+    open_origin: `https://fixture.${DEFAULT_NEW_PROJECT_TLD}`,
+    routes: {},
+  };
+  return { input, resolution };
+}
+
+test.each([
+  false,
+  true,
+])("removing all routes keeps cleanup metadata until verified retirement (open preference %s)", async (preference) => {
   const original = await prepare(fixture());
   await complete(original);
-  const input = composeFixture();
+  const { input, resolution } = unroutedInput(preference);
   const rendered = renderNativeCompose({
     ...input,
+    routingResolution: resolution,
     runtimeIdentity: OWNER.composeProject,
     ownerToken: OWNER.ownerToken,
     generationIdentity: NEXT,
@@ -999,7 +1024,7 @@ test("removing all routing keeps private cleanup metadata until verified retirem
     owner: OWNER,
     generationId: NEXT,
     plan: input.plan,
-    resolution: undefined,
+    resolution,
     document: rendered.document,
     previous: [{ generationId: GENERATION, document: original.document }],
     io: checks.io,
@@ -1064,15 +1089,23 @@ test("saved retirement requires absent owned containers and exact proxy absence"
   await foreign.rollback(acquired);
 });
 
-test("ordinary unrouted projects do not select ingress or open route state", async () => {
-  const input = composeFixture();
+test.each([
+  false,
+  true,
+])("unrouted projects do not select ingress or open route state (open preference %s)", async (preference) => {
+  const { input, resolution } = unroutedInput(preference);
+  const document = renderNativeCompose({
+    ...input,
+    routingResolution: resolution,
+  }).document;
+  expect(document).toEqual(renderNativeCompose(composeFixture()).document);
   const checks = probes();
   const result = await prepareNativeComposeRouteOwner({
     owner: OWNER,
     generationId: GENERATION,
     plan: input.plan,
-    resolution: undefined,
-    document: renderNativeCompose(input).document,
+    resolution,
+    document,
     previous: [],
     io: checks.io,
   });

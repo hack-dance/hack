@@ -109,6 +109,7 @@ import {
   type NativeComposeGenerationStore,
   type NativeComposeMutation,
   NativeComposeNotStartedError,
+  type NativeComposeOperation,
   type NativeComposeReservation,
   type NativeComposeRunProjection,
   openNativeComposeGenerationStore,
@@ -633,7 +634,7 @@ async function waitReady(opts: {
     observed: NativeComposeOwnershipObservation
   ) => void;
 }): Promise<NativeComposeOwnershipObservation | null> {
-  let retried: NativeComposeReadTimeout | undefined;
+  const retries: NativeComposeReadTimeout[] = [];
   try {
     return await waitNativeComposeStartupOwned({
       ownership: opts.ownership,
@@ -641,7 +642,7 @@ async function waitReady(opts: {
       deadline: opts.deadline,
       observed: opts.observeStorage,
       onReadRetry: (timeout) => {
-        retried = timeout;
+        retries.push(timeout);
       },
       settleNetworkMembers: true,
       ready: (state) => ready(opts.document, state, opts.generation),
@@ -649,9 +650,9 @@ async function waitReady(opts: {
         nativeComposeStartupJobFailed(opts.document, state, opts.generation),
     });
   } finally {
-    if (retried) {
-      // Report after the wait so writing diagnostics cannot consume retry time.
-      reportNativeComposeReadRetry(retried);
+    // Defer diagnostics so stderr cannot consume time needed for a fresh scan.
+    for (const timeout of retries) {
+      reportNativeComposeReadRetry(timeout);
     }
   }
 }
@@ -1082,6 +1083,30 @@ function hasNoDataToRemove(
   );
 }
 
+/** No current generation yet. An empty service list cannot prove a safe retry. */
+function pendingOperationError(
+  operation: NativeComposeOperation,
+  options: NativeComposeCommandOptions
+): HackCliError {
+  // Only text output includes a copyable selector. JSON omits local paths.
+  const recover = options.json
+    ? undefined
+    : nativeComposeHookCommand("down", options);
+  const status = options.json
+    ? undefined
+    : nativeComposeHookCommand("ps", options, ["--json"]);
+  const inspect = status ?? scopedHackCommand("ps", {}, ["--json"]);
+  const stop = recover ?? scopedHackCommand("down", {}, ["--recover"]);
+  return new HackCliError({
+    code: "E_RECOVERY_REQUIRED",
+    message:
+      operation === "seed"
+        ? "An interrupted storage seed is pending. Check the seed before retrying. Stop recovery cannot finish it."
+        : `A Compose operation is pending. Select the original Docker engine. For the same project and branch, check ${inspect} and use ${stop} to stop the pending operation.`,
+    detail: { reason: "pending_operation", operation },
+  });
+}
+
 async function savedCommand(opts: {
   readonly options: NativeComposeCommandOptions;
   /** The selected project's root; names the project file when nothing was started. */
@@ -1106,6 +1131,9 @@ async function savedCommand(opts: {
           ? pending
           : null));
   if (!generation) {
+    if (state.pending && !state.beforeHooksPending) {
+      throw pendingOperationError(state.pending.operation, options);
+    }
     if (hasNoDataToRemove(options, pending === null, state)) {
       // Never started (or its data was already removed): nothing to stop or remove.
       reportNativeComposeDataRemoved({
@@ -2505,8 +2533,7 @@ async function prepareCommand(opts: {
         options,
         current,
         previous,
-        inputs.result.plan.routes !== undefined ||
-          inputs.result.plan.open !== undefined
+        inputs.result.plan.routes !== undefined
       );
       const operation = options.operation;
       if (!startupOperation(operation)) {
@@ -2622,8 +2649,7 @@ async function unchangedUnroutedUp(opts: {
     !generation ||
     generation.inputRevision !== opts.inputs.inputRevision ||
     nativeFilePlanningRequired(opts.inputs.result.plan) ||
-    opts.inputs.result.plan.routes !== undefined ||
-    opts.inputs.result.plan.open !== undefined
+    opts.inputs.result.plan.routes !== undefined
   ) {
     return null;
   }
@@ -2670,8 +2696,8 @@ async function unchangedUnroutedUp(opts: {
 }
 
 /**
- * An uncertain effect keeps its pending generation, so a plain `down` has no
- * saved generation to stop and a retried `up` refuses the pending one. The
+ * An uncertain effect keeps its pending generation, so a plain `down` cannot
+ * stop it and a retried `up` refuses the pending one. The
  * printed recovery is therefore the explicit owned stop, `down --recover`.
  * JSON keeps the closed codes and messages; text uses the shared blocker.
  */
@@ -2776,7 +2802,8 @@ function assertSelectedWorkloads(inputs: AcquiredComposeInputs): void {
 
 function nativeComposeHookCommand(
   action: "down" | "ps" | "up",
-  options: NativeComposeCommandOptions
+  options: NativeComposeCommandOptions,
+  extraFlags: readonly string[] = []
 ): string | undefined {
   if (
     !canPrintStartSelection({
@@ -2788,7 +2815,7 @@ function nativeComposeHookCommand(
   ) {
     return;
   }
-  const flags: string[] = [];
+  const flags = [...extraFlags];
   if (action === "down") {
     flags.push("--recover");
   }

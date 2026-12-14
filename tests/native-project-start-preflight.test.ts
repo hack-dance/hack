@@ -1,5 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
+import {
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { prepareNativeProjectInput } from "../src/backends/native-project-input.ts";
@@ -472,4 +480,52 @@ test("static review witness binds runtimeMetadata, httpsPort, .dev config, and f
       await chmod(unreadable, 0o600);
     }
   }
+});
+
+test("requireNativeStaticStartReview invalidates witness when source-admission entries change but ignores .hack/.internal", async () => {
+  const f = await fixture();
+  const hackDir = join(f.opts.projectRoot, ".hack");
+  await mkdir(hackDir, { recursive: true });
+  const existingFile = join(f.opts.projectRoot, "app.txt");
+  await Bun.write(existingFile, "hello\n");
+
+  const initialKey = await computeNativeStaticStartReviewKey(f.opts);
+  if (initialKey === undefined) {
+    throw new Error("expected initial static review key");
+  }
+  const witness = { key: initialKey };
+
+  // Writing Hack's own generated state under .hack/.internal/ does not invalidate reuse.
+  const internalDir = join(hackDir, ".internal");
+  await mkdir(internalDir, { recursive: true });
+  await Bun.write(join(internalDir, "state.json"), '{"ok":true}\n');
+  await requireNativeStaticStartReview({ ...f.opts, verified: witness });
+  expect(f.calls).toHaveLength(0);
+
+  // Creating an unignored absolute symlink invalidates the witness without changing Compose or config.
+  const escapeLink = join(f.opts.projectRoot, "escape-link");
+  await symlink("/etc/hosts", escapeLink);
+  const afterSymlinkKey = await computeNativeStaticStartReviewKey(f.opts);
+  expect(afterSymlinkKey).toBeDefined();
+  expect(afterSymlinkKey).not.toBe(initialKey);
+  await requireNativeStaticStartReview({ ...f.opts, verified: witness });
+  expect(f.calls).toHaveLength(2);
+  f.calls.length = 0;
+  await rm(escapeLink);
+
+  // Creating a hard-linked file invalidates the witness (both nlink and entry list change).
+  const keyBeforeHardlink = await computeNativeStaticStartReviewKey(f.opts);
+  if (keyBeforeHardlink === undefined) {
+    throw new Error("expected key before hardlink");
+  }
+  const hardlinkPath = join(f.opts.projectRoot, "hardlink.txt");
+  await link(existingFile, hardlinkPath);
+  const keyAfterHardlink = await computeNativeStaticStartReviewKey(f.opts);
+  expect(keyAfterHardlink).toBeDefined();
+  expect(keyAfterHardlink).not.toBe(keyBeforeHardlink);
+  await requireNativeStaticStartReview({
+    ...f.opts,
+    verified: { key: keyBeforeHardlink },
+  });
+  expect(f.calls).toHaveLength(2);
 });

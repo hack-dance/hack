@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { type BigIntStats, constants as fsConstants } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import { lstat, open, readdir, readlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { ClosedCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
+import projectPrivateFiles from "../project-private-files.json";
 import {
   type NativeProjectInput,
   requireNativeShellDeliveryFits,
@@ -27,12 +28,41 @@ import {
 import { readNativeStartRefusals } from "./native-start-refusals.ts";
 
 const MAX_CONFIG_FINGERPRINT_BYTES = 1024 * 1024;
+const MAX_SOURCE_TREE_ENTRIES = 2000;
 const PROJECT_CONFIG_FILES = [
   "hack.project.json",
   "hack.config.json",
   "hack.local.json",
   "hack.toml",
 ] as const;
+const EXCLUDED_SOURCE_DIRS = new Set([
+  ".git",
+  ".worktrees",
+  ".delta",
+  ".ai",
+  ".hack-local",
+  ".hack-v5-private",
+  "node_modules",
+  "target",
+  "dist",
+  ".next",
+  ".turbo",
+  "coverage",
+  ".cache",
+  ".aws",
+  ".ssh",
+  ".gnupg",
+  ".config",
+  ".codex",
+  ".claude",
+  ".cursor",
+  ".agents",
+  "secrets",
+  "credentials",
+]);
+const GENERATED_STATE_DIRS = new Set(
+  projectPrivateFiles.generatedStateDirs.map((dir) => dir.toLowerCase())
+);
 
 /**
  * Strictly invalidated witness produced by `preflightNativeRestart` when the
@@ -41,8 +71,10 @@ const PROJECT_CONFIG_FILES = [
  * start refusals, `enrollment_compatible === true`, and shell delivery fit.
  * `requireNativeStaticStartReview` reuses it only when a fresh re-read of
  * Compose, config files, env overlays, runtime metadata, managed delivery,
- * profiles, branch and runtime matches `key` byte-for-byte (never for branches,
- * build services, dependency selections, or ambiguous/non-regular inputs).
+ * profiles, branch, runtime, and bounded non-excluded source-tree admission
+ * entries matches `key` byte-for-byte (never for branches, build services,
+ * dependency selections, large trees >2,000 entries, or ambiguous/non-regular
+ * inputs).
  */
 export interface NativeVerifiedStaticStartReview {
   readonly key: string;
@@ -213,12 +245,133 @@ function resolvePostMetadataComposeJson(opts: {
   }
 }
 
+function isExcludedSourceAdmissionEntry(
+  parentLower: string | undefined,
+  nameLower: string
+): boolean {
+  return (
+    EXCLUDED_SOURCE_DIRS.has(nameLower) ||
+    (parentLower === ".hack" && GENERATED_STATE_DIRS.has(nameLower))
+  );
+}
+
+interface SourceTreeBudget {
+  remaining: number;
+}
+
+async function fingerprintSourceAdmissionEntry(opts: {
+  readonly entryPath: string;
+  readonly relPath: string;
+  readonly nameLower: string;
+  readonly budget: SourceTreeBudget;
+}): Promise<string | undefined> {
+  if (opts.budget.remaining <= 0) {
+    return undefined;
+  }
+  opts.budget.remaining -= 1;
+  let entryStat: BigIntStats;
+  try {
+    entryStat = await lstat(opts.entryPath, { bigint: true });
+  } catch {
+    return undefined;
+  }
+  if (entryStat.isDirectory()) {
+    const childDigest = await fingerprintSourceAdmissionDirectory({
+      dirPath: opts.entryPath,
+      relPrefix: opts.relPath,
+      parentLower: opts.nameLower,
+      budget: opts.budget,
+    });
+    if (childDigest === undefined) {
+      return undefined;
+    }
+    return `d:${opts.relPath}:${entryStat.mode}:${entryStat.dev}:${entryStat.ino}:${childDigest}`;
+  }
+  if (entryStat.isSymbolicLink()) {
+    try {
+      const target = await readlink(opts.entryPath);
+      return `l:${opts.relPath}:${entryStat.mode}:${entryStat.dev}:${entryStat.ino}:${entryStat.nlink}:${entryStat.mtimeNs}:${entryStat.ctimeNs}:${target}`;
+    } catch {
+      return undefined;
+    }
+  }
+  const kind = entryStat.isFile() ? "f" : "o";
+  return `${kind}:${opts.relPath}:${entryStat.mode}:${entryStat.dev}:${entryStat.ino}:${entryStat.nlink}:${entryStat.size}:${entryStat.mtimeNs}:${entryStat.ctimeNs}`;
+}
+
+async function fingerprintSourceAdmissionDirectory(opts: {
+  readonly dirPath: string;
+  readonly relPrefix: string;
+  readonly parentLower: string | undefined;
+  readonly budget: SourceTreeBudget;
+}): Promise<string | undefined> {
+  let names: string[];
+  try {
+    names = await readdir(opts.dirPath);
+  } catch {
+    return undefined;
+  }
+  const included = names
+    .filter(
+      (name) =>
+        !isExcludedSourceAdmissionEntry(opts.parentLower, name.toLowerCase())
+    )
+    .sort();
+  if (included.length > opts.budget.remaining) {
+    return undefined;
+  }
+  const tokens = await Promise.all(
+    included.map((name) =>
+      fingerprintSourceAdmissionEntry({
+        entryPath: join(opts.dirPath, name),
+        relPath: opts.relPrefix ? `${opts.relPrefix}/${name}` : name,
+        nameLower: name.toLowerCase(),
+        budget: opts.budget,
+      })
+    )
+  );
+  const resolvedTokens: string[] = [];
+  for (const token of tokens) {
+    if (token === undefined) {
+      return undefined;
+    }
+    resolvedTokens.push(token);
+  }
+  return createHash("sha256").update(resolvedTokens.join("\0")).digest("hex");
+}
+
+async function fingerprintSourceAdmissionTree(
+  projectRoot: string
+): Promise<string | undefined> {
+  let rootStat: BigIntStats;
+  try {
+    rootStat = await lstat(projectRoot, { bigint: true });
+  } catch {
+    return undefined;
+  }
+  if (!rootStat.isDirectory()) {
+    return undefined;
+  }
+  const budget: SourceTreeBudget = { remaining: MAX_SOURCE_TREE_ENTRIES };
+  const digest = await fingerprintSourceAdmissionDirectory({
+    dirPath: projectRoot,
+    relPrefix: "",
+    parentLower: undefined,
+    budget,
+  });
+  if (digest === undefined) {
+    return undefined;
+  }
+  return `${rootStat.dev}:${rootStat.ino}:${digest}`;
+}
+
 interface StaticReviewFilesSnapshot {
   readonly projectDir: string;
   readonly composeToken: string;
   readonly hackFiles: readonly string[];
   readonly devFiles: readonly string[];
   readonly rootFiles: readonly string[];
+  readonly sourceTreeToken: string;
 }
 
 async function fingerprintStaticReviewFiles(opts: {
@@ -237,21 +390,24 @@ async function fingerprintStaticReviewFiles(opts: {
   if (composeDir !== projectDir && composeDir !== opts.projectRoot) {
     return undefined;
   }
-  const [hackFiles, devFiles, rootFiles, composeEntry] = await Promise.all([
-    readDirectoryFilesFingerprints(hackDir, PROJECT_CONFIG_FILES),
-    readDirectoryFilesFingerprints(devDir, PROJECT_CONFIG_FILES),
-    readDirectoryFilesFingerprints(opts.projectRoot, [
-      ".npmrc",
-      ".gitignore",
-      ".ignore",
-    ]),
-    readDirectoryFilesFingerprints(composeDir, [basename(opts.composeFile)]),
-  ]);
+  const [hackFiles, devFiles, rootFiles, composeEntry, sourceTreeToken] =
+    await Promise.all([
+      readDirectoryFilesFingerprints(hackDir, PROJECT_CONFIG_FILES),
+      readDirectoryFilesFingerprints(devDir, PROJECT_CONFIG_FILES),
+      readDirectoryFilesFingerprints(opts.projectRoot, [
+        ".npmrc",
+        ".gitignore",
+        ".ignore",
+      ]),
+      readDirectoryFilesFingerprints(composeDir, [basename(opts.composeFile)]),
+      fingerprintSourceAdmissionTree(opts.projectRoot),
+    ]);
   if (
     hackFiles === undefined ||
     devFiles === undefined ||
     rootFiles === undefined ||
-    composeEntry === undefined
+    composeEntry === undefined ||
+    sourceTreeToken === undefined
   ) {
     return undefined;
   }
@@ -263,7 +419,14 @@ async function fingerprintStaticReviewFiles(opts: {
   ) {
     return undefined;
   }
-  return { projectDir, composeToken, hackFiles, devFiles, rootFiles };
+  return {
+    projectDir,
+    composeToken,
+    hackFiles,
+    devFiles,
+    rootFiles,
+    sourceTreeToken,
+  };
 }
 
 /**
@@ -328,7 +491,7 @@ export async function computeNativeStaticStartReviewKey(opts: {
   return createHash("sha256")
     .update(
       JSON.stringify({
-        version: 2,
+        version: 3,
         binary: opts.runtime.binary,
         home: opts.runtime.home,
         projectRoot: opts.projectRoot,
@@ -338,6 +501,7 @@ export async function computeNativeStaticStartReviewKey(opts: {
         hackFiles: files.hackFiles,
         devFiles: files.devFiles,
         rootFiles: files.rootFiles,
+        sourceTreeToken: files.sourceTreeToken,
         branch: opts.branch ?? null,
         deferredRestore: Boolean(opts.deferredRestore && opts.branch),
         profiles: opts.profiles,

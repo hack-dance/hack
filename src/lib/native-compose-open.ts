@@ -3,7 +3,7 @@ import { CliUsageError } from "../cli/command.ts";
 import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { HackCliError } from "./cli-result.ts";
 import { nativeAuthoredCommandEnvironment } from "./native-authored-command.ts";
-import { nativeAuthoredOpen } from "./native-authored-open.ts";
+import { nativeAuthoredOpenTarget } from "./native-authored-open.ts";
 import { selectLegacyComposeAdoptedRoot } from "./native-compose-adoption-command.ts";
 import {
   LegacyComposeAdoptedGenerationError,
@@ -169,6 +169,22 @@ export function resolveNativeComposeOpenOrigin(opts: {
   return selected;
 }
 
+export type NativeComposeOpenResult =
+  | {
+      readonly kind: "saved";
+      readonly url: string;
+    }
+  | {
+      readonly kind: "authored";
+      readonly url: string;
+      readonly projectRoot: string;
+      readonly service: string;
+      readonly devHost: string;
+      readonly instance?: string;
+      readonly httpsPort?: number;
+      readonly preferredHostname: string;
+    };
+
 /**
  * Select native inputs before legacy context/registration. On the Compose
  * backend, read the immutable saved routing report under its generation lease.
@@ -177,12 +193,12 @@ export function resolveNativeComposeOpenOrigin(opts: {
  *
  * A native-format project on the native engine has no saved generation: its
  * address is resolved from its configuration and the machine's native HTTPS
- * port, whether or not it runs (HACK-3024, {@link nativeAuthoredOpen}). An
- * adopted Compose project still needs the Compose backend.
+ * port, whether or not it runs (HACK-3024, {@link nativeAuthoredOpenTarget}).
+ * An adopted Compose project still needs the Compose backend.
  */
-export async function tryNativeComposeOpen(
+export async function tryNativeComposeOpenResult(
   input: NativeComposeOpenOptions
-): Promise<string | null> {
+): Promise<NativeComposeOpenResult | null> {
   const opts = { ...input };
   const adopted = await selectLegacyComposeAdoptedRoot(opts);
   if (adopted) {
@@ -200,7 +216,7 @@ export async function tryNativeComposeOpen(
         if (!generation) {
           return unsupported();
         }
-        return await store.withLease({
+        const url = await store.withLease({
           generation,
           run: (input) => {
             if (!(input.retainedRouting && input.routingResolution)) {
@@ -215,6 +231,7 @@ export async function tryNativeComposeOpen(
             );
           },
         });
+        return { kind: "saved", url };
       } finally {
         await store.close();
       }
@@ -227,14 +244,27 @@ export async function tryNativeComposeOpen(
     return null;
   }
   if (activeRuntimeEngine().engine === "native") {
-    return await nativeAuthoredOpen({
+    const projectRoot = await realpath(selected.projectRoot);
+    const target = await nativeAuthoredOpenTarget({
       // The root a start uses: machine settings are kept for that path.
-      projectRoot: await realpath(selected.projectRoot),
+      projectRoot,
       instance: opts.instance,
       target: opts.target,
       prefer: opts.prefer,
       env: nativeAuthoredCommandEnvironment(),
     });
+    return {
+      kind: "authored",
+      url: target.url,
+      projectRoot,
+      service: target.service,
+      devHost: target.devHost,
+      ...(opts.instance === undefined ? {} : { instance: opts.instance }),
+      ...(target.httpsPort === undefined
+        ? {}
+        : { httpsPort: target.httpsPort }),
+      preferredHostname: target.preferredHostname,
+    };
   }
   requireNativeComposeBackend({ backend: activeRuntimeEngine().engine });
   try {
@@ -260,7 +290,7 @@ export async function tryNativeComposeOpen(
       if (!generation) {
         return notStarted();
       }
-      return await store.withLease({
+      const url = await store.withLease({
         generation,
         run: async () => {
           const document = await store.readGenerationDocument(generation);
@@ -283,10 +313,17 @@ export async function tryNativeComposeOpen(
           });
         },
       });
+      return { kind: "saved", url };
     } finally {
       await store.close();
     }
   } catch (error: unknown) {
     return invalidSavedRouting(error);
   }
+}
+
+export async function tryNativeComposeOpen(
+  input: NativeComposeOpenOptions
+): Promise<string | null> {
+  return (await tryNativeComposeOpenResult(input))?.url ?? null;
 }

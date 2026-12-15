@@ -155,8 +155,9 @@ struct StateReducerTests {
 
     @MainActor
     @Test("Long status summaries wrap at the proposed width", arguments: [304, 260])
-    func menuHeaderWraps(width: Int) throws {
-        func render(_ states: [ProjectVisualState]) throws -> CGImage {
+    func menuHeaderWraps(width: Int) {
+        let proposal = CGSize(width: CGFloat(width), height: .greatestFiniteMagnitude)
+        func measure(_ states: [ProjectVisualState]) -> CGSize {
             let projects = states.map { makeProject(id: $0.rawValue, state: $0) }
             let header = MenuPopoverHeader(
                 snapshot: makeSnapshot(daemon: .running(version: "5.0.0-next.38"), projects: projects),
@@ -164,17 +165,17 @@ struct StateReducerTests {
                 isRefreshing: false,
                 refresh: {}
             )
-            let renderer = ImageRenderer(content: header)
-            renderer.proposedSize = ProposedViewSize(width: CGFloat(width), height: nil)
-            renderer.scale = 1
-            return try #require(renderer.cgImage)
+            // Ask SwiftUI for layout without rasterizing on a headless runner.
+            return NSHostingController(rootView: header).sizeThatFits(in: proposal)
         }
 
-        let short = try render([.running])
-        let mixed = try render([.running, .starting, .stopping, .failed, .degraded, .unknown])
-        #expect(short.width == width)
-        #expect(mixed.width == width)
+        let short = measure([.running])
+        let mixed = measure([.running, .starting, .stopping, .failed, .degraded, .unknown])
+        #expect(short.width == proposal.width)
+        #expect(mixed.width == proposal.width)
+        #expect(short.height > 0)
         #expect(mixed.height > short.height)
+        #expect(mixed.height < proposal.height)
     }
 
     @Test("Status text and indicators stay legible in both themes", arguments: [ColorScheme.light, .dark])

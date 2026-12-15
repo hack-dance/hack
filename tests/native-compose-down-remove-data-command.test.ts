@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { appendFile, mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "../src/lib/guards.ts";
@@ -93,6 +94,11 @@ const composeStops = async (root: string) =>
 async function storageFixture(storageKeys: readonly string[] = ["data"]) {
   return await fixture("", false, {
     noHooks: true,
+    onDocker: `
+if (args[0] === "info" && await Bun.file(root + "/replacement-cli").exists()) {
+  console.log(JSON.stringify("replacement-engine")); process.exit(0);
+}
+`,
     storage: Object.fromEntries(
       storageKeys.map((key) => [
         key,
@@ -198,12 +204,59 @@ test(
 );
 
 test(
+  "a first start with conflicting daemon replies identifies the client and socket before creating a volume",
+  async () => {
+    const root = await storageFixture();
+    storageEngine(root).setIdentity(() => "replacement-engine");
+    const refused = await up(root);
+    expect(refused.code).toBe(1);
+    const { error } = JSON.parse(refused.stdout);
+    expect(error.detail.reason).toBe("compose_engine_changed");
+    expect(error.message).toContain(
+      "Docker CLI and socket report different daemons"
+    );
+    expect(refused.stdout + refused.stderr).not.toContain("replacement-engine");
+    expect(await volumes(root)).toEqual([]);
+    expect(await requests(root)).toEqual([
+      ["info", "--format", "{{json .ID}}"],
+    ]);
+  },
+  COMMAND_BUDGET_MS
+);
+
+test(
   "a stopped project's volume is removed after the stop is confirmed again; a repeat has nothing to remove",
   async () => {
     const { root, owned } = await started();
     const stopped = await command(root, ["down", "--json"]);
     expect(stopped.code, stopped.stdout + stopped.stderr).toBe(0);
     expect(JSON.parse(stopped.stdout).data.dataRetained).toBe(true);
+    const before = await savedState(root);
+    storageEngine(root).setIdentity(() => "replacement-engine");
+    const switched = join(root, "replacement-cli");
+    // First the socket disagrees with the CLI. Then both report the new
+    // daemon. Neither observation permits removing the original volume.
+    for (const both of [false, true]) {
+      if (both) {
+        await Bun.write(switched, "");
+      }
+      const reads = storageEngine(root).reads();
+      const refused = await removeData(root);
+      expect(refused.code).toBe(1);
+      expect(JSON.parse(refused.stdout).error.detail.reason).toBe(
+        "compose_engine_changed"
+      );
+      expect(refused.stdout + refused.stderr).not.toContain(
+        "replacement-engine"
+      );
+      expect(storageEngine(root).reads()).toBe(reads + 1);
+      expect(await savedState(root)).toEqual(before);
+      expect(await volumes(root)).toEqual(owned);
+      expect(await volumeRemovals(root)).toHaveLength(0);
+      expect(await composeStops(root)).toHaveLength(1);
+    }
+    await rm(switched);
+    storageEngine(root).setIdentity(() => "fixture-engine");
     const result = await removeData(root);
     expect(result.code, result.stdout + result.stderr).toBe(0);
     expect(JSON.parse(result.stdout).data).toMatchObject({
@@ -498,6 +551,83 @@ test(
   },
   WORKFLOW_BUDGET_MS
 );
+
+for (const reply of ["success", "lost"]) {
+  test(
+    `a daemon change after a ${reply} volume removal reply cannot retire the original witness`,
+    async () => {
+      const root = await fixture("", false, {
+        noHooks: true,
+        storage: { data: { kind: "persistent", scope: "worktree" } },
+        onDocker: `
+if (args[0] === "volume" && (args[1] === "rm" ||
+    (args[1] === "ls" && await Bun.file(root + "/retry").exists()))) {
+  await Bun.write(root + "/switch", "");
+}
+`,
+      });
+      const start = await up(root);
+      expect(start.code, start.stdout + start.stderr).toBe(0);
+      const [volume] = await volumes(root);
+      if (!volume) {
+        throw new Error("Missing volume before simulated removal");
+      }
+      const slot = await witnessSlot(root, volume.name);
+      const before = await savedState(root);
+      const marker = join(root, "switch");
+      let switched = 0;
+      // B answers exactly once, then A returns. Another read must not mask
+      // the observation of B adjacent to the successful or lost response.
+      storageEngine(root).setIdentity(() =>
+        existsSync(marker) && switched++ === 0
+          ? "replacement-engine"
+          : "fixture-engine"
+      );
+      if (reply === "lost") {
+        await Bun.write(join(root, "fault-volume-rm-lost"), "");
+      }
+      const removal = await removeData(root);
+      expect(removal.code, removal.stdout).toBe(1);
+      expect(JSON.parse(removal.stdout).error.detail).toEqual({
+        removedVolumes: [],
+        keptVolumes: [],
+        uncertainVolumes: [volume.name],
+      });
+      expect(removal.stdout).not.toContain("removed no data");
+      expect(switched).toBe(1);
+      expect(await volumes(root)).toEqual([]);
+      expect(await exists(slot)).toBe(true);
+      expect((await savedState(root)).retainedStorage).toEqual(
+        before.retainedStorage
+      );
+
+      // A different daemon supplying the empty retry inventory cannot
+      // acknowledge that removal either.
+      await rm(marker);
+      switched = 0;
+      await Bun.write(join(root, "retry"), "");
+      const retry = await removeData(root);
+      expect(retry.code, retry.stdout).toBe(1);
+      expect(JSON.parse(retry.stdout).error.detail.reason).toBe(
+        "compose_engine_changed"
+      );
+      expect(switched).toBe(1);
+      expect(await exists(slot)).toBe(true);
+      expect((await savedState(root)).retainedStorage).toEqual(
+        before.retainedStorage
+      );
+      storageEngine(root).setIdentity(() => "fixture-engine");
+      const restored = await removeData(root);
+      expect(restored.code, restored.stdout).toBe(0);
+      expect(JSON.parse(restored.stdout).data.absentVolumes).toEqual([
+        volume.name,
+      ]);
+      expect(await volumeRemovals(root)).toHaveLength(1);
+      expect(await exists(slot)).toBe(false);
+    },
+    WORKFLOW_BUDGET_MS
+  );
+}
 
 test(
   "a receipt save that fails after a removal keeps the enrolled witness slot; a retry forgets the gone volume and the next up starts",

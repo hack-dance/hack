@@ -415,6 +415,62 @@ up/recreate contract; down hooks run on explicit `down`.
 
 ## Saved operations and recovery
 
+For a native-format project on Compose, Hack records private fingerprints of
+the selected Docker connection and daemon when it records the first operation.
+This also applies to projects without routes, private files or persistent data.
+Hack resolves relative Docker client settings from the project checkout.
+Changing contexts or replacing the daemon behind the same socket can leave the
+original workload running, even when the new daemon lists no containers.
+
+If the Docker CLI and socket report different daemons, check the selected
+Docker context and socket before starting. For a saved project that reports
+`compose_engine_changed`, restore the original Docker context, client
+configuration and daemon. For `compose_engine_unverified`,
+first check that Docker can report its daemon ID. Then run `hack ps --json`
+for the same project and branch. If a start is pending, use
+`hack down --recover` on that daemon before trying to start again. A lost
+reply after launch does not prove that the launch failed.
+
+Once Hack records a pending operation, a failed identity check leaves the
+outcome uncertain. Under `native_compose_effect_refusal`, `engine-changed`
+means the daemon or client changed, `engine-unverified` means Hack could
+not verify it and `probe-timeout` means a Docker read ran out of time.
+Check the saved operation on the original daemon before recovery.
+
+For older projects, Hack can use an existing daemon ID, a live container from
+the saved generation or a retained volume with its recorded creation time.
+If Hack cannot identify the daemon, it reports `compose_engine_unknown`.
+The JSON error includes the saved pending operation, whether a current
+generation exists and whether a host hook is pending. It makes no claim
+about which services are running. Restore the original daemon and project
+resources before retrying.
+
+An older start may have created no resources. In that case, independently
+verify which daemon received the original command. Only if you can verify it,
+use the Hack version that wrote the older receipt on that daemon. Check
+`hack ps --json` for the same project and branch. Use `hack down --recover`
+for a pending start or `hack down` for an active generation. Confirm the
+stop before upgrading again. If you cannot verify the original daemon,
+leave the receipt intact. An older client cannot recover a version `4`
+receipt.
+
+After a confirmed stop you can change Docker daemons or contexts if the
+saved project has no storage declarations, retained data, private file
+material, ingress binding or pending work. A status check leaves the
+receipt unchanged. The next operation records the new selection.
+
+`compose_engine_timeout` means the identity check ran out of time. Check
+`hack ps --json` on the original daemon before retrying. Each identity
+read has a five-second limit. Before dispatch it also respects the
+remaining phase budget. Readiness must be observed within the startup
+budget. After a readiness or stop observation, the identity checks to
+confirm it and save the result share a separate five seconds of Docker
+inspection time. User hooks and file retirement use their own budgets.
+
+Hack checks the selection and daemon before dispatch and before recording
+completion. These checks cannot detect a switch away and back entirely between
+two observations.
+
 `open --json` returns the saved compiler-selected origin without launching a
 browser, recompiling authored input, decrypting environment values, or observing
 Docker. `open` without `--json` explicitly opens that same origin in the browser.
@@ -514,10 +570,12 @@ finish. A check that refuses keeps every volume and saved record, so `hack up`
 still works.
 
 When `docker volume rm` fails or is cancelled, Hack checks the volume again
-with a fresh, bounded request: a volume that is gone counts as removed, and one
-that cannot be read back is listed under `uncertainVolumes`. Before its stop, a
-`down --remove-data` retry drops the saved record of any recorded volume the
-engine no longer lists (`absentVolumes`), because the ordinary stop refuses
+with a fresh, bounded request on the original daemon. A volume that is gone
+counts as removed. If the daemon changes or the result cannot be verified,
+Hack lists the volume under `uncertainVolumes` and keeps its saved record,
+even if Docker reported success. Restore the original daemon before retrying.
+Before stopping the project, a `down --remove-data` retry drops the saved
+record of any volume the engine no longer lists (`absentVolumes`). An ordinary stop refuses
 when a recorded volume is missing. This also recovers a run that died after
 Docker removed a volume but before Hack saved the updated record. Dropping a
 record removes no data, and it happens only on a stopped instance with no

@@ -20,8 +20,11 @@ let dockerAvailable = false;
 let currentIds: string[] = [];
 let inspectExitCode = 0;
 const memberStates = new Map<string, string>();
+const inspectHealth = new Map<string, string>();
+const listedHealth = new Map<string, string>();
 const memberExitCodes = new Map<string, number>();
 const inspectCalls: string[][] = [];
+let onInspect: (() => void) | undefined;
 let tempDir: string | null = null;
 let originalHackHome: string | undefined;
 let markerBeforeRegistrationFile: string | null = null;
@@ -71,6 +74,7 @@ const shellMock = await registerScopedModuleMock({
         expect(command[3]).toContain('index .HostConfig "Tmpfs"');
         const ids = [...command.slice(4)];
         inspectCalls.push(ids);
+        onInspect?.();
         const returnedIds = inspectExitCode === 0 ? ids : ids.slice(0, 1);
         return {
           stdout: returnedIds
@@ -113,7 +117,10 @@ beforeEach(async () => {
   inspectExitCode = 0;
   memberStates.clear();
   memberExitCodes.clear();
+  inspectHealth.clear();
+  listedHealth.clear();
   inspectCalls.length = 0;
+  onInspect = undefined;
 });
 
 afterEach(async () => {
@@ -323,6 +330,9 @@ function makePsRow(opts: { readonly id: string }): Record<string, string> {
     ID: opts.id,
     State: memberStates.get(opts.id) ?? "running",
     Status: "Up 10 seconds",
+    ...(listedHealth.has(opts.id)
+      ? { HealthStatus: listedHealth.get(opts.id) ?? "" }
+      : {}),
     Names: `container-${opts.id}`,
     Ports: "3000/tcp",
     Labels: [
@@ -338,12 +348,12 @@ function makeInspectRow(opts: {
 }): Record<string, unknown> {
   return {
     Memory: opts.id === "aaaaaaaaaaaa" ? 536_870_912 : 0,
-    Id: `${opts.id}${"0".repeat(52)}`,
+    Id: opts.id.padEnd(64, "0"),
     State: {
       Status: memberStates.get(opts.id) ?? "running",
       ExitCode: memberExitCodes.get(opts.id) ?? 0,
       StartedAt: "2026-01-01T00:00:00.000000111Z",
-      Health: { Status: "healthy" },
+      Health: { Status: inspectHealth.get(opts.id) ?? "healthy" },
     },
     Config: {
       Image: `image:${opts.id}`,
@@ -465,4 +475,205 @@ test("event refresh reinspects changed and terminated IDs without polling unchan
       ?.observation?.exitCode
   ).toBe(2);
   expect(inspectCalls).toEqual([[job, api], [job], [job]]);
+});
+
+test("event refresh follows health changes on a running ID without polling stable peers", async () => {
+  dockerAvailable = true;
+  const web = "aaaaaaaaaaaa";
+  const peer = "bbbbbbbbbbbb";
+  currentIds = [web, peer];
+  const cache = createRuntimeInspectCache();
+  const refresh = async () => {
+    const result = await readRuntimeProjects({
+      includeGlobal: true,
+      inspectCache: cache,
+      forceInspect: false,
+    });
+    return result.runtime[0]?.services.get(`service-${web}`)?.containers[0]
+      ?.observation;
+  };
+  inspectHealth.set(web, "starting");
+  expect((await refresh())?.health).toBe("starting");
+  // Older clients may omit HealthStatus on ps, even during startup.
+  expect((await refresh())?.health).toBe("starting");
+  inspectHealth.set(web, "healthy");
+  expect((await refresh())?.health).toBe("healthy");
+  expect(await refresh()).toBeNull();
+
+  listedHealth.set(web, "unhealthy");
+  inspectHealth.set(web, "unhealthy");
+  expect((await refresh())?.health).toBe("unhealthy");
+  listedHealth.set(web, "healthy");
+  expect((await refresh())?.health).toBe("unhealthy");
+  inspectHealth.set(web, "healthy");
+  expect((await refresh())?.health).toBe("healthy");
+  expect(await refresh()).toBeNull();
+  expect(inspectCalls).toEqual([
+    [web, peer],
+    [web],
+    [web],
+    [web],
+    [web],
+    [web],
+  ]);
+});
+
+test("a new health signal on the same running ID requests a fresh inspect", async () => {
+  dockerAvailable = true;
+  const id = "aaaaaaaaaaaa";
+  currentIds = [id];
+  const inspectCache = createRuntimeInspectCache();
+  const options = { includeGlobal: true, inspectCache, forceInspect: false };
+  await readRuntimeProjects(options);
+  listedHealth.set(id, "starting");
+  inspectHealth.set(id, "starting");
+  const result = await readRuntimeProjects(options);
+  const current = result.runtime[0]?.services.get(`service-${id}`)
+    ?.containers[0];
+  expect(current?.observation?.health).toBe("starting");
+  expect(inspectCalls).toEqual([[id], [id]]);
+});
+
+test("a health event rechecks its ID even when ps omits health and a second event arrives mid-inspect", async () => {
+  dockerAvailable = true;
+  const web = "a".repeat(64);
+  const peer = "b".repeat(64);
+  currentIds = [web, peer];
+  const inspectCache = createRuntimeInspectCache();
+  const refresh = async () => {
+    const result = await readRuntimeProjects({
+      includeGlobal: true,
+      inspectCache,
+      forceInspect: false,
+    });
+    return result.runtime[0]?.services.get(`service-${web}`)?.containers[0]
+      ?.observation?.health;
+  };
+  expect(await refresh()).toBe("healthy");
+  inspectCache.pendingHealth.add(web);
+  onInspect = () => {
+    onInspect = undefined;
+    inspectCache.pendingHealth.add(web);
+  };
+  expect(await refresh()).toBe("healthy");
+  inspectHealth.set(web, "unhealthy");
+  expect(await refresh()).toBe("unhealthy");
+  inspectHealth.set(web, "healthy");
+  expect(await refresh()).toBe("healthy");
+  expect(await refresh()).toBeUndefined();
+  expect(inspectCalls).toEqual([[web, peer], [web], [web], [web]]);
+  inspectCache.pendingHealth.add(web);
+  currentIds = [peer];
+  await refresh();
+  expect(inspectCache.pendingHealth.size).toBe(0);
+  expect(inspectCache.entries.has(web)).toBe(false);
+});
+
+test("a partial first inspect keeps ps labels but cannot prove running, even without HealthStatus", async () => {
+  dockerAvailable = true;
+  const first = "aaaaaaaaaaaa";
+  const web = "bbbbbbbbbbbb";
+  currentIds = [first, web];
+  inspectHealth.set(first, "starting");
+  const inspectCache = createRuntimeInspectCache();
+  const { buildProjectViews } = await import("../src/lib/project-views.ts");
+  const read = async (cached = true) => {
+    const result = await readRuntimeProjects({
+      includeGlobal: true,
+      ...(cached ? { inspectCache, forceInspect: false } : {}),
+    });
+    const [view] = await buildProjectViews({
+      registryProjects: [],
+      runtime: result.runtime,
+      runtimeOk: result.ok,
+      filter: null,
+      includeUnregistered: true,
+    });
+    return view?.observation?.services.find(
+      (row) => row.name === `service-${web}`
+    );
+  };
+  inspectExitCode = 1;
+  for (const cached of [false, true]) {
+    expect(await read(cached)).toMatchObject({
+      state: "unknown",
+      ready: null,
+      health: null,
+    });
+  }
+  listedHealth.set(web, "starting");
+  expect((await read())?.state).toBe("unknown");
+  expect(inspectCache.entries.has(web)).toBe(false);
+  listedHealth.delete(web);
+  expect((await read())?.state).toBe("unknown");
+  inspectExitCode = 0;
+  for (const malformed of ["none", "STARTING", "unknown", ""]) {
+    inspectHealth.set(web, malformed);
+    expect(await read()).toMatchObject({
+      state: "unknown",
+      ready: null,
+      health: null,
+    });
+  }
+  inspectHealth.set(web, "healthy");
+  expect(await read()).toMatchObject({ state: "running", health: "healthy" });
+  expect(inspectCache.pendingHealth.size).toBe(0);
+});
+
+test("an incomplete health recheck cannot promote a starting service to running", async () => {
+  dockerAvailable = true;
+  const first = "aaaaaaaaaaaa";
+  const web = "bbbbbbbbbbbb";
+  currentIds = [first, web];
+  const inspectCache = createRuntimeInspectCache();
+  const { buildProjectViews } = await import("../src/lib/project-views.ts");
+  const refresh = async () => {
+    const result = await readRuntimeProjects({
+      includeGlobal: true,
+      inspectCache,
+      forceInspect: false,
+    });
+    const [view] = await buildProjectViews({
+      registryProjects: [],
+      runtime: result.runtime,
+      runtimeOk: result.ok,
+      filter: null,
+      includeUnregistered: true,
+    });
+    return {
+      container: result.runtime[0]?.services.get(`service-${web}`)
+        ?.containers[0],
+      service: view?.observation?.services.find(
+        (s) => s.name === `service-${web}`
+      ),
+      state: view?.observation?.state,
+    };
+  };
+
+  inspectHealth.set(first, "starting");
+  inspectHealth.set(web, "starting");
+  expect((await refresh()).service?.state).toBe("starting");
+  inspectExitCode = 1; // Only the first requested container returns evidence.
+  for (const listed of ["", "", "unhealthy"]) {
+    listedHealth.set(web, listed);
+    const missing = await refresh();
+    expect(missing.container?.state).toBe("running");
+    expect(missing.container?.image).toBe(`image:${web}`);
+    expect(missing.container?.observation).toBeNull();
+    expect(missing.service).toMatchObject({
+      state: "unknown",
+      health: null,
+      ready: null,
+      started_at: null,
+    });
+    expect(missing.state).toBe("unknown");
+  }
+  inspectExitCode = 0;
+  listedHealth.set(web, "healthy");
+  inspectHealth.set(web, "healthy");
+  inspectHealth.set(first, "healthy");
+  const recovered = await refresh();
+  expect(recovered.service?.health).toBe("healthy");
+  expect(recovered.state).toBe("running");
+  expect(inspectCalls).toEqual(Array.from({ length: 5 }, () => [first, web]));
 });

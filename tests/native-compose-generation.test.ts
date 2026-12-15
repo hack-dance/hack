@@ -154,6 +154,99 @@ async function rejected(effect: Promise<unknown>, code: string) {
   await expect(effect).rejects.toMatchObject({ code });
 }
 
+const binding = { daemon: "a".repeat(64), selection: "b".repeat(64) };
+
+test("an engine-bound receipt rejects malformed identity and storage versions before mutation", async () => {
+  const owner = await store(await fixture());
+  await activateWithStorage(owner);
+  const file = receiptPath(owner);
+  const legacy = await Bun.file(file).json();
+  const valid = { ...legacy, version: 4, stateVersion: 2, engine: binding };
+  await writeFile(file, JSON.stringify(valid));
+  const bound = await owner.loadCurrent();
+  expect(bound.engine).toEqual(binding);
+  expect(Object.isFrozen(bound.engine)).toBe(true);
+  expect(bound.retainedStorage).toEqual([volumeFact(owner)]);
+  for (const change of [
+    { engine: undefined },
+    { engine: { daemon: "bad", selection: binding.selection } },
+    { engine: { ...binding, selection: "invalid" } },
+    { engine: { ...binding, extra: true } },
+    { stateVersion: undefined },
+    { stateVersion: 1 },
+    { stateVersion: 3 },
+    { stateVersion: 4 },
+    { version: 2 },
+    { extra: true },
+  ]) {
+    const bad = JSON.stringify({ ...valid, ...change });
+    await writeFile(file, bad);
+    await rejected(owner.loadCurrent(), "E_NATIVE_COMPOSE_STATE");
+    let entered = false;
+    await rejected(
+      owner.withMutation(async () => {
+        entered = true;
+      }),
+      "E_NATIVE_COMPOSE_STATE"
+    );
+    expect(entered).toBe(false);
+    expect(await Bun.file(file).text()).toBe(bad);
+  }
+});
+
+test("cancellation at final publication keeps the bound intent and an unbound stop cannot clear it", async () => {
+  const owner = await store(await fixture());
+  let ran = false;
+  await owner.withMutation(async (mutation) => {
+    const generation = await publish(mutation);
+    await rejected(
+      mutation.runEffect({
+        generation,
+        operation: "up",
+        engine: {
+          binding,
+          assertCurrent: async () => {},
+          assertCompletion: async () => {},
+          assertId: () => {},
+          assertActive() {
+            if (ran) {
+              throw new Error("cancelled after final staging");
+            }
+          },
+        },
+        assertFresh: async () => {},
+        assertOwned: async () => {},
+        effect: async () => {
+          ran = true;
+          return { outcome: "complete", value: 0 };
+        },
+      }),
+      "E_NATIVE_COMPOSE_UNCERTAIN"
+    );
+    expect(ran).toBe(true);
+    const pending = await owner.loadCurrent();
+    expect(pending.generation).toBeNull();
+    expect(pending.pending?.operation).toBe("up");
+    expect(pending.engine).toEqual(binding);
+    let stopped = false;
+    await rejected(
+      mutation.runEffect({
+        generation,
+        operation: "down",
+        recoverPending: true,
+        assertOwned: async () => {},
+        effect: async () => {
+          stopped = true;
+          return { outcome: "complete", value: 0 };
+        },
+      }),
+      "E_NATIVE_COMPOSE_STATE"
+    );
+    expect(stopped).toBe(false);
+    expect((await owner.loadCurrent()).pending).toEqual(pending.pending);
+  });
+});
+
 const VOLUME_CREATED = "2026-10-08T00:00:00.123456789Z";
 const VOLUME_REBORN = "2026-10-08T00:00:01.123456789Z";
 function volumeFact(owner: NativeComposeGenerationStore) {

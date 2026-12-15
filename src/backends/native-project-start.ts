@@ -223,6 +223,7 @@ import { selectNativeProjectRestore } from "./native-project-restore.ts";
 import { selectNativeRetainedImages } from "./native-project-retained-images.ts";
 import {
   confirmRunningRetainedGraph,
+  preflightAfterFailedStart,
   preflightNativeRetainedStartup,
   recordLostRemovalOf,
   reselectNativeRetainedStartup,
@@ -314,6 +315,7 @@ import {
 } from "./native-service-exit-monitor.ts";
 import {
   markNativeStartLeaseRefusal,
+  NATIVE_START_LEASE_WAIT_SECONDS,
   nativeStartLeaseRefusal,
 } from "./native-start-lease.ts";
 import {
@@ -575,6 +577,8 @@ type Dependencies = {
   classifyLostProvider: typeof classifyNativeLostProvider;
   /** How long a start waits for such an owner to go (HACK-2572). */
   endedBootOwnerWaitMs: number;
+  /** Bound the wait for a failed start's own stop before retrying (HACK-2774). */
+  failedStartDeadline: () => AbortSignal;
   /**
    * Whether a connection through one published loopback port reaches its
    * service now, from the guest relay's acknowledgement; the ready line and
@@ -619,6 +623,8 @@ const DEFAULTS: Dependencies = {
   watchPool: watchNativeStartPool,
   classifyLostProvider: classifyNativeLostProvider,
   endedBootOwnerWaitMs: NATIVE_ENDED_BOOT_OWNER_WAIT_MS,
+  failedStartDeadline: () =>
+    AbortSignal.timeout(NATIVE_START_LEASE_WAIT_SECONDS * 1000),
   publishedPortReached: nativePublishedPortReached,
 };
 /**
@@ -2329,6 +2335,7 @@ function retainedStartupSelection(opts: {
   };
 }
 async function selectNativeStartup(opts: {
+  readonly failedStartDeadline: () => AbortSignal;
   readonly runtime: NativeRuntimeSelection;
   readonly scope: NativeProjectRunScope;
   readonly restore?: NativeProjectRun;
@@ -2373,12 +2380,14 @@ async function selectNativeStartup(opts: {
     onSleeping?: (sleeping: {
       readonly services: string[];
       readonly containers: WokenContainerIdentity | null;
-    }) => void
+    }) => void,
+    onFailedStop?: () => void
   ) => {
     const extension = await selectNativeGraphExtension({
       ...opts,
       run,
       onSleeping,
+      onFailedStop,
     });
     return extension
       ? {
@@ -2423,41 +2432,59 @@ async function selectNativeStartup(opts: {
       signal: opts.signal,
     }).catch(async (error: unknown) => {
       if (
-        !(opts.restore || opts.targets?.length) &&
-        error instanceof NativeRuntimeRequestError &&
-        error.nativeCode === "graph_foreground_owner_running"
+        opts.restore ||
+        opts.targets?.length ||
+        !(error instanceof NativeRuntimeRequestError) ||
+        error.nativeCode !== "graph_foreground_owner_running"
       ) {
-        let sleepingInfo:
-          | {
-              readonly services: string[];
-              readonly containers: WokenContainerIdentity | null;
-            }
-          | undefined;
-        const selected = await extend(retained, (sleeping) => {
-          sleepingInfo = sleeping;
-        }).catch((refusal: unknown) => {
-          if (refusal instanceof HackCliError) {
-            throw refusal;
+        throw error;
+      }
+      let sleepingInfo:
+        | {
+            readonly services: string[];
+            readonly containers: WokenContainerIdentity | null;
           }
-          return undefined;
+        | undefined;
+      let failedStop = false;
+      const selected = await extend(
+        retained,
+        (sleeping) => {
+          sleepingInfo = sleeping;
+        },
+        error.nativeCauseCode === undefined && error.stopSignal === undefined
+          ? () => {
+              failedStop = true;
+            }
+          : undefined
+      ).catch((refusal: unknown) => {
+        if (refusal instanceof HackCliError) {
+          throw refusal;
+        }
+        return undefined;
+      });
+      if (failedStop) {
+        return await preflightAfterFailedStart({
+          ...opts,
+          run: retained,
+          expiry: opts.failedStartDeadline(),
         });
-        if (sleepingInfo !== undefined) {
-          return {
-            retained,
-            restore: undefined,
-            selection,
-            retainedFlags: [] as string[],
-            extension: undefined,
-            wakeSleeping: {
-              run: retained,
-              services: sleepingInfo.services,
-              containers: sleepingInfo.containers,
-            },
-          };
-        }
-        if (selected) {
-          return { ...selected, wakeSleeping: undefined };
-        }
+      }
+      if (sleepingInfo !== undefined) {
+        return {
+          retained,
+          restore: undefined,
+          selection,
+          retainedFlags: [] as string[],
+          extension: undefined,
+          wakeSleeping: {
+            run: retained,
+            services: sleepingInfo.services,
+            containers: sleepingInfo.containers,
+          },
+        };
+      }
+      if (selected) {
+        return { ...selected, wakeSleeping: undefined };
       }
       throw error;
     });
@@ -2547,7 +2574,26 @@ function nativeGraphStillStarting() {
   });
 }
 
+// The runtime writes the failure against the attempt's container generation
+// before replacing started-observed. A lease-free read can see either update.
+const FAILED_START_PHASES = new Set([
+  "started-observed",
+  "failed-retained",
+  "cleanup-intent",
+  "stopped-data-retained",
+]);
+function stoppingAfterFailedStart(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    isRecord(value.receipt) &&
+    typeof value.receipt.phase === "string" &&
+    FAILED_START_PHASES.has(value.receipt.phase) &&
+    nativeFailureAfterStarted(value) !== undefined
+  );
+}
+
 async function selectNativeGraphExtension(opts: {
+  readonly onFailedStop?: () => void;
   readonly runtime: NativeRuntimeSelection;
   readonly scope: NativeProjectRunScope;
   readonly run: NativeProjectRun;
@@ -2591,6 +2637,20 @@ async function selectNativeGraphExtension(opts: {
     if (!isNativeProviderBusy(error)) {
       throw error;
     }
+    // A failed start can hold the lease for the whole stop. Only use a
+    // lease-free status to recognize that wait, never to select a live graph.
+    if (opts.onFailedStop) {
+      const status = await observeStartingNativeProjectGraph({
+        runtime: opts.runtime,
+        projectRoot: opts.scope.projectRoot,
+        run,
+        invoke: opts.invoke,
+        signal: opts.signal,
+      }).catch(() => undefined);
+      if (stoppingAfterFailedStart(status)) {
+        return status;
+      }
+    }
     // The append holds the mutation lease while its owner answers controls.
     rejectStarting(await askOwner(2000).catch(() => undefined));
     return await inspect();
@@ -2602,6 +2662,11 @@ async function selectNativeGraphExtension(opts: {
     !isRecord(snapshot.receipt)
   ) {
     throw unconfirmed("the targeted start owner");
+  }
+  // The owner may already have finished while the inspection was waiting.
+  if (opts.onFailedStop && stoppingAfterFailedStart(snapshot)) {
+    opts.onFailedStop();
+    return undefined;
   }
   if (snapshot.receipt.phase === "stopped-data-retained") {
     return undefined;
@@ -4059,6 +4124,7 @@ async function startNativeProjectAttempt(
   await refusePendingFreshStart(opts.restore, opts.scope, deps.loadRestart);
   const select = () =>
     selectNativeStartup({
+      failedStartDeadline: deps.failedStartDeadline,
       runtime: opts.runtime,
       scope: opts.scope,
       restore: opts.restore,

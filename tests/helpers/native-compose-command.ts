@@ -181,6 +181,9 @@ const engine=root+"/engine";
 const volumes=root+"/volumes";
 ${opts.onDocker ?? ""}
 ${opts.storage ? nativeComposeStorageDockerFixtureScript(root) : ""}
+if (args[0]==="info" && args[1]==="--format" && args[2]==="{{json .ID}}") {
+  console.log(JSON.stringify("fixture-engine"));process.exit(0);
+}
 const oneoff=${opts.oneoff === true};
 // Replay the ownership fixture's next-query placeholder at a chosen command boundary.
 const placeholderFile=Bun.file(root+"/restart-placeholder-next-query");
@@ -321,6 +324,8 @@ export async function invoke(
    */
   extraEnv: Readonly<Record<string, string>> = {},
   capture: {
+    /** Exercise --path from a different directory inside the fixture. */
+    readonly cwd?: string;
     /**
      * Write the CLI's stderr straight to this file instead of a pipe, so the
      * Docker stand-in can read diagnostics the CLI has already written.
@@ -337,7 +342,7 @@ export async function invoke(
       ...args,
     ],
     {
-      cwd: root,
+      cwd: capture.cwd ?? root,
       // Private HOME (`<root>/user-home`) and isolated Docker client config.
       env: privateCliEnv({
         root,

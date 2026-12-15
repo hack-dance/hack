@@ -1,6 +1,30 @@
 import { expect, test } from "bun:test";
 import { readContainerState } from "../src/lib/runtime-service-state.ts";
 
+test("a malformed health check does not confirm a running member", () => {
+  for (const Health of [
+    { Status: "none" },
+    { Status: "" },
+    { Status: "STARTING" },
+    { Status: "unknown" },
+    { Status: 1 },
+    {},
+    "healthy",
+  ]) {
+    expect(readContainerState({ Status: "running", Health })).toBeNull();
+  }
+  expect(readContainerState({ Status: "running", Health: null })).toMatchObject(
+    {
+      state: "running",
+      health: null,
+    }
+  );
+  expect(readContainerState({ Status: "running" })?.health).toBeNull();
+  expect(
+    readContainerState({ Status: "exited", ExitCode: 2, Health: {} })?.exitCode
+  ).toBe(2);
+});
+
 test("inspect state exposes exit codes only for terminated containers", () => {
   expect(
     readContainerState({

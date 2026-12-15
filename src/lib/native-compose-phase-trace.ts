@@ -3,6 +3,7 @@ import { writeSync } from "node:fs";
 
 export const NATIVE_COMPOSE_PHASE_TRACE = "HACK_NATIVE_COMPOSE_PHASE_TRACE";
 const PHASES = [
+  "engine.identity",
   "oneoff.post-remove-owned",
   "oneoff.post-remove-fresh",
   "oneoff.post-remove-guard",

@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   mkdir,
@@ -12,6 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { CLI_COMPILE_DEFINE_ARGS } from "../scripts/lib/cli-compile-define.ts";
 import { beginNativeProjectFinalization } from "../src/backends/native-project-finalization.ts";
 import {
   beginNativeProjectStartupObservation,
@@ -39,10 +40,73 @@ import { waitForFileContent } from "./helpers/wait-for-file-content.ts";
  */
 
 const roots: string[] = [];
-const entrypoint = resolve("index.ts");
+const entrypoint = resolve(import.meta.dir, "..", "index.ts");
+
+// Compile the current CLI once for the command cases. The two tests of the
+// source CLI still run index.ts. Every case owns its HOME and stub runtime.
+let buildRoot = "";
+let cliBinary = "";
+beforeAll(async () => {
+  buildRoot = await realpath(
+    await mkdtemp(join(tmpdir(), "hack-refusal-build-"))
+  );
+  const outfile = join(buildRoot, "hack");
+  const build = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "build",
+      resolve(import.meta.dir, "..", "index.ts"),
+      "--compile",
+      ...CLI_COMPILE_DEFINE_ARGS,
+      "--no-compile-autoload-dotenv",
+      "--no-compile-autoload-bunfig",
+      "--no-compile-autoload-tsconfig",
+      "--no-compile-autoload-package-json",
+      "--bytecode",
+      "--format=esm",
+      "--outfile",
+      outfile,
+    ],
+    {
+      // Bun stages transient build files in its working directory.
+      cwd: buildRoot,
+      env: privateCliEnv({ root: buildRoot }),
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "pipe",
+      timeout: 120_000,
+      killSignal: "SIGKILL",
+    }
+  );
+  try {
+    const [code, stderr] = await Promise.all([
+      build.exited,
+      new Response(build.stderr).text(),
+    ]);
+    if (code !== 0 || build.signalCode !== null) {
+      throw new Error(
+        `Refusal CLI build failed (exit=${code} signal=${build.signalCode ?? "none"}): ${stderr.slice(-400)}`
+      );
+    }
+    cliBinary = outfile;
+  } finally {
+    if (build.exitCode === null && build.signalCode === null) {
+      build.kill("SIGKILL");
+    }
+    await build.exited;
+  }
+}, 125_000);
+
+afterAll(async () => {
+  if (buildRoot) {
+    await rm(buildRoot, { recursive: true, force: true });
+  }
+});
+
 /** A JavaScript stack frame as Bun prints it. */
 const STACK_FRAME = /^\s+at /m;
-/** A source CLI spawn can take several seconds on a loaded runner. */
+/** A CLI spawn can take several seconds on a loaded runner. */
 const SPAWN_TIMEOUT_MS = 60_000;
 const COMPOSE = JSON.stringify({
   services: { web: { image: `sha256:${"e".repeat(64)}` } },
@@ -237,13 +301,13 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 async function cli(opts: {
   readonly fixture: Fixture;
   readonly machineCommand?: boolean;
+  readonly source?: boolean;
   readonly args: readonly string[];
   readonly env?: Record<string, string>;
 }) {
   const child = Bun.spawn(
     [
-      process.execPath,
-      entrypoint,
+      ...(opts.source ? [process.execPath, entrypoint] : [cliBinary]),
       ...(opts.machineCommand ? [] : ["--path", opts.fixture.project]),
       ...opts.args,
     ],
@@ -503,8 +567,7 @@ async function interruptTargetedUp({ json, outcome }: TargetedInterrupt) {
   await writeFile(join(f.root, "stub", "append-cancel"), outcome);
   const child = Bun.spawn(
     [
-      process.execPath,
-      entrypoint,
+      cliBinary,
       "--path",
       f.project,
       "up",
@@ -952,6 +1015,7 @@ test(
       ],
     });
     const result = await cli({
+      source: true,
       fixture: f,
       args: ["up", "-d", "--json"],
       env: SHARED,
@@ -979,6 +1043,7 @@ test(
       )
     ).toBe(true);
     const down = await cli({
+      source: true,
       fixture: f,
       args: ["down", "--json"],
       env: SHARED,
@@ -1092,6 +1157,7 @@ test(
     await unlink(join(f.root, "stub/runtime-up.out"));
     await f.fail("runtime up", pin);
     const detached = await cli({
+      source: true,
       fixture: f,
       args: ["up", "-d", "--json"],
       env: SHARED,
@@ -1102,14 +1168,18 @@ test(
     expect(detached.output).not.toContain("synthetic-private");
     await savedRun(f);
     await f.fail("graph status", pin);
-    const ps = await cli({ fixture: f, args: ["ps", "--json"] });
+    const ps = await cli({ source: true, fixture: f, args: ["ps", "--json"] });
     expect(ps.code).toBe(0);
     expect(JSON.parse(ps.stdout)).toMatchObject({
       ok: true,
       data: { status: "provider_pin_changed", run: run.run, items: [] },
     });
     await f.fail("graph refresh-dependencies", pin);
-    const exec = await cli({ fixture: f, args: ["exec", "web", "--", "true"] });
+    const exec = await cli({
+      source: true,
+      fixture: f,
+      args: ["exec", "web", "--", "true"],
+    });
     expect(exec.code).toBe(1);
     expect(exec.output).toContain("provider_pin_changed");
     expect(exec.output).toContain(nativeProviderPinMessage());
@@ -1724,18 +1794,15 @@ test.each(["fetch", "graph", "hook", "build"] as const)(
         })
       );
     }
-    const child = Bun.spawn(
-      [process.execPath, entrypoint, "--path", f.project, "up"],
-      {
-        cwd: f.project,
-        // No HACK_NATIVE_BUILDS: builds are on by default (HACK-2532).
-        env: f.env(SHARED),
-        detached: true,
-        stdout: "pipe",
-        stderr: "pipe",
-        timeout: SPAWN_TIMEOUT_MS - 5000,
-      }
-    );
+    const child = Bun.spawn([cliBinary, "--path", f.project, "up"], {
+      cwd: f.project,
+      // No HACK_NATIVE_BUILDS: builds are on by default (HACK-2532).
+      env: f.env(SHARED),
+      detached: true,
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: SPAWN_TIMEOUT_MS - 5000,
+    });
     const stdout = new Response(child.stdout).text();
     const stderr = new Response(child.stderr).text();
     try {

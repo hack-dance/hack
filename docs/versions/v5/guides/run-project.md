@@ -12,9 +12,23 @@ hack open
 hack restart web
 ```
 
+For a native-format project on Compose, keep using the same Docker context
+and daemon. If Hack reports a change, restore the original Docker settings
+and daemon, then run `hack ps --json` for the same project and branch.
+An empty list on another daemon can hide services that are still running.
+After a confirmed stop, a project without storage, private files or routes
+can start on a new daemon. If an older project reports
+`compose_engine_unknown`, follow the [saved project recovery steps](../../reference/native-compose-commands.md#saved-operations-and-recovery).
+
 Replace `web` with a declared service. Restarting one service skips the project
 lifecycle; read the [command reference](../../reference/cli.md) before relying on
 hooks or implicit dependencies. Check the app after a restart.
+
+A Compose container can be running while its health check is still starting.
+Use `hack projects --json` to see each service's `state`, `health` and `ready`.
+A service waiting on a health check shows `starting`. An unhealthy service
+shows `degraded`. If Hack cannot inspect the service, its state can be
+`unknown`. A `null` value for `ready` means Hack cannot confirm readiness.
 
 ### Route serving and DNS status
 
@@ -137,6 +151,11 @@ export or import used. These commands work on Compose only; see
 [Data backup](https://github.com/hack-dance/hack/blob/next/docs/reference/data-backup.md).
 
 ## Native backend
+
+If a service fails while a native Compose project is warming up, `hack ps`
+names the failed service. Fix the cause, then run `hack up -d` again. Hack
+waits for the failed start to finish stopping and keeps the project's data.
+If Hack cannot confirm the stop, check `hack ps` and retry in a few seconds.
 
 Native starts and restarts the whole project. Use the [native command table and
 startup limits](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md) for the supported forms, refusal codes,

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { isRecord } from "../src/lib/guards.ts";
 import { openNativeComposeGenerationStore } from "../src/lib/native-compose-generation.ts";
-import { fixture, invoke, state } from "./helpers/native-compose-command.ts";
+import { fixture, invoke } from "./helpers/native-compose-command.ts";
 import { createStorageEngineFixture } from "./helpers/native-compose-storage-engine.ts";
 
 const storageEngine = createStorageEngineFixture();
@@ -18,6 +18,17 @@ function command(root: string, args = ["up", "--detach", "--json"]) {
   return invoke(root, args, 30_000, COMMAND_BUDGET_MS, {
     DOCKER_HOST: storageEngine(root).host,
   });
+}
+
+/** Status must select the same socket as startup and stop, even when the
+ * stand-in CLI reports the same daemon ID without a socket. */
+async function state(root: string) {
+  const engine = storageEngine(root);
+  const before = engine.reads();
+  const result = await command(root, ["ps", "--json"]);
+  expect(result.code, result.stdout + result.stderr).toBe(0);
+  expect(engine.reads()).toBeGreaterThan(before);
+  return JSON.parse(result.stdout).data;
 }
 
 type Volume = {

@@ -71,6 +71,7 @@ else {
 import {appendFileSync,writeFileSync} from "node:fs";
 const args=process.argv.slice(2);
 appendFileSync(${JSON.stringify(join(root, "commands"))},JSON.stringify(args)+"\\n");
+if(JSON.stringify(args)===JSON.stringify(["info","--format","{{json .ID}}"])) {console.log(JSON.stringify("fixture-engine"));process.exit(0);}
 if(!(args[0]==="info"||(["container","volume","network"].includes(args[0])&&["ls","inspect"].includes(args[1])))) writeFileSync(${JSON.stringify(join(root, "engine-effect"))},"unexpected mutation");
 process.exit(23);
 `
@@ -142,8 +143,9 @@ test.each([
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
-  expect(commands).toHaveLength(1);
-  expect(commands[0]?.slice(0, 2)).toEqual(["container", "ls"]);
+  expect(commands).toHaveLength(2);
+  expect(commands[0]).toEqual(["info", "--format", "{{json .ID}}"]);
+  expect(commands[1]?.slice(0, 2)).toEqual(["container", "ls"]);
 }, 20_000);
 
 test("custom-network oneoff with declared storage refuses before the engine dependency check", async () => {

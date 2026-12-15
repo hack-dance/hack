@@ -39,6 +39,7 @@ const autoRegisterCalls: RuntimeProject[][] = [];
 const runtimeReadCalls: Array<{
   readonly forceInspect?: boolean;
   readonly includeGlobal: boolean;
+  readonly inspectCache?: { readonly pendingHealth: Set<string> };
 }> = [];
 let runtimeReadOverride: (() => Promise<(typeof runtimeQueue)[number]>) | null =
   null;
@@ -67,6 +68,7 @@ const runtimeProjectsMock = await registerScopedModuleMock({
     },
     createRuntimeInspectCache: () => ({
       entries: new Map(),
+      pendingHealth: new Set(),
       diagnostics: {
         inspectCalls: 0,
         inspectIds: 0,
@@ -143,6 +145,20 @@ beforeEach(() => {
 afterAll(() => {
   runtimeProjectsMock.deactivate();
   runtimeHealthMock.deactivate();
+});
+
+test("coalesced health events retain each distinct inspection target", async () => {
+  const cache = createRuntimeCache({});
+  const first = "a".repeat(64);
+  const second = "b".repeat(64);
+  cache.noteHealthChange(first);
+  cache.noteHealthChange(second);
+  cache.noteHealthChange(first);
+  await cache.refresh({ reason: "event", forceInspect: false });
+  expect(runtimeReadCalls[0]?.forceInspect).toBe(false);
+  expect(runtimeReadCalls[0]?.inspectCache?.pendingHealth).toEqual(
+    new Set([first, second])
+  );
 });
 
 test("runtime cache refresh records healthy snapshot", async () => {

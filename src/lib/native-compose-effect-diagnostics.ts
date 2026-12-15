@@ -95,6 +95,8 @@ export type NativeComposeEffectRefusal = {
     | "helper-storage-mount"
     | "helper-policy-stability"
     | "engine-inventory-changed"
+    | "engine-changed"
+    | "engine-unverified"
     | "unclassified";
 };
 
@@ -178,6 +180,8 @@ const reasons: readonly NativeComposeEffectRefusal["reason"][] = [
   "helper-storage-mount",
   "helper-policy-stability",
   "engine-inventory-changed",
+  "engine-changed",
+  "engine-unverified",
   "unclassified",
 ];
 
@@ -267,18 +271,30 @@ export function markNativeComposeEngineInventoryRefusal(error: object): void {
   engineInventoryRefusals.add(error);
 }
 
+type EngineRefusal = "engine-changed" | "engine-unverified" | "probe-timeout";
+const engineRefusals = new WeakMap<object, EngineRefusal>();
+
+/** Preserve the cause if an armed operation wraps this failure as uncertain. */
+export function markNativeComposeEngineRefusal(
+  error: object,
+  reason: EngineRefusal
+): void {
+  engineRefusals.set(error, reason);
+}
+
 /** The reason of a refusal marked by its issuer, read without touching the error's properties. */
 function markedRefusalReason(
   error: unknown
-): "storage-budget" | "engine-inventory-changed" | null {
+): "storage-budget" | "engine-inventory-changed" | EngineRefusal | null {
   if (storageBudgetRefusal(error)) {
     return "storage-budget";
   }
-  return typeof error === "object" &&
-    error !== null &&
-    engineInventoryRefusals.has(error)
+  if (typeof error !== "object" || error === null) {
+    return null;
+  }
+  return engineInventoryRefusals.has(error)
     ? "engine-inventory-changed"
-    : null;
+    : (engineRefusals.get(error) ?? null);
 }
 
 /** Classify only a trusted error class's own closed data property; never invoke error getters. */

@@ -716,6 +716,7 @@ export async function prepareNativeComposeSavedRunRouting(input: {
  * before arming rolls back new claims; closing after arming retains uncertainty.
  */
 export async function prepareNativeComposeRouteOwner(input: {
+  readonly assertEngineId?: (id: string) => void;
   readonly owner: Owner;
   readonly generationId: string;
   readonly document: Document;
@@ -761,6 +762,7 @@ export async function prepareNativeComposeRouteOwner(input: {
       signal: opts.signal,
     })
   );
+  opts.assertEngineId?.(ingress.engineId);
   if (saved.some((value) => !sameBinding(value.binding, ingress))) {
     return refused();
   }

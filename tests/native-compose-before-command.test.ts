@@ -111,7 +111,8 @@ else {
     `#!${process.execPath}
 import {appendFile} from "node:fs/promises";
 await appendFile(${JSON.stringify(join(root, "docker-requests"))},JSON.stringify(process.argv.slice(2))+"\\n");
-// Refuse at the first read-only ownership query, after private publication.
+if (process.argv[2]==="info") {console.log(JSON.stringify("fixture-engine"));process.exit(0);}
+// Refuse at the first read-only inventory query, after private publication.
 process.exit(23);
 `
   );
@@ -207,8 +208,9 @@ test("source CLI refreshes managed values and local external bindings after befo
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
-  expect(requests).toHaveLength(1);
-  expect(requests[0].slice(0, 2)).toEqual(["container", "ls"]);
+  expect(requests).toHaveLength(2);
+  expect(requests[0]).toEqual(["info", "--format", "{{json .ID}}"]);
+  expect(requests[1].slice(0, 2)).toEqual(["container", "ls"]);
 }, 20_000);
 
 test.each([

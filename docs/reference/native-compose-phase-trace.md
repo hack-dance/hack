@@ -31,7 +31,12 @@ can identify the last phase that began. `end` means only that await returned;
 proven timeout cause. Records contain no resource IDs, paths, arguments,
 environment values, subprocess output or exception text.
 
-The canonical call sites cover `oneoff.post-remove-owned`,
+Each `engine.identity` span covers a command check of the Docker client
+selection and daemon ID. Separate spans show how much time verification
+took before dispatch, after a readiness or stop observation and during
+finalization. The trace omits the selection, ID and fingerprints.
+
+Other call sites cover `oneoff.post-remove-owned`,
 `oneoff.post-remove-fresh`, `oneoff.post-remove-guard`, `storage.enroll`,
 `storage.proof`, `guard.fresh-before`, `guard.ownership`, `guard.storage`, `guard.fresh-after`,
 `finish.pending`, `finish.witness-work`, and the finalization

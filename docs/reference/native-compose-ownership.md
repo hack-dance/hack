@@ -137,6 +137,13 @@ binding for the rest of the command. A different or failed admission read keeps
 the CLI for that binding, a changed binding is admitted through the CLI again,
 and an admitted direct failure refuses without fallback.
 
+Generation checks distinguish an unavailable direct read from two valid,
+different answers. If the CLI and the socket report different daemon IDs,
+Hack refuses the generation operation with `compose_engine_changed`. The
+command remembers the disagreement for that binding even if an earlier
+storage read kept using the CLI. An unavailable optional socket comparison
+still leaves the CLI as the source of identity.
+
 Because each admission is checked against the CLI's own read, storage fences
 also accept Docker context selections, which is how Docker Desktop and OrbStack
 select their engine. The endpoint is resolved in the Docker CLI's order: a

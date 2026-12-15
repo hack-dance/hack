@@ -72,10 +72,10 @@ function recover(root: string) {
 const SLOW_OWNERSHIP_QUERY_MS = 16_000;
 
 /**
- * Delays the next Docker read once, then runs the stand-in as usual. The marker
- * file proves the delay ran, so the case cannot pass without a slow query.
+ * Delay the first ownership inventory, leaving the separate daemon identity
+ * check alone. The marker proves the slow inventory was actually requested.
  */
-async function delayNextDockerRead(root: string, delayMs: number) {
+async function delayOwnershipRead(root: string, delayMs: number) {
   const docker = join(root, "docker");
   const standIn = join(root, "docker-stand-in");
   const armed = join(root, "docker-delay-armed");
@@ -85,9 +85,11 @@ async function delayNextDockerRead(root: string, delayMs: number) {
     docker,
     `#!${process.execPath}
 import {rm} from "node:fs/promises";
-const claimed=await rm(${JSON.stringify(armed)}).then(()=>true,()=>false);
+const args=process.argv.slice(2);
+const inventory=args[0]==="container"&&args[1]==="ls"&&args[2]==="--all";
+const claimed=inventory&&await rm(${JSON.stringify(armed)}).then(()=>true,()=>false);
 if(claimed)await Bun.sleep(${delayMs});
-const child=Bun.spawn([${JSON.stringify(standIn)},...process.argv.slice(2)],{stdio:["inherit","inherit","inherit"]});
+const child=Bun.spawn([${JSON.stringify(standIn)},...args],{stdio:["inherit","inherit","inherit"]});
 process.exit(await child.exited);
 `
   );
@@ -129,7 +131,9 @@ async function withAmbientEnv<T>(
   }
 }
 
-async function prepared(enroll: boolean) {
+const FIXTURE_ENGINE = "fixture-engine";
+
+async function prepared(enroll: boolean, engineId = FIXTURE_ENGINE) {
   const root = await legacyStorageFixture();
   const store = await openNativeComposeGenerationStore({
     projectRoot: root,
@@ -156,7 +160,7 @@ async function prepared(enroll: boolean) {
           const enrollment = await prepareNativeComposeStorageWitness({
             authority: mutation.materialAuthority,
             generation,
-            engineId: "d".repeat(64),
+            engineId,
             volume: { name: volume.name, storage: volume.storage },
             admission: "explicit-adoption",
             originalVolume: volume,
@@ -241,6 +245,26 @@ test("source CLI cannot fall back to metadata for enrolled v3 startup, run or ex
   expect((await saved(root)).storageWitnesses).toEqual(witnesses);
 });
 
+test("saved recovery refuses a different legacy witness daemon before inspecting or stopping resources", async () => {
+  const { root } = await prepared(false, "d".repeat(64));
+  const before = await saved(root);
+  const requests = await Bun.file(join(root, "requests")).text();
+  const result = await recover(root);
+  expect(result.code).toBe(1);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    ok: false,
+    error: {
+      code: "E_RECOVERY_REQUIRED",
+      detail: { reason: "compose_engine_changed" },
+    },
+  });
+  const identity = JSON.stringify(["info", "--format", "{{json .ID}}"]);
+  expect(await Bun.file(join(root, "requests")).text()).toBe(
+    `${requests}${identity}\n`
+  );
+  expect(await saved(root)).toEqual(before);
+});
+
 for (const ambient of AMBIENT_DOCKER_SELECTIONS) {
   test(`source-unavailable explicit saved recovery stops engine but retains Expected intent and ownership anchor${ambient.label}`, async () => {
     await withAmbientEnv(ambient.env, async () => {
@@ -301,7 +325,7 @@ test("explicit saved recovery keeps its ownership query alive on a slow engine w
     join(root, ".hack/hack.env.default.yaml"),
     "malformed private env"
   );
-  const armed = await delayNextDockerRead(root, SLOW_OWNERSHIP_QUERY_MS);
+  const armed = await delayOwnershipRead(root, SLOW_OWNERSHIP_QUERY_MS);
   const recovery = await recover(root);
   expect(await Bun.file(armed).exists()).toBe(false);
   expect(recovery.code).toBe(1);
@@ -355,7 +379,7 @@ test("source CLI reports and explicitly stops saved resources for unknown enroll
       deadline: Date.now() + DEFAULT_NATIVE_STORAGE_TIMEOUT_MS,
       ports: {
         inspect: async () => ({
-          engineId: "d".repeat(64),
+          engineId: FIXTURE_ENGINE,
           runtimeIdentity: store.identity.composeProject,
           ownerToken: store.identity.ownerToken,
           name: volume.name,
@@ -426,7 +450,7 @@ test("source CLI reports and explicitly stops saved resources for unknown enroll
             const enrollment = await prepareNativeComposeStorageXattrWitness({
               authority: mutation.materialAuthority,
               generation,
-              engineId: "d".repeat(64),
+              engineId: FIXTURE_ENGINE,
               volume: { name: volume.name, storage: volume.storage },
               admission: "explicit-adoption",
               originalVolume: volume,
@@ -453,7 +477,7 @@ test("source CLI reports and explicitly stops saved resources for unknown enroll
         verifyNativeComposeStorageXattrWitness({
           authority: mutation.materialAuthority,
           generation,
-          engineId: "d".repeat(64),
+          engineId: FIXTURE_ENGINE,
           reference: enrolled.reference,
           carrier,
         })

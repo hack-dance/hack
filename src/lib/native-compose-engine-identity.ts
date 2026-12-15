@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readlinkSync, type Stats } from "node:fs";
 import { request } from "node:http";
 import { dirname, isAbsolute, join, normalize, parse } from "node:path";
@@ -10,6 +11,10 @@ import { isRecord } from "./guards.ts";
 import { bindNativeComposeEngineConfig } from "./native-compose-engine-config.ts";
 
 const ENGINE_ID = /^[A-Za-z0-9:-]{1,128}$/;
+// Docker resolves relative client settings in the child's working directory.
+// Keep all probes on the same checkout as Compose, including nested material
+// reads. Never change the process directory of another concurrent command.
+export const nativeComposeDockerDirectory = new AsyncLocalStorage<string>();
 const AMBIGUOUS_PATH = /[%?#\0\r\n]/;
 const RESPONSE_LIMIT = 8 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -46,6 +51,8 @@ export class NativeComposeEngineIdentityError extends Error {
     this.name = "NativeComposeEngineIdentityError";
   }
 }
+/** Both transports answered, but named different daemons. Never retain either ID. */
+export class NativeComposeEngineDisagreementError extends NativeComposeEngineIdentityError {}
 function refuse(): never {
   throw new NativeComposeEngineIdentityError();
 }
@@ -485,6 +492,8 @@ export function createNativeComposeEngineIdentityAdmissions(
 
 type NativeComposeEngineIdentityAdmission = (opts: {
   readonly cli: () => Promise<string>;
+  /** A generation cannot accept a positive observation of another daemon. */
+  readonly requireAgreement?: boolean;
   readonly signal?: AbortSignal;
   readonly timeoutMs: number;
   readonly environment: Environment;
@@ -520,7 +529,8 @@ export function createNativeComposeEngineAdmissions(
     readonly environment: Environment;
   }) => NativeComposeEngineReader | null;
 } {
-  const admitted = new Map<string, boolean>();
+  type Admission = "direct" | "cli" | "disagreement";
+  const admitted = new Map<string, Admission>();
   const contexts = {
     defaultSocketPath: options.defaultSocketPath ?? DOCKER_DEFAULT_UNIX_SOCKET,
   };
@@ -535,9 +545,31 @@ export function createNativeComposeEngineAdmissions(
     } catch {
       bound = null;
     }
-    return bound !== null && (admitted.get(bound.key) ?? bound.explicit)
+    if (!bound) {
+      return null;
+    }
+    const state = admitted.get(bound.key);
+    return state === "direct" || (state === undefined && bound.explicit)
       ? Object.freeze({ key: bound.key, get: bound.get })
       : null;
+  };
+  const compare = async (
+    text: string,
+    bound: BoundObserver
+  ): Promise<Admission> => {
+    try {
+      const value: unknown = JSON.parse(text);
+      if (
+        typeof value === "string" &&
+        ENGINE_ID.test(value) &&
+        value !== "null"
+      ) {
+        return value === (await bound.read()) ? "direct" : "disagreement";
+      }
+    } catch {
+      // An unavailable direct transport gives no evidence against the CLI.
+    }
+    return "cli";
   };
   const identity: NativeComposeEngineIdentityAdmission = async (opts) => {
     let bound: BoundObserver | null;
@@ -554,20 +586,20 @@ export function createNativeComposeEngineAdmissions(
     if (bound === null) {
       return await opts.cli();
     }
-    const state = admitted.get(bound.key);
-    if (state === true) {
+    let state = admitted.get(bound.key);
+    if (state === "direct") {
       return `${JSON.stringify(await bound.read())}\n`;
+    }
+    if (opts.requireAgreement && state === "disagreement") {
+      throw new NativeComposeEngineDisagreementError();
     }
     const text = await opts.cli();
     if (state === undefined) {
-      let equal = false;
-      try {
-        const value: unknown = JSON.parse(text);
-        equal = typeof value === "string" && value === (await bound.read());
-      } catch {
-        equal = false;
+      state = await compare(text, bound);
+      admitted.set(bound.key, state);
+      if (opts.requireAgreement && state === "disagreement") {
+        throw new NativeComposeEngineDisagreementError();
       }
-      admitted.set(bound.key, equal);
     }
     return text;
   };

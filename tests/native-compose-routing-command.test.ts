@@ -181,7 +181,7 @@ if (operation === "--protocol") {
   await Bun.write(
     join(root, "docker"),
     `#!${process.execPath}
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 const root = ${JSON.stringify(root)}, mode = ${JSON.stringify(mode)}, binding = ${JSON.stringify(BINDING)};
 const args = process.argv.slice(2);
 appendFileSync(root + "/commands", JSON.stringify(args) + "\\n");
@@ -190,6 +190,12 @@ if (args[0] === "exec") {
     writeFileSync(root + "/engine-effect", "unexpected exec"); process.exit(98);
   }
   if (mode === "proxy-reader-missing") { console.error("private-command-canary"); process.exit(127); }
+  // Change the source during actual ingress admission. The initial daemon
+  // identity observation can run before there are any claims to roll back.
+  if (["source-drift", "hook-source-drift"].includes(mode) && !existsSync(root + "/source-changed")) {
+    appendFileSync(${JSON.stringify(source)}, "\\n \\n");
+    writeFileSync(root + "/source-changed", "yes");
+  }
   process.stdout.write(JSON.stringify({ srv0: { listen: [":443"], tls_connection_policies: [{}], routes: [
     { match: [{host: ["control.fixture.test"]}], handle: [{handler: "subroute", routes: [
       {handle: [{handler: "reverse_proxy", upstreams: [{dial: "172.29.0.3:3000"}]}], terminal: true}
@@ -202,11 +208,9 @@ if (args[0] === "compose" || ["rm", "stop", "start", "create", "remove"].include
 }
 const format = args[args.indexOf("--format") + 1] ?? "";
 if (args[0] === "info") {
-  const counter = root + "/info-count";
-  const count = existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0;
-  writeFileSync(counter, String(count + 1));
-  if (["source-drift", "hook-source-drift"].includes(mode) && count === 0) appendFileSync(${JSON.stringify(source)}, "\\n \\n");
-  console.log(JSON.stringify(["proxy-drift", "hook-proxy-drift"].includes(mode) && count >= 6 ? "replaced-engine" : binding.engineId));
+  const replaced = ["proxy-drift", "hook-proxy-drift"].includes(mode) && existsSync(root + "/ownership-read");
+  if (replaced) writeFileSync(root + "/proxy-changed", "yes");
+  console.log(JSON.stringify(replaced ? "replaced-engine" : binding.engineId));
 } else if (args[0] === "network" && args[1] === "inspect") {
   if (mode === "global-network-missing") { console.error("Error response from daemon: network hack-dev not found"); process.exit(1); }
   console.log(JSON.stringify({ id: binding.networkId, name: "hack-dev" }));
@@ -217,7 +221,14 @@ if (args[0] === "info") {
   else if (!["global-network-missing", "global-caddy-missing"].includes(mode)) console.log("caddy running\\ncoredns running");
 } else if (args[0] === "container" && args[1] === "ls") {
   const proxyGone = ["global-caddy-missing", "global-caddy-stopped"].includes(mode);
-  if (!proxyGone && (args.includes("label=com.docker.compose.project=hack-dev-proxy") || !args.includes("--filter"))) console.log(JSON.stringify(binding.proxyId));
+  // Ownership asks for structured rows. An ID in that response would fail
+  // parsing before the next proxy observation could see the replacement.
+  if (format === "{{json .ID}}") {
+    if (!proxyGone && (args.includes("label=com.docker.compose.project=hack-dev-proxy") || !args.includes("--filter"))) console.log(JSON.stringify(binding.proxyId));
+  } else {
+    writeFileSync(root + "/ownership-read", "yes");
+    if (!proxyGone) console.log(JSON.stringify({id:binding.proxyId,name:"hack-dev-proxy-caddy-1",project:"hack-dev-proxy"}));
+  }
 } else if (args[0] === "container" && args[1] === "inspect") {
   if (format.includes("sites")) console.log(JSON.stringify({ id: binding.proxyId, project: "hack-dev-proxy", owner: null, instance: null, generation: null, sites: [null] }));
   else console.log(JSON.stringify({ id: binding.proxyId, project: "hack-dev-proxy", service: "caddy", running: true, network: binding.networkId, ip: "172.29.0.2" }));
@@ -323,6 +334,10 @@ test.each([
   expect(commands.some((args) => args[0] === "info")).toBe(true);
   expect(commands.some((args) => args[0] === "compose")).toBe(false);
   expect(commands).toContainEqual(CADDY_READ);
+  const marker = mode.endsWith("source-drift")
+    ? "source-changed"
+    : "proxy-changed";
+  expect(await Bun.file(join(root, marker)).text()).toBe("yes");
   if (mode.startsWith("hook-")) {
     expect(await Bun.file(join(root, "hook-complete")).text()).toBe("complete");
     const requests = (await Bun.file(join(root, "compiler-requests")).text())

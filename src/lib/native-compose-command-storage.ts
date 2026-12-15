@@ -6,6 +6,7 @@ import {
   nativeComposeEffectReason,
   retainNativeComposeEffectRefusal,
 } from "./native-compose-effect-diagnostics.ts";
+import type { NativeComposeEngine } from "./native-compose-engine-binding.ts";
 import { observeNativeComposeFileEngine } from "./native-compose-file-inventory.ts";
 import {
   type NativeComposeGeneration,
@@ -143,6 +144,7 @@ export type NativeComposeCommandStorageVerifyOptions = {
 /** Command admission owns no helper process. Each proof gets a fresh finite carrier;
  * only the original startup effect can publish Expected and consume cold enrollment. */
 export async function prepareNativeComposeCommandStorage(opts: {
+  readonly selectEngine?: () => Promise<NativeComposeEngine>;
   readonly store: NativeComposeGenerationStore;
   readonly mutation: NativeComposeMutation;
   readonly operation: "up" | "restart" | "run" | "exec";
@@ -193,7 +195,9 @@ export async function prepareNativeComposeCommandStorage(opts: {
   ) {
     return refuse();
   }
+  const selectedEngine = await opts.selectEngine?.();
   const engineId = await engine({ signal });
+  selectedEngine?.assertId(engineId);
   // Each fresh carrier gets the named storage budget, never the start budget:
   // a short HACK_COMPOSE_STARTUP_TIMEOUT_MS must not starve helper proofs.
   const carrier = (): Promise<NativeComposeStorageXattrCarrier> =>

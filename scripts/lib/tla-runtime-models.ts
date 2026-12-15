@@ -5152,6 +5152,67 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // HACK-3550: an empty replacement daemon cannot speak for the original.
+    // Remove one check per safety control. The last three demonstrate progress.
+    name: "native-compose-engine",
+    module: "ComposeEngine",
+    states: 84,
+    invariant: "OnlyOriginal",
+    fields: ['selected = "B"', 'running = {"A", "B"}', "pending = TRUE"],
+    negativeWorkers: 1,
+    additionalControls: [
+      {
+        name: "final",
+        negative: true,
+        invariant: "VerifiedReady",
+        fields: ['phase = "ready"', 'committedBy = "B"', "pending = FALSE"],
+        workers: 1,
+      },
+      {
+        name: "recovery",
+        negative: true,
+        invariant: "ConfirmedStop",
+        fields: ['phase = "stopped"', 'committedBy = "B"', 'running = {"A"}'],
+        workers: 1,
+      },
+      {
+        name: "forget",
+        negative: true,
+        invariant: "KeepFacts",
+        fields: ['selected = "B"', "volume = TRUE", "retained = FALSE"],
+        workers: 1,
+      },
+      {
+        name: "rebind",
+        negative: true,
+        invariant: "Released",
+        fields: ['phase = "rebound"', 'committedBy = "B"', "retained = TRUE"],
+        workers: 1,
+      },
+      {
+        name: "ready",
+        negative: true,
+        invariant: "NeverReady",
+        fields: ['phase = "ready"', 'committedBy = "A"', 'running = {"A"}'],
+        workers: 1,
+      },
+      {
+        name: "reset",
+        negative: true,
+        invariant: "NeverReset",
+        fields: ['phase = "reset"', "volume = FALSE", "retained = FALSE"],
+        workers: 1,
+      },
+      {
+        name: "rebound",
+        negative: true,
+        invariant: "NeverRebound",
+        fields: ['phase = "rebound"', 'committedBy = "B"', "retained = FALSE"],
+        workers: 1,
+      },
+    ],
+  },
+  {
     // HACK-3019: `hack down --remove-data` for a native-format project on the
     // Compose backend. `negative` removes without the identity check, so a
     // volume another owner replaced is removed; `by-name` also selects by name

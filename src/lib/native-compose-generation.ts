@@ -8,6 +8,7 @@ import {
   nativeComposeEffectReason,
   retainNativeComposeEffectRefusal,
 } from "./native-compose-effect-diagnostics.ts";
+import type { NativeComposeEngine } from "./native-compose-engine-binding.ts";
 import { readNativeComposeNetworkTopology } from "./native-compose-network-topology.ts";
 import { measureNativeComposePhase } from "./native-compose-phase-trace.ts";
 import {
@@ -461,8 +462,14 @@ type HostHookIntent =
       readonly generationId: string;
       readonly operation: "down";
     };
+/** Private, per-instance HMACs. The engine ID and transport settings stay out of the receipt. */
+export type NativeComposeEngineBinding = {
+  readonly daemon: string;
+  readonly selection: string;
+};
 type Receipt = {
   readonly version: 1 | 2 | 3;
+  readonly engine?: NativeComposeEngineBinding;
   readonly identity: NativeComposeIdentity;
   readonly checkout: CheckoutAnchor;
   readonly current: GenerationAnchor | null;
@@ -798,6 +805,36 @@ function parseReceipt(
   identity: NativeComposeIdentity,
   checkout: CheckoutAnchor
 ): Receipt {
+  if (isRecord(value) && value.version === 4) {
+    // Keep the original storage protocol explicit. Losing a required witness
+    // must never make a bound receipt look like an older storage format.
+    const { engine, stateVersion, ...rest } = value;
+    if (
+      !(isRecord(engine) && keys(engine, "daemon,selection")) ||
+      typeof engine.daemon !== "string" ||
+      !HASH.test(engine.daemon) ||
+      typeof engine.selection !== "string" ||
+      !HASH.test(engine.selection) ||
+      !Object.hasOwn(rest, "beforeHooks")
+    ) {
+      return refuse();
+    }
+    return {
+      ...parseState({ ...rest, version: stateVersion }, identity, checkout),
+      engine: Object.freeze({
+        daemon: engine.daemon,
+        selection: engine.selection,
+      }),
+    };
+  }
+  return parseState(value, identity, checkout);
+}
+
+function parseState(
+  value: unknown,
+  identity: NativeComposeIdentity,
+  checkout: CheckoutAnchor
+): Receipt {
   if (
     !(
       isRecord(value) &&
@@ -1070,6 +1107,8 @@ export type NativeComposeFiniteHookPhase<T> = {
 };
 export type NativeComposeEffectOptions<T> = {
   readonly generation: NativeComposeGeneration;
+  /** The selected daemon is journaled with intent, before any workload can run. */
+  readonly engine?: NativeComposeEngine;
   readonly operation: NativeComposeOperation;
   readonly assertFresh?: () => Promise<void>;
   readonly assertOwned: () => Promise<void>;
@@ -1295,12 +1334,44 @@ function requireSeedTargetsDeclared(
     }
   }
 }
+function admitEngine<T>(
+  input: NativeComposeEffectOptions<T>,
+  state: Receipt
+): void {
+  if (
+    state.engine &&
+    (state.engine.daemon !== input.engine?.binding.daemon ||
+      state.engine.selection !== input.engine.binding.selection)
+  ) {
+    const replaces = input.engine?.replaces;
+    if (
+      !replaces ||
+      state.current?.generationId !== replaces.generationId ||
+      state.engine.daemon !== replaces.binding.daemon ||
+      state.engine.selection !== replaces.binding.selection ||
+      !state.stopped ||
+      state.pending ||
+      state.beforeHooks ||
+      state.storage?.length ||
+      state.storageWitnesses?.length
+    ) {
+      refuse();
+    }
+  }
+  if (input.storageWitnesses) {
+    input.engine?.assertId(input.storageWitnesses.engineId);
+  }
+  for (const entry of state.storageWitnesses ?? []) {
+    input.engine?.assertId(entry.engineId);
+  }
+}
 function admitEffect<T>(
   input: NativeComposeEffectOptions<T>,
   state: Receipt,
   mode: "prepare" | "saved" | undefined,
   admission: { readonly carrierRecovery: boolean }
 ): void {
+  admitEngine(input, state);
   if (!["up", "restart", "run", "down", "seed"].includes(input.operation)) {
     refuse();
   }
@@ -1470,6 +1541,8 @@ export type NativeComposeGenerationStore = {
   readonly identity: NativeComposeIdentity;
   loadCurrent(): Promise<{
     readonly generation: NativeComposeGeneration | null;
+    /** Private and nonenumerable. Legacy, never-started and reset receipts have none. */
+    readonly engine: NativeComposeEngineBinding | null;
     readonly stopped: boolean;
     readonly pending: NativeComposePending | null;
     readonly beforeHooksPending: boolean;
@@ -1896,7 +1969,12 @@ async function openStore(opts: {
       await receipt();
       await assertMutationReceipt();
       const temporary = join(instanceRoot, `${token()}.receipt.tmp`);
-      const text = JSON.stringify(state);
+      const text = JSON.stringify(
+        state.engine
+          ? { ...state, version: 4, stateVersion: state.version }
+          : state
+      );
+      parseReceipt(parsePrivateJson(text), ownedIdentity, checkoutAnchor);
       const stagedInfo = await writeExclusive(temporary, text);
       await check();
       await receipt();
@@ -2136,7 +2214,13 @@ async function openStore(opts: {
         storage.length &&
         JSON.stringify(storage) !== JSON.stringify(state.storage)
       ) {
-        await save({ ...state, version: state.version === 3 ? 3 : 2, storage });
+        await input.engine?.assertCurrent();
+        await save({
+          ...state,
+          version: state.version === 3 ? 3 : 2,
+          storage,
+          engine: input.engine?.binding,
+        });
       }
     };
     const finalizeEffect = async <T>(
@@ -2175,6 +2259,7 @@ async function openStore(opts: {
         )
       );
       if (input.beforeComplete) {
+        await input.engine?.assertCompletion();
         const beforeComplete = input.beforeComplete;
         await measureNativeComposePhase("finalize.before-complete", () =>
           beforeComplete.call(input)
@@ -2209,8 +2294,12 @@ async function openStore(opts: {
           )
         );
       }
+      await input.engine?.assertCompletion();
       await measureNativeComposePhase("finalize.save", () =>
-        save(completedReceipt(latest, anchor, input.operation))
+        save(
+          completedReceipt(latest, anchor, input.operation),
+          input.engine?.assertActive
+        )
       );
     };
     const assertFresh = async (callback: () => Promise<void>) => {
@@ -2226,6 +2315,7 @@ async function openStore(opts: {
       async loadCurrent() {
         const state = await receipt();
         const result = {
+          engine: state.engine ?? null,
           generation:
             state.current === null
               ? null
@@ -2245,6 +2335,7 @@ async function openStore(opts: {
             : null,
           storageWitnessesPending: await witnessWorkPending(state),
         };
+        Object.defineProperty(result, "engine", { enumerable: false });
         Object.defineProperty(result, "retainedStorage", { enumerable: false });
         Object.defineProperty(result, "storageWitnesses", {
           enumerable: false,
@@ -2773,8 +2864,13 @@ async function openStore(opts: {
               return refuse();
             }
             const intent = boundHookIntent(input.operation, pending, phase);
-            await save({ ...state, beforeHooks: intent });
+            await input.engine?.assertCurrent();
+            await save(
+              { ...state, beforeHooks: intent },
+              input.engine?.assertActive
+            );
             await checkEffect(input);
+            await input.engine?.assertCurrent();
             const result = await execute();
             if (result.outcome === "complete") {
               const latest = await receipt();
@@ -3151,7 +3247,15 @@ async function openStore(opts: {
                     const pending = effectPending(state, input, anchor);
                     const coldStorage = coldRunStoragePending(input, state);
                     effectRefusalStage = "effect-intent";
-                    await save({ ...state, pending });
+                    await input.engine?.assertCurrent();
+                    await save(
+                      {
+                        ...state,
+                        pending,
+                        engine: input.engine?.binding,
+                      },
+                      input.engine?.assertActive
+                    );
                     effectOperation = input.operation;
                     effectRecovery = input.recoverPending === true;
                     activePending = pending;
@@ -3166,6 +3270,7 @@ async function openStore(opts: {
                         return before;
                       }
                       effectRefusalStage = "effect-execution";
+                      await input.engine?.assertCurrent();
                       const result = await input.effect();
                       effectRefusalStage = "effect-finalization";
                       return await finishEffect(input, pending, anchor, result);

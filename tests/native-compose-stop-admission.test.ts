@@ -168,9 +168,13 @@ async function lastCheckReads(): Promise<{
   // The effect's own ownership query, then the last check under test.
   const before = calls.slice(0, stop);
   expect(before.filter(isContainerList).length).toBeGreaterThanOrEqual(2);
+  // The final daemon confirmation has its own five-second cap. Hold the
+  // ownership read just before it to exercise the child's reserved time.
+  expect(before.at(-1)).toEqual(["info", "--format", "{{json .ID}}"]);
+  expect(before.at(-2)?.[0]).not.toBe("info");
   return {
     first: before.findLastIndex(isContainerList) + 1,
-    last: before.length,
+    last: before.length - 1,
   };
 }
 

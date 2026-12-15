@@ -1,9 +1,41 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   renderHelpForPath,
   renderHelpMarkdownForPath,
 } from "../src/cli/help.ts";
 import { CLI_SPEC } from "../src/cli/spec.ts";
+import { daemonSocketsFitInDir } from "../src/daemon/paths.ts";
+import { privateCliEnv, privateCliHome } from "./helpers/private-cli-env.ts";
+import { runPrivateTtyCli } from "./helpers/private-cli-tty.ts";
+
+test("terminal help stays complete without starting gum", async () => {
+  const root = await realpath(await mkdtemp("/tmp/hack-help-"));
+  try {
+    const env = privateCliEnv({
+      root,
+      env: { PATH: root, TERM: "xterm-256color" },
+    });
+    const home = privateCliHome(root);
+    const dir = join(home, ".hack", "daemon");
+    expect(daemonSocketsFitInDir({ dir, platform: "darwin" })).toBe(true);
+    const invoke = () =>
+      runPrivateTtyCli({ cwd: root, env, args: ["exec", "--help"] });
+    const plain = await invoke();
+    expect(plain.exitCode).toBe(0);
+    expect(plain.stdout).toContain("hack exec");
+    expect(plain.stdout).toContain("--version");
+    // Gum can succeed with empty output when its stdin is a socket.
+    await writeFile(join(root, "gum"), '#!/bin/sh\n: > "$HOME/called"\n', {
+      mode: 0o700,
+    });
+    expect(await invoke()).toEqual(plain);
+    expect(await Bun.file(join(home, "called")).exists()).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25_000);
 
 test("root help leads with the local-first offer and new command grouping", () => {
   const help = renderHelpForPath(CLI_SPEC, []);

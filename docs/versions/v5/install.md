@@ -107,6 +107,11 @@ The first version argument takes precedence over `HACK_INSTALL_TAG` and
 `HACK_INSTALL_VERSION`. If you omit all three, it uses the release that
 supplied the installer. The same rules apply to `hack-codex-install.sh`.
 
+When a Mac release includes the native runtime, both installers and the v5
+`hack update` command set the guest agent to mode `0755` inside the private
+`0700` native directory. This lets Hack verify the agent at startup even if
+you unpacked the archive with `umask 077`.
+
 `HACK_RELEASE_BASE_URL` changes the archive URL only. For an offline mirror,
 set it along with `HACK_INSTALL_VERSION` and `HACK_INSTALL_SHA256`. Use the
 lowercase hex digest from a trusted source. Older releases may have no

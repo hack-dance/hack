@@ -1,6 +1,26 @@
 import { expect, test } from "bun:test";
 
-import { shouldRefreshForDockerEvent } from "../src/daemon/docker-events.ts";
+import {
+  dockerHealthChange,
+  shouldRefreshForDockerEvent,
+} from "../src/daemon/docker-events.ts";
+
+test("health events target exact container IDs and fall back when identity is missing", () => {
+  const id = "a".repeat(64);
+  const Action = "health_status: unhealthy";
+  expect(dockerHealthChange({ Action, Actor: { ID: id } })).toEqual({ id });
+  expect(dockerHealthChange({ status: "health_status: healthy", id })).toEqual({
+    id,
+  });
+  expect(dockerHealthChange({ Action, id: id.slice(0, 12) })).toEqual({
+    id: null,
+  });
+  expect(dockerHealthChange({ Action })).toEqual({ id: null });
+  expect(dockerHealthChange({ Action: "update", id })).toBeNull();
+  expect(
+    dockerHealthChange({ Action: "exec_die: health_status", id })
+  ).toBeNull();
+});
 
 test("docker event filtering ignores actions that cannot change runtime state", () => {
   const ignoredActions = [

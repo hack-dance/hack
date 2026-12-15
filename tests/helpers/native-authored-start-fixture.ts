@@ -442,9 +442,12 @@ export function createNativeAuthoredStartHarness() {
   /** Fake compiler/engine transport; real managed inputs, admission, process and storage owners. */
   async function fixture(options: FixtureOptions = {}) {
     const owner = cases.current();
-    // Resolve before fixture PATH/env mutation. This only changes the pure
-    // compiler protocol transport; the original Bun script remains the fallback.
-    const node = await (compilerFixtureNode ??= optionalFixtureNode());
+    // On macOS the pinned Bun starts the fixture faster than Node. Elsewhere
+    // keep the optional Node transport, resolved before changing PATH.
+    const node =
+      process.platform === "darwin"
+        ? null
+        : await (compilerFixtureNode ??= optionalFixtureNode());
     // Optional effect-free integration uses the real compiler and native planner;
     // execution/status/cleanup remain this file's separately controlled fake driver.
     const realCompiler = process.env.HACK_TEST_NATIVE_COMPILER;
@@ -599,12 +602,35 @@ export function createNativeAuthoredStartHarness() {
         values: { global: { TOKEN: CANARY, DROP: "unselected-private-value" } },
       })
     );
+    // The capability reply is constant. Keep a process per probe and the
+    // outer slow-compiler wrapper, without loading a JS runtime to print it.
     const compiler = join(root, "compiler");
+    const implementation = join(root, "compiler-implementation");
+    const protocol = {
+      transport_version: 1,
+      authored_version: 1,
+      plan_version: 1,
+      resolve_version: 1,
+      local_version: 1,
+      env_plan_version: 1,
+      routing_plan_version: 1,
+      host_env_plan_version: 1,
+    };
+    const reply = options.compilerFailure ? CANARY : JSON.stringify(protocol);
     await writeFile(
       compiler,
+      `#!/bin/sh
+if [ "$1" = --protocol ]; then
+  printf '%s\\n' '${reply}'
+  exit $?
+fi
+exec "\${0%/*}/compiler-implementation" "$@"
+`,
+      { mode: 0o700 }
+    );
+    await writeFile(
+      implementation,
       `#!${process.execPath}
-const protocol={transport_version:1,authored_version:1,plan_version:1,resolve_version:1,local_version:1,env_plan_version:1,routing_plan_version:1,host_env_plan_version:1};
-if(process.argv[2]==='--protocol'){console.log(${options.compilerFailure === true ? JSON.stringify(CANARY) : "JSON.stringify(protocol)"});process.exit(0)}
 const operation=process.argv[2];const raw=await Bun.stdin.text();const request=operation==='compile'?{}:JSON.parse(raw);
 const source=${JSON.stringify(source)};
 const plan={plan_version:1,name:'fixture',selected_profiles:[],services:{web:source.services.web},jobs:{},worktree:{inherit_local:true,auto_branch:false},...(source.host?{host:source.host}:{}),...(source.routes?{routes:{aliases:{},http:{web:{...source.routes.http.web,protocol:'http'}}}}:{}),...(source.oauth?{oauth:source.oauth}:{})};
@@ -623,8 +649,8 @@ if(operation==='plan'&&${options.hostProcesses === true})result.environment_plan
 console.log(JSON.stringify(result));
 `
     );
-    await chmod(compiler, 0o700);
-    await installStaticFixtureNode({ binary: compiler, node });
+    await chmod(implementation, 0o700);
+    await installStaticFixtureNode({ binary: implementation, node });
     process.env.HACK_CONFIG_COMPILER_BINARY =
       options.compilerFailure === true ? compiler : (realCompiler ?? compiler);
     const bundle =

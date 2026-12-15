@@ -22,7 +22,7 @@ let package = Package(
         ),
         .testTarget(
             name: "HackMenuBarCoreTests",
-            dependencies: ["HackMenuBarCore"],
+            dependencies: ["HackMenuBarCore", "HackMenuBar"],
             path: "Tests/HackMenuBarCoreTests"
         ),
     ]

@@ -1,6 +1,8 @@
 import Darwin
 import Foundation
+import SwiftUI
 import Testing
+@testable import HackMenuBar
 @testable import HackMenuBarCore
 
 private func makePrivateTempDir(prefix: String) throws -> URL {
@@ -151,6 +153,56 @@ struct StateReducerTests {
         )
     }
 
+    @MainActor
+    @Test("Long status summaries wrap at the proposed width", arguments: [304, 260])
+    func menuHeaderWraps(width: Int) {
+        let proposal = CGSize(width: CGFloat(width), height: .greatestFiniteMagnitude)
+        func measure(_ states: [ProjectVisualState]) -> CGSize {
+            let projects = states.map { makeProject(id: $0.rawValue, state: $0) }
+            let header = MenuPopoverHeader(
+                snapshot: makeSnapshot(daemon: .running(version: "5.0.0-next.38"), projects: projects),
+                palette: .forScheme(.light),
+                isRefreshing: false,
+                refresh: {}
+            )
+            // Ask SwiftUI for layout without rasterizing on a headless runner.
+            return NSHostingController(rootView: header).sizeThatFits(in: proposal)
+        }
+
+        let short = measure([.running])
+        let mixed = measure([.running, .starting, .stopping, .failed, .degraded, .unknown])
+        #expect(short.width == proposal.width)
+        #expect(mixed.width == proposal.width)
+        #expect(short.height > 0)
+        #expect(mixed.height > short.height)
+        #expect(mixed.height < proposal.height)
+    }
+
+    @Test("Status text and indicators stay legible in both themes", arguments: [ColorScheme.light, .dark])
+    func menuContrast(scheme: ColorScheme) {
+        let palette = Palette.forScheme(scheme)
+        func luminance(_ color: Color) -> Double {
+            let rgb = color.resolve(in: EnvironmentValues())
+            return 0.2126 * Double(rgb.linearRed) + 0.7152 * Double(rgb.linearGreen) + 0.0722 * Double(rgb.linearBlue)
+        }
+        func contrast(_ foreground: Color, _ background: Color) -> Double {
+            let first = luminance(foreground)
+            let second = luminance(background)
+            return (max(first, second) + 0.05) / (min(first, second) + 0.05)
+        }
+
+        for background in [palette.surface, palette.hoverFill] {
+            for text in [palette.textSecondary, palette.textTertiary, palette.statusFailed] {
+                #expect(contrast(text, background) >= 4.5)
+            }
+            for dot in [palette.statusStopped, palette.statusRunning, palette.statusWarning] {
+                #expect(contrast(dot, background) >= 3)
+            }
+        }
+        #expect(contrast(palette.textTertiary, palette.subtleFill) >= 4.5)
+        #expect(contrast(palette.statusWarning, palette.surface) >= 4.5)
+    }
+
     @Test("Preserves true idle for empty and stopped-only snapshots")
     func preservesTrueIdle() {
         let empty = makeSnapshot(projects: [])
@@ -288,30 +340,49 @@ struct StateReducerTests {
         #expect(groupedCount == allSeven.projects.count)
     }
 
-    @Test("Docker engine down reports cleanly and preserves native running visibility")
-    func dockerEngineDownWithNativeProject() {
-        let composeOnlyDown = makeSnapshot(
+    @Test("Unavailable observations explain the state without exposing daemon codes")
+    func unavailableStatusReasons() throws {
+        for (reason, state, subtitle) in [
+            ("observation-unavailable", "unknown", "Status unavailable"),
+            ("native-observer-required", "unknown", "Native status unavailable"),
+            ("native-runtime-degraded", "degraded", "Native runtime degraded"),
+        ] {
+            let json = """
+            {"runtime_ok":false,"projects":[{"name":"web","state":"\(state)","state_reason":"\(reason)"}]}
+            """
+            let payload = try JSONDecoder().decode(ProjectsPayload.self, from: Data(json.utf8))
+            let project = try #require(StateReducer.projectRows(from: payload).first)
+            #expect(project.subtitle == subtitle)
+        }
+    }
+
+    @Test("Unavailable Docker status preserves native counts and unknown projects")
+    func dockerStatusUnavailableWithNativeProject() {
+        let empty = makeSnapshot(runtimeOk: false, projects: [])
+        #expect(empty.headerSummary == "Docker status unavailable")
+        let composeUnavailable = makeSnapshot(
             runtimeOk: false,
             projects: [makeProject(id: "web", state: .unknown, backend: "compose", canAct: false)]
         )
-        #expect(composeOnlyDown.statusIcon == .failure)
-        #expect(composeOnlyDown.headerSummary == "Docker engine down")
+        #expect(composeUnavailable.statusIcon == .failure)
+        #expect(composeUnavailable.headerSummary == "Docker status unavailable · 1 unknown")
 
         let nativeRunning = makeProject(id: "native-app", state: .running, backend: "native", canAct: true)
         let composeUnknown = makeProject(id: "web", state: .unknown, backend: "compose", canAct: false)
-        let mixedDown = makeSnapshot(runtimeOk: false, projects: [nativeRunning, composeUnknown])
-        #expect(mixedDown.statusIcon == .failure)
-        #expect(mixedDown.headerSummary == "Docker engine down · 1 running")
+        let mixedUnavailable = makeSnapshot(runtimeOk: false, projects: [nativeRunning, composeUnknown])
+        #expect(mixedUnavailable.statusIcon == .failure)
+        #expect(mixedUnavailable.headerSummary == "Docker status unavailable · 1 running · 1 unknown")
+        #expect(mixedUnavailable.statusItemPresentation.accessibilityLabel == "Hack, Docker status unavailable, 1 running, 1 unknown")
 
-        let nativeActions = mixedDown.projectActions(for: nativeRunning, isProjectBusy: false, isDaemonBusy: false)
+        let nativeActions = mixedUnavailable.projectActions(for: nativeRunning, isProjectBusy: false, isDaemonBusy: false)
         #expect(nativeActions.canOpen == true)
         #expect(nativeActions.canViewLogs == true)
         #expect(nativeActions.lifecycle == .stop(enabled: true, help: "Stop native-app"))
 
-        let composeActions = mixedDown.projectActions(for: composeUnknown, isProjectBusy: false, isDaemonBusy: false)
+        let composeActions = mixedUnavailable.projectActions(for: composeUnknown, isProjectBusy: false, isDaemonBusy: false)
         #expect(composeActions.canOpen == false)
         #expect(composeActions.canViewLogs == false)
-        #expect(composeActions.lifecycle == .unavailable(help: "Docker engine is not running"))
+        #expect(composeActions.lifecycle == .unavailable(help: "Docker status unavailable"))
     }
 
     @Test("Daemon actions never duplicate Start or Restart when daemon is unavailable")

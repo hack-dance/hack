@@ -188,9 +188,10 @@ registry and inspect ownership before removing abandoned files. This concurrency
 guarantee applies to cooperating v5 writers. Do not run an older Hack version
 against the same registry at the same time.
 
-Run `hack help` for the full command list, or `hack help --all` to include hidden unsupported
-experimental commands. Every command and flag on this page is also in the generated
-[CLI reference](reference/cli.md).
+Run `hack help` for the command list or `hack help --all` to include hidden
+unsupported experimental commands. `hack help` and `--help` print the same plain
+text in terminals and pipes, with or without Gum. The generated
+[CLI reference](reference/cli.md) lists every command and flag on this page.
 
 Hosted auth/account/org/team, built-in GitHub and Linear workflows, and Hack Tickets are outside the
 CLI surface. Use native `git` and `gh` for repository collaboration.

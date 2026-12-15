@@ -48,6 +48,7 @@ import {
   publishAndSync,
   publishDirectoryExclusive,
 } from "./publication.ts";
+import { darwinVolumeUuid } from "./volume.ts";
 
 const JOURNAL = ".manager-upgrade.json";
 const STAGE = /^\.stage-[0-9a-f]{32}$(?![\s\S])/;
@@ -240,6 +241,8 @@ interface ManagerRequest {
   version?: string;
 }
 interface Hooks {
+  volumeUuid?: typeof darwinVolumeUuid;
+  device?: (path: string) => number;
   signatures?: (bundle: string) => void;
   quiescence?: (directory: string, environment: NodeJS.ProcessEnv) => void;
   predecessors?: readonly string[];
@@ -255,34 +258,12 @@ function versionHomes(platform: BundlePlatform): string[] {
 /** The refusal for a native selection on a Compose-only Linux channel. */
 export const COMPOSE_ONLY_NATIVE_REFUSAL =
   "This is a Compose-only Linux candidate; the native backend is Apple Silicon macOS only. Unset HACK_RUNTIME_BACKEND (or set it to compose).";
-/** One owner for receipts, retained bytes and atomic selection. Hooks are fixture-only injection. */
-/**
- * Printed when a channel root carries its own v2 marker (same path, schema and
- * owner) but is not the directory that marker was written for: its device or
- * inode changed. That happens when the root was installed during a container
- * image build (each layer gives the directory a new identity), copied, or
- * restored from a filesystem snapshot. The manager still refuses to adopt it;
- * this only names the cause and the way forward instead of the generic
- * foreign-marker text.
- */
-export const MOVED_ROOT_MESSAGE =
-  "This channel root is not the directory it was installed into: its device or inode changed, as happens when it is installed during a container image build, copied, or restored from a filesystem snapshot. The manager does not adopt it. Install hack-next at run time instead (for example in the environment's setup or start script), or install into a fresh --root.";
+const VOLUME_SCHEMA = "hack.prerelease-install/v3";
+const DEVICE_SCHEMA = "hack.prerelease-install/v2";
+const UUID_HEX = /^[a-f0-9]{32}$/;
 
-function refuseMovedRoot(opts: {
-  readonly marker: Record<string, unknown>;
-  readonly root: string;
-  readonly info: { readonly dev: number; readonly ino: number };
-}) {
-  const { marker, root, info } = opts;
-  if (
-    marker.schema === "hack.prerelease-install/v2" &&
-    marker.root === root &&
-    marker.uid === process.getuid?.() &&
-    (marker.device !== info.dev || marker.inode !== info.ino)
-  ) {
-    throw new Error(MOVED_ROOT_MESSAGE);
-  }
-}
+export const MOVED_ROOT_MESSAGE =
+  "The channel volume or directory identity changed. This can happen after copying or restoring a channel, building it into an image, or renumbering a device on a legacy install. Keep the original root intact. Install hack-next at run time into a fresh --root.";
 
 // Only a matching launcher and CLI understand deferred selection. Inspect
 // the verified bundle, never the installed manager's own release number.
@@ -300,7 +281,71 @@ function supportsSelection(directory: string): boolean {
   }
 }
 
+/** One owner for receipts, retained bytes and atomic selection. Hooks are fixture-only injection. */
 export class Channel {
+  // Within one validation the kernel device still proves that the homes
+  // are on the checked root's mount. Only the UUID survives a reboot.
+  private volume?: { uuid: string; device: number };
+
+  private device(path: string, info: ReturnType<typeof owned>) {
+    return this.hooks.device?.(path) ?? info.dev;
+  }
+
+  private volumeUuid(path: string, info: ReturnType<typeof owned>) {
+    const uuid = (this.hooks.volumeUuid ?? darwinVolumeUuid)(path, info);
+    requireThat(
+      UUID_HEX.test(uuid) && uuid !== "0".repeat(32),
+      "Invalid channel volume UUID."
+    );
+    return uuid;
+  }
+
+  private readMarker(root: string, info: ReturnType<typeof owned>) {
+    const marker = privateJson(this.path(".channel.json"));
+    const stable = marker.schema === VOLUME_SCHEMA;
+    exact(marker, [
+      "schema",
+      "root",
+      "uid",
+      stable ? "volume_uuid" : "device",
+      "inode",
+      "manager_sha256",
+      "launcher_sha256",
+    ]);
+    requireThat(
+      (stable || marker.schema === DEVICE_SCHEMA) &&
+        marker.root === root &&
+        marker.uid === process.getuid?.() &&
+        typeof marker.manager_sha256 === "string" &&
+        SHA256.test(marker.manager_sha256) &&
+        typeof marker.launcher_sha256 === "string" &&
+        SHA256.test(marker.launcher_sha256),
+      "Foreign or malformed installation receipt; use a separate --root."
+    );
+    const device = this.device(this.root, info);
+    const uuid = stable ? this.volumeUuid(this.root, info) : undefined;
+    requireThat(
+      marker.inode === info.ino &&
+        (stable ? marker.volume_uuid === uuid : marker.device === device),
+      MOVED_ROOT_MESSAGE
+    );
+    this.volume = uuid ? { uuid, device } : undefined;
+    return marker;
+  }
+
+  private homeIdentity(path: string) {
+    const info = owned(path, true, 0o700);
+    const device = this.device(path, info);
+    if (!this.volume) {
+      return { device, inode: info.ino };
+    }
+    requireThat(
+      this.volume.device === device,
+      "Candidate home is on a different volume."
+    );
+    return { volume_uuid: this.volume.uuid, inode: info.ino };
+  }
+
   readonly root: string;
   readonly source: string;
   /**
@@ -372,29 +417,7 @@ export class Channel {
   private initializationPreflight() {
     const info = owned(this.root, true, 0o700);
     this.refuseLegacy();
-    const marker = privateJson(this.path(".channel.json"));
-    exact(marker, [
-      "schema",
-      "root",
-      "uid",
-      "device",
-      "inode",
-      "manager_sha256",
-      "launcher_sha256",
-    ]);
-    refuseMovedRoot({ marker, root: this.root, info });
-    requireThat(
-      marker.schema === "hack.prerelease-install/v2" &&
-        marker.root === this.root &&
-        marker.uid === process.getuid?.() &&
-        marker.device === info.dev &&
-        marker.inode === info.ino &&
-        typeof marker.manager_sha256 === "string" &&
-        SHA256.test(marker.manager_sha256) &&
-        typeof marker.launcher_sha256 === "string" &&
-        SHA256.test(marker.launcher_sha256),
-      "Foreign or malformed installation marker; use a separate --root."
-    );
+    this.readMarker(this.root, info);
     owned(this.path("manager"), false, 0o500);
     owned(this.path("bin"), true, 0o700);
     owned(this.path("bin/hack-next"), false, 0o755);
@@ -461,10 +484,15 @@ export class Channel {
     writeFile(path("bin/hack-next"), launcherBytes(), 0o755);
     this.hooks.checkpoint?.("init-launcher");
     const marker = {
-      schema: "hack.prerelease-install/v2",
+      ...(this.hooks.volumeUuid ||
+      (process.platform === "darwin" && !composeOnly(this.platform))
+        ? {
+            schema: VOLUME_SCHEMA,
+            volume_uuid: this.volumeUuid(stage, created),
+          }
+        : { schema: DEVICE_SCHEMA, device: this.device(stage, created) }),
       root: this.root,
       uid: process.getuid?.(),
-      device: created.dev,
       inode: created.ino,
       manager_sha256: digest(path("manager")),
       launcher_sha256: digest(path("bin/hack-next")),
@@ -668,25 +696,7 @@ export class Channel {
       "Manager upgrade is pending; rerun upgrade-manager with the same reviewed installer."
     );
     const transition = pending ? this.readManagerUpgrade() : undefined;
-    const marker = privateJson(this.path(".channel.json"));
-    exact(marker, [
-      "schema",
-      "root",
-      "uid",
-      "device",
-      "inode",
-      "manager_sha256",
-      "launcher_sha256",
-    ]);
-    refuseMovedRoot({ marker, root: receiptRoot, info });
-    requireThat(
-      marker.schema === "hack.prerelease-install/v2" &&
-        marker.root === receiptRoot &&
-        marker.uid === process.getuid?.() &&
-        marker.device === info.dev &&
-        marker.inode === info.ino,
-      "Foreign or malformed installation receipt; Python-managed channels are preserved and require a separate root."
-    );
+    const marker = this.readMarker(receiptRoot, info);
     owned(this.path("manager"), false, 0o500);
     owned(this.path("bin"), true, 0o700);
     owned(this.path("bin/hack-next"), false, 0o755);
@@ -910,9 +920,8 @@ export class Channel {
     const homes = object(receipt.homes);
     exact(homes, versionHomes(this.platform));
     for (const name of versionHomes(this.platform)) {
-      const info = owned(join(homeDirectory, name), true, 0o700);
       requireThat(
-        sameJson(homes[name], { device: info.dev, inode: info.ino }),
+        sameJson(homes[name], this.homeIdentity(join(homeDirectory, name))),
         "Candidate home identity changed."
       );
     }
@@ -1139,10 +1148,14 @@ export class Channel {
     );
     const info = owned(this.root, true, 0o700);
     const plan = {
-      schema: "hack.prerelease-uninstall/v1",
+      ...(this.volume
+        ? {
+            schema: "hack.prerelease-uninstall/v2",
+            volume_uuid: this.volume.uuid,
+          }
+        : { schema: "hack.prerelease-uninstall/v1", device: info.dev }),
       from: this.root,
       to: backup,
-      device: info.dev,
       inode: info.ino,
       manager_sha256: digest(this.path("manager")),
       versions: Object.keys(this.state.installed).sort(),
@@ -1265,15 +1278,14 @@ export class Channel {
       const homeDirectory = shared
         ? this.path(`versions/${homeOwner}`)
         : installation;
-      const homes: Record<string, { device: number; inode: number }> = {};
+      const homes: Record<string, ReturnType<Channel["homeIdentity"]>> = {};
       for (const name of versionHomes(this.platform)) {
         const home = join(homeDirectory, name);
         if (!shared) {
           mkdirSync(home, { mode: 0o700 });
           syncDirectory(home);
         }
-        const info = owned(home, true, 0o700);
-        homes[name] = { device: info.dev, inode: info.ino };
+        homes[name] = this.homeIdentity(home);
       }
       writeFile(
         join(installation, ".receipt.json"),
@@ -1733,18 +1745,19 @@ export function rollbackUninstall(
   canonical(manifestPath);
   canonical(source);
   const plan = privateJson(manifestPath);
+  const stable = plan.schema === "hack.prerelease-uninstall/v2";
   exact(plan, [
     "schema",
     "from",
     "to",
-    "device",
+    stable ? "volume_uuid" : "device",
     "inode",
     "manager_sha256",
     "versions",
     "manifest",
   ]);
   requireThat(
-    plan.schema === "hack.prerelease-uninstall/v1" &&
+    (stable || plan.schema === "hack.prerelease-uninstall/v1") &&
       plan.from === root &&
       plan.manifest === manifestPath &&
       typeof plan.to === "string",
@@ -1764,10 +1777,15 @@ export function rollbackUninstall(
     const info = owned(backup, true, 0o700);
     const marker = privateJson(join(backup, ".channel.json"));
     requireThat(
-      info.dev === plan.device &&
+      (stable
+        ? marker.schema === VOLUME_SCHEMA &&
+          plan.volume_uuid === marker.volume_uuid &&
+          marker.volume_uuid === darwinVolumeUuid(backup, info)
+        : marker.schema === DEVICE_SCHEMA &&
+          info.dev === plan.device &&
+          marker.device === info.dev) &&
         info.ino === plan.inode &&
         marker.root === root &&
-        marker.device === info.dev &&
         marker.inode === info.ino &&
         marker.uid === process.getuid?.() &&
         digest(join(backup, "manager")) === plan.manager_sha256 &&

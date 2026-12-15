@@ -1,3 +1,7 @@
+import {
+  formatRouteStatusLines,
+  type RouteStatus,
+} from "../lib/route-status.ts";
 import { createTextOutput, formatDuration } from "./text-output.ts";
 
 export function selectLifecycleAddress(
@@ -18,13 +22,20 @@ export function writeLifecycleStarted(opts: {
   readonly warming?: number;
   /** `restarted` after a restart; the default reads `up in`. */
   readonly verb?: "up" | "restarted";
+  readonly routes?: readonly RouteStatus[];
 }): void {
+  const out = createTextOutput();
   const warming = opts.warming
     ? ` · ${opts.warming} ${opts.warming === 1 ? "route" : "routes"} warming`
     : "";
-  createTextOutput().line(
+  out.line(
     `${opts.url ?? "no address"}  ${opts.verb ?? "up"} in ${formatDuration(opts.durationMs)} · ${opts.backend}${warming}`
   );
+  if (opts.routes && opts.routes.length > 0) {
+    for (const line of formatRouteStatusLines(opts.routes)) {
+      out.line(line);
+    }
+  }
 }
 
 export function writeLifecycleStopped(

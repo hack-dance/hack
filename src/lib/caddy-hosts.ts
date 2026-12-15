@@ -3,6 +3,7 @@ import { YAML } from "bun";
 import { DEFAULT_INGRESS_NETWORK } from "../constants.ts";
 import { listInternalOverrides } from "./compose-internal-override-store.ts";
 import { resolveGlobalHackDir } from "./config-paths.ts";
+import { dockerHelperRunEnvironment } from "./docker-helper-environment.ts";
 import { readTextFile } from "./fs.ts";
 import { isRecord } from "./guards.ts";
 import { exec, findExecutableInPath } from "./shell.ts";
@@ -20,54 +21,8 @@ export async function resolveGlobalCaddyIp(): Promise<string | null> {
   if (!findExecutableInPath("docker")) {
     return null;
   }
-  const ps = await exec(
-    [
-      "docker",
-      "ps",
-      "-q",
-      "--filter",
-      `label=com.docker.compose.project=${GLOBAL_CADDY_PROJECT}`,
-      "--filter",
-      "label=com.docker.compose.service=caddy",
-    ],
-    { stdin: "ignore" }
-  );
-  if (ps.exitCode !== 0) {
-    return null;
-  }
-
-  const id = ps.stdout
-    .split("\n")
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!id) {
-    return null;
-  }
-
-  const inspect = await exec(
-    ["docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", id],
-    { stdin: "ignore" }
-  );
-  if (inspect.exitCode !== 0) {
-    return null;
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(inspect.stdout);
-  } catch {
-    return null;
-  }
-  if (!isRecord(parsed)) {
-    return null;
-  }
-
-  const network = parsed[DEFAULT_INGRESS_NETWORK];
-  if (!isRecord(network)) {
-    return null;
-  }
-  const ip = network.IPAddress;
-  return typeof ip === "string" && ip.length > 0 ? ip : null;
+  const ip = await observeGlobalCaddyIp({ timeoutMs: 5000 });
+  return ip === "unknown" ? null : ip;
 }
 
 /**
@@ -81,9 +36,11 @@ export async function observeGlobalCaddyIp(opts: {
   readonly timeoutMs: number;
 }): Promise<string | null | "unknown"> {
   const read = async (cmd: readonly string[]) =>
-    await exec(cmd, { stdin: "ignore", timeoutMs: opts.timeoutMs }).catch(
-      () => null
-    );
+    await exec(cmd, {
+      ...dockerHelperRunEnvironment(),
+      stdin: "ignore",
+      timeoutMs: opts.timeoutMs,
+    }).catch(() => null);
   const ps = await read([
     "docker",
     "ps",

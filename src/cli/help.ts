@@ -1,7 +1,5 @@
 import { currentLauncherCommand } from "../lib/candidate-launcher.ts";
 import { renderHackBanner } from "../lib/hack-banner.ts";
-import { gumFormat, isGumAvailable } from "../ui/gum.ts";
-import { isColorDisabledByEnv } from "../ui/terminal.ts";
 import type {
   AnyCommandSpec,
   CliGroup,
@@ -64,39 +62,9 @@ export async function printHelpForPath(
   const banner = await renderHackBanner({ trimEmpty: true });
   const printedCli =
     cli.name === "hack" ? { ...cli, name: currentLauncherCommand([]) } : cli;
-  const markdown = renderHelpMarkdownForPath(
-    printedCli,
-    positionals,
-    renderOpts
-  );
-  const markdownWithBanner =
-    banner.length > 0
-      ? `\`\`\`text\n${banner}\n\`\`\`\n\n${markdown}`
-      : markdown;
-  if (isPrettyHelpEnabled()) {
-    const res = await gumFormat({
-      type: "markdown",
-      input: markdownWithBanner,
-    });
-    if (res.ok) {
-      writeStdout(res.value);
-      return;
-    }
-  }
-
   const plain = renderHelpForPath(printedCli, positionals, renderOpts);
   const plainWithBanner = banner.length > 0 ? `${banner}\n\n${plain}` : plain;
   writeStdout(plainWithBanner);
-}
-
-function isPrettyHelpEnabled(): boolean {
-  if (!process.stdout.isTTY) {
-    return false;
-  }
-  if (isColorDisabledByEnv()) {
-    return false;
-  }
-  return isGumAvailable();
 }
 
 function countExperimentalRootCommands(cli: CliSpec): number {

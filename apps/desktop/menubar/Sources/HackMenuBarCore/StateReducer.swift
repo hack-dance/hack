@@ -358,18 +358,12 @@ public struct MenuSnapshot: Sendable, Equatable {
             return "Could not read status"
         case .running:
             var parts: [String] = []
+            if runtimeOk == false { parts.append("Docker status unavailable") }
             if runningCount > 0 { parts.append("\(runningCount) running") }
             if startingCount > 0 { parts.append("\(startingCount) starting") }
             if stoppingCount > 0 { parts.append("\(stoppingCount) stopping") }
             if failedCount > 0 { parts.append("\(failedCount) failed") }
             if degradedCount > 0 { parts.append("\(degradedCount) degraded") }
-
-            if runtimeOk == false {
-                if parts.isEmpty {
-                    return "Docker engine down"
-                }
-                return "Docker engine down · \(parts.joined(separator: " · "))"
-            }
 
             if unknownCount > 0 {
                 parts.append("\(unknownCount) unknown")
@@ -417,7 +411,7 @@ public struct MenuSnapshot: Sendable, Equatable {
         } else if !hasCheckout {
             disabledReason = "Checkout not found"
         } else if engineUnavailable {
-            disabledReason = "Docker engine is not running"
+            disabledReason = "Docker status unavailable"
         } else if !project.canAct {
             disabledReason = "Action unavailable"
         } else {
@@ -461,7 +455,7 @@ public struct MenuSnapshot: Sendable, Equatable {
                     help: canActNow ? "Start \(project.name)" : (disabledReason ?? "Start unavailable")
                 )
             case .unknown:
-                let help = engineUnavailable ? "Docker engine is not running" : "Status unknown — actions disabled"
+                let help = engineUnavailable ? "Docker status unavailable" : "Status unknown — actions disabled"
                 lifecycle = .unavailable(help: help)
             case .stopping:
                 lifecycle = .busy(help: "Stopping \(project.name)")
@@ -590,6 +584,15 @@ public enum StateReducer {
         }
     }
 
+    private static func statusReason(_ reason: String) -> String {
+        switch reason {
+        case "observation-unavailable": return "Status unavailable"
+        case "native-observer-required": return "Native status unavailable"
+        case "native-runtime-degraded": return "Native runtime degraded"
+        default: return reason
+        }
+    }
+
     public static func projectSubtitle(from row: ProjectRowPayload, state: ProjectVisualState) -> String {
         if state == .failed || state == .degraded {
             if let bad = row.services?.first(where: { s in
@@ -605,7 +608,7 @@ public enum StateReducer {
                 return "\(name) down"
             }
             if let reason = row.stateReason, !reason.isEmpty {
-                return reason
+                return statusReason(reason)
             }
         }
 
@@ -626,7 +629,7 @@ public enum StateReducer {
             return resolvedHost.map { "stopping · \($0)" } ?? "stopping…"
         case .unknown:
             if let reason = row.stateReason, !reason.isEmpty {
-                return reason
+                return statusReason(reason)
             }
             return resolvedHost.map { "status unknown · \($0)" } ?? "status unknown"
         case .running, .degraded, .failed, .stopped:

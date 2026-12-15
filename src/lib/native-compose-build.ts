@@ -324,6 +324,7 @@ async function image(
 
 /** Invoke only inside the existing generation's journaled mutation/effect. */
 export async function buildNativeComposeImages(opts: {
+  readonly assertEngineId?: (id: string) => void;
   readonly intents: readonly NativeComposeBuildIntent[];
   readonly projectRoot: string;
   /**
@@ -381,6 +382,7 @@ export async function buildNativeComposeImages(opts: {
         ENGINE.test(observed) &&
         (engine === null || engine === observed)
     );
+    opts.assertEngineId?.(observed);
     engine = observed;
     requireValue(!opts.signal.aborted && within());
   };

@@ -1,3 +1,4 @@
+import type { StopKillTimeoutEntry } from "./down-kill-timeouts.ts";
 import { runtimeHostMetadataComposeProject } from "./runtime-host-metadata.ts";
 
 /**
@@ -58,6 +59,7 @@ export function nativeAuthoredDownData(opts: {
   readonly outcome: NativeAuthoredDownOutcome;
   /** The services of the saved ready run, read before the stop. */
   readonly running: readonly string[];
+  readonly killTimeouts?: readonly StopKillTimeoutEntry[];
   readonly durationMs: number;
 }) {
   const ended = opts.outcome === "stopped" || opts.outcome === "recovered";
@@ -72,6 +74,9 @@ export function nativeAuthoredDownData(opts: {
       stopped: ended ? [...opts.running].sort() : [],
       failed: [],
     },
+    ...(ended && opts.killTimeouts && opts.killTimeouts.length > 0
+      ? { killTimeouts: [...opts.killTimeouts] }
+      : {}),
     outcome: opts.outcome,
     durationMs: Math.max(0, Math.round(opts.durationMs)),
   };

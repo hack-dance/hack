@@ -1348,6 +1348,32 @@ attempt's own deadline) and an exec that starts within one tick of its recorded 
 It does not model HTTP parsing, several probes, the whole-graph deadline or arbitrary
 engine scheduling delays.
 
+## Retrying a failed start during cleanup
+
+`native-failed-start-retry/FailedStartRetry.tla` starts after an ordinary native
+Compose `up` meets a published owner. In `native-project-start.ts`, `Inspect`
+recognizes a failed start only on a complete, matching receipt. The runtime
+binds the failure to that attempt. The model groups `started-observed` with
+the failure already recorded, `failed-retained` and `cleanup-intent` into
+`cleaning`. Without that record a warming start stays outside the retry.
+`Finish` separates stopping the services from retiring the publication.
+In `preflightAfterFailedStart`, `Check` reads the retained mapping,
+`Preflight` reads eligibility under the existing runtime rules, and `Verify`
+reads the mapping again. A selection still requires the normal graph checks
+and admission before starting. Cancellation or a replacement can intervene
+between reads.
+
+TLC explores 115 states for one previous owner, one caller, at most one
+replacement and two retry reads. The `negative` control skips the last mapping
+check and violates `FreshSelection`. The `stale` control returns the original
+refusal without a fresh read and violates `NoStaleRefusal`. The `selected`
+control reaches a successful selection on the second read after the first
+still saw the previous owner. The model assumes the runtime can distinguish
+a retired owner. Cancellation also represents
+expiry. It does not model elapsed time, an ABA change of the mapping, failures
+inside the runtime, or changes after selection. The immediate retry cases in
+`tests/native-project-start.test.ts` check the CLI boundary.
+
 ## Stopped retained-pool startup
 
 `native-startup-owner/Owner.tla` checks project ownership after a foreground
@@ -2753,6 +2779,42 @@ takeover and a settled recovery.
 [native-route-hooks/COVERAGE.md](native-route-hooks/COVERAGE.md) has the source
 mapping, the controls, the regressions, the bounds and what is not modelled.
 Nothing here ran on a real VM.
+
+## Keeping a Compose generation on its original daemon
+
+[`ComposeEngine.tla`](native-compose-engine/ComposeEngine.tla) covers HACK-3550.
+One checkout has one generation running on daemon A, with or without a retained volume.
+The endpoint can switch between A, an empty daemon B, an unreadable ID and a
+different client selection before any transition. A failed start can lose its
+reply. A removal can finish before its result is saved.
+
+| Model step | Implementation and regression |
+| --- | --- |
+| `Arm`, `Dispatch` | `selectNativeComposeEngine` in `native-compose-engine-binding.ts` checks the selected client and daemon. `runEffect` in `native-compose-generation.ts` saves that binding with the pending operation. `native-compose-command.ts` checks again before starting a workload. |
+| `Observe`, `Commit` | `startNativeComposeWorkloads` checks the daemon after observing readiness. `finalizeEffect` checks before saving the result. The switch cases in `tests/native-compose-engine-binding.test.ts` cover both boundaries. |
+| `Stop`, `StopChild`, `Stopped` | The saved down command checks the receipt, checks before dispatch and verifies the daemon after the inventory read. The lost-reply case proves recovery can finish on A after B is refused. |
+| `Remove`, `Forget` | `native-compose-remove-data.ts` checks the daemon when confirming an old removal or saving a new one. See `tests/native-compose-down-remove-data-command.test.ts` and the separate volume ownership model below. |
+
+After a confirmed stop, `Rebind` models the first intent on B for a project
+without retained resources. In the CLI, `stoppedWithoutEngineResources`
+also checks for saved file and route bindings and pending work. `admitEngine`
+checks the predecessor under the mutation lock. The clean-stop regression
+in `tests/native-compose-engine-binding.test.ts` verifies that inspecting
+the replacement leaves the receipt untouched until a new command starts.
+
+The positive run covers 84 distinct states. `OnlyOriginal` forbids starting the
+same live generation on B. `VerifiedReady` and `ConfirmedStop` require readiness
+and stop to agree with A. `KeepFacts` retains evidence while A's volume
+exists. `Released` requires a new binding to leave no workload or retained
+volume on A. `negative`, `final`, `recovery`, `forget` and `rebind` each remove
+one check and violate the corresponding invariant. With every check enabled,
+`ready`, `reset` and `rebound` reach normal startup, complete removal and
+an intent on the replacement after a clean stop.
+
+The model assumes distinct and truthful daemon IDs and treats an effect and its
+adjacent check as one step. A switch and return entirely between observations
+can escape detection. The model omits older receipts, transport parsing, host
+hooks, per-volume ownership, real Docker and installed upgrades.
 
 ## Removing a native-format project's data on Compose
 

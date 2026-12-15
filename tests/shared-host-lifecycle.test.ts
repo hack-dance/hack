@@ -729,12 +729,14 @@ test(
   "cancellation during bounded readiness retries stops the owned placeholder and keeps foreign processes",
   async () => {
     const root = await scratch();
-    const spec = specFor({ root, port: freePort(), mode: "placeholder" });
+    // Bind the bystander first. Two freePort() calls can return the same
+    // port, making the initial probe find the bystander before any retry.
     const bystander = await startForeign({
       mode: "tcp",
-      port: freePort(),
+      port: 0,
       home: root,
     });
+    const spec = specFor({ root, port: freePort(), mode: "placeholder" });
     const controller = new AbortController();
     let owned: { pid: number; birth: string } | null = null;
     let retries = 0;

@@ -27,6 +27,7 @@ import {
   bindNativeComposeEngineSocketPath,
   createNativeComposeEngineIdentityAdmissions,
   createNativeComposeEngineIdentityObserver,
+  NativeComposeEngineDisagreementError,
   NativeComposeEngineIdentityError,
 } from "../src/lib/native-compose-engine-identity.ts";
 import { observeNativeComposeIngress } from "../src/lib/native-compose-ingress.ts";
@@ -735,6 +736,28 @@ test("a different or failed admission read keeps the CLI for that binding", asyn
     }
     expect([cli.calls(), requests.length]).toEqual([3, 1]);
   }
+});
+test("a generation refuses conflicting IDs even after a storage read kept the CLI", async () => {
+  handler = (_req, res) => res.end(JSON.stringify({ ID: "other-engine" }));
+  const admissions = createAdmissions();
+  const cli = cliStandIn();
+  expect(await fence(admissions, cli)).toBe(`"${ENGINE}"\n`);
+  const strict = {
+    cli: cli.read,
+    timeoutMs: 5000,
+    environment,
+    requireAgreement: true,
+  };
+  await expect(admissions(strict)).rejects.toBeInstanceOf(
+    NativeComposeEngineDisagreementError
+  );
+  expect([cli.calls(), requests.length]).toEqual([1, 1]);
+  handler = (_req, res) => {
+    res.statusCode = 500;
+    res.end();
+  };
+  expect(await createAdmissions()(strict)).toBe(`"${ENGINE}"\n`);
+  expect([cli.calls(), requests.length]).toEqual([2, 2]);
 });
 test("admitted direct failures refuse without CLI fallback", async () => {
   const admissions = createAdmissions();

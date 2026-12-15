@@ -1,6 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { beginUpTiming, timedPhase } from "../lib/command-timings.ts";
+import {
+  readNativeShutdownKillTimeouts,
+  type StopKillTimeoutEntry,
+} from "../lib/down-kill-timeouts.ts";
 import { isRecord } from "../lib/guards.ts";
 import {
   resolveProjectEnvConfig,
@@ -1467,12 +1471,17 @@ async function nativeProjectDownOnce(opts: {
     await wait();
     await owedAfterStop();
     await clearFailure();
-    return {
-      backend: "native",
-      status: "stopped",
+    const killTimeouts = await readNativeShutdownKillTimeouts({
+      nativeHome: opts.scope.nativeHome,
       run: run.run,
-      dataPreserved: true,
-    } as const;
+    });
+    return {
+      backend: "native" as const,
+      status: "stopped" as const,
+      run: run.run,
+      dataPreserved: true as const,
+      ...(killTimeouts.length > 0 ? { killTimeouts } : {}),
+    };
   }
   if (
     stoppedRetained(initial) &&
@@ -1501,11 +1510,11 @@ async function nativeProjectDownOnce(opts: {
     await owedAfterStop();
     await clearFailure();
     return {
-      backend: "native",
-      status: "stopped",
+      backend: "native" as const,
+      status: "stopped" as const,
       run: run.run,
-      dataPreserved: true,
-    } as const;
+      dataPreserved: true as const,
+    };
   }
   const initialPhase =
     isRecord(initial) && isRecord(initial.receipt)
@@ -1595,6 +1604,11 @@ async function nativeProjectDownOnce(opts: {
   if (opts.recover === true || !cleanupConfirmedStopped(cleanupResult, run)) {
     verify(await timedPhase("cli.down.verify", () => inspect()), run, true);
   }
+  const killTimeouts: readonly StopKillTimeoutEntry[] =
+    await readNativeShutdownKillTimeouts({
+      nativeHome: opts.scope.nativeHome,
+      run: run.run,
+    });
   await timedPhase("cli.down.after", async () => {
     await opts.retireHostProcesses?.(run);
     await opts.after?.(run);
@@ -1607,11 +1621,12 @@ async function nativeProjectDownOnce(opts: {
   await timedPhase("cli.down.finalize.wait", () => wait());
   await clearFailure();
   return {
-    backend: "native",
-    status: "stopped",
+    backend: "native" as const,
+    status: "stopped" as const,
     run: run.run,
-    dataPreserved: true,
-  } as const;
+    dataPreserved: true as const,
+    ...(killTimeouts.length > 0 ? { killTimeouts } : {}),
+  };
 }
 
 /**

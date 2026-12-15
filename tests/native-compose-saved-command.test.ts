@@ -12,6 +12,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { DEFAULT_INGRESS_NETWORK } from "../src/constants.ts";
+import {
+  dockerDaemonIdentityFingerprint,
+  dockerEngineSelectionFingerprint,
+  isDockerTransportName,
+} from "../src/lib/docker-helper-environment.ts";
 import { openNativeComposeGenerationStore } from "../src/lib/native-compose-generation.ts";
 import { renderNativeCompose } from "../src/lib/native-compose-renderer.ts";
 import { openNativeComposeRouteClaims } from "../src/lib/native-compose-route-claims.ts";
@@ -39,9 +45,43 @@ afterEach(async () => {
   );
 });
 
+// A daemon ID is required even for an unrouted project. The global network
+// inspection, not that ID, distinguishes a proxy read from a daemon check.
+const fixtureIdentity = `
+if (JSON.stringify(args)===JSON.stringify(["info","--format","{{json .ID}}"])) {
+  console.log(JSON.stringify("fixture-engine:1"));process.exit(0);
+}
+`;
+const ingressRead = `args[0]==="network" && args[1]==="inspect" && args.at(-1)===${JSON.stringify(DEFAULT_INGRESS_NETWORK)}`;
+
+async function fixtureEngine(root: string, launchId: string) {
+  // The fingerprint helper overlays its input on the launcher. Mirror the
+  // isolated client used by the child, even if the test runner uses Docker.
+  const cleared = Object.fromEntries(
+    Object.keys(process.env)
+      .filter(isDockerTransportName)
+      .map((key) => [key, ""])
+  );
+  return {
+    binding: {
+      daemon: dockerDaemonIdentityFingerprint("fixture-engine:1", launchId),
+      selection: await dockerEngineSelectionFingerprint({
+        launchId,
+        cwd: root,
+        env: { ...cleared, ...privateCliEnv({ root }) },
+      }),
+    },
+    assertCurrent: async () => {},
+    assertCompletion: async () => {},
+    assertId: () => {},
+    assertActive: () => {},
+  };
+}
+
 async function savedFixture(
   outcome: "complete" | "uncertain" = "complete",
-  routed = false
+  routed = false,
+  legacy = false
 ) {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), "native-saved-command-"))
@@ -140,6 +180,9 @@ async function savedFixture(
       });
       await mutation.runEffect({
         generation,
+        engine: legacy
+          ? undefined
+          : await fixtureEngine(root, owner.identity.ownerToken),
         operation: "up",
         assertFresh: async () => {},
         assertOwned: async () => {},
@@ -178,7 +221,8 @@ async function savedFixture(
     `#!${process.execPath}
 import { writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
-if (args[0] === "info") { writeFileSync(${JSON.stringify(join(root, "ingress-read"))}, "unexpected ingress read"); process.exit(23); }
+${fixtureIdentity}
+if (args[0] === "info" || (${ingressRead})) { writeFileSync(${JSON.stringify(join(root, "ingress-read"))}, "unexpected ingress read"); process.exit(23); }
 if (args[0] !== "compose" && !(process.env.STUB_BLOCK_PS === "1" && args[0] === "container" && args[1] === "ls")) process.exit(0);
 process.on("SIGTERM", () => { writeFileSync(${JSON.stringify(join(root, "stopped"))}, "reaped"); process.exit(143); });
 // Publish readiness only after cancellation cleanup is installed.
@@ -283,6 +327,7 @@ async function createdSavedTransport(fixture: {
     `#!${process.execPath}
 import {writeFileSync} from "node:fs";
 const args=process.argv.slice(2), container=${JSON.stringify(container)}, bridge=${JSON.stringify(bridge)};
+${fixtureIdentity}
 if (args[0]==="compose" && args.includes("logs")) {console.log("synthetic pending logs");process.exit(0);}
 if (["container","network","volume"].includes(args[0]) && ["ls","inspect"].includes(args[1])) {
  const row=args[0]==="container"?container:args[0]==="network"?bridge:null;
@@ -300,7 +345,9 @@ test.each([
   "exec",
 ] as const)("saved %s handles created workloads without granting mutation authority", async (operation) => {
   const fixture = await savedFixture(
-    operation === "exec" ? "complete" : "uncertain"
+    operation === "exec" ? "complete" : "uncertain",
+    false,
+    true
   );
   await createdSavedTransport(fixture);
   const args =
@@ -313,14 +360,16 @@ test.each([
     [process.execPath, resolve(import.meta.dir, "../index.ts"), ...args],
     {
       cwd: fixture.root,
-      env: {
-        PATH: `${fixture.root}:/usr/bin:/bin`,
-        HOME: join(fixture.root, "home"),
-        HACK_HOME: join(fixture.root, "home"),
-        HACK_RUNTIME_BACKEND: "compose",
-        HACK_LOGGER: "console",
-        HACK_NO_INTERACTIVE: "1",
-      },
+      env: privateCliEnv({
+        root: fixture.root,
+        env: {
+          PATH: `${fixture.root}:/usr/bin:/bin`,
+          HACK_HOME: join(fixture.root, "home"),
+          HACK_RUNTIME_BACKEND: "compose",
+          HACK_LOGGER: "console",
+          HACK_NO_INTERACTIVE: "1",
+        },
+      }),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -496,6 +545,7 @@ test.each([
 ] as const)("saved routed stop after %s startup runs before retained-claims diagnostics", async (outcome) => {
   const { root, generationId, routeReference } = await savedFixture(
     outcome === "uncertain" ? "uncertain" : "complete",
+    true,
     true
   );
   if (outcome === "interrupted-hook") {
@@ -527,7 +577,8 @@ if (args[0] === "compose") {
   writeFileSync(root + "/owned-stop", "complete");
   process.exit(0);
 }
-if (args[0] === "info") { console.error("private-routing-canary"); process.exit(23); }
+${fixtureIdentity}
+if (args[0] === "info" || (${ingressRead})) { console.error("private-routing-canary"); process.exit(23); }
 process.exit(0);
 `
   );
@@ -579,7 +630,15 @@ process.exit(0);
     (args) => args[0] === "compose" && args.includes("down")
   );
   expect(stopped).toBeGreaterThanOrEqual(0);
-  const ingress = commands.findIndex((args) => args[0] === "info");
+  const identity = commands.findIndex((args) => args[0] === "info");
+  expect(identity).toBeGreaterThanOrEqual(0);
+  expect(identity).toBeLessThan(stopped);
+  const ingress = commands.findIndex(
+    (args) =>
+      args[0] === "network" &&
+      args[1] === "inspect" &&
+      args.at(-1) === DEFAULT_INGRESS_NETWORK
+  );
   if (outcome !== "interrupted-hook") {
     expect(ingress).toBeGreaterThan(stopped);
   } else {
@@ -704,7 +763,8 @@ async function logsTransport(opts: {
     `#!${process.execPath}
 import { appendFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
-if (${JSON.stringify(opts.refuseInfo)} && args[0] === "info") { writeFileSync(${JSON.stringify(join(dir, "ingress-read"))}, "unexpected ingress read"); process.exit(23); }
+${fixtureIdentity}
+if (${JSON.stringify(opts.refuseInfo)} && (args[0] === "info" || (${ingressRead}))) { writeFileSync(${JSON.stringify(join(dir, "ingress-read"))}, "unexpected ingress read"); process.exit(23); }
 if (!(args[0] === "compose" && args.includes("logs"))) process.exit(0);
 appendFileSync(${JSON.stringify(join(dir, "logs-args"))}, JSON.stringify(args) + "\\n");
 ${opts.script}

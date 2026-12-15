@@ -64,7 +64,7 @@ export function projectObservation(input: {
       members: containers.map(
         (container) =>
           container.observation ?? {
-            state: container.state,
+            state: container.healthUnconfirmed ? "unknown" : container.state,
             health: null,
             exitCode: null,
             startedAt: null,

@@ -40,6 +40,19 @@ export function shouldRefreshForDockerEvent(opts: {
   return !ignoredContainerActions.has(action);
 }
 
+const DOCKER_ID = /^[a-f0-9]{64}$/;
+
+/** A health event selects an inspect target. Its text never supplies health. */
+export function dockerHealthChange(
+  event: DockerEvent
+): { id: string | null } | null {
+  if (readDockerEventAction({ event }) !== "health_status") {
+    return null;
+  }
+  const id = (isRecord(event.Actor) ? event.Actor.ID : null) ?? event.id;
+  return { id: typeof id === "string" && DOCKER_ID.test(id) ? id : null };
+}
+
 export const DOCKER_EVENTS_BASE_BACKOFF_MS = 200;
 export const DOCKER_EVENTS_MAX_BACKOFF_MS = 30_000;
 export const DOCKER_EVENTS_STABLE_AFTER_MS = 30_000;

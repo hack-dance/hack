@@ -1,8 +1,11 @@
+import type { DirectLoopbackPublication } from "./route-status.ts";
+
 export type ComposeServiceState = {
   readonly containerId?: string;
   readonly service: string;
   readonly state: string;
   readonly exitCode: number | null;
+  readonly loopbackPublications?: readonly DirectLoopbackPublication[];
 };
 
 /**

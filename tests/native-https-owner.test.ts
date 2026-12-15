@@ -1535,11 +1535,42 @@ describe("shared HTTPS graph verification and provider-lease contention", () => 
   });
 
   test("the idle check before retirement waits out a briefly held lease", async () => {
-    const until = performance.now() + 200;
-    const { invoke } = contended("stopped-data-retained", () => {
-      return performance.now() < until;
+    let until: number | undefined;
+    const { invoke, calls } = contended("stopped-data-retained", () => {
+      const now = performance.now();
+      until ??= now + 200;
+      return now < until;
     });
     await verifyNativeHttpsOwnerIdle(binding, invoke);
+    expect(calls.length).toBeGreaterThan(1);
+    expect(new Set(calls)).toEqual(new Set(["runtime publication-hostnames"]));
+  });
+
+  test.each([
+    {
+      reason: "a retained claim",
+      scope: "durable-ownership-only",
+      claims: [{ run: selected.run }],
+    },
+    { reason: "a different scope", scope: "active", claims: [] },
+    { reason: "missing claims", scope: "durable-ownership-only", claims: null },
+  ])("after contention the idle check refuses $reason", async ({
+    scope,
+    claims,
+  }) => {
+    const calls: string[][] = [];
+    const invoke: typeof invokeNativeRuntime = async ({ args }) => {
+      calls.push([...args]);
+      if (calls.length === 1) {
+        throw busy();
+      }
+      return { scope, claims };
+    };
+    await expect(verifyNativeHttpsOwnerIdle(binding, invoke)).rejects.toThrow(
+      "Shared native HTTPS ownership is unavailable"
+    );
+    const read = ["runtime", "publication-hostnames", "--json"];
+    expect(calls).toEqual([read, read]);
   });
 
   test("a lasting holder is still refused, with its own refusal", async () => {

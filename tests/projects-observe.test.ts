@@ -79,9 +79,41 @@ beforeEach(async () => {
   );
   await utimes(registry, new Date("2026-01-01"), new Date("2026-01-01"));
   const docker = join(bin, "docker");
+  const labels = {
+    "com.docker.compose.project": unregistered.name,
+    "com.docker.compose.service": "web",
+    "com.docker.compose.project.working_dir": unregistered.projectDir,
+  };
   await writeFile(
     docker,
-    `#!${process.execPath}\nconst args=process.argv.slice(2);\n// One append per call: the CLI may run two docker commands at once.\nrequire("node:fs").appendFileSync(process.env.CALLS, JSON.stringify(args)+"\\n");\nif(args[0]==="ps") {\n if(process.env.OFFLINE==="1") process.exit(1);\n const row={ID:"fixture-container",State:"running",Status:"Up",Names:"fixture-web",Labels:${JSON.stringify(`com.docker.compose.project=unregistered-app,com.docker.compose.service=web,com.docker.compose.project.working_dir=${unregistered.projectDir}`)}};\n console.log(JSON.stringify(row));\n if(process.env.MIXED==="1") console.log(JSON.stringify({...row,ID:"fixture-replica",State:"exited"}));\n} else if(args[0]==="info") console.log("Docker Desktop");\nelse if(args[0]==="context") console.log("desktop-linux");\nelse if(args[0]!=="inspect") process.exit(99);\n`
+    `#!${process.execPath}
+const args = process.argv.slice(2);
+// One append per call: the CLI may run two docker commands at once.
+require("node:fs").appendFileSync(process.env.CALLS, JSON.stringify(args) + "\\n");
+const labels = ${JSON.stringify(labels)};
+const rows = [{ ID: "fixture-container", State: "running", Status: "Up", Names: "fixture-web" }];
+if (process.env.MIXED === "1") {
+  rows.push({ ID: "fixture-replica", State: "exited", Status: "Exited (1)", Names: "fixture-web-2" });
+}
+if (args[0] === "ps") {
+  if (process.env.OFFLINE === "1") process.exit(1);
+  const Labels = Object.entries(labels).map(([key, value]) => key + "=" + value).join(",");
+  for (const row of rows) console.log(JSON.stringify({ ...row, Labels }));
+} else if (args[0] === "inspect" && args[1] === "--format") {
+  if (process.env.EMPTY_INSPECT === "1") process.exit(0);
+  for (const id of args.slice(3)) {
+    const row = rows.find(item => item.ID === id);
+    if (!row) process.exit(1);
+    console.log(JSON.stringify({
+      Id: id,
+      Config: { Labels: labels },
+      State: { Status: row.State, ExitCode: row.State === "exited" ? 1 : 0, Health: null },
+    }));
+  }
+} else if (args[0] === "info") console.log("Docker Desktop");
+else if (args[0] === "context") console.log("desktop-linux");
+else process.exit(99);
+`
   );
   await chmod(docker, 0o755);
   for (const name of [
@@ -129,6 +161,13 @@ async function run(args: string[], extra: Record<string, string> = {}) {
     new Response(child.stderr).text(),
   ]);
   return { code, stdout, stderr };
+}
+
+async function dockerCalls(): Promise<string[][]> {
+  return (await readFile(join(root, "calls"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
 }
 
 async function tree(path: string): Promise<unknown> {
@@ -240,10 +279,7 @@ test("observe runtime explicitly opts in to Docker reads without registering dis
       homes
     );
   }
-  const calls = (await readFile(join(root, "calls"), "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
+  const calls = await dockerCalls();
   expect(calls.length).toBeGreaterThan(0);
   expect(
     calls.every(
@@ -255,6 +291,29 @@ test("observe runtime explicitly opts in to Docker reads without registering dis
     )
   ).toBe(true);
   expect(await stat(join(root, "forbidden")).catch(() => null)).toBeNull();
+});
+
+test("observe keeps a listed service unknown when inspect returns no evidence", async () => {
+  const result = await run(["--json", "--observe", "--runtime", "--all"], {
+    EMPTY_INSPECT: "1",
+  });
+  expect(result.code, result.stderr).toBe(0);
+  const payload = machineData(result.stdout, "hack.projects.observe.v1");
+  expect(payload.runtime_ok).toBe(true);
+  expect(
+    payload.projects.find(
+      (row: { name: string }) => row.name === "unregistered-app"
+    )
+  ).toMatchObject({
+    state: "unknown",
+    services: [{ name: "web", state: "unknown", ready: null, health: null }],
+  });
+  expect(await dockerCalls()).toContainEqual([
+    "inspect",
+    "--format",
+    expect.any(String),
+    "fixture-container",
+  ]);
 });
 
 test("observe keeps native rows and unknown Compose services when Docker is unavailable", async () => {
@@ -476,11 +535,7 @@ test("a cached Compose row gets the provider label from one read of the engine",
     expect(
       rows.find((row: { name: string }) => row.name === "native-app").provider
     ).toBeNull();
-    const calls = (await readFile(join(root, "calls"), "utf8"))
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line)[0])
-      .sort();
+    const calls = (await dockerCalls()).map((args) => args[0]).sort();
     expect(calls).toEqual(["context", "info"]);
   } finally {
     await server.stop(true);

@@ -159,6 +159,14 @@ async function stageReleaseAssets(opts: {
       });
     }
   }
+  // The runtime checks for exactly 0755, even if tar applied umask 077.
+  // Only normalize a new bundle. Keep any carried-over native assets intact.
+  if (hasReleaseNative) {
+    const agent = join(opts.assetsStage, "native", "hack-vm-agent");
+    if ((await present(agent))?.isFile()) {
+      await chmod(agent, 0o755);
+    }
+  }
   const releaseBinaries = join(opts.extractedReleaseDir, "binaries");
   if (await present(releaseBinaries)) {
     await copyTreePreservingModes({

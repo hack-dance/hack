@@ -139,6 +139,7 @@
     "tests/native-authored-start-admission.test.ts",
     "tests/native-compose-adoption-search-depth.test.ts",
     "tests/native-compose-after-command.test.ts",
+    "tests/native-compose-engine-binding.test.ts",
     "tests/native-compose-open.test.ts",
     "tests/native-config-command.test.ts",
     "tests/native-dev-host-parity.test.ts",
@@ -162,6 +163,7 @@
     "tests/project-target-inspect.test.ts",
     "tests/project-views-branch-identity.test.ts",
     "tests/projects-observe.test.ts",
+    "tests/route-serving-dns.test.ts",
     "tests/secret-store-retire.test.ts",
     "tests/upgrade-check.test.ts"
   ],

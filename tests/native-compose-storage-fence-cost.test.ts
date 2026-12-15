@@ -23,6 +23,11 @@ const PROOF_FENCES = 81;
 const PROOF_OBSERVATIONS = 20;
 // The command's saved file-engine observation reads the ID twice, unchanged.
 const FILE_ENGINE_FENCES = 2;
+// Command identity is independent of the storage proofs. Exec checks at
+// selection and dispatch. Up checks at selection, intent, effect entry,
+// workload dispatch, readiness and receipt finalization.
+const EXEC_ENGINE_FENCES = 2;
+const UP_ENGINE_FENCES = 6;
 // This cost experiment runs thousands of real CLI subprocesses, including its
 // safety counterexamples. Host load can exhaust the production proof budget
 // before any cost assertion. Keep it explicit rather than counting a timeout
@@ -48,7 +53,7 @@ afterEach(async () => {
  */
 async function engine(
   root: string,
-  id: (request: number) => string = () => "fixture-engine",
+  id: (request: number) => string | null = () => "fixture-engine",
   selection: "host" | "context" = "host"
 ) {
   const socket = join(root, `${selection}-engine.sock`);
@@ -89,7 +94,13 @@ async function engine(
       res.end();
       return;
     }
-    res.end(JSON.stringify({ ID: id(request) }));
+    const value = id(request);
+    if (value === null) {
+      res.statusCode = 503;
+      res.end();
+      return;
+    }
+    res.end(JSON.stringify({ ID: value }));
   });
   server.on("connection", (peer) => peers.add(peer));
   servers.push(server);
@@ -143,11 +154,17 @@ async function saved(root: string) {
     await store.close();
   }
 }
-async function enrolled() {
+async function enrolled(
+  selection?: "host" | "context",
+  id?: (request: number) => string | null
+) {
   const root = await fixture("", false, { storage, noHooks: true });
-  const result = await invoke(root, undefined, 30_000, 120_000);
+  // Bind from the first command. Changing client selection after enrollment
+  // would exercise a refusal instead of measuring the intended transport.
+  const selected = selection ? await engine(root, id, selection) : undefined;
+  const result = await invoke(root, undefined, 30_000, 120_000, selected?.env);
   expect(result.code, `${result.stdout}\n${result.stderr}`).toBe(0);
-  return root;
+  return { root, selected };
 }
 
 bunTest(
@@ -190,13 +207,13 @@ bunTest(
   20_000
 );
 
-test("storage fence count per command: every proof kept, exact duplicates gone, one CLI admission", async () => {
-  const root = await enrolled();
+test("storage fence count per command: every proof kept and command identity checked", async () => {
+  const { root } = await enrolled();
   // CLI transport (the isolated client selects a context with no store entry):
   // every fence is a `docker info`.
   expect(await counted(root, ["exec", "web", "--", "true"])).toEqual({
     code: 0,
-    cli: FILE_ENGINE_FENCES + 2 * PROOF_FENCES,
+    cli: FILE_ENGINE_FENCES + EXEC_ENGINE_FENCES + 2 * PROOF_FENCES,
     direct: 0,
     observations: 2 * PROOF_OBSERVATIONS,
   });
@@ -205,59 +222,76 @@ test("storage fence count per command: every proof kept, exact duplicates gone, 
   // A reused proof makes no engine fence or target observation.
   expect(await counted(root, ["up", "--detach", "--json"])).toEqual({
     code: 0,
-    cli: FILE_ENGINE_FENCES + 4 * PROOF_FENCES,
+    cli: FILE_ENGINE_FENCES + UP_ENGINE_FENCES + 4 * PROOF_FENCES,
     direct: 0,
     observations: 4 * PROOF_OBSERVATIONS,
   });
-  // Admitted Unix selection: the same fences, one fresh read each. Only the
-  // first storage fence is a CLI read, checked against one extra direct read.
-  const selected = await engine(root);
+}, 390_000);
+
+test("one CLI admission for the command and every storage proof on a Unix host", async () => {
+  // The first command fence is a CLI read compared with one direct read.
+  const { root, selected } = await enrolled("host");
   expect(await counted(root, ["exec", "web", "--", "true"], selected)).toEqual({
     code: 0,
     cli: FILE_ENGINE_FENCES + 1,
-    direct: 2 * PROOF_FENCES,
+    direct: EXEC_ENGINE_FENCES + 2 * PROOF_FENCES,
     observations: 2 * PROOF_OBSERVATIONS,
   });
   expect(await counted(root, ["up", "--detach", "--json"], selected)).toEqual({
     code: 0,
     cli: FILE_ENGINE_FENCES + 1,
-    direct: 4 * PROOF_FENCES,
+    direct: UP_ENGINE_FENCES + 4 * PROOF_FENCES,
     observations: 4 * PROOF_OBSERVATIONS,
   });
-  // Admitted context selection (DOCKER_HOST unset; the client config's current
-  // context names the socket): the same counts as an explicit Unix host.
-  const contextual = await engine(root, undefined, "context");
+}, 390_000);
+
+test("the configured Unix context has the same admission cost as an explicit host", async () => {
+  const { root, selected: contextual } = await enrolled("context");
   expect(
     await counted(root, ["exec", "web", "--", "true"], contextual)
   ).toEqual({
     code: 0,
     cli: FILE_ENGINE_FENCES + 1,
-    direct: 2 * PROOF_FENCES,
+    direct: EXEC_ENGINE_FENCES + 2 * PROOF_FENCES,
     observations: 2 * PROOF_OBSERVATIONS,
   });
 }, 390_000);
 
-test("a refused admission keeps every storage fence on the Docker CLI for the command", async () => {
-  const root = await enrolled();
-  // The socket answers for a different engine than the CLI's selection.
-  const selected = await engine(root, () => "other-engine");
+test("an unavailable direct read keeps every CLI fence, but a different daemon stops before storage", async () => {
+  let available = false;
+  const { root, selected } = await enrolled("host", () =>
+    available ? "other-engine" : null
+  );
   expect(await counted(root, ["exec", "web", "--", "true"], selected)).toEqual({
     code: 0,
-    cli: FILE_ENGINE_FENCES + 2 * PROOF_FENCES,
+    cli: FILE_ENGINE_FENCES + EXEC_ENGINE_FENCES + 2 * PROOF_FENCES,
     direct: 1,
     observations: 2 * PROOF_OBSERVATIONS,
   });
+  // Same endpoint and CLI. A valid conflicting ID cannot be ignored as if
+  // the optional transport were still unavailable.
+  available = true;
+  const before = (await lines(root, "requests")).length;
+  expect(await counted(root, ["exec", "web", "--", "true"], selected)).toEqual({
+    code: 1,
+    cli: 1,
+    direct: 1,
+    observations: 0,
+  });
+  expect((await lines(root, "requests")).slice(before)).toEqual([IDENTITY]);
 }, 390_000);
 
 test("a changed daemon ID between two admitted fences refuses before the workload", async () => {
-  const root = await enrolled();
+  let replacing = false;
+  let reads = 0;
+  const { root, selected } = await enrolled("host", () =>
+    replacing && reads++ > 0 ? "replacement-engine" : "fixture-engine"
+  );
   const before = await saved(root);
   const carriers = await Bun.file(join(root, "carriers")).text();
   const operations = (await lines(root, "storage-operations")).length;
   // Admission reads the original ID; every later fence sees another engine.
-  const selected = await engine(root, (request) =>
-    request === 0 ? "fixture-engine" : "replacement-engine"
-  );
+  replacing = true;
   const requestsBefore = (await lines(root, "requests")).length;
   const result = await counted(root, ["up", "--detach", "--json"], selected);
   expect(result.code).toBe(1);
@@ -284,7 +318,7 @@ test("a changed daemon ID between two admitted fences refuses before the workloa
 }, 390_000);
 
 test("a target change after the verify carrier's closing observation is still detected", async () => {
-  const root = await enrolled();
+  const { root } = await enrolled();
   const events = (await lines(root, "storage-events")).length;
   // Change the selected volume right after the verify carrier's own closing
   // observation, where the witness's former duplicate re-observation stood.

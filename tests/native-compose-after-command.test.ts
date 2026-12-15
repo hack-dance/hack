@@ -147,7 +147,7 @@ test("restart text output shows the same blocker as up for a failed authored aft
   const root = await fixture(
     'if(await Bun.file("fail-after").exists())process.exit(17)'
   );
-  const started = await invoke(root);
+  const started = await invoke(root, undefined, 5000);
   expect(started.code, started.stdout).toBe(0);
   await Bun.write(join(root, "fail-after"), "");
   const result = await invoke(root, ["restart"]);
@@ -167,7 +167,7 @@ test("restart text output shows the same blocker as up for incomplete engine sta
     onDocker:
       'if(args[0]==="compose"&&args.includes("up")&&await Bun.file(root+"/fail-up").exists())process.exit(19);',
   });
-  const started = await invoke(root);
+  const started = await invoke(root, undefined, 5000);
   expect(started.code, started.stdout).toBe(0);
   await Bun.write(join(root, "fail-up"), "");
   const result = await invoke(root, ["restart"]);

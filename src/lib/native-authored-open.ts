@@ -52,6 +52,69 @@ function routeName(plan: unknown): string | undefined {
     : undefined;
 }
 
+export type NativeAuthoredOpenTarget = {
+  readonly url: string;
+  readonly service: string;
+  readonly devHost: string;
+  readonly httpsPort: number | undefined;
+  readonly preferredHostname: string;
+};
+
+/** Resolve the route address and target metadata for a native-format project. */
+function nativeAuthoredOpenResolved(opts: {
+  readonly plan: unknown;
+  readonly resolution: unknown;
+  readonly httpsPort: number | undefined;
+  readonly target?: string;
+  readonly prefer?: string;
+  readonly instance?: string;
+}): NativeAuthoredOpenTarget {
+  const preferred = preference(opts.prefer);
+  if (!declaresRoute(opts.plan)) {
+    return refused(NATIVE_AUTHORED_OPEN_NO_ROUTE);
+  }
+  const reasons = nativeStartRefusals(opts.plan, opts.resolution ?? {}, {
+    https: opts.httpsPort !== undefined,
+    instance: opts.instance,
+  }).map((refusal) => refusal.reason);
+  const route = nativeAuthoredRoute({
+    plan: opts.plan,
+    resolution: opts.resolution,
+    instance: opts.instance,
+  });
+  if (reasons.length > 0 || route === undefined) {
+    return refused(
+      `This project has no address on the native engine yet: ${reasons.join("; and ")}.`
+    );
+  }
+  const target = opts.target?.trim() ?? "";
+  if (!(target === "" || target === "www" || target === routeName(opts.plan))) {
+    return refused(NATIVE_AUTHORED_OPEN_TARGET);
+  }
+  const hostname = nativeAuthoredOpenHostname(route, preferred);
+  if (hostname === undefined) {
+    throw new CliUsageError(
+      "This project has no OAuth alias address. Use --prefer dev or leave --prefer out."
+    );
+  }
+  const url =
+    nativeAuthoredRouteAddress({
+      route: { hostnames: route.hostnames, port: route.port },
+      httpsPort: opts.httpsPort,
+      preferred: hostname,
+    }) ??
+    refused(
+      "This project has no address on the native engine yet: its route needs native HTTPS, which is not configured on this machine."
+    );
+  return {
+    url,
+    service: route.service,
+    devHost: route.hostname,
+    httpsPort: opts.httpsPort,
+    preferredHostname: hostname,
+  };
+}
+
 /**
  * The address `hack open` gives for a native-format project on the native
  * engine (HACK-3024): a host of the project's one served route on the HTTPS
@@ -86,44 +149,7 @@ export function nativeAuthoredOpenAddress(opts: {
    */
   readonly instance?: string;
 }): string {
-  const preferred = preference(opts.prefer);
-  if (!declaresRoute(opts.plan)) {
-    return refused(NATIVE_AUTHORED_OPEN_NO_ROUTE);
-  }
-  const reasons = nativeStartRefusals(opts.plan, opts.resolution ?? {}, {
-    https: opts.httpsPort !== undefined,
-    instance: opts.instance,
-  }).map((refusal) => refusal.reason);
-  const route = nativeAuthoredRoute({
-    plan: opts.plan,
-    resolution: opts.resolution,
-    instance: opts.instance,
-  });
-  if (reasons.length > 0 || route === undefined) {
-    return refused(
-      `This project has no address on the native engine yet: ${reasons.join("; and ")}.`
-    );
-  }
-  const target = opts.target?.trim() ?? "";
-  if (!(target === "" || target === "www" || target === routeName(opts.plan))) {
-    return refused(NATIVE_AUTHORED_OPEN_TARGET);
-  }
-  const hostname = nativeAuthoredOpenHostname(route, preferred);
-  if (hostname === undefined) {
-    throw new CliUsageError(
-      "This project has no OAuth alias address. Use --prefer dev or leave --prefer out."
-    );
-  }
-  return (
-    nativeAuthoredRouteAddress({
-      route: { hostnames: route.hostnames, port: route.port },
-      httpsPort: opts.httpsPort,
-      preferred: hostname,
-    }) ??
-    refused(
-      "This project has no address on the native engine yet: its route needs native HTTPS, which is not configured on this machine."
-    )
-  );
+  return nativeAuthoredOpenResolved(opts).url;
 }
 
 type Environment = Readonly<Record<string, string | undefined>>;
@@ -135,14 +161,11 @@ export type NativeAuthoredOpenSeams = {
 };
 
 /**
- * Resolve the address of a native-format project for `hack open` on the
- * native engine. Reads the project configuration through the compiler and the
- * machine's native HTTPS selection, as a start does; makes no runtime request,
- * starts nothing and reads no saved run. `--branch` is passed to the compiler
- * as a start passes it, so a branch instance gives its own branch-qualified
- * address (HACK-3048), and is refused for the reason a start refuses it.
+ * Resolve the route target of a native-format project for `hack open` on the
+ * native engine, returning both the URL and the service/host metadata needed
+ * for runtime and DNS inspection.
  */
-export async function nativeAuthoredOpen(
+export async function nativeAuthoredOpenTarget(
   opts: {
     readonly projectRoot: string;
     readonly instance?: string;
@@ -150,7 +173,7 @@ export async function nativeAuthoredOpen(
     readonly prefer?: string;
     readonly env: Environment;
   } & NativeAuthoredOpenSeams
-): Promise<string> {
+): Promise<NativeAuthoredOpenTarget> {
   let result: Awaited<ReturnType<typeof validateNativeProject>>;
   try {
     result = await (opts.resolve ?? validateNativeProject)({
@@ -185,7 +208,7 @@ export async function nativeAuthoredOpen(
           })
         : parseNativeHttpsSelection(opts.env))
     : undefined;
-  return nativeAuthoredOpenAddress({
+  return nativeAuthoredOpenResolved({
     plan: result.plan,
     resolution: result.routing_resolution,
     httpsPort: https?.httpsPort,
@@ -193,4 +216,24 @@ export async function nativeAuthoredOpen(
     prefer: opts.prefer,
     ...(opts.instance === undefined ? {} : { instance: opts.instance }),
   });
+}
+
+/**
+ * Resolve the address of a native-format project for `hack open` on the
+ * native engine. Reads the project configuration through the compiler and the
+ * machine's native HTTPS selection, as a start does; makes no runtime request,
+ * starts nothing and reads no saved run. `--branch` is passed to the compiler
+ * as a start passes it, so a branch instance gives its own branch-qualified
+ * address (HACK-3048), and is refused for the reason a start refuses it.
+ */
+export async function nativeAuthoredOpen(
+  opts: {
+    readonly projectRoot: string;
+    readonly instance?: string;
+    readonly target?: string;
+    readonly prefer?: string;
+    readonly env: Environment;
+  } & NativeAuthoredOpenSeams
+): Promise<string> {
+  return (await nativeAuthoredOpenTarget(opts)).url;
 }

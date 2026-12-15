@@ -41,6 +41,7 @@ fn evidence(receipt: &Receipt) -> Evidence {
                 exit_code: 137,
                 oom_killed: false,
                 stop_requested: true,
+                kill_timeout_ms: None,
             },
         )]),
     }

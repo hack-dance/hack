@@ -427,6 +427,11 @@ for (const [kind, render] of [
         }
         await rm(native, { recursive: true, force: true });
         await stageNativeRelease({ bundle: source, releaseDir: bundle });
+        expect((await stat(join(native, "hack-vm-agent"))).mode & 0o7777).toBe(
+          0o755
+        );
+        // A user extracting the archive under umask 077 gets an owner-only agent.
+        await chmod(join(native, "hack-vm-agent"), 0o700);
       };
       // Stand-in runtime executable so the first install can stay running.
       await writeNative("one");
@@ -455,6 +460,11 @@ for (const [kind, render] of [
 
       expect(await install()).toEqual({ code: 0, stderr: "" });
       const installed = join(assets, "native");
+      const agent = join(installed, "hack-vm-agent");
+      const sourceAgent = join(native, "hack-vm-agent");
+      expect((await stat(sourceAgent)).mode & 0o7777).toBe(0o700);
+      expect((await stat(agent)).mode & 0o7777).toBe(0o755);
+      expect(await Bun.file(agent).text()).toBe("hack-vm-agent one\n");
       const runningPath = join(installed, "hack-native");
       const before = await stat(runningPath);
       runtime = Bun.spawn(
@@ -471,6 +481,8 @@ for (const [kind, render] of [
 
       await writeNative("two");
       expect(await install()).toEqual({ code: 0, stderr: "" });
+      expect((await stat(sourceAgent)).mode & 0o7777).toBe(0o700);
+      expect((await stat(agent)).mode & 0o7777).toBe(0o755);
 
       expect(runtime.exitCode).toBeNull();
       // Replaced by rename, not rewritten in place.
@@ -478,7 +490,6 @@ for (const [kind, render] of [
       expect((await stat(installed)).mode & 0o777).toBe(0o700);
       for (const [name, mode] of [
         ["hack-native", 0o755],
-        ["hack-vm-agent", 0o755],
         ["SHA256SUMS", 0o644],
         ["hack-relay-guest", 0o755],
         ["hack-storage-root-witness", 0o500],
@@ -504,9 +515,7 @@ for (const [kind, render] of [
       expect(await Bun.file(join(installed, "SHA256SUMS")).text()).toBe(
         `${digest}  hack-vm-agent\n`
       );
-      expect(await Bun.file(join(installed, "hack-vm-agent")).text()).toBe(
-        "hack-vm-agent two\n"
-      );
+      expect(await Bun.file(agent).text()).toBe("hack-vm-agent two\n");
       // Nothing staged is left behind, and the other assets still arrive.
       expect((await readdir(installed)).sort()).toEqual(
         (await readdir(native)).sort()

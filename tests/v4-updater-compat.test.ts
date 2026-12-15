@@ -131,7 +131,7 @@ async function runPublishedV430InstallExtractedRelease(opts: {
 async function createV5ReleaseFixture(opts: {
   readonly dir: string;
   readonly version: string;
-  readonly withNativeAssets?: boolean;
+  readonly nativeAgentMode?: 0o700 | 0o755;
 }) {
   const releaseDir = join(opts.dir, `hack-${opts.version}-release`);
   await mkdir(join(releaseDir, "assets", "schemas"), { recursive: true });
@@ -170,11 +170,14 @@ async function createV5ReleaseFixture(opts: {
     { mode: 0o755 }
   );
 
-  if (opts.withNativeAssets === true) {
+  if (opts.nativeAgentMode !== undefined) {
     const nativeDir = join(releaseDir, "assets", "native");
     await mkdir(nativeDir, { mode: 0o700 });
     await writeFile(join(nativeDir, "hack-native"), "#!/bin/sh\nexit 0\n", {
       mode: 0o755,
+    });
+    await writeFile(join(nativeDir, "hack-vm-agent"), "new guest agent\n", {
+      mode: opts.nativeAgentMode,
     });
     await writeFile(
       join(nativeDir, "hack-storage-root-witness"),
@@ -296,7 +299,8 @@ test("published v4.3.0/.1 updater layout omits companions, refuses PATH decoys, 
   const release = await createV5ReleaseFixture({
     dir: fixtureDir,
     version,
-    withNativeAssets: true,
+    // Exercise the mode seen after extracting with umask 077.
+    nativeAgentMode: 0o700,
   });
 
   const binDir = join(root, "home", ".hack", "bin");
@@ -446,6 +450,9 @@ test("published v4.3.0/.1 updater layout omits companions, refuses PATH decoys, 
     "user-managed-mutagen\n"
   );
   expect((await stat(join(assetsDir, "native"))).mode & 0o777).toBe(0o700);
+  const agent = join(assetsDir, "native", "hack-vm-agent");
+  expect((await stat(agent)).mode & 0o7777).toBe(0o755);
+  expect(await readFile(agent, "utf8")).toBe("new guest agent\n");
   expect(
     (await stat(join(assetsDir, "native", "hack-native"))).mode & 0o777
   ).toBe(0o755);
@@ -587,6 +594,25 @@ test("companion inspection refuses symlinked and group/world-writable binaries w
   ).toBe(false);
 });
 
+test("an update without a native bundle preserves the existing guest agent mode", async () => {
+  const version = "5.0.0";
+  const release = await createV5ReleaseFixture({ dir: root, version });
+  const home = join(root, "home", ".hack");
+  const assetsDir = join(home, "assets");
+  const native = join(assetsDir, "native");
+  await mkdir(native, { mode: 0o700 });
+  const agent = join(native, "hack-vm-agent");
+  await writeFile(agent, "prior guest agent\n", { mode: 0o700 });
+  await publishRelease({
+    version,
+    extractedReleaseDir: release.releaseDir,
+    binaryPath: join(home, "bin", "hack"),
+    assetsDir,
+  });
+  expect((await stat(agent)).mode & 0o7777).toBe(0o700);
+  expect(await readFile(agent, "utf8")).toBe("prior guest agent\n");
+});
+
 test("fresh v5 installation (publishRelease and bundled install.sh) yields verified companions and complete backup metadata", async () => {
   const version = "5.0.0";
   const fixtureDir = join(root, "fresh-release");
@@ -594,7 +620,7 @@ test("fresh v5 installation (publishRelease and bundled install.sh) yields verif
   const release = await createV5ReleaseFixture({
     dir: fixtureDir,
     version,
-    withNativeAssets: true,
+    nativeAgentMode: 0o755,
   });
 
   // 1. Fresh `publishRelease` into empty bin + absent assets directory.
@@ -611,6 +637,9 @@ test("fresh v5 installation (publishRelease and bundled install.sh) yields verif
     true
   );
   expect((await stat(join(publishAssets, "native"))).mode & 0o777).toBe(0o700);
+  expect(
+    (await stat(join(publishAssets, "native", "hack-vm-agent"))).mode & 0o7777
+  ).toBe(0o755);
   expect(
     (await stat(join(publishAssets, "native", "hack-storage-root-witness")))
       .mode & 0o777
@@ -654,6 +683,9 @@ test("fresh v5 installation (publishRelease and bundled install.sh) yields verif
   expect(
     (await inspectInstallCompanions({ binaryPath: join(scriptBin, "hack") })).ok
   ).toBe(true);
+  expect(
+    (await stat(join(scriptAssets, "native", "hack-vm-agent"))).mode & 0o7777
+  ).toBe(0o755);
 });
 
 test("update refusal guidance covers Homebrew, symlink, dev-wrapper, non-writable dir, downgrade, missing asset, and --observe --repair", async () => {

@@ -1,7 +1,8 @@
 # Troubleshooting
 
 If the lifecycle supervisor cannot confirm shutdown, Hack keeps ownership and
-dependencies so `hack down` can retry. A recoverable `unknown` stop reply, or a
+dependencies so `hack down` can retry. On the `next` development branch,
+a recoverable `unknown` stop reply, or a
 `stopped` reply whose final census is still uncertain, is retried
 within the original 40-second confirmation budget, including the supervisor's
 stop work. Hack releases ownership only after confirming that no live or unknown
@@ -11,6 +12,14 @@ process remains. Permanent refusal reasons fail promptly. See the
 Run `hack doctor` using the **same CLI, backend and home** as the command that
 failed. Check the reported engine and its source. Read the named finding before using `--fix`;
 some problems need a decision or an original key, not an automatic repair.
+
+On `5.0.0-next.38`, use `hack doctor` for DNS problems. On Compose,
+`hack open --json` can add a `hint` and `dns: "unresolved"` or, on macOS,
+`dns: "unconfigured"` to the URL. The full
+[route and DNS report](guides/run-project.md#route-serving-and-dns-status)
+for `up`, `status` and `open` in the table below requires the `next`
+development branch. Only those builds skip opening a project URL when
+Hack confirms that the route has stopped serving.
 
 `hack doctor --json` returns `{ok:true,data:{schema:1,engine,engine_source,checks,summary,counts}}`. Each check adds an area, machine/project scope and a fix category (`safe`, `admin` or `manual`), argv after `hack`, and a documentation URL. Empty argv means consult the docs. The audit remains read-only; `ok:true` means the audit ran, while error findings still exit 1. Unknown checks offer no runnable repair.
 

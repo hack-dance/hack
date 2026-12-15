@@ -88,6 +88,8 @@ or unresolved concern. Do not skip a required gate or weaken an assertion to get
   the running Bun differs from the `packageManager` pin CI uses; run the pinned Bun
   (`mise x bun@<pin> -- bun run <script>`), or set
   `HACK_ALLOW_BUN_VERSION_MISMATCH=1` only for a deliberate mismatch.
+- For platform-aware tests, check both shard coverage and pool assignments with
+  `bun scripts/test-shard.ts verify --layout=pooled --count=8` and `bun test ./tests/test-pools.test.ts`.
 - Config compiler, native plan or config-import changes: after `bun run build` and
   `bun run build:config-compiler`, run `bun run check:native-plan-cli`. It runs the
   compiled-bundle CLI checks from CI's macOS "Config compiler" job.
@@ -100,11 +102,19 @@ or unresolved concern. Do not skip a required gate or weaken an assertion to get
 - Rust changes: run `bun run check:local` and `bun run test:local` with the pinned
   toolchain; add all-feature checks for feature-dependent code. The toolchain service
   provides portable `rust`/`rust-check` tasks; native effects require native tests.
+  For runtime-core guest argument changes, trace script markers into macOS-only
+  `with_provider` fakes. Select `ci:mac` and confirm the affected tests ran by name.
+- In worker pool tests, check idleness under the admission mutex and hold it through
+  the burst. A handler can finish before its worker is idle. Test expiry separately.
+- To test hack-vmm idle reconnects, delay the first acknowledgment in a control run.
+  Count idle time from that reply. Require clean peer EOF before timing the next edit without retries.
 - Use `tests/e2e/` for CLI workflows. Run runtime tests in isolated fixtures; do not
   overlap stateful tests against the same checkout, daemon, ports, or containers.
 - Before source CLI tests, assert fixture daemon sockets under `HACK_HOME`/`HOME` fit `sun_path` (macOS ~104 bytes, Linux ~108, including NUL; leave margin).
   Long fixture `HOME` can silently route the client away from the fake under `HACK_HOME`; keep sockets inside the fixture.
   Verify calls reach the fake; a provider label alone cannot prove a Docker fake answered if another engine returns the same label.
+- In benchmark tests that launch the source CLI, use `privateCliEnv` and set timeouts even in generated fixtures.
+  Run `bun test tests/sync-spawn-bound.test.ts tests/cli-spawn-env-isolation.test.ts` with focused checks.
 
 For release-critical lifecycle or concurrency changes, use the TLA+ guide and
 maintain [the model coverage map](docs/reference/v5-model-coverage.md): invariant,
@@ -144,7 +154,9 @@ verify the release and installed executable separately.
 
 Base v5 candidate and prerelease implementation PRs on the protected `next` branch;
 keep stable-line work targeted at `main`. Verify each PR's base and exact-head checks
-before reporting readiness. This does not authorize a merge or publication.
+before reporting readiness. If the reported base or file count looks stale, compare the CI
+job's merge parents and tree with a trial merge of the live base and PR head.
+Check full CI separately. This does not authorize a merge or publication.
 
 Record useful decisions or regressions in the closest source, test, or doc. When fclt
 is available and writeback is authorized, use a project writeback with a concrete

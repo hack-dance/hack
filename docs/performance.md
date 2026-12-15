@@ -62,6 +62,9 @@ The default parent is the system temporary directory, canonicalized for sockets.
 Use `--bundle` to select a CLI and executor together, or set `--hack` and
 `--native-tool` separately. The harness passes the resolved executor to the CLI
 through `HACK_NATIVE_BINARY` and uses it directly for runtime status and teardown.
+Test with separate CLI and executor fakes. Select an unbundled executor and check
+that the override on timed CLI calls and the executable invoked for teardown
+both match the report.
 
 Each shape starts with a fresh native home. The harness runs `native setup` in
 that home before timing the first start. For offline setup pass
@@ -71,7 +74,8 @@ that home before timing the first start. For offline setup pass
 To consent to pinned downloads instead, pass `--accept-downloads` alone.
 The dry run prints the planned setup arguments without requiring these inputs.
 Setup failure stops the run before either engine starts and leaves an
-inconclusive result.
+inconclusive result. Before reserving a VM slot, exercise setup in a fresh home
+with the real CLI and a recording executor. Smoke-test both shapes before timing.
 
 Give each run a fresh output directory. The default run measures uninstrumented
 commands. Use a separate diagnostic run with `--capture-timings` for first start,
@@ -84,11 +88,20 @@ On interruption it stops starting work, awaits in-flight commands, and attempts
 every registered teardown before deleting owned state and releasing the exact
 lock it created. Failed teardown, uncertain process inspection, or an endpoint
 that still accepts TCP connections retains state and the lock for manual recovery.
-Inspect the retained run and finish its teardown before removing its lock. Shared
-Docker image tags and build caches are retained, even after an inspect failure.
+Keep the lock owner alive through VM cleanup. A wrapper shell can exit while
+its VM still runs. Check for active harnesses and VMs before declaring a lock
+stale. Finish the retained run's teardown before removing its lock. Release the
+slot promptly after verified cleanup, even on failure. Discard overlapping
+samples and repeat them from equivalent initial conditions.
+Shared Docker image tags and build caches are retained, even after an inspect failure.
 `--keep-homes` retains successfully stopped state as well.
 
 Readiness requires HTTP 200 from the identity installed in the isolated fixture.
+Compare recovery and cold boot at the same readiness stage. A detached start
+can report `started` before the application is ready. For a first-probe check,
+record the listener, HTTP status, curl exit code, fixture body and latency for
+that single request. Use retries only for diagnosis.
+
 Both shapes write and read back a unique Postgres value, then check it outside
 the timed interval after warm start, restart, wake and stopped-pool startup.
 Both engines poll during restart so the first response from a new application
@@ -105,6 +118,9 @@ engines; unmatched observations remain raw diagnostics. All launch modes read th
 benchmark port, environment and network settings from the copied base Compose file.
 The harness writes each timed sample to `samples.jsonl` before reporting an error.
 A command failure, missing proof or load violation makes the run exit nonzero.
+Check every required command in smoke tests. Preserve the first failure and
+bounded, redacted diagnostics through cleanup. Test that a failed `down` still
+fails the run when subsequent teardown succeeds.
 Inspect `inconclusive.json` and the saved samples before retrying in a fresh directory.
 The `hack-native-perf-matched/1` result retains raw samples, per-pair ratios
 and distribution summaries. The table divides the two arm medians.
@@ -211,6 +227,14 @@ begin while any provider VM process is running. Without the `cold` phase it need
 `--attached`, and then the `warm`, `restart` and `stop` phases stop the project that was
 already running. One run is one sample of a shared
 machine: repeat it and compare medians before drawing a conclusion.
+
+### Native upgrade qualification
+
+Test upgrades separately from timing runs. Use releases with distinct guest
+agent builds. Check the retained live provider, then stop the pool fully and
+boot it again. Also upgrade an already stopped pool. Verify the expected agent
+identity at each stage and the new build on fresh boots. Check SQL readback,
+command execution, rejection of tampered artifacts and teardown where applicable.
 
 ## Project listing
 

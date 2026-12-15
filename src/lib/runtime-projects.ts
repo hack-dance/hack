@@ -30,6 +30,8 @@ import { exec, findExecutableInPath } from "./shell.ts";
 export type RuntimeContainer = {
   /** Fresh inspect evidence only; cached static metadata never proves current health/exit. */
   readonly observation?: ServiceMemberEvidence | null;
+  /** A health transition needs confirmation before ps can imply running. */
+  readonly healthUnconfirmed?: boolean;
   readonly id: string;
   readonly project: string;
   readonly service: string;
@@ -90,6 +92,8 @@ export type RuntimeProjectsResult =
     };
 
 export type ContainerInspectData = {
+  /** An intentional cache hit is distinct from an attempted, failed inspect. */
+  readonly cacheOnly?: true;
   readonly observation?: ServiceMemberEvidence | null;
   readonly labels: Record<string, string>;
   readonly image: string | null;
@@ -108,6 +112,7 @@ export type RuntimeInspectCacheDiagnostics = {
 
 export interface RuntimeInspectCache {
   readonly entries: Map<string, ContainerInspectData>;
+  readonly pendingHealth: Set<string>;
   readonly diagnostics: {
     inspectCalls: number;
     inspectIds: number;
@@ -120,6 +125,7 @@ export interface RuntimeInspectCache {
 export function createRuntimeInspectCache(): RuntimeInspectCache {
   return {
     entries: new Map(),
+    pendingHealth: new Set(),
     diagnostics: {
       inspectCalls: 0,
       inspectIds: 0,
@@ -240,10 +246,13 @@ export async function readRuntimeProjects(opts: {
           ? await readCachedContainerInspectData({
               cache: opts.inspectCache,
               forceInspect: opts.forceInspect ?? true,
-              states: new Map(
+              listed: new Map(
                 baseRows.map((row) => [
                   getString(row, "ID") ?? getString(row, "Id") ?? "",
-                  getString(row, "State") ?? "",
+                  {
+                    state: getString(row, "State"),
+                    health: getString(row, "HealthStatus"),
+                  },
                 ])
               ),
               ids,
@@ -282,9 +291,18 @@ export async function readRuntimeProjects(opts: {
       continue;
     }
 
+    const observation =
+      inspect?.observation?.state === state ? inspect.observation : null;
+    const healthUnconfirmed =
+      state === "running" &&
+      !opts.inventoryOnly &&
+      !inspect?.cacheOnly &&
+      (!observation ||
+        (!observation.health &&
+          needsHealthCheck(getString(row, "HealthStatus"))));
     containers.push({
-      observation:
-        inspect?.observation?.state === state ? inspect.observation : null,
+      observation: healthUnconfirmed ? null : observation,
+      ...(healthUnconfirmed ? { healthUnconfirmed } : {}),
       id,
       project,
       service,
@@ -868,10 +886,22 @@ async function readContainerInspectData(opts: {
   return out;
 }
 
+/** Health can change without a new ID or a change in Docker's running state.
+ * The list and prior inspect only select IDs. Only a fresh inspect supplies
+ * health, exit codes and start times to the project view. */
+function needsHealthCheck(health: string | null | undefined): boolean {
+  return health === "starting" || health === "unhealthy";
+}
+
+type ListedContainers = ReadonlyMap<
+  string,
+  { readonly state: string | undefined; readonly health: string | undefined }
+>;
+
 async function readCachedContainerInspectData(opts: {
   readonly cache: RuntimeInspectCache;
   readonly forceInspect: boolean;
-  readonly states: ReadonlyMap<string, string>;
+  readonly listed: ListedContainers;
   readonly ids: readonly string[];
 }): Promise<Map<string, ContainerInspectData>> {
   const currentIds = new Set(opts.ids);
@@ -885,12 +915,22 @@ async function readCachedContainerInspectData(opts: {
     opts.cache.diagnostics.fullRefreshes += 1;
   }
   const missingIds = opts.ids.filter((id) => !opts.cache.entries.has(id));
+  // Consume this batch before awaiting inspect. New events during that read
+  // must survive for the next refresh, including events for the same ID.
+  const changed = new Set(opts.cache.pendingHealth);
+  opts.cache.pendingHealth.clear();
   const idsToInspect = opts.forceInspect
     ? opts.ids
     : opts.ids.filter((id) => {
         const previous = opts.cache.entries.get(id)?.observation;
-        const state = opts.states.get(id);
-        return !previous || state !== "running" || previous.state !== state;
+        const current = opts.listed.get(id);
+        return (
+          changed.has(id) ||
+          previous?.state !== "running" ||
+          current?.state !== "running" ||
+          needsHealthCheck(previous.health) ||
+          needsHealthCheck(current.health)
+        );
       });
   opts.cache.diagnostics.cacheHits += opts.forceInspect
     ? 0
@@ -904,6 +944,8 @@ async function readCachedContainerInspectData(opts: {
     reconcileInspectEvidence({
       cache: opts.cache,
       inspected,
+      changed,
+      listed: opts.listed,
       ids: idsToInspect,
     });
   }
@@ -914,7 +956,9 @@ async function readCachedContainerInspectData(opts: {
     if (detail) {
       out.set(
         id,
-        idsToInspect.includes(id) ? detail : { ...detail, observation: null }
+        idsToInspect.includes(id)
+          ? detail
+          : { ...detail, cacheOnly: true, observation: null }
       );
     }
   }
@@ -1073,15 +1117,30 @@ function formatDockerError(opts: {
 function reconcileInspectEvidence(opts: {
   readonly cache: RuntimeInspectCache;
   readonly inspected: ReadonlyMap<string, ContainerInspectData>;
+  readonly changed: ReadonlySet<string>;
+  readonly listed: ListedContainers;
   readonly ids: readonly string[];
 }): void {
   for (const id of opts.ids) {
     const detail = opts.inspected.get(id);
     const previous = opts.cache.entries.get(id);
-    if (detail) {
-      opts.cache.entries.set(id, detail);
-    } else if (previous) {
-      opts.cache.entries.set(id, { ...previous, observation: null });
+    const current = opts.listed.get(id);
+    const metadata = detail ?? previous;
+    const retryHealth =
+      current?.state === "running" &&
+      (detail?.observation?.state !== current.state ||
+        !detail.observation.health) &&
+      (opts.changed.has(id) ||
+        previous?.observation?.health ||
+        needsHealthCheck(current.health));
+    if (retryHealth) {
+      opts.cache.pendingHealth.add(id);
+    }
+    if (metadata) {
+      opts.cache.entries.set(
+        id,
+        detail && !retryHealth ? detail : { ...metadata, observation: null }
+      );
     }
   }
 }

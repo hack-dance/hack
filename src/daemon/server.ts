@@ -38,6 +38,7 @@ import {
 } from "./control-plane-route-validation.ts";
 import {
   type DockerEventWatcher,
+  dockerHealthChange,
   shouldRefreshForDockerEvent,
   startDockerEventWatcher,
 } from "./docker-events.ts";
@@ -250,9 +251,14 @@ export async function runDaemon({
             return;
           }
           metrics.eventsRelevant += 1;
+          const health = dockerHealthChange(event);
+          if (health?.id) {
+            cache.noteHealthChange(health.id);
+          }
           refreshScheduler.request({
             reason: "event",
-            urgency: "debounced",
+            // Without an exact ID, reconcile the whole inventory.
+            urgency: health && !health.id ? "immediate" : "debounced",
           });
         },
         onError: (message) =>

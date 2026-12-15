@@ -24,6 +24,12 @@ Replace `web` with a declared service. Restarting one service skips the project
 lifecycle; read the [command reference](../../reference/cli.md) before relying on
 hooks or implicit dependencies. Check the app after a restart.
 
+A Compose container can be running while its health check is still starting.
+Use `hack projects --json` to see each service's `state`, `health` and `ready`.
+A service waiting on a health check shows `starting`. An unhealthy service
+shows `degraded`. If Hack cannot inspect the service, its state can be
+`unknown`. A `null` value for `ready` means Hack cannot confirm readiness.
+
 ### Route serving and DNS status
 
 `hack up`, `hack status`, and `hack open` report whether each project route is

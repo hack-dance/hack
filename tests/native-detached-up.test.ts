@@ -38,6 +38,10 @@ import { NATIVE_ROOT_DOTENV_IGNORED_NOTICE } from "../src/lib/native-environment
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const fixture = join(import.meta.dir, "fixtures", "native-detached-owner.ts");
+const dnsPreload = [
+  "--preload",
+  join(import.meta.dir, "helpers", "route-dns-timeout-preload.ts"),
+];
 
 const SERVICE_PROGRESS = "Service web: started\nService seed: started\n";
 
@@ -176,7 +180,7 @@ for (const mode of [
   test(`native detached owner: ${mode}`, async () => {
     const root = await fixtureRoot("native-detached-");
     const launcher = Bun.spawn(
-      [process.execPath, fixture, "launcher", root, mode],
+      [process.execPath, ...dnsPreload, fixture, "launcher", root, mode],
       {
         env: {
           ...fixtureEnv(root),
@@ -258,15 +262,13 @@ for (const mode of [
             },
             readiness: "ready",
             routes: [
-              expect.objectContaining({
+              {
                 url: "https://sample.hack.local",
                 host: "sample.hack.local",
                 service: null,
                 serving: true,
-                dns: expect.stringMatching(
-                  /^(resolves|unconfigured|wrong_address)$/
-                ),
-              }),
+                dns: "unknown",
+              },
             ],
             durationMs: expect.any(Number),
           },
@@ -1151,7 +1153,14 @@ test("detached restart prints the candidate launcher for all follow-up commands"
     const root = await fixtureRoot("native-restart-guidance-");
     try {
       const launcher = Bun.spawn(
-        [process.execPath, fixture, "launcher", root, "restart-action"],
+        [
+          process.execPath,
+          ...dnsPreload,
+          fixture,
+          "launcher",
+          root,
+          "restart-action",
+        ],
         {
           env: {
             ...fixtureEnv(root),
@@ -1195,7 +1204,7 @@ test("detached native up closes with its served URL, published port or no addres
   ] as const) {
     const root = await fixtureRoot("native-detached-closing-");
     const launcher = Bun.spawn(
-      [process.execPath, fixture, "launcher", root, "ready"],
+      [process.execPath, ...dnsPreload, fixture, "launcher", root, "ready"],
       {
         env: {
           ...fixtureEnv(root),

@@ -2309,6 +2309,44 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "native-failed-start-retry",
+    module: "FailedStartRetry",
+    states: 115,
+    negativeWorkers: 1,
+    invariant: "FreshSelection",
+    fields: [
+      'step = "selected"',
+      'owner = "retired"',
+      "mapped = FALSE",
+      "reads = 1",
+    ],
+    additionalControls: [
+      {
+        name: "stale",
+        negative: true,
+        invariant: "NoStaleRefusal",
+        fields: [
+          'step = "refused"',
+          "reads = 0",
+          "mapped = TRUE",
+          "canceled = FALSE",
+        ],
+      },
+      {
+        name: "selected",
+        negative: true,
+        invariant: "NeverSelectedOnRetry",
+        fields: [
+          'step = "selected"',
+          'owner = "retired"',
+          "mapped = TRUE",
+          "reads = 2",
+          "canceled = FALSE",
+        ],
+      },
+    ],
+  },
+  {
     name: "native-startup-owner",
     module: "Owner",
     states: 1720,

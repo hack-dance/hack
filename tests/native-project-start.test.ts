@@ -1042,6 +1042,303 @@ test("the start that takes over a run that failed after up returned says so once
   ]);
 });
 
+// HACK-2774: the previous owner failed after startup and is still stopping.
+async function failedStopFixture(options: {
+  phase?: string;
+  busy?: boolean;
+  refusals?: number;
+  otherOwner?: boolean;
+  incomplete?: boolean;
+  noFailure?: boolean;
+}) {
+  const fixture = await retainedFinalizationFixture();
+  const { opts, events, saved, state } = fixture;
+  await acknowledgeRetainedFrontend(opts.scope, saved);
+  const warnings: string[] = [];
+  opts.dependencies.warn = (line) => warnings.push(line);
+  opts.dependencies.poolBootEnded = async () => false;
+  const invoke = opts.dependencies.invoke!;
+  let reads = 0;
+  let leaseBusy = options.busy;
+  const failure = {
+    code: "graph_service_failed",
+    service: "api",
+    reason: "exited",
+    exit_code: 1,
+    at: 1,
+  };
+  opts.dependencies.invoke = async (request) => {
+    const [kind, operation] = request.args;
+    if (kind === "graph" && operation === "retained-preflight") {
+      reads++;
+      if (reads <= (options.refusals ?? 1)) {
+        events.push("owner running");
+        throw ownerRunningRefusal();
+      }
+    }
+    if (
+      kind === "graph" &&
+      (operation === "inspect" || operation === "status") &&
+      !state.serving
+    ) {
+      const first = reads === 1;
+      events.push(`graph ${operation}`);
+      if (first && leaseBusy && operation === "inspect") {
+        leaseBusy = false;
+        throw new NativeRuntimeRequestError({
+          nativeCode: "provider_busy",
+          message: "Owner is stopping.",
+        });
+      }
+      const snapshot = stoppedGraph(saved);
+      if (first) {
+        snapshot.receipt.phase = options.phase ?? "cleanup-intent";
+        snapshot.journal_incomplete = options.incomplete ?? false;
+        if (options.otherOwner) {
+          snapshot.receipt.owner = "d".repeat(32);
+        }
+      }
+      return {
+        ...snapshot,
+        failed_after_started: options.noFailure ? undefined : failure,
+      };
+    }
+    return await invoke(request);
+  };
+  return { ...fixture, warnings, reads: () => reads };
+}
+
+test.each([
+  { phase: "started-observed", busy: true, refusals: 1 },
+  { phase: "started-observed", busy: false, refusals: 1 },
+  { phase: "failed-retained", busy: false, refusals: 1 },
+  { phase: "cleanup-intent", busy: true, refusals: 2 },
+  { phase: "cleanup-intent", busy: false, refusals: 1 },
+  { phase: "stopped-data-retained", busy: false, refusals: 1 },
+])("immediate retry after a failed start waits for the owner once %j", async (options) => {
+  const { opts, events, warnings, reads } = await failedStopFixture(options);
+  expect(await startNativeProject({ ...opts, waitForReady: false })).toBe(0);
+  expect(reads()).toBe(options.refusals + 1);
+  if (options.busy) {
+    expect(events.slice(0, 3)).toEqual([
+      "owner running",
+      "graph inspect",
+      "graph status",
+    ]);
+  }
+  for (const effect of ["before", "runtime up", "save"]) {
+    expect(events.filter((event) => event === effect)).toHaveLength(1);
+    expect(events.indexOf(effect)).toBeGreaterThan(
+      events.indexOf("graph retained-preflight")
+    );
+  }
+  expect(events).not.toContain("graph cleanup");
+  expect(warnings.filter((line) => line.includes("Starting again"))).toEqual([
+    "The last start failed after up returned: api exited (1) at 1970-01-01T00:00:01.000Z. Starting again.",
+  ]);
+});
+
+test.each([
+  { noFailure: true },
+  { otherOwner: true },
+  { busy: true, otherOwner: true },
+  { phase: "failed-retained", noFailure: true },
+  { incomplete: true },
+  { phase: "removed" },
+])("immediate retry needs the failed run's own stop %j", async (options) => {
+  const { opts, events, reads } = await failedStopFixture(options);
+  const failure = await startNativeProject(opts).catch(
+    (error: unknown) => error
+  );
+  expect(failure).toMatchObject({
+    nativeCode: "graph_foreground_owner_running",
+  });
+  expect(reads()).toBe(1);
+  expect(events).not.toContain("before");
+  expect(events).not.toContain("runtime up");
+});
+
+test("immediate retry leaves a warming graph without a failure alone", async () => {
+  const { opts, events, reads } = await failedStopFixture({
+    phase: "started-observed",
+    noFailure: true,
+  });
+  const failure = await startNativeProject(opts).catch(
+    (error: unknown) => error
+  );
+  expect(failure).toMatchObject({ code: "E_NATIVE_STILL_STARTING" });
+  expect(reads()).toBe(1);
+  expect(events).not.toContain("before");
+  expect(events).not.toContain("runtime up");
+});
+
+test.each([
+  1, 2,
+])("immediate retry refuses a replacement after preflight %i", async (changeAt) => {
+  const { opts, events, saved, reads } = await failedStopFixture({});
+  opts.dependencies.load = async () =>
+    reads() >= changeAt ? { ...saved, run: "2".repeat(32) } : saved;
+  await expect(startNativeProject(opts)).rejects.toThrow("mapping changed");
+  expect(reads()).toBe(changeAt);
+  expect(events).not.toContain("before");
+  expect(events).not.toContain("runtime up");
+});
+
+test.each([
+  "restore",
+  "target",
+] as const)("immediate retry does not change a %s request", async (kind) => {
+  const { opts, events, reads, saved } = await failedStopFixture({});
+  const selection =
+    kind === "target" ? { targets: ["web"] } : { restore: saved };
+  const failure = await startNativeProject({ ...opts, ...selection }).catch(
+    (error: unknown) => error
+  );
+  expect(failure).toMatchObject({
+    nativeCode: "graph_foreground_owner_running",
+  });
+  expect(reads()).toBe(1);
+  expect(events).not.toContain("before");
+  expect(events).not.toContain("runtime up");
+});
+
+test.each([
+  0, 1,
+])("immediate retry preserves a nested failure on read %i", async (at) => {
+  const { opts, events, reads } = await failedStopFixture({});
+  const invoke = opts.dependencies.invoke!;
+  const refusal = new NativeRuntimeRequestError({
+    nativeCode: "graph_foreground_owner_running",
+    nativeCauseCode: "graph_status_changed",
+    message: "The journal changed.",
+  });
+  opts.dependencies.invoke = async (request) => {
+    if (reads() === at && request.args[1] === "retained-preflight") {
+      throw refusal;
+    }
+    return await invoke(request);
+  };
+  await expect(startNativeProject(opts)).rejects.toBe(refusal);
+  expect(reads()).toBe(at);
+  expect(events).not.toContain("before");
+  expect(events).not.toContain("runtime up");
+});
+
+test.each([
+  { expired: false, refusal: endingOwnerRefusal() },
+  { expired: true, refusal: endingOwnerRefusal() },
+  {
+    expired: true,
+    refusal: new NativeRuntimeRequestError({
+      stopSignal: "SIGTERM",
+      message: "Interrupted.",
+    }),
+  },
+  {
+    expired: true,
+    refusal: new NativeRuntimeRequestError({
+      nativeCode: "graph_foreground_owner_running",
+      nativeCauseCode: "graph_status_changed",
+      message: "The journal changed.",
+    }),
+  },
+])("immediate retry preserves the actual refusal even at expiry %#", async ({
+  expired,
+  refusal,
+}) => {
+  const { opts, events, reads } = await failedStopFixture({});
+  const deadline = new AbortController();
+  opts.dependencies.failedStartDeadline = () => deadline.signal;
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) => {
+    if (reads() === 1 && request.args[1] === "retained-preflight") {
+      if (expired) {
+        deadline.abort();
+      }
+      throw refusal;
+    }
+    return await invoke(request);
+  };
+  await expect(startNativeProject(opts)).rejects.toBe(refusal);
+  expect(events).not.toContain("before");
+  expect(events).not.toContain("runtime up");
+});
+
+test("immediate retry keeps a mapping change discovered at expiry", async () => {
+  const { opts, events, saved, reads } = await failedStopFixture({});
+  const deadline = new AbortController();
+  opts.dependencies.failedStartDeadline = () => deadline.signal;
+  opts.dependencies.load = async () => {
+    if (reads() === 2) {
+      deadline.abort();
+      return { ...saved, run: "2".repeat(32) };
+    }
+    return saved;
+  };
+  await expect(startNativeProject(opts)).rejects.toThrow("mapping changed");
+  expect(deadline.signal.aborted).toBe(true);
+  expect(events).not.toContain("before");
+  expect(events).not.toContain("runtime up");
+});
+
+test.each([
+  true,
+  false,
+])("immediate retry reports expiry during the preflight read, throws %j", async (throws) => {
+  const { opts, events, reads } = await failedStopFixture({});
+  const deadline = new AbortController();
+  opts.dependencies.failedStartDeadline = () => deadline.signal;
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) => {
+    if (reads() === 1 && request.args[1] === "retained-preflight") {
+      deadline.abort();
+      if (throws) {
+        throw new NativeRuntimeRequestError({ message: "Request canceled." });
+      }
+    }
+    return await invoke(request);
+  };
+  await expect(startNativeProject(opts)).rejects.toThrow(
+    "retry in a few seconds"
+  );
+  expect(events).not.toContain("before");
+  expect(events).not.toContain("runtime up");
+});
+
+test("immediate retry can be canceled during the read-only wait", async () => {
+  const { opts, events, reads } = await failedStopFixture({ refusals: 2 });
+  const controller = new AbortController();
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) => {
+    if (reads() === 1 && request.args[1] === "retained-preflight") {
+      controller.abort();
+    }
+    return await invoke(request);
+  };
+  await expect(
+    startNativeProject({ ...opts, signal: controller.signal })
+  ).rejects.toThrow("canceled");
+  expect(reads()).toBe(2);
+  expect(events).not.toContain("before");
+  expect(events).not.toContain("runtime up");
+});
+
+test("immediate retry times out with the failed start's next step", async () => {
+  const { opts, events } = await failedStopFixture({
+    refusals: Number.POSITIVE_INFINITY,
+  });
+  opts.dependencies.failedStartDeadline = () => AbortSignal.timeout(50);
+  const failure = await startNativeProject(opts).catch(
+    (error: unknown) => error
+  );
+  expect(failure).toMatchObject({ code: "E_STARTUP_INCOMPLETE" });
+  expect(String(failure)).toContain("last start failed");
+  expect(String(failure)).toContain("retry in a few seconds");
+  expect(String(failure)).not.toContain("hack down");
+  expect(events).not.toContain("before");
+  expect(events).not.toContain("runtime up");
+});
+
 test("a retained run's post-start failure keeps its existing mapping unchanged", async () => {
   const { opts, events, saved, state } = await retainedFinalizationFixture();
   await acknowledgeRetainedFrontend(opts.scope, saved);

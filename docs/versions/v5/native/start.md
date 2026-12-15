@@ -444,8 +444,14 @@ before the service listens is still warming; if the service never accepts within
 budget, `--wait` fails and names the port.
 `up.after` hooks run at started: a hook that calls a project URL needs `--wait`.
 `hack exec` and `hack run` wait for ready on their own; `hack open` does not.
-A service that fails after `up` returned stops the run with its data retained;
-`hack ps` names it and why, and `ps --json` lists it in `failed`.
+If a service fails after `up` returns, Hack stops the run and retains the data.
+`hack ps` names the service and the cause. `hack ps --json` lists it in `failed`.
+For a Compose project on native, once a whole-project `hack up -d` identifies
+that failure it can wait up to 35 seconds for the previous start to finish
+stopping. A successful retry
+reports the previous failure once. If Hack cannot confirm the stop, check
+`hack ps` and retry in a few seconds.
+
 The detached summary shows the HTTPS route URL while it warms. With no HTTPS route, it shows a published loopback address if available.
 It prefers a confirmed port when available. While ports are warming, it shows where the first reviewed port will listen.
 During startup, `hack ps` shows verified loopback publications, and

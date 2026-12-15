@@ -1,5 +1,7 @@
-import type { StopKillTimeoutEntry } from "../lib/down-kill-timeouts.ts";
 import { createTextOutput, formatDuration } from "./text-output.ts";
+
+type StopKillTimeoutEntry =
+  import("../lib/down-kill-timeouts.ts").StopKillTimeoutEntry;
 
 export function selectLifecycleAddress(
   addresses: readonly string[],

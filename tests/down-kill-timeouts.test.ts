@@ -196,6 +196,7 @@ test("parseDockerStopKillTimeouts correlates graceful stop signal to SIGKILL and
 
 test("collectComposeKillTimeouts queries exact RFC3339 bounds, excludes earlier stop timeouts, and fails closed on errors", async () => {
   const seenCommands: string[][] = [];
+  const seenEnvironments: { context?: string; appPresent: boolean }[] = [];
   const sinceMs = 1_775_000_000_250;
   const untilMs = 1_775_000_010_750;
   const baseNano = 1_775_000_000_300_000_000;
@@ -204,8 +205,13 @@ test("collectComposeKillTimeouts queries exact RFC3339 bounds, excludes earlier 
     composeProject: "demo-app",
     sinceMs,
     untilMs,
-    executeDocker: async (cmd) => {
+    env: { DOCKER_CONTEXT: "selected", APP_STOP_FIXTURE: "project-only" },
+    executeDocker: async (cmd, options) => {
       seenCommands.push([...cmd]);
+      seenEnvironments.push({
+        context: options.env?.DOCKER_CONTEXT,
+        appPresent: options.env?.APP_STOP_FIXTURE !== undefined,
+      });
       return {
         exitCode: 0,
         stdout: [
@@ -245,6 +251,9 @@ test("collectComposeKillTimeouts queries exact RFC3339 bounds, excludes earlier 
   });
 
   expect(entries).toEqual([{ service: "worker", waitMs: 10_012 }]);
+  expect(seenEnvironments).toEqual([
+    { context: "selected", appPresent: false },
+  ]);
   expect(seenCommands).toEqual([
     [
       "docker",
@@ -510,6 +519,12 @@ if (args[0] === "info") {
   process.exit(0);
 }
 if (args[0] === "events") {
+  // A failed event query silently omits killTimeouts. The positive cases
+  // must therefore reach this point with only the selected Docker client.
+  if (process.env.APP_STOP_FIXTURE !== undefined ||
+      process.env.DOCKER_CONFIG !== ${JSON.stringify(join(homeDir, ".docker"))}) {
+    process.exit(97);
+  }
   if (existsSync(eventsFile)) {
     process.stdout.write(readFileSync(eventsFile, "utf8"));
   }
@@ -572,6 +587,8 @@ process.exit(0);
   const originalLogger = process.env.HACK_LOGGER;
   const originalNoColor = process.env.NO_COLOR;
   const originalAutostart = process.env.HACK_DAEMON_AUTOSTART_DISABLE;
+  const originalAppValue = process.env.APP_STOP_FIXTURE;
+  const originalDockerConfig = process.env.DOCKER_CONFIG;
   const originalStdoutWrite = process.stdout.write;
   const originalStderrWrite = process.stderr.write;
 
@@ -583,6 +600,8 @@ process.exit(0);
   process.env.HACK_LOGGER = "console";
   process.env.NO_COLOR = "1";
   process.env.HACK_DAEMON_AUTOSTART_DISABLE = "1";
+  process.env.APP_STOP_FIXTURE = "inherited";
+  process.env.DOCKER_CONFIG = join(homeDir, ".docker");
   process.stdout.write = ((chunk: string | Uint8Array) => {
     stdout +=
       typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
@@ -612,6 +631,8 @@ process.exit(0);
     restoreEnv("HACK_LOGGER", originalLogger);
     restoreEnv("NO_COLOR", originalNoColor);
     restoreEnv("HACK_DAEMON_AUTOSTART_DISABLE", originalAutostart);
+    restoreEnv("APP_STOP_FIXTURE", originalAppValue);
+    restoreEnv("DOCKER_CONFIG", originalDockerConfig);
   }
 }
 

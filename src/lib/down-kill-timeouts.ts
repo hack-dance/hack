@@ -1,6 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
+import { dockerHelperRunEnvironment } from "./docker-helper-environment.ts";
 import { isRecord } from "./guards.ts";
 import { exec } from "./shell.ts";
 
@@ -221,6 +222,7 @@ export type DockerEventsExecutor = (
     readonly cwd?: string;
     readonly stdin: "ignore";
     readonly env?: Record<string, string>;
+    readonly unsetEnvKeys?: readonly string[];
     readonly timeoutMs: number;
   }
 ) => Promise<{ readonly exitCode: number; readonly stdout: string }>;
@@ -279,7 +281,7 @@ export async function collectComposeKillTimeouts(opts: {
       {
         ...(opts.cwd ? { cwd: opts.cwd } : {}),
         stdin: "ignore",
-        ...(definedEnv ? { env: definedEnv } : {}),
+        ...dockerHelperRunEnvironment(definedEnv),
         timeoutMs: DOCKER_EVENTS_TIMEOUT_MS,
       }
     );

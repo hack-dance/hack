@@ -1770,8 +1770,8 @@ export function buildLifecycleJsonData(opts: {
   readonly failed?: readonly string[];
   readonly cacheVolumesRemoved?: readonly string[];
   readonly cacheVolumesKept?: readonly CacheVolumeKept[];
-  readonly killTimeouts?: readonly StopKillTimeoutEntry[];
   readonly interruption?: OneShotInterruption;
+  readonly killTimeouts?: readonly StopKillTimeoutEntry[];
   readonly routes?: readonly RouteStatus[];
   readonly durationMs: number;
 }): LifecycleJsonData {
@@ -1792,14 +1792,14 @@ export function buildLifecycleJsonData(opts: {
     ...(opts.cacheVolumesKept
       ? { cacheVolumesKept: opts.cacheVolumesKept }
       : {}),
-    ...(opts.killTimeouts && opts.killTimeouts.length > 0
-      ? { killTimeouts: [...opts.killTimeouts] }
-      : {}),
     ...(opts.interruption && opts.interruption.services.length > 0
       ? {
           interrupted: [...opts.interruption.services],
           warnings: [opts.interruption.warning],
         }
+      : {}),
+    ...(opts.killTimeouts && opts.killTimeouts.length > 0
+      ? { killTimeouts: [...opts.killTimeouts] }
       : {}),
     ...(opts.routes ? { routes: opts.routes } : {}),
     durationMs: opts.durationMs,

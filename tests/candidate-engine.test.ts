@@ -16,6 +16,7 @@ import {
   runWithOwnerCheckout,
   selectedRegistration,
 } from "../src/cli/selected-checkout.ts";
+import { DEFAULT_CADDY_IP, DEFAULT_INGRESS_NETWORK } from "../src/constants.ts";
 import { resolveDaemonPaths } from "../src/daemon/paths.ts";
 import { quoteShellWord } from "../src/lib/logs.ts";
 import { nativeDetachedOwnerArgs } from "../src/lib/native-detached-up.ts";
@@ -138,6 +139,18 @@ case "$*" in
     exit 0 ;;
 esac
 if [ -n "$APP_FIXTURE_VALUE" ]; then echo leaked >> "$HOME/calls"; exit 97; fi
+# Both route reads need the selected Docker client, without application values.
+case "$*" in
+  "ps -q --filter label=com.docker.compose.project=hack-dev-proxy --filter label=com.docker.compose.service=caddy")
+    test "$DOCKER_CONFIG" = "$HOME/docker-client" || exit 98
+    echo proxy-fixture
+    exit 0 ;;
+  "inspect --format {{json .NetworkSettings.Networks}} proxy-fixture")
+    test "$DOCKER_CONFIG" = "$HOME/docker-client" || exit 98
+    echo '{"${DEFAULT_INGRESS_NETWORK}":{"IPAddress":"${DEFAULT_CADDY_IP}"}}'
+    echo proxy-inspected >> "$HOME/calls"
+    exit 0 ;;
+esac
 read scenario < "$HOME/scenario"
 case "$1" in
   info) [ "$scenario" != offline ] || exit 1; echo daemon ;;
@@ -808,6 +821,7 @@ test("managed commands keep the named checkout after the runtime home changes", 
     ]);
     const composeStatus = await run({ scenario: "down", args: status });
     expect(composeStatus.exit, composeStatus.json?.error?.code).toBe(0);
+    expect(composeStatus.calls).toContain("proxy-inspected");
     expect(composeStatus.json).toMatchObject({
       engine: "compose",
       projects: [

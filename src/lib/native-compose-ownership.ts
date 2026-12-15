@@ -1,6 +1,7 @@
 import { DEFAULT_INGRESS_NETWORK } from "../constants.ts";
 import { childEnvironment } from "./child-environment.ts";
 import { isRecord } from "./guards.ts";
+import { nativeComposeDockerDirectory } from "./native-compose-engine-identity.ts";
 import {
   NATIVE_COMPOSE_OWNERSHIP_FORMATS,
   type NativeComposeEngineReadPlan,
@@ -1619,6 +1620,8 @@ export function createNativeComposeProbe(
      * logged, returned or serialized.
      */
     readonly privateInterpolationEnv?: Readonly<Record<string, string>>;
+    /** A Docker identity read needs only the caller's transport environment. */
+    readonly transport?: Readonly<Record<string, string>>;
   }
 ): (args: readonly string[]) => Promise<string> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -1643,6 +1646,7 @@ export function createNativeComposeProbe(
   if (!binary) {
     throw probeError("E_NATIVE_COMPOSE_PROBE", "operation");
   }
+  const cwd = nativeComposeDockerDirectory.getStore();
   const environment = { ...process.env, ...opts.privateInterpolationEnv };
   // Preserve the first scan's read budget. After a container inspect stalls,
   // reserve time for a final full scan only on another container inspect.
@@ -1685,6 +1689,7 @@ export function createNativeComposeProbe(
     }
     return timeout;
   };
+  const env = childEnvironment(opts.transport ?? environment);
   const cli = async (args: readonly string[]): Promise<string> => {
     checkInterruption(opts.signal);
     const started = Date.now();
@@ -1697,11 +1702,12 @@ export function createNativeComposeProbe(
     const ownsProcessGroup = process.platform !== "win32";
     try {
       child = Bun.spawn([binary, ...args], {
+        cwd,
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
         detached: ownsProcessGroup,
-        env: childEnvironment(environment),
+        env,
       });
     } catch {
       throw probeError("E_NATIVE_COMPOSE_PROBE", "operation");
@@ -1792,7 +1798,7 @@ export function createNativeComposeProbe(
       const text = await nativeComposeCommandEngineReads({
         plan,
         cli,
-        environment: childEnvironment(environment),
+        environment: env,
         signal: io.signal,
         timeoutMs: remainingTime,
       });

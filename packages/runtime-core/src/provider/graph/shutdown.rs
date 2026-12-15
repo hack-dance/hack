@@ -6,7 +6,7 @@
 use super::{CandidateError, Engine, Kind, Receipt, Resource, error, hex, inspect_resource, state};
 use crate::{
     error::{StopFailureDiagnostic, StopFailuresDiagnostic},
-    provider::engine::StopBatchFailure,
+    provider::engine::{StopBatchFailure, StopTiming},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,6 +30,10 @@ pub(super) struct Terminal {
     pub(super) exit_code: u8,
     pub(super) oom_killed: bool,
     pub(super) stop_requested: bool,
+    /// Observed stop wait in milliseconds when the container did not exit on
+    /// its stop signal and reached the kill timeout (HACK-3251).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) kill_timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,25 +132,29 @@ pub(super) fn stop_selected(
         .filter(|(_, p)| p.running)
         .map(|(_, p)| (p.id.clone(), u64::from(p.grace_seconds)))
         .collect::<Vec<_>>();
-    engine
-        .stop_containers_diagnosed(&stops)
-        .map_err(|failure| {
-            let admitted = selected
-                .iter()
-                .filter(|(_, prepared)| prepared.running)
-                .map(|(resource, prepared)| (prepared.id.as_str(), resource.key.as_str()))
-                .collect::<BTreeMap<_, _>>();
-            stop_error(failure, &admitted)
-        })?;
+    let timings = engine.stop_containers_timed(&stops).map_err(|failure| {
+        let admitted = selected
+            .iter()
+            .filter(|(_, prepared)| prepared.running)
+            .map(|(resource, prepared)| (prepared.id.as_str(), resource.key.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        stop_error(failure, &admitted)
+    })?;
     // No container deletion is authorized until every selected instance has a
     // fresh matching terminal observation and that evidence is durable.
     let observe_terminal =
         |(resource, prepared): &(&Resource, Prepared)| -> Result<(String, Terminal), CandidateError> {
             let value = inspect_resource(engine, receipt, resource)?.ok_or_else(refused)?;
-            let terminal = terminal(resource, &value, prepared.running)?;
+            let mut terminal = terminal(resource, &value, prepared.running)?;
             if terminal.id != prepared.id {
                 return Err(refused());
             }
+            terminal.kill_timeout_ms = detect_kill_timeout_ms(
+                prepared.grace_seconds,
+                terminal.exit_code,
+                terminal.oom_killed,
+                timings.get(&prepared.id).copied(),
+            );
             Ok((format!("container:{}", resource.key), terminal))
         };
     let mut observed = BTreeMap::new();
@@ -711,16 +719,45 @@ pub(super) fn stop_error(
 fn record(evidence: &mut Evidence, key: String, observed: Terminal) {
     record_terminal(&mut evidence.containers, key, observed);
 }
-/// Retain an observed stop request only across the same immutable container generation.
+/// Retain an observed stop request and kill-timeout wait across retries of the
+/// same immutable container generation.
 pub(super) fn record_terminal(
     containers: &mut BTreeMap<String, Terminal>,
     key: String,
     mut observed: Terminal,
 ) {
     if let Some(previous) = containers.get(&key) {
-        observed.stop_requested |= previous.id == observed.id && previous.stop_requested;
+        if previous.id == observed.id {
+            observed.stop_requested |= previous.stop_requested;
+            if observed.kill_timeout_ms.is_none() {
+                observed.kill_timeout_ms = previous.kill_timeout_ms;
+            }
+        }
     }
     containers.insert(key, observed);
+}
+
+/// Classify a container stop as reaching the kill timeout when the engine
+/// executed the stop (HTTP 204, not 304), the container exited with SIGKILL
+/// (137) without OOM, and the observed wait reached the configured grace
+/// period (allowing 500 ms of timer granularity slack).
+pub(super) fn detect_kill_timeout_ms(
+    grace_seconds: u32,
+    exit_code: u8,
+    oom_killed: bool,
+    timing: Option<StopTiming>,
+) -> Option<u64> {
+    let timing = timing?;
+    if grace_seconds == 0 || !timing.stopped_by_request || exit_code != 137 || oom_killed {
+        return None;
+    }
+    let grace_ms = u64::from(grace_seconds).saturating_mul(1000);
+    let threshold_ms = grace_ms.saturating_sub(500);
+    if timing.wait_ms >= threshold_ms {
+        Some(timing.wait_ms)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -883,6 +920,7 @@ pub(super) fn terminal(
             .as_bool()
             .ok_or_else(refused)?,
         stop_requested,
+        kill_timeout_ms: None,
     })
 }
 
@@ -891,6 +929,130 @@ mod tests {
     use super::*;
     use crate::{error::StopFailureStage, provider::engine::StopFailure};
     use serde_json::json;
+
+    #[test]
+    fn detect_kill_timeout_requires_engine_stop_sigkill_non_oom_and_grace_wait() {
+        assert_eq!(
+            detect_kill_timeout_ms(
+                10,
+                137,
+                false,
+                Some(StopTiming {
+                    stopped_by_request: true,
+                    wait_ms: 10_042,
+                }),
+            ),
+            Some(10_042)
+        );
+        assert_eq!(
+            detect_kill_timeout_ms(
+                10,
+                137,
+                false,
+                Some(StopTiming {
+                    stopped_by_request: true,
+                    wait_ms: 9_650,
+                }),
+            ),
+            Some(9_650)
+        );
+        assert_eq!(
+            detect_kill_timeout_ms(
+                10,
+                137,
+                false,
+                Some(StopTiming {
+                    stopped_by_request: true,
+                    wait_ms: 250,
+                }),
+            ),
+            None
+        );
+        assert_eq!(
+            detect_kill_timeout_ms(
+                10,
+                137,
+                true,
+                Some(StopTiming {
+                    stopped_by_request: true,
+                    wait_ms: 10_100,
+                }),
+            ),
+            None
+        );
+        assert_eq!(
+            detect_kill_timeout_ms(
+                10,
+                137,
+                false,
+                Some(StopTiming {
+                    stopped_by_request: false,
+                    wait_ms: 10_100,
+                }),
+            ),
+            None
+        );
+        assert_eq!(
+            detect_kill_timeout_ms(
+                10,
+                0,
+                false,
+                Some(StopTiming {
+                    stopped_by_request: true,
+                    wait_ms: 10_100,
+                }),
+            ),
+            None
+        );
+        assert_eq!(
+            detect_kill_timeout_ms(
+                10,
+                143,
+                false,
+                Some(StopTiming {
+                    stopped_by_request: true,
+                    wait_ms: 10_100,
+                }),
+            ),
+            None
+        );
+        assert_eq!(
+            detect_kill_timeout_ms(
+                0,
+                137,
+                false,
+                Some(StopTiming {
+                    stopped_by_request: true,
+                    wait_ms: 15,
+                }),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn terminal_omits_kill_timeout_ms_when_none_and_reads_legacy_records() {
+        let plain = Terminal {
+            id: "a".repeat(64),
+            exit_code: 0,
+            oom_killed: false,
+            stop_requested: true,
+            kill_timeout_ms: None,
+        };
+        let encoded = serde_json::to_string(&plain).unwrap();
+        assert!(!encoded.contains("kill_timeout_ms"));
+        let decoded: Terminal = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, plain);
+
+        let timed_out = Terminal {
+            kill_timeout_ms: Some(10_042),
+            ..plain
+        };
+        let encoded_timed_out = serde_json::to_string(&timed_out).unwrap();
+        assert!(encoded_timed_out.contains("\"kill_timeout_ms\":10042"));
+        let decoded_timed_out: Terminal = serde_json::from_str(&encoded_timed_out).unwrap();
+        assert_eq!(decoded_timed_out, timed_out);
+    }
 
     #[test]
     fn stop_detail_uses_only_admitted_service_names_and_omits_foreign_ids() {
@@ -944,6 +1106,7 @@ mod tests {
             exit_code: 0,
             oom_killed: false,
             stop_requested: true,
+            kill_timeout_ms: None,
         };
         record(&mut evidence, "container:service".into(), observed.clone());
         state::write(&path, &evidence).unwrap();

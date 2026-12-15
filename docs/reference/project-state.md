@@ -52,10 +52,19 @@ exit code, start time and health status, excluding environment values, commands,
 error text and health-check logs. The daemon's static inspect cache cannot
 supply current health/exit/start evidence; fields are null on a cache-only
 refresh. Failed reinspection clears prior state evidence while retaining static
-identity. Unchanged running IDs remain query-free. Changed states and non-running IDs
-are re-inspected during event refreshes, including repeated exited states: a
-restart and second exit can reuse the same container ID. This keeps job completion
-and failure known without waiting for the periodic full refresh.
+identity. The same container can stay running while its health changes. During
+an event refresh, the daemon checks that container again if the last inspection
+or Docker's current `HealthStatus` field says `starting` or `unhealthy`. A
+`health_status` event also selects that ID when the listing omits health.
+If the event lacks a full container ID, the daemon refreshes the whole list.
+Only a fresh inspection supplies health. A missing or malformed inspection
+leaves the running service `unknown`, even on the first read. The daemon
+retries on the next refresh. Other unchanged running containers need no
+extra query when the event identifies its target.
+
+The daemon also checks changed states and non-running containers, including
+repeated exits. A restart and second exit can reuse the same container ID.
+This keeps job completion and failure visible between full refreshes.
 
 `started_at` is the earliest valid observed member start time, or null. It is
 never the observation time or a historical readiness time. Native status does

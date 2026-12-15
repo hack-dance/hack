@@ -115,6 +115,7 @@ export type PsPayload = {
 };
 
 export interface RuntimeCache {
+  noteHealthChange(id: string): void;
   refresh(opts: {
     readonly reason: string;
     readonly forceInspect?: boolean;
@@ -554,6 +555,9 @@ export function createRuntimeCache(opts: {
 
   return {
     refresh,
+    noteHealthChange(id) {
+      inspectCache.pendingHealth.add(id);
+    },
     getProjectsPayload,
     getPsPayload,
     nextRefresh,

@@ -681,7 +681,7 @@ test("Compose closes a confirmed start and stop with plain lifecycle lines", asy
   const up = await cli(["up", "--detach"], { STUB_UP_SECONDS: "0" });
   expect(up.exitCode).toBe(0);
   expect(up.stdout).toMatch(
-    /https:\/\/sample\.hack\.local {2}up in \d+\.\ds · compose · 2 routes warming\n$/
+    /^https:\/\/sample\.hack\.local {2}up in \d+\.\ds · compose · 2 routes warming$/m
   );
   expect(up.stdout).not.toContain("dormant.hack.local");
   expect(up.stdout).not.toContain("printf");

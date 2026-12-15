@@ -224,7 +224,12 @@ test("the open payload check rejects a leaked hint and unknown keys", () => {
 function expectUrlPayload(stdout: string, url: string): void {
   expectOpenPayload(stdout, url);
   if (!compiledCli) {
-    expect(JSON.parse(stdout)).toEqual({ url });
+    const parsed = JSON.parse(stdout) as Record<string, unknown>;
+    expect(parsed.url).toBe(url);
+    expect(parsed.serving).toBe(false);
+    expect(["resolves", "unconfigured", "wrong_address"]).toContain(
+      parsed.dns as string
+    );
   }
 }
 

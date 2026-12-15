@@ -14,16 +14,22 @@ async function composeStarts(root: string) {
     .split("\n")
     .filter((line) => line && JSON.parse(line).includes("up"));
 }
+// A fresh source CLI and each Docker stand-in start separate processes.
+// Allow the same startup budget as the restart cases for successful starts.
+// The deliberately unready case keeps its short deadline.
+function start(root: string, args?: string[]) {
+  return invoke(root, args, 5000);
+}
 async function started() {
   const root = await fixture("", false, { noHooks: true });
-  expect((await invoke(root)).code).toBe(0);
+  expect((await start(root)).code).toBe(0);
   return root;
 }
 
 test("unchanged source CLI up reuses exact private generation while still executing Compose and readiness", async () => {
   const root = await started();
   const before = await engine(root);
-  expect((await invoke(root)).code).toBe(0);
+  expect((await start(root)).code).toBe(0);
   expect(await engine(root)).toEqual(before);
   expect(await composeStarts(root)).toHaveLength(2);
   expect(await state(root)).toMatchObject({ pending: false, stopped: false });
@@ -91,7 +97,7 @@ test.each([
     source.values.global.TOKEN = "changed";
   }
   await Bun.write(path, JSON.stringify(source, null, 2));
-  expect((await invoke(root)).code).toBe(0);
+  expect((await start(root)).code).toBe(0);
   expect(await generation(root)).not.toBe(before);
   if (kind === "env-values") {
     expect((await engine(root)).services.web.environment.TOKEN).toBe("changed");
@@ -103,7 +109,7 @@ test("equivalent managed-env formatting is freshly acquired without replacing ex
   const before = await engine(root);
   const path = join(root, ".hack/hack.env.default.yaml");
   await Bun.write(path, JSON.stringify(await Bun.file(path).json(), null, 2));
-  expect((await invoke(root)).code).toBe(0);
+  expect((await start(root)).code).toBe(0);
   expect(await engine(root)).toEqual(before);
 }, 30_000);
 
@@ -114,7 +120,7 @@ test("canonical profile reorder reuses generation while changed selection publis
   source.profiles = ["a", "z"];
   await Bun.write(path, JSON.stringify(source));
   const up = (profiles: string) =>
-    invoke(root, ["up", "--profile", profiles, "--detach", "--json"]);
+    start(root, ["up", "--profile", profiles, "--detach", "--json"]);
   expect((await up("z,a")).code).toBe(0);
   const before = await generation(root);
   expect((await up("a,z")).code).toBe(0);
@@ -132,7 +138,7 @@ test.each([
   if (operation === "down-up") {
     expect((await invoke(root, ["down", "--json"])).code).toBe(0);
   }
-  const result = await invoke(
+  const result = await start(
     root,
     operation === "restart"
       ? ["restart", "--json"]
@@ -171,9 +177,9 @@ test("unchanged up still runs ordered finite before and after hooks", async () =
   const root = await fixture(append("after"), false, {
     before: append("before"),
   });
-  expect((await invoke(root)).code).toBe(0);
+  expect((await start(root)).code).toBe(0);
   const before = await generation(root);
-  expect((await invoke(root)).code).toBe(0);
+  expect((await start(root)).code).toBe(0);
   expect(await generation(root)).toBe(before);
   expect(await Bun.file(join(root, "order")).text()).toBe(
     "before\nengine-ready\nafter\nafter-shell\n".repeat(2)

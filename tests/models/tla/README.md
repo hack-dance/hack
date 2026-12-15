@@ -1348,6 +1348,32 @@ attempt's own deadline) and an exec that starts within one tick of its recorded 
 It does not model HTTP parsing, several probes, the whole-graph deadline or arbitrary
 engine scheduling delays.
 
+## Retrying a failed start during cleanup
+
+`native-failed-start-retry/FailedStartRetry.tla` starts after an ordinary native
+Compose `up` meets a published owner. In `native-project-start.ts`, `Inspect`
+recognizes a failed start only on a complete, matching receipt. The runtime
+binds the failure to that attempt. The model groups `started-observed` with
+the failure already recorded, `failed-retained` and `cleanup-intent` into
+`cleaning`. Without that record a warming start stays outside the retry.
+`Finish` separates stopping the services from retiring the publication.
+In `preflightAfterFailedStart`, `Check` reads the retained mapping,
+`Preflight` reads eligibility under the existing runtime rules, and `Verify`
+reads the mapping again. A selection still requires the normal graph checks
+and admission before starting. Cancellation or a replacement can intervene
+between reads.
+
+TLC explores 115 states for one previous owner, one caller, at most one
+replacement and two retry reads. The `negative` control skips the last mapping
+check and violates `FreshSelection`. The `stale` control returns the original
+refusal without a fresh read and violates `NoStaleRefusal`. The `selected`
+control reaches a successful selection on the second read after the first
+still saw the previous owner. The model assumes the runtime can distinguish
+a retired owner. Cancellation also represents
+expiry. It does not model elapsed time, an ABA change of the mapping, failures
+inside the runtime, or changes after selection. The immediate retry cases in
+`tests/native-project-start.test.ts` check the CLI boundary.
+
 ## Stopped retained-pool startup
 
 `native-startup-owner/Owner.tla` checks project ownership after a foreground

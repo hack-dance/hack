@@ -152,6 +152,11 @@ export or import used. These commands work on Compose only; see
 
 ## Native backend
 
+If a service fails while a native Compose project is warming up, `hack ps`
+names the failed service. Fix the cause, then run `hack up -d` again. Hack
+waits for the failed start to finish stopping and keeps the project's data.
+If Hack cannot confirm the stop, check `hack ps` and retry in a few seconds.
+
 Native starts and restarts the whole project. Use the [native command table and
 startup limits](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md) for the supported forms, refusal codes,
 and the equivalent Compose capabilities. Live log following is

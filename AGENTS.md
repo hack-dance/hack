@@ -54,6 +54,11 @@ link, generation, and contract checks rather than artificial unit tests.
   See `docs/agent-guidance.md` for ownership and generation details.
 - Use `tests/e2e/` for CLI workflows. Run runtime tests in isolated fixtures; do not
   overlap stateful tests against the same checkout, daemon, ports, or containers.
+- If a test launches the CLI from source several times, exit 143 at Bun's 5 s
+  deadline means the test was killed. It doesn't prove a command hung. Time each
+  launch and the suspected operation separately. Check which CI pool or shard runs
+  the file. If startup time justifies a longer timeout, set it only for that test
+  and explain why. Keep the global default.
 
 Match proof to the behavior: env changes need overlay/target/worktree coverage;
 lifecycle changes need shell, stdin, process-group, ownership and recovery coverage;

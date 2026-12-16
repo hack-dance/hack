@@ -101,9 +101,9 @@ Compose. Releases that publish Linux assets carry Compose-only candidates for
 glibc Linux on x86_64 and arm64; there the native engine refuses. Intel macOS,
 musl-based Linux and Windows have no candidate.
 
-### Standalone v2 channel
+### Standalone v2 and v3 channels
 
-For `hack.prerelease-install/v2`, keep the verified absolute executable
+For `hack.prerelease-install/v2` or `hack.prerelease-install/v3`, keep the verified absolute executable
 `<verified-root>/bin/hack-next` as `candidate` below. The default root is
 `$HOME/.hack-next`; a separately selected root must use its own verified path.
 Use the installed launcher, never a Python manager path:
@@ -161,8 +161,8 @@ homes and any pending journal. Use only that channel's historically reviewed leg
 manager if the user explicitly accepts the legacy Python-dependent path and Python
 is already available. Its advanced operation is `python3 <verified-legacy-root>/manager.py
 --root <verified-legacy-root> status` (or its documented upgrade/rollback/stable).
-This is not the standalone v2 command and is not the Python-free install route.
-Never point it at a v2 root, migrate layouts implicitly, or change a legacy root
+This is not the standalone manager command and is not the Python-free install route.
+Never point it at a v2 or v3 root, migrate layouts implicitly, or change a legacy root
 with the standalone bootstrap. Select an explicit separate root for the new layout.
 Unknown or malformed schemas require inspection; do not guess a manager command.
 

@@ -85,6 +85,118 @@ async function installed(channelName?: string) {
   return f;
 }
 
+const volumeUuid = () => "ab".repeat(16);
+
+fixtureTest(
+  "a renumbered volume resumes publication and launches the shared home without rewriting receipts",
+  async () => {
+    const { channel, root, source } = fixture({
+      volumeUuid,
+      device: () => 41,
+      checkpoint(point) {
+        if (point === "version-published") {
+          throw new Error("interrupted");
+        }
+      },
+    });
+    const first = "5.0.0-next.1";
+    const input = fixtureArchive(root, first);
+    await expect(
+      channel.install(first, input.archive, input.checksum)
+    ).rejects.toThrow("interrupted");
+    const open = (device: number) =>
+      new Channel(channel.root, source, {
+        device: () => device,
+        volumeUuid,
+        signatures: () => {},
+        quiescence: () => {},
+      });
+    const retry = open(53);
+    retry.initialize();
+    retry.validate();
+    await retry.install(first, input.archive, input.checksum);
+    const second = "5.0.0-next.2";
+    const output = join(root, "launched");
+    const upgrade = fixtureArchive(
+      root,
+      second,
+      "fixture-native",
+      `#!/bin/sh
+printf '%s' "$HACK_NATIVE_HOME" > '${output}'
+`
+    );
+    await retry.install(second, upgrade.archive, upgrade.checksum, true);
+    const receipts = [
+      ".channel.json",
+      ".selection.json",
+      ...[first, second].map((version) => `versions/${version}/.receipt.json`),
+    ];
+    const hashes = () =>
+      receipts.map((name) => digest(join(channel.root, name)));
+    const before = hashes();
+    const launch = open(66);
+    launch.initialize();
+    const release = launch.lock(true);
+    try {
+      expect(launch.state.selected).toBe(second);
+      expect(await launch.run(["native", "status"])).toBe(0);
+      expect(readFileSync(output, "utf8")).toBe(
+        join(channel.root, "versions", first, "native-home")
+      );
+    } finally {
+      release();
+    }
+    expect(hashes()).toEqual(before);
+  }
+);
+
+fixtureTest(
+  "volume identity never substitutes for a matching home, receipt or bundle",
+  async () => {
+    const { channel, root, source } = fixture({ volumeUuid, device: () => 41 });
+    const input = fixtureArchive(root);
+    const version = "5.0.0-next.1";
+    await channel.install(version, input.archive, input.checksum);
+    const foreign = new Channel(channel.root, source, {
+      volumeUuid: () => "cd".repeat(16),
+      device: () => 41,
+    });
+    expect(() => foreign.initialize()).toThrow(MOVED_ROOT_MESSAGE);
+    expect(() => foreign.lock(true)).toThrow(MOVED_ROOT_MESSAGE);
+    expect(() =>
+      new Channel(channel.root, source, {
+        volumeUuid: () => "0".repeat(32),
+      }).validate()
+    ).toThrow("volume UUID");
+    const mounted = new Channel(channel.root, source, {
+      volumeUuid,
+      device: (path) => (path.endsWith("cli-home") ? 91 : 52),
+    });
+    expect(() => mounted.validate()).toThrow("different volume");
+    const reopened = new Channel(channel.root, source, {
+      volumeUuid,
+      device: () => 52,
+    });
+    const marker = join(channel.root, ".channel.json");
+    const saved = readFileSync(marker);
+    writeFileSync(marker, jsonBytes({ ...parseJson(saved), device: 52 }));
+    expect(() => reopened.validate()).toThrow("Unexpected JSON fields");
+    writeFileSync(marker, saved);
+    const directory = join(channel.root, "versions", version);
+    const receipt = join(directory, ".receipt.json");
+    const original = readFileSync(receipt);
+    writeFileSync(receipt, Buffer.concat([original, Buffer.from(" ")]));
+    expect(() => reopened.validate()).toThrow("installation receipt changed");
+    writeFileSync(receipt, original);
+    reopened.validate();
+    const cli = join(directory, "bundle/hack-cli");
+    writeFileSync(cli, "changed");
+    expect(() => reopened.validate()).toThrow(/checksum|digest/i);
+    rmSync(cli);
+    expect(() => reopened.validate()).toThrow("Incomplete candidate bundle.");
+  }
+);
+
 fixtureTest(
   "a root copied to the same path (image layer, snapshot) is refused with its cause",
   async () => {

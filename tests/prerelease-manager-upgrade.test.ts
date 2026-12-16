@@ -599,6 +599,18 @@ fixtureTest(
     writeFileSync(nextSource, "next manager bytes", { mode: 0o700 });
     const fresh = new Channel(channelRoot, nextSource, hooks);
     fresh.validate();
+    // A device-only marker has no evidence of the original volume after
+    // renumbering. Even a readable UUID cannot replace its missing pin.
+    const marker = join(channelRoot, ".channel.json");
+    const original = digest(marker);
+    const moved = new Channel(channelRoot, nextSource, {
+      ...hooks,
+      device: () => statSync(channelRoot).dev + 1,
+      volumeUuid: () => "ab".repeat(16),
+    });
+    expect(() => moved.initialize()).toThrow("fresh --root");
+    expect(() => moved.validate()).toThrow("fresh --root");
+    expect(digest(marker)).toBe(original);
     await expect(
       fresh.install("5.0.0-next.18", a18.archive, a18.checksum, true)
     ).rejects.toThrow("upgrade-manager");

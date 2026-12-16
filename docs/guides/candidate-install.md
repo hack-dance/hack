@@ -35,9 +35,24 @@ signature before selecting the bundle.
 Installation creates a private, current-user-owned `~/.hack-next` directory. Each
 version directory holds a complete bundle. On macOS the first install creates
 a private `native-home` and `cli-home`. A manager with shared-home support binds
-each upgrade to the same directories by path, device and inode. Your stable `hack`
+each upgrade to the same directories by path, volume and inode. Your stable `hack`
 (Homebrew or `~/.hack/bin/hack`) and `~/.hack` are untouched; no shell profile or PATH entry is edited. When you run the candidate on [Compose](#test-both-backends), including on
 Linux, it uses your regular Hack home by default.
+
+### After a macOS restart
+
+New macOS channels created by the development manager (install receipt v3)
+record the volume UUID for the root and both private homes. A device number
+change alone needs no repair. Run `"$HOME/.hack-next/bin/hack-next" --manager status`.
+The manager still checks the directory identities, ownership, permissions,
+receipts and bundle checksums. If it cannot verify the UUID, it refuses to start.
+
+Older channels, including those created by next.38, have only a device number
+in their v2 receipt. Upgrading the manager keeps that binding. If the number
+has changed, the manager cannot prove which volume held the original install.
+Keep the old root and its data intact. Use the new installer with a fresh
+`--root` and run that root's launcher. This creates separate homes and does
+not migrate data. Never edit receipts to make a channel start.
 
 ## Use the published 5.0.0-next.38 launcher
 

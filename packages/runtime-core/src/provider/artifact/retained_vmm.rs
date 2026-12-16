@@ -46,8 +46,56 @@ fn directory(path: &Path) -> Option<fs::Metadata> {
         .then_some(info)
 }
 
-fn matches_directory(record: &Value, info: &fs::Metadata) -> bool {
-    record["device"] == info.dev() && record["inode"] == info.ino()
+// Same wire format as scripts/installer/volume.ts. Never accept a v3
+// channel on the strength of a transient device number alone.
+#[cfg(target_os = "macos")]
+fn volume_uuid(path: &Path, info: &fs::Metadata) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let opened = dir.metadata().ok()?;
+    if opened.dev() != info.dev() || opened.ino() != info.ino() {
+        return None;
+    }
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut result = [0u8; 20];
+    // SAFETY: the descriptor and attrlist live through this synchronous call.
+    // The kernel writes at most the supplied length (u32 length + uuid_t).
+    let status = unsafe {
+        libc::fgetattrlist(
+            dir.as_raw_fd(),
+            std::ptr::addr_of_mut!(attrs).cast(),
+            result.as_mut_ptr().cast(),
+            result.len(),
+            0,
+        )
+    };
+    (status == 0 && result[..4] == 20u32.to_ne_bytes() && result[4..] != [0; 16])
+        .then(|| format!("{:x}", crate::Hex(&result[4..])))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn volume_uuid(_: &Path, _: &fs::Metadata) -> Option<String> {
+    None
+}
+
+fn matches_directory(record: &Value, info: &fs::Metadata, uuid: Option<&str>) -> bool {
+    record["inode"] == info.ino()
+        && match uuid {
+            Some(id) => record.get("device").is_none() && record["volume_uuid"] == id,
+            None => record.get("volume_uuid").is_none() && record["device"] == info.dev(),
+        }
 }
 
 fn version(directory: &Path) -> Option<(&str, [(usize, &str); 3])> {
@@ -174,10 +222,16 @@ fn pinned(candidate: &Candidate, recorded: &Path, name: &str) -> Option<(PathBuf
     directory(&installation)?;
     directory(&bundle)?;
     let marker = receipt(&root.join(".channel.json"), None)?;
-    if marker["schema"] != "hack.prerelease-install/v2"
-        || marker["root"].as_str()? != root.to_str()?
+    let uuid = match marker["schema"].as_str()? {
+        "hack.prerelease-install/v2" => None,
+        "hack.prerelease-install/v3" if channel.dev() == native.dev() => {
+            Some(volume_uuid(root, &channel)?)
+        }
+        _ => return None,
+    };
+    if marker["root"].as_str()? != root.to_str()?
         || marker["uid"] != channel.uid()
-        || !matches_directory(&marker, &channel)
+        || !matches_directory(&marker, &channel, uuid.as_deref())
     {
         return None;
     }
@@ -197,7 +251,7 @@ fn pinned(candidate: &Candidate, recorded: &Path, name: &str) -> Option<(PathBuf
     if original["schema"] != "hack.prerelease-version/v1"
         || original.get("home_owner").is_some()
         || original["metadata"]["version"] != first
-        || !matches_directory(&original["homes"]["native-home"], &native)
+        || !matches_directory(&original["homes"]["native-home"], &native, uuid.as_deref())
     {
         return None;
     }
@@ -217,7 +271,7 @@ fn pinned(candidate: &Candidate, recorded: &Path, name: &str) -> Option<(PathBuf
         )?;
         if shared["schema"] != "hack.prerelease-version/v2"
             || shared["home_owner"] != first
-            || !matches_directory(&shared["homes"]["native-home"], &native)
+            || !matches_directory(&shared["homes"]["native-home"], &native, uuid.as_deref())
         {
             return None;
         }
@@ -314,4 +368,30 @@ pub(in crate::provider) fn current_agent(
     }
     let digest = binary_digest(agent)?;
     (digest == pin?).then_some(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn volume_and_device_receipts_cannot_substitute_for_each_other() {
+        let path = std::env::current_dir().unwrap();
+        let info = path.metadata().unwrap();
+        #[cfg(target_os = "macos")]
+        let id = volume_uuid(&path, &info).unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let id = "ab".repeat(16);
+        let mut record = json!({"volume_uuid":id, "inode":info.ino()});
+        assert!(matches_directory(&record, &info, Some(&id)));
+        assert!(!matches_directory(&record, &info, Some("different")));
+        assert!(!matches_directory(&record, &info, None));
+        record["device"] = json!(info.dev());
+        assert!(!matches_directory(&record, &info, Some(&id)));
+        assert!(!matches_directory(&record, &info, None));
+        record.as_object_mut().unwrap().remove("volume_uuid");
+        assert!(matches_directory(&record, &info, None));
+        assert!(!matches_directory(&record, &info, Some(&id)));
+    }
 }

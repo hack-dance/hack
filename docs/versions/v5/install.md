@@ -34,6 +34,11 @@ Follow the [candidate recovery steps](https://github.com/hack-dance/hack/blob/ne
 for your manager version. Deleting an older version can also remove the
 data a newer version uses.
 
+New macOS installs with a v3 receipt tolerate a changed device number after
+a restart. If an older manager refuses the root, preserve it and follow
+[the macOS recovery steps](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#after-a-macos-restart).
+Do not edit the receipts.
+
 Newer Apple Silicon prereleases can choose an engine by project when both
 the manager and the bundle support it. They check explicit settings and
 existing Compose data first. If only one home registers a name, the command

@@ -16,7 +16,12 @@ struct MenuPopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            headerSection
+            MenuPopoverHeader(
+                snapshot: controller.snapshot,
+                palette: palette,
+                isRefreshing: controller.isRefreshing,
+                refresh: { controller.refreshNow() }
+            )
             hairline
             openDesktopRow
             if let banner = activeBanner {
@@ -32,70 +37,6 @@ struct MenuPopoverView: View {
         .frame(width: 304)
         .background(palette.surface)
         .preferredColorScheme(controller.appearanceOverride?.colorScheme)
-    }
-
-    // MARK: - Header
-
-    private var headerSection: some View {
-        HStack(spacing: 9) {
-            HackMarkView(size: 18, color: palette.textPrimary)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Hack")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(palette.textPrimary)
-                Text(controller.snapshot.headerSummary)
-                    .font(.system(size: 11))
-                    .foregroundStyle(headerSummaryColor)
-                    .lineLimit(1)
-                    .help(controller.snapshot.headerSummary)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(controller.snapshot.statusItemPresentation.accessibilityLabel)
-            Spacer(minLength: 8)
-            if let version = displayVersion {
-                Text(version)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(palette.textTertiary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 4))
-                    .accessibilityLabel("Version \(version)")
-            }
-            HoverIconButton(
-                systemName: "arrow.clockwise",
-                help: "Refresh status",
-                accessibilityHint: "Checks hackd and project status now",
-                palette: palette,
-                disabled: controller.isRefreshing
-            ) {
-                controller.refreshNow()
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-    }
-
-    private var headerSummaryColor: Color {
-        switch controller.snapshot.statusIcon {
-        case .failure: return palette.statusFailed
-        case .transitioning: return palette.statusWarning
-        case .daemonOff, .unknown: return palette.textTertiary
-        case .idle, .running: return palette.textSecondary
-        }
-    }
-
-    private var displayVersion: String? {
-        switch controller.snapshot.daemon {
-        case .running(let v) where !v.isEmpty:
-            return "v\(v)"
-        default:
-            if let v = controller.snapshot.cliVersion, !v.isEmpty {
-                return "v\(v)"
-            }
-            return nil
-        }
     }
 
     // MARK: - Open Hack Desktop
@@ -136,7 +77,7 @@ struct MenuPopoverView: View {
         case .error(let msg):
             return (msg, true)
         case .running where controller.snapshot.runtimeOk == false:
-            return (controller.snapshot.runtimeError ?? "Docker engine is not running.", false)
+            return (controller.snapshot.runtimeError ?? "Check the Docker connection and refresh.", false)
         default:
             return nil
         }
@@ -549,6 +490,77 @@ struct MenuPopoverView: View {
 
 // MARK: - Subcomponents
 
+struct MenuPopoverHeader: View {
+    let snapshot: MenuSnapshot
+    let palette: Palette
+    let isRefreshing: Bool
+    let refresh: () -> Void
+
+    var body: some View {
+        HStack(spacing: 9) {
+            HackMarkView(size: 18, color: palette.textPrimary)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("Hack")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                        .fixedSize()
+                        .accessibilityLabel(snapshot.statusItemPresentation.accessibilityLabel)
+                    if let version = displayVersion {
+                        Text(version)
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(palette.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 4))
+                            .help(version)
+                            .accessibilityLabel("Version \(version)")
+                    }
+                }
+                Text(snapshot.headerSummary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(headerSummaryColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityHidden(true) // The title already announces the full summary.
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HoverIconButton(
+                systemName: "arrow.clockwise",
+                help: "Refresh status",
+                accessibilityHint: "Checks hackd and project status now",
+                palette: palette,
+                disabled: isRefreshing,
+                action: refresh
+            )
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private var headerSummaryColor: Color {
+        switch snapshot.statusIcon {
+        case .failure: return palette.statusFailed
+        case .transitioning: return palette.statusWarning
+        case .daemonOff, .unknown: return palette.textTertiary
+        case .idle, .running: return palette.textSecondary
+        }
+    }
+
+    private var displayVersion: String? {
+        switch snapshot.daemon {
+        case .running(let v) where !v.isEmpty:
+            return "v\(v)"
+        default:
+            if let v = snapshot.cliVersion, !v.isEmpty {
+                return "v\(v)"
+            }
+            return nil
+        }
+    }
+}
+
 private struct ProjectRowView: View {
     let project: MenuProject
     let actions: ProjectActions
@@ -587,6 +599,7 @@ private struct ProjectRowView: View {
                     .lineLimit(1)
             }
             .contentShape(Rectangle())
+            .help("\(project.name)\n\(project.subtitle)")
             .onTapGesture {
                 if actions.canOpen {
                     onOpen()

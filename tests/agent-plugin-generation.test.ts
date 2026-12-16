@@ -1009,9 +1009,10 @@ test("install guidance branches on installed schema and real release assets with
   const skill = renderHackInstallSkill();
   const v2 =
     skill
-      .split("### Standalone v2 channel")[1]
+      .split("### Standalone v2 and v3 channels")[1]
       ?.split("### New Python-free installation")[0] ?? "";
   expect(v2).toContain("hack.prerelease-install/v2");
+  expect(v2).toContain("hack.prerelease-install/v3");
   expect(v2).toContain("<verified-root>/bin/hack-next");
   expect(v2).not.toContain("manager.py");
   const operations = [...v2.matchAll(/"\$candidate" --manager (\w+)/g)].map(

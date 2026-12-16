@@ -24,11 +24,20 @@ hack --version
 "$HOME/.hack-next/bin/hack-next" --version
 ```
 
+If an older build prints a blank help page, try `NO_COLOR=1 hack --help` or
+`NO_COLOR=1 "$HOME/.hack-next/bin/hack-next" --help` for the prerelease.
+This skips the external formatter. New builds print help directly.
+
 If a candidate install stops before the new version is selected, check
 `"$HOME/.hack-next/bin/hack-next" --manager status` and keep both versions.
 Follow the [candidate recovery steps](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md)
 for your manager version. Deleting an older version can also remove the
 data a newer version uses.
+
+New macOS installs with a v3 receipt tolerate a changed device number after
+a restart. If an older manager refuses the root, preserve it and follow
+[the macOS recovery steps](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#after-a-macos-restart).
+Do not edit the receipts.
 
 Newer Apple Silicon prereleases can choose an engine by project when both
 the manager and the bundle support it. They check explicit settings and

@@ -376,9 +376,10 @@ project has no HTTP route, so it has no address to open." and exits 1. A route
 the native engine does not serve yet, or a machine without native HTTPS, is
 refused with the reason `hack up` gives.
 
-If you’ve never started a native-format project or you stopped it cleanly with
-`hack down`, `hack restart` starts it with the same checks and machine settings
-as `hack up`. Hack asks before downloading runtime files. With `--json`, Hack
+On `5.0.0-next.38`, use `"$HOME/.hack-next/bin/hack-next" up` to start a
+native-format project for the first time or after a clean stop. On the
+`next` branch, `restart` can also start it in either case, with the same
+checks and machine settings as `up`. Hack asks before downloading runtime files. With `--json`, Hack
 runs the project in the background and prints one result. If setup still needs
 your consent, run `hack native setup` first. When the new start reports a
 failure, the JSON result includes the reason. If the background process exits
@@ -398,8 +399,8 @@ setup` never ran), for a project with no native run state; `hack down` does not
 create the home. It still fails when a stop could not be confirmed or the run's
 ownership changed.
 
-If `up` or `restart` stops a running startup process because its deadline expires
-before Hack confirms readiness, the JSON error can include
+On the `next` branch, if `up` or `restart` stops a running startup process
+because its deadline expires before Hack confirms readiness, the JSON error can include
 `error.detail.cause.code: "native_startup_timeout"`. A specific runtime or
 route error takes priority. Check `hack ps` and the reported startup outcome.
 For slow starts, check `native.startTimeoutSeconds` (60–300 seconds).
@@ -435,6 +436,8 @@ launchers if requested. After an uncertain outcome, inspect
 `hack exec-sessions` and follow the
 [recovery instructions](https://github.com/hack-dance/hack/blob/5002cf87bb50686b17ceae8a4c835f524ee1b3a5/docs/guides/native-candidate.md#normal-native-exec).
 
+### Check readiness and retry a failed start
+
 Native `up`, `up --detach` and `up --json` return once every container has started;
 the closing line counts the routes still warming, and `--json` says
 `readiness: "warming"`. `up --wait` returns once every service is ready, every route answers
@@ -444,13 +447,20 @@ before the service listens is still warming; if the service never accepts within
 budget, `--wait` fails and names the port.
 `up.after` hooks run at started: a hook that calls a project URL needs `--wait`.
 `hack exec` and `hack run` wait for ready on their own; `hack open` does not.
+
 If a service fails after `up` returns, Hack stops the run and retains the data.
-`hack ps` names the service and the cause. `hack ps --json` lists it in `failed`.
-For a Compose project on native, once a whole-project `hack up -d` identifies
-that failure it can wait up to 35 seconds for the previous start to finish
-stopping. A successful retry
-reports the previous failure once. If Hack cannot confirm the stop, check
-`hack ps` and retry in a few seconds.
+`ps` names the service and the cause. `ps --json` lists it in `failed`.
+
+On `5.0.0-next.38`, an immediate retry can return `E_STARTUP_INCOMPLETE`
+while the previous start is still stopping. Fix the service error, check
+`"$HOME/.hack-next/bin/hack-next" ps` in the same project and branch,
+and retry `"$HOME/.hack-next/bin/hack-next" up -d` after the previous run stops.
+
+On the `next` development branch, you can retry a whole Compose project
+on native during cleanup. Once `up -d` detects the failure, it waits up to
+35 seconds for the previous run to stop. A successful retry reports the
+previous failure once. If Hack cannot confirm the stop, check `ps` and
+retry in a few seconds.
 
 The detached summary shows the HTTPS route URL while it warms. With no HTTPS route, it shows a published loopback address if available.
 It prefers a confirmed port when available. While ports are warming, it shows where the first reviewed port will listen.
@@ -515,8 +525,8 @@ If a native-authored project's recovery was interrupted and its pool stopped,
 is empty. Run the printed `down --recover` command to resume the selected
 project and branch. Reading status leaves the pool stopped.
 
-If startup stops during a storage check, Hack can release the pending record
-when it can verify that the command never started or a read finished, and
+On the `next` branch, if startup stops during a storage check, Hack can release
+the pending record when it can verify that the command never started or a read finished, and
 that the same run still owns the storage. If Hack cannot confirm the result,
 or a write still needs verification, it keeps the record to prevent a second
 write. Keep the original project and native home. Do not delete pending

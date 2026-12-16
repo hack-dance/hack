@@ -280,6 +280,8 @@ test("branch exec passes the branch's generated files and generates none", async
   }
 });
 
+// Two up/exec cycles launch the source CLI four times, which can exceed Bun's
+// five-second default on macOS runners.
 test("exec regenerates the overrides when they name a service the Compose file dropped", async () => {
   const composeFile = join(project, ".hack", "docker-compose.yml");
   const original = await readFile(composeFile, "utf8");
@@ -332,7 +334,7 @@ test("exec regenerates the overrides when they name a service the Compose file d
   const again = await cli(["exec", "api", "--", "true"]);
   expect(again.exitCode).toBe(0);
   expect(again.raw[0] ?? "").toContain(envOverride);
-});
+}, 40_000);
 
 test("one project reached through a symlink and through its real path keeps one override", async () => {
   const link = join(root, "link-to-project");

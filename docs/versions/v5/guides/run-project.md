@@ -1,7 +1,9 @@
 # Run and inspect a project
 
 Use this after [Getting started](../getting-started.md). The examples use the
-Compose backend.
+Compose backend. On `5.0.0-next.38`, use the `hack_v5_compose` helper from
+that guide wherever a Compose example says `hack`. The `next` development
+branch includes changes that are still missing from this prerelease.
 
 ## Start or restart
 
@@ -16,8 +18,8 @@ For a native-format project on Compose, keep using the same Docker context
 and daemon. If Hack reports a change, restore the original Docker settings
 and daemon, then run `hack ps --json` for the same project and branch.
 An empty list on another daemon can hide services that are still running.
-After a confirmed stop, a project without storage, private files or routes
-can start on a new daemon. If an older project reports
+On the `next` branch, after a confirmed stop, a project without storage,
+private files or routes can start on a new daemon. If an older project reports
 `compose_engine_unknown`, follow the [saved project recovery steps](../../reference/native-compose-commands.md#saved-operations-and-recovery).
 
 Replace `web` with a declared service. Restarting one service skips the project
@@ -26,14 +28,26 @@ hooks or implicit dependencies. Check the app after a restart.
 
 A Compose container can be running while its health check is still starting.
 Use `hack projects --json` to see each service's `state`, `health` and `ready`.
+A `null` value for `ready` means Hack cannot confirm readiness.
+
+On `5.0.0-next.38`, a cached daemon refresh can show `running` while a
+health check is still starting or has failed. A failed inspection or
+malformed health result can also leave that status. Check the app directly.
+
+On the `next` branch, Hack inspects the container again after a health event.
 A service waiting on a health check shows `starting`. An unhealthy service
-shows `degraded`. If Hack cannot inspect the service, its state can be
-`unknown`. A `null` value for `ready` means Hack cannot confirm readiness.
+shows `degraded`. If an inspection cannot confirm a running container's
+state, Hack reports `unknown`.
 
 ### Route serving and DNS status
 
-`hack up`, `hack status`, and `hack open` report whether each project route is
-currently serving (`serving`, `not serving`, or `serving unknown` when runtime
+On `5.0.0-next.38`, check the service with `hack ps` and use `hack doctor`
+to diagnose local DNS. On Compose, `hack open --json` can include a `hint`
+and report `dns: "unresolved"` or, on macOS, `dns: "unconfigured"`.
+It does not check whether the route is serving.
+
+On the `next` branch, `hack up`, `hack status` and `hack open` report whether
+each project route is serving (`serving`, `not serving`, or `serving unknown` when runtime
 observation is unavailable) and whether its hostname resolves locally
 (`resolves`, `unconfigured`, `wrong address`, or `unknown` when a lookup fails
 or times out).
@@ -85,8 +99,9 @@ writes the same stream for `hack logs --json`, with its service argument,
 ## Open a saved route
 
 For a native-format project on Compose, `hack open` uses the route saved by
-the last start of that instance. If `hack open --json` reports
-`not_started` in `error.detail.reason`, start it from the project root.
+the last start of that instance. On `5.0.0-next.38`, a missing start or
+missing HTTP route can both produce `E_NATIVE_PROJECT_UNSUPPORTED`. Check
+that the project has an HTTP route, then start it from the project root.
 
 ```sh
 HACK_RUNTIME_BACKEND=compose hack up -d
@@ -97,10 +112,11 @@ Use your installed v5 launcher for both commands. If you selected a branch,
 repeat the same `--branch` on both. A saved address can still exist after a
 stop, so check the app separately.
 
-An `open` preference can stay in the file after you remove the last
-`routes` section. Services can still start. If `hack open --json` reports
-`no_http_route`, add an HTTP route under `routes.http` and start that
-instance again to give it an address.
+On the `next` branch, services can start with an `open` preference even
+after you remove the last route. Check `error.detail.reason` in
+`hack open --json`. For `not_started`, start that instance. For
+`no_http_route`, add an HTTP route under `routes.http` and start the
+same instance again.
 
 ## Stop
 
@@ -118,11 +134,13 @@ Use ordinary shutdown after review. Inspect reported failures rather than issuin
 broad cleanup commands. `hack projects prune --project <name>` scopes stale
 registry and container cleanup to one project family.
 
-If a native-format project on Compose reports a pending first start, check the
-original Docker engine and run `hack ps --json` for the same project and branch.
-Even an empty service list can leave private file helpers. To stop the pending
-start, use `hack down --recover` with the same selection. Recovery skips project
-shutdown hooks and keeps data volumes.
+If the first start of a native-format project on Compose was interrupted,
+check the original Docker engine and run `hack ps --json` for the same
+project and branch. Even an empty service list can leave private file helpers.
+On `5.0.0-next.38`, `hack down` can say the project never started while the
+start is still pending. The `next` branch gives recovery instructions for
+this case. To stop the pending start, use `hack down --recover` with the
+same selection. Recovery skips project shutdown hooks and keeps data volumes.
 
 `hack down` keeps the project's data. On the native backend, or for a
 native-format project on the Compose backend, `hack down --remove-data` deletes
@@ -144,18 +162,22 @@ the restored files. It never overwrites a
 volume that holds data. Use `--from-project <name>` to restore a backup taken
 from another Compose project, such as a branch instance. If a refusal reports a
 helper container it could not track or confirm removed, run the `hack data cleanup --nonce …`
-command it prints. This also applies to helpers checking whether a bind mount
-can reach the data. Cleanup reads the run's record under
+command it prints. On the `next` branch, this also applies to helpers checking
+whether a bind mount can reach the data. Cleanup reads the run's record under
 `~/.hack/data-cleanup/` and removes the container only on the same engine the
 export or import used. These commands work on Compose only; see
 [Data backup](https://github.com/hack-dance/hack/blob/next/docs/reference/data-backup.md).
 
 ## Native backend
 
-If a service fails while a native Compose project is warming up, `hack ps`
-names the failed service. Fix the cause, then run `hack up -d` again. Hack
-waits for the failed start to finish stopping and keeps the project's data.
-If Hack cannot confirm the stop, check `hack ps` and retry in a few seconds.
+If a service fails while a Compose project is warming up on native, Hack
+keeps the project's data. On `5.0.0-next.38`, run
+`"$HOME/.hack-next/bin/hack-next" ps` to identify the failed service. Fix
+the cause and wait for the previous run to stop before you repeat
+`"$HOME/.hack-next/bin/hack-next" up -d`. An earlier retry can return
+`E_STARTUP_INCOMPLETE`. See
+[Check readiness and retry a failed start](../native/start.md#check-readiness-and-retry-a-failed-start)
+for when Hack can wait for cleanup.
 
 Native starts and restarts the whole project. Use the [native command table and
 startup limits](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md) for the supported forms, refusal codes,

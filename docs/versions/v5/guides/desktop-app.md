@@ -244,9 +244,15 @@ read-only Unix socket (using long-poll updates when `hackd` is running, or a
 10-second check when `hackd` is off), runs the selected `hack` CLI for every
 action, and stores no credentials or extra project state.
 
-- **Status icon** — dim when `hackd` is off, solid when idle, shows the running
-  count when projects are up, and adds a red dot when a project fails or the
-  runtime needs attention.
+- **Status icon** — a red dot means a project, runtime or daemon needs
+  attention. Otherwise the icon shows the running count. If nothing is
+  running, an orange dot means a project is starting or stopping and a
+  gray dot means its status is unknown. The icon dims when `hackd` is off.
+- **Project status** — open the menu for the counts and project names.
+  Only confirmed stops appear under **Stopped**. Hover over a shortened
+  project name or description to read it in full. **Docker status unavailable**
+  means the last check failed. Projects may still be running. Check the
+  connection and press `⌘R` to refresh.
 - **Popover actions** — open Hack Desktop (`⌘O`), start/stop/open/view logs for
   projects, start/restart/stop `hackd` or open its log file, toggle opt-in
   **Start at login** (`SMAppService`), and quit the menu bar helper (`⌘Q`)

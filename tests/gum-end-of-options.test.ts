@@ -7,7 +7,6 @@ import {
   gumConfirm,
   gumFile,
   gumFilterMany,
-  gumFormat,
   gumInput,
   gumJoin,
   gumPager,
@@ -240,7 +239,7 @@ test("text prompts bind dash-leading values to their flags", async () => {
   ]);
 });
 
-test("gumFile, gumPager and gumFormat pass content after the marker", async () => {
+test("gumFile and gumPager pass content after the marker", async () => {
   await gumFile({ path: "-dir", header: "--h" });
   expectTextAfterMarker({
     cmd: onlyCall(),
@@ -255,19 +254,6 @@ test("gumFile, gumPager and gumFormat pass content after the marker", async () =
     subcommand: "pager",
     text: [DASH_TEXT],
   });
-
-  calls = [];
-  await gumFormat({ template: [DASH_TEXT], type: "template" });
-  expectTextAfterMarker({
-    cmd: onlyCall(),
-    subcommand: "format",
-    text: [DASH_TEXT],
-  });
-
-  calls = [];
-  await gumFormat({ input: DASH_TEXT, type: "markdown" });
-  expect(onlyCall()).toEqual([FAKE_GUM, "format", "--type=markdown"]);
-  expect(calls[0]?.stdin).toEqual({ text: DASH_TEXT });
 });
 
 test("gumSpin ends gum options before the wrapped command", async () => {

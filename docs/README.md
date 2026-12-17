@@ -2,15 +2,16 @@
 
 Hack runs your whole project from one folder committed with the code: the
 services, the settings and encrypted secrets, and the helpers around them.
-Branches run side by side, each at its own HTTPS address, and a git worktree on
-a branch gets its own running copy by default. The same folder starts the
-project on another machine with Docker. Nothing is hosted.
+Branches run side by side, each at its own HTTPS address. With a Compose file,
+a linked Git worktree on a branch gets its own running copy by default.
+The same folder starts the project on another machine with Docker. Nothing is hosted.
 
 That folder is `.hack/`. One command, `hack up`, starts the project's services,
 loads its settings and secrets, and gives it a local web address with working
-HTTPS. Teammates, coding agents and other worktrees all run it the same way, and
-each gets its own running copy, which these pages call an instance. The public
-site is [hack.foo](https://hack.foo).
+HTTPS. Teammates and coding agents can each run their own copy, called an
+instance. For a native-format project on the native backend, use
+`hack up --branch <name>` to [start a branch instance](versions/v5/guides/parallel-work.md).
+The public site is [hack.foo](https://hack.foo).
 
 ## Run your first project
 

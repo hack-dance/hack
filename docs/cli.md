@@ -634,10 +634,13 @@ scoped `up` retain a separate ten-minute initializer deadline.
 `--branch <name>` on `hack up/down/restart/ps/logs/open/run/exec` targets a separate branch
 instance (compose project `<name>--<branch>`, hostnames prefixed with the branch).
 
-In a linked git worktree, these commands default the branch instance to the sanitized current git
-branch when no `--branch` is passed (`worktree.auto_branch`), so two checkouts never fight over the
-same hostnames. A one-line notice is printed to stderr when the default kicks in, so captured
-stdout stays clean.
+For a native-format project on the native backend, pass `--branch <name>`
+even in a linked worktree. Without it, `hack up` selects the base instance
+and refuses a route that resolves to the worktree branch.
+
+With a Compose file, these commands use the linked worktree's current Git
+branch by default (`worktree.auto_branch`). Hack converts the name to a
+hostname-safe label and prints a notice to stderr, keeping stdout clean.
 
 Before `up` or `restart`, Hack also checks for a non-terminal instance previously started from the
 same worktree. If the worktree's current branch would auto-target a different Compose project, Hack
@@ -651,14 +654,11 @@ containers all count as ownership evidence. If the checkout owns multiple runtim
 fails and lists them; pass `--branch <name>` to select one. Exact checkout paths and Compose project
 families are required, so Hack never retargets to a sibling checkout.
 
-A detached linked worktree has no branch name to derive, so these commands fail instead of silently
-targeting the base instance. Pass `--branch <name>` to select an isolated instance, or set
-`worktree.auto_branch` to `false` only when intentionally opting into the base instance.
-
-Opt out:
-
-- pass `--branch <name>` explicitly (always wins), or
-- set `worktree.auto_branch` to `false` in `.hack/hack.config.json` to target the base instance.
+In a detached linked worktree with a Compose file, `hack ps` lists the base
+and branch instances. Commands that need one target, such as `hack up`,
+require `--branch <name>` unless you set `worktree.auto_branch` to `false`
+in `.hack/hack.config.json` to select the base instance. An explicit branch
+always takes precedence.
 
 The primary checkout is unchanged: no `--branch` means the base instance.
 

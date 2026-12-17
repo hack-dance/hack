@@ -263,6 +263,15 @@ test("linked worktree guidance is present in every surface", () => {
     expect(rendered).toContain("HACK_ENV_SECRET_KEY");
     expect(rendered).toContain("detached linked worktree");
     expect(rendered).toContain("worktree.auto_branch=false");
+    expect(rendered).toContain(
+      "With a Compose file, `hack up` in a linked worktree"
+    );
+    expect(rendered).toContain(
+      "For a native-format project on the native engine, use `hack up --branch <name>`"
+    );
+    expect(rendered).not.toContain(
+      "Linked worktrees pick a branch instance automatically"
+    );
   }
 });
 

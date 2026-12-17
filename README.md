@@ -11,16 +11,16 @@
 
 Hack runs your whole project from one folder committed with the code: the
 services, the settings and encrypted secrets, and the helpers around them.
-Branches run side by side, each at its own HTTPS address, and a git worktree on
-a branch gets its own running copy by default. The same folder starts the
-project on another machine with Docker.
+Branches run side by side, each at its own HTTPS address. With a Compose file,
+a linked Git worktree on a branch gets its own running copy by default.
+The same folder starts the project on another machine with Docker.
 
 - **One command starts a repository.** `hack up` starts the services, loads the
   settings and secrets, and serves the project at `https://myapp.hack.local`.
-- **A worktree on a branch gets its own running copy.** Its own containers,
-  addresses and logs, so three branches, or three coding agents, can each run
-  and test the app at once. A detached worktree needs `--branch <name>` unless
-  `worktree.auto_branch=false` selects the base instance.
+- **Each branch can have its own running copy.** Each gets its own containers,
+  addresses and logs, so three coding agents can test the app at once. With a
+  Compose file, `hack up` uses the linked worktree's branch by default. For a
+  native-format project on the native backend, use `hack up --branch <name>`.
 - **The parts around the containers are declared too.** A sign-in check or a
   migration can run as a lifecycle hook. A tunnel or a worker runs as a host
   process the project declares. `hack down` stops what this copy started and
@@ -36,10 +36,10 @@ hack open                         # open it in the browser
 hack logs --pretty                # follow the logs
 
 git worktree add ../myapp-fix -b fix-login
-cd ../myapp-fix && hack up --detach
+cd ../myapp-fix && hack up --branch fix-login --detach
 # → https://fix-login.myapp.hack.local, while myapp keeps running
 
-hack down                         # stop this copy; data is kept
+hack down --branch fix-login      # stop this copy and keep its data
 ```
 
 <picture>
@@ -102,7 +102,7 @@ label its logs, and keep its instances apart.
 
 | The job | A common workaround | With Hack |
 | --- | --- | --- |
-| Two branches at once | a second clone and changed ports | an instance per branch; a git worktree gets one automatically |
+| Two branches at once | a second clone and changed ports | `hack up --branch review` starts a second instance |
 | Local addresses with trusted HTTPS | mkcert, `/etc/hosts` edits, a list of ports | `https://myapp.hack.local`, certificate authority trusted once |
 | Secrets and settings | `.env` files passed around | encrypted values committed with the repo |
 | "How do I run this?" | a README, a Makefile and asking a teammate | the `.hack/` folder and `hack up` |
@@ -118,9 +118,10 @@ label its logs, and keep its instances apart.
   gets its own, such as `api.myapp.hack.local`. The certificates are trusted on
   your machine once `hack global install` has run.
 - `hack up --branch review` starts a second instance of the same project with its
-  own addresses. In a linked git worktree, `hack up` does this without the flag
-  and names the instance after the branch. A detached worktree needs
-  `--branch <name>` unless `worktree.auto_branch=false` selects the base instance.
+  own addresses. With a Compose file, `hack up` in a linked worktree uses the
+  checked-out branch by default. A detached worktree needs `--branch <name>`
+  unless `worktree.auto_branch=false` selects the base instance. For a native-format
+  project on the native backend, omitting `--branch` selects the base instance.
 - An instance has its own containers, so each one has its own database container.
   Instances still share anything outside them: an external database, a
   bind-mounted folder, the same credentials. Hack separates what runs; it is not a
@@ -220,9 +221,9 @@ which one to use.
 
 ## Working with coding agents
 
-A coding agent that can run shell commands can use Hack as it is. Give it a
-worktree, and `hack up` there gives it a running copy of the project that it can
-open, test and read logs from without touching anyone else's.
+A coding agent that can run shell commands can use Hack as it is. Give each
+agent a worktree and a distinct branch name. Have it run `hack up --branch <name>`
+and use that same name to open, test, read logs and stop its copy.
 
 - Many commands accept `--json`. Newer outputs share one envelope with stable
   error codes; older ones keep their published shapes. `--no-interactive` avoids

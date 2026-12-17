@@ -1,7 +1,7 @@
 /**
- * Keep the .38 archive byte-exact. These pages predate the distinction
- * between the published v4 installer and the v5 preview. Correct only prose in
- * those verified snapshots, before link rewriting and the shared page exports.
+ * Keep the .38 archive byte-exact. Correct the installer, branch and folder
+ * sharing guidance in verified snapshots before rewriting links and
+ * generating the shared page exports.
  */
 export function curateChannelGuide(slug: string, source: string): string {
   switch (slug) {
@@ -15,6 +15,21 @@ export function curateChannelGuide(slug: string, source: string): string {
           "Compose is the\ndefault on every platform. Native is an opt-in preview on Apple Silicon macOS,\ninstalled through the separate `hack-next` channel.",
           "Stable v4.3.1 runs Compose. On Apple Silicon the separate `hack-next`\nlauncher selects Hack VMM unless you set `HACK_RUNTIME_BACKEND=compose`.\nLinux candidates use Compose only. Native is an Apple Silicon preview."
         );
+    case "cli":
+      return source
+        .replace(
+          "In a linked git worktree, these commands default the branch instance to the sanitized current git\nbranch when no `--branch` is passed (`worktree.auto_branch`), so two checkouts never fight over the\nsame hostnames. A one-line notice is printed to stderr when the default kicks in, so captured\nstdout stays clean.",
+          "For a native-format project on the native backend, pass `--branch <name>`\neven in a linked worktree. Without it, `hack up` selects the base instance\nand refuses a route that resolves to the worktree branch.\n\nWith a Compose file, these commands use the linked worktree's current Git\nbranch by default (`worktree.auto_branch`). Hack converts the name to a\nhostname-safe label and prints a notice to stderr, keeping stdout clean."
+        )
+        .replace(
+          "A detached linked worktree has no branch name to derive, so these commands fail instead of silently\ntargeting the base instance. Pass `--branch <name>` to select an isolated instance, or set\n`worktree.auto_branch` to `false` only when intentionally opting into the base instance.\n\nOpt out:\n\n- pass `--branch <name>` explicitly (always wins), or\n- set `worktree.auto_branch` to `false` in `.hack/hack.config.json` to target the base instance.",
+          "In a detached linked worktree with a Compose file, `hack ps` lists the base\nand branch instances. Commands that need one target, such as `hack up`,\nrequire `--branch <name>` unless you set `worktree.auto_branch` to `false`\nin `.hack/hack.config.json` to select the base instance. An explicit branch\nalways takes precedence."
+        );
+    case "env":
+      return source.replace(
+        "- `hack up` in a linked worktree auto-selects a branch instance (`worktree.auto_branch`); that\n  selection determines which instance's resolved env is the one actually injected, so keep the\n  key readable from every checkout that runs `hack up`",
+        "- With a Compose file, `hack up` in a linked worktree uses the checked-out branch\n  by default (`worktree.auto_branch`). For a native-format project on the native\n  backend, pass `--branch <name>` to select a branch instance. Hack injects\n  the selected instance's environment. Keep its key readable from each checkout."
+      );
     case "guides/prereleases":
       return source.replace(
         "Stable v5 `hack` uses the Compose backend by default. The native backend is an\nopt-in preview on Apple Silicon macOS. The standard stable Apple Silicon install\nincludes it, chosen with the `runtime.engine` setting; see",
@@ -22,6 +37,14 @@ export function curateChannelGuide(slug: string, source: string): string {
       );
     case "native/full-reference":
       return source
+        .replace(
+          "Native `up` accepts an explicit branch or the branch inferred from a linked Git\nworktree when its exact source root can be shared with a fresh or matching pool.\nThe runtime checks source compatibility before startup hooks; `restart` repeats\nthis check before stopping the existing graph. A running VM's mounts never change, so\na root that a running pool does not already share needs a restart of the pool. When\nnothing uses the pool live, `up` restarts it for the root and prints one line saying\nso. Otherwise it refuses: stop the projects that use the pool (`down` in\neach) and run `up` again. Projects and worktrees the pool was started with can run together; see\n[one pool, several project roots](#explicit-writable-development-source).",
+          "For a project with a Compose file, native `up` accepts an explicit branch or\ninfers the checked-out branch in a linked Git worktree with automatic branch\nselection enabled. For a native-format project, use `--branch <name>` to\nselect a branch instance. Otherwise the command selects the base instance.\n\nFor a project with a Compose file, the runtime checks source sharing before\nstartup hooks. `restart` repeats this check before stopping the existing graph.\nIf the VM needs another approved project folder, `up` restarts an idle pool\nand prints a notice. If other projects use the pool, run `down` in each and\nretry. A native-format start keeps the shares of an existing VM.\nSee [one pool, several project roots](#explicit-writable-development-source)."
+        )
+        .replace(
+          "Projects and linked worktrees the development pool was started with can run\ntogether in one native home. The first root is the\npool's primary share. Native `up` in another root adds that root itself when the",
+          "Projects and linked worktrees can run together in one native home. The first\nroot is the pool's primary share. For a native-format project, `up` keeps the\nshares of an existing VM. When creating a VM, it adds the project folder only\nif a service or job mounts source and the machine grants access.\n\nFor a project with a Compose file, `up` in another root adds that root when the"
+        )
         .replace(
           "Stable v5 runs projects on the Compose backend through `hack`.",
           "Stable v4.3.1 runs projects through Compose."
@@ -32,6 +55,10 @@ export function curateChannelGuide(slug: string, source: string): string {
         );
     case "native/install":
       return source
+        .replace(
+          "Projects and linked worktrees the native pool was started with can run together\nand share that pool's VM and HTTPS router. Add another project root while the\npool is stopped. A start from an unshared root is refused while the pool runs; see [one pool, several project roots](native-candidate.md#explicit-writable-development-source).",
+          'Projects and linked worktrees can share the native pool\'s VM and HTTPS router.\nFor a project with a Compose file, `up` can restart an idle pool to add an\napproved project folder. If other projects use the pool, run\n`"$HOME/.hack-next/bin/hack-next" down` in each first. A native-format start\nkeeps the folders of an existing VM.\nSee [one pool, several project roots](native-candidate.md#explicit-writable-development-source).'
+        )
         .replace(
           "The standard stable Apple Silicon install also includes the native engine\nas a preview. See [turn on the native engine](../versions/v5/install.md#turn-on-the-native-engine-preview)\nfor the stable install and engine setting.",
           "Stable v4.3.1 uses Compose only. This prerelease includes Hack VMM on\nApple Silicon. [Try native](/docs/v5/native/start) after installation."

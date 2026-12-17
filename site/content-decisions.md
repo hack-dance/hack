@@ -21,11 +21,12 @@ The rest of this section is about the root `README.md` and the documentation
 pages. They share the home page's headline and open with one sentence: "Hack
 runs your whole project from one folder committed with the code: the services,
 the settings and encrypted secrets, and the helpers around them. Branches run
-side by side, each at its own HTTPS address, and a git worktree on a branch gets
-its own running copy by default. The same folder starts the project on another
-machine with Docker." The sentence says "on a branch" and "by default" because a
-detached worktree needs `--branch`, and `worktree.auto_branch=false` turns the
-automatic copy off. The README puts the headline
+side by side, each at its own HTTPS address. With a Compose file, a linked Git
+worktree on a branch gets its own running copy by default. The same folder
+starts the project on another machine with Docker." With a Compose file,
+a detached worktree needs `--branch` and `worktree.auto_branch=false` turns
+automatic selection off. A native-format project on the native backend
+needs `--branch` to select a branch instance. The README puts the headline
 on the first line under its title, then that sentence. The documentation indexes
 (`docs/versions/v5/index.md` and `docs/README.md`) open with the sentence, then
 "Nothing is hosted." The README carries the story in full; the indexes repeat it

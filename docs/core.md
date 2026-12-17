@@ -12,7 +12,7 @@ Three words come up on every page:
 - An **instance** is one running copy of a project: its containers, its
   addresses, its logs.
 - A **branch instance** is a second instance of the same project, named after a
-  branch. `hack up` in a linked git worktree starts one, named after its branch.
+  branch. Start one with `hack up --branch review`.
 
 Developers and agents use the local CLI to run projects on their own machine.
 Nothing is hosted.
@@ -95,9 +95,16 @@ start with the project instead of relying on an extra terminal tab.
 
 ## Work on more than one branch
 
-In a linked git worktree, `hack up` defaults to a branch instance named after the
-git branch. The secret key is inherited from the primary checkout through the
-shared git directory. A detached worktree needs an explicit `--branch <name>` unless you set `worktree.auto_branch=false` to select the base instance.
+With a Compose file, `hack up` in a linked worktree uses the checked-out
+branch by default. A detached worktree needs `--branch <name>` unless you
+set `worktree.auto_branch=false` to select the base instance.
+
+For a native-format project on the native backend, use `hack up --branch <name>`
+even in a linked worktree. Without `--branch`, Hack selects the base instance
+and refuses a route that resolves to the worktree branch.
+
+The worktree inherits the primary checkout's secret key through the shared
+Git directory.
 The worktree also reads the primary checkout's local env overlays live, below its
 own local overrides; see [Environment and secrets](env.md#merge-rules).
 See [Worktrees and watchers](guides/development-runtime-safety.md) for shared files,

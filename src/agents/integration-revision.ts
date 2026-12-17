@@ -3,4 +3,4 @@
  * source test recomputes this value and fails whenever guidance changes
  * without a revision update.
  */
-export const HACK_AGENT_INTEGRATION_CONTENT_REVISION = "7fb4bb3f43e4";
+export const HACK_AGENT_INTEGRATION_CONTENT_REVISION = "82911ae5796d";

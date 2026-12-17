@@ -1104,3 +1104,208 @@ fn negotiate_rejects_v1_welcome_with_v2_capabilities_and_invalid_max_frame() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn container_start_gen_and_wait_session_gating_and_reply_validation() {
+    use hack_vm_protocol::{
+        CAP_CONTAINER, CAP_CONTAINER_WAIT,
+        client::{ContainerStartSpec, ContainerStartedGen, ContainerWaitOutcome},
+    };
+
+    // 1. Without CAP_CONTAINER_WAIT, both methods fail locally with Error::Invalid before sending.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, CAP_CONTAINER);
+            // Expect clean close without receiving unnegotiated requests.
+            assert_eq!(read_frame::<Request>(&mut guest).err(), Some(Error::Closed));
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_start_gen(ContainerStartSpec {
+                id: "init".into(),
+                erofs_devices: vec!["/dev/vdb".into()],
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: "/".into(),
+                memory_max_mib: 0,
+            }),
+            Err(Error::Invalid)
+        );
+        assert_eq!(s.container_wait("init", 1, 100), Err(Error::Invalid));
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+
+    // 2. With CAP_CONTAINER | CAP_CONTAINER_WAIT, typed outcomes roundtrip and mismatched
+    //    generation replies are rejected as Error::Invalid.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, CAP_CONTAINER | CAP_CONTAINER_WAIT);
+
+            let f1 = read_frame::<Request>(&mut guest).unwrap();
+            assert!(matches!(f1.message, Request::ContainerStartGen { .. }));
+            write_frame(
+                &mut guest,
+                f1.channel,
+                true,
+                &Response::ContainerStartedGen {
+                    id: "init".into(),
+                    pid: 512,
+                    generation: 3,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 20,
+                    start_us: 30,
+                },
+            )
+            .unwrap();
+
+            let f2 = read_frame::<Request>(&mut guest).unwrap();
+            assert_eq!(
+                f2.message,
+                Request::ContainerWait {
+                    id: "init".into(),
+                    generation: 3,
+                    timeout_ms: 500,
+                }
+            );
+            write_frame(
+                &mut guest,
+                f2.channel,
+                true,
+                &Response::ContainerWaitResult {
+                    id: "init".into(),
+                    generation: 3,
+                    exited: true,
+                    exit_code: 0,
+                    wait_us: 45,
+                },
+            )
+            .unwrap();
+
+            let f3 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(&mut guest, f3.channel, true, &Response::Conflict {}).unwrap();
+
+            let f4 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(&mut guest, f4.channel, true, &Response::Full {}).unwrap();
+
+            // Mismatched generation in response must be rejected by client.
+            let f5 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(
+                &mut guest,
+                f5.channel,
+                true,
+                &Response::ContainerWaitResult {
+                    id: "init".into(),
+                    generation: 99,
+                    exited: true,
+                    exit_code: 0,
+                    wait_us: 10,
+                },
+            )
+            .unwrap();
+
+            // Mismatched ID in ContainerStartedGen must be rejected by client.
+            let f6 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(
+                &mut guest,
+                f6.channel,
+                true,
+                &Response::ContainerStartedGen {
+                    id: "other-svc".into(),
+                    pid: 513,
+                    generation: 4,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 20,
+                    start_us: 30,
+                },
+            )
+            .unwrap();
+
+            // Zero PID in ContainerStartedGen must be rejected by client.
+            let f7 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(
+                &mut guest,
+                f7.channel,
+                true,
+                &Response::ContainerStartedGen {
+                    id: "init".into(),
+                    pid: 0,
+                    generation: 5,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 20,
+                    start_us: 30,
+                },
+            )
+            .unwrap();
+        });
+
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        let started = s
+            .container_start_gen(ContainerStartSpec {
+                id: "init".into(),
+                erofs_devices: vec!["/dev/vdb".into()],
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: "/".into(),
+                memory_max_mib: 0,
+            })
+            .unwrap();
+        assert_eq!(
+            started,
+            ContainerStartedGen {
+                id: "init".into(),
+                pid: 512,
+                generation: 3,
+                erofs_mount_us: 10,
+                overlay_mount_us: 20,
+                start_us: 30,
+            }
+        );
+        assert_eq!(
+            s.container_wait("init", 3, 500).unwrap(),
+            ContainerWaitOutcome::Exited {
+                id: "init".into(),
+                generation: 3,
+                exit_code: 0,
+                wait_us: 45,
+            }
+        );
+        assert_eq!(
+            s.container_wait("init", 2, 500).unwrap(),
+            ContainerWaitOutcome::Conflict
+        );
+        assert_eq!(
+            s.container_wait("init", 3, 500).unwrap(),
+            ContainerWaitOutcome::Full
+        );
+        assert_eq!(s.container_wait("init", 3, 500), Err(Error::Invalid));
+        assert_eq!(
+            s.container_start_gen(ContainerStartSpec {
+                id: "init".into(),
+                erofs_devices: vec!["/dev/vdb".into()],
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: "/".into(),
+                memory_max_mib: 0,
+            }),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            s.container_start_gen(ContainerStartSpec {
+                id: "init".into(),
+                erofs_devices: vec!["/dev/vdb".into()],
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: "/".into(),
+                memory_max_mib: 0,
+            }),
+            Err(Error::Invalid)
+        );
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+}

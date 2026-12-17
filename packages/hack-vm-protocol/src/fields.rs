@@ -360,3 +360,7 @@ impl Field for ContainerSummaryField {
 }
 
 pub type ContainerSummaryList = List<ContainerSummaryField, 64>;
+
+checked!(ContainerGeneration, U64, |v: &u64| *v >= 1);
+checked!(ContainerWaitTimeoutMs, U32, |v: &u32| (1..=30_000)
+    .contains(v));

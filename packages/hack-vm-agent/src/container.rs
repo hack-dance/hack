@@ -25,6 +25,13 @@ const MAX_COMBINED_OUTPUT_BYTES: usize = MAX_CONTAINER_OUTPUT_BYTES - 1024;
 pub const MAX_PERSISTENT_CONTAINERS: usize = 32;
 /// Maximum graceful stop wait budget in milliseconds (`0..=60_000`).
 pub const MAX_CONTAINER_GRACE_MS: u32 = 60_000;
+/// Maximum per-call blocking wait window in milliseconds accepted by `ContainerWait`.
+pub const MAX_CONTAINER_WAIT_TIMEOUT_MS: u32 = 30_000;
+/// Maximum simultaneous blocking `ContainerWait` RPCs permitted by the runtime (8, below the
+/// 16-peer listener connection cap so blocking waits alone cannot exhaust peer admission;
+/// other active or idle sessions still share the overall peer limit).
+#[cfg(target_os = "linux")]
+pub const MAX_CONCURRENT_CONTAINER_WAITERS: usize = 8;
 /// Default unprivileged workload UID (`nobody`) applied before container `execve`.
 pub const DEFAULT_WORKLOAD_UID: u32 = 65_534;
 /// Default unprivileged workload GID (`nogroup`) applied before container `execve`.
@@ -149,6 +156,32 @@ pub struct ContainerStartOutcome {
     pub start_us: u64,
 }
 
+/// Outcome returned by [`ContainerOps::start_container_gen`] (`CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerStartGenOutcome {
+    /// Host/root-namespace PID of container PID 1.
+    pub pid: u32,
+    /// Monotonic, strictly positive boot-scoped container generation (`>= 1`).
+    pub generation: u64,
+    /// Microseconds spent mounting EROFS layers.
+    pub erofs_mount_us: u64,
+    /// Microseconds spent mounting tmpfs + OverlayFS.
+    pub overlay_mount_us: u64,
+    /// Total elapsed microseconds to launch the container.
+    pub start_us: u64,
+}
+
+/// Outcome returned by [`ContainerOps::wait_container`] (`CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerWaitOutcome {
+    /// `true` if the exact `(id, generation)` exited before `timeout_ms`; `false` on timeout.
+    pub exited: bool,
+    /// Decoded exit code when `exited` is `true` (`0` when `exited` is `false`).
+    pub exit_code: i32,
+    /// Elapsed microseconds spent waiting.
+    pub wait_us: u64,
+}
+
 /// Validated inputs for executing a command inside a running persistent container (`ContainerExec`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerExecInput {
@@ -207,6 +240,26 @@ pub trait ContainerOps: Send + Sync {
 
     /// Start a persistent container and keep it running until stopped or exited.
     fn start_container(&self, _input: &ContainerStartInput) -> io::Result<ContainerStartOutcome> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// Start a persistent container and return its monotonic boot-scoped `generation`
+    /// (`CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+    fn start_container_gen(
+        &self,
+        _input: &ContainerStartInput,
+    ) -> io::Result<ContainerStartGenOutcome> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// Block up to `timeout_ms` (`1..=30_000`) waiting for exact container `(id, generation)`
+    /// (`generation >= 1`) to exit (`CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+    fn wait_container(
+        &self,
+        _id: &str,
+        _generation: u64,
+        _timeout_ms: u32,
+    ) -> io::Result<ContainerWaitOutcome> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
@@ -616,6 +669,54 @@ pub fn handle_container_stop(ops: &dyn ContainerOps, id: String, grace_ms: u32) 
             id,
             exit_code: outcome.exit_code.clamp(-128, 255),
             stop_us: outcome.stop_us,
+        },
+        Err(err) => map_container_error(err),
+    }
+}
+
+/// Handle `Request::ContainerStartGen` via an injectable [`ContainerOps`] runtime boundary.
+pub fn handle_container_start_gen(ops: &dyn ContainerOps, input: ContainerStartInput) -> Response {
+    if validate_container_start_input(&input).is_err() {
+        return Response::Invalid {};
+    }
+    match ops.start_container_gen(&input) {
+        Ok(outcome) if outcome.generation >= 1 => Response::ContainerStartedGen {
+            id: input.id,
+            pid: outcome.pid,
+            generation: outcome.generation,
+            erofs_mount_us: outcome.erofs_mount_us,
+            overlay_mount_us: outcome.overlay_mount_us,
+            start_us: outcome.start_us,
+        },
+        Ok(_) => Response::Unknown {},
+        Err(err) => map_container_error(err),
+    }
+}
+
+/// Handle `Request::ContainerWait` via an injectable [`ContainerOps`] runtime boundary.
+pub fn handle_container_wait(
+    ops: &dyn ContainerOps,
+    id: String,
+    generation: u64,
+    timeout_ms: u32,
+) -> Response {
+    if !is_valid_container_id(&id)
+        || generation == 0
+        || !(1..=MAX_CONTAINER_WAIT_TIMEOUT_MS).contains(&timeout_ms)
+    {
+        return Response::Invalid {};
+    }
+    match ops.wait_container(&id, generation, timeout_ms) {
+        Ok(outcome) => Response::ContainerWaitResult {
+            id,
+            generation,
+            exited: outcome.exited,
+            exit_code: if outcome.exited {
+                outcome.exit_code.clamp(-128, 255)
+            } else {
+                0
+            },
+            wait_us: outcome.wait_us,
         },
         Err(err) => map_container_error(err),
     }
@@ -1253,6 +1354,10 @@ pub struct OsContainerRuntime {
     /// Always resolved BEFORE acquiring `ns_mount_lock`; never acquires `state` or `ns_mount_lock`.
     #[cfg(target_os = "linux")]
     erofs_mounts: SharedErofsRegistry<linux_runtime::OsErofsMountBackend>,
+    /// Permanent level-triggered shutdown wakeup pipe (`O_CLOEXEC | O_NONBLOCK`). Signaled once
+    /// by `close_admission()` and never drained so every blocked `ContainerWait` wakes immediately.
+    #[cfg(target_os = "linux")]
+    shutdown_wake: Option<linux_runtime::ContainerWakePipe>,
     /// Tracks all active per-container mounts (`/run/hack-containers/...`) and serializes
     /// overlay mount + `fork()` so newly forked containers always snapshot and detach every
     /// unrelated sibling container's writable mounts inside their private mount namespace.
@@ -1272,6 +1377,7 @@ impl Default for OsContainerRuntime {
                 std::path::PathBuf::from(SHARED_EROFS_MOUNT_ROOT),
                 linux_runtime::OsErofsMountBackend,
             ),
+            shutdown_wake: linux_runtime::ContainerWakePipe::new(),
             ns_mount_lock: std::sync::Mutex::default(),
         }
     }
@@ -1340,6 +1446,47 @@ mod linux_runtime {
         inheritable: u32,
     }
 
+    #[derive(Debug)]
+    pub(super) struct ContainerWakePipe {
+        read: OwnedFd,
+        write: OwnedFd,
+    }
+
+    impl ContainerWakePipe {
+        pub(super) fn new() -> Option<Self> {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: `fds` is a valid two-element writable array for `pipe2(2)`.
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+                return None;
+            }
+            // SAFETY: Both descriptors are fresh valid fds owned exclusively here.
+            unsafe {
+                Some(Self {
+                    read: OwnedFd::from_raw_fd(fds[0]),
+                    write: OwnedFd::from_raw_fd(fds[1]),
+                })
+            }
+        }
+
+        fn read_fd(&self) -> RawFd {
+            self.read.as_raw_fd()
+        }
+
+        fn signal(&self) {
+            let b = [1u8];
+            loop {
+                // SAFETY: `self.write` is a live nonblocking pipe descriptor.
+                let rc = unsafe { libc::write(self.write.as_raw_fd(), b.as_ptr().cast(), 1) };
+                if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                // `rc > 0` wrote a wake byte; `EAGAIN` means the pipe is already non-empty and
+                // level-triggered readable for all waiters.
+                break;
+            }
+        }
+    }
+
     #[derive(Debug, Default)]
     pub(super) struct ContainerRegistryState {
         pub(super) slots: BTreeMap<String, ContainerSlot>,
@@ -1348,9 +1495,20 @@ mod linux_runtime {
         pub(super) admission_closed: bool,
         pub(super) in_flight_starts: usize,
         pub(super) in_flight_runs: usize,
+        pub(super) active_waiters: usize,
+        pub(super) next_generation: u64,
     }
 
     impl ContainerRegistryState {
+        pub(super) fn allocate_generation(&mut self) -> io::Result<u64> {
+            let next = self
+                .next_generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("container generation counter exhausted"))?;
+            self.next_generation = next;
+            Ok(next)
+        }
+
         /// Finalize a `keep_state` stop by preserving `rw_dir` on a clean unmount, quarantining
         /// it when the overlay was still busy (blocking retry/restart until an explicit
         /// destructive stop), or returning it for immediate cleanup once shutdown closes admission.
@@ -1381,8 +1539,35 @@ mod linux_runtime {
         Stopping { active_execs: usize },
     }
 
+    /// Authoritative lifecycle state of a persistent container's monitor child.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MonitorExitState {
+        /// Monitor child is still owned and unreaped.
+        Running,
+        /// Monitor child was reaped authoritatively with this decoded exit code.
+        Exited(i32),
+        /// Reaper ownership was lost (`ECHILD`) without a captured exit status; the exit code is
+        /// unknown and `monitor_pid` must never be signaled or waited again.
+        Unknown,
+    }
+
+    impl MonitorExitState {
+        fn is_running(self) -> bool {
+            matches!(self, Self::Running)
+        }
+
+        fn ps_exit_code(self) -> i32 {
+            match self {
+                Self::Running => 0,
+                Self::Exited(code) => code,
+                Self::Unknown => -1,
+            }
+        }
+    }
+
     #[derive(Debug)]
     pub(super) struct PersistentContainer {
+        generation: u64,
         monitor_pid: libc::pid_t,
         monitor_pidfd: Option<OwnedFd>,
         container_pid: libc::pid_t,
@@ -1394,8 +1579,66 @@ mod linux_runtime {
         mounts: Vec<CString>,
         cgroup_dir: Option<PathBuf>,
         frozen: bool,
-        exit_code: Option<i32>,
+        exit_state: MonitorExitState,
         active_execs: usize,
+    }
+
+    #[cfg(test)]
+    impl PersistentContainer {
+        pub(super) fn new_for_wait_test(
+            generation: u64,
+            monitor_pid: libc::pid_t,
+            monitor_pidfd: Option<OwnedFd>,
+            exit_code: Option<i32>,
+        ) -> Self {
+            Self {
+                generation,
+                monitor_pid,
+                monitor_pidfd,
+                container_pid: monitor_pid,
+                container_pidfd: None,
+                proc_dir_fd: None,
+                merged_dir: PathBuf::new(),
+                base_dir: PathBuf::new(),
+                rw_dir: PathBuf::new(),
+                mounts: Vec::new(),
+                cgroup_dir: None,
+                frozen: false,
+                exit_state: match exit_code {
+                    Some(code) => MonitorExitState::Exited(code),
+                    None => MonitorExitState::Running,
+                },
+                active_execs: 0,
+            }
+        }
+    }
+
+    /// RAII guard tracking an active blocking `ContainerWait` caller so `active_waiters` stays
+    /// strictly bounded and shutdown settling observes waiter release on every exit path.
+    struct WaiterSlotGuard<'a> {
+        state: &'a Mutex<ContainerRegistryState>,
+        changed: &'a Condvar,
+    }
+
+    impl Drop for WaiterSlotGuard<'_> {
+        fn drop(&mut self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.active_waiters = guard.active_waiters.saturating_sub(1);
+            self.changed.notify_all();
+        }
+    }
+
+    fn dup_fd_cloexec(fd: &OwnedFd) -> io::Result<OwnedFd> {
+        // SAFETY: `F_DUPFD_CLOEXEC` duplicates an open descriptor atomically with `FD_CLOEXEC`.
+        let duped = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if duped < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `duped` is a newly created valid fd owned exclusively here.
+        Ok(unsafe { OwnedFd::from_raw_fd(duped) })
     }
 
     impl PersistentContainer {
@@ -1407,6 +1650,7 @@ mod linux_runtime {
             container_pidfd: Option<OwnedFd>,
         ) -> Self {
             Self {
+                generation: 1,
                 monitor_pid,
                 monitor_pidfd,
                 container_pid,
@@ -1418,28 +1662,31 @@ mod linux_runtime {
                 mounts: Vec::new(),
                 cgroup_dir: None,
                 frozen: false,
-                exit_code: None,
+                exit_state: MonitorExitState::Running,
                 active_execs: 0,
             }
         }
 
         #[cfg(test)]
         pub(super) const fn exit_code_for_test(&self) -> Option<i32> {
-            self.exit_code
+            match self.exit_state {
+                MonitorExitState::Exited(code) => Some(code),
+                MonitorExitState::Running | MonitorExitState::Unknown => None,
+            }
         }
 
         fn refresh_exit_status(&mut self) {
-            if self.exit_code.is_some() {
+            if !self.exit_state.is_running() {
                 return;
             }
             let mut st: libc::c_int = 0;
             // SAFETY: `monitor_pid` is our unreaped child process.
             let rc = unsafe { libc::waitpid(self.monitor_pid, &mut st, libc::WNOHANG) };
             if rc == self.monitor_pid {
-                self.exit_code = Some(decode_wait_status(st));
+                self.exit_state = MonitorExitState::Exited(decode_wait_status(st));
                 self.frozen = false;
             } else if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-                self.exit_code = Some(0);
+                self.exit_state = MonitorExitState::Unknown;
                 self.frozen = false;
             }
         }
@@ -3171,7 +3418,7 @@ mod linux_runtime {
     ) {
         loop {
             ctr.refresh_exit_status();
-            if ctr.exit_code.is_some() {
+            if !ctr.exit_state.is_running() {
                 return;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3182,7 +3429,7 @@ mod linux_runtime {
                 match poll_fd_readable_until(raw_fd, deadline) {
                     FdPollOutcome::Ready => {
                         ctr.refresh_exit_status();
-                        if ctr.exit_code.is_some() {
+                        if !ctr.exit_state.is_running() {
                             return;
                         }
                         let rem = deadline.saturating_duration_since(Instant::now());
@@ -3220,7 +3467,19 @@ mod linux_runtime {
     pub(super) fn terminate_persistent_container(ctr: &mut PersistentContainer, grace_ms: u32) {
         ctr.refresh_exit_status();
 
-        if ctr.exit_code.is_none() {
+        if matches!(ctr.exit_state, MonitorExitState::Unknown) {
+            // Lost monitor reaper ownership: never signal or waitpid `monitor_pid` (it may have
+            // been recycled), but still clean up pinned cgroup / container_pidfd if present.
+            if let Some(ref cg) = ctr.cgroup_dir {
+                let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
+            }
+            if let Some(ref pidfd) = ctr.container_pidfd {
+                let _ = pidfd_send_signal(pidfd, libc::SIGKILL);
+            }
+            return;
+        }
+
+        if ctr.exit_state.is_running() {
             // If frozen, thaw first so SIGTERM/SIGKILL can be delivered promptly.
             if ctr.frozen
                 && let Some(ref cg) = ctr.cgroup_dir
@@ -3242,7 +3501,17 @@ mod linux_runtime {
                 wait_for_monitor_reap_until(ctr, deadline);
             }
 
-            if ctr.exit_code.is_none() {
+            if matches!(ctr.exit_state, MonitorExitState::Unknown) {
+                if let Some(ref cg) = ctr.cgroup_dir {
+                    let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
+                }
+                if let Some(ref pidfd) = ctr.container_pidfd {
+                    let _ = pidfd_send_signal(pidfd, libc::SIGKILL);
+                }
+                return;
+            }
+
+            if ctr.exit_state.is_running() {
                 if let Some(ref cg) = ctr.cgroup_dir {
                     let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
                 }
@@ -3264,10 +3533,14 @@ mod linux_runtime {
                         if err.kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
-                        ctr.exit_code = Some(137);
+                        ctr.exit_state = if err.raw_os_error() == Some(libc::ECHILD) {
+                            MonitorExitState::Unknown
+                        } else {
+                            MonitorExitState::Exited(137)
+                        };
                         break;
                     }
-                    ctr.exit_code = Some(decode_wait_status(st));
+                    ctr.exit_state = MonitorExitState::Exited(decode_wait_status(st));
                     break;
                 }
             }
@@ -3275,6 +3548,35 @@ mod linux_runtime {
     }
 
     impl OsContainerRuntime {
+        #[cfg(test)]
+        fn wake_waiters_test_helper(&self) {
+            self.changed.notify_all();
+        }
+
+        #[cfg(not(test))]
+        fn wake_waiters_test_helper(&self) {}
+
+        #[cfg(test)]
+        pub(super) fn wait_until_active_waiters(&self, target: usize, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while state.active_waiters < target {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (next, _) = self
+                    .changed
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
+            }
+            true
+        }
+
         fn finish_stop_container(
             &self,
             id: &str,
@@ -3349,7 +3651,7 @@ mod linux_runtime {
             }
             let stop_us = stop_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             Ok(ContainerStopOutcome {
-                exit_code: ctr.exit_code.unwrap_or(0),
+                exit_code: ctr.exit_state.ps_exit_code(),
                 stop_us,
             })
         }
@@ -3372,7 +3674,7 @@ mod linux_runtime {
                     return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                 };
                 ctr.refresh_exit_status();
-                if ctr.exit_code.is_some() {
+                if !ctr.exit_state.is_running() {
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "container has already exited",
@@ -3689,6 +3991,19 @@ mod linux_runtime {
             &self,
             input: &ContainerStartInput,
         ) -> io::Result<ContainerStartOutcome> {
+            let outcome = self.start_container_gen(input)?;
+            Ok(ContainerStartOutcome {
+                pid: outcome.pid,
+                erofs_mount_us: outcome.erofs_mount_us,
+                overlay_mount_us: outcome.overlay_mount_us,
+                start_us: outcome.start_us,
+            })
+        }
+
+        fn start_container_gen(
+            &self,
+            input: &ContainerStartInput,
+        ) -> io::Result<ContainerStartGenOutcome> {
             let start_time = Instant::now();
             let reused_rw_dir = {
                 let mut state = self
@@ -4031,7 +4346,7 @@ mod linux_runtime {
                     }
                 };
 
-            {
+            let generation = {
                 let mut state = self
                     .state
                     .lock()
@@ -4045,9 +4360,11 @@ mod linux_runtime {
                         "agent shutting down",
                     ));
                 }
+                let generation = state.allocate_generation()?;
                 monitor_guard.disarm();
                 let (mounts, disarmed_base, cgroup_dir) = guard.disarm();
                 let slot = PersistentContainer {
+                    generation,
                     monitor_pid,
                     monitor_pidfd,
                     container_pid,
@@ -4059,22 +4376,256 @@ mod linux_runtime {
                     mounts,
                     cgroup_dir,
                     frozen: false,
-                    exit_code: initial_exit_code,
+                    exit_state: match initial_exit_code {
+                        Some(code) => MonitorExitState::Exited(code),
+                        None => MonitorExitState::Running,
+                    },
                     active_execs: 0,
                 };
                 state
                     .slots
                     .insert(input.id.clone(), ContainerSlot::Active(slot));
                 reservation.disarm();
-            }
+                generation
+            };
 
             let start_us = start_time.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            Ok(ContainerStartOutcome {
+            Ok(ContainerStartGenOutcome {
                 pid: container_pid as u32,
+                generation,
                 erofs_mount_us,
                 overlay_mount_us,
                 start_us,
             })
+        }
+
+        fn wait_container(
+            &self,
+            id: &str,
+            requested_generation: u64,
+            timeout_ms: u32,
+        ) -> io::Result<ContainerWaitOutcome> {
+            if !is_valid_container_id(id)
+                || requested_generation == 0
+                || !(1..=MAX_CONTAINER_WAIT_TIMEOUT_MS).contains(&timeout_ms)
+            {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            let wait_start = Instant::now();
+            let deadline = wait_start + Duration::from_millis(u64::from(timeout_ms));
+
+            // Completion-before-subscription and waiter admission under one synchronization
+            // boundary; never hold `self.state` across `poll(2)`.
+            let (dup_monitor_pidfd, _waiter_guard) = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.admission_closed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    ));
+                }
+                let waiters_full = state.active_waiters >= MAX_CONCURRENT_CONTAINER_WAITERS;
+                let dup_pidfd = match state.slots.get_mut(id) {
+                    None => return Err(io::Error::from(io::ErrorKind::NotFound)),
+                    Some(ContainerSlot::Starting | ContainerSlot::Stopping { .. }) => {
+                        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                    }
+                    Some(ContainerSlot::Active(ctr)) => {
+                        if ctr.generation != requested_generation {
+                            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                        }
+                        ctr.refresh_exit_status();
+                        match ctr.exit_state {
+                            MonitorExitState::Exited(code) => {
+                                let wait_us =
+                                    wait_start.elapsed().as_micros().min(u128::from(u64::MAX))
+                                        as u64;
+                                return Ok(ContainerWaitOutcome {
+                                    exited: true,
+                                    exit_code: code,
+                                    wait_us,
+                                });
+                            }
+                            MonitorExitState::Unknown => {
+                                return Err(io::Error::other(
+                                    "container monitor exit status unavailable",
+                                ));
+                            }
+                            MonitorExitState::Running => {}
+                        }
+                        if waiters_full {
+                            return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+                        }
+                        ctr.monitor_pidfd
+                            .as_ref()
+                            .and_then(|fd| dup_fd_cloexec(fd).ok())
+                    }
+                };
+                state.active_waiters = state.active_waiters.saturating_add(1);
+                self.wake_waiters_test_helper();
+                let guard = WaiterSlotGuard {
+                    state: &self.state,
+                    changed: &self.changed,
+                };
+                (dup_pidfd, guard)
+            };
+
+            let wake_fd = self.shutdown_wake.as_ref().map(ContainerWakePipe::read_fd);
+            let mut poll_pidfd_active = dup_monitor_pidfd.is_some();
+
+            loop {
+                if self.shutdown_flag.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if state.admission_closed {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "agent shutting down",
+                        ));
+                    }
+                    let wait_us = wait_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                    return match state.slots.get_mut(id) {
+                        Some(ContainerSlot::Active(ctr))
+                            if ctr.generation == requested_generation =>
+                        {
+                            ctr.refresh_exit_status();
+                            match ctr.exit_state {
+                                MonitorExitState::Exited(code) => Ok(ContainerWaitOutcome {
+                                    exited: true,
+                                    exit_code: code,
+                                    wait_us,
+                                }),
+                                MonitorExitState::Unknown => Err(io::Error::other(
+                                    "container monitor exit status unavailable",
+                                )),
+                                MonitorExitState::Running => Ok(ContainerWaitOutcome {
+                                    exited: false,
+                                    exit_code: 0,
+                                    wait_us,
+                                }),
+                            }
+                        }
+                        Some(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+                        None => Err(io::Error::from(io::ErrorKind::NotFound)),
+                    };
+                }
+
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: if poll_pidfd_active {
+                            dup_monitor_pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+                        } else {
+                            -1
+                        },
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_fd.unwrap_or(-1),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // When backed by both `monitor_pidfd` and `shutdown_wake`, block for the full
+                // remaining deadline (zero timer wakeups); otherwise bound fallback poll slices to
+                // 5ms so shutdown or exit status is still observed promptly.
+                let can_block_full = poll_pidfd_active && wake_fd.is_some();
+                let slice_ms = if can_block_full {
+                    remaining
+                        .as_nanos()
+                        .div_ceil(1_000_000)
+                        .clamp(1, i32::MAX as u128) as libc::c_int
+                } else {
+                    remaining
+                        .min(Duration::from_millis(5))
+                        .as_nanos()
+                        .div_ceil(1_000_000)
+                        .clamp(1, 5) as libc::c_int
+                };
+                // SAFETY: `pfds` contains valid owned/negative descriptors for the duration of `poll`.
+                let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, slice_ms) };
+                if ready < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    poll_pidfd_active = false;
+                } else if (pfds[0].revents & libc::POLLNVAL) != 0 {
+                    poll_pidfd_active = false;
+                }
+
+                if self.shutdown_flag.load(Ordering::Acquire)
+                    || (pfds[1].revents & libc::POLLIN) != 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    ));
+                }
+
+                let pidfd_ready = ready > 0
+                    && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
+                // Re-inspect under `self.state` lock (single authoritative reaper).
+                let need_brief_yield = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if state.admission_closed {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "agent shutting down",
+                        ));
+                    }
+                    match state.slots.get_mut(id) {
+                        Some(ContainerSlot::Active(ctr))
+                            if ctr.generation == requested_generation =>
+                        {
+                            ctr.refresh_exit_status();
+                            match ctr.exit_state {
+                                MonitorExitState::Exited(code) => {
+                                    let wait_us =
+                                        wait_start.elapsed().as_micros().min(u128::from(u64::MAX))
+                                            as u64;
+                                    return Ok(ContainerWaitOutcome {
+                                        exited: true,
+                                        exit_code: code,
+                                        wait_us,
+                                    });
+                                }
+                                MonitorExitState::Unknown => {
+                                    return Err(io::Error::other(
+                                        "container monitor exit status unavailable",
+                                    ));
+                                }
+                                MonitorExitState::Running => pidfd_ready,
+                            }
+                        }
+                        Some(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+                        None => return Err(io::Error::from(io::ErrorKind::NotFound)),
+                    }
+                };
+                if need_brief_yield {
+                    // Handle rare kernel window where pidfd reports POLLIN slightly before
+                    // `waitpid(WNOHANG)` reflects exit status without busy-spinning.
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if !rem.is_zero() {
+                        thread::sleep(Duration::from_millis(1).min(rem));
+                    }
+                }
+            }
         }
 
         fn exec_container(&self, input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
@@ -4096,7 +4647,7 @@ mod linux_runtime {
                     return Err(io::Error::from(io::ErrorKind::AlreadyExists));
                 };
                 ctr.refresh_exit_status();
-                if ctr.exit_code.is_some() {
+                if !ctr.exit_state.is_running() {
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "container has already exited",
@@ -4361,7 +4912,7 @@ mod linux_runtime {
                     continue;
                 };
                 ctr.refresh_exit_status();
-                let state_str = if ctr.exit_code.is_some() {
+                let state_str = if !ctr.exit_state.is_running() {
                     "exited"
                 } else if ctr.frozen {
                     "frozen"
@@ -4378,7 +4929,7 @@ mod linux_runtime {
                     id: id.clone(),
                     pid: ctr.container_pid as u32,
                     state: state_str.to_owned(),
-                    exit_code: ctr.exit_code.unwrap_or(0),
+                    exit_code: ctr.exit_state.ps_exit_code(),
                     memory_current_bytes,
                 });
             }
@@ -4498,6 +5049,9 @@ mod linux_runtime {
 
         fn close_admission(&self) {
             self.shutdown_flag.store(true, Ordering::Release);
+            if let Some(ref wake) = self.shutdown_wake {
+                wake.signal();
+            }
             let mut state = self
                 .state
                 .lock()
@@ -4571,6 +5125,7 @@ mod linux_runtime {
                 }
                 if state.in_flight_starts == 0
                     && state.in_flight_runs == 0
+                    && state.active_waiters == 0
                     && state.slots.is_empty()
                 {
                     return true;
@@ -6745,5 +7300,455 @@ mod tests {
         .expect("private 0700 root with clean target must succeed");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn handle_container_start_gen_and_wait_validate_inputs_and_map_outcomes() {
+        struct WaitMock {
+            gen_out: u64,
+            wait_result: Mutex<io::Result<ContainerWaitOutcome>>,
+        }
+        impl ContainerOps for WaitMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                Ok(ContainerStartGenOutcome {
+                    pid: 321,
+                    generation: self.gen_out,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 20,
+                    start_us: 30,
+                })
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                _generation: u64,
+                _timeout_ms: u32,
+            ) -> io::Result<ContainerWaitOutcome> {
+                let guard = self.wait_result.lock().unwrap();
+                match &*guard {
+                    Ok(ok) => Ok(ok.clone()),
+                    Err(err) => Err(io::Error::from(err.kind())),
+                }
+            }
+        }
+
+        let start_input = ContainerStartInput {
+            id: "init-job".to_owned(),
+            erofs_devices: vec!["/dev/vda".to_owned()],
+            argv: vec!["/bin/true".to_owned()],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+            memory_max_mib: 0,
+        };
+
+        // Zero generation from backend fails closed to Unknown.
+        let bad_gen = WaitMock {
+            gen_out: 0,
+            wait_result: Mutex::new(Ok(ContainerWaitOutcome {
+                exited: true,
+                exit_code: 0,
+                wait_us: 5,
+            })),
+        };
+        assert_eq!(
+            handle_container_start_gen(&bad_gen, start_input.clone()),
+            Response::Unknown {}
+        );
+
+        let mock = WaitMock {
+            gen_out: 9,
+            wait_result: Mutex::new(Ok(ContainerWaitOutcome {
+                exited: false,
+                exit_code: 99,
+                wait_us: 1_234,
+            })),
+        };
+        assert_eq!(
+            handle_container_start_gen(&mock, start_input),
+            Response::ContainerStartedGen {
+                id: "init-job".to_owned(),
+                pid: 321,
+                generation: 9,
+                erofs_mount_us: 10,
+                overlay_mount_us: 20,
+                start_us: 30,
+            }
+        );
+
+        // Input validation rejects generation 0, timeout 0, timeout > 30_000, bad id.
+        assert_eq!(
+            handle_container_wait(&mock, "init-job".to_owned(), 0, 100),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            handle_container_wait(&mock, "init-job".to_owned(), 1, 0),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            handle_container_wait(
+                &mock,
+                "init-job".to_owned(),
+                1,
+                MAX_CONTAINER_WAIT_TIMEOUT_MS + 1
+            ),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            handle_container_wait(&mock, "../bad".to_owned(), 1, 100),
+            Response::Invalid {}
+        );
+
+        // Timeout clamps exit_code to 0 even if backend supplied non-zero.
+        assert_eq!(
+            handle_container_wait(&mock, "init-job".to_owned(), 9, 100),
+            Response::ContainerWaitResult {
+                id: "init-job".to_owned(),
+                generation: 9,
+                exited: false,
+                exit_code: 0,
+                wait_us: 1_234,
+            }
+        );
+
+        // Error mapping: NotFound -> Absent, AlreadyExists/BrokenPipe -> Conflict, OutOfMemory -> Full.
+        for (kind, expected) in [
+            (io::ErrorKind::NotFound, Response::Absent {}),
+            (io::ErrorKind::AlreadyExists, Response::Conflict {}),
+            (io::ErrorKind::BrokenPipe, Response::Conflict {}),
+            (io::ErrorKind::OutOfMemory, Response::Full {}),
+        ] {
+            *mock.wait_result.lock().unwrap() = Err(io::Error::from(kind));
+            assert_eq!(
+                handle_container_wait(&mock, "init-job".to_owned(), 9, 100),
+                expected
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_pipe_gated_exit_child(exit_code: i32) -> (libc::pid_t, std::os::fd::OwnedFd) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let mut pipe_fds = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe {
+                let _ = libc::setpgid(0, 0);
+                // Move our read end to fd 3 and close all other inherited fds >= 4 so parallel
+                // tests' pipes (and earlier test release pipes) are never kept open by this child.
+                let read_fd = if pipe_fds[0] == 3 {
+                    3
+                } else {
+                    if libc::dup2(pipe_fds[0], 3) < 0 {
+                        libc::_exit(127);
+                    }
+                    3
+                };
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    4 as libc::c_uint,
+                    libc::c_uint::MAX,
+                    0 as libc::c_uint,
+                ) != 0
+                {
+                    for fd in 4..1024 {
+                        let _ = libc::close(fd);
+                    }
+                }
+                let mut byte = [0u8; 1];
+                let _ = libc::read(read_fd, byte.as_mut_ptr().cast(), 1);
+                let _ = libc::close(read_fd);
+                libc::_exit(exit_code);
+            }
+        }
+        unsafe {
+            let _ = libc::close(pipe_fds[0]);
+        }
+        let release_w = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+        (pid, release_w)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn insert_wait_test_slot(
+        runtime: &OsContainerRuntime,
+        id: &str,
+        generation: u64,
+        monitor_pid: libc::pid_t,
+        exit_code: Option<i32>,
+    ) {
+        use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+
+        let monitor_pidfd = if exit_code.is_none() && monitor_pid > 0 {
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, monitor_pid, 0 as libc::c_uint) };
+            assert!(fd >= 0, "pidfd_open failed for test child {monitor_pid}");
+            Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+        } else {
+            None
+        };
+        let mut state = runtime.state.lock().unwrap();
+        state.slots.insert(
+            id.to_owned(),
+            linux_runtime::ContainerSlot::Active(
+                linux_runtime::PersistentContainer::new_for_wait_test(
+                    generation,
+                    monitor_pid,
+                    monitor_pidfd,
+                    exit_code,
+                ),
+            ),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_wait_container_completion_before_subscription_and_live_pidfd_multi_waiter_reap() {
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        let runtime = Arc::new(OsContainerRuntime::default());
+
+        // Case 1: Already exited before subscription returns immediately without parking a waiter.
+        insert_wait_test_slot(&runtime, "done-job", 1, 0, Some(42));
+        let done = runtime.wait_container("done-job", 1, 5_000).unwrap();
+        assert!(done.exited);
+        assert_eq!(done.exit_code, 42);
+        assert_eq!(runtime.state.lock().unwrap().active_waiters, 0);
+
+        // Wrong generation or missing container fail closed immediately.
+        assert_eq!(
+            runtime
+                .wait_container("done-job", 2, 100)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            runtime
+                .wait_container("missing", 1, 100)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Case 2: Live child wakes two concurrent waiters via pidfd with a single authoritative reap.
+        let (child_pid, release_w) = spawn_pipe_gated_exit_child(7);
+        insert_wait_test_slot(&runtime, "live-job", 3, child_pid, None);
+
+        let rt1 = Arc::clone(&runtime);
+        let rt2 = Arc::clone(&runtime);
+        let t1 = std::thread::spawn(move || rt1.wait_container("live-job", 3, 5_000));
+        let t2 = std::thread::spawn(move || rt2.wait_container("live-job", 3, 5_000));
+
+        assert!(
+            runtime.wait_until_active_waiters(2, Duration::from_secs(2)),
+            "both waiters must register before releasing child"
+        );
+        let release_time = Instant::now();
+        drop(release_w);
+
+        let r1 = t1.join().unwrap().expect("waiter 1 succeeds");
+        let r2 = t2.join().unwrap().expect("waiter 2 succeeds");
+        let elapsed = release_time.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "pidfd wakeup should be immediate, took {elapsed:?}"
+        );
+        assert!(r1.exited && r2.exited);
+        assert_eq!(r1.exit_code, 7);
+        assert_eq!(r2.exit_code, 7);
+        assert_eq!(runtime.state.lock().unwrap().active_waiters, 0);
+
+        // Child was already reaped once; subsequent waitpid returns ECHILD.
+        let mut st: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(child_pid, &mut st, libc::WNOHANG) };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_wait_container_timeout_generation_conflict_cap_and_shutdown_wakeup() {
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        // Case 1: Timeout without exit returns exited=false and clears waiter slot.
+        let runtime = Arc::new(OsContainerRuntime::default());
+        let (pid_a, release_a) = spawn_pipe_gated_exit_child(0);
+        insert_wait_test_slot(&runtime, "slow-job", 1, pid_a, None);
+        let timed = runtime.wait_container("slow-job", 1, 35).unwrap();
+        assert!(!timed.exited);
+        assert_eq!(timed.exit_code, 0);
+        assert_eq!(runtime.state.lock().unwrap().active_waiters, 0);
+
+        // Case 2: Replacement with generation 2 while waiter is parked on generation 1 must fail
+        // closed with Conflict once old monitor exits (never reporting generation 2's exit).
+        let (pid_b, release_b) = spawn_pipe_gated_exit_child(19);
+        let rt_conflict = Arc::clone(&runtime);
+        let conflict_waiter =
+            std::thread::spawn(move || rt_conflict.wait_container("slow-job", 1, 5_000));
+        assert!(runtime.wait_until_active_waiters(1, Duration::from_secs(2)));
+        insert_wait_test_slot(&runtime, "slow-job", 2, pid_b, None);
+        drop(release_a);
+        let conflict_err = conflict_waiter
+            .join()
+            .unwrap()
+            .expect_err("stale generation waiter must fail closed");
+        assert_eq!(conflict_err.kind(), io::ErrorKind::AlreadyExists);
+        // Reap old child `pid_a` cleanly since its slot was replaced in-test.
+        let mut st_a: libc::c_int = 0;
+        let _ = unsafe { libc::waitpid(pid_a, &mut st_a, 0) };
+
+        // Case 3: MAX_CONCURRENT_CONTAINER_WAITERS cap returns Full without starving `ps`.
+        let mut parked = Vec::with_capacity(MAX_CONCURRENT_CONTAINER_WAITERS);
+        for _ in 0..MAX_CONCURRENT_CONTAINER_WAITERS {
+            let rt_clone = Arc::clone(&runtime);
+            parked.push(std::thread::spawn(move || {
+                rt_clone.wait_container("slow-job", 2, 10_000)
+            }));
+        }
+        assert!(
+            runtime.wait_until_active_waiters(
+                MAX_CONCURRENT_CONTAINER_WAITERS,
+                Duration::from_secs(2)
+            )
+        );
+        assert_eq!(
+            runtime
+                .wait_container("slow-job", 2, 1_000)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        // `ps_containers` remains responsive while all 8 waiter slots are occupied.
+        let ps = runtime.ps_containers().unwrap();
+        assert!(
+            ps.iter()
+                .any(|c| c.id == "slow-job" && c.state == "running")
+        );
+
+        drop(release_b);
+        for handle in parked {
+            let out = handle.join().unwrap().expect("parked waiter unblocks");
+            assert!(out.exited);
+            assert_eq!(out.exit_code, 19);
+        }
+        assert_eq!(runtime.state.lock().unwrap().active_waiters, 0);
+
+        // Case 4: `close_admission()` wakes a long-timeout waiter immediately and `stop_all` settles.
+        let (pid_c, _release_c) = spawn_pipe_gated_exit_child(0);
+        insert_wait_test_slot(&runtime, "long-job", 5, pid_c, None);
+        let rt_shut = Arc::clone(&runtime);
+        let shut_waiter = std::thread::spawn(move || rt_shut.wait_container("long-job", 5, 30_000));
+        assert!(runtime.wait_until_active_waiters(1, Duration::from_secs(2)));
+
+        let shut_start = Instant::now();
+        runtime.close_admission();
+        let shut_err = shut_waiter
+            .join()
+            .unwrap()
+            .expect_err("shutdown must wake blocked waiter immediately");
+        assert_eq!(shut_err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            shut_start.elapsed() < Duration::from_secs(2),
+            "shutdown wake should be immediate, took {:?}",
+            shut_start.elapsed()
+        );
+        assert!(runtime.stop_all_containers());
+        assert_eq!(runtime.state.lock().unwrap().active_waiters, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_wait_container_reports_unknown_when_monitor_reaped_externally_and_handles_concurrent_keep_state_stop()
+     {
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        // Case 1: Monitor child exits non-zero (23) and is reaped externally without a cached
+        // status -> `wait_container` must return Unknown (`ErrorKind::Other`), NEVER `Exited(0)`,
+        // and `stop_container` must clean up without signaling any recycled PID.
+        let runtime = Arc::new(OsContainerRuntime::default());
+        let (reaped_pid, release_reaped) = spawn_pipe_gated_exit_child(23);
+        insert_wait_test_slot(&runtime, "lost-owner", 1, reaped_pid, None);
+        drop(release_reaped);
+        let mut st: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(reaped_pid, &mut st, 0) };
+        assert_eq!(waited, reaped_pid);
+
+        let err = runtime
+            .wait_container("lost-owner", 1, 1_000)
+            .expect_err("externally reaped monitor must not fabricate exit_code 0");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            handle_container_wait(&*runtime, "lost-owner".to_owned(), 1, 1_000),
+            Response::Unknown {}
+        );
+        let stopped = runtime
+            .stop_container("lost-owner", 100)
+            .expect("stop cleans up unknown-exit slot safely");
+        assert_eq!(stopped.exit_code, -1);
+
+        // Case 2: Concurrent `stop_container_keep_state` while a waiter is parked on generation 1
+        // wakes the waiter immediately via pidfd and fails closed with Absent/Conflict rather than
+        // reporting the stopped or replacement generation's status.
+        let (pid1, _release1) = spawn_pipe_gated_exit_child(0);
+        let (pid2, release2) = spawn_pipe_gated_exit_child(0);
+        insert_wait_test_slot(&runtime, "keep-svc", 1, pid1, None);
+
+        let rt_wait = Arc::clone(&runtime);
+        let waiter = std::thread::spawn(move || rt_wait.wait_container("keep-svc", 1, 10_000));
+        assert!(runtime.wait_until_active_waiters(1, Duration::from_secs(2)));
+
+        let stop_start = Instant::now();
+        let stop_res = runtime
+            .stop_container_keep_state("keep-svc", 20)
+            .expect("keep-state stop succeeds on parked slot");
+        assert_eq!(stop_res.exit_code, 137);
+        insert_wait_test_slot(&runtime, "keep-svc", 2, pid2, None);
+
+        let wait_err = waiter
+            .join()
+            .unwrap()
+            .expect_err("waiter on stopped generation must fail closed");
+        assert!(
+            matches!(
+                wait_err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+            ),
+            "expected NotFound or AlreadyExists after keep-state stop + replacement, got {wait_err:?}"
+        );
+        assert!(
+            stop_start.elapsed() < Duration::from_secs(2),
+            "waiter must wake promptly after keep-state stop, took {:?}",
+            stop_start.elapsed()
+        );
+
+        drop(release2);
+        let gen2 = runtime
+            .wait_container("keep-svc", 2, 2_000)
+            .expect("generation 2 waiter succeeds");
+        assert!(gen2.exited && gen2.exit_code == 0);
+        assert!(runtime.stop_all_containers());
+        assert_eq!(runtime.state.lock().unwrap().active_waiters, 0);
     }
 }

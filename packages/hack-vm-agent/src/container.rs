@@ -942,8 +942,306 @@ mod unix_helpers {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod shared_erofs {
+    use super::{Path, io, is_valid_erofs_device};
+    use std::{
+        collections::BTreeMap,
+        path::PathBuf,
+        sync::{Condvar, Mutex},
+    };
+
+    /// Maximum cached read-only EROFS lower mounts retained per VM boot (matches max virtio-blk count).
+    const MAX_CACHED_EROFS_MOUNTS: usize = 32;
+
+    /// Verified kernel block-device identity for an immutable EROFS lower layer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct BlockDeviceIdentity {
+        pub(crate) dev: u64,
+        pub(crate) ino: u64,
+        pub(crate) rdev: u64,
+    }
+
+    /// Verified directory identity for a mounted read-only EROFS lower root.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct MountDirIdentity {
+        pub(crate) dev: u64,
+        pub(crate) ino: u64,
+    }
+
+    /// Operating-system seam for inspecting and mounting boot-scoped immutable EROFS lower layers.
+    pub(crate) trait ErofsMountBackend: Send + Sync {
+        /// Inspect `dev_path` without following symlinks and verify it is a block device.
+        fn inspect_block_device(&self, dev_path: &str) -> io::Result<BlockDeviceIdentity>;
+
+        /// Inspect an already-mounted EROFS lower directory without following symlinks.
+        fn inspect_mount_dir(&self, mount_path: &Path) -> io::Result<MountDirIdentity>;
+
+        /// Prepare a verified, unmounted target directory and execute `mount(2)` read-only
+        /// (`MS_RDONLY | MS_NOSUID | MS_NODEV`) for `dev_path` at `mount_path`.
+        ///
+        /// Once this returns `Ok(())`, rollback ownership belongs to the caller's
+        /// `ErofsMountingGuard` until cache publication succeeds.
+        fn mount_readonly(&self, dev_path: &str, mount_path: &Path) -> io::Result<()>;
+
+        /// Roll back an installed mount whose post-mount verification failed or panicked.
+        /// Returns `Ok(())` only when the rollback unmount succeeded; failure causes the registry
+        /// to quarantine the target for the rest of the boot so retries cannot stack mounts.
+        fn unmount_failed(&self, mount_path: &Path) -> io::Result<()>;
+    }
+
+    #[derive(Debug, Clone)]
+    struct CachedErofsEntry {
+        mount_path: PathBuf,
+        device_id: BlockDeviceIdentity,
+        mount_id: MountDirIdentity,
+    }
+
+    #[derive(Debug)]
+    enum ErofsSlot {
+        Mounting,
+        Mounted(CachedErofsEntry),
+        /// Post-mount verification failed and rollback unmount could not be confirmed;
+        /// refuse further mount attempts at this target for the rest of the boot.
+        Quarantined,
+    }
+
+    struct ErofsMountingGuard<'a, B: ErofsMountBackend> {
+        registry: &'a SharedErofsRegistry<B>,
+        dev_key: String,
+        installed_mount_path: Option<PathBuf>,
+        armed: bool,
+    }
+
+    impl<'a, B: ErofsMountBackend> ErofsMountingGuard<'a, B> {
+        fn new(registry: &'a SharedErofsRegistry<B>, dev_key: String) -> Self {
+            Self {
+                registry,
+                dev_key,
+                installed_mount_path: None,
+                armed: true,
+            }
+        }
+
+        fn mark_mount_installed(&mut self, mount_path: PathBuf) {
+            self.installed_mount_path = Some(mount_path);
+        }
+
+        fn disarm(&mut self) {
+            self.installed_mount_path = None;
+            self.armed = false;
+        }
+    }
+
+    impl<B: ErofsMountBackend> Drop for ErofsMountingGuard<'_, B> {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            // Perform any required rollback unmount BEFORE releasing the `Mounting` slot and
+            // waking blocked waiters so a replacement mounter can never race with rollback cleanup.
+            let quarantine = match self.installed_mount_path.take() {
+                Some(path) => self.registry.backend.unmount_failed(&path).is_err(),
+                None => false,
+            };
+            let mut entries = self
+                .registry
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(entries.get(&self.dev_key), Some(ErofsSlot::Mounting)) {
+                if quarantine {
+                    entries.insert(self.dev_key.clone(), ErofsSlot::Quarantined);
+                } else {
+                    entries.remove(&self.dev_key);
+                }
+            }
+            self.registry.changed.notify_all();
+        }
+    }
+
+    /// Guest-owned, single-flight, boot-scoped registry of immutable read-only EROFS lower mounts.
+    ///
+    /// Keyed by validated canonical device path (`/dev/vd[a-z]`) and verified on every cache hit
+    /// against both the live block device `(st_dev, st_ino, st_rdev)` and the mounted directory
+    /// `(st_dev, st_ino)`. Cached lower mounts live outside per-container cleanup guards so
+    /// container starts and restarts share immutable lower mounts without repeated `mount`/`umount`.
+    #[derive(Debug)]
+    pub(crate) struct SharedErofsRegistry<B: ErofsMountBackend> {
+        root_dir: PathBuf,
+        entries: Mutex<BTreeMap<String, ErofsSlot>>,
+        changed: Condvar,
+        #[cfg(test)]
+        blocked_waiters: std::sync::atomic::AtomicUsize,
+        backend: B,
+    }
+
+    impl<B: ErofsMountBackend> SharedErofsRegistry<B> {
+        pub(crate) fn new(root_dir: PathBuf, backend: B) -> Self {
+            Self {
+                root_dir,
+                entries: Mutex::new(BTreeMap::new()),
+                changed: Condvar::new(),
+                #[cfg(test)]
+                blocked_waiters: std::sync::atomic::AtomicUsize::new(0),
+                backend,
+            }
+        }
+
+        /// Deterministically wait (under `entries` lock) until at least `expected` callers have
+        /// registered as waiters on an in-flight `Mounting` slot.
+        #[cfg(test)]
+        pub(crate) fn wait_until_blocked_waiters(&self, expected: usize) {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while self
+                .blocked_waiters
+                .load(std::sync::atomic::Ordering::SeqCst)
+                < expected
+            {
+                entries = self
+                    .changed
+                    .wait(entries)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+
+        /// Resolve and (if needed) mount each EROFS device once for this boot, preserving exact
+        /// caller-supplied `lowerdir` precedence. Never caches failed mounts and fails closed if
+        /// device or mountpoint identity drifts or a failed mount rollback cannot be confirmed.
+        pub(crate) fn resolve_lower_dirs(
+            &self,
+            erofs_devices: &[String],
+        ) -> io::Result<Vec<PathBuf>> {
+            let mut lowers = Vec::with_capacity(erofs_devices.len());
+            for dev in erofs_devices {
+                lowers.push(self.resolve_one(dev)?);
+            }
+            Ok(lowers)
+        }
+
+        fn resolve_one(&self, dev: &str) -> io::Result<PathBuf> {
+            if !is_valid_erofs_device(dev) {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            let dev_name = dev
+                .strip_prefix("/dev/")
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+
+            let cached_opt = {
+                let mut entries = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    match entries.get(dev) {
+                        Some(ErofsSlot::Mounting) => {
+                            #[cfg(test)]
+                            {
+                                self.blocked_waiters
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                self.changed.notify_all();
+                            }
+                            entries = self
+                                .changed
+                                .wait(entries)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            #[cfg(test)]
+                            {
+                                self.blocked_waiters
+                                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        }
+                        Some(ErofsSlot::Quarantined) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "shared erofs mount target is quarantined after failed rollback",
+                            ));
+                        }
+                        Some(ErofsSlot::Mounted(entry)) => break Some(entry.clone()),
+                        None => {
+                            if entries.len() >= MAX_CACHED_EROFS_MOUNTS {
+                                return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+                            }
+                            entries.insert(dev.to_owned(), ErofsSlot::Mounting);
+                            break None;
+                        }
+                    }
+                }
+            };
+
+            if let Some(entry) = cached_opt {
+                // Capture a fresh live device inspection AFTER waking from any single-flight wait
+                // so a waiter can never accept a device whose identity drifted while it waited.
+                let live_dev_id = self.backend.inspect_block_device(dev)?;
+                if entry.device_id != live_dev_id {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "erofs block device identity drifted from cached mount",
+                    ));
+                }
+                let current_mount_id = self.backend.inspect_mount_dir(&entry.mount_path)?;
+                if current_mount_id != entry.mount_id {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "cached erofs lower mountpoint identity drifted",
+                    ));
+                }
+                return Ok(entry.mount_path);
+            }
+
+            let mut mounting_guard = ErofsMountingGuard::new(self, dev.to_owned());
+            let pre_dev_id = self.backend.inspect_block_device(dev)?;
+            let mount_path = self.root_dir.join(dev_name);
+            self.backend.mount_readonly(dev, &mount_path)?;
+            // Establish rollback ownership immediately once `mount(2)` has succeeded; any error
+            // or panic during inspection, post-mount identity verification, or publication rolls
+            // back the mount (or quarantines the target if rollback cannot be confirmed).
+            mounting_guard.mark_mount_installed(mount_path.clone());
+
+            let mount_id = self.backend.inspect_mount_dir(&mount_path)?;
+
+            // Re-verify the block device identity after mounting so a device swap racing with
+            // `mount(2)` cannot be published into the boot cache.
+            let post_dev_id = self.backend.inspect_block_device(dev)?;
+            if post_dev_id != pre_dev_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "erofs block device identity changed during mount",
+                ));
+            }
+
+            let entry = CachedErofsEntry {
+                mount_path: mount_path.clone(),
+                device_id: pre_dev_id,
+                mount_id,
+            };
+            {
+                let mut entries = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                entries.insert(dev.to_owned(), ErofsSlot::Mounted(entry));
+                mounting_guard.disarm();
+                self.changed.notify_all();
+            }
+            Ok(mount_path)
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+use shared_erofs::{BlockDeviceIdentity, ErofsMountBackend, MountDirIdentity, SharedErofsRegistry};
+
+/// Default root directory for guest-owned boot-scoped immutable EROFS lower mounts.
+#[cfg(target_os = "linux")]
+const SHARED_EROFS_MOUNT_ROOT: &str = "/run/hack-erofs";
+
 /// Production Linux container runtime executing directly on EROFS + OverlayFS + namespaces.
-#[derive(Debug, Default)]
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "linux"), derive(Default))]
 pub struct OsContainerRuntime {
     #[cfg(target_os = "linux")]
     state: std::sync::Mutex<linux_runtime::ContainerRegistryState>,
@@ -951,12 +1249,32 @@ pub struct OsContainerRuntime {
     changed: std::sync::Condvar,
     #[cfg(target_os = "linux")]
     shutdown_flag: std::sync::atomic::AtomicBool,
-    /// Tracks all active container mounts (`/run/hack-containers/...`) and serializes
-    /// mount + `fork()` so newly forked containers always snapshot and detach every
-    /// unrelated sibling container's mounts inside their private mount namespace.
+    /// Boot-scoped immutable EROFS lower mount cache (`/run/hack-erofs/<dev>`).
+    /// Always resolved BEFORE acquiring `ns_mount_lock`; never acquires `state` or `ns_mount_lock`.
+    #[cfg(target_os = "linux")]
+    erofs_mounts: SharedErofsRegistry<linux_runtime::OsErofsMountBackend>,
+    /// Tracks all active per-container mounts (`/run/hack-containers/...`) and serializes
+    /// overlay mount + `fork()` so newly forked containers always snapshot and detach every
+    /// unrelated sibling container's writable mounts inside their private mount namespace.
     /// Never acquired while holding `state` (and vice versa).
     #[cfg(target_os = "linux")]
     ns_mount_lock: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for OsContainerRuntime {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::default(),
+            changed: std::sync::Condvar::new(),
+            shutdown_flag: std::sync::atomic::AtomicBool::new(false),
+            erofs_mounts: SharedErofsRegistry::new(
+                std::path::PathBuf::from(SHARED_EROFS_MOUNT_ROOT),
+                linux_runtime::OsErofsMountBackend,
+            ),
+            ns_mount_lock: std::sync::Mutex::default(),
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1894,44 +2212,240 @@ mod linux_runtime {
         ReuseStandalone(PathBuf),
     }
 
-    /// Mount EROFS lower layers, tmpfs writable layer, and OverlayFS merged rootfs under `base_dir`,
-    /// enforcing `MS_NOSUID | MS_NODEV` on all rootfs mounts and pinning `merged`, `merged/dev`,
-    /// and `merged/proc` without following image-controlled symlinks.
-    fn mount_erofs_and_overlay(
-        base_dir: &Path,
-        erofs_devices: &[String],
-        rw_mode: OverlayRwMode,
-        guard: &mut ContainerCleanupGuard<'_>,
-    ) -> io::Result<(PinnedMergedRoot, u64, u64)> {
-        // 1. Mount each EROFS layer read-only with MS_NOSUID | MS_NODEV.
-        let erofs_start = Instant::now();
-        let mut lower_dirs = Vec::with_capacity(erofs_devices.len());
-        for (idx, dev) in erofs_devices.iter().enumerate() {
-            let layer_dir = base_dir.join(format!("layer-{idx}"));
-            fs::create_dir_all(&layer_dir)?;
-            let dev_cstr = CString::new(dev.as_str())
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let target_cstr = path_to_cstring(&layer_dir)?;
-            // SAFETY: All CString pointers are valid NUL-terminated strings for `mount(2)`.
+    /// Check `/proc/self/mountinfo` raw bytes to detect whether `mount_path` already has an active
+    /// mount attached (including same-device bind mounts) without failing on unrelated non-UTF-8
+    /// mount paths elsewhere in the namespace.
+    pub(super) fn mountinfo_contains_target_bytes(mountinfo: &[u8], mount_path: &Path) -> bool {
+        use std::os::unix::ffi::OsStrExt as _;
+        let target = mount_path.as_os_str().as_bytes();
+        mountinfo.split(|&b| b == b'\n').any(|line| {
+            // mountinfo fields: 0:mount_id 1:parent_id 2:major:minor 3:root 4:mount_point ...
+            line.split(|&b| b == b' ')
+                .nth(4)
+                .is_some_and(|mp| unescape_mountinfo_path_bytes(mp) == target)
+        })
+    }
+
+    fn unescape_mountinfo_path_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'\\'
+                && i + 3 < raw.len()
+                && raw[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
+            {
+                let val =
+                    ((raw[i + 1] - b'0') << 6) | ((raw[i + 2] - b'0') << 3) | (raw[i + 3] - b'0');
+                out.push(val);
+                i += 4;
+            } else {
+                out.push(raw[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Create/open and strictly validate the private shared EROFS cache root and target subdir:
+    /// - `root` must be a non-symlink directory owned by the current effective UID (`0` in PID 1)
+    ///   with exact permissions `0o700`.
+    /// - `child` must be a non-symlink directory under `root_fd` with the same owner, exact
+    ///   permissions `0o700`, the same `st_dev` as `root` (rejecting cross-device pre-mounts),
+    ///   and not already listed as a mountpoint in `mountinfo_path` (fail-closed on read error).
+    pub(super) fn prepare_verified_shared_erofs_target(
+        root: &Path,
+        child_name: &str,
+        mount_path: &Path,
+        mountinfo_path: &Path,
+    ) -> io::Result<OwnedFd> {
+        let child_cstr =
+            CString::new(child_name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let root_cstr = path_to_cstring(root)?;
+        // SAFETY: `root_cstr` is a valid NUL-terminated path; mode 0o700 keeps the shared
+        // lower mount root private to guest root.
+        if unsafe { libc::mkdir(root_cstr.as_ptr(), 0o700) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+        }
+        let root_fd = open_dir_nofollow_cloexec(root)?;
+        let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `root_fd` is a valid open directory fd and `root_st` is writable.
+        if unsafe { libc::fstat(root_fd.as_raw_fd(), &mut root_st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `geteuid(2)` is always safe to call.
+        let expected_uid = unsafe { libc::geteuid() };
+        if (root_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || root_st.st_uid != expected_uid
+            || (root_st.st_mode & 0o7777) != 0o700
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared erofs mount root has unexpected owner or permissions",
+            ));
+        }
+
+        // SAFETY: `root_fd` is open and `child_cstr` is a valid single-component name.
+        if unsafe { libc::mkdirat(root_fd.as_raw_fd(), child_cstr.as_ptr(), 0o700) } != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+        }
+        // SAFETY: `openat` with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` rejects symlinks and files.
+        let raw_child = unsafe {
+            libc::openat(
+                root_fd.as_raw_fd(),
+                child_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_child < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_child` is a newly opened valid file descriptor.
+        let child_fd = unsafe { OwnedFd::from_raw_fd(raw_child) };
+        let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `child_fd` is a live directory descriptor and `child_st` is writable.
+        if unsafe { libc::fstat(child_fd.as_raw_fd(), &mut child_st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (child_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || child_st.st_uid != expected_uid
+            || (child_st.st_mode & 0o7777) != 0o700
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared erofs mount target has unexpected owner or permissions",
+            ));
+        }
+        if child_st.st_dev != root_st.st_dev {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "shared erofs mount target already has a mounted filesystem",
+            ));
+        }
+        // Fail closed if `/proc/self/mountinfo` cannot be read so same-device bind mounts can
+        // never bypass pre-mount detection.
+        let mountinfo = fs::read(mountinfo_path)?;
+        if mountinfo_contains_target_bytes(&mountinfo, mount_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "shared erofs mount target is already listed in mountinfo",
+            ));
+        }
+        Ok(child_fd)
+    }
+
+    /// Linux kernel backend for boot-scoped read-only EROFS lower mounts under `/run/hack-erofs`.
+    #[derive(Debug, Default)]
+    pub(super) struct OsErofsMountBackend;
+
+    impl ErofsMountBackend for OsErofsMountBackend {
+        fn inspect_block_device(&self, dev_path: &str) -> io::Result<BlockDeviceIdentity> {
+            let dev_cstr =
+                CString::new(dev_path).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `dev_cstr` is a valid NUL-terminated path and `st` is writable.
+            // Uses `lstat` so symlinks are rejected fail-closed.
+            if unsafe { libc::lstat(dev_cstr.as_ptr(), &mut st) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFBLK {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "erofs lower path is not a block device",
+                ));
+            }
+            Ok(BlockDeviceIdentity {
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
+                rdev: st.st_rdev as u64,
+            })
+        }
+
+        fn inspect_mount_dir(&self, mount_path: &Path) -> io::Result<MountDirIdentity> {
+            let fd = open_dir_nofollow_cloexec(mount_path)?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `fd` is a live directory descriptor and `st` is writable.
+            if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(MountDirIdentity {
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
+            })
+        }
+
+        fn mount_readonly(&self, dev_path: &str, mount_path: &Path) -> io::Result<()> {
+            let root = mount_path
+                .parent()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let child_name = mount_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+
+            let child_dir_fd = prepare_verified_shared_erofs_target(
+                root,
+                child_name,
+                mount_path,
+                Path::new("/proc/self/mountinfo"),
+            )?;
+
+            let dev_cstr =
+                CString::new(dev_path).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            // Mount via `/proc/self/fd/<child_dir_fd>` so `mount(2)` binds directly to the
+            // verified directory descriptor without re-walking `mount_path`.
+            let proc_target_cstr =
+                CString::new(format!("/proc/self/fd/{}", child_dir_fd.as_raw_fd()))
+                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            // SAFETY: All CString pointers are valid NUL-terminated strings and `child_dir_fd`
+            // remains open for the full duration of `mount(2)`.
             let rc = unsafe {
                 libc::mount(
                     dev_cstr.as_ptr(),
-                    target_cstr.as_ptr(),
+                    proc_target_cstr.as_ptr(),
                     c"erofs".as_ptr(),
                     libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
                     std::ptr::null(),
                 )
             };
+            drop(child_dir_fd);
             if rc != 0 {
                 return Err(io::Error::last_os_error());
             }
-            guard.push_mount(target_cstr);
-            lower_dirs.push(layer_dir.to_string_lossy().into_owned());
+            Ok(())
         }
-        let erofs_mount_us = erofs_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
-        // 2. Prepare in-memory tmpfs writable layer and mount OverlayFS merged rootfs with
-        //    MS_NOSUID | MS_NODEV.
+        fn unmount_failed(&self, mount_path: &Path) -> io::Result<()> {
+            let target_cstr = path_to_cstring(mount_path)?;
+            // SAFETY: `target_cstr` is a valid NUL-terminated mountpoint path.
+            if unsafe { libc::umount2(target_cstr.as_ptr(), libc::MNT_DETACH) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    /// Mount the per-container tmpfs writable layer and OverlayFS merged rootfs under `base_dir`
+    /// over already-verified immutable `lower_dirs`, enforcing `MS_NOSUID | MS_NODEV` on all
+    /// rootfs mounts and pinning `merged`, `merged/dev`, and `merged/proc` without following
+    /// image-controlled symlinks.
+    fn mount_overlay_with_lowers(
+        base_dir: &Path,
+        lower_dirs: &[PathBuf],
+        rw_mode: OverlayRwMode,
+        guard: &mut ContainerCleanupGuard<'_>,
+    ) -> io::Result<(PinnedMergedRoot, u64)> {
+        if lower_dirs.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+
+        // Prepare in-memory tmpfs writable layer and mount OverlayFS merged rootfs with
+        // MS_NOSUID | MS_NODEV.
         let overlay_start = Instant::now();
         let (upper_dir, work_dir) = match rw_mode {
             OverlayRwMode::EphemeralInsideBase => {
@@ -1981,9 +2495,13 @@ mod linux_runtime {
         let merged_dir = base_dir.join("merged");
         fs::create_dir_all(&merged_dir)?;
 
+        let lower_spec: Vec<String> = lower_dirs
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         let overlay_opts = format!(
             "lowerdir={},upperdir={},workdir={}",
-            lower_dirs.join(":"),
+            lower_spec.join(":"),
             upper_dir.display(),
             work_dir.display()
         );
@@ -2030,7 +2548,6 @@ mod linux_runtime {
                 _dev_fd: dev_fd,
                 _proc_fd: proc_fd,
             },
-            erofs_mount_us,
             overlay_mount_us,
         ))
     }
@@ -2961,13 +3478,17 @@ mod linux_runtime {
             let (stderr_r, stderr_w) = create_cloexec_pipe()?;
             let (err_r, err_w) = create_cloexec_pipe()?;
 
+            let erofs_start = Instant::now();
+            let lower_dirs = self.erofs_mounts.resolve_lower_dirs(&input.erofs_devices)?;
+            let erofs_mount_us = erofs_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+
             let mut live_mounts = self
                 .ns_mount_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (pinned_root, erofs_mount_us, overlay_mount_us) = match mount_erofs_and_overlay(
+            let (pinned_root, overlay_mount_us) = match mount_overlay_with_lowers(
                 &base_dir,
-                &input.erofs_devices,
+                &lower_dirs,
                 OverlayRwMode::EphemeralInsideBase,
                 &mut guard,
             ) {
@@ -3271,13 +3792,16 @@ mod linux_runtime {
                 }
             };
 
+            let erofs_start = Instant::now();
+            let lower_dirs = self.erofs_mounts.resolve_lower_dirs(&input.erofs_devices)?;
+            let erofs_mount_us = erofs_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+
             let mut live_mounts = self
                 .ns_mount_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (pinned_root, erofs_mount_us, overlay_mount_us) =
-                match mount_erofs_and_overlay(&base_dir, &input.erofs_devices, rw_mode, &mut guard)
-                {
+            let (pinned_root, overlay_mount_us) =
+                match mount_overlay_with_lowers(&base_dir, &lower_dirs, rw_mode, &mut guard) {
                     Ok(mounted) => mounted,
                     Err(err) => {
                         guard.cleanup_with_locked_mounts(&mut live_mounts);
@@ -5345,6 +5869,508 @@ mod tests {
         drop(parent_pidfd);
     }
 
+    #[test]
+    fn shared_erofs_registry_mounts_once_single_flights_recovers_and_rejects_drift() {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        use std::sync::{
+            Arc, Barrier, Condvar, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct FakeErofsBackend {
+            devices: Mutex<BTreeMap<String, BlockDeviceIdentity>>,
+            mounts: Mutex<BTreeMap<PathBuf, MountDirIdentity>>,
+            events: Mutex<Vec<String>>,
+            mount_calls: AtomicUsize,
+            unmount_calls: AtomicUsize,
+            fail_next_mount: AtomicBool,
+            fail_next_inspect_mount: AtomicBool,
+            panic_next_inspect_mount: AtomicBool,
+            fail_next_unmount: AtomicBool,
+            swap_device_during_mount: AtomicBool,
+            mount_delay_ms: AtomicUsize,
+            // Deterministic gate: `(gated, entered)` under a single mutex for `mount_cond`.
+            mount_gate: Mutex<(bool, bool)>,
+            mount_cond: Condvar,
+        }
+
+        impl FakeErofsBackend {
+            fn set_device(&self, dev: &str, id: BlockDeviceIdentity) {
+                self.devices.lock().unwrap().insert(dev.to_owned(), id);
+            }
+
+            fn arm_mount_gate(&self) {
+                *self.mount_gate.lock().unwrap() = (true, false);
+            }
+
+            fn wait_until_mount_entered(&self) {
+                let mut state = self.mount_gate.lock().unwrap();
+                while !state.1 {
+                    state = self.mount_cond.wait(state).unwrap();
+                }
+            }
+
+            fn release_mount_gate(&self) {
+                let mut state = self.mount_gate.lock().unwrap();
+                state.0 = false;
+                self.mount_cond.notify_all();
+            }
+        }
+
+        impl ErofsMountBackend for FakeErofsBackend {
+            fn inspect_block_device(&self, dev_path: &str) -> io::Result<BlockDeviceIdentity> {
+                self.devices
+                    .lock()
+                    .unwrap()
+                    .get(dev_path)
+                    .copied()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            }
+
+            fn inspect_mount_dir(&self, mount_path: &Path) -> io::Result<MountDirIdentity> {
+                if self.panic_next_inspect_mount.swap(false, Ordering::SeqCst) {
+                    panic!("injected panic after mount before publication");
+                }
+                if self.fail_next_inspect_mount.swap(false, Ordering::SeqCst) {
+                    return Err(io::Error::other("injected inspect_mount_dir failure"));
+                }
+                self.mounts
+                    .lock()
+                    .unwrap()
+                    .get(mount_path)
+                    .copied()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            }
+
+            fn mount_readonly(&self, dev_path: &str, mount_path: &Path) -> io::Result<()> {
+                let n = self.mount_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("mount_start:{n}:{dev_path}"));
+                {
+                    let mut state = self.mount_gate.lock().unwrap();
+                    state.1 = true;
+                    self.mount_cond.notify_all();
+                    while state.0 {
+                        state = self.mount_cond.wait(state).unwrap();
+                    }
+                }
+                let delay = self.mount_delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay as u64));
+                }
+                if self.fail_next_mount.swap(false, Ordering::SeqCst) {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected"));
+                }
+                // Detect any stacked mount onto an already-mounted target.
+                let mut mounts = self.mounts.lock().unwrap();
+                assert!(
+                    !mounts.contains_key(mount_path),
+                    "must never stack a duplicate mount at {}",
+                    mount_path.display()
+                );
+                let id = MountDirIdentity {
+                    dev: 100 + n as u64,
+                    ino: 2,
+                };
+                mounts.insert(mount_path.to_path_buf(), id);
+                drop(mounts);
+                if self.swap_device_during_mount.swap(false, Ordering::SeqCst) {
+                    self.devices.lock().unwrap().insert(
+                        dev_path.to_owned(),
+                        BlockDeviceIdentity {
+                            dev: 99,
+                            ino: 999,
+                            rdev: 9999,
+                        },
+                    );
+                }
+                Ok(())
+            }
+
+            fn unmount_failed(&self, mount_path: &Path) -> io::Result<()> {
+                let n = self.unmount_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.fail_next_unmount.swap(false, Ordering::SeqCst) {
+                    return Err(io::Error::other("injected EBUSY"));
+                }
+                self.mounts.lock().unwrap().remove(mount_path);
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("unmount_done:{n}:{}", mount_path.display()));
+                Ok(())
+            }
+        }
+
+        struct SharedBackend(Arc<FakeErofsBackend>);
+        impl ErofsMountBackend for SharedBackend {
+            fn inspect_block_device(&self, dev_path: &str) -> io::Result<BlockDeviceIdentity> {
+                self.0.inspect_block_device(dev_path)
+            }
+            fn inspect_mount_dir(&self, mount_path: &Path) -> io::Result<MountDirIdentity> {
+                self.0.inspect_mount_dir(mount_path)
+            }
+            fn mount_readonly(&self, dev_path: &str, mount_path: &Path) -> io::Result<()> {
+                self.0.mount_readonly(dev_path, mount_path)
+            }
+            fn unmount_failed(&self, mount_path: &Path) -> io::Result<()> {
+                self.0.unmount_failed(mount_path)
+            }
+        }
+
+        // 1. Reuse & layer order preservation across repeated resolutions.
+        let backend = Arc::new(FakeErofsBackend::default());
+        backend.set_device(
+            "/dev/vdb",
+            BlockDeviceIdentity {
+                dev: 5,
+                ino: 10,
+                rdev: 0xFE10,
+            },
+        );
+        backend.set_device(
+            "/dev/vdc",
+            BlockDeviceIdentity {
+                dev: 5,
+                ino: 11,
+                rdev: 0xFE20,
+            },
+        );
+
+        let reg = Arc::new(SharedErofsRegistry::new(
+            PathBuf::from("/run/hack-erofs"),
+            SharedBackend(Arc::clone(&backend)),
+        ));
+
+        // Failed mount_readonly must not cache failure, wedge the slot, or invoke unmount_failed.
+        backend.fail_next_mount.store(true, Ordering::SeqCst);
+        let err = reg
+            .resolve_lower_dirs(&["/dev/vdb".to_owned()])
+            .expect_err("injected failure must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(backend.mount_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.unmount_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Single-flight: 4 concurrent callers racing on `/dev/vdb` mount exactly once.
+        backend.mount_delay_ms.store(15, Ordering::SeqCst);
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let r = Arc::clone(&reg);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                r.resolve_lower_dirs(&["/dev/vdb".to_owned()])
+            }));
+        }
+        for h in handles {
+            let paths = h.join().unwrap().unwrap();
+            assert_eq!(paths, vec![PathBuf::from("/run/hack-erofs/vdb")]);
+        }
+        assert_eq!(
+            backend.mount_calls.load(Ordering::SeqCst),
+            2,
+            "4 concurrent callers must share 1 mount call (plus 1 earlier injected failure)"
+        );
+        backend.mount_delay_ms.store(0, Ordering::SeqCst);
+
+        // 3. Multi-layer order `[vdc, vdb]` mounts only `vdc` and preserves exact order.
+        let ordered = reg
+            .resolve_lower_dirs(&["/dev/vdc".to_owned(), "/dev/vdb".to_owned()])
+            .unwrap();
+        assert_eq!(
+            ordered,
+            vec![
+                PathBuf::from("/run/hack-erofs/vdc"),
+                PathBuf::from("/run/hack-erofs/vdb"),
+            ]
+        );
+        assert_eq!(backend.mount_calls.load(Ordering::SeqCst), 3);
+
+        // 4. Rejects invalid device paths fail-closed.
+        let invalid = reg
+            .resolve_lower_dirs(&["/dev/../etc/passwd".to_owned()])
+            .expect_err("invalid device path must fail");
+        assert_eq!(invalid.kind(), io::ErrorKind::InvalidInput);
+
+        // 5. P1-1: Successful mount followed by failed inspect_mount_dir rolls back kernel mount
+        //    so a retry succeeds cleanly without stacking duplicate mounts.
+        backend.set_device(
+            "/dev/vdd",
+            BlockDeviceIdentity {
+                dev: 5,
+                ino: 12,
+                rdev: 0xFE30,
+            },
+        );
+        backend
+            .fail_next_inspect_mount
+            .store(true, Ordering::SeqCst);
+        let insp_err = reg
+            .resolve_lower_dirs(&["/dev/vdd".to_owned()])
+            .expect_err("failed inspect_mount_dir must fail resolution");
+        assert_eq!(insp_err.kind(), io::ErrorKind::Other);
+        assert_eq!(backend.unmount_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !backend
+                .mounts
+                .lock()
+                .unwrap()
+                .contains_key(&PathBuf::from("/run/hack-erofs/vdd")),
+            "failed post-mount inspection must roll back installed mount"
+        );
+        let retry_ok = reg.resolve_lower_dirs(&["/dev/vdd".to_owned()]).unwrap();
+        assert_eq!(retry_ok, vec![PathBuf::from("/run/hack-erofs/vdd")]);
+
+        // 6. P1-1: Failed post-mount validation with unsuccessful rollback quarantines target so
+        //    retries fail closed without stacking duplicate mounts.
+        backend.set_device(
+            "/dev/vde",
+            BlockDeviceIdentity {
+                dev: 5,
+                ino: 13,
+                rdev: 0xFE40,
+            },
+        );
+        backend
+            .swap_device_during_mount
+            .store(true, Ordering::SeqCst);
+        backend.fail_next_unmount.store(true, Ordering::SeqCst);
+        let mount_calls_before = backend.mount_calls.load(Ordering::SeqCst);
+        let swap_err = reg
+            .resolve_lower_dirs(&["/dev/vde".to_owned()])
+            .expect_err("mid-mount device swap must refuse");
+        assert_eq!(swap_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            backend.mount_calls.load(Ordering::SeqCst),
+            mount_calls_before + 1
+        );
+        let quarantined_err = reg
+            .resolve_lower_dirs(&["/dev/vde".to_owned()])
+            .expect_err("failed rollback must quarantine target against retries");
+        assert_eq!(quarantined_err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            backend.mount_calls.load(Ordering::SeqCst),
+            mount_calls_before + 1,
+            "quarantined target must never invoke mount_readonly again"
+        );
+
+        // 7. Post-mount block-device drift fails closed on cache hit.
+        backend.set_device(
+            "/dev/vdb",
+            BlockDeviceIdentity {
+                dev: 5,
+                ino: 999,
+                rdev: 0xFE10,
+            },
+        );
+        let drift_err = reg
+            .resolve_lower_dirs(&["/dev/vdb".to_owned()])
+            .expect_err("device drift must refuse cache hit");
+        assert_eq!(drift_err.kind(), io::ErrorKind::InvalidData);
+
+        // 8. Mountpoint identity drift fails closed on cache hit.
+        backend.mounts.lock().unwrap().insert(
+            PathBuf::from("/run/hack-erofs/vdc"),
+            MountDirIdentity { dev: 777, ino: 777 },
+        );
+        let mnt_drift_err = reg
+            .resolve_lower_dirs(&["/dev/vdc".to_owned()])
+            .expect_err("mountpoint drift must refuse cache hit");
+        assert_eq!(mnt_drift_err.kind(), io::ErrorKind::InvalidData);
+
+        // 9. P2-3: Deterministic concurrent failure wakeup + cleanup-before-replacement ordering.
+        backend.events.lock().unwrap().clear();
+        backend.set_device(
+            "/dev/vdf",
+            BlockDeviceIdentity {
+                dev: 5,
+                ino: 14,
+                rdev: 0xFE50,
+            },
+        );
+        backend.arm_mount_gate();
+        backend
+            .fail_next_inspect_mount
+            .store(true, Ordering::SeqCst);
+        let r_owner = Arc::clone(&reg);
+        let owner_handle =
+            std::thread::spawn(move || r_owner.resolve_lower_dirs(&["/dev/vdf".to_owned()]));
+        backend.wait_until_mount_entered();
+
+        let mut waiter_handles = Vec::new();
+        for _ in 0..3 {
+            let r_w = Arc::clone(&reg);
+            waiter_handles.push(std::thread::spawn(move || {
+                r_w.resolve_lower_dirs(&["/dev/vdf".to_owned()])
+            }));
+        }
+        // Deterministically wait until all 3 waiters are blocked in `Condvar::wait`.
+        reg.wait_until_blocked_waiters(3);
+        let mounts_before_vdf = backend.mount_calls.load(Ordering::SeqCst);
+        backend.release_mount_gate();
+
+        let owner_res = owner_handle.join().unwrap();
+        assert!(owner_res.is_err(), "failing initial owner must return Err");
+        for wh in waiter_handles {
+            assert_eq!(
+                wh.join().unwrap().unwrap(),
+                vec![PathBuf::from("/run/hack-erofs/vdf")]
+            );
+        }
+        assert_eq!(
+            backend.mount_calls.load(Ordering::SeqCst),
+            mounts_before_vdf + 1,
+            "exactly one replacement owner must mount after initial owner rollback"
+        );
+        let evs = backend.events.lock().unwrap().clone();
+        let unmount_idx = evs
+            .iter()
+            .position(|e| e.contains("unmount_done:") && e.contains("/run/hack-erofs/vdf"))
+            .expect("rollback unmount_done event recorded");
+        let second_mount_idx = evs
+            .iter()
+            .rposition(|e| e.starts_with("mount_start:") && e.ends_with(":/dev/vdf"))
+            .expect("replacement mount event recorded");
+        assert!(
+            unmount_idx < second_mount_idx,
+            "rollback unmount completion must precede replacement mounting: {evs:?}"
+        );
+
+        // 10. P1-1 & P2-3: Panic after mount acquisition rolls back mount and wakes waiter.
+        backend.set_device(
+            "/dev/vdg",
+            BlockDeviceIdentity {
+                dev: 5,
+                ino: 15,
+                rdev: 0xFE60,
+            },
+        );
+        backend.arm_mount_gate();
+        backend
+            .panic_next_inspect_mount
+            .store(true, Ordering::SeqCst);
+        let r_panic = Arc::clone(&reg);
+        let panic_handle = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                r_panic.resolve_lower_dirs(&["/dev/vdg".to_owned()])
+            }))
+        });
+        backend.wait_until_mount_entered();
+        let r_wait_panic = Arc::clone(&reg);
+        let waiter_after_panic =
+            std::thread::spawn(move || r_wait_panic.resolve_lower_dirs(&["/dev/vdg".to_owned()]));
+        reg.wait_until_blocked_waiters(1);
+        backend.release_mount_gate();
+
+        assert!(
+            panic_handle.join().unwrap().is_err(),
+            "owner thread must panic as injected"
+        );
+        assert_eq!(
+            waiter_after_panic.join().unwrap().unwrap(),
+            vec![PathBuf::from("/run/hack-erofs/vdg")],
+            "waiter must wake after owner panic rollback and mount cleanly"
+        );
+
+        // 11. P2-1: Deterministic stale-waiter test — waiter must not capture pre-wait device
+        //     identity and must fail closed when live device identity drifts before wakeup.
+        struct DriftOnThirdInspect {
+            calls: AtomicUsize,
+            mount_gate: Mutex<(bool, bool)>,
+            cond: Condvar,
+        }
+        impl ErofsMountBackend for DriftOnThirdInspect {
+            fn inspect_block_device(&self, _dev_path: &str) -> io::Result<BlockDeviceIdentity> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 2 {
+                    Ok(BlockDeviceIdentity {
+                        dev: 7,
+                        ino: 70,
+                        rdev: 0xFE80,
+                    })
+                } else {
+                    Ok(BlockDeviceIdentity {
+                        dev: 7,
+                        ino: 999,
+                        rdev: 0xFE80,
+                    })
+                }
+            }
+            fn inspect_mount_dir(&self, _mount_path: &Path) -> io::Result<MountDirIdentity> {
+                Ok(MountDirIdentity { dev: 200, ino: 2 })
+            }
+            fn mount_readonly(&self, _dev_path: &str, _mount_path: &Path) -> io::Result<()> {
+                let mut state = self.mount_gate.lock().unwrap();
+                state.1 = true;
+                self.cond.notify_all();
+                while state.0 {
+                    state = self.cond.wait(state).unwrap();
+                }
+                Ok(())
+            }
+            fn unmount_failed(&self, _mount_path: &Path) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let drift_backend = Arc::new(DriftOnThirdInspect {
+            calls: AtomicUsize::new(0),
+            mount_gate: Mutex::new((true, false)),
+            cond: Condvar::new(),
+        });
+        struct SharedDrift(Arc<DriftOnThirdInspect>);
+        impl ErofsMountBackend for SharedDrift {
+            fn inspect_block_device(&self, d: &str) -> io::Result<BlockDeviceIdentity> {
+                self.0.inspect_block_device(d)
+            }
+            fn inspect_mount_dir(&self, p: &Path) -> io::Result<MountDirIdentity> {
+                self.0.inspect_mount_dir(p)
+            }
+            fn mount_readonly(&self, d: &str, p: &Path) -> io::Result<()> {
+                self.0.mount_readonly(d, p)
+            }
+            fn unmount_failed(&self, p: &Path) -> io::Result<()> {
+                self.0.unmount_failed(p)
+            }
+        }
+        let drift_reg = Arc::new(SharedErofsRegistry::new(
+            PathBuf::from("/run/hack-erofs"),
+            SharedDrift(Arc::clone(&drift_backend)),
+        ));
+        let r_a = Arc::clone(&drift_reg);
+        let a_handle = std::thread::spawn(move || r_a.resolve_lower_dirs(&["/dev/vdi".to_owned()]));
+        {
+            let mut state = drift_backend.mount_gate.lock().unwrap();
+            while !state.1 {
+                state = drift_backend.cond.wait(state).unwrap();
+            }
+        }
+        // Caller B enters while slot is `Mounting`; wait deterministically until B is blocked.
+        let r_b = Arc::clone(&drift_reg);
+        let b_handle = std::thread::spawn(move || r_b.resolve_lower_dirs(&["/dev/vdi".to_owned()]));
+        drift_reg.wait_until_blocked_waiters(1);
+        assert_eq!(
+            drift_backend.calls.load(Ordering::SeqCst),
+            1,
+            "waiter must not capture stale pre-wait device identity before waking"
+        );
+        drift_backend.mount_gate.lock().unwrap().0 = false;
+        drift_backend.cond.notify_all();
+        assert_eq!(
+            a_handle.join().unwrap().unwrap(),
+            vec![PathBuf::from("/run/hack-erofs/vdi")]
+        );
+        let b_err = b_handle
+            .join()
+            .unwrap()
+            .expect_err("waiter must fail closed when device identity drifts before wakeup");
+        assert_eq!(b_err.kind(), io::ErrorKind::InvalidData);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn terminate_persistent_container_reaps_via_monitor_pidfd_and_escalates_after_grace() {
@@ -5615,5 +6641,109 @@ mod tests {
             io::Error::last_os_error().raw_os_error(),
             Some(libc::ECHILD)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_erofs_backend_rejects_regular_files_symlinks_permissive_roots_and_premounted_targets() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = std::env::temp_dir().join(format!("hack-erofs-blk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let regular = base.join("vdb");
+        fs::write(&regular, b"not a block device").unwrap();
+        let link = base.join("vdc");
+        symlink(&regular, &link).unwrap();
+
+        let empty_mountinfo = base.join("mountinfo.empty");
+        fs::write(&empty_mountinfo, b"").unwrap();
+
+        let backend = linux_runtime::OsErofsMountBackend;
+        let reg_err = backend
+            .inspect_block_device(regular.to_str().unwrap())
+            .expect_err("regular file must be rejected");
+        assert_eq!(reg_err.kind(), io::ErrorKind::InvalidInput);
+
+        let sym_err = backend
+            .inspect_block_device(link.to_str().unwrap())
+            .expect_err("symlink must be rejected");
+        assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+
+        // P2-2: Reject existing permissive cache root (0o755 instead of 0o700).
+        let perm_root = base.join("permissive-root");
+        fs::create_dir_all(&perm_root).unwrap();
+        fs::set_permissions(&perm_root, fs::Permissions::from_mode(0o755)).unwrap();
+        let perm_err = linux_runtime::prepare_verified_shared_erofs_target(
+            &perm_root,
+            "vdb",
+            &perm_root.join("vdb"),
+            &empty_mountinfo,
+        )
+        .expect_err("permissive 0755 root must be rejected");
+        assert_eq!(perm_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // P2-2: Reject symlink-substituted target directory under a valid 0o700 root.
+        let good_root = base.join("private-root");
+        fs::create_dir_all(&good_root).unwrap();
+        fs::set_permissions(&good_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let decoy = base.join("decoy");
+        fs::create_dir_all(&decoy).unwrap();
+        symlink(&decoy, good_root.join("vdc")).unwrap();
+        let sub_err = linux_runtime::prepare_verified_shared_erofs_target(
+            &good_root,
+            "vdc",
+            &good_root.join("vdc"),
+            &empty_mountinfo,
+        )
+        .expect_err("symlink-substituted target must be rejected");
+        assert!(
+            matches!(sub_err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+            "expected ELOOP or ENOTDIR for symlink target, got {sub_err:?}"
+        );
+
+        // P2-1/P2-2: Reject pre-mounted target listed in mountinfo (even alongside non-UTF-8 lines).
+        let target_vdd = good_root.join("vdd");
+        let premount_info = base.join("mountinfo.premounted");
+        let mut mi_bytes = b"10 1 0:50 / /mnt/nonutf8-\xff-path ro - tmpfs tmpfs ro\n".to_vec();
+        mi_bytes.extend_from_slice(
+            format!(
+                "42 1 0:99 / {} ro,nosuid,nodev - erofs /dev/vdd ro\n",
+                target_vdd.display()
+            )
+            .as_bytes(),
+        );
+        fs::write(&premount_info, &mi_bytes).unwrap();
+        let premount_err = linux_runtime::prepare_verified_shared_erofs_target(
+            &good_root,
+            "vdd",
+            &target_vdd,
+            &premount_info,
+        )
+        .expect_err("pre-mounted target in mountinfo must be rejected");
+        assert_eq!(premount_err.kind(), io::ErrorKind::AlreadyExists);
+
+        // P2-1: Missing/unreadable mountinfo must fail closed (never silently skip pre-mount check).
+        let missing_mountinfo = base.join("mountinfo.missing");
+        let mi_err = linux_runtime::prepare_verified_shared_erofs_target(
+            &good_root,
+            "vdf",
+            &good_root.join("vdf"),
+            &missing_mountinfo,
+        )
+        .expect_err("unreadable mountinfo must fail closed");
+        assert_eq!(mi_err.kind(), io::ErrorKind::NotFound);
+
+        // Clean 0o700 root + fresh target + readable mountinfo succeeds.
+        let ok_target = good_root.join("vde");
+        let _fd = linux_runtime::prepare_verified_shared_erofs_target(
+            &good_root,
+            "vde",
+            &ok_target,
+            &empty_mountinfo,
+        )
+        .expect("private 0700 root with clean target must succeed");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

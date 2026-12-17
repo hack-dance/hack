@@ -154,6 +154,8 @@ test("native update --check --tag also refuses with a human diagnostic", async (
 test.each([
   ["hack-next", "compose"],
   ["hack-v5", "compose"],
+  ["hack-next", "native"],
+  ["hack-v5", "native"],
   ["hack-next", undefined],
 ])("candidate launcher %s on backend %p refuses before lookup or fetch", async (entrypoint, backend) => {
   // An explicit Compose selection through a candidate launcher drops the native

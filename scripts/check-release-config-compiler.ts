@@ -6,6 +6,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  rename,
   rm,
   symlink,
 } from "node:fs/promises";
@@ -266,6 +267,50 @@ async function checkInstallation(opts: {
   });
   require(reported.stdout ===
     `hack v${opts.version}\n`, `installed hack --version reports the archive version ${opts.version}, got ${JSON.stringify(reported.stdout.slice(0, 80))}`);
+  // A Homebrew location produces a deterministic refusal before any release
+  // request. Move a copy of the executable there and leave the original hack
+  // on PATH. Both installation layouts must inspect their own file.
+  const cellar = join(fixture, "opt/homebrew/Cellar/hack", opts.version, "bin");
+  await mkdir(cellar, { recursive: true });
+  const managed = join(cellar, executable);
+  await copyFile(join(bin, executable), managed);
+  for (const backend of ["compose", "native"]) {
+    const update = await run({
+      command: [managed, "update", "--check", "--json"],
+      cwd: project,
+      env: {
+        ...env,
+        PATH: `${bin}:${env.PATH}`,
+        HACK_RUNTIME_BACKEND: backend,
+      },
+      offline: true,
+      expectedExit: 1,
+    });
+    const refusal = record(update.stdout);
+    require(refusal.ok === false &&
+      typeof refusal.error === "string" &&
+      refusal.error.includes("installed via Homebrew") &&
+      refusal.error.includes(
+        managed
+      ), `${opts.kind} updater must inspect its own binary on ${backend}`);
+  }
+  // A direct invocation of the bundle executable can lack the launcher's
+  // marker. It must still refuse before inspecting either installation.
+  const bundle = join(cellar, "hack-cli");
+  await rename(managed, bundle);
+  const direct = await run({
+    command: [bundle, "update", "--check", "--json"],
+    cwd: project,
+    env: { ...env, PATH: `${bin}:${env.PATH}` },
+    offline: true,
+    expectedExit: 1,
+  });
+  const candidate = record(direct.stdout);
+  require(candidate.ok === false &&
+    typeof candidate.error === "string" &&
+    candidate.error.includes(
+      "Refusing to self-update the opt-in native candidate"
+    ), "direct candidate update refusal");
   for (const [from, to] of [
     [join(bin, executable), join(relocated, "hack")],
     [

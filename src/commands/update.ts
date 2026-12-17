@@ -133,6 +133,26 @@ export function candidateUpdateRefusal(launcher: CandidateLauncher): string {
   return "Refusing to self-update the opt-in native candidate. Install a separately reviewed candidate bundle to update it.";
 }
 
+/** Only an installed release can distinguish a runtime override from a
+ * legacy native candidate without looking for a different hack on PATH. */
+function updateInvocation(
+  version: string
+): "candidate" | "installed" | "source" {
+  if (process.env.HACK_CANDIDATE_ENTRYPOINT) {
+    return "candidate";
+  }
+  if (Bun.main.startsWith("/$bunfs/")) {
+    const name = basename(process.execPath);
+    if (name === "hack-cli" || version.includes("-next.")) {
+      return "candidate";
+    }
+    if (name === "hack" || name === "hack-real") {
+      return "installed";
+    }
+  }
+  return process.env.HACK_RUNTIME_BACKEND === "native" ? "candidate" : "source";
+}
+
 const handleUpdate: CommandHandlerFor<Spec> = async ({
   ctx,
   args,
@@ -140,13 +160,8 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
   if (args.options.observe === true) {
     return await handleObserve({ ctx, args });
   }
-  // Candidate launchers run hack-cli; PATH fallback can select the stable install.
-  // `hack-next` and `hack-v5` mark their children on both backends, because an
-  // explicit Compose selection no longer carries the native backend marker.
-  if (
-    process.env.HACK_RUNTIME_BACKEND === "native" ||
-    (process.env.HACK_CANDIDATE_ENTRYPOINT ?? "") !== ""
-  ) {
+  const invocation = updateInvocation(ctx.cli.version);
+  if (invocation === "candidate") {
     return writeResult({
       json: args.options.json === true,
       result: {
@@ -168,7 +183,10 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
   }
 
   const repair = args.options.repair === true;
-  const bin = await resolveSelfUpdateBinaryPath({ repair });
+  const bin = await resolveSelfUpdateBinaryPath({
+    repair,
+    executable: invocation === "installed" ? process.execPath : undefined,
+  });
   if (!bin.ok) {
     return writeResult({
       json: args.options.json === true,
@@ -550,11 +568,14 @@ async function ensureMutagenAfterUpdate(): Promise<MutagenProvisionResult> {
 
 async function resolveSelfUpdateBinaryPath(opts: {
   readonly repair: boolean;
+  readonly executable: string | undefined;
 }): Promise<
   | { readonly ok: true; readonly path: string }
   | { readonly ok: false; readonly error: string }
 > {
-  const candidate = resolveHackBinaryCandidate();
+  // The slim launcher is a shell script. Replace its running hack-real and
+  // adjacent helpers without looking up a different hack or replacing the shim.
+  const candidate = opts.executable ?? resolveHackBinaryCandidate();
   if (!candidate) {
     return { ok: false, error: "Unable to resolve current hack binary path." };
   }

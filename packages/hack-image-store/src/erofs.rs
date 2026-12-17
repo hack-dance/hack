@@ -33,7 +33,7 @@
 use crate::error::StoreError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -196,6 +196,14 @@ pub fn format_erofs_uuid(uuid: &[u8; 16]) -> String {
 }
 
 const EROFS_INODE_LAYOUT_COMPACT: u16 = 0;
+
+/// Maximum total buffered inline-tail bytes retained in memory during a single
+/// [`ErofsStreamWriter`] build before gracefully falling back to `FLAT_PLAIN` blocks.
+const MAX_INLINE_TAIL_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Reserve room in a metadata block for up to a 64-byte extended inode plus 32 bytes
+/// of inline xattrs so any inline tail is guaranteed to fit inside one metadata block.
+const INLINE_TAIL_HEADER_RESERVE: usize = 96;
 const EROFS_INODE_LAYOUT_EXTENDED: u16 = 1;
 const EROFS_INODE_FLAT_PLAIN: u16 = 0;
 const EROFS_INODE_FLAT_INLINE: u16 = 2;
@@ -604,14 +612,17 @@ enum NodeKind {
         opaque: bool,
         raw_blkaddr: u32,
         size: u64,
+        inline_dir: bool,
     },
     RegFile {
         raw_blkaddr: u32,
         size: u64,
+        inline_tail: Option<Box<[u8]>>,
     },
     Symlink {
         raw_blkaddr: u32,
         size: u64,
+        inline_tail: Option<Box<[u8]>>,
     },
     Device {
         rdev: u32,
@@ -632,6 +643,7 @@ impl Node {
                 opaque: false,
                 raw_blkaddr: 0,
                 size: 0,
+                inline_dir: false,
             },
         }
     }
@@ -674,18 +686,43 @@ impl Node {
             || self.mtime != 0
     }
 
+    fn inline_payload_len(&self) -> usize {
+        match &self.kind {
+            NodeKind::RegFile { inline_tail, .. } | NodeKind::Symlink { inline_tail, .. } => {
+                inline_tail.as_deref().map_or(0, <[u8]>::len)
+            }
+            NodeKind::Dir {
+                inline_dir: true,
+                size,
+                ..
+            } => *size as usize,
+            _ => 0,
+        }
+    }
+
+    fn is_flat_inline(&self) -> bool {
+        match &self.kind {
+            NodeKind::RegFile { inline_tail, .. } | NodeKind::Symlink { inline_tail, .. } => {
+                inline_tail.is_some()
+            }
+            NodeKind::Dir { inline_dir, .. } => *inline_dir,
+            _ => false,
+        }
+    }
+
     fn metadata_slots(&self, nlink: u32) -> u64 {
-        let base_slots = if self.needs_extended_inode(nlink) {
-            2u64
+        let base_bytes = if self.needs_extended_inode(nlink) {
+            64usize
         } else {
-            1u64
+            32usize
         };
-        let xattr_slots = if self.has_opaque_xattr() {
-            (OPAQUE_XATTR_BYTES / EROFS_ISLOT_SIZE) as u64
+        let xattr_bytes = if self.has_opaque_xattr() {
+            OPAQUE_XATTR_BYTES
         } else {
-            0u64
+            0usize
         };
-        base_slots + xattr_slots
+        let tail_bytes = self.inline_payload_len();
+        (base_bytes + xattr_bytes + tail_bytes).div_ceil(EROFS_ISLOT_SIZE) as u64
     }
 }
 
@@ -842,7 +879,17 @@ pub struct ErofsStreamWriter {
     entries_seen: u64,
     unpacked_bytes: u64,
     copy_buf: Vec<u8>,
+    compact_on_finish: bool,
+    inline_tail_bytes_used: usize,
+    inline_tail_budget_bytes: usize,
+    dedup_full_blocks: HashMap<(u32, [u8; 32]), u32>,
 }
+
+/// Returned by payload writers: `(raw_blkaddr, exact_size, optional_flat_inline_tail)`.
+type WrittenPayload = (u32, u64, Option<Box<[u8]>>);
+
+// Parent inode, leaf name and parent edges borrowed from the validated tar path.
+type TrackedParent<'a> = (usize, &'a str, Vec<(usize, &'a str)>);
 
 impl ErofsStreamWriter {
     /// Initialize a new streaming writer backed by `file`.
@@ -875,6 +922,10 @@ impl ErofsStreamWriter {
             entries_seen: 0,
             unpacked_bytes: 0,
             copy_buf: vec![0u8; STREAM_COPY_BUF_SIZE],
+            compact_on_finish: false,
+            inline_tail_bytes_used: 0,
+            inline_tail_budget_bytes: MAX_INLINE_TAIL_BUDGET_BYTES,
+            dedup_full_blocks: HashMap::new(),
         })
     }
 
@@ -885,6 +936,44 @@ impl ErofsStreamWriter {
     /// so PAX/GNU extensions are validated against [`ErofsBuildLimits::max_extension_bytes`]
     /// before any extension buffer allocation occurs.
     pub fn ingest_tar_archive<R: Read>(&mut self, reader: R) -> Result<(), StoreError> {
+        self.ingest_tar_archive_inner(reader, false)
+    }
+
+    /// Stream one OCI tar layer in base-to-top order into a squashed single-disk EROFS tree.
+    /// The output file must be open for reading and writing so finish can move live blocks.
+    ///
+    /// Applies exact OCI OverlayFS layer semantics against all previously ingested layers:
+    /// - `.wh..wh..opq` removes all prior-layer children of the directory while preserving
+    ///   entries introduced by the current layer (regardless of tar entry order).
+    /// - `.wh.<name>` removes `<name>` from the parent directory unless replaced by the
+    ///   current layer; if `<name>` is replaced with a directory in the current layer,
+    ///   prior-layer children under `<name>` are pruned.
+    /// - No whiteout char devices or opaque xattrs are emitted into the final flattened image,
+    ///   and [`Self::finish`] compacts any shadowed/deleted payload blocks in-place.
+    pub fn ingest_oci_layer_squashed<R: Read>(&mut self, reader: R) -> Result<(), StoreError> {
+        if self.options.whiteout_mode != WhiteoutMode::OverlayFs {
+            return Err(StoreError::invalid_manifest(
+                None,
+                "squashed EROFS ingestion requires WhiteoutMode::OverlayFs",
+            ));
+        }
+        self.compact_on_finish = true;
+        self.ingest_tar_archive_inner(reader, true)
+    }
+
+    fn ingest_tar_archive_inner<R: Read>(
+        &mut self,
+        reader: R,
+        squashed_layer: bool,
+    ) -> Result<(), StoreError> {
+        let layer_start_node_id = self.nodes.len();
+        let mut layer_written: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        let mut layer_whiteouts: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        let mut layer_opaque_dirs: BTreeSet<usize> = BTreeSet::new();
+        let mut explicit_dirs = BTreeSet::new();
+        let mut last_entry_seq: BTreeMap<(usize, String), u64> = BTreeMap::new();
+        let mut pending_squashed_hardlinks: Vec<(usize, String, String, String, u64)> = Vec::new();
+
         let max_decoded_tar = self.options.limits.effective_decoded_tar_bytes();
         let (bounded_reader, limit_breached) = BoundedStreamReader::new(reader, max_decoded_tar);
         let mut archive = tar::Archive::new(bounded_reader);
@@ -1042,7 +1131,7 @@ impl ErofsStreamWriter {
                 }
             })?;
 
-            let (parent_id, name, is_root) = {
+            let (parent_id, name, is_root, parent_chain) = {
                 let components = sanitize_tar_path_slices(&raw_path_owned, &self.options.limits)?;
 
                 self.entries_seen = self.entries_seen.saturating_add(1);
@@ -1055,10 +1144,13 @@ impl ErofsStreamWriter {
                 }
 
                 if components.is_empty() {
-                    (0usize, String::new(), true)
+                    (0usize, String::new(), true, Vec::new())
+                } else if squashed_layer {
+                    let (pid, leaf, chain) = self.ensure_parent_dirs_slices_tracked(&components)?;
+                    (pid, leaf.to_owned(), false, chain)
                 } else {
                     let (pid, leaf) = self.ensure_parent_dirs_slices(&components)?;
-                    (pid, leaf.to_owned(), false)
+                    (pid, leaf.to_owned(), false, Vec::new())
                 }
             };
 
@@ -1075,7 +1167,16 @@ impl ErofsStreamWriter {
 
             if self.options.whiteout_mode == WhiteoutMode::OverlayFs {
                 if name == ".wh..wh..opq" {
-                    if let NodeKind::Dir { opaque, .. } = &mut self.nodes[parent_id].kind {
+                    if squashed_layer {
+                        layer_opaque_dirs.insert(parent_id);
+                        self.prune_prior_layer_entries(
+                            parent_id,
+                            layer_start_node_id,
+                            &layer_written,
+                            &explicit_dirs,
+                            false,
+                        );
+                    } else if let NodeKind::Dir { opaque, .. } = &mut self.nodes[parent_id].kind {
                         *opaque = true;
                     }
                     continue;
@@ -1085,11 +1186,18 @@ impl ErofsStreamWriter {
                     && target_name != "."
                     && target_name != ".."
                 {
-                    // Record OCI whiteout markers separately and resolve them against the
-                    // complete same-layer tree in `finish()`, so a `.wh.<name>` appearing
-                    // after a same-layer replacement never erases the same-layer entry.
-                    if let NodeKind::Dir { whiteouts, .. } = &mut self.nodes[parent_id].kind {
-                        whiteouts.insert(target_name.to_owned());
+                    if squashed_layer {
+                        layer_whiteouts
+                            .entry(parent_id)
+                            .or_default()
+                            .insert(target_name.to_owned());
+                    } else {
+                        // Record OCI whiteout markers separately and resolve them against the
+                        // complete same-layer tree in `finish()`, so a `.wh.<name>` appearing
+                        // after a same-layer replacement never erases the same-layer entry.
+                        if let NodeKind::Dir { whiteouts, .. } = &mut self.nodes[parent_id].kind {
+                            whiteouts.insert(target_name.to_owned());
+                        }
                     }
                     continue;
                 }
@@ -1107,12 +1215,29 @@ impl ErofsStreamWriter {
                 }
             };
 
+            if squashed_layer {
+                for (p_dir, seg) in parent_chain {
+                    let names = layer_written.entry(p_dir).or_default();
+                    if !names.contains(seg) {
+                        names.insert(seg.to_owned());
+                    }
+                }
+                layer_written
+                    .entry(parent_id)
+                    .or_default()
+                    .insert(name.clone());
+                last_entry_seq.insert((parent_id, name.clone()), raw_headers_seen);
+            }
+
             match entry_type {
                 tar::EntryType::Directory => {
                     let existing = self.lookup_child(parent_id, &name);
                     if let Some(existing_id) = existing
                         && self.nodes[existing_id].is_dir()
                     {
+                        if squashed_layer && existing_id < layer_start_node_id {
+                            explicit_dirs.insert(existing_id);
+                        }
                         self.nodes[existing_id].mode = S_IFDIR | mode_perm;
                         self.nodes[existing_id].uid = uid;
                         self.nodes[existing_id].gid = gid;
@@ -1148,7 +1273,7 @@ impl ErofsStreamWriter {
                             actual: declared_size,
                         });
                     }
-                    let (raw_blkaddr, actual_size) =
+                    let (raw_blkaddr, actual_size, inline_tail) =
                         match self.stream_payload_blocks(&mut entry, declared_size) {
                             Ok(res) => res,
                             Err(err) => {
@@ -1164,6 +1289,7 @@ impl ErofsStreamWriter {
                         kind: NodeKind::RegFile {
                             raw_blkaddr,
                             size: actual_size,
+                            inline_tail,
                         },
                     })?;
                     self.insert_child(parent_id, name, node_id)?;
@@ -1187,13 +1313,18 @@ impl ErofsStreamWriter {
                             reason: "symlink target contains NUL byte".to_owned(),
                         });
                     }
-                    let (raw_blkaddr, size) = self.write_slice_blocks(&target_bytes)?;
+                    let (raw_blkaddr, size, inline_tail) =
+                        self.write_slice_blocks(&target_bytes)?;
                     let node_id = self.push_node(Node {
                         mode: S_IFLNK | 0o777,
                         uid,
                         gid,
                         mtime: 0,
-                        kind: NodeKind::Symlink { raw_blkaddr, size },
+                        kind: NodeKind::Symlink {
+                            raw_blkaddr,
+                            size,
+                            inline_tail,
+                        },
                     })?;
                     self.insert_child(parent_id, name, node_id)?;
                 }
@@ -1210,21 +1341,34 @@ impl ErofsStreamWriter {
                         })?;
                     let target_components =
                         sanitize_tar_path_slices(&link_str, &self.options.limits)?;
-                    let target_id =
-                        self.resolve_path_slices(&target_components)
-                            .ok_or_else(|| StoreError::UnsafeTarPath {
+                    if squashed_layer {
+                        // Defer squashed hardlink resolution until after all opaque-dir and
+                        // `.wh.<name>` deletions for this layer have been applied so hardlinks
+                        // can never resurrect whited-out lower-layer payloads regardless of tar order.
+                        pending_squashed_hardlinks.push((
+                            parent_id,
+                            name,
+                            raw_path_owned,
+                            link_str,
+                            raw_headers_seen,
+                        ));
+                    } else {
+                        let target_id =
+                            self.resolve_path_slices(&target_components)
+                                .ok_or_else(|| StoreError::UnsafeTarPath {
+                                    raw_path: raw_path_owned.clone(),
+                                    reason: format!(
+                                        "hardlink target '{link_str}' does not exist in layer"
+                                    ),
+                                })?;
+                        if self.nodes[target_id].is_dir() {
+                            return Err(StoreError::UnsafeTarPath {
                                 raw_path: raw_path_owned.clone(),
-                                reason: format!(
-                                    "hardlink target '{link_str}' does not exist in layer"
-                                ),
-                            })?;
-                    if self.nodes[target_id].is_dir() {
-                        return Err(StoreError::UnsafeTarPath {
-                            raw_path: raw_path_owned.clone(),
-                            reason: "hardlinks to directories are forbidden".to_owned(),
-                        });
+                                reason: "hardlinks to directories are forbidden".to_owned(),
+                            });
+                        }
+                        self.insert_child(parent_id, name, target_id)?;
                     }
-                    self.insert_child(parent_id, name, target_id)?;
                 }
                 tar::EntryType::Char | tar::EntryType::Block => {
                     let major = entry.header().device_major().ok().flatten().unwrap_or(0);
@@ -1261,6 +1405,256 @@ impl ErofsStreamWriter {
         }
 
         check_stream_limit(&limit_breached)?;
+        if squashed_layer {
+            for dir_id in layer_opaque_dirs {
+                self.prune_prior_layer_entries(
+                    dir_id,
+                    layer_start_node_id,
+                    &layer_written,
+                    &explicit_dirs,
+                    false,
+                );
+            }
+            for (dir_id, targets) in layer_whiteouts {
+                for target_name in targets {
+                    let replaced_in_layer = layer_written
+                        .get(&dir_id)
+                        .is_some_and(|written| written.contains(&target_name));
+                    if replaced_in_layer {
+                        // If a directory from a lower layer was both whited-out and recreated in
+                        // this layer, discard all prior-layer descendants while keeping this layer's.
+                        if let Some(existing_id) = self.lookup_child(dir_id, &target_name)
+                            && existing_id < layer_start_node_id
+                            && self.nodes[existing_id].is_dir()
+                        {
+                            self.prune_prior_layer_entries(
+                                existing_id,
+                                layer_start_node_id,
+                                &layer_written,
+                                &explicit_dirs,
+                                true,
+                            );
+                        }
+                    } else if let NodeKind::Dir { children, .. } = &mut self.nodes[dir_id].kind {
+                        children.remove(&target_name);
+                    }
+                }
+            }
+            // Filter to active (non-superseded) squashed hardlinks, unlink any shadowed lower
+            // destinations they replace, and resolve chains transitively against the effective
+            // post-whiteout namespace (rejecting missing targets, cycles, and directory links).
+            let mut unresolved: Vec<(usize, String, String, String)> = pending_squashed_hardlinks
+                .into_iter()
+                .filter(|(parent_id, name, _, _, link_seq)| {
+                    last_entry_seq.get(&(*parent_id, name.clone())) == Some(link_seq)
+                })
+                .map(|(parent_id, name, raw_path_owned, link_str, _)| {
+                    (parent_id, name, raw_path_owned, link_str)
+                })
+                .collect();
+            for (parent_id, name, _, _) in &unresolved {
+                if let NodeKind::Dir { children, .. } = &mut self.nodes[*parent_id].kind {
+                    children.remove(name);
+                }
+            }
+            while !unresolved.is_empty() {
+                let mut next_unresolved = Vec::new();
+                let mut progressed = false;
+                for (parent_id, name, raw_path_owned, link_str) in unresolved {
+                    let target_components =
+                        sanitize_tar_path_slices(&link_str, &self.options.limits)?;
+                    if let Some(target_id) = self.resolve_path_slices(&target_components) {
+                        if self.nodes[target_id].is_dir() {
+                            return Err(StoreError::UnsafeTarPath {
+                                raw_path: raw_path_owned,
+                                reason: "hardlinks to directories are forbidden".to_owned(),
+                            });
+                        }
+                        self.insert_child(parent_id, name, target_id)?;
+                        progressed = true;
+                    } else {
+                        next_unresolved.push((parent_id, name, raw_path_owned, link_str));
+                    }
+                }
+                if !progressed {
+                    let (_, _, raw_path_owned, link_str) = next_unresolved.remove(0);
+                    return Err(StoreError::UnsafeTarPath {
+                        raw_path: raw_path_owned,
+                        reason: format!(
+                            "hardlink target '{link_str}' does not exist in layer or forms a cycle"
+                        ),
+                    });
+                }
+                unresolved = next_unresolved;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove all prior-layer descendants under `dir_id` while preserving entries introduced
+    /// or updated in the current layer (`node_id >= layer_start_node_id` or recorded in
+    /// `layer_written`).
+    fn prune_prior_layer_entries(
+        &mut self,
+        dir_id: usize,
+        layer_start_node_id: usize,
+        layer_written: &BTreeMap<usize, BTreeSet<String>>,
+        explicit_dirs: &BTreeSet<usize>,
+        hide_directory: bool,
+    ) {
+        // An opaque marker hides descendants, but keeps the containing directory.
+        // When an upper entry implicitly recreates a hidden parent, give it the
+        // same defaults as a new parent, independent of the marker position.
+        if hide_directory && !explicit_dirs.contains(&dir_id) {
+            let dir = &mut self.nodes[dir_id];
+            dir.mode = S_IFDIR | 0o755;
+            dir.uid = 0;
+            dir.gid = 0;
+        }
+        let child_entries: Vec<(String, usize)> = match &self.nodes[dir_id].kind {
+            NodeKind::Dir { children, .. } => {
+                children.iter().map(|(k, &v)| (k.clone(), v)).collect()
+            }
+            _ => return,
+        };
+        let written_here = layer_written.get(&dir_id);
+        let mut to_remove = Vec::new();
+        let mut dirs_to_prune = Vec::new();
+        for (name, child_id) in child_entries {
+            if child_id >= layer_start_node_id {
+                continue;
+            }
+            let written_in_layer = written_here.is_some_and(|set| set.contains(&name));
+            if self.nodes[child_id].is_dir() {
+                if written_in_layer || layer_written.contains_key(&child_id) {
+                    dirs_to_prune.push(child_id);
+                } else {
+                    to_remove.push(name);
+                }
+            } else if !written_in_layer {
+                to_remove.push(name);
+            }
+        }
+        if let NodeKind::Dir { children, .. } = &mut self.nodes[dir_id].kind {
+            for name in to_remove {
+                children.remove(&name);
+            }
+        }
+        for sub_dir in dirs_to_prune {
+            self.prune_prior_layer_entries(
+                sub_dir,
+                layer_start_node_id,
+                layer_written,
+                explicit_dirs,
+                true,
+            );
+        }
+    }
+
+    /// Compact unreachable/shadowed data blocks in-place so overwritten or whited-out files
+    /// from earlier squashed layers occupy zero blocks in the finalized EROFS image.
+    ///
+    /// Deduplicated block ranges shared by multiple reachable inodes are moved once and
+    /// all referencing inodes are updated together to point at the compacted `new_blk`.
+    fn compact_dead_payload_blocks(&mut self, order: &[usize]) -> Result<(), StoreError> {
+        let block_size = self.options.block_size.bytes();
+        let block_size_u64 = self.options.block_size.bytes_u64();
+
+        // Group reachable external data block ranges by unique `raw_blkaddr` so deduplicated
+        // files share one compacted copy and inline-only files (`blocks == 0`) take 0 blocks.
+        let mut live_by_blk: BTreeMap<u32, (u32, Vec<usize>)> = BTreeMap::new();
+        for &node_id in order {
+            let (raw_blkaddr, size, has_inline_tail) = match &self.nodes[node_id].kind {
+                NodeKind::RegFile {
+                    raw_blkaddr,
+                    size,
+                    inline_tail,
+                }
+                | NodeKind::Symlink {
+                    raw_blkaddr,
+                    size,
+                    inline_tail,
+                } => (*raw_blkaddr, *size, inline_tail.is_some()),
+                _ => continue,
+            };
+            let blocks_u64 = if has_inline_tail {
+                size / block_size_u64
+            } else {
+                size.div_ceil(block_size_u64)
+            };
+            if blocks_u64 == 0 || raw_blkaddr == 0 {
+                continue;
+            }
+            let blocks = u32::try_from(blocks_u64).map_err(|_| {
+                StoreError::invalid_erofs(None, "payload block count overflowed u32")
+            })?;
+            let entry = live_by_blk
+                .entry(raw_blkaddr)
+                .or_insert_with(|| (blocks, Vec::new()));
+            entry.0 = entry.0.max(blocks);
+            entry.1.push(node_id);
+        }
+
+        let live_blocks: u64 = live_by_blk
+            .values()
+            .map(|(blocks, _)| u64::from(*blocks))
+            .fold(0u64, u64::saturating_add);
+        let current_data_blocks = u64::from(self.next_blk.saturating_sub(1));
+        if live_blocks >= current_data_blocks {
+            return Ok(());
+        }
+
+        self.writer.flush().map_err(|e| {
+            StoreError::io("failed to flush EROFS blocks before compaction", None, e)
+        })?;
+
+        let file = self.writer.get_mut();
+        let mut write_blk: u32 = 1;
+        let mut buf = vec![0u8; EROFS_WRITE_BUF_SIZE];
+        for (old_blk, (blocks, node_ids)) in live_by_blk {
+            let new_blk = write_blk;
+            if new_blk != old_blk {
+                let mut remaining_bytes = u64::from(blocks) * block_size_u64;
+                let mut src_off = u64::from(old_blk) * block_size_u64;
+                let mut dst_off = u64::from(new_blk) * block_size_u64;
+                while remaining_bytes > 0 {
+                    let chunk = (remaining_bytes as usize).min(buf.len());
+                    file.seek(SeekFrom::Start(src_off)).map_err(|e| {
+                        StoreError::io("failed seeking EROFS source block", None, e)
+                    })?;
+                    file.read_exact(&mut buf[..chunk]).map_err(|e| {
+                        StoreError::io("failed reading EROFS block for compaction", None, e)
+                    })?;
+                    file.seek(SeekFrom::Start(dst_off))
+                        .map_err(|e| StoreError::io("failed seeking EROFS dest block", None, e))?;
+                    file.write_all(&buf[..chunk]).map_err(|e| {
+                        StoreError::io("failed writing compacted EROFS block", None, e)
+                    })?;
+                    src_off += chunk as u64;
+                    dst_off += chunk as u64;
+                    remaining_bytes -= chunk as u64;
+                }
+                for node_id in node_ids {
+                    match &mut self.nodes[node_id].kind {
+                        NodeKind::RegFile { raw_blkaddr, .. }
+                        | NodeKind::Symlink { raw_blkaddr, .. } => {
+                            *raw_blkaddr = new_blk;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            write_blk = write_blk.saturating_add(blocks);
+        }
+
+        let new_end_bytes = u64::from(write_blk) * (block_size as u64);
+        file.set_len(new_end_bytes)
+            .map_err(|e| StoreError::io("failed truncating compacted EROFS file", None, e))?;
+        file.seek(SeekFrom::Start(new_end_bytes))
+            .map_err(|e| StoreError::io("failed seeking to compacted EROFS end", None, e))?;
+        self.next_blk = write_blk;
+        // Preserve `self.unpacked_bytes` as cumulative streamed tar payload bytes (matching
+        // `LayerRecord::unpacked_bytes`) regardless of whether dead blocks were compacted.
         Ok(())
     }
 
@@ -1328,12 +1722,47 @@ impl ErofsStreamWriter {
         let mut parents: Vec<usize> = vec![0; node_count];
         self.collect_reachable(0, &mut order, &mut visited, &mut nlinks, &mut parents);
 
+        // Ordinary tar callers can supply a write-only file. Only the squash path
+        // requires read access to move live payloads over shadowed blocks.
+        if self.compact_on_finish {
+            self.compact_dead_payload_blocks(&order)?;
+        }
+
         let block_size = self.options.block_size.bytes();
         let blkszbits = self.options.block_size.blkszbits();
+        let max_inline_dir_bytes = self.max_inline_tail_len();
+
+        // 1.5 Mark directories whose entire sorted dirent table fits inside one metadata
+        //     block alongside their inode + inline xattr as `EROFS_INODE_FLAT_INLINE`.
+        //     Exact serialized byte length depends only on entry names (not final `nid`s).
+        for &node_id in &order {
+            if let NodeKind::Dir {
+                children,
+                raw_blkaddr,
+                size,
+                inline_dir,
+                ..
+            } = &mut self.nodes[node_id].kind
+            {
+                let entry_count = children.len().saturating_add(2);
+                let name_bytes = children
+                    .keys()
+                    .map(String::len)
+                    .fold(3usize, usize::saturating_add); // "." (1) + ".." (2)
+                let dir_bytes = entry_count
+                    .saturating_mul(EROFS_DIRENT_SIZE)
+                    .saturating_add(name_bytes);
+                if dir_bytes > 0 && dir_bytes <= max_inline_dir_bytes {
+                    *inline_dir = true;
+                    *raw_blkaddr = 0;
+                    *size = dir_bytes as u64;
+                }
+            }
+        }
 
         // 2. Assign deterministic EROFS inode slot numbers (`nid >= 1`, starting at slot 1
         //    so slot 0 is reserved zero padding and no inode ever has `nid == 0`).
-        //    Also ensure no inode + inline xattr straddles a block boundary.
+        //    Also ensure no inode + inline xattr + inline tail straddles a block boundary.
         let slots_per_block = (block_size / EROFS_ISLOT_SIZE) as u64;
         let mut nids: Vec<u64> = vec![0; node_count];
         let mut next_slot: u64 = 1;
@@ -1351,8 +1780,8 @@ impl ErofsStreamWriter {
         let root_nid = u16::try_from(nids[0])
             .map_err(|_| StoreError::invalid_erofs(None, "root_nid exceeded u16 range"))?;
 
-        // 3. Write all directory blocks starting at `self.next_blk` without cloning
-        //    child BTreeMaps or re-sorting already byte-sorted entries.
+        // 3. Write external directory blocks for large directories (`inline_dir == false`)
+        //    starting at `self.next_blk` without cloning child BTreeMaps.
         let mut dir_updates: Vec<(usize, u32, u64)> = Vec::new();
         let mut dir_block_buf = [0u8; EROFS_BLOCK_SIZE_16K];
         let max_output_bytes = self.options.limits.max_output_bytes;
@@ -1360,34 +1789,26 @@ impl ErofsStreamWriter {
             let nodes = &self.nodes;
             let mut entries: Vec<(&str, u64, u8)> = Vec::new();
             for &node_id in &order {
-                let NodeKind::Dir { children, .. } = &nodes[node_id].kind else {
+                let NodeKind::Dir {
+                    children,
+                    inline_dir,
+                    ..
+                } = &nodes[node_id].kind
+                else {
                     continue;
                 };
+                if *inline_dir {
+                    continue;
+                }
 
-                let self_nid = nids[node_id];
-                let parent_nid = nids[parents[node_id]];
-
-                entries.clear();
-                entries.reserve(children.len() + 2);
-                let mut emitted_dot = false;
-                let mut emitted_dotdot = false;
-                for (name, &child_id) in children {
-                    if !emitted_dot && name.as_bytes() > b"." {
-                        entries.push((".", self_nid, EROFS_FT_DIR));
-                        emitted_dot = true;
-                    }
-                    if !emitted_dotdot && name.as_bytes() > b".." {
-                        entries.push(("..", parent_nid, EROFS_FT_DIR));
-                        emitted_dotdot = true;
-                    }
-                    entries.push((name.as_str(), nids[child_id], nodes[child_id].file_type()));
-                }
-                if !emitted_dot {
-                    entries.push((".", self_nid, EROFS_FT_DIR));
-                }
-                if !emitted_dotdot {
-                    entries.push(("..", parent_nid, EROFS_FT_DIR));
-                }
+                collect_sorted_dir_entries(
+                    children,
+                    nodes,
+                    &nids,
+                    nids[node_id],
+                    nids[parents[node_id]],
+                    &mut entries,
+                );
 
                 let dir_start_blk = self.next_blk;
                 let dir_size = write_directory_blocks_buffered(
@@ -1421,6 +1842,7 @@ impl ErofsStreamWriter {
         self.check_additional_blocks(meta_blocks_u32)?;
         let mut meta_block_buf = [0u8; EROFS_BLOCK_SIZE_16K];
         let mut current_meta_block = 0usize;
+        let mut inline_dir_entries: Vec<(&str, u64, u8)> = Vec::new();
 
         for &node_id in &order {
             let nid = nids[node_id];
@@ -1436,12 +1858,38 @@ impl ErofsStreamWriter {
                 current_meta_block += 1;
             }
             let off_in_block = byte_off % block_size;
-            encode_inode(
+            let data_offset = encode_inode(
                 &self.nodes[node_id],
                 nid,
                 nlinks[node_id],
                 &mut meta_block_buf[off_in_block..block_size],
             )?;
+            if let NodeKind::Dir {
+                children,
+                inline_dir: true,
+                size,
+                ..
+            } = &self.nodes[node_id].kind
+            {
+                collect_sorted_dir_entries(
+                    children,
+                    &self.nodes,
+                    &nids,
+                    nid,
+                    nids[parents[node_id]],
+                    &mut inline_dir_entries,
+                );
+                let dir_len = *size as usize;
+                let dst = &mut meta_block_buf[off_in_block + data_offset..block_size];
+                if dst.len() < dir_len {
+                    return Err(StoreError::invalid_erofs(
+                        None,
+                        "metadata block buffer too small for FLAT_INLINE directory",
+                    ));
+                }
+                let written = encode_dir_block_slice(&inline_dir_entries, dst);
+                debug_assert_eq!(written, dir_len);
+            }
         }
         while current_meta_block < meta_blocks {
             self.writer
@@ -1484,6 +1932,10 @@ impl ErofsStreamWriter {
         let mut file = self.writer.into_inner().map_err(|e| {
             StoreError::io("failed to flush EROFS image buffer", None, e.into_error())
         })?;
+        // Trim any trailing space left behind by content-block deduplication rewinds.
+        let exact_image_bytes = u64::from(total_blocks) * (block_size as u64);
+        file.set_len(exact_image_bytes)
+            .map_err(|e| StoreError::io("failed to set final EROFS image length", None, e))?;
         file.seek(SeekFrom::Start(0))
             .map_err(|e| StoreError::io("failed to seek to EROFS block 0", None, e))?;
         file.write_all(block0)
@@ -1575,6 +2027,37 @@ impl ErofsStreamWriter {
         Ok((current, last))
     }
 
+    fn ensure_parent_dirs_slices_tracked<'a>(
+        &mut self,
+        components: &[&'a str],
+    ) -> Result<TrackedParent<'a>, StoreError> {
+        let mut current = 0usize;
+        let (&last, parents) = components
+            .split_last()
+            .ok_or_else(|| StoreError::invalid_erofs(None, "empty path components"))?;
+        let mut chain = Vec::with_capacity(parents.len());
+
+        for &segment in parents {
+            let next_id = if let Some(existing) = self.lookup_child(current, segment) {
+                if self.nodes[existing].is_dir() {
+                    existing
+                } else {
+                    let dir_id = self.push_node(Node::new_dir(0o755, 0, 0))?;
+                    self.insert_child(current, segment.to_owned(), dir_id)?;
+                    dir_id
+                }
+            } else {
+                let dir_id = self.push_node(Node::new_dir(0o755, 0, 0))?;
+                self.insert_child(current, segment.to_owned(), dir_id)?;
+                dir_id
+            };
+            chain.push((current, segment));
+            current = next_id;
+        }
+
+        Ok((current, last, chain))
+    }
+
     fn resolve_path_slices(&self, components: &[&str]) -> Option<usize> {
         let mut current = 0usize;
         for &segment in components {
@@ -1583,23 +2066,60 @@ impl ErofsStreamWriter {
         Some(current)
     }
 
+    fn max_inline_tail_len(&self) -> usize {
+        self.options
+            .block_size
+            .bytes()
+            .saturating_sub(INLINE_TAIL_HEADER_RESERVE)
+    }
+
+    fn can_inline_tail(&self, tail_len: usize) -> bool {
+        tail_len > 0
+            && tail_len <= self.max_inline_tail_len()
+            && self.inline_tail_bytes_used.saturating_add(tail_len) <= self.inline_tail_budget_bytes
+    }
+
+    fn commit_or_dedup_written_blocks(
+        &mut self,
+        start_blk: u32,
+        blocks: u32,
+        digest: [u8; 32],
+    ) -> Result<u32, StoreError> {
+        if blocks == 0 {
+            return Ok(0);
+        }
+        if let Some(&existing_blk) = self.dedup_full_blocks.get(&(blocks, digest)) {
+            let rewind_off = u64::from(start_blk) * self.options.block_size.bytes_u64();
+            self.writer.seek(SeekFrom::Start(rewind_off)).map_err(|e| {
+                StoreError::io("failed rewinding deduplicated EROFS blocks", None, e)
+            })?;
+            return Ok(existing_blk);
+        }
+        self.advance_blocks(blocks)?;
+        self.dedup_full_blocks.insert((blocks, digest), start_blk);
+        Ok(start_blk)
+    }
+
     fn stream_payload_blocks<R: Read>(
         &mut self,
         reader: &mut R,
         declared_size: u64,
-    ) -> Result<(u32, u64), StoreError> {
+    ) -> Result<WrittenPayload, StoreError> {
         if declared_size == 0 {
-            return Ok((0, 0));
+            return Ok((0, 0, None));
         }
 
         let block_size = self.options.block_size.bytes();
         let block_size_u64 = self.options.block_size.bytes_u64();
-        let declared_blocks = u32::try_from(declared_size.div_ceil(block_size_u64))
+        let declared_full_blocks = u32::try_from(declared_size / block_size_u64)
             .map_err(|_| StoreError::invalid_erofs(None, "file block count overflowed u32"))?;
-        self.check_additional_blocks(declared_blocks)?;
+        self.check_additional_blocks(declared_full_blocks)?;
 
         let start_blk = self.next_blk;
         let mut written: u64 = 0;
+        let mut full_blocks_written: u32 = 0;
+        let mut hasher = Sha256::new();
+        let mut pending = Vec::with_capacity(block_size);
 
         loop {
             let n = reader
@@ -1624,39 +2144,91 @@ impl ErofsStreamWriter {
                     actual: self.unpacked_bytes,
                 });
             }
-            let running_blocks = u32::try_from(written.div_ceil(block_size_u64))
-                .map_err(|_| StoreError::invalid_erofs(None, "file block count overflowed u32"))?;
-            self.check_additional_blocks(running_blocks)?;
-            self.writer
-                .write_all(&self.copy_buf[..n])
-                .map_err(|e| StoreError::io("failed writing EROFS file data block", None, e))?;
+
+            let mut slice = &self.copy_buf[..n];
+            if !pending.is_empty() {
+                let need = block_size - pending.len();
+                if slice.len() < need {
+                    pending.extend_from_slice(slice);
+                    continue;
+                }
+                pending.extend_from_slice(&slice[..need]);
+                slice = &slice[need..];
+                full_blocks_written = full_blocks_written.checked_add(1).ok_or_else(|| {
+                    StoreError::invalid_erofs(None, "file block count overflowed u32")
+                })?;
+                self.check_additional_blocks(full_blocks_written)?;
+                hasher.update(&pending);
+                self.writer
+                    .write_all(&pending)
+                    .map_err(|e| StoreError::io("failed writing EROFS file data block", None, e))?;
+                pending.clear();
+            }
+
+            let whole_bytes = (slice.len() / block_size) * block_size;
+            if whole_bytes > 0 {
+                let whole_blocks = u32::try_from(whole_bytes / block_size).map_err(|_| {
+                    StoreError::invalid_erofs(None, "file block count overflowed u32")
+                })?;
+                full_blocks_written =
+                    full_blocks_written
+                        .checked_add(whole_blocks)
+                        .ok_or_else(|| {
+                            StoreError::invalid_erofs(None, "file block count overflowed u32")
+                        })?;
+                self.check_additional_blocks(full_blocks_written)?;
+                hasher.update(&slice[..whole_bytes]);
+                self.writer
+                    .write_all(&slice[..whole_bytes])
+                    .map_err(|e| StoreError::io("failed writing EROFS file data block", None, e))?;
+            }
+            if whole_bytes < slice.len() {
+                pending.extend_from_slice(&slice[whole_bytes..]);
+            }
         }
 
         if written == 0 {
-            return Ok((0, 0));
+            return Ok((0, 0, None));
         }
 
-        let rem = (written as usize) % block_size;
-        if rem != 0 {
-            let pad = block_size - rem;
+        if self.can_inline_tail(pending.len()) {
+            let tail_len = pending.len();
+            self.inline_tail_bytes_used = self.inline_tail_bytes_used.saturating_add(tail_len);
+            let raw_blkaddr = if full_blocks_written > 0 {
+                let digest: [u8; 32] = hasher.finalize().into();
+                self.commit_or_dedup_written_blocks(start_blk, full_blocks_written, digest)?
+            } else {
+                0
+            };
+            return Ok((raw_blkaddr, written, Some(pending.into_boxed_slice())));
+        }
+
+        if !pending.is_empty() {
+            let pad = block_size - pending.len();
+            full_blocks_written = full_blocks_written.checked_add(1).ok_or_else(|| {
+                StoreError::invalid_erofs(None, "file block count overflowed u32")
+            })?;
+            self.check_additional_blocks(full_blocks_written)?;
+            hasher.update(&pending);
+            hasher.update(&ZERO_BLOCK[..pad]);
+            self.writer
+                .write_all(&pending)
+                .map_err(|e| StoreError::io("failed writing EROFS file data block", None, e))?;
             self.writer
                 .write_all(&ZERO_BLOCK[..pad])
                 .map_err(|e| StoreError::io("failed padding EROFS data block", None, e))?;
         }
 
-        let blocks = written.div_ceil(block_size_u64);
-        self.advance_blocks(
-            u32::try_from(blocks)
-                .map_err(|_| StoreError::invalid_erofs(None, "file block count overflowed u32"))?,
-        )?;
-
-        Ok((start_blk, written))
+        let digest: [u8; 32] = hasher.finalize().into();
+        let raw_blkaddr =
+            self.commit_or_dedup_written_blocks(start_blk, full_blocks_written, digest)?;
+        Ok((raw_blkaddr, written, None))
     }
 
-    fn write_slice_blocks(&mut self, bytes: &[u8]) -> Result<(u32, u64), StoreError> {
+    fn write_slice_blocks(&mut self, bytes: &[u8]) -> Result<WrittenPayload, StoreError> {
         let len = bytes.len() as u64;
         if len == 0 {
-            return Ok((0, 0));
+            return Ok((0, 0, None));
         }
         self.unpacked_bytes = self.unpacked_bytes.saturating_add(len);
         if self.unpacked_bytes > self.options.limits.max_total_unpacked_bytes {
@@ -1667,22 +2239,60 @@ impl ErofsStreamWriter {
             });
         }
         let block_size = self.options.block_size.bytes();
+        let full_blocks = u32::try_from(bytes.len() / block_size)
+            .map_err(|_| StoreError::invalid_erofs(None, "payload block count overflowed u32"))?;
+        let whole_bytes = (full_blocks as usize) * block_size;
+        let tail = &bytes[whole_bytes..];
+
+        if self.can_inline_tail(tail.len()) {
+            self.inline_tail_bytes_used = self.inline_tail_bytes_used.saturating_add(tail.len());
+            let raw_blkaddr = if full_blocks > 0 {
+                let digest: [u8; 32] = Sha256::digest(&bytes[..whole_bytes]).into();
+                if let Some(&existing_blk) = self.dedup_full_blocks.get(&(full_blocks, digest)) {
+                    existing_blk
+                } else {
+                    self.check_additional_blocks(full_blocks)?;
+                    let start_blk = self.next_blk;
+                    self.writer.write_all(&bytes[..whole_bytes]).map_err(|e| {
+                        StoreError::io("failed writing EROFS payload block", None, e)
+                    })?;
+                    self.advance_blocks(full_blocks)?;
+                    self.dedup_full_blocks
+                        .insert((full_blocks, digest), start_blk);
+                    start_blk
+                }
+            } else {
+                0
+            };
+            return Ok((raw_blkaddr, len, Some(tail.to_vec().into_boxed_slice())));
+        }
+
         let blocks = u32::try_from(bytes.len().div_ceil(block_size))
             .map_err(|_| StoreError::invalid_erofs(None, "payload block count overflowed u32"))?;
-        self.check_additional_blocks(blocks)?;
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let rem = bytes.len() % block_size;
+        if rem != 0 {
+            hasher.update(&ZERO_BLOCK[..block_size - rem]);
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        if let Some(&existing_blk) = self.dedup_full_blocks.get(&(blocks, digest)) {
+            return Ok((existing_blk, len, None));
+        }
 
+        self.check_additional_blocks(blocks)?;
         let start_blk = self.next_blk;
         self.writer
             .write_all(bytes)
             .map_err(|e| StoreError::io("failed writing EROFS payload block", None, e))?;
-        let rem = bytes.len() % block_size;
         if rem != 0 {
             self.writer
                 .write_all(&ZERO_BLOCK[..block_size - rem])
                 .map_err(|e| StoreError::io("failed padding EROFS payload block", None, e))?;
         }
         self.advance_blocks(blocks)?;
-        Ok((start_blk, len))
+        self.dedup_full_blocks.insert((blocks, digest), start_blk);
+        Ok((start_blk, len, None))
     }
 
     fn check_additional_blocks(&self, count: u32) -> Result<(), StoreError> {
@@ -1750,6 +2360,53 @@ impl ErofsStreamWriter {
     }
 }
 
+fn collect_sorted_dir_entries<'a>(
+    children: &'a BTreeMap<String, usize>,
+    nodes: &[Node],
+    nids: &[u64],
+    self_nid: u64,
+    parent_nid: u64,
+    entries: &mut Vec<(&'a str, u64, u8)>,
+) {
+    entries.clear();
+    entries.reserve(children.len() + 2);
+    let mut emitted_dot = false;
+    let mut emitted_dotdot = false;
+    for (name, &child_id) in children {
+        if !emitted_dot && name.as_bytes() > b"." {
+            entries.push((".", self_nid, EROFS_FT_DIR));
+            emitted_dot = true;
+        }
+        if !emitted_dotdot && name.as_bytes() > b".." {
+            entries.push(("..", parent_nid, EROFS_FT_DIR));
+            emitted_dotdot = true;
+        }
+        entries.push((name.as_str(), nids[child_id], nodes[child_id].file_type()));
+    }
+    if !emitted_dot {
+        entries.push((".", self_nid, EROFS_FT_DIR));
+    }
+    if !emitted_dotdot {
+        entries.push(("..", parent_nid, EROFS_FT_DIR));
+    }
+}
+
+fn encode_dir_block_slice(chunk: &[(&str, u64, u8)], out: &mut [u8]) -> usize {
+    let mut nameoff = chunk.len() * EROFS_DIRENT_SIZE;
+    for (idx, (name, nid, file_type)) in chunk.iter().enumerate() {
+        let off = idx * EROFS_DIRENT_SIZE;
+        out[off..off + 8].copy_from_slice(&nid.to_le_bytes());
+        out[off + 8..off + 10].copy_from_slice(&(nameoff as u16).to_le_bytes());
+        out[off + 10] = *file_type;
+        out[off + 11] = 0;
+
+        let name_bytes = name.as_bytes();
+        out[nameoff..nameoff + name_bytes.len()].copy_from_slice(name_bytes);
+        nameoff += name_bytes.len();
+    }
+    nameoff
+}
+
 fn write_directory_blocks_buffered<W: Write>(
     writer: &mut W,
     next_blk: &mut u32,
@@ -1799,18 +2456,7 @@ fn write_directory_blocks_buffered<W: Write>(
 
         let chunk = &entries[start..end];
         let block = &mut block_storage[..block_size];
-        let mut nameoff = chunk.len() * EROFS_DIRENT_SIZE;
-        for (idx, (name, nid, file_type)) in chunk.iter().enumerate() {
-            let off = idx * EROFS_DIRENT_SIZE;
-            block[off..off + 8].copy_from_slice(&nid.to_le_bytes());
-            block[off + 8..off + 10].copy_from_slice(&(nameoff as u16).to_le_bytes());
-            block[off + 10] = *file_type;
-            block[off + 11] = 0;
-
-            let name_bytes = name.as_bytes();
-            block[nameoff..nameoff + name_bytes.len()].copy_from_slice(name_bytes);
-            nameoff += name_bytes.len();
-        }
+        let nameoff = encode_dir_block_slice(chunk, block);
         if nameoff < block_size {
             block[nameoff..block_size].fill(0);
         }
@@ -2080,13 +2726,17 @@ impl ErofsTreeBuilder {
                     }
                     seed_hasher.update(b"F");
                     seed_hasher.update(data);
-                    let (raw_blkaddr, size) = writer.write_slice_blocks(data)?;
+                    let (raw_blkaddr, size, inline_tail) = writer.write_slice_blocks(data)?;
                     let id = writer.push_node(Node {
                         mode: S_IFREG | (*mode & 0o7777),
                         uid: *uid,
                         gid: *gid,
                         mtime: 0,
-                        kind: NodeKind::RegFile { raw_blkaddr, size },
+                        kind: NodeKind::RegFile {
+                            raw_blkaddr,
+                            size,
+                            inline_tail,
+                        },
                     })?;
                     writer.insert_child(parent_id, name, id)?;
                 }
@@ -2100,13 +2750,18 @@ impl ErofsTreeBuilder {
                     }
                     seed_hasher.update(b"L");
                     seed_hasher.update(target.as_bytes());
-                    let (raw_blkaddr, size) = writer.write_slice_blocks(target.as_bytes())?;
+                    let (raw_blkaddr, size, inline_tail) =
+                        writer.write_slice_blocks(target.as_bytes())?;
                     let id = writer.push_node(Node {
                         mode: S_IFLNK | 0o777,
                         uid: *uid,
                         gid: *gid,
                         mtime: 0,
-                        kind: NodeKind::Symlink { raw_blkaddr, size },
+                        kind: NodeKind::Symlink {
+                            raw_blkaddr,
+                            size,
+                            inline_tail,
+                        },
                     })?;
                     writer.insert_child(parent_id, name, id)?;
                 }
@@ -2718,12 +3373,15 @@ pub fn list_erofs_dir_with_limits(
 #[derive(Debug, Clone)]
 struct DecodedInode {
     mode: u16,
+    datalayout: u16,
     size: u64,
     raw_blkaddr_or_rdev: u32,
+    inline_offset: u64,
+    inline_len: usize,
     is_opaque: bool,
 }
 
-fn encode_inode(node: &Node, nid: u64, nlink: u32, out: &mut [u8]) -> Result<(), StoreError> {
+fn encode_inode(node: &Node, nid: u64, nlink: u32, out: &mut [u8]) -> Result<usize, StoreError> {
     let xattr_icount = if node.has_opaque_xattr() {
         OPAQUE_XATTR_ICOUNT
     } else {
@@ -2736,6 +3394,11 @@ fn encode_inode(node: &Node, nid: u64, nlink: u32, out: &mut [u8]) -> Result<(),
         NodeKind::Device { rdev } => *rdev,
         NodeKind::Fifo => 0,
     };
+    let datalayout = if node.is_flat_inline() {
+        EROFS_INODE_FLAT_INLINE
+    } else {
+        EROFS_INODE_FLAT_PLAIN
+    };
     let i_ino = u32::try_from(nid).unwrap_or(u32::MAX);
     let extended = node.needs_extended_inode(nlink);
 
@@ -2746,7 +3409,7 @@ fn encode_inode(node: &Node, nid: u64, nlink: u32, out: &mut [u8]) -> Result<(),
                 "metadata buffer too small for extended inode",
             ));
         }
-        let i_format = EROFS_INODE_LAYOUT_EXTENDED | (EROFS_INODE_FLAT_PLAIN << 1);
+        let i_format = EROFS_INODE_LAYOUT_EXTENDED | (datalayout << 1);
         out[0..2].copy_from_slice(&i_format.to_le_bytes());
         out[2..4].copy_from_slice(&xattr_icount.to_le_bytes());
         out[4..6].copy_from_slice(&node.mode.to_le_bytes());
@@ -2767,7 +3430,7 @@ fn encode_inode(node: &Node, nid: u64, nlink: u32, out: &mut [u8]) -> Result<(),
                 "metadata buffer too small for compact inode",
             ));
         }
-        let i_format = EROFS_INODE_LAYOUT_COMPACT | (EROFS_INODE_FLAT_PLAIN << 1);
+        let i_format = EROFS_INODE_LAYOUT_COMPACT | (datalayout << 1);
         out[0..2].copy_from_slice(&i_format.to_le_bytes());
         out[2..4].copy_from_slice(&xattr_icount.to_le_bytes());
         out[4..6].copy_from_slice(&node.mode.to_le_bytes());
@@ -2782,7 +3445,7 @@ fn encode_inode(node: &Node, nid: u64, nlink: u32, out: &mut [u8]) -> Result<(),
         32usize
     };
 
-    if node.has_opaque_xattr() {
+    let data_offset = if node.has_opaque_xattr() {
         if out.len() < xattr_offset + OPAQUE_XATTR_BYTES {
             return Err(StoreError::invalid_erofs(
                 None,
@@ -2798,9 +3461,30 @@ fn encode_inode(node: &Node, nid: u64, nlink: u32, out: &mut [u8]) -> Result<(),
         entry[4..4 + OVERLAY_OPAQUE_SUFFIX.len()].copy_from_slice(OVERLAY_OPAQUE_SUFFIX);
         let val_off = 4 + OVERLAY_OPAQUE_SUFFIX.len();
         entry[val_off..val_off + OVERLAY_OPAQUE_VALUE.len()].copy_from_slice(OVERLAY_OPAQUE_VALUE);
+        xattr_offset + OPAQUE_XATTR_BYTES
+    } else {
+        xattr_offset
+    };
+
+    if let NodeKind::RegFile {
+        inline_tail: Some(tail),
+        ..
+    }
+    | NodeKind::Symlink {
+        inline_tail: Some(tail),
+        ..
+    } = &node.kind
+    {
+        if out.len() < data_offset + tail.len() {
+            return Err(StoreError::invalid_erofs(
+                None,
+                "metadata block buffer too small for FLAT_INLINE tail",
+            ));
+        }
+        out[data_offset..data_offset + tail.len()].copy_from_slice(tail);
     }
 
-    Ok(())
+    Ok(data_offset)
 }
 
 fn read_inode(
@@ -2868,33 +3552,18 @@ fn read_inode(
         (size, i_u, 32u64)
     };
 
-    // Validate data block range for payload-bearing inodes.
-    if matches!(mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) && size > 0 {
-        let nblocks = size.div_ceil(block_size);
-        let end_blk = u64::from(raw_blkaddr_or_rdev).checked_add(nblocks);
-        if raw_blkaddr_or_rdev == 0 || end_blk.is_none_or(|end| end > u64::from(header.blocks)) {
-            return Err(StoreError::invalid_erofs(
-                path_buf,
-                format!(
-                    "inode nid={nid} data blocks ({raw_blkaddr_or_rdev} + {nblocks}) exceed image blocks ({})",
-                    header.blocks
-                ),
-            ));
-        }
-    }
-
     let mut is_opaque = false;
-    if xattr_icount > 0 {
-        let xattr_bytes = EROFS_XATTR_IBODY_HDR_SIZE + usize::from(xattr_icount - 1) * 4;
-        if xattr_bytes > limits.max_inline_xattr_bytes {
+    let xattr_bytes = if xattr_icount > 0 {
+        let bytes = EROFS_XATTR_IBODY_HDR_SIZE + usize::from(xattr_icount - 1) * 4;
+        if bytes > limits.max_inline_xattr_bytes {
             return Err(StoreError::LimitExceeded {
                 limit: "max_inline_xattr_bytes",
                 max: limits.max_inline_xattr_bytes as u64,
-                actual: xattr_bytes as u64,
+                actual: bytes as u64,
             });
         }
         let xattr_off = offset + inode_size;
-        if xattr_off + (xattr_bytes as u64) > header.image_bytes {
+        if xattr_off + (bytes as u64) > header.image_bytes {
             return Err(StoreError::invalid_erofs(
                 path_buf,
                 format!("inode nid={nid} inline xattrs exceed image bounds"),
@@ -2903,17 +3572,81 @@ fn read_inode(
         file.seek(SeekFrom::Start(xattr_off)).map_err(|e| {
             StoreError::io("failed to seek EROFS inline xattrs", path_buf.clone(), e)
         })?;
-        let mut xbuf = vec![0u8; xattr_bytes];
+        let mut xbuf = vec![0u8; bytes];
         file.read_exact(&mut xbuf).map_err(|e| {
             StoreError::io("failed to read EROFS inline xattrs", path_buf.clone(), e)
         })?;
         is_opaque = parse_has_opaque_xattr(&xbuf, path_buf.as_deref())?;
+        bytes as u64
+    } else {
+        0u64
+    };
+
+    // Validate data block range (and inline tail bounds for FLAT_INLINE) for payload-bearing inodes.
+    let mut inline_offset = 0u64;
+    let mut inline_len = 0usize;
+    if matches!(mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) && size > 0 {
+        if datalayout == EROFS_INODE_FLAT_INLINE {
+            let tail_len = size % block_size;
+            if tail_len == 0 {
+                return Err(StoreError::invalid_erofs(
+                    path_buf,
+                    format!("FLAT_INLINE inode nid={nid} has zero tail length (size={size})"),
+                ));
+            }
+            let full_blocks = size / block_size;
+            if full_blocks > 0 {
+                let end_blk = u64::from(raw_blkaddr_or_rdev).checked_add(full_blocks);
+                if raw_blkaddr_or_rdev == 0
+                    || end_blk.is_none_or(|end| end > u64::from(header.blocks))
+                {
+                    return Err(StoreError::invalid_erofs(
+                        path_buf,
+                        format!(
+                            "FLAT_INLINE inode nid={nid} data blocks ({raw_blkaddr_or_rdev} + {full_blocks}) exceed image blocks ({})",
+                            header.blocks
+                        ),
+                    ));
+                }
+            }
+            let tail_off = offset + inode_size + xattr_bytes;
+            let tail_off_in_block = tail_off % block_size;
+            if tail_off / block_size != offset / block_size
+                || tail_off_in_block + tail_len > block_size
+                || tail_off.saturating_add(tail_len) > header.image_bytes
+            {
+                return Err(StoreError::invalid_erofs(
+                    path_buf,
+                    format!(
+                        "FLAT_INLINE inode nid={nid} tail (off={tail_off}, len={tail_len}) crosses block or image bounds"
+                    ),
+                ));
+            }
+            inline_offset = tail_off;
+            inline_len = tail_len as usize;
+        } else {
+            let nblocks = size.div_ceil(block_size);
+            let end_blk = u64::from(raw_blkaddr_or_rdev).checked_add(nblocks);
+            if raw_blkaddr_or_rdev == 0 || end_blk.is_none_or(|end| end > u64::from(header.blocks))
+            {
+                return Err(StoreError::invalid_erofs(
+                    path_buf,
+                    format!(
+                        "inode nid={nid} data blocks ({raw_blkaddr_or_rdev} + {nblocks}) exceed image blocks ({})",
+                        header.blocks
+                    ),
+                ));
+            }
+        }
     }
 
     Ok(DecodedInode {
         mode,
+        datalayout,
         size,
         raw_blkaddr_or_rdev,
+        inline_offset,
+        inline_len,
         is_opaque,
     })
 }
@@ -2999,22 +3732,6 @@ where
     let mut entries_seen = 0usize;
 
     for blk_idx in 0..nblocks {
-        let phys_blk = u64::from(dir_inode.raw_blkaddr_or_rdev) + blk_idx;
-        if phys_blk >= u64::from(header.blocks) {
-            return Err(StoreError::invalid_erofs(
-                path_buf,
-                format!(
-                    "directory block {phys_blk} out of bounds (blocks={})",
-                    header.blocks
-                ),
-            ));
-        }
-        let offset = phys_blk * block_size_u64;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|e| StoreError::io("failed to seek EROFS dir block", path_buf.clone(), e))?;
-        file.read_exact(&mut block)
-            .map_err(|e| StoreError::io("failed to read EROFS dir block", path_buf.clone(), e))?;
-
         let remaining = dir_inode.size - blk_idx * block_size_u64;
         let maxsize = usize::try_from(remaining.min(block_size_u64)).unwrap_or(block_size);
         if maxsize < EROFS_DIRENT_SIZE {
@@ -3022,6 +3739,42 @@ where
                 path_buf,
                 "directory block smaller than one dirent",
             ));
+        }
+
+        if dir_inode.datalayout == EROFS_INODE_FLAT_INLINE && blk_idx + 1 == nblocks {
+            if dir_inode.inline_len != maxsize
+                || dir_inode.inline_offset.saturating_add(maxsize as u64) > header.image_bytes
+            {
+                return Err(StoreError::invalid_erofs(
+                    path_buf,
+                    "FLAT_INLINE directory tail out of bounds",
+                ));
+            }
+            file.seek(SeekFrom::Start(dir_inode.inline_offset))
+                .map_err(|e| {
+                    StoreError::io("failed to seek EROFS inline dir block", path_buf.clone(), e)
+                })?;
+            file.read_exact(&mut block[..maxsize]).map_err(|e| {
+                StoreError::io("failed to read EROFS inline dir block", path_buf.clone(), e)
+            })?;
+        } else {
+            let phys_blk = u64::from(dir_inode.raw_blkaddr_or_rdev) + blk_idx;
+            if phys_blk >= u64::from(header.blocks) {
+                return Err(StoreError::invalid_erofs(
+                    path_buf,
+                    format!(
+                        "directory block {phys_blk} out of bounds (blocks={})",
+                        header.blocks
+                    ),
+                ));
+            }
+            let offset = phys_blk * block_size_u64;
+            file.seek(SeekFrom::Start(offset)).map_err(|e| {
+                StoreError::io("failed to seek EROFS dir block", path_buf.clone(), e)
+            })?;
+            file.read_exact(&mut block).map_err(|e| {
+                StoreError::io("failed to read EROFS dir block", path_buf.clone(), e)
+            })?;
         }
 
         let first_nameoff = usize::from(read_u16_le(&block, 8));
@@ -3179,19 +3932,54 @@ fn read_flat_plain_payload(
     let size = usize::try_from(inode.size).map_err(|_| {
         StoreError::invalid_erofs(path_buf.clone(), "payload exceeds addressable memory")
     })?;
-    let start = u64::from(inode.raw_blkaddr_or_rdev) * u64::from(header.block_size);
-    if start.saturating_add(inode.size) > header.image_bytes {
-        return Err(StoreError::invalid_erofs(
-            path_buf,
-            "file payload extends beyond image bounds",
-        ));
-    }
-    file.seek(SeekFrom::Start(start))
-        .map_err(|e| StoreError::io("failed to seek EROFS payload", path_buf.clone(), e))?;
     let mut buf = Vec::with_capacity(size.min(64 * 1024));
-    file.take(inode.size)
-        .read_to_end(&mut buf)
-        .map_err(|e| StoreError::io("failed to read EROFS payload", path_buf.clone(), e))?;
+    if inode.datalayout == EROFS_INODE_FLAT_INLINE {
+        let full_bytes = inode.size.saturating_sub(inode.inline_len as u64);
+        if full_bytes > 0 {
+            let start = u64::from(inode.raw_blkaddr_or_rdev) * u64::from(header.block_size);
+            if start.saturating_add(full_bytes) > header.image_bytes {
+                return Err(StoreError::invalid_erofs(
+                    path_buf,
+                    "FLAT_INLINE file full-block prefix extends beyond image bounds",
+                ));
+            }
+            file.seek(SeekFrom::Start(start))
+                .map_err(|e| StoreError::io("failed to seek EROFS payload", path_buf.clone(), e))?;
+            file.take(full_bytes)
+                .read_to_end(&mut buf)
+                .map_err(|e| StoreError::io("failed to read EROFS payload", path_buf.clone(), e))?;
+        }
+        if inode.inline_len > 0 {
+            if inode.inline_offset.saturating_add(inode.inline_len as u64) > header.image_bytes {
+                return Err(StoreError::invalid_erofs(
+                    path_buf,
+                    "FLAT_INLINE tail extends beyond image bounds",
+                ));
+            }
+            file.seek(SeekFrom::Start(inode.inline_offset))
+                .map_err(|e| {
+                    StoreError::io("failed to seek EROFS inline tail", path_buf.clone(), e)
+                })?;
+            let tail_start = buf.len();
+            buf.resize(tail_start + inode.inline_len, 0);
+            file.read_exact(&mut buf[tail_start..]).map_err(|e| {
+                StoreError::io("failed to read EROFS inline tail", path_buf.clone(), e)
+            })?;
+        }
+    } else {
+        let start = u64::from(inode.raw_blkaddr_or_rdev) * u64::from(header.block_size);
+        if start.saturating_add(inode.size) > header.image_bytes {
+            return Err(StoreError::invalid_erofs(
+                path_buf,
+                "file payload extends beyond image bounds",
+            ));
+        }
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| StoreError::io("failed to seek EROFS payload", path_buf.clone(), e))?;
+        file.take(inode.size)
+            .read_to_end(&mut buf)
+            .map_err(|e| StoreError::io("failed to read EROFS payload", path_buf.clone(), e))?;
+    }
     if buf.len() != size {
         return Err(StoreError::invalid_erofs(
             path_buf,
@@ -3302,5 +4090,703 @@ impl<R: Read> Read for HashingStreamReader<R> {
             self.hasher.update(&buf[..n]);
         }
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod flat_inline_and_dedup_tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::io::Cursor;
+
+    fn make_tar(entries: &[(&str, tar::EntryType, &[u8], Option<&str>)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for &(path, kind, body, link) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_mode(if kind == tar::EntryType::Symlink {
+                0o777
+            } else {
+                0o644
+            });
+            header.set_size(if kind == tar::EntryType::Regular {
+                body.len() as u64
+            } else {
+                0
+            });
+            header.set_cksum();
+            if let Some(target) = link {
+                builder.append_link(&mut header, path, target).unwrap();
+            } else {
+                builder.append_data(&mut header, path, body).unwrap();
+            }
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn temp_erofs_path(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("hack-erofs-inline-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("out.erofs")
+    }
+
+    #[test]
+    fn flat_inline_packs_small_files_symlinks_and_tails_across_4k_and_16k() {
+        for block_size in [ErofsBlockSize::Kib4, ErofsBlockSize::Kib16] {
+            let out_path = temp_erofs_path(match block_size {
+                ErofsBlockSize::Kib4 => "4k",
+                ErofsBlockSize::Kib16 => "16k",
+            });
+            let bs = block_size.bytes();
+            let boundary_fit = bs - INLINE_TAIL_HEADER_RESERVE;
+            let boundary_spill = boundary_fit + 1;
+
+            let small_files: Vec<(String, Vec<u8>)> = (0..250)
+                .map(|i| (format!("etc/f{i:03}.conf"), format!("k={i}\n").into_bytes()))
+                .collect();
+            let symlinks: Vec<(String, String)> = (0..250)
+                .map(|i| (format!("bin/cmd{i:03}"), "/bin/busybox".to_owned()))
+                .collect();
+            let exact_block: Vec<u8> = (0..bs).map(|i| (i % 251) as u8).collect();
+            let fit_tail: Vec<u8> = (0..boundary_fit).map(|i| ((i * 7) % 251) as u8).collect();
+            let spill_tail: Vec<u8> = (0..boundary_spill)
+                .map(|i| ((i * 11) % 251) as u8)
+                .collect();
+            let multi_with_tail: Vec<u8> = (0..(bs * 2 + 333))
+                .map(|i| ((i * 13) % 251) as u8)
+                .collect();
+
+            let mut tar_entries: Vec<(&str, tar::EntryType, &[u8], Option<&str>)> = Vec::new();
+            for (p, b) in &small_files {
+                tar_entries.push((p.as_str(), tar::EntryType::Regular, b.as_slice(), None));
+            }
+            for (p, t) in &symlinks {
+                tar_entries.push((p.as_str(), tar::EntryType::Symlink, &[], Some(t.as_str())));
+            }
+            tar_entries.push((
+                "data/exact.bin",
+                tar::EntryType::Regular,
+                &exact_block,
+                None,
+            ));
+            tar_entries.push(("data/fit.bin", tar::EntryType::Regular, &fit_tail, None));
+            tar_entries.push(("data/spill.bin", tar::EntryType::Regular, &spill_tail, None));
+            tar_entries.push((
+                "data/multi.bin",
+                tar::EntryType::Regular,
+                &multi_with_tail,
+                None,
+            ));
+
+            let tar_bytes = make_tar(&tar_entries);
+            // Verify write-only File compatibility (no read permission required).
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&out_path)
+                .unwrap();
+            let mut writer = ErofsStreamWriter::new(
+                file,
+                ErofsBuildOptions {
+                    block_size,
+                    ..ErofsBuildOptions::default()
+                },
+            )
+            .unwrap();
+            writer.ingest_tar_archive(Cursor::new(tar_bytes)).unwrap();
+            let (_f, report) = writer.finish(b"inline-pack-test").unwrap();
+
+            // Previously 500 small files + symlinks alone required 500+ data blocks!
+            // With FLAT_INLINE, the entire 504-entry image fits in < 40 blocks.
+            assert!(
+                report.blocks < 40,
+                "expected FLAT_INLINE to pack 500 small files/symlinks tightly (got {} blocks for {:?})",
+                report.blocks,
+                block_size
+            );
+
+            let verified = verify_erofs_image(&out_path).unwrap();
+            assert_eq!(verified.regular_files, 254);
+            assert_eq!(verified.symlinks, 250);
+
+            assert_eq!(
+                read_erofs_file(&out_path, "etc/f042.conf").unwrap(),
+                b"k=42\n"
+            );
+            assert_eq!(
+                read_erofs_file(&out_path, "bin/cmd199").unwrap(),
+                b"/bin/busybox"
+            );
+            assert_eq!(
+                read_erofs_file(&out_path, "data/exact.bin").unwrap(),
+                exact_block
+            );
+            assert_eq!(
+                read_erofs_file(&out_path, "data/fit.bin").unwrap(),
+                fit_tail
+            );
+            assert_eq!(
+                read_erofs_file(&out_path, "data/spill.bin").unwrap(),
+                spill_tail
+            );
+            assert_eq!(
+                read_erofs_file(&out_path, "data/multi.bin").unwrap(),
+                multi_with_tail
+            );
+
+            let _ = std::fs::remove_dir_all(out_path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn full_block_dedup_and_squashed_compaction_preserve_shared_blocks() {
+        let out_path = temp_erofs_path("dedup-squash");
+        let payload_a: Vec<u8> = (0..(4096 * 8 + 123))
+            .map(|i| ((i * 17) % 251) as u8)
+            .collect();
+        let payload_dead: Vec<u8> = (0..(4096 * 12)).map(|i| ((i * 29) % 251) as u8).collect();
+        let payload_new: Vec<u8> = (0..(4096 * 2 + 55))
+            .map(|i| ((i * 31) % 251) as u8)
+            .collect();
+
+        // Layer 1: dead file (12 blocks) + two identical copies of payload_a (8 full blocks + 123B inline tail)
+        // + third copy sharing the same 8 full blocks with a different inline tail.
+        let mut payload_a_diff_tail = payload_a[..(4096 * 8)].to_vec();
+        payload_a_diff_tail.extend_from_slice(b"different-tail-bytes");
+
+        let layer1 = make_tar(&[
+            ("tmp/dead.bin", tar::EntryType::Regular, &payload_dead, None),
+            ("usr/lib/a1.so", tar::EntryType::Regular, &payload_a, None),
+            ("usr/lib/a2.so", tar::EntryType::Regular, &payload_a, None),
+            (
+                "usr/lib/a3.so",
+                tar::EntryType::Regular,
+                &payload_a_diff_tail,
+                None,
+            ),
+        ]);
+        // Layer 2: whiteout dead.bin AND overwrite a1.so while a2.so and a3.so still reference the deduplicated blocks!
+        let layer2 = make_tar(&[
+            ("tmp/.wh.dead.bin", tar::EntryType::Regular, &[], None),
+            ("usr/lib/a1.so", tar::EntryType::Regular, &payload_new, None),
+        ]);
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_path)
+            .unwrap();
+        let mut writer = ErofsStreamWriter::new(
+            file,
+            ErofsBuildOptions {
+                block_size: ErofsBlockSize::Kib4,
+                ..ErofsBuildOptions::default()
+            },
+        )
+        .unwrap();
+        writer
+            .ingest_oci_layer_squashed(Cursor::new(layer1))
+            .unwrap();
+        writer
+            .ingest_oci_layer_squashed(Cursor::new(layer2))
+            .unwrap();
+        let (_f, report) = writer.finish(b"dedup-squash-test").unwrap();
+
+        // Live external data blocks: 8 (shared by a2 & a3) + 2 (a1) = 10 data blocks (+ sb + dirs + meta < 20).
+        // Without dedup + compaction this would be 12 + 27 + 3 = 42+ blocks!
+        assert!(
+            report.blocks < 22,
+            "expected dedup + compaction to shrink to <22 blocks (got {})",
+            report.blocks
+        );
+
+        verify_erofs_image(&out_path).unwrap();
+        assert_eq!(
+            read_erofs_file(&out_path, "usr/lib/a1.so").unwrap(),
+            payload_new
+        );
+        assert_eq!(
+            read_erofs_file(&out_path, "usr/lib/a2.so").unwrap(),
+            payload_a
+        );
+        assert_eq!(
+            read_erofs_file(&out_path, "usr/lib/a3.so").unwrap(),
+            payload_a_diff_tail
+        );
+        assert!(
+            read_erofs_file(&out_path, "tmp/dead.bin").is_err(),
+            "whited-out dead file must not be readable"
+        );
+
+        let _ = std::fs::remove_dir_all(out_path.parent().unwrap());
+    }
+
+    #[test]
+    fn inline_tail_budget_cap_gracefully_falls_back_to_flat_plain() {
+        let out_path = temp_erofs_path("budget-cap");
+        let files: Vec<(String, Vec<u8>)> = (0..10)
+            .map(|i| (format!("f{i}.bin"), vec![(i as u8) + 1; 500]))
+            .collect();
+        let tar_entries: Vec<(&str, tar::EntryType, &[u8], Option<&str>)> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), tar::EntryType::Regular, b.as_slice(), None))
+            .collect();
+        let tar_bytes = make_tar(&tar_entries);
+
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_path)
+            .unwrap();
+        let mut writer = ErofsStreamWriter::new(
+            file,
+            ErofsBuildOptions {
+                block_size: ErofsBlockSize::Kib4,
+                ..ErofsBuildOptions::default()
+            },
+        )
+        .unwrap();
+        writer.inline_tail_budget_bytes = 1200; // fits first 2 files (1000B), remaining 8 fall back to FLAT_PLAIN
+        writer.ingest_tar_archive(Cursor::new(tar_bytes)).unwrap();
+        let (_f, _report) = writer.finish(b"budget-cap-test").unwrap();
+
+        verify_erofs_image(&out_path).unwrap();
+        for (p, b) in &files {
+            assert_eq!(read_erofs_file(&out_path, p).unwrap(), *b);
+        }
+        let _ = std::fs::remove_dir_all(out_path.parent().unwrap());
+    }
+
+    #[test]
+    fn flat_inline_directories_pack_small_and_opaque_dirs_while_large_dirs_stay_plain() {
+        for block_size in [ErofsBlockSize::Kib4, ErofsBlockSize::Kib16] {
+            let out_path = temp_erofs_path(match block_size {
+                ErofsBlockSize::Kib4 => "dir-4k",
+                ErofsBlockSize::Kib16 => "dir-16k",
+            });
+            let mut tar_entries: Vec<(String, tar::EntryType, Vec<u8>)> = Vec::new();
+            // 200 small directories + 200 empty subdirs + 200 small files (600+ inodes).
+            for i in 0..200 {
+                tar_entries.push((
+                    format!("pkg/d{i:03}/leaf.txt"),
+                    tar::EntryType::Regular,
+                    format!("leaf-{i}\n").into_bytes(),
+                ));
+                tar_entries.push((
+                    format!("pkg/d{i:03}/empty"),
+                    tar::EntryType::Directory,
+                    Vec::new(),
+                ));
+            }
+            // Opaque directory (inline xattr + inline dirents together in one metadata block).
+            tar_entries.push((
+                "opaque/.wh..wh..opq".to_owned(),
+                tar::EntryType::Regular,
+                Vec::new(),
+            ));
+            tar_entries.push((
+                "opaque/fresh.txt".to_owned(),
+                tar::EntryType::Regular,
+                b"opaque-ok".to_vec(),
+            ));
+            // Large multi-block directory (> 400 entries, guaranteed to exceed 4 KiB and 16 KiB inline cap).
+            for i in 0..700 {
+                tar_entries.push((
+                    format!("huge/entry-long-name-padding-{i:04}.txt"),
+                    tar::EntryType::Regular,
+                    b"x".to_vec(),
+                ));
+            }
+
+            let mut builder = tar::Builder::new(Vec::new());
+            for (path, kind, body) in &tar_entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(*kind);
+                header.set_mode(if *kind == tar::EntryType::Directory {
+                    0o755
+                } else {
+                    0o644
+                });
+                header.set_size(if *kind == tar::EntryType::Regular {
+                    body.len() as u64
+                } else {
+                    0
+                });
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, body.as_slice())
+                    .unwrap();
+            }
+            let tar_bytes = builder.into_inner().unwrap();
+
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&out_path)
+                .unwrap();
+            let mut writer = ErofsStreamWriter::new(
+                file,
+                ErofsBuildOptions {
+                    block_size,
+                    ..ErofsBuildOptions::default()
+                },
+            )
+            .unwrap();
+            writer.ingest_tar_archive(Cursor::new(tar_bytes)).unwrap();
+            let (_f, report) = writer.finish(b"inline-dir-test").unwrap();
+
+            // Previously 404 dirs + 901 files required > 1,300 blocks; with FLAT_INLINE dirs + files,
+            // even on 4 KiB blocks the entire 1,305-inode tree fits in < 70 blocks!
+            assert!(
+                report.blocks < 75,
+                "expected FLAT_INLINE dirs + files to pack tightly (got {} blocks for {:?})",
+                report.blocks,
+                block_size
+            );
+
+            let verified = verify_erofs_image(&out_path).unwrap();
+            assert_eq!(verified.opaque_dirs, 1);
+            assert_eq!(
+                read_erofs_file(&out_path, "pkg/d123/leaf.txt").unwrap(),
+                b"leaf-123\n"
+            );
+            assert_eq!(
+                read_erofs_file(&out_path, "opaque/fresh.txt").unwrap(),
+                b"opaque-ok"
+            );
+            assert_eq!(
+                read_erofs_file(&out_path, "huge/entry-long-name-padding-0699.txt").unwrap(),
+                b"x"
+            );
+            let opq_entries = list_erofs_dir(&out_path, "opaque").unwrap();
+            assert!(opq_entries.iter().any(|e| e.name == "fresh.txt"));
+
+            let _ = std::fs::remove_dir_all(out_path.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn squashed_hardlinks_respect_whiteouts_opaque_dirs_and_replacements_in_either_order() {
+        let make_tar = |entries: &[(&str, tar::EntryType, &[u8], Option<&str>)]| -> Vec<u8> {
+            let mut builder = tar::Builder::new(Vec::new());
+            for (path, kind, body, link) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(*kind);
+                header.set_mode(if *kind == tar::EntryType::Directory {
+                    0o755
+                } else {
+                    0o644
+                });
+                header.set_size(if *kind == tar::EntryType::Regular {
+                    body.len() as u64
+                } else {
+                    0
+                });
+                if let Some(target) = link {
+                    header.set_link_name(target).unwrap();
+                }
+                header.set_cksum();
+                let payload: &[u8] = if *kind == tar::EntryType::Regular {
+                    body
+                } else {
+                    &[]
+                };
+                builder.append_data(&mut header, path, payload).unwrap();
+            }
+            builder.into_inner().unwrap()
+        };
+
+        let lower = make_tar(&[
+            ("secret", tar::EntryType::Regular, b"classified", None),
+            ("dir", tar::EntryType::Directory, b"", None),
+            ("dir/hidden", tar::EntryType::Regular, b"old-hidden", None),
+            ("keep", tar::EntryType::Regular, b"kept-lower", None),
+        ]);
+
+        let run_squash = |tag: &str,
+                          upper: &[u8]|
+         -> Result<(std::path::PathBuf, ErofsBuildReport), StoreError> {
+            let out_path = temp_erofs_path(tag);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&out_path)
+                .unwrap();
+            let mut writer = ErofsStreamWriter::new(
+                file,
+                ErofsBuildOptions {
+                    block_size: ErofsBlockSize::Kib4,
+                    ..ErofsBuildOptions::default()
+                },
+            )?;
+            writer.ingest_oci_layer_squashed(Cursor::new(lower.as_slice()))?;
+            writer.ingest_oci_layer_squashed(Cursor::new(upper))?;
+            let (_f, report) = writer.finish(tag.as_bytes())?;
+            Ok((out_path, report))
+        };
+
+        // 1. `.wh.secret` before hardlink `alias -> secret` must fail closed.
+        let wh_then_link = make_tar(&[
+            (".wh.secret", tar::EntryType::Regular, b"", None),
+            ("alias", tar::EntryType::Link, b"", Some("secret")),
+        ]);
+        assert!(
+            matches!(
+                run_squash("hl-wh-first", &wh_then_link),
+                Err(StoreError::UnsafeTarPath { .. })
+            ),
+            "hardlink after whiteout must not resurrect whited-out file"
+        );
+
+        // 2. Hardlink `alias -> secret` before `.wh.secret` must also fail closed.
+        let link_then_wh = make_tar(&[
+            ("alias", tar::EntryType::Link, b"", Some("secret")),
+            (".wh.secret", tar::EntryType::Regular, b"", None),
+        ]);
+        assert!(
+            matches!(
+                run_squash("hl-link-first", &link_then_wh),
+                Err(StoreError::UnsafeTarPath { .. })
+            ),
+            "hardlink before whiteout must not resurrect whited-out file"
+        );
+
+        // 3. Opaque dir before hardlink to lower child must fail closed.
+        let opq_then_link = make_tar(&[
+            ("dir/.wh..wh..opq", tar::EntryType::Regular, b"", None),
+            ("alias", tar::EntryType::Link, b"", Some("dir/hidden")),
+        ]);
+        assert!(
+            matches!(
+                run_squash("hl-opq-first", &opq_then_link),
+                Err(StoreError::UnsafeTarPath { .. })
+            ),
+            "hardlink after opaque marker must not resurrect pruned lower child"
+        );
+
+        // 4. Hardlink to lower child before opaque dir marker must also fail closed.
+        let link_then_opq = make_tar(&[
+            ("alias", tar::EntryType::Link, b"", Some("dir/hidden")),
+            ("dir/.wh..wh..opq", tar::EntryType::Regular, b"", None),
+        ]);
+        assert!(
+            matches!(
+                run_squash("hl-link-opq", &link_then_opq),
+                Err(StoreError::UnsafeTarPath { .. })
+            ),
+            "hardlink before opaque marker must not resurrect pruned lower child"
+        );
+
+        // 5. Same-layer replacements (whiteout + new file, opaque dir + new file) plus live lower
+        //    hardlink resolve to the effective post-whiteout targets in either marker order.
+        let replace_cases = [
+            (
+                "hl-replace-wh-first",
+                make_tar(&[
+                    (".wh.secret", tar::EntryType::Regular, b"", None),
+                    ("secret", tar::EntryType::Regular, b"public-v2", None),
+                    ("alias_secret", tar::EntryType::Link, b"", Some("secret")),
+                    ("dir/.wh..wh..opq", tar::EntryType::Regular, b"", None),
+                    ("dir/hidden", tar::EntryType::Regular, b"fresh-v2", None),
+                    (
+                        "alias_hidden",
+                        tar::EntryType::Link,
+                        b"",
+                        Some("dir/hidden"),
+                    ),
+                    ("alias_keep", tar::EntryType::Link, b"", Some("keep")),
+                ]),
+            ),
+            (
+                "hl-replace-markers-last",
+                make_tar(&[
+                    ("alias_secret", tar::EntryType::Link, b"", Some("secret")),
+                    ("secret", tar::EntryType::Regular, b"public-v2", None),
+                    (".wh.secret", tar::EntryType::Regular, b"", None),
+                    (
+                        "alias_hidden",
+                        tar::EntryType::Link,
+                        b"",
+                        Some("dir/hidden"),
+                    ),
+                    ("dir/hidden", tar::EntryType::Regular, b"fresh-v2", None),
+                    ("dir/.wh..wh..opq", tar::EntryType::Regular, b"", None),
+                    ("alias_keep", tar::EntryType::Link, b"", Some("keep")),
+                ]),
+            ),
+        ];
+
+        for (tag, upper) in replace_cases {
+            let (out_path, _) = run_squash(tag, &upper).expect("replacement hardlinks succeed");
+            verify_erofs_image(&out_path).unwrap();
+            assert_eq!(read_erofs_file(&out_path, "secret").unwrap(), b"public-v2");
+            assert_eq!(
+                read_erofs_file(&out_path, "alias_secret").unwrap(),
+                b"public-v2"
+            );
+            assert_eq!(
+                read_erofs_file(&out_path, "dir/hidden").unwrap(),
+                b"fresh-v2"
+            );
+            assert_eq!(
+                read_erofs_file(&out_path, "alias_hidden").unwrap(),
+                b"fresh-v2"
+            );
+            assert_eq!(
+                read_erofs_file(&out_path, "alias_keep").unwrap(),
+                b"kept-lower"
+            );
+            let _ = std::fs::remove_dir_all(out_path.parent().unwrap());
+        }
+
+        // 6. Reversed hardlink replacement chain (`.wh.secret`, `alias -> secret`, `secret -> keep`)
+        //    must shadow lower `secret` before resolution so `alias` resolves to `keep`, never lower `secret`.
+        let reversed_chain = make_tar(&[
+            (".wh.secret", tar::EntryType::Regular, b"", None),
+            ("alias", tar::EntryType::Link, b"", Some("secret")),
+            ("secret", tar::EntryType::Link, b"", Some("keep")),
+        ]);
+        let (chain_path, _) =
+            run_squash("hl-rev-chain", &reversed_chain).expect("reversed chain resolves to keep");
+        verify_erofs_image(&chain_path).unwrap();
+        assert_eq!(
+            read_erofs_file(&chain_path, "secret").unwrap(),
+            b"kept-lower"
+        );
+        assert_eq!(
+            read_erofs_file(&chain_path, "alias").unwrap(),
+            b"kept-lower"
+        );
+        let _ = std::fs::remove_dir_all(chain_path.parent().unwrap());
+
+        // 7. Cyclic hardlinks (both 2-cycle and self-cycle, even over existing lower files) fail closed.
+        let cycle_two = make_tar(&[
+            ("secret", tar::EntryType::Link, b"", Some("keep")),
+            ("keep", tar::EntryType::Link, b"", Some("secret")),
+        ]);
+        assert!(
+            matches!(
+                run_squash("hl-cycle-2", &cycle_two),
+                Err(StoreError::UnsafeTarPath { .. })
+            ),
+            "cyclic hardlinks must fail closed"
+        );
+        let cycle_self = make_tar(&[("secret", tar::EntryType::Link, b"", Some("secret"))]);
+        assert!(
+            matches!(
+                run_squash("hl-cycle-self", &cycle_self),
+                Err(StoreError::UnsafeTarPath { .. })
+            ),
+            "self-referencing hardlink must fail closed"
+        );
+
+        // 8. Superseded hardlink (earlier link to missing target later replaced by regular file) succeeds.
+        let superseded = make_tar(&[
+            ("alias", tar::EntryType::Link, b"", Some("nonexistent")),
+            ("alias", tar::EntryType::Regular, b"overwritten-file", None),
+        ]);
+        let (sup_path, _) =
+            run_squash("hl-superseded", &superseded).expect("superseded link is skipped");
+        verify_erofs_image(&sup_path).unwrap();
+        assert_eq!(
+            read_erofs_file(&sup_path, "alias").unwrap(),
+            b"overwritten-file"
+        );
+        let _ = std::fs::remove_dir_all(sup_path.parent().unwrap());
+    }
+
+    #[test]
+    fn squashed_unpacked_bytes_stays_consistent_across_inline_shared_and_external_deletions() {
+        let make_tar = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut builder = tar::Builder::new(Vec::new());
+            for (path, body) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_mode(0o644);
+                header.set_size(body.len() as u64);
+                header.set_cksum();
+                builder.append_data(&mut header, path, *body).unwrap();
+            }
+            builder.into_inner().unwrap()
+        };
+
+        let run_case = |tag: &str, lower_files: &[(&str, &[u8])], upper_files: &[(&str, &[u8])]| {
+            let lower = make_tar(lower_files);
+            let upper = make_tar(upper_files);
+            let expected_streamed: u64 = lower_files
+                .iter()
+                .chain(upper_files.iter())
+                .filter(|(p, _)| !p.starts_with(".wh."))
+                .map(|(_, b)| b.len() as u64)
+                .sum();
+            let out_path = temp_erofs_path(tag);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&out_path)
+                .unwrap();
+            let mut writer = ErofsStreamWriter::new(
+                file,
+                ErofsBuildOptions {
+                    block_size: ErofsBlockSize::Kib4,
+                    ..ErofsBuildOptions::default()
+                },
+            )
+            .unwrap();
+            writer
+                .ingest_oci_layer_squashed(Cursor::new(lower))
+                .unwrap();
+            writer
+                .ingest_oci_layer_squashed(Cursor::new(upper))
+                .unwrap();
+            let (_f, report) = writer.finish(tag.as_bytes()).unwrap();
+            verify_erofs_image(&out_path).unwrap();
+            assert_eq!(
+                report.unpacked_bytes, expected_streamed,
+                "case {tag} must preserve cumulative streamed tar bytes"
+            );
+            let _ = std::fs::remove_dir_all(out_path.parent().unwrap());
+            report
+        };
+
+        // 1. Inline-only deletion (no external blocks compacted).
+        let r_inline = run_case(
+            "unpacked-inline",
+            &[("small-del.txt", b"deleted-inline"), ("keep.txt", b"live")],
+            &[(".wh.small-del.txt", b"")],
+        );
+        assert!(r_inline.image_bytes <= 16 * 1024);
+
+        // 2. Shared deduplicated full-block deletion (one copy removed, peer still references block).
+        let shared_buf = vec![0x5Au8; 16 * 1024];
+        let r_shared = run_case(
+            "unpacked-shared",
+            &[("shared-a.bin", &shared_buf), ("shared-b.bin", &shared_buf)],
+            &[(".wh.shared-a.bin", b"")],
+        );
+        assert!(r_shared.image_bytes <= 32 * 1024);
+
+        // 3. External full-block deletion triggering physical dead-block compaction.
+        let big_dead = vec![0xA5u8; 64 * 1024];
+        let r_external = run_case(
+            "unpacked-external",
+            &[("big-dead.bin", &big_dead), ("keep.txt", b"live")],
+            &[(".wh.big-dead.bin", b"")],
+        );
+        assert!(
+            r_external.image_bytes <= 16 * 1024,
+            "external dead blocks must still compact even as unpacked_bytes stays cumulative"
+        );
     }
 }

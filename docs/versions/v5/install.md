@@ -206,8 +206,13 @@ Follow the channel you installed.
   select a prerelease. Read [Upgrade from v4](upgrade.md) before upgrading
   across major versions.
 - For a prerelease, [use the candidate manager](native/install.md#upgrade-roll-back-and-return-to-stable).
-  The .38 manager requires running candidate commands to finish before switching
-  versions.
+  With the .38 manager, let candidate commands finish and stop affected native
+  projects and their runtime before upgrading. Check your installed manager's
+  release notes for online upgrade support. When supported, new launches use
+  the new version while running commands keep their old version.
+  Check `hack-next --manager status` before rollback. Let candidate commands exit
+  and stop affected native runtimes first. Keep the version directory that owns
+  the shared homes. Rolling back the executable cannot undo data changes.
 
 The v5 CLI adds `hack update --check --json --observe` to show the upgrade
 command for your installation. Its stable updater checks GitHub's SHA-256
@@ -283,5 +288,7 @@ is no setting or flag that skips the check.
 On a standard v5 build that includes the native engine, `runtime.engine` in
 the project overrides the machine setting. `HACK_RUNTIME_BACKEND=compose`
 or `HACK_RUNTIME_BACKEND=native` overrides both for one command. The
-[prerelease launcher](native/install.md#test-both-backends) sets this selector
-for you.
+[.38 launcher](native/install.md#test-both-backends) sets this selector
+for you. With a newer manager and bundle that support project selection,
+check the active engine in the checkout with
+`"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`.

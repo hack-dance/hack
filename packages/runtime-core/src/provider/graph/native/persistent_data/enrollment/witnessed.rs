@@ -61,6 +61,32 @@ pub fn read_retained<T: Transport>(
     options: ReadOptions<'_>,
     transport: &mut T,
 ) -> Result<witnessed::Owner, CandidateError> {
+    read_with(options, transport, |_, _| Err(refused()))
+}
+
+/// Only the live engine can request a new boot binding. Keep the generic
+/// retained read strict, including for an otherwise identical observation.
+pub(in crate::provider::graph::native::persistent_data) fn read_for_run<T: Transport>(
+    candidate: &crate::Candidate,
+    options: ReadOptions<'_>,
+    transport: &mut T,
+) -> Result<witnessed::Owner, CandidateError> {
+    if options.state_root != candidate.state_root {
+        return Err(refused());
+    }
+    read_with(options, transport, |owner, guest| {
+        super::super::engine::witnessed::binding_for_guest(candidate, owner, guest)
+    })
+}
+
+fn read_with<T: Transport>(
+    options: ReadOptions<'_>,
+    transport: &mut T,
+    rebind: impl FnOnce(
+        &witnessed::Owner,
+        &super::super::GuestIdentity,
+    ) -> Result<Binding, CandidateError>,
+) -> Result<witnessed::Owner, CandidateError> {
     let binding = snapshot(options.binding)?;
     let guard = Guard {
         deadline: options.deadline,
@@ -76,7 +102,16 @@ pub fn read_retained<T: Transport>(
         return Err(refused());
     }
     fresh(&files, &record, &binding, &guard, transport)?;
-    verify_current(&owner, &binding, &guard, transport)?;
+    if owner.0.binding == binding {
+        verify_current(&owner, &binding, &guard, transport)?;
+    } else {
+        let mut current = owner.clone();
+        current.0.binding = rebind(&owner, &binding.guest)?;
+        if current.0.binding != binding {
+            return Err(refused());
+        }
+        verify_current(&current, &binding, &guard, transport)?;
+    }
     fresh(&files, &record, &binding, &guard, transport)?;
     Ok(owner)
 }

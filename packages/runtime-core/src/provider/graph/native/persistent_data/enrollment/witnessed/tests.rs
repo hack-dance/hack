@@ -67,6 +67,7 @@ fn observation() -> Observation {
 }
 struct Fake {
     state_root: PathBuf,
+    live: Binding,
     current: Option<Observation>,
     created: usize,
     seeds: usize,
@@ -81,6 +82,7 @@ impl Fake {
     fn new(f: &Fixture) -> Self {
         Self {
             state_root: f.0.clone(),
+            live: binding(),
             current: None,
             created: 0,
             seeds: 0,
@@ -96,7 +98,7 @@ impl Fake {
 impl super::super::sealed::Transport for Fake {}
 impl super::super::Transport for Fake {
     fn verify(&mut self, expected: &Binding, _: Instant) -> Result<(), CandidateError> {
-        if expected != &binding() {
+        if expected != &self.live {
             return Err(refused());
         }
         Ok(())
@@ -132,6 +134,47 @@ impl super::super::Transport for Fake {
         self.current = Some(observation());
         Ok(observation())
     }
+}
+
+#[test]
+fn later_boot_verifies_the_original_pinned_witness_without_rewriting_or_reseeding() {
+    let f = Fixture::new();
+    let b = binding();
+    let c = AtomicBool::new(false);
+    let mut fake = Fake::new(&f);
+    let owner = enroll_new(options(&f, &b, &witness(), &c), &mut fake).unwrap();
+    let path = f.0.join(slot_name(&b)).join("owner.json");
+    let bytes = serde_json::to_vec(&owner).unwrap();
+    let mut next = b.clone();
+    next.guest.boot_id = "99999999-2222-3333-4444-555555555555".into();
+    fake.live = next.clone();
+    fake.current.as_mut().unwrap().binding = next.clone();
+    let reads = fake.reads;
+    assert!(read_retained(read_options(&f, &next, &c), &mut fake).is_err());
+    assert_eq!(fake.reads, reads);
+    let read = |fake: &mut Fake| {
+        read_with(read_options(&f, &next, &c), fake, |saved, guest| {
+            assert!(saved.0.binding == b && *guest == next.guest);
+            Ok(next.clone())
+        })
+    };
+    let retained = read(&mut fake).unwrap();
+    assert_eq!(serde_json::to_vec(&retained).unwrap(), bytes);
+    assert_eq!(fake.reads, reads + 1);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fake.witness_present = false;
+    assert!(read(&mut fake).is_err());
+    fake.witness_present = true;
+    fake.changed_root = true;
+    assert!(read(&mut fake).is_err());
+    fake.changed_root = false;
+    fake.current.as_mut().unwrap().binding = b.clone();
+    assert!(read(&mut fake).is_err());
+    fake.current.as_mut().unwrap().binding = next.clone();
+    fake.replace_record = true;
+    assert!(read(&mut fake).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!((fake.created, fake.seeds), (1, 1));
 }
 impl Transport for Fake {
     fn root(&mut self, _: &Observation, _: Instant) -> Result<RootIdentity, CandidateError> {

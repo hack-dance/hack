@@ -1,12 +1,76 @@
 //! Installed tool + original Engine lease transport. A helper observation never
 //! grants durable promotion by itself.
 use super::*;
-use crate::provider::graph::native::persistent_data::{
-    tool::Installed,
-    witnessed::{ExpectedWitness, RootIdentity},
+use crate::provider::graph::{
+    native::{
+        Phase, journal,
+        persistent_data::{
+            tool::{self, Installed},
+            witnessed::{Enrollment, ExpectedWitness, Owner, RootIdentity},
+        },
+    },
+    storage_inventory,
 };
 use crate::provider::storage_root_witness::{Observation as Reply, Request};
 use enrollment::Transport as _;
+
+/// Bind only the run's in-memory reference to the live boot. The enrollment
+/// stays pinned to its original boot. A new consumer also passes the all-run
+/// retirement check in runtime before reservation, including the current boot.
+pub(in crate::provider::graph::native) fn binding_for_guest(
+    candidate: &Candidate,
+    owner: &Owner,
+    guest: &GuestIdentity,
+) -> Result<Binding, CandidateError> {
+    let Enrollment::Enrolled { volume, .. } = &owner.0.enrollment else {
+        return Err(refused());
+    };
+    let original = &owner.0.binding;
+    let mut binding = original.clone();
+    binding.guest.boot_id.clone_from(&guest.boot_id);
+    if binding.guest != *guest || !binding_valid(&binding) {
+        return Err(refused());
+    }
+    if binding == *original {
+        return Ok(binding);
+    }
+
+    // Persistent receipts stay in the bounded active inventory. Recheck the
+    // enrollment boot under the same provider lease when the owner is pinned for
+    // the witness read. A missing history is not evidence of a clean shutdown.
+    let mut confirmed = false;
+    for run in storage_inventory::runs(&candidate.state_root.join("run/native-graphs"))? {
+        let (prior, root, boot) =
+            journal::load_any_boot(candidate, &run, &guest.owner, &guest.boot_id)?;
+        if boot == journal::ReceiptBoot::Current {
+            continue;
+        }
+        let Some(saved) = prior.data.get(&original.scope.storage) else {
+            continue;
+        };
+        if saved.name() != volume.name {
+            continue;
+        }
+        tool::require_idle(&root)?;
+        let mut expected = original.clone();
+        expected.guest.boot_id.clone_from(&prior.boot);
+        if prior.phase != Phase::Removed
+            || saved.binding != expected
+            || !matches!(&saved.state, State::Enrolled { volume: same } if same == volume)
+        {
+            return Err(refused());
+        }
+        if prior.boot == original.guest.boot_id
+            && prior
+                .data_tool
+                .as_ref()
+                .is_some_and(|tool| tool.root.is_some() && tool.helper.is_some())
+        {
+            confirmed = true;
+        }
+    }
+    confirmed.then_some(binding).ok_or_else(refused)
+}
 
 pub(in crate::provider::graph::native) fn enroll(
     candidate: &Candidate,
@@ -55,7 +119,8 @@ pub(in crate::provider::graph::native) fn verify(
     let State::Enrolled { volume } = &reference.state else {
         return Err(refused());
     };
-    let owner = enrollment::witnessed::read_retained(
+    let owner = enrollment::witnessed::read_for_run(
+        candidate,
         enrollment::ReadOptions {
             state_root: &candidate.state_root,
             binding: &reference.binding,

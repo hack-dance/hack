@@ -1,7 +1,7 @@
 //! Production adapter under the existing provider mutation lease. This is cooperative
 //! exclusive creation, not an exclusive Docker endpoint. Every supported Engine creator
 //! holds the same original lock; direct same-user socket/guest writers are not serialized.
-//! No volume deletion, adoption, pending replay or guest rollover is implemented here.
+//! Reopening a retired enrollment never deletes, adopts, or reseeds a volume.
 
 use super::{enrollment, *};
 use crate::{Candidate, provider::engine::Engine};
@@ -368,10 +368,9 @@ pub(in crate::provider::graph::native) fn select_witnessed(
                 storage: name,
             },
         )?;
-        let existing = selected_owner.as_ref().map(|owner| owner.0.binding.clone());
-        let retained = existing.is_some();
-        let binding = match existing {
-            Some(binding) => binding,
+        let retained = selected_owner.is_some();
+        let binding = match &selected_owner {
+            Some(owner) => witnessed::binding_for_guest(candidate, owner, &guest)?,
             None => Binding {
                 scope: Scope {
                     namespace: namespace.into(),
@@ -386,9 +385,6 @@ pub(in crate::provider::graph::native) fn select_witnessed(
                 },
             },
         };
-        if binding.guest != guest {
-            return Err(refused());
-        }
         let prefix = format!("hkp-{namespace}-");
         let selected_name = enrollment::volume_name(&binding);
         for physical in &volume_names {

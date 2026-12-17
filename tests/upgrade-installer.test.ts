@@ -1,13 +1,18 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
   readFile,
+  readlink,
   realpath,
+  rename,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -34,6 +39,7 @@ import {
   downloadAndExtractRelease,
   installExtractedRelease,
 } from "../src/lib/self-update.ts";
+import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const roots: string[] = [];
@@ -334,6 +340,107 @@ test("v4 release layout downloads, verifies every payload and executes the selec
   );
   await expect(verifyReleaseDirectory(f.release)).rejects.toThrow("inventory");
 });
+test("a linked assets directory is identified without following it and a real directory can be retried", async () => {
+  const root = await scratch();
+  const { release } = await releaseFixture(root);
+  const assetsDir = join(root, "my assets");
+  const target = join(root, "managed");
+  const binaryPath = join(root, "bin", "hack");
+  await mkdir(join(root, "bin"));
+  await writeFile(binaryPath, "old CLI");
+  await mkdir(target);
+  await writeFile(join(target, "custom"), "original");
+  await symlink(target, assetsDir);
+  const opts = {
+    version: "4.3.1",
+    extractedReleaseDir: release,
+    binaryPath,
+    assetsDir,
+  };
+  const refused = await installExtractedRelease(opts);
+  expect(await readlink(assetsDir)).toBe(target);
+  expect(await readFile(binaryPath, "utf8")).toBe("old CLI");
+  expect(await readdir(target)).toEqual(["custom"]);
+  expect(refused.ok).toBe(false);
+  if (!refused.ok) {
+    expect(refused.error).toContain(assetsDir);
+    expect(refused.error).toContain("symlink");
+    expect(refused.error).toContain("real directory");
+    expect(refused.error).not.toContain(target);
+  }
+
+  await rename(assetsDir, join(root, "saved-link"));
+  await mkdir(assetsDir);
+  await writeFile(join(assetsDir, "custom"), "retained");
+  expect((await installExtractedRelease(opts)).ok).toBe(true);
+  expect(await readFile(join(assetsDir, "custom"), "utf8")).toBe("retained");
+  expect(await readFile(join(assetsDir, "schema.json"), "utf8")).toBe(
+    "new schema\n"
+  );
+  expect(await readFile(join(target, "custom"), "utf8")).toBe("original");
+});
+
+for (const kind of ["symlink", "fifo"]) {
+  test(`a nested assets ${kind} gets a safe path and recovery instructions`, async () => {
+    const root = await scratch();
+    const { release } = await releaseFixture(root);
+    const assetsDir = join(root, "assets");
+    const nested = join(assetsDir, "tools");
+    await mkdir(nested, { recursive: true });
+    const entry = join(nested, "input\nfile");
+    if (kind === "symlink") {
+      await symlink(join(root, "elsewhere"), entry);
+    } else {
+      expect(spawnSyncBounded(["mkfifo", entry]).exitCode).toBe(0);
+    }
+    const original = await lstat(entry);
+    const result = await installExtractedRelease({
+      version: "4.3.1",
+      extractedReleaseDir: release,
+      binaryPath: join(root, "bin", "hack"),
+      assetsDir,
+    });
+    expect((await lstat(entry)).ino).toBe(original.ino);
+    expect(await readdir(join(root, "bin"))).toEqual([]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error).toContain(join(nested, "input\\x0afile"));
+      expect(result.error).not.toContain("\n");
+      expect(result.error).toContain("outside the assets directory");
+    }
+  });
+}
+
+test.skipIf(process.getuid?.() === 0)(
+  "a read-only backup parent names the directory that needs write access",
+  async () => {
+    const root = await scratch();
+    const { release } = await releaseFixture(root);
+    const parent = join(root, "locked");
+    const assetsDir = join(parent, "assets");
+    await mkdir(assetsDir, { recursive: true });
+    await chmod(parent, 0o555);
+    try {
+      const result = await installExtractedRelease({
+        version: "4.3.1",
+        extractedReleaseDir: release,
+        binaryPath: join(root, "bin", "hack"),
+        assetsDir,
+      });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error).toContain(parent);
+        expect(result.error).toContain("backup");
+        expect(result.error).toContain("write access");
+      }
+      expect(await readdir(parent)).toEqual(["assets"]);
+      expect(await readdir(join(root, "bin"))).toEqual([]);
+    } finally {
+      await chmod(parent, 0o700);
+    }
+  }
+);
+
 for (const phase of [
   "staged",
   "assets-displaced",

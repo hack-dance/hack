@@ -1096,6 +1096,31 @@ test("reclaimReleaseBackups enforces safe completion, age, retention count, and 
   expect(
     await lstat(protectedAssetsPublished).catch(() => null)
   ).not.toBeNull();
+
+  // An operator may point the missing directory at the only remaining copy.
+  // Refusing that link must not first reclaim the backup it points to.
+  const savedAssets = join(protectedAssetsPublished, "assets");
+  await symlink(savedAssets, assetsDir);
+  const extractedReleaseDir = join(root, "release");
+  await mkdir(extractedReleaseDir);
+  const retry = {
+    binaryPath,
+    assetsDir,
+    extractedReleaseDir,
+    version: "5.0.0",
+    now: () => new Date("2026-12-12T12:00:00.000Z"),
+  };
+  await expect(publishRelease(retry)).rejects.toThrow();
+  expect(await readFile(join(savedAssets, "mutagen"), "utf8")).toBe("keep me");
+  await reclaimReleaseBackups(retry);
+  expect(await readFile(join(savedAssets, "mutagen"), "utf8")).toBe("keep me");
+
+  // A real root can still contain a link to the same copy.
+  await rm(assetsDir);
+  await mkdir(assetsDir);
+  await symlink(savedAssets, join(assetsDir, "custom"));
+  await expect(publishRelease(retry)).rejects.toThrow("link or special file");
+  expect(await readFile(join(savedAssets, "mutagen"), "utf8")).toBe("keep me");
 });
 
 test("recoverDisplacedReleaseAssets restores a single displaced assets dir and refuses ambiguous multiples", async () => {
@@ -1189,4 +1214,6 @@ test("hack update --help states backup location, retention count/age, safety lim
   expect(text).toContain("--tag");
   expect(text).toContain("SHA-256 digests");
   expect(text).toContain("non-regular installation targets");
+  expect(text).toContain("symlinks and special files");
+  expect(text).toContain("parent must be writable for backups");
 });

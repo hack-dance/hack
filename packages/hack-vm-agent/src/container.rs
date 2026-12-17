@@ -27,8 +27,16 @@ const MAX_COMBINED_OUTPUT_BYTES: usize = MAX_CONTAINER_OUTPUT_BYTES - 1024;
 pub const MAX_PERSISTENT_CONTAINERS: usize = 32;
 /// Maximum graceful stop wait budget in milliseconds (`0..=60_000`).
 pub const MAX_CONTAINER_GRACE_MS: u32 = 60_000;
-/// Maximum per-call blocking wait window in milliseconds accepted by `ContainerWait`.
+/// Maximum per-call blocking wait window in milliseconds accepted by `ContainerWait` and `ContainerWaitReady`.
 pub const MAX_CONTAINER_WAIT_TIMEOUT_MS: u32 = 30_000;
+/// Minimum in-guest health probe retry interval in milliseconds (`ContainerWaitReady`).
+pub const MIN_CONTAINER_HEALTH_INTERVAL_MS: u32 = 10;
+/// Maximum in-guest health probe retry interval in milliseconds (`ContainerWaitReady`).
+pub const MAX_CONTAINER_HEALTH_INTERVAL_MS: u32 = 1_000;
+/// Minimum per-probe execution timeout in milliseconds (`ContainerWaitReady`).
+pub const MIN_CONTAINER_HEALTH_PROBE_TIMEOUT_MS: u32 = 50;
+/// Maximum per-probe execution timeout in milliseconds (`ContainerWaitReady`).
+pub const MAX_CONTAINER_HEALTH_PROBE_TIMEOUT_MS: u32 = 5_000;
 /// Maximum simultaneous blocking `ContainerWait` RPCs permitted by the runtime (8, below the
 /// 16-peer listener connection cap so blocking waits alone cannot exhaust peer admission;
 /// other active or idle sessions still share the overall peer limit).
@@ -184,6 +192,44 @@ pub struct ContainerWaitOutcome {
     pub wait_us: u64,
 }
 
+/// Validated inputs for generation-bound in-guest readiness orchestration
+/// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerWaitReadyInput {
+    /// Strict container identifier (`[a-zA-Z0-9_-]{1,64}`).
+    pub id: String,
+    /// Monotonic boot-scoped generation captured at container start (`>= 1`).
+    pub generation: u64,
+    /// Health probe program and arguments (`argv[0]` non-empty).
+    pub argv: Vec<String>,
+    /// Environment entries in `KEY=VALUE` format.
+    pub env: Vec<String>,
+    /// Absolute working directory inside the container rootfs.
+    pub workdir: String,
+    /// Aggregate wait window in milliseconds (`1..=30_000`).
+    pub timeout_ms: u32,
+    /// Delay between failed probes in milliseconds (`10..=1_000`).
+    pub interval_ms: u32,
+    /// Maximum runtime of a single probe in milliseconds (`50..=5_000`).
+    pub probe_timeout_ms: u32,
+}
+
+/// Outcome returned by [`ContainerOps::wait_container_ready`]
+/// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerWaitReadyOutcome {
+    /// `true` iff the probe exited `0` while `(id, generation)` remained live.
+    pub ready: bool,
+    /// `true` iff `(id, generation)` exited before passing readiness.
+    pub container_exited: bool,
+    /// Container exit code if `container_exited`, last failed probe exit code on timeout, or `0`.
+    pub exit_code: i32,
+    /// Number of health probe executions attempted in this call.
+    pub attempts: u32,
+    /// Elapsed microseconds spent waiting.
+    pub wait_us: u64,
+}
+
 /// Validated inputs for executing a command inside a running persistent container (`ContainerExec`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerExecInput {
@@ -262,6 +308,16 @@ pub trait ContainerOps: Send + Sync {
         _generation: u64,
         _timeout_ms: u32,
     ) -> io::Result<ContainerWaitOutcome> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// Run bounded generation-bound in-guest health probes until the probe exits `0`, the
+    /// container exits, or `timeout_ms` elapses
+    /// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
+    fn wait_container_ready(
+        &self,
+        _input: &ContainerWaitReadyInput,
+    ) -> io::Result<ContainerWaitReadyOutcome> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
@@ -770,6 +826,42 @@ pub fn handle_container_wait(
             },
             wait_us: outcome.wait_us,
         },
+        Err(err) => map_container_error(err),
+    }
+}
+
+/// Handle `Request::ContainerWaitReady` via an injectable [`ContainerOps`] runtime boundary.
+pub fn handle_container_wait_ready(
+    ops: &dyn ContainerOps,
+    input: ContainerWaitReadyInput,
+) -> Response {
+    if !is_valid_container_id(&input.id)
+        || input.generation == 0
+        || validate_argv_env_workdir(&input.argv, &input.env, &input.workdir).is_err()
+        || !(1..=MAX_CONTAINER_WAIT_TIMEOUT_MS).contains(&input.timeout_ms)
+        || !(MIN_CONTAINER_HEALTH_INTERVAL_MS..=MAX_CONTAINER_HEALTH_INTERVAL_MS)
+            .contains(&input.interval_ms)
+        || !(MIN_CONTAINER_HEALTH_PROBE_TIMEOUT_MS..=MAX_CONTAINER_HEALTH_PROBE_TIMEOUT_MS)
+            .contains(&input.probe_timeout_ms)
+    {
+        return Response::Invalid {};
+    }
+    match ops.wait_container_ready(&input) {
+        Ok(outcome)
+            if !(outcome.ready && outcome.container_exited)
+                && (!outcome.ready || (outcome.exit_code == 0 && outcome.attempts > 0)) =>
+        {
+            Response::ContainerWaitReadyResult {
+                id: input.id,
+                generation: input.generation,
+                ready: outcome.ready,
+                container_exited: outcome.container_exited,
+                exit_code: outcome.exit_code.clamp(-128, 255),
+                attempts: outcome.attempts,
+                wait_us: outcome.wait_us,
+            }
+        }
+        Ok(_) => Response::Unknown {},
         Err(err) => map_container_error(err),
     }
 }
@@ -1657,6 +1749,35 @@ mod linux_runtime {
 
     #[cfg(test)]
     impl PersistentContainer {
+        pub(super) fn new_for_wait_ready_test(
+            generation: u64,
+            monitor_pid: libc::pid_t,
+            monitor_pidfd: Option<OwnedFd>,
+            container_pid: libc::pid_t,
+            container_pidfd: Option<OwnedFd>,
+        ) -> Self {
+            Self {
+                generation,
+                monitor_pid,
+                monitor_pidfd,
+                container_pid,
+                container_pidfd,
+                proc_dir_fd: None,
+                merged_dir: PathBuf::new(),
+                base_dir: PathBuf::new(),
+                rw_dir: PathBuf::new(),
+                mounts: Vec::new(),
+                cgroup_dir: None,
+                frozen: false,
+                exit_state: MonitorExitState::Running,
+                active_execs: 0,
+            }
+        }
+
+        pub(super) fn set_frozen_for_test(&mut self, frozen: bool) {
+            self.frozen = frozen;
+        }
+
         pub(super) fn new_for_wait_test(
             generation: u64,
             monitor_pid: libc::pid_t,
@@ -3803,6 +3924,746 @@ mod linux_runtime {
                 elapsed_us,
             })
         }
+
+        pub(super) fn wait_container_ready_with_probe<F>(
+            &self,
+            input: &ContainerWaitReadyInput,
+            mut run_probe: F,
+        ) -> io::Result<ContainerWaitReadyOutcome>
+        where
+            F: FnMut(u32) -> io::Result<ContainerExecOutcome>,
+        {
+            let wait_start = Instant::now();
+            let deadline = wait_start + Duration::from_millis(u64::from(input.timeout_ms));
+            let requested_generation = input.generation;
+
+            let (dup_monitor_pidfd, _waiter_guard) = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.admission_closed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    ));
+                }
+                let waiters_full = state.active_waiters >= MAX_CONCURRENT_CONTAINER_WAITERS;
+                let dup_pidfd = match state.slots.get_mut(&input.id) {
+                    None => return Err(io::Error::from(io::ErrorKind::NotFound)),
+                    Some(ContainerSlot::Starting | ContainerSlot::Stopping { .. }) => {
+                        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                    }
+                    Some(ContainerSlot::Active(ctr)) => {
+                        if ctr.generation != requested_generation {
+                            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                        }
+                        ctr.refresh_exit_status();
+                        match ctr.exit_state {
+                            MonitorExitState::Exited(code) => {
+                                let wait_us =
+                                    wait_start.elapsed().as_micros().min(u128::from(u64::MAX))
+                                        as u64;
+                                return Ok(ContainerWaitReadyOutcome {
+                                    ready: false,
+                                    container_exited: true,
+                                    exit_code: code,
+                                    attempts: 0,
+                                    wait_us,
+                                });
+                            }
+                            MonitorExitState::Unknown => {
+                                return Err(io::Error::other(
+                                    "container monitor exit status unavailable",
+                                ));
+                            }
+                            MonitorExitState::Running => {}
+                        }
+                        if ctr.frozen {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "container is frozen",
+                            ));
+                        }
+                        if waiters_full {
+                            return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+                        }
+                        ctr.monitor_pidfd
+                            .as_ref()
+                            .and_then(|fd| dup_fd_cloexec(fd).ok())
+                    }
+                };
+                state.active_waiters = state.active_waiters.saturating_add(1);
+                self.wake_waiters_test_helper();
+                let guard = WaiterSlotGuard {
+                    state: &self.state,
+                    changed: &self.changed,
+                };
+                (dup_pidfd, guard)
+            };
+
+            let wake_fd = self.shutdown_wake.as_ref().map(ContainerWakePipe::read_fd);
+            let mut poll_pidfd_active = dup_monitor_pidfd.is_some();
+            let interval = Duration::from_millis(u64::from(input.interval_ms));
+            let mut attempts: u32 = 0;
+            let mut last_exit_code: i32 = 0;
+
+            enum Pid1Liveness {
+                Alive,
+                Exited,
+                Unknown,
+            }
+
+            let check_pid1_liveness = |ctr: &PersistentContainer| -> Pid1Liveness {
+                let Some(ref pidfd) = ctr.container_pidfd else {
+                    return Pid1Liveness::Exited;
+                };
+                loop {
+                    let mut pfd = libc::pollfd {
+                        fd: pidfd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: Zero-timeout poll on pinned owned `container_pidfd`.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+                    if rc < 0 {
+                        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Pid1Liveness::Unknown;
+                    }
+                    if rc == 0 {
+                        return Pid1Liveness::Alive;
+                    }
+                    if (pfd.revents & libc::POLLNVAL) != 0 {
+                        return Pid1Liveness::Unknown;
+                    }
+                    if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                        return Pid1Liveness::Exited;
+                    }
+                    return Pid1Liveness::Unknown;
+                }
+            };
+
+            let inspect_live_state = |state: &mut ContainerRegistryState,
+                                      attempts: u32|
+             -> Result<
+                Pid1Liveness,
+                io::Result<ContainerWaitReadyOutcome>,
+            > {
+                if state.admission_closed {
+                    return Err(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    )));
+                }
+                match state.slots.get_mut(&input.id) {
+                    Some(ContainerSlot::Active(ctr)) if ctr.generation == requested_generation => {
+                        ctr.refresh_exit_status();
+                        match ctr.exit_state {
+                            MonitorExitState::Exited(code) => {
+                                let wait_us =
+                                    wait_start.elapsed().as_micros().min(u128::from(u64::MAX))
+                                        as u64;
+                                Err(Ok(ContainerWaitReadyOutcome {
+                                    ready: false,
+                                    container_exited: true,
+                                    exit_code: code,
+                                    attempts,
+                                    wait_us,
+                                }))
+                            }
+                            MonitorExitState::Unknown => Err(Err(io::Error::other(
+                                "container monitor exit status unavailable",
+                            ))),
+                            MonitorExitState::Running => {
+                                if ctr.frozen {
+                                    return Err(Err(io::Error::new(
+                                        io::ErrorKind::WouldBlock,
+                                        "container is frozen",
+                                    )));
+                                }
+                                Ok(check_pid1_liveness(ctr))
+                            }
+                        }
+                    }
+                    Some(_) => Err(Err(io::Error::from(io::ErrorKind::AlreadyExists))),
+                    None => Err(Err(io::Error::from(io::ErrorKind::NotFound))),
+                }
+            };
+
+            // Await authoritative monitor exit once container PID 1 has died (e.g. monitor is
+            // still propagating PID 1's exit status) until `deadline`, failing closed rather than
+            // returning `Ready` if the deadline elapses first.
+            let await_monitor_exit_until_deadline =
+                |poll_pidfd_active: &mut bool,
+                 attempts: u32|
+                 -> io::Result<ContainerWaitReadyOutcome> {
+                    loop {
+                        if self.shutdown_flag.load(Ordering::Acquire) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "agent shutting down",
+                            ));
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            let mut state = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Err(terminal) = inspect_live_state(&mut state, attempts) {
+                                return terminal;
+                            }
+                            return Err(io::Error::other(
+                                "container PID 1 exited before monitor exit status settled",
+                            ));
+                        }
+                        let mut pfds = [
+                            libc::pollfd {
+                                fd: if *poll_pidfd_active {
+                                    dup_monitor_pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+                                } else {
+                                    -1
+                                },
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: wake_fd.unwrap_or(-1),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        let can_block_full = *poll_pidfd_active && wake_fd.is_some();
+                        let poll_ms = if can_block_full {
+                            rem.as_nanos()
+                                .div_ceil(1_000_000)
+                                .clamp(1, i32::MAX as u128)
+                                as libc::c_int
+                        } else {
+                            rem.min(Duration::from_millis(5))
+                                .as_nanos()
+                                .div_ceil(1_000_000)
+                                .clamp(1, 5) as libc::c_int
+                        };
+                        // SAFETY: `pfds` contains valid owned/negative descriptors for `poll`.
+                        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
+                        if ready < 0 {
+                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            *poll_pidfd_active = false;
+                        } else if (pfds[0].revents & libc::POLLNVAL) != 0 {
+                            *poll_pidfd_active = false;
+                        }
+                        if self.shutdown_flag.load(Ordering::Acquire)
+                            || (pfds[1].revents & libc::POLLIN) != 0
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "agent shutting down",
+                            ));
+                        }
+                        let pidfd_ready = ready > 0
+                            && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR))
+                                != 0;
+                        let mut state = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Err(terminal) = inspect_live_state(&mut state, attempts) {
+                            return terminal;
+                        }
+                        drop(state);
+                        if pidfd_ready {
+                            let rem_after = deadline.saturating_duration_since(Instant::now());
+                            if !rem_after.is_zero() {
+                                thread::sleep(Duration::from_millis(1).min(rem_after));
+                            }
+                        }
+                    }
+                };
+
+            loop {
+                if self.shutdown_flag.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Err(terminal) = inspect_live_state(&mut state, attempts) {
+                        return terminal;
+                    }
+                    let wait_us = wait_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                    return Ok(ContainerWaitReadyOutcome {
+                        ready: false,
+                        container_exited: false,
+                        exit_code: last_exit_code,
+                        attempts,
+                        wait_us,
+                    });
+                }
+
+                let rem_ms = u32::try_from(remaining.as_millis().clamp(1, u128::from(u32::MAX)))
+                    .unwrap_or(u32::MAX);
+                let probe_timeout_ms = input.probe_timeout_ms.min(rem_ms).max(1);
+
+                match run_probe(probe_timeout_ms) {
+                    Ok(probe_res) => {
+                        attempts = attempts.saturating_add(1);
+                        let pid1_liveness = {
+                            let mut state = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            match inspect_live_state(&mut state, attempts) {
+                                Ok(live) => live,
+                                Err(terminal) => return terminal,
+                            }
+                        };
+                        match pid1_liveness {
+                            Pid1Liveness::Exited => {
+                                return await_monitor_exit_until_deadline(
+                                    &mut poll_pidfd_active,
+                                    attempts,
+                                );
+                            }
+                            Pid1Liveness::Unknown => {
+                                return Err(io::Error::other(
+                                    "container PID 1 liveness could not be verified",
+                                ));
+                            }
+                            Pid1Liveness::Alive => {}
+                        }
+                        if probe_res.exit_code == 0 {
+                            let wait_us =
+                                wait_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                            if Instant::now() > deadline {
+                                return Ok(ContainerWaitReadyOutcome {
+                                    ready: false,
+                                    container_exited: false,
+                                    exit_code: last_exit_code,
+                                    attempts,
+                                    wait_us,
+                                });
+                            }
+                            return Ok(ContainerWaitReadyOutcome {
+                                ready: true,
+                                container_exited: false,
+                                exit_code: 0,
+                                attempts,
+                                wait_us,
+                            });
+                        }
+                        last_exit_code = probe_res.exit_code;
+                    }
+                    Err(err) => {
+                        let pid1_liveness = {
+                            let mut state = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            match inspect_live_state(&mut state, attempts) {
+                                Ok(live) => live,
+                                Err(terminal) => return terminal,
+                            }
+                        };
+                        if matches!(pid1_liveness, Pid1Liveness::Exited) {
+                            return await_monitor_exit_until_deadline(
+                                &mut poll_pidfd_active,
+                                attempts,
+                            );
+                        }
+                        match err.kind() {
+                            io::ErrorKind::InvalidInput
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::AlreadyExists => return Err(err),
+                            _ => {
+                                last_exit_code = -1;
+                            }
+                        }
+                    }
+                }
+
+                // Event-driven interval sleep: wakes immediately on monitor exit or shutdown
+                // without burning host RPCs or `ContainerPs` polls.
+                let sleep_rem = deadline.saturating_duration_since(Instant::now());
+                if sleep_rem.is_zero() {
+                    continue;
+                }
+                let sleep_until = Instant::now() + interval.min(sleep_rem);
+                loop {
+                    if self.shutdown_flag.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "agent shutting down",
+                        ));
+                    }
+                    let wait_rem = sleep_until.saturating_duration_since(Instant::now());
+                    if wait_rem.is_zero() {
+                        break;
+                    }
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: if poll_pidfd_active {
+                                dup_monitor_pidfd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+                            } else {
+                                -1
+                            },
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_fd.unwrap_or(-1),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let can_block_full = poll_pidfd_active && wake_fd.is_some();
+                    let poll_ms = if can_block_full {
+                        wait_rem
+                            .as_nanos()
+                            .div_ceil(1_000_000)
+                            .clamp(1, i32::MAX as u128) as libc::c_int
+                    } else {
+                        wait_rem
+                            .min(Duration::from_millis(5))
+                            .as_nanos()
+                            .div_ceil(1_000_000)
+                            .clamp(1, 5) as libc::c_int
+                    };
+                    // SAFETY: `pfds` contains valid owned/negative descriptors for the `poll` call.
+                    let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
+                    if ready < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        poll_pidfd_active = false;
+                    } else if (pfds[0].revents & libc::POLLNVAL) != 0 {
+                        poll_pidfd_active = false;
+                    }
+                    if self.shutdown_flag.load(Ordering::Acquire)
+                        || (pfds[1].revents & libc::POLLIN) != 0
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "agent shutting down",
+                        ));
+                    }
+                    let pidfd_ready = ready > 0
+                        && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
+                    if pidfd_ready || !can_block_full {
+                        let pid1_liveness = {
+                            let mut state = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            match inspect_live_state(&mut state, attempts) {
+                                Ok(live) => live,
+                                Err(terminal) => return terminal,
+                            }
+                        };
+                        if matches!(pid1_liveness, Pid1Liveness::Exited) {
+                            return await_monitor_exit_until_deadline(
+                                &mut poll_pidfd_active,
+                                attempts,
+                            );
+                        }
+                        if pidfd_ready {
+                            let rem = sleep_until.saturating_duration_since(Instant::now());
+                            if !rem.is_zero() {
+                                thread::sleep(Duration::from_millis(1).min(rem));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn exec_container_inner(
+            &self,
+            input: &ContainerExecInput,
+            expected_generation: Option<u64>,
+        ) -> io::Result<ContainerExecOutcome> {
+            let (ipc_fd, uts_fd, pid_fd, mnt_fd, root_fd, merged_dir, container_cgroup) = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.admission_closed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    ));
+                }
+                let Some(slot) = state.slots.get_mut(&input.id) else {
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                };
+                let ContainerSlot::Active(ctr) = slot else {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                };
+                if let Some(expected_gen) = expected_generation
+                    && ctr.generation != expected_gen
+                {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                }
+                ctr.refresh_exit_status();
+                if !ctr.exit_state.is_running() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "container has already exited",
+                    ));
+                }
+                if ctr.frozen {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "container is frozen",
+                    ));
+                }
+                let (Some(container_pidfd), Some(proc_dir_fd)) =
+                    (&ctr.container_pidfd, &ctr.proc_dir_fd)
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "container has already exited",
+                    ));
+                };
+                if let Err(err) = pidfd_send_signal(container_pidfd, 0) {
+                    if err.raw_os_error() == Some(libc::ESRCH) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "container has already exited",
+                        ));
+                    }
+                    return Err(err);
+                }
+
+                let proc_fd = proc_dir_fd.as_raw_fd();
+                let open_ns = |rel: &CStr, is_dir: bool| -> io::Result<OwnedFd> {
+                    openat_readonly_cloexec(proc_fd, rel, is_dir).map_err(|err| {
+                        if err.kind() == io::ErrorKind::NotFound {
+                            io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "container exited before setns",
+                            )
+                        } else {
+                            err
+                        }
+                    })
+                };
+                let ipc_fd = open_ns(c"ns/ipc", false)?;
+                let uts_fd = open_ns(c"ns/uts", false)?;
+                let pid_fd = open_ns(c"ns/pid", false)?;
+                let mnt_fd = open_ns(c"ns/mnt", false)?;
+                let root_fd = open_ns(c"root", true)?;
+
+                ctr.active_execs += 1;
+                (
+                    ipc_fd,
+                    uts_fd,
+                    pid_fd,
+                    mnt_fd,
+                    root_fd,
+                    ctr.merged_dir.clone(),
+                    ctr.cgroup_dir.clone(),
+                )
+            };
+            let _exec_guard = ExecAdmissionGuard {
+                state: &self.state,
+                changed: &self.changed,
+                id: input.id.clone(),
+            };
+
+            let exec_seq = CONTAINER_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let (exec_cgroup_guard, cgroup_procs_cstr) = match container_cgroup.as_deref() {
+                Some(parent_cg) => {
+                    let (leaf, procs_cstr) = setup_exec_child_cgroup_leaf(parent_cg, exec_seq)?;
+                    (ExecCgroupGuard::new(Some(leaf)), Some(procs_cstr))
+                }
+                None => (ExecCgroupGuard::new(None), None),
+            };
+
+            let resolved_exec =
+                resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
+            let exec_cstr = CString::new(resolved_exec)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let argv_cstrings: Vec<CString> = input
+                .argv
+                .iter()
+                .map(|a| CString::new(a.as_str()))
+                .collect::<Result<_, _>>()
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let mut argv_ptrs: Vec<*const libc::c_char> =
+                argv_cstrings.iter().map(|s| s.as_ptr()).collect();
+            argv_ptrs.push(std::ptr::null());
+
+            let effective_env = build_container_env(&input.env);
+            let env_cstrings: Vec<CString> = effective_env
+                .iter()
+                .map(|e| CString::new(e.as_str()))
+                .collect::<Result<_, _>>()
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let mut env_ptrs: Vec<*const libc::c_char> =
+                env_cstrings.iter().map(|s| s.as_ptr()).collect();
+            env_ptrs.push(std::ptr::null());
+
+            let workdir_cstr = CString::new(input.workdir.as_str())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let privilege_policy = WorkloadPrivilegePolicy::default_unprivileged();
+
+            let (stdout_r, stdout_w) = create_cloexec_pipe()?;
+            let (stderr_r, stderr_w) = create_cloexec_pipe()?;
+            let (err_r, err_w) = create_cloexec_pipe()?;
+
+            let exec_start = Instant::now();
+            // SAFETY: Post-fork child executes only async-signal-safe syscalls on pre-allocated data.
+            let child_pid = unsafe { libc::fork() };
+            if child_pid < 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            if child_pid == 0 {
+                let out_w_fd = stdout_w.as_raw_fd();
+                let err_stream_w_fd = stderr_w.as_raw_fd();
+                let err_pipe_w_fd = err_w.as_raw_fd();
+
+                // SAFETY: Child A is single-threaded and only invokes raw POSIX/Linux syscalls.
+                unsafe {
+                    let _ = libc::setpgid(0, 0);
+                    let _ = libc::close(stdout_r.as_raw_fd());
+                    let _ = libc::close(stderr_r.as_raw_fd());
+                    let _ = libc::close(err_r.as_raw_fd());
+
+                    if let Some(ref cg_procs) = cgroup_procs_cstr {
+                        attach_self_to_cgroup(cg_procs, err_pipe_w_fd);
+                    }
+
+                    if libc::setns(ipc_fd.as_raw_fd(), libc::CLONE_NEWIPC) != 0
+                        || libc::setns(uts_fd.as_raw_fd(), libc::CLONE_NEWUTS) != 0
+                        || libc::setns(pid_fd.as_raw_fd(), libc::CLONE_NEWPID) != 0
+                        || libc::setns(mnt_fd.as_raw_fd(), libc::CLONE_NEWNS) != 0
+                    {
+                        report_err_and_exit(err_pipe_w_fd, STAGE_SETNS);
+                    }
+
+                    // Enter the container's chroot rootfs (fs_struct is not inherited from mount ns).
+                    if libc::fchdir(root_fd.as_raw_fd()) != 0 {
+                        report_err_and_exit(err_pipe_w_fd, STAGE_CHDIR_ROOT);
+                    }
+                    if libc::chroot(c".".as_ptr()) != 0 {
+                        report_err_and_exit(err_pipe_w_fd, STAGE_CHROOT);
+                    }
+                    if libc::chdir(c"/".as_ptr()) != 0 {
+                        report_err_and_exit(err_pipe_w_fd, STAGE_CHDIR_ROOT);
+                    }
+
+                    // Fork again so grandchild B joins the target PID namespace.
+                    let gpid = libc::fork();
+                    if gpid < 0 {
+                        report_err_and_exit(err_pipe_w_fd, STAGE_FORK2);
+                    }
+                    if gpid == 0 {
+                        let _ = libc::prctl(
+                            libc::PR_SET_PDEATHSIG,
+                            libc::SIGKILL as libc::c_ulong,
+                            0,
+                            0,
+                            0,
+                        );
+
+                        if libc::chdir(workdir_cstr.as_ptr()) != 0 {
+                            report_err_and_exit(err_pipe_w_fd, STAGE_WORKDIR);
+                        }
+
+                        let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                        if devnull_fd > 0 {
+                            let _ = libc::dup2(devnull_fd, 0);
+                            let _ = libc::close(devnull_fd);
+                        }
+                        if out_w_fd != 1 {
+                            let _ = libc::dup2(out_w_fd, 1);
+                            let _ = libc::close(out_w_fd);
+                        } else {
+                            clear_cloexec(1);
+                        }
+                        if err_stream_w_fd != 2 {
+                            let _ = libc::dup2(err_stream_w_fd, 2);
+                            let _ = libc::close(err_stream_w_fd);
+                        } else {
+                            clear_cloexec(2);
+                        }
+
+                        let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                        let _ = libc::signal(libc::SIGINT, libc::SIG_DFL);
+                        let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                        let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+
+                        apply_workload_privileges(privilege_policy, err_pipe_w_fd);
+
+                        libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                        report_err_and_exit(err_pipe_w_fd, STAGE_EXEC);
+                    }
+
+                    let _ = libc::close(out_w_fd);
+                    let _ = libc::close(err_stream_w_fd);
+                    let _ = libc::close(err_pipe_w_fd);
+                    close_inherited_fds_from(3);
+
+                    let mut status: libc::c_int = 0;
+                    loop {
+                        let waited = libc::waitpid(gpid, &mut status, 0);
+                        if waited < 0 {
+                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            libc::_exit(1);
+                        }
+                        break;
+                    }
+                    libc::_exit(decode_wait_status(status));
+                }
+            }
+
+            drop(stdout_w);
+            drop(stderr_w);
+            drop(err_w);
+            drop(ipc_fd);
+            drop(uts_fd);
+            drop(pid_fd);
+            drop(mnt_fd);
+            drop(root_fd);
+
+            let (exit_code, stdout, stderr, exec_us) = collect_child_io_and_wait(
+                child_pid,
+                ChildPipes {
+                    stdout_r,
+                    stderr_r,
+                    err_r,
+                },
+                ChildCollectOptions {
+                    cgroup_dir: exec_cgroup_guard.as_deref(),
+                    cancel: Some(&self.shutdown_flag),
+                    exec_start,
+                    timeout_ms: input.timeout_ms,
+                    max_output_bytes: input.max_output_bytes,
+                },
+            )?;
+
+            Ok(ContainerExecOutcome {
+                exit_code,
+                stdout,
+                stderr,
+                exec_us,
+            })
+        }
     }
 
     impl ContainerOps for OsContainerRuntime {
@@ -4725,277 +5586,27 @@ mod linux_runtime {
             }
         }
 
-        fn exec_container(&self, input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
-            let (ipc_fd, uts_fd, pid_fd, mnt_fd, root_fd, merged_dir, container_cgroup) = {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state.admission_closed {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "agent shutting down",
-                    ));
-                }
-                let Some(slot) = state.slots.get_mut(&input.id) else {
-                    return Err(io::Error::from(io::ErrorKind::NotFound));
-                };
-                let ContainerSlot::Active(ctr) = slot else {
-                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-                };
-                ctr.refresh_exit_status();
-                if !ctr.exit_state.is_running() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "container has already exited",
-                    ));
-                }
-                if ctr.frozen {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "container is frozen",
-                    ));
-                }
-                let (Some(container_pidfd), Some(proc_dir_fd)) =
-                    (&ctr.container_pidfd, &ctr.proc_dir_fd)
-                else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "container has already exited",
-                    ));
-                };
-                if let Err(err) = pidfd_send_signal(container_pidfd, 0) {
-                    if err.raw_os_error() == Some(libc::ESRCH) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "container has already exited",
-                        ));
-                    }
-                    return Err(err);
-                }
-
-                let proc_fd = proc_dir_fd.as_raw_fd();
-                let open_ns = |rel: &CStr, is_dir: bool| -> io::Result<OwnedFd> {
-                    openat_readonly_cloexec(proc_fd, rel, is_dir).map_err(|err| {
-                        if err.kind() == io::ErrorKind::NotFound {
-                            io::Error::new(
-                                io::ErrorKind::BrokenPipe,
-                                "container exited before setns",
-                            )
-                        } else {
-                            err
-                        }
-                    })
-                };
-                let ipc_fd = open_ns(c"ns/ipc", false)?;
-                let uts_fd = open_ns(c"ns/uts", false)?;
-                let pid_fd = open_ns(c"ns/pid", false)?;
-                let mnt_fd = open_ns(c"ns/mnt", false)?;
-                let root_fd = open_ns(c"root", true)?;
-
-                ctr.active_execs += 1;
-                (
-                    ipc_fd,
-                    uts_fd,
-                    pid_fd,
-                    mnt_fd,
-                    root_fd,
-                    ctr.merged_dir.clone(),
-                    ctr.cgroup_dir.clone(),
+        fn wait_container_ready(
+            &self,
+            input: &ContainerWaitReadyInput,
+        ) -> io::Result<ContainerWaitReadyOutcome> {
+            self.wait_container_ready_with_probe(input, |probe_timeout_ms| {
+                self.exec_container_inner(
+                    &ContainerExecInput {
+                        id: input.id.clone(),
+                        argv: input.argv.clone(),
+                        env: input.env.clone(),
+                        workdir: input.workdir.clone(),
+                        timeout_ms: probe_timeout_ms,
+                        max_output_bytes: 0,
+                    },
+                    Some(input.generation),
                 )
-            };
-            let _exec_guard = ExecAdmissionGuard {
-                state: &self.state,
-                changed: &self.changed,
-                id: input.id.clone(),
-            };
-
-            // Give each exec its own isolated child leaf beneath the container's parent cgroup so
-            // exec processes stay subject to the container's aggregate `memory.max`,
-            // `memory.current`, and `cgroup.freeze`, while exec timeout/error `cgroup.kill` only
-            // targets this exec leaf and can NEVER kill PID 1 or sibling concurrent execs.
-            // Fail closed if creating the required child leaf fails.
-            let exec_seq = CONTAINER_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let (exec_cgroup_guard, cgroup_procs_cstr) = match container_cgroup.as_deref() {
-                Some(parent_cg) => {
-                    let (leaf, procs_cstr) = setup_exec_child_cgroup_leaf(parent_cg, exec_seq)?;
-                    (ExecCgroupGuard::new(Some(leaf)), Some(procs_cstr))
-                }
-                None => (ExecCgroupGuard::new(None), None),
-            };
-
-            let resolved_exec =
-                resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
-            let exec_cstr = CString::new(resolved_exec)
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let argv_cstrings: Vec<CString> = input
-                .argv
-                .iter()
-                .map(|a| CString::new(a.as_str()))
-                .collect::<Result<_, _>>()
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let mut argv_ptrs: Vec<*const libc::c_char> =
-                argv_cstrings.iter().map(|s| s.as_ptr()).collect();
-            argv_ptrs.push(std::ptr::null());
-
-            let effective_env = build_container_env(&input.env);
-            let env_cstrings: Vec<CString> = effective_env
-                .iter()
-                .map(|e| CString::new(e.as_str()))
-                .collect::<Result<_, _>>()
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let mut env_ptrs: Vec<*const libc::c_char> =
-                env_cstrings.iter().map(|s| s.as_ptr()).collect();
-            env_ptrs.push(std::ptr::null());
-
-            let workdir_cstr = CString::new(input.workdir.as_str())
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let privilege_policy = WorkloadPrivilegePolicy::default_unprivileged();
-
-            let (stdout_r, stdout_w) = create_cloexec_pipe()?;
-            let (stderr_r, stderr_w) = create_cloexec_pipe()?;
-            let (err_r, err_w) = create_cloexec_pipe()?;
-
-            let exec_start = Instant::now();
-            // SAFETY: Post-fork child executes only async-signal-safe syscalls on pre-allocated data.
-            let child_pid = unsafe { libc::fork() };
-            if child_pid < 0 {
-                return Err(io::Error::last_os_error());
-            }
-
-            if child_pid == 0 {
-                let out_w_fd = stdout_w.as_raw_fd();
-                let err_stream_w_fd = stderr_w.as_raw_fd();
-                let err_pipe_w_fd = err_w.as_raw_fd();
-
-                // SAFETY: Child A is single-threaded and only invokes raw POSIX/Linux syscalls.
-                unsafe {
-                    let _ = libc::setpgid(0, 0);
-                    let _ = libc::close(stdout_r.as_raw_fd());
-                    let _ = libc::close(stderr_r.as_raw_fd());
-                    let _ = libc::close(err_r.as_raw_fd());
-
-                    if let Some(ref cg_procs) = cgroup_procs_cstr {
-                        attach_self_to_cgroup(cg_procs, err_pipe_w_fd);
-                    }
-
-                    if libc::setns(ipc_fd.as_raw_fd(), libc::CLONE_NEWIPC) != 0
-                        || libc::setns(uts_fd.as_raw_fd(), libc::CLONE_NEWUTS) != 0
-                        || libc::setns(pid_fd.as_raw_fd(), libc::CLONE_NEWPID) != 0
-                        || libc::setns(mnt_fd.as_raw_fd(), libc::CLONE_NEWNS) != 0
-                    {
-                        report_err_and_exit(err_pipe_w_fd, STAGE_SETNS);
-                    }
-
-                    // Enter the container's chroot rootfs (fs_struct is not inherited from mount ns).
-                    if libc::fchdir(root_fd.as_raw_fd()) != 0 {
-                        report_err_and_exit(err_pipe_w_fd, STAGE_CHDIR_ROOT);
-                    }
-                    if libc::chroot(c".".as_ptr()) != 0 {
-                        report_err_and_exit(err_pipe_w_fd, STAGE_CHROOT);
-                    }
-                    if libc::chdir(c"/".as_ptr()) != 0 {
-                        report_err_and_exit(err_pipe_w_fd, STAGE_CHDIR_ROOT);
-                    }
-
-                    // Fork again so grandchild B joins the target PID namespace.
-                    let gpid = libc::fork();
-                    if gpid < 0 {
-                        report_err_and_exit(err_pipe_w_fd, STAGE_FORK2);
-                    }
-                    if gpid == 0 {
-                        let _ = libc::prctl(
-                            libc::PR_SET_PDEATHSIG,
-                            libc::SIGKILL as libc::c_ulong,
-                            0,
-                            0,
-                            0,
-                        );
-
-                        if libc::chdir(workdir_cstr.as_ptr()) != 0 {
-                            report_err_and_exit(err_pipe_w_fd, STAGE_WORKDIR);
-                        }
-
-                        let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-                        if devnull_fd > 0 {
-                            let _ = libc::dup2(devnull_fd, 0);
-                            let _ = libc::close(devnull_fd);
-                        }
-                        if out_w_fd != 1 {
-                            let _ = libc::dup2(out_w_fd, 1);
-                            let _ = libc::close(out_w_fd);
-                        } else {
-                            clear_cloexec(1);
-                        }
-                        if err_stream_w_fd != 2 {
-                            let _ = libc::dup2(err_stream_w_fd, 2);
-                            let _ = libc::close(err_stream_w_fd);
-                        } else {
-                            clear_cloexec(2);
-                        }
-
-                        let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-                        let _ = libc::signal(libc::SIGINT, libc::SIG_DFL);
-                        let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
-                        let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
-
-                        apply_workload_privileges(privilege_policy, err_pipe_w_fd);
-
-                        libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
-                        report_err_and_exit(err_pipe_w_fd, STAGE_EXEC);
-                    }
-
-                    let _ = libc::close(out_w_fd);
-                    let _ = libc::close(err_stream_w_fd);
-                    let _ = libc::close(err_pipe_w_fd);
-                    close_inherited_fds_from(3);
-
-                    let mut status: libc::c_int = 0;
-                    loop {
-                        let waited = libc::waitpid(gpid, &mut status, 0);
-                        if waited < 0 {
-                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            libc::_exit(1);
-                        }
-                        break;
-                    }
-                    libc::_exit(decode_wait_status(status));
-                }
-            }
-
-            drop(stdout_w);
-            drop(stderr_w);
-            drop(err_w);
-            drop(ipc_fd);
-            drop(uts_fd);
-            drop(pid_fd);
-            drop(mnt_fd);
-            drop(root_fd);
-
-            let (exit_code, stdout, stderr, exec_us) = collect_child_io_and_wait(
-                child_pid,
-                ChildPipes {
-                    stdout_r,
-                    stderr_r,
-                    err_r,
-                },
-                ChildCollectOptions {
-                    cgroup_dir: exec_cgroup_guard.as_deref(),
-                    cancel: Some(&self.shutdown_flag),
-                    exec_start,
-                    timeout_ms: input.timeout_ms,
-                    max_output_bytes: input.max_output_bytes,
-                },
-            )?;
-
-            Ok(ContainerExecOutcome {
-                exit_code,
-                stdout,
-                stderr,
-                exec_us,
             })
+        }
+
+        fn exec_container(&self, input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
+            self.exec_container_inner(input, None)
         }
 
         fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
@@ -8212,5 +8823,469 @@ mod tests {
         );
         assert_eq!(ctr3.exit_code_for_test(), Some(137));
         assert!(t3.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn handle_container_wait_ready_validates_inputs_and_maps_outcomes() {
+        struct ReadyMock {
+            result: fn(&ContainerWaitReadyInput) -> io::Result<ContainerWaitReadyOutcome>,
+        }
+        impl ContainerOps for ReadyMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                unreachable!()
+            }
+            fn wait_container_ready(
+                &self,
+                input: &ContainerWaitReadyInput,
+            ) -> io::Result<ContainerWaitReadyOutcome> {
+                (self.result)(input)
+            }
+        }
+
+        let valid_input = || ContainerWaitReadyInput {
+            id: "postgres".into(),
+            generation: 3,
+            argv: vec!["pg_isready".into()],
+            env: vec!["PGUSER=postgres".into()],
+            workdir: "/".into(),
+            timeout_ms: 1_000,
+            interval_ms: 20,
+            probe_timeout_ms: 500,
+        };
+
+        let ok_mock = ReadyMock {
+            result: |_| {
+                Ok(ContainerWaitReadyOutcome {
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 0,
+                    attempts: 3,
+                    wait_us: 45_000,
+                })
+            },
+        };
+
+        // Invalid fields rejected before calling backend.
+        let mut bad_gen = valid_input();
+        bad_gen.generation = 0;
+        assert_eq!(
+            handle_container_wait_ready(&ok_mock, bad_gen),
+            Response::Invalid {}
+        );
+        let mut bad_interval = valid_input();
+        bad_interval.interval_ms = 5;
+        assert_eq!(
+            handle_container_wait_ready(&ok_mock, bad_interval),
+            Response::Invalid {}
+        );
+        let mut bad_probe = valid_input();
+        bad_probe.probe_timeout_ms = 25;
+        assert_eq!(
+            handle_container_wait_ready(&ok_mock, bad_probe),
+            Response::Invalid {}
+        );
+        let mut bad_argv = valid_input();
+        bad_argv.argv.clear();
+        assert_eq!(
+            handle_container_wait_ready(&ok_mock, bad_argv),
+            Response::Invalid {}
+        );
+
+        assert_eq!(
+            handle_container_wait_ready(&ok_mock, valid_input()),
+            Response::ContainerWaitReadyResult {
+                id: "postgres".into(),
+                generation: 3,
+                ready: true,
+                container_exited: false,
+                exit_code: 0,
+                attempts: 3,
+                wait_us: 45_000,
+            }
+        );
+
+        // Contradictory backend states map to Response::Unknown instead of being silently normalized:
+        // (1) ready && container_exited, (2) ready && exit_code != 0, (3) ready && attempts == 0.
+        for bad_result in [
+            (|_| {
+                Ok(ContainerWaitReadyOutcome {
+                    ready: true,
+                    container_exited: true,
+                    exit_code: 0,
+                    attempts: 1,
+                    wait_us: 10,
+                })
+            }) as fn(&ContainerWaitReadyInput) -> io::Result<ContainerWaitReadyOutcome>,
+            |_| {
+                Ok(ContainerWaitReadyOutcome {
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 1,
+                    attempts: 1,
+                    wait_us: 10,
+                })
+            },
+            |_| {
+                Ok(ContainerWaitReadyOutcome {
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 0,
+                    attempts: 0,
+                    wait_us: 10,
+                })
+            },
+        ] {
+            let mock = ReadyMock { result: bad_result };
+            assert_eq!(
+                handle_container_wait_ready(&mock, valid_input()),
+                Response::Unknown {}
+            );
+        }
+
+        // Error mappings: Absent, Conflict, Full, Unknown.
+        for (err_kind, expected) in [
+            (io::ErrorKind::NotFound, Response::Absent {}),
+            (io::ErrorKind::AlreadyExists, Response::Conflict {}),
+            (io::ErrorKind::OutOfMemory, Response::Full {}),
+            (io::ErrorKind::Other, Response::Unknown {}),
+        ] {
+            let mock = ReadyMock {
+                result: match err_kind {
+                    io::ErrorKind::NotFound => |_| Err(io::Error::from(io::ErrorKind::NotFound)),
+                    io::ErrorKind::AlreadyExists => {
+                        |_| Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                    }
+                    io::ErrorKind::OutOfMemory => {
+                        |_| Err(io::Error::from(io::ErrorKind::OutOfMemory))
+                    }
+                    _ => |_| Err(io::Error::other("unknown")),
+                },
+            };
+            assert_eq!(handle_container_wait_ready(&mock, valid_input()), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn os_wait_container_ready_polls_probes_wakes_on_pidfd_exit_caps_waiters_and_handles_shutdown_and_unknown()
+     {
+        use std::{
+            os::fd::{AsRawFd, FromRawFd, OwnedFd},
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+
+        fn insert_ready_slot(
+            runtime: &OsContainerRuntime,
+            id: &str,
+            generation: u64,
+            monitor_pid: libc::pid_t,
+            container_pid: libc::pid_t,
+        ) {
+            let mon_pidfd =
+                linux_runtime::pidfd_open_cloexec(monitor_pid).expect("pidfd_open monitor");
+            let ctr_pidfd =
+                linux_runtime::pidfd_open_cloexec(container_pid).expect("pidfd_open container");
+            let mut state = runtime.state.lock().unwrap();
+            state.slots.insert(
+                id.to_owned(),
+                linux_runtime::ContainerSlot::Active(
+                    linux_runtime::PersistentContainer::new_for_wait_ready_test(
+                        generation,
+                        monitor_pid,
+                        Some(mon_pidfd),
+                        container_pid,
+                        Some(ctr_pidfd),
+                    ),
+                ),
+            );
+        }
+
+        // Spawn distinct monitor -> PID 1 pair where PID 1 exits with `exit_code` when
+        // `pid1_release` closes, monitor notifies `pid1_dead_r`, and monitor delays its own
+        // exit until `monitor_release` closes (deterministically opening the P1-2 window).
+        fn spawn_distinct_monitor_and_pid1(
+            exit_code: i32,
+        ) -> (libc::pid_t, libc::pid_t, OwnedFd, OwnedFd, OwnedFd) {
+            let mk_pipe = || {
+                let mut fds = [0 as libc::c_int; 2];
+                assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+                (unsafe { OwnedFd::from_raw_fd(fds[0]) }, unsafe {
+                    OwnedFd::from_raw_fd(fds[1])
+                })
+            };
+            let (pid_r, pid_w) = mk_pipe();
+            let (pid1_rel_r, pid1_rel_w) = mk_pipe();
+            let (pid1_dead_r, pid1_dead_w) = mk_pipe();
+            let (mon_rel_r, mon_rel_w) = mk_pipe();
+
+            let monitor_pid = unsafe { libc::fork() };
+            assert!(monitor_pid >= 0);
+            if monitor_pid == 0 {
+                unsafe {
+                    let _ = libc::setpgid(0, 0);
+                    let pid1_rel_r_fd = pid1_rel_r.as_raw_fd();
+                    let pid_w_fd = pid_w.as_raw_fd();
+                    let pid1_dead_w_fd = pid1_dead_w.as_raw_fd();
+                    let mon_rel_r_fd = mon_rel_r.as_raw_fd();
+                    libc::close(pid_r.as_raw_fd());
+                    libc::close(pid1_rel_w.as_raw_fd());
+                    libc::close(pid1_dead_r.as_raw_fd());
+                    libc::close(mon_rel_w.as_raw_fd());
+
+                    let child_pid = libc::fork();
+                    if child_pid < 0 {
+                        libc::_exit(99);
+                    }
+                    if child_pid == 0 {
+                        libc::close(pid_w_fd);
+                        libc::close(pid1_dead_w_fd);
+                        libc::close(mon_rel_r_fd);
+                        let mut b = [0u8; 1];
+                        let _ = libc::read(pid1_rel_r_fd, b.as_mut_ptr().cast(), 1);
+                        libc::_exit(exit_code);
+                    }
+                    libc::close(pid1_rel_r_fd);
+                    let bytes = (child_pid as i32).to_be_bytes();
+                    let _ = libc::write(pid_w_fd, bytes.as_ptr().cast(), 4);
+                    libc::close(pid_w_fd);
+
+                    let mut st: libc::c_int = 0;
+                    loop {
+                        let rc = libc::waitpid(child_pid, &mut st, 0);
+                        if rc < 0 {
+                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            libc::_exit(1);
+                        }
+                        break;
+                    }
+                    let _ = libc::write(pid1_dead_w_fd, b"d".as_ptr().cast(), 1);
+                    libc::close(pid1_dead_w_fd);
+
+                    let mut mb = [0u8; 1];
+                    let _ = libc::read(mon_rel_r_fd, mb.as_mut_ptr().cast(), 1);
+                    libc::close(mon_rel_r_fd);
+                    libc::_exit(if libc::WIFEXITED(st) {
+                        libc::WEXITSTATUS(st)
+                    } else {
+                        1
+                    });
+                }
+            }
+            drop(pid_w);
+            drop(pid1_rel_r);
+            drop(pid1_dead_w);
+            drop(mon_rel_r);
+            let mut pid_buf = [0u8; 4];
+            let n = unsafe { libc::read(pid_r.as_raw_fd(), pid_buf.as_mut_ptr().cast(), 4) };
+            assert_eq!(n, 4);
+            let container_pid = i32::from_be_bytes(pid_buf) as libc::pid_t;
+            (
+                monitor_pid,
+                container_pid,
+                pid1_rel_w,
+                pid1_dead_r,
+                mon_rel_w,
+            )
+        }
+
+        let runtime = Arc::new(OsContainerRuntime::default());
+        let make_input = |id: &str, generation: u64, timeout_ms: u32, interval_ms: u32| {
+            ContainerWaitReadyInput {
+                id: id.to_owned(),
+                generation,
+                argv: vec!["pg_isready".into()],
+                env: vec![],
+                workdir: "/".into(),
+                timeout_ms,
+                interval_ms,
+                probe_timeout_ms: 500,
+            }
+        };
+
+        // Case 1: Probe fails twice then succeeds on attempt 3 while container stays live.
+        let (pid1, release1) = spawn_pipe_gated_exit_child(0);
+        insert_ready_slot(&runtime, "pg-ok", 1, pid1, pid1);
+        let probe_calls = AtomicUsize::new(0);
+        let outcome1 = runtime
+            .wait_container_ready_with_probe(&make_input("pg-ok", 1, 2_000, 15), |_| {
+                let n = probe_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ContainerExecOutcome {
+                    exit_code: if n < 2 { 1 } else { 0 },
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exec_us: 100,
+                })
+            })
+            .expect("probe should become ready on attempt 3");
+        assert!(outcome1.ready && !outcome1.container_exited);
+        assert_eq!(outcome1.attempts, 3);
+        assert_eq!(outcome1.exit_code, 0);
+        drop(release1);
+
+        // Case 2: Container exits (exit 7) during long interval sleep -> wakes immediately via
+        // monitor_pidfd without waiting out the 1,000 ms interval.
+        let (pid2, release2) = spawn_pipe_gated_exit_child(7);
+        insert_ready_slot(&runtime, "pg-crash", 2, pid2, pid2);
+        let rt2 = Arc::clone(&runtime);
+        let t2 = Instant::now();
+        let release_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(release2);
+        });
+        let crash_probes = AtomicUsize::new(0);
+        let outcome2 = rt2
+            .wait_container_ready_with_probe(&make_input("pg-crash", 2, 3_000, 1_000), |_| {
+                crash_probes.fetch_add(1, Ordering::SeqCst);
+                Ok(ContainerExecOutcome {
+                    exit_code: 1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exec_us: 50,
+                })
+            })
+            .expect("container exit during interval must return ContainerExited");
+        release_thread.join().unwrap();
+        assert!(!outcome2.ready && outcome2.container_exited);
+        assert_eq!(outcome2.exit_code, 7);
+        assert_eq!(crash_probes.load(Ordering::SeqCst), 1);
+        assert!(
+            t2.elapsed() < Duration::from_millis(500),
+            "pidfd wakeup should avoid waiting out 1s interval, took {:?}",
+            t2.elapsed()
+        );
+
+        // Case 3 (P1-2 deterministic regression): Distinct monitor and container PID 1 where PID 1
+        // dies (exit 11) BEFORE the monitor exits, and probe returns exit_code == 0 during that
+        // window. Zero-timeout `container_pidfd` poll catches PID 1 death, refuses `Ready`, awaits
+        // authoritative monitor exit, and returns `ContainerExited { exit_code: 11 }`.
+        let (mon3, ctr3, pid1_rel3, pid1_dead_r3, mon_rel3) = spawn_distinct_monitor_and_pid1(11);
+        insert_ready_slot(&runtime, "pg-pid1-race", 3, mon3, ctr3);
+        let mut pid1_rel3_opt = Some(pid1_rel3);
+        let mut pid1_dead_r3_opt = Some(pid1_dead_r3);
+        let mut mon_rel3_opt = Some(mon_rel3);
+        let mut mon_thread = None;
+        let outcome3 = runtime
+            .wait_container_ready_with_probe(&make_input("pg-pid1-race", 3, 2_000, 20), |_| {
+                // Kill PID 1 and wait for monitor's deterministic signal that PID 1 is dead while
+                // monitor is STILL alive.
+                drop(pid1_rel3_opt.take());
+                let dead_r = pid1_dead_r3_opt.take().unwrap();
+                let mut b = [0u8; 1];
+                assert_eq!(
+                    unsafe { libc::read(dead_r.as_raw_fd(), b.as_mut_ptr().cast(), 1) },
+                    1
+                );
+                let rel_mon = mon_rel3_opt.take().unwrap();
+                mon_thread = Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(50));
+                    drop(rel_mon);
+                }));
+                Ok(ContainerExecOutcome {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exec_us: 50,
+                })
+            })
+            .expect("dead PID 1 with delayed monitor must report ContainerExited, never Ready");
+        if let Some(h) = mon_thread {
+            h.join().unwrap();
+        }
+        assert!(!outcome3.ready && outcome3.container_exited);
+        assert_eq!(outcome3.exit_code, 11);
+
+        // Case 4 (P2-2 regression): Concurrent freeze completing mid-probe rejects `Ready` with
+        // WouldBlock (mapped to Conflict).
+        let (pid_frz, release_frz) = spawn_pipe_gated_exit_child(0);
+        insert_ready_slot(&runtime, "pg-freeze", 40, pid_frz, pid_frz);
+        let rt_frz = Arc::clone(&runtime);
+        let frz_err = runtime
+            .wait_container_ready_with_probe(&make_input("pg-freeze", 40, 2_000, 20), |_| {
+                let mut st = rt_frz.state.lock().unwrap();
+                if let Some(linux_runtime::ContainerSlot::Active(ctr)) =
+                    st.slots.get_mut("pg-freeze")
+                {
+                    ctr.set_frozen_for_test(true);
+                }
+                Ok(ContainerExecOutcome {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exec_us: 20,
+                })
+            })
+            .expect_err("concurrent freeze mid-probe must fail with WouldBlock (Conflict)");
+        assert_eq!(frz_err.kind(), io::ErrorKind::WouldBlock);
+        drop(release_frz);
+
+        // Case 5: Generation mismatch returns Conflict; externally reaped monitor returns Unknown.
+        let (pid4, release4) = spawn_pipe_gated_exit_child(5);
+        insert_ready_slot(&runtime, "pg-gen", 4, pid4, pid4);
+        let gen_err = runtime
+            .wait_container_ready_with_probe(&make_input("pg-gen", 99, 500, 20), |_| {
+                unreachable!("wrong generation must fail before probing")
+            })
+            .expect_err("generation mismatch must return AlreadyExists");
+        assert_eq!(gen_err.kind(), io::ErrorKind::AlreadyExists);
+        drop(release4);
+        let mut st = 0;
+        let _ = unsafe { libc::waitpid(pid4, &mut st, 0) };
+        let unk_err = runtime
+            .wait_container_ready_with_probe(&make_input("pg-gen", 4, 500, 20), |_| {
+                unreachable!("externally reaped monitor must fail before probing")
+            })
+            .expect_err("ECHILD must report Unknown (ErrorKind::Other)");
+        assert_eq!(unk_err.kind(), io::ErrorKind::Other);
+
+        // Case 6: Shared MAX_CONCURRENT_CONTAINER_WAITERS cap rejects 9th waiter with OutOfMemory,
+        // and stop_all_containers wakes all parked readiness waiters via shutdown_wake.
+        let (pid5, _release5) = spawn_pipe_gated_exit_child(0);
+        insert_ready_slot(&runtime, "pg-cap", 5, pid5, pid5);
+        let mut parked = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CONTAINER_WAITERS {
+            let rt = Arc::clone(&runtime);
+            let inp = make_input("pg-cap", 5, 10_000, 1_000);
+            parked.push(std::thread::spawn(move || {
+                rt.wait_container_ready_with_probe(&inp, |_| {
+                    Ok(ContainerExecOutcome {
+                        exit_code: 1,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        exec_us: 10,
+                    })
+                })
+            }));
+        }
+        assert!(
+            runtime.wait_until_active_waiters(
+                MAX_CONCURRENT_CONTAINER_WAITERS,
+                Duration::from_secs(2)
+            )
+        );
+        let cap_err = runtime
+            .wait_container_ready_with_probe(&make_input("pg-cap", 5, 1_000, 20), |_| {
+                unreachable!("9th waiter must be capped before probing")
+            })
+            .expect_err("9th waiter must return OutOfMemory (Full)");
+        assert_eq!(cap_err.kind(), io::ErrorKind::OutOfMemory);
+
+        let shutdown_start = Instant::now();
+        assert!(runtime.stop_all_containers());
+        for handle in parked {
+            let res = handle.join().unwrap();
+            assert_eq!(
+                res.expect_err("parked waiter must abort on shutdown")
+                    .kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+        assert!(shutdown_start.elapsed() < Duration::from_secs(2));
+        assert_eq!(runtime.state.lock().unwrap().active_waiters, 0);
     }
 }

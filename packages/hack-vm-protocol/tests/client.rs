@@ -1473,3 +1473,186 @@ fn container_stop_with_signal_session_gating_and_reply_validation() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn container_wait_ready_session_gating_and_reply_validation() {
+    use hack_vm_protocol::{
+        CAP_CONTAINER, CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY,
+        client::{ContainerWaitReadyOutcome, ContainerWaitReadySpec},
+    };
+
+    let sample_spec = || ContainerWaitReadySpec {
+        id: "pg".into(),
+        generation: 5,
+        argv: vec!["pg_isready".into()],
+        env: vec![],
+        workdir: "/".into(),
+        timeout_ms: 1_000,
+        interval_ms: 20,
+        probe_timeout_ms: 500,
+    };
+
+    // 1. Missing CAP_CONTAINER_WAIT_READY or CAP_CONTAINER_WAIT fails locally before sending.
+    for caps in [
+        CAP_CONTAINER | CAP_CONTAINER_WAIT,
+        CAP_CONTAINER | CAP_CONTAINER_WAIT_READY,
+    ] {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, caps);
+            assert_eq!(read_frame::<Request>(&mut guest).err(), Some(Error::Closed));
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(s.container_wait_ready(sample_spec()), Err(Error::Invalid));
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+
+    // 2. With all 3 bits, typed outcomes roundtrip and mismatched/impossible replies are rejected.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(
+                &mut guest,
+                2,
+                CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY,
+            );
+            let replies = [
+                Response::ContainerWaitReadyResult {
+                    id: "pg".into(),
+                    generation: 5,
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 0,
+                    attempts: 2,
+                    wait_us: 30_000,
+                },
+                Response::ContainerWaitReadyResult {
+                    id: "pg".into(),
+                    generation: 5,
+                    ready: false,
+                    container_exited: false,
+                    exit_code: 1,
+                    attempts: 4,
+                    wait_us: 100_000,
+                },
+                Response::ContainerWaitReadyResult {
+                    id: "pg".into(),
+                    generation: 5,
+                    ready: false,
+                    container_exited: true,
+                    exit_code: 137,
+                    attempts: 1,
+                    wait_us: 5_000,
+                },
+                Response::Absent {},
+                Response::Conflict {},
+                Response::Full {},
+                Response::Unknown {},
+                // Mismatched id -> Error::Invalid
+                Response::ContainerWaitReadyResult {
+                    id: "other".into(),
+                    generation: 5,
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 0,
+                    attempts: 1,
+                    wait_us: 10,
+                },
+                // Mismatched generation -> Error::Invalid
+                Response::ContainerWaitReadyResult {
+                    id: "pg".into(),
+                    generation: 6,
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 0,
+                    attempts: 1,
+                    wait_us: 10,
+                },
+                // Impossible state (ready && container_exited) -> Error::Invalid
+                Response::ContainerWaitReadyResult {
+                    id: "pg".into(),
+                    generation: 5,
+                    ready: true,
+                    container_exited: true,
+                    exit_code: 0,
+                    attempts: 1,
+                    wait_us: 10,
+                },
+                // Contradictory ready=true with non-zero exit_code -> Error::Invalid
+                Response::ContainerWaitReadyResult {
+                    id: "pg".into(),
+                    generation: 5,
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 1,
+                    attempts: 1,
+                    wait_us: 10,
+                },
+                // Contradictory ready=true with zero attempts -> Error::Invalid
+                Response::ContainerWaitReadyResult {
+                    id: "pg".into(),
+                    generation: 5,
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 0,
+                    attempts: 0,
+                    wait_us: 10,
+                },
+            ];
+            for rep in replies {
+                let f = read_frame::<Request>(&mut guest).unwrap();
+                write_frame(&mut guest, f.channel, true, &rep).unwrap();
+            }
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_wait_ready(sample_spec()),
+            Ok(ContainerWaitReadyOutcome::Ready {
+                attempts: 2,
+                wait_us: 30_000,
+            })
+        );
+        assert_eq!(
+            s.container_wait_ready(sample_spec()),
+            Ok(ContainerWaitReadyOutcome::TimedOut {
+                last_exit_code: 1,
+                attempts: 4,
+                wait_us: 100_000,
+            })
+        );
+        assert_eq!(
+            s.container_wait_ready(sample_spec()),
+            Ok(ContainerWaitReadyOutcome::ContainerExited {
+                exit_code: 137,
+                attempts: 1,
+                wait_us: 5_000,
+            })
+        );
+        assert_eq!(
+            s.container_wait_ready(sample_spec()),
+            Ok(ContainerWaitReadyOutcome::Absent)
+        );
+        assert_eq!(
+            s.container_wait_ready(sample_spec()),
+            Ok(ContainerWaitReadyOutcome::Conflict)
+        );
+        assert_eq!(
+            s.container_wait_ready(sample_spec()),
+            Ok(ContainerWaitReadyOutcome::Full)
+        );
+        assert_eq!(
+            s.container_wait_ready(sample_spec()),
+            Ok(ContainerWaitReadyOutcome::Unknown)
+        );
+        assert_eq!(s.container_wait_ready(sample_spec()), Err(Error::Invalid));
+        assert_eq!(s.container_wait_ready(sample_spec()), Err(Error::Invalid));
+        assert_eq!(s.container_wait_ready(sample_spec()), Err(Error::Invalid));
+        assert_eq!(s.container_wait_ready(sample_spec()), Err(Error::Invalid));
+        assert_eq!(s.container_wait_ready(sample_spec()), Err(Error::Invalid));
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+}

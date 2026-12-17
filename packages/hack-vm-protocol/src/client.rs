@@ -301,6 +301,51 @@ pub enum ContainerWaitOutcome {
     Unknown,
 }
 
+/// Parameters for generation-bound in-guest container readiness orchestration
+/// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerWaitReadySpec {
+    pub id: String,
+    pub generation: u64,
+    pub argv: Vec<String>,
+    pub env: Vec<String>,
+    pub workdir: String,
+    /// Aggregate wait window for this RPC slice (`1..=30_000` ms).
+    pub timeout_ms: u32,
+    /// Delay between consecutive in-guest health probes (`10..=1_000` ms).
+    pub interval_ms: u32,
+    /// Maximum runtime of a single health probe invocation (`50..=5_000` ms, clamped to remaining).
+    pub probe_timeout_ms: u32,
+}
+
+/// Outcome returned by `Session::container_wait_ready`
+/// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContainerWaitReadyOutcome {
+    /// Health probe succeeded (`exit_code == 0`) while `(id, generation)` remained live.
+    Ready { attempts: u32, wait_us: u64 },
+    /// Bounded wait window elapsed without a passing probe while `(id, generation)` remained live.
+    TimedOut {
+        last_exit_code: i32,
+        attempts: u32,
+        wait_us: u64,
+    },
+    /// Container `(id, generation)` exited before passing the health probe.
+    ContainerExited {
+        exit_code: i32,
+        attempts: u32,
+        wait_us: u64,
+    },
+    /// No container with this ID exists.
+    Absent,
+    /// Generation mismatch, container replaced/stopping/frozen, or agent shutting down.
+    Conflict,
+    /// Guest waiter admission cap reached; retry with the same generation.
+    Full,
+    /// Monitor reaper ownership was lost (`Unknown`); readiness cannot be proven.
+    Unknown,
+}
+
 /// Parameters for executing a command inside a running persistent container via `setns` (`CAP_CONTAINER`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerExecSpec {
@@ -1040,6 +1085,62 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Run bounded generation-bound in-guest container health checks until the probe exits `0`,
+    /// the container exits, or `spec.timeout_ms` elapses
+    /// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
+    pub fn container_wait_ready(
+        &mut self,
+        spec: ContainerWaitReadySpec,
+    ) -> Result<ContainerWaitReadyOutcome, Error> {
+        let req_id = spec.id;
+        let req_generation = spec.generation;
+        match self.execute(&Request::ContainerWaitReady {
+            id: req_id.clone(),
+            generation: req_generation,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            timeout_ms: spec.timeout_ms,
+            interval_ms: spec.interval_ms,
+            probe_timeout_ms: spec.probe_timeout_ms,
+        })? {
+            Response::ContainerWaitReadyResult {
+                id,
+                generation,
+                ready,
+                container_exited,
+                exit_code,
+                attempts,
+                wait_us,
+            } if id == req_id
+                && generation == req_generation
+                && !(ready && container_exited)
+                && (!ready || (exit_code == 0 && attempts > 0)) =>
+            {
+                if ready {
+                    Ok(ContainerWaitReadyOutcome::Ready { attempts, wait_us })
+                } else if container_exited {
+                    Ok(ContainerWaitReadyOutcome::ContainerExited {
+                        exit_code,
+                        attempts,
+                        wait_us,
+                    })
+                } else {
+                    Ok(ContainerWaitReadyOutcome::TimedOut {
+                        last_exit_code: exit_code,
+                        attempts,
+                        wait_us,
+                    })
+                }
+            }
+            Response::Absent {} => Ok(ContainerWaitReadyOutcome::Absent),
+            Response::Conflict {} => Ok(ContainerWaitReadyOutcome::Conflict),
+            Response::Full {} => Ok(ContainerWaitReadyOutcome::Full),
+            Response::Unknown {} => Ok(ContainerWaitReadyOutcome::Unknown),
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// Gracefully stop and clean up a persistent container (`CAP_CONTAINER`).
     /// `grace_ms` must be in `0..=60_000`.
     pub fn container_stop(
@@ -1234,7 +1335,8 @@ impl GuestClient for Session<'_> {
             | Request::ContainerStartGen { .. }
             | Request::ContainerWait { .. }
             | Request::ContainerStopWithSignal { .. }
-            | Request::ContainerStopKeepStateWithSignal { .. } => None,
+            | Request::ContainerStopKeepStateWithSignal { .. }
+            | Request::ContainerWaitReady { .. } => None,
         };
         if handle.is_some_and(|h| h.boot != self.boot || h.incarnation != self.incarnation) {
             return Err(Error::StaleHandle);

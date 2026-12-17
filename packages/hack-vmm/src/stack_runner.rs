@@ -44,8 +44,12 @@ use crate::{
 };
 use hack_vm_protocol::{
     CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL,
-    CAP_CONTAINER_WAIT, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerStopSignal,
-    client::{ContainerExecSpec, ContainerStartSpec, ContainerWaitOutcome, GuestClient, Session},
+    CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS,
+    ContainerStopSignal,
+    client::{
+        ContainerExecSpec, ContainerStartSpec, ContainerWaitOutcome, ContainerWaitReadyOutcome,
+        ContainerWaitReadySpec, GuestClient, Session,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1669,17 +1673,164 @@ fn parse_http_status_code(response: &[u8]) -> Option<u16> {
     parts.next()?.parse::<u16>().ok()
 }
 
-/// Poll `ContainerExec` inside `service_id` until it exits 0 or the shared deadline expires.
-/// Fails fast if `ContainerPs` reports the container has already exited.
+/// Wait for `service_id`'s exec health probe to exit `0` before the shared deadline expires.
+///
+/// When `CAP_CONTAINER_WAIT_READY` is negotiated and a monotonic `generation` was captured at
+/// start, delegates health polling to the guest via generation-bound `ContainerWaitReady` in
+/// bounded 2s slices (eliminating host↔guest `ContainerExec` and `ContainerPs` polling RPCs).
+/// Once a generation is captured, every subsequent observation retains that generation (including
+/// bounded retries on `Full`). Falls back to host-side `ContainerExec` + `ContainerPs` polling
+/// only for older guest agents that did not negotiate `CAP_CONTAINER_WAIT_READY`.
+#[allow(clippy::too_many_arguments)]
 fn wait_for_exec_health_while(
     session: &mut Session<'_>,
     service_id: &str,
+    generation: Option<u64>,
     argv: &[String],
     env: &[String],
     workdir: &str,
     deadline: Instant,
     interrupted: Option<&AtomicBool>,
 ) -> Result<(), VmmError> {
+    if let Some(generation) = generation
+        && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY)
+    {
+        const FULL_BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
+        const WAIT_RPC_HEADROOM: Duration = Duration::from_millis(50);
+        const GUEST_HEALTH_INTERVAL_MS: u32 = 20;
+        let mut full_attempt = 0usize;
+        let mut last_detail = String::from("health exec not yet attempted");
+
+        loop {
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(VmmError::supervisor(
+                    "stack_health_exec",
+                    format!("interrupted while waiting for exec health of service '{service_id}'"),
+                ));
+            }
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(VmmError::supervisor(
+                    "stack_health_exec",
+                    format!(
+                        "exec health probe for service '{service_id}' timed out: {last_detail}"
+                    ),
+                ));
+            };
+
+            // Preserve the legacy 2,000 ms per-probe budget whenever aggregate budget permits
+            // while reserving framing headroom inside `remaining`.
+            let slice_ms = remaining
+                .saturating_sub(WAIT_RPC_HEADROOM)
+                .min(Duration::from_secs(2))
+                .as_millis()
+                .clamp(1, 2_000) as u32;
+            let probe_timeout_ms = slice_ms.clamp(50, 2_000);
+            session.set_timeout(remaining);
+            match session
+                .container_wait_ready(ContainerWaitReadySpec {
+                    id: service_id.to_owned(),
+                    generation,
+                    argv: argv.to_vec(),
+                    env: env.to_vec(),
+                    workdir: workdir.to_owned(),
+                    timeout_ms: slice_ms,
+                    interval_ms: GUEST_HEALTH_INTERVAL_MS,
+                    probe_timeout_ms,
+                })
+                .map_err(|source| VmmError::Protocol {
+                    context: "waiting for stack service exec health readiness",
+                    source,
+                })? {
+                ContainerWaitReadyOutcome::Ready { .. } => {
+                    if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                        return Err(VmmError::supervisor(
+                            "stack_health_exec",
+                            format!(
+                                "interrupted while waiting for exec health of service '{service_id}'"
+                            ),
+                        ));
+                    }
+                    let Some(post_remaining) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err(VmmError::supervisor(
+                            "stack_health_exec",
+                            format!(
+                                "exec health probe for service '{service_id}' timed out: {last_detail}"
+                            ),
+                        ));
+                    };
+                    session.set_timeout(post_remaining);
+                    return Ok(());
+                }
+                ContainerWaitReadyOutcome::ContainerExited { exit_code, .. } => {
+                    return Err(VmmError::supervisor(
+                        "stack_health_exec",
+                        format!(
+                            "service '{service_id}' exited with code {exit_code} before passing exec health probe"
+                        ),
+                    ));
+                }
+                ContainerWaitReadyOutcome::TimedOut {
+                    last_exit_code,
+                    attempts,
+                    ..
+                } => {
+                    full_attempt = 0;
+                    if attempts > 0 {
+                        last_detail = format!("exit code {last_exit_code}");
+                    }
+                }
+                ContainerWaitReadyOutcome::Absent => {
+                    return Err(VmmError::supervisor(
+                        "stack_health_exec",
+                        format!(
+                            "service '{service_id}' disappeared before passing exec health probe"
+                        ),
+                    ));
+                }
+                ContainerWaitReadyOutcome::Conflict => {
+                    return Err(VmmError::supervisor(
+                        "stack_health_exec",
+                        format!(
+                            "service '{service_id}' generation {generation} changed or conflicted before passing exec health probe"
+                        ),
+                    ));
+                }
+                ContainerWaitReadyOutcome::Unknown => {
+                    return Err(VmmError::supervisor(
+                        "stack_health_exec",
+                        format!(
+                            "service '{service_id}' generation {generation} readiness state became unknown"
+                        ),
+                    ));
+                }
+                ContainerWaitReadyOutcome::Full => {
+                    // Preserve generation protection: never downgrade to generation-less
+                    // ContainerExec/ContainerPs polling once a generation was captured.
+                    let Some(rem) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err(VmmError::supervisor(
+                            "stack_health_exec",
+                            format!(
+                                "exec health probe for service '{service_id}' timed out while guest waiters were full"
+                            ),
+                        ));
+                    };
+                    let sleep_ms = FULL_BACKOFF_MS[full_attempt.min(FULL_BACKOFF_MS.len() - 1)];
+                    full_attempt = full_attempt.saturating_add(1);
+                    thread::sleep(Duration::from_millis(sleep_ms).min(rem));
+                }
+            }
+        }
+    }
+
     const BACKOFF_MS: &[u64] = &[20, 50, 100];
     let mut attempt = 0usize;
     let mut last_detail = String::from("health exec not yet attempted");
@@ -1978,7 +2129,12 @@ fn start_stack_container(
                 .map(|sig| sig.as_oci_name().to_owned())
         })
         .transpose()?;
-    if svc.wait_for_exit && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT) {
+    let needs_generation = (svc.wait_for_exit
+        && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT))
+        || (svc.health_exec_argv.is_some()
+            && session
+                .has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY));
+    if needs_generation {
         let started = session
             .container_start_gen(spec)
             .map_err(|source| VmmError::Protocol { context, source })?;
@@ -2034,6 +2190,7 @@ fn verify_service_readiness(
         wait_for_exec_health_while(
             session,
             &svc.id,
+            generation,
             exec_argv,
             &svc.env,
             &svc.workdir,
@@ -3827,7 +3984,8 @@ mod tests {
             ContainerExecInput, ContainerExecOutcome, ContainerFreezeOutcome, ContainerOps,
             ContainerRunInput, ContainerRunOutcome, ContainerStartGenOutcome, ContainerStartInput,
             ContainerStartOutcome, ContainerStopOutcome,
-            ContainerWaitOutcome as AgentContainerWaitOutcome,
+            ContainerWaitOutcome as AgentContainerWaitOutcome, ContainerWaitReadyInput,
+            ContainerWaitReadyOutcome as AgentContainerWaitReadyOutcome,
         },
         port_forward::{PortForwardHandle, PortForwardOps},
         serve_listener,
@@ -5101,6 +5259,48 @@ mod tests {
                     exited: true,
                     exit_code: code,
                     wait_us: 800,
+                })
+            }
+            fn wait_container_ready(
+                &self,
+                input: &ContainerWaitReadyInput,
+            ) -> io::Result<AgentContainerWaitReadyOutcome> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("exec:{}", input.id));
+                self.exec_envs.lock().unwrap().push(input.env.clone());
+                if input.id == "db" {
+                    let n = self.exec_attempts.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_db_crash.load(Ordering::SeqCst) {
+                        self.running
+                            .lock()
+                            .unwrap()
+                            .insert("db".to_owned(), ("exited".to_owned(), 137));
+                        return Ok(AgentContainerWaitReadyOutcome {
+                            ready: false,
+                            container_exited: true,
+                            exit_code: 137,
+                            attempts: 1,
+                            wait_us: 100,
+                        });
+                    }
+                    if n == 0 {
+                        return Ok(AgentContainerWaitReadyOutcome {
+                            ready: false,
+                            container_exited: false,
+                            exit_code: 1,
+                            attempts: 1,
+                            wait_us: 100,
+                        });
+                    }
+                }
+                Ok(AgentContainerWaitReadyOutcome {
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 0,
+                    attempts: 1,
+                    wait_us: 100,
                 })
             }
             fn exec_container(
@@ -7761,6 +7961,306 @@ mod tests {
             assert!(tampered_sigs.is_empty());
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_wait_ready_eliminates_exec_ps_polls_preserves_generation_and_falls_back_on_legacy() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingReadyContainers {
+            start_calls: AtomicUsize,
+            start_gen_calls: AtomicUsize,
+            wait_ready_calls: AtomicUsize,
+            exec_calls: AtomicUsize,
+            ps_calls: AtomicUsize,
+            full_left: AtomicUsize,
+            replace_on_full: AtomicBool,
+            return_exited: AtomicBool,
+            return_unknown: AtomicBool,
+            require_probe_budget_ms: AtomicU64,
+            delay_ms: AtomicU64,
+            active_gen: AtomicU64,
+        }
+        impl Default for CountingReadyContainers {
+            fn default() -> Self {
+                Self {
+                    start_calls: AtomicUsize::new(0),
+                    start_gen_calls: AtomicUsize::new(0),
+                    wait_ready_calls: AtomicUsize::new(0),
+                    exec_calls: AtomicUsize::new(0),
+                    ps_calls: AtomicUsize::new(0),
+                    full_left: AtomicUsize::new(0),
+                    replace_on_full: AtomicBool::new(false),
+                    return_exited: AtomicBool::new(false),
+                    return_unknown: AtomicBool::new(false),
+                    require_probe_budget_ms: AtomicU64::new(0),
+                    delay_ms: AtomicU64::new(0),
+                    active_gen: AtomicU64::new(0),
+                }
+            }
+        }
+        impl ContainerOps for CountingReadyContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                unreachable!()
+            }
+            fn start_container(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.start_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ContainerStartOutcome {
+                    pid: 300,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                self.start_gen_calls.fetch_add(1, Ordering::SeqCst);
+                let g = self.active_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(ContainerStartGenOutcome {
+                    pid: 301,
+                    generation: g,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn wait_container_ready(
+                &self,
+                input: &ContainerWaitReadyInput,
+            ) -> io::Result<AgentContainerWaitReadyOutcome> {
+                self.wait_ready_calls.fetch_add(1, Ordering::SeqCst);
+                let delay = self.delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    thread::sleep(Duration::from_millis(delay));
+                }
+                if self.full_left.load(Ordering::SeqCst) > 0 {
+                    self.full_left.fetch_sub(1, Ordering::SeqCst);
+                    if self.replace_on_full.load(Ordering::SeqCst) {
+                        self.active_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+                }
+                if input.generation != self.active_gen.load(Ordering::SeqCst) {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                }
+                if self.return_unknown.load(Ordering::SeqCst) {
+                    return Err(io::Error::other("unknown monitor status"));
+                }
+                if self.return_exited.load(Ordering::SeqCst) {
+                    return Ok(AgentContainerWaitReadyOutcome {
+                        ready: false,
+                        container_exited: true,
+                        exit_code: 13,
+                        attempts: 1,
+                        wait_us: 100,
+                    });
+                }
+                let min_budget = self.require_probe_budget_ms.load(Ordering::SeqCst);
+                if min_budget > 0
+                    && (u64::from(input.timeout_ms) < min_budget
+                        || u64::from(input.probe_timeout_ms) < min_budget)
+                {
+                    // Simulate probe killed by insufficient slice/probe budget before completing.
+                    return Ok(AgentContainerWaitReadyOutcome {
+                        ready: false,
+                        container_exited: false,
+                        exit_code: 124,
+                        attempts: 1,
+                        wait_us: 1_000,
+                    });
+                }
+                Ok(AgentContainerWaitReadyOutcome {
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 0,
+                    attempts: 2,
+                    wait_us: 500,
+                })
+            }
+            fn exec_container(
+                &self,
+                input: &ContainerExecInput,
+            ) -> io::Result<ContainerExecOutcome> {
+                self.exec_calls.fetch_add(1, Ordering::SeqCst);
+                let min_budget = self.require_probe_budget_ms.load(Ordering::SeqCst);
+                let exit_code = if min_budget > 0 && u64::from(input.timeout_ms) < min_budget {
+                    124
+                } else {
+                    0
+                };
+                Ok(ContainerExecOutcome {
+                    exit_code,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exec_us: 100,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                self.ps_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![ContainerSummary {
+                    id: "db".into(),
+                    pid: 300,
+                    state: "running".into(),
+                    exit_code: 0,
+                    memory_current_bytes: 1024,
+                }])
+            }
+        }
+
+        let dir = short_temp_dir("hvm-cwr");
+        let manifest = StackManifest {
+            name: "wait-ready".into(),
+            cpus: 2,
+            memory_mib: 256,
+            rootfs: Some(dir.join("rootfs")),
+            agent: None,
+            owner_token: None,
+            disks: vec![],
+            shares: vec![],
+            services: vec![
+                StackServiceSpec {
+                    id: "db".into(),
+                    erofs_devices: vec!["/dev/vdb".into()],
+                    argv: vec!["/usr/bin/postgres".into()],
+                    env: vec![],
+                    workdir: "/".into(),
+                    memory_max_mib: None,
+                    depends_on: vec![],
+                    ports: vec![],
+                    health_http_path: None,
+                    health_exec_argv: Some(vec!["pg_isready".into()]),
+                    wait_for_exit: false,
+                    stop_signal: None,
+                },
+                StackServiceSpec {
+                    id: "web".into(),
+                    erofs_devices: vec!["/dev/vdc".into()],
+                    argv: vec!["/usr/bin/web".into()],
+                    env: vec![],
+                    workdir: "/".into(),
+                    memory_max_mib: None,
+                    depends_on: vec!["db".into()],
+                    ports: vec![],
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: None,
+                },
+            ],
+        };
+
+        let c = Arc::new(CountingReadyContainers::default());
+        let sock = dir.join("agent.sock");
+        let agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-a000-0000000000a1".into(),
+                "00000000-0000-4000-a000-0000000000a2".into(),
+                "6.18.60".into(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(c.clone()),
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let _ = serve_listener(listener, agent);
+        });
+
+        // 1. Negotiated CAP_CONTAINER_WAIT_READY completes with ZERO exec & ZERO ps RPCs.
+        let st = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess = Session::ready(&st, Duration::from_secs(2)).unwrap();
+        bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+            .expect("ContainerWaitReady bootstrap succeeds");
+        assert_eq!(c.start_gen_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c.wait_ready_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c.exec_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(c.ps_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Transient Full retries with same generation (zero exec/ps fallback).
+        c.full_left.store(2, Ordering::SeqCst);
+        bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+            .expect("transient Full retry succeeds");
+        assert_eq!(c.wait_ready_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(c.exec_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(c.ps_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Full -> replacement generation -> Conflict fails closed, never starts web.
+        let web_starts_before = c.start_calls.load(Ordering::SeqCst);
+        c.full_left.store(1, Ordering::SeqCst);
+        c.replace_on_full.store(true, Ordering::SeqCst);
+        let conflict_err =
+            bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+                .expect_err("replacement generation after Full must fail closed");
+        assert!(conflict_err.to_string().contains("changed or conflicted"));
+        assert_eq!(c.start_calls.load(Ordering::SeqCst), web_starts_before);
+        assert_eq!(c.exec_calls.load(Ordering::SeqCst), 0);
+        c.replace_on_full.store(false, Ordering::SeqCst);
+
+        // 4. ContainerExited fails fast with exact exit code; Unknown fails closed.
+        c.return_exited.store(true, Ordering::SeqCst);
+        let exit_err = bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+            .expect_err("exited db must fail fast");
+        assert!(exit_err.to_string().contains("exited with code 13"));
+        c.return_exited.store(false, Ordering::SeqCst);
+
+        c.return_unknown.store(true, Ordering::SeqCst);
+        let unk_err = bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+            .expect_err("unknown monitor state must fail closed");
+        assert!(unk_err.to_string().contains("unknown"));
+        c.return_unknown.store(false, Ordering::SeqCst);
+
+        // 5. Delayed Ready past aggregate deadline is rejected.
+        c.delay_ms.store(120, Ordering::SeqCst);
+        let late_err =
+            bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_millis(70))
+                .expect_err("late Ready past aggregate deadline must fail");
+        let late_msg = late_err.to_string();
+        assert!(
+            late_msg.contains("timed out") || late_msg.contains("Deadline"),
+            "expected timeout/deadline, got: {late_msg}"
+        );
+        c.delay_ms.store(0, Ordering::SeqCst);
+        drop(sess);
+        drop(st);
+
+        // 5b. P1-1 regression: a probe requiring 1,200 ms succeeds on BOTH negotiated
+        //     CAP_CONTAINER_WAIT_READY and legacy ContainerExec paths when aggregate budget permits.
+        c.require_probe_budget_ms.store(1_200, Ordering::SeqCst);
+        let st_slow = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess_slow = Session::ready(&st_slow, Duration::from_secs(2)).unwrap();
+        bootstrap_stack_session(&mut sess_slow, &manifest, &[], Duration::from_secs(5))
+            .expect("1,200 ms health probe must succeed on negotiated ContainerWaitReady path");
+        drop(sess_slow);
+        drop(st_slow);
+
+        // 6. Legacy agent without CAP_CONTAINER_WAIT_READY falls back cleanly to ContainerExec
+        //    (and also permits the 1,200 ms probe).
+        let legacy_st = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let legacy_caps = hack_vm_protocol::ALL_CAPABILITIES & !CAP_CONTAINER_WAIT_READY;
+        let mut legacy_sess = Session::offer(
+            &legacy_st,
+            Duration::from_secs(2),
+            (1, hack_vm_protocol::VERSION),
+            legacy_caps,
+        )
+        .unwrap();
+        assert!(!legacy_sess.has_capability(CAP_CONTAINER_WAIT_READY));
+        let wait_ready_before = c.wait_ready_calls.load(Ordering::SeqCst);
+        bootstrap_stack_session(&mut legacy_sess, &manifest, &[], Duration::from_secs(5))
+            .expect("legacy agent without CAP_CONTAINER_WAIT_READY falls back to ContainerExec");
+        assert_eq!(c.wait_ready_calls.load(Ordering::SeqCst), wait_ready_before);
+        assert_eq!(c.exec_calls.load(Ordering::SeqCst), 1);
+        c.require_probe_budget_ms.store(0, Ordering::SeqCst);
+
+        let _ = legacy_sess.shutdown(false);
+        drop(legacy_sess);
+        drop(legacy_st);
+        server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -377,3 +377,7 @@ pub type ContainerSummaryList = List<ContainerSummaryField, 64>;
 checked!(ContainerGeneration, U64, |v: &u64| *v >= 1);
 checked!(ContainerWaitTimeoutMs, U32, |v: &u32| (1..=30_000)
     .contains(v));
+checked!(ContainerHealthIntervalMs, U32, |v: &u32| (10..=1_000)
+    .contains(v));
+checked!(ContainerHealthProbeTimeoutMs, U32, |v: &u32| (50..=5_000)
+    .contains(v));

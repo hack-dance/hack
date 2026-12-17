@@ -37,6 +37,8 @@ pub const CAP_CONTAINER_WAIT: u64 = 1 << 8;
 /// Allowlisted OCI graceful stop signals for persistent containers
 /// (`ContainerStopWithSignal`, `ContainerStopKeepStateWithSignal`).
 pub const CAP_CONTAINER_STOP_SIGNAL: u64 = 1 << 9;
+/// Generation-bound in-guest container health orchestration (`ContainerWaitReady`).
+pub const CAP_CONTAINER_WAIT_READY: u64 = 1 << 10;
 /// Bitmask of all implemented v2 capabilities.
 pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_DAEMON
@@ -47,7 +49,8 @@ pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_CONTAINER
     | CAP_CONTAINER_PERSIST
     | CAP_CONTAINER_WAIT
-    | CAP_CONTAINER_STOP_SIGNAL;
+    | CAP_CONTAINER_STOP_SIGNAL
+    | CAP_CONTAINER_WAIT_READY;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -541,7 +544,22 @@ macro_rules! field_doc {
         "True when the requested container generation exited before the wait timeout."
     };
     (wait_us) => {
-        "Elapsed microseconds spent waiting for container exit."
+        "Elapsed microseconds spent waiting for container exit or readiness."
+    };
+    (interval_ms) => {
+        "Delay between failed in-guest container health probes in milliseconds (10..=1000)."
+    };
+    (probe_timeout_ms) => {
+        "Maximum runtime of one in-guest health probe invocation in milliseconds (50..=5000)."
+    };
+    (ready) => {
+        "True when the health probe exited 0 while the requested container generation remained live."
+    };
+    (container_exited) => {
+        "True when the requested container generation exited before passing the health probe."
+    };
+    (attempts) => {
+        "Number of in-guest health probe invocations executed during this wait slice."
     };
 }
 macro_rules! messages {
@@ -652,7 +670,10 @@ messages!(Request,1;
     38=>ContainerStopWithSignal{id:ContainerId,grace_ms:ContainerGraceMs,signal:ContainerStopSignalCode},
     /// Gracefully stop a persistent container using an allowlisted OCI stop signal while retaining
     /// its writable overlay upper layer (v2, requires `CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL`).
-    39=>ContainerStopKeepStateWithSignal{id:ContainerId,grace_ms:ContainerGraceMs,signal:ContainerStopSignalCode}
+    39=>ContainerStopKeepStateWithSignal{id:ContainerId,grace_ms:ContainerGraceMs,signal:ContainerStopSignalCode},
+    /// Poll a container health probe in-guest for `(id, generation)` up to `timeout_ms`, waking
+    /// immediately on container exit or shutdown (v2, requires `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
+    40=>ContainerWaitReady{id:ContainerId,generation:ContainerGeneration,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,timeout_ms:ContainerWaitTimeoutMs,interval_ms:ContainerHealthIntervalMs,probe_timeout_ms:ContainerHealthProbeTimeoutMs}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -724,7 +745,9 @@ messages!(Response,2;
     /// Persistent container started with monotonic boot-scoped generation (v2, `CAP_CONTAINER | CAP_CONTAINER_WAIT`).
     34=>ContainerStartedGen{id:ContainerId,pid:U32,generation:ContainerGeneration,erofs_mount_us:U64,overlay_mount_us:U64,start_us:U64},
     /// Outcome of a bounded generation-bound container exit wait (v2, `CAP_CONTAINER | CAP_CONTAINER_WAIT`).
-    35=>ContainerWaitResult{id:ContainerId,generation:ContainerGeneration,exited:Flag,exit_code:ContainerExitCode,wait_us:U64}
+    35=>ContainerWaitResult{id:ContainerId,generation:ContainerGeneration,exited:Flag,exit_code:ContainerExitCode,wait_us:U64},
+    /// Outcome of a bounded generation-bound in-guest container readiness wait (v2, `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
+    36=>ContainerWaitReadyResult{id:ContainerId,generation:ContainerGeneration,ready:Flag,container_exited:Flag,exit_code:ContainerExitCode,attempts:U32,wait_us:U64}
 );
 
 impl Request {
@@ -771,6 +794,9 @@ impl Request {
             Self::ContainerStopWithSignal { .. } => CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL,
             Self::ContainerStopKeepStateWithSignal { .. } => {
                 CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL
+            }
+            Self::ContainerWaitReady { .. } => {
+                CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY
             }
         }
     }

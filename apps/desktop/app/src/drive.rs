@@ -40,6 +40,7 @@
 //!                                 wait for the active tab's notice (a
 //!                                 refused paste) to contain text
 //! tab <services|logs|env>        show that detail tab
+//! expect-window-hidden           check the platform window is hidden
 //! expect-usage <text> [<seconds>] wait for a line of the Services tab's
 //!                                 usage: "<service> <cpu> <memory>",
 //!                                 "emulated <service>" or the header total
@@ -166,6 +167,7 @@ pub enum Step {
     },
     Wait(Duration),
     Tab(usize),
+    ExpectWindowHidden,
     ExpectUsage {
         text: String,
         within: Duration,
@@ -309,6 +311,7 @@ pub fn parse(text: &str, base: &Path) -> Result<Vec<Step>, String> {
                         .unwrap_or(10),
                 ),
             },
+            ("expect-window-hidden", []) => Step::ExpectWindowHidden,
             ("hackd", []) => Step::Hackd,
             ("setup", [action]) => Step::Setup(match *action {
                 "open" => SetupAction::Open,
@@ -706,6 +709,12 @@ async fn run_step(handle: &Win, step: &Step, cx: &mut AsyncApp) -> Result<String
             handle
                 .update(cx, |app, _, cx| app.set_tab(*i, cx))
                 .map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
+        Step::ExpectWindowHidden => {
+            if handle.update(cx, |_, window, _| window.is_visible())? {
+                return Err("the application window is visible".into());
+            }
             Ok(String::new())
         }
         Step::ExpectUsage { text, within } => {

@@ -316,7 +316,14 @@ fn main() {
             "Could not install the macOS quit handler. Save Config changes before logging out."
         );
     }
-    gpui_kit::application()
+    // X11 maps a window even with WindowOptions::show set to false.
+    // Keep hidden drives off the display so they observe real hidden state.
+    let application = if cfg!(target_os = "linux") && args.hidden {
+        gpui_kit::platform::headless()
+    } else {
+        gpui_kit::application()
+    };
+    application
         .with_assets(hack_desktop_ui::icons::Assets)
         .run(move |cx| {
             theme::init(cx);

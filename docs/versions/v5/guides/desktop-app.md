@@ -68,9 +68,12 @@ in Setup. When a command finishes, the indicator updates with the result of the
 fresh check. Dark mode uses Merino Dark. Your Ghostty configuration can override
 the embedded terminal's look.
 
-The app samples running Compose services every five seconds, including while
-you view another pane. For a stopped service, its recent samples age out of
-the chart. Network rates need two samples with the same known container
+The Stats chart samples running Compose services every five seconds, even
+while you view another pane or minimize the window. The Services tab only
+requests its per-service usage and emulation details while it is visible.
+When a service stops, its recent samples age out of the chart.
+
+Network rates need two samples with the same known container
 start time. Rounded Docker counters can leave gaps in the chart. The history
 starts fresh each time you open the app or switch CLI installations.
 

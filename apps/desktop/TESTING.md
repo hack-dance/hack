@@ -59,7 +59,10 @@ fixture (`fakehackd.py` + stand-in `hack`, no Docker, no real CLI or settings):
   capability probing; and a strict read-only command allowlist.
 - **Hidden suppression** — `scripts/usage-drive/run-hidden.sh <binary> [passes]`
   (steps: `hidden.steps`, with `--hidden`): runs offscreen without showing a
-  window. Asserts zero `usage --json --by-service` and zero `ps --json` calls
+  window. On Linux, run it with the same display as the visible drive. The app
+  uses the headless GPUI platform even when X11 or Wayland is available. The
+  drive checks window visibility directly and asserts zero
+  `usage --json --by-service` and zero `ps --json` calls
   across base, branch, and switched-away tabs, while requiring at least one
   legitimate `usage --json --details --no-host` stats sample and checking the
   same read-only allowlist (including `doctor --help`).

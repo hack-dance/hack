@@ -1,5 +1,12 @@
 # Runtime state models
 
+## Early responses on forwarded ports
+
+[ProxyUpload](proxy-upload/COVERAGE.md) checks both orders in which an upload
+and its reply can end. Its 19 states cover preserving a pending reply, draining
+rejected input and releasing the slot at a fixed deadline. Four negative
+controls remove those protections. Two more reach client EOF and idle expiry.
+
 ## Reopening retained native storage
 
 [`StorageReopen.tla`](native-storage-reopen/StorageReopen.tla) checks two new

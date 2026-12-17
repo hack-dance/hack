@@ -68,6 +68,12 @@ share mounts, container starts, forwards, waves, and readiness checks for the
 operation. These rules apply to the direct stack runner; the default project startup
 path has its own readiness checks.
 
+On `next`, if a service behind a direct stack port rejects an upload early,
+the proxy forwards the response before it closes the connection. It can
+discard remaining upload data for up to one second after the response.
+For example, an HTTP 413 means the service rejected the upload even if the
+client finished sending it.
+
 See the [native startup settings and refusal codes](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md#native-startup-limits)
 for the detached start budget and ceiling, the Compose-backed graph readiness
 limit and the authored native startup limit.

@@ -893,6 +893,42 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "proxy-upload",
+    module: "ProxyUpload",
+    states: 19,
+    invariant: "Preserve",
+    fields: ['phase = "done"', 'reply = "sent"', "unread = 2"],
+    additionalControls: [
+      {
+        name: "early",
+        negative: true,
+        fields: ['phase = "drain"', 'reply = "pending"'],
+      },
+      {
+        name: "renew",
+        negative: true,
+        fields: ['phase = "drain"', "age = 1", "deadline = 3"],
+      },
+      {
+        name: "idle",
+        negative: true,
+        fields: ['phase = "drain"', "age = 2", "deadline = 2"],
+      },
+      {
+        name: "eof-reachable",
+        negative: true,
+        invariant: "NoCleanDrain",
+        fields: ['phase = "done"', "age = 1", "unread = 0", "deadline = 2"],
+      },
+      {
+        name: "expiry-reachable",
+        negative: true,
+        invariant: "NoIdleExpiry",
+        fields: ['phase = "expired"', "age = 2", "unread = 2"],
+      },
+    ],
+  },
+  {
     name: "native-storage-reopen",
     module: "StorageReopen",
     states: 100,

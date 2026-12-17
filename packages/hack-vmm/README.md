@@ -68,6 +68,13 @@ After each service starts, its TCP forwards are enabled and its optional
 startup before dependents start. Services without a probe require only startup.
 Readiness waiting keeps the agent control session alive across its idle deadline.
 
+The direct stack port proxy uses nonblocking I/O. If the backend stops reading
+a request, the proxy can still send its response to the client. After the
+response ends, the proxy reads and discards any remaining request data until
+client EOF or a one-second deadline. Closing a TCP socket with unread data
+can reset the client. This grace period shares the existing connection limit
+and scratch buffer. It does not delay proxy shutdown.
+
 The `bench-stack` HTTP proxy accepts connections on a nonblocking listener.
 Each accepted TCP connection uses blocking I/O with a five-second timeout so
 the client can send its first request after the guest bridge connects.

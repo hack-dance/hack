@@ -8,6 +8,11 @@ import {
   PROJECT_ENV_KEY_FILENAME,
 } from "../constants.ts";
 import {
+  type CandidateLauncher,
+  currentCandidateLauncher,
+  homeRelativeLauncherCommand,
+} from "./candidate-launcher.ts";
+import {
   type ComposeEnvFingerprintRecord,
   evaluateComposeServiceEnvFreshness,
 } from "./compose-env-fingerprint.ts";
@@ -26,6 +31,7 @@ import {
   type NativeEnvFingerprintOwner,
   resolveNativeEnvFingerprintPath,
 } from "./native-env-fingerprint-state.ts";
+import { singleLineShellCommand } from "./printed-shell-command.ts";
 import { readProjectDefaultEnvConfig } from "./project.ts";
 import {
   discoverComposeServiceNames,
@@ -37,6 +43,7 @@ import {
   resolveProjectEnvSharedKeyPath,
 } from "./project-env-config.ts";
 import { readProjectRuntimeStateEntry } from "./project-runtime-state.ts";
+import type { RuntimeEngine } from "./runtime-engine.ts";
 import { resolveVerifiedPrimaryWorktreeRoot } from "./worktree-local-config.ts";
 
 /**
@@ -94,15 +101,7 @@ export type SerializedStatusEnvFreshness = {
   readonly env_name: string | null;
 };
 
-const SAFE_TOKEN_PATTERN = /^[A-Za-z0-9_./:-]+$/;
 const SAFE_SERVICE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
-
-function formatCommandArg(value: string): string {
-  if (SAFE_TOKEN_PATTERN.test(value)) {
-    return value;
-  }
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
 
 /**
  * Build the exact `hack env apply` command to refresh a stale instance.
@@ -111,43 +110,53 @@ function formatCommandArg(value: string): string {
  * services changed; otherwise refreshes the whole instance (which also covers
  * global edits, key/overlay errors, single-service stacks, and native runs).
  */
-export function buildEnvApplyCommand(opts: {
-  readonly path?: string | null;
-  readonly project?: string | null;
-  readonly branch?: string | null;
-  readonly envName?: string | null;
-  readonly staleServices?: readonly string[];
-  readonly runningServices?: readonly string[];
-  readonly wholeInstanceOnly?: boolean;
-}): string {
-  const parts = ["hack", "env", "apply"];
+export function buildEnvApplyCommand(
+  opts: {
+    readonly engine: RuntimeEngine;
+    readonly path?: string | null;
+    readonly project?: string | null;
+    readonly branch?: string | null;
+    readonly envName?: string | null;
+    readonly staleServices?: readonly string[];
+    readonly runningServices?: readonly string[];
+  },
+  launcher: CandidateLauncher = currentCandidateLauncher()
+): string {
+  const args = ["env", "apply"];
   const path = opts.path?.trim();
   if (path) {
-    parts.push("--path", formatCommandArg(path));
+    args.push("--path", path);
   }
   const project = opts.project?.trim();
   if (project) {
-    parts.push("--project", formatCommandArg(project));
+    args.push("--project", project);
   }
   const branch = opts.branch?.trim();
   if (branch) {
-    parts.push("--branch", formatCommandArg(branch));
+    args.push("--branch", branch);
   }
   const envName = opts.envName?.trim();
   if (envName) {
-    parts.push("--env", formatCommandArg(envName));
+    args.push("--env", envName);
   }
   const stale = (opts.staleServices ?? []).filter((svc) =>
     SAFE_SERVICE_PATTERN.test(svc)
   );
   const runningCount = opts.runningServices?.length ?? 0;
-  if (!opts.wholeInstanceOnly && stale.length === 1 && runningCount > 1) {
+  if (opts.engine === "compose" && stale.length === 1 && runningCount > 1) {
     const [singleService] = stale;
     if (singleService) {
-      parts.push("--service", formatCommandArg(singleService));
+      args.push("--service", singleService);
     }
   }
-  return parts.join(" ");
+  // A candidate may share PATH with stable v4. Reuse its launcher and the
+  // observed instance's engine even if the next command has a different default.
+  const command = homeRelativeLauncherCommand({ launcher, args });
+  return singleLineShellCommand(
+    launcher.kind === "stable"
+      ? command
+      : `HACK_RUNTIME_BACKEND=${opts.engine} ${command}`
+  );
 }
 
 export function serializePsEnvFreshness(
@@ -460,6 +469,7 @@ function compareServiceFingerprints(opts: {
 }
 
 async function resolveFreshnessFromState(opts: {
+  readonly engine: RuntimeEngine;
   readonly projectRoot: string;
   readonly projectDir: string;
   readonly composeFile?: string;
@@ -477,7 +487,6 @@ async function resolveFreshnessFromState(opts: {
     service: string,
     currentEnv: Readonly<Record<string, string>>
   ) => "unchanged" | "changed" | "unknown";
-  readonly wholeInstanceOnly?: boolean;
 }): Promise<InstanceEnvFreshness> {
   const uniqueRunning = [...new Set(opts.runningServices)].sort((a, b) =>
     a.localeCompare(b)
@@ -535,13 +544,13 @@ async function resolveFreshnessFromState(opts: {
       modifiedSources,
       reason: "fingerprint_changed",
       applyCommand: buildEnvApplyCommand({
+        engine: opts.engine,
         path: opts.commandPath,
         project: opts.commandProject,
         branch: opts.branch,
         envName: opts.envName,
         staleServices,
         runningServices: uniqueRunning,
-        wholeInstanceOnly: opts.wholeInstanceOnly,
       }),
       envName: opts.envName,
       startedAt: opts.startedAt,
@@ -563,12 +572,12 @@ async function resolveFreshnessFromState(opts: {
       modifiedSources,
       reason: "sources_modified",
       applyCommand: buildEnvApplyCommand({
+        engine: opts.engine,
         path: opts.commandPath,
         project: opts.commandProject,
         branch: opts.branch,
         envName: opts.envName,
         runningServices: uniqueRunning,
-        wholeInstanceOnly: true,
       }),
       envName: opts.envName,
       startedAt: opts.startedAt,
@@ -614,6 +623,7 @@ export async function inspectComposeInstanceEnvFreshness(opts: {
   }
   const record: ComposeEnvFingerprintRecord | undefined = entry.envFingerprint;
   return await resolveFreshnessFromState({
+    engine: "compose",
     projectRoot: opts.projectRoot,
     projectDir: opts.projectDir,
     composeFile: opts.composeFile,
@@ -683,6 +693,7 @@ export async function inspectNativeInstanceEnvFreshness(opts: {
           projectDir: opts.projectDir,
         }).catch(() => null);
   return await resolveFreshnessFromState({
+    engine: "native",
     projectRoot: opts.projectRoot,
     projectDir: opts.projectDir,
     composeFile: opts.composeFile,
@@ -702,6 +713,5 @@ export async function inspectNativeInstanceEnvFreshness(opts: {
         service,
         currentEnv,
       }),
-    wholeInstanceOnly: true,
   });
 }

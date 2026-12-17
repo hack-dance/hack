@@ -85,7 +85,9 @@ set in `qa`, name it: `hack env apply --service api --env qa`. That records `qa`
 as the project's overlay, so run `hack restart --env qa` to move every service.
 
 Run `hack status` to see which running copies need an environment refresh.
-Use the command it prints for that copy. For a linked worktree with
+Use the command it prints for that copy. If you started it with a prerelease,
+keep the launcher and `HACK_RUNTIME_BACKEND` in the suggested command.
+The `hack` on your path may be a different version. For a linked worktree with
 `worktree.auto_branch=false`, the command targets the worktree's base instance.
 From another checkout it includes `--path` and omits `--branch`. In
 `hack status --json`, look for `env_freshness` on the matching `branch_copies`

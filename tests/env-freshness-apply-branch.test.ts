@@ -28,7 +28,7 @@ import {
 } from "../src/lib/native-env-fingerprint-state.ts";
 import { upsertProjectRuntimeStateEntry } from "../src/lib/project-runtime-state.ts";
 import { runFixtureGit } from "./helpers/fixture-git.ts";
-import { privateCliEnv } from "./helpers/private-cli-env.ts";
+import { privateCliEnv, privateCliHome } from "./helpers/private-cli-env.ts";
 
 const CLI = resolve(import.meta.dir, "..", "index.ts");
 const tempRoots: string[] = [];
@@ -49,6 +49,7 @@ describe("buildEnvApplyCommand", () => {
   test("targets a single service only when one of multiple Compose services is stale", () => {
     expect(
       buildEnvApplyCommand({
+        engine: "compose",
         branch: "feat-1",
         staleServices: ["api"],
         runningServices: ["web", "api"],
@@ -57,6 +58,7 @@ describe("buildEnvApplyCommand", () => {
 
     expect(
       buildEnvApplyCommand({
+        engine: "compose",
         branch: "feat-1",
         staleServices: ["web", "api"],
         runningServices: ["web", "api"],
@@ -65,6 +67,7 @@ describe("buildEnvApplyCommand", () => {
 
     expect(
       buildEnvApplyCommand({
+        engine: "compose",
         branch: "feat-1",
         staleServices: ["web"],
         runningServices: ["web"],
@@ -73,11 +76,11 @@ describe("buildEnvApplyCommand", () => {
 
     expect(
       buildEnvApplyCommand({
+        engine: "native",
         branch: "feat-1",
         envName: "qa",
         staleServices: ["api"],
         runningServices: ["web", "api"],
-        wholeInstanceOnly: true,
       })
     ).toBe("hack env apply --branch feat-1 --env qa");
   });
@@ -85,11 +88,74 @@ describe("buildEnvApplyCommand", () => {
   test("quotes paths or branch names with spaces", () => {
     expect(
       buildEnvApplyCommand({
+        engine: "compose",
         path: "/tmp/my app",
         branch: "feat-1",
         envName: "qa",
       })
     ).toBe("hack env apply --path '/tmp/my app' --branch feat-1 --env qa");
+  });
+
+  test("copying a candidate hint selects the observed engine and preserves each argument", async () => {
+    const root = await makeTempRoot("apply-hint-");
+    const command = join(root, "team's channel", "hack-next");
+    const bundle = join(root, "direct\nbundle", "hack-v5");
+    for (const executable of [command, bundle]) {
+      await Bun.write(
+        executable,
+        '#!/bin/sh\nprintf \'%s\\0\' "$0" "$HACK_RUNTIME_BACKEND" "$@"\n'
+      );
+      await chmod(executable, 0o700);
+    }
+    const path = join(root, "app's $(exit 1)");
+    const selection = {
+      path,
+      branch: "feat-1",
+      envName: "qa",
+      staleServices: ["api"],
+      runningServices: ["api", "worker"],
+    };
+    for (const engine of ["compose", "native"] as const) {
+      const launcher =
+        engine === "compose"
+          ? { kind: "hack-next" as const, command, bundle }
+          : { kind: "bundle" as const, command: bundle };
+      const hint = buildEnvApplyCommand({ ...selection, engine }, launcher);
+      expect(hint).not.toContain("\n");
+      const proc = Bun.spawn(["/bin/sh", "-c", hint], {
+        cwd: root,
+        env: privateCliEnv({
+          root,
+          env: {
+            HACK_RUNTIME_BACKEND: engine === "native" ? "compose" : "native",
+          },
+        }),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 5000,
+      });
+      const [exit, out, error] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      expect({ exit, error }).toEqual({ exit: 0, error: "" });
+      expect(out.split("\0")).toEqual([
+        launcher.command,
+        engine,
+        "env",
+        "apply",
+        "--path",
+        path,
+        "--branch",
+        "feat-1",
+        "--env",
+        "qa",
+        ...(engine === "compose" ? ["--service", "api"] : []),
+        "",
+      ]);
+    }
   });
 });
 
@@ -422,7 +488,12 @@ exit 0
 
 describe("HACK-3260 CLI stale env detection and hack env apply --branch", () => {
   test("ps, status, and doctor report stale overlay env on a branch instance, and running the named hack env apply --branch command clears the mark", async () => {
-    const root = await makeTempRoot("hack-3260-cli-");
+    const root = await realpath(await mkdtemp("/tmp/hack-3260-cli-"));
+    tempRoots.push(root);
+    const daemon = join(privateCliHome(root), ".hack", "daemon");
+    expect(daemonSocketsFitInDir({ dir: daemon, platform: "darwin" })).toBe(
+      true
+    );
     const projectRoot = join(root, "app");
     const hackDir = join(projectRoot, ".hack");
     const binDir = join(root, "bin");
@@ -487,7 +558,7 @@ describe("HACK-3260 CLI stale env detection and hack env apply --branch", () => 
     );
     await chmod(localOverlayPath, 0o600);
 
-    async function runCli(args: readonly string[]) {
+    async function runCli(args: readonly string[], candidate = false) {
       const child = Bun.spawn([process.execPath, CLI, ...args], {
         cwd: projectRoot,
         env: privateCliEnv({
@@ -495,6 +566,7 @@ describe("HACK-3260 CLI stale env detection and hack env apply --branch", () => 
           env: {
             PATH: `${binDir}:/usr/bin:/bin`,
             HACK_RUNTIME_BACKEND: "compose",
+            HACK_CANDIDATE_ENTRYPOINT: candidate ? "hack-next" : undefined,
             HACK_DAEMON_AUTOSTART_DISABLE: "1",
             HACK_NO_INTERACTIVE: "1",
             NO_COLOR: "1",
@@ -503,6 +575,7 @@ describe("HACK-3260 CLI stale env detection and hack env apply --branch", () => 
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
+        timeout: 15_000,
       });
       const [exitCode, stdout, stderr] = await Promise.all([
         child.exited,
@@ -664,6 +737,32 @@ describe("HACK-3260 CLI stale env detection and hack env apply --branch", () => 
     );
     expect(freshnessStale?.status).toBe("warn");
     expect(freshnessStale?.detail).toContain("hack env apply --branch feat-1");
+
+    // Bare hack may be absent or an older stable install on PATH.
+    const candidateHint =
+      "HACK_RUNTIME_BACKEND=compose ~/.hack-next/bin/hack-next env apply --branch feat-1";
+    const candidatePs = await runCli(
+      ["ps", "--branch", "feat-1", "--json"],
+      true
+    );
+    expect(candidatePs.exitCode).toBe(0);
+    expect(JSON.parse(candidatePs.stdout).env.applyCommand).toBe(candidateHint);
+    const candidateStatus = await runCli(
+      ["status", "--branch", "feat-1", "--json"],
+      true
+    );
+    expect(candidateStatus.exitCode).toBe(0);
+    expect(
+      JSON.parse(candidateStatus.stdout).projects[0].env_freshness.apply_command
+    ).toBe(candidateHint);
+    const candidateDoctor = await runCli(["doctor", "--json"], true);
+    const checks = JSON.parse(candidateDoctor.stdout) as typeof doctorStaleJson;
+    expect(
+      checks.data.checks.find((c) => c.id === "env freshness")?.detail
+    ).toContain(candidateHint);
+    for (const result of [candidatePs, candidateStatus, candidateDoctor]) {
+      expect(result.stdout + result.stderr).not.toContain(canary);
+    }
 
     // 7. Run the exact apply command named by `ps --json` (dropping leading "hack ").
     const applyCommand = psStaleJson.env?.applyCommand ?? "";

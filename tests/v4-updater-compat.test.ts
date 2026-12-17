@@ -76,10 +76,9 @@ function hostTarget(): {
 }
 
 /**
- * Faithful reproduction of the published v4.3.0 / v4.3.1 `installExtractedRelease`
- * (see `git show v4.3.0:src/lib/self-update.ts`): replaces `hack` at 0o755, copies
- * `assets/` and `binaries/` via `Bun.write` (skipping dotfiles and flattening
- * modes), and omits `hack-config-compiler` and `hack-lifecycle-supervisor`.
+ * Reproduce v4.3.0 and v4.3.1 `installExtractedRelease` in src/lib/self-update.ts.
+ * Only `hack` gets an explicit mode. Both releases copy visible entries under
+ * `assets/` and `binaries/` with `Bun.write` and omit both v5 companions.
  */
 async function runPublishedV430InstallExtractedRelease(opts: {
   readonly extractedReleaseDir: string;
@@ -112,7 +111,7 @@ async function runPublishedV430InstallExtractedRelease(opts: {
       } else if (info.isFile()) {
         await mkdir(dirname(destPath), { recursive: true });
         await rm(destPath, { force: true });
-        // Published v4.3.0/.1 uses `Bun.write`, which does not preserve 0755/0500.
+        // Bun can clone the source file on macOS or create a new file on Linux.
         await Bun.write(destPath, Bun.file(srcPath));
       }
     }
@@ -318,8 +317,7 @@ test("published v4.3.0/.1 updater layout omits companions, refuses PATH decoys, 
     assetsDir,
   });
 
-  // v4.3.0/.1 copied hack, assets/, binaries/ only: companions are missing and
-  // assets/native directory was created with default mode (not 0o700).
+  // v4.3.0/.1 copied hack, assets/ and binaries/ but omitted the companions.
   expect(
     await lstat(join(binDir, "hack-config-compiler")).catch(() => null)
   ).toBeNull();
@@ -329,7 +327,13 @@ test("published v4.3.0/.1 updater layout omits companions, refuses PATH decoys, 
   expect(await readFile(join(assetsDir, "mutagen"), "utf8")).toBe(
     "user-managed-mutagen\n"
   );
-  expect((await stat(join(assetsDir, "native"))).mode & 0o777).not.toBe(0o700);
+  // v4 uses a plain mkdir. With umask 077 this already gives 0700, even
+  // though the guest agent inside still needs its executable mode repaired.
+  const mask = process.umask();
+  const native = join(assetsDir, "native");
+  const agent = join(native, "hack-vm-agent");
+  expect((await stat(native)).mode & 0o777).toBe(0o777 & ~mask);
+  expect((await stat(agent)).mode & 0o7777).not.toBe(0o755);
 
   // Place decoys on PATH: companion inspection must never search PATH or run them.
   const decoyDir = join(root, "path-decoys");
@@ -449,21 +453,20 @@ test("published v4.3.0/.1 updater layout omits companions, refuses PATH decoys, 
   expect(await readFile(join(assetsDir, "mutagen"), "utf8")).toBe(
     "user-managed-mutagen\n"
   );
-  expect((await stat(join(assetsDir, "native"))).mode & 0o777).toBe(0o700);
-  const agent = join(assetsDir, "native", "hack-vm-agent");
+  expect((await stat(native)).mode & 0o777).toBe(0o700);
   expect((await stat(agent)).mode & 0o7777).toBe(0o755);
   expect(await readFile(agent, "utf8")).toBe("new guest agent\n");
+  // The updater restores the guest agent's required 0755 above. The other
+  // assets retain their extracted modes, including any restrictions from tar.
+  expect((await stat(join(native, "hack-native"))).mode & 0o777).toBe(
+    0o755 & ~mask
+  );
   expect(
-    (await stat(join(assetsDir, "native", "hack-native"))).mode & 0o777
-  ).toBe(0o755);
-  expect(
-    (await stat(join(assetsDir, "native", "hack-storage-root-witness"))).mode &
-      0o777
+    (await stat(join(native, "hack-storage-root-witness"))).mode & 0o777
   ).toBe(0o500);
   expect(
-    (await stat(join(assetsDir, "native", "native-storage-tool.json"))).mode &
-      0o777
-  ).toBe(0o644);
+    (await stat(join(native, "native-storage-tool.json"))).mode & 0o777
+  ).toBe(0o644 & ~mask);
   const manifest = JSON.parse(
     await readFile(repairParsed.backupManifest, "utf8")
   ) as Record<string, unknown>;

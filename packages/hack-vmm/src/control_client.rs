@@ -28,7 +28,10 @@ use std::{
         net::UnixStream,
     },
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -576,10 +579,24 @@ fn wait_connect_ready(
     fd: RawFd,
     deadline: Instant,
     operation: &'static str,
+    connect_context: &'static str,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), VmmError> {
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(VmmError::supervisor(
+                operation,
+                format!("cancelled during {operation}"),
+            ));
+        }
         let rem = remaining_timeout(deadline, operation)?;
-        let timeout_ms: libc::c_int = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let poll_slice = if cancel.is_some() {
+            rem.min(Duration::from_millis(50))
+        } else {
+            rem
+        };
+        let timeout_ms: libc::c_int =
+            poll_slice.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLOUT,
@@ -624,7 +641,7 @@ fn wait_connect_ready(
             return Ok(());
         }
         return Err(VmmError::Io {
-            context: "connecting to libkrun control socket",
+            context: connect_context,
             source: io::Error::from_raw_os_error(so_err),
         });
     }
@@ -635,6 +652,28 @@ fn connect_unix_stream_with_deadline(
     deadline: Instant,
     operation: &'static str,
 ) -> Result<UnixStream, VmmError> {
+    connect_unix_stream_with_deadline_cancelable(
+        path,
+        deadline,
+        operation,
+        "connecting to libkrun control socket",
+        None,
+    )
+}
+
+pub(crate) fn connect_unix_stream_with_deadline_cancelable(
+    path: &Path,
+    deadline: Instant,
+    operation: &'static str,
+    connect_context: &'static str,
+    cancel: Option<&AtomicBool>,
+) -> Result<UnixStream, VmmError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(VmmError::supervisor(
+            operation,
+            format!("cancelled during {operation}"),
+        ));
+    }
     let _ = remaining_timeout(deadline, operation)?;
     let (addr, addr_len) = build_unix_sockaddr(path).map_err(|source| VmmError::Io {
         context: "building Unix control socket address",
@@ -646,6 +685,12 @@ fn connect_unix_stream_with_deadline(
     })?;
 
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(VmmError::supervisor(
+                operation,
+                format!("cancelled during {operation}"),
+            ));
+        }
         let rem = remaining_timeout(deadline, operation)?;
         // SAFETY: `owned` is a valid AF_UNIX socket fd and `addr` is initialized
         // for `addr_len` bytes.
@@ -663,19 +708,25 @@ fn connect_unix_stream_with_deadline(
         match err.raw_os_error() {
             Some(code) if code == libc::EINTR => continue,
             Some(code) if code == libc::EINPROGRESS => {
-                wait_connect_ready(owned.as_raw_fd(), deadline, operation)?;
+                wait_connect_ready(
+                    owned.as_raw_fd(),
+                    deadline,
+                    operation,
+                    connect_context,
+                    cancel,
+                )?;
                 break;
             }
             Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
                 // On Linux (and some BSDs), non-blocking AF_UNIX `connect(2)` returns
                 // `EAGAIN` when the listener backlog is saturated instead of queueing.
-                // Retry bounded by the caller's monotonic deadline.
+                // Retry bounded by the caller's monotonic deadline and optional cancel flag.
                 std::thread::sleep(rem.min(Duration::from_millis(5)));
                 continue;
             }
             _ => {
                 return Err(VmmError::Io {
-                    context: "connecting to libkrun control socket",
+                    context: connect_context,
                     source: err,
                 });
             }

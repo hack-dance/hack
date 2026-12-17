@@ -2159,17 +2159,42 @@ where
     }
 }
 
-/// Connect to an already-running machine/stack `agent.sock`.
+/// Connect to an already-running machine/stack `agent.sock` using a nonblocking connect
+/// bounded by `timeout` so a saturated Unix socket listen backlog cannot block indefinitely.
 pub(crate) fn connect_ready_agent(
     agent_sock: &Path,
     timeout: Duration,
 ) -> Result<UnixStream, VmmError> {
-    let stream = UnixStream::connect(agent_sock).map_err(|source| VmmError::Io {
-        context: "connecting to running guest agent Unix socket",
-        source,
-    })?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let deadline = Instant::now() + timeout;
+    connect_ready_agent_until(agent_sock, deadline, None)
+}
+
+/// Connect to an already-running machine/stack `agent.sock` bounded by `deadline` and an
+/// optional cooperative cancellation flag.
+pub(crate) fn connect_ready_agent_until(
+    agent_sock: &Path,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<UnixStream, VmmError> {
+    let stream = crate::control_client::connect_unix_stream_with_deadline_cancelable(
+        agent_sock,
+        deadline,
+        "connect_ready_agent",
+        "connecting to running guest agent Unix socket",
+        cancel,
+    )?;
+    let Some(rem) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Err(VmmError::supervisor(
+            "connect_ready_agent",
+            "timed out connecting to running guest agent Unix socket",
+        ));
+    };
+    let floor = rem.max(Duration::from_micros(1));
+    let _ = stream.set_read_timeout(Some(floor));
+    let _ = stream.set_write_timeout(Some(floor));
     Ok(stream)
 }
 

@@ -449,9 +449,23 @@ pub trait GuestClient {
     /// Submit one command and collect its final response.
     fn execute(&mut self, req: &Request) -> Result<Response, Error>;
 }
+enum SessionSocket<'a> {
+    Borrowed(&'a UnixStream),
+    Owned(UnixStream),
+}
+
+impl SessionSocket<'_> {
+    fn stream(&self) -> &UnixStream {
+        match self {
+            Self::Borrowed(stream) => stream,
+            Self::Owned(stream) => stream,
+        }
+    }
+}
+
 /// Negotiated guest connection for buffered operations.
 pub struct Session<'a> {
-    stream: &'a UnixStream,
+    socket: SessionSocket<'a>,
     timeout: Duration,
     next: Option<u32>,
     /// Validated guest boot ID.
@@ -469,6 +483,14 @@ pub struct Session<'a> {
     /// Per-pipe retained bytes.
     pub output_retention: u32,
 }
+impl Session<'static> {
+    /// Negotiate and verify a connection that can move with a worker's session.
+    /// Dropping the session closes its stream, including on a failed handshake.
+    pub fn ready_owned(stream: UnixStream, timeout: Duration) -> Result<Self, Error> {
+        Self::ready_socket(SessionSocket::Owned(stream), timeout)
+    }
+}
+
 impl<'a> Session<'a> {
     /// Capabilities offered by default when negotiating with a v2 peer.
     pub const DEFAULT_CAPABILITIES: u64 = ALL_CAPABILITIES;
@@ -481,8 +503,13 @@ impl<'a> Session<'a> {
     /// Open a command session only after Facts confirms the negotiated guest identity.
     /// Negotiation and Facts share one timeout. Subsequent commands each get the full timeout.
     pub fn ready(stream: &'a UnixStream, timeout: Duration) -> Result<Self, Error> {
+        Self::ready_socket(SessionSocket::Borrowed(stream), timeout)
+    }
+
+    fn ready_socket(socket: SessionSocket<'a>, timeout: Duration) -> Result<Self, Error> {
         let started = Instant::now();
-        let mut session = Self::negotiate(stream, timeout)?;
+        let mut session =
+            Self::offer_socket(socket, timeout, (1, VERSION), Self::DEFAULT_CAPABILITIES)?;
         session.timeout = timeout
             .checked_sub(started.elapsed())
             .ok_or(Error::Deadline)?;
@@ -503,13 +530,27 @@ impl<'a> Session<'a> {
         range: (u16, u16),
         capabilities: u64,
     ) -> Result<Self, Error> {
+        Self::offer_socket(
+            SessionSocket::Borrowed(stream),
+            timeout,
+            range,
+            capabilities,
+        )
+    }
+
+    fn offer_socket(
+        socket: SessionSocket<'a>,
+        timeout: Duration,
+        range: (u16, u16),
+        capabilities: u64,
+    ) -> Result<Self, Error> {
         let min = range.0.max(1);
         let max = range.1.min(VERSION);
         if min > max {
             return Err(Error::Invalid);
         }
         let mut io = Exchange {
-            stream,
+            stream: socket.stream(),
             deadline: Instant::now().checked_add(timeout).ok_or(Error::Invalid)?,
         };
         write_frame(
@@ -541,7 +582,7 @@ impl<'a> Session<'a> {
         };
         validate_welcome(min, max, capabilities, version, selected, max_frame)?;
         Ok(Self {
-            stream,
+            socket,
             timeout,
             next: Some(1),
             boot,
@@ -552,6 +593,22 @@ impl<'a> Session<'a> {
             max_jobs,
             output_retention,
         })
+    }
+
+    /// A synchronous peer between requests should have no pending input.
+    /// Discard closed channels, hangups and unsolicited data before reuse.
+    /// A later disconnect is still possible. Never replay a failed request.
+    pub fn is_idle(&self) -> bool {
+        if self.next.is_none() {
+            return false;
+        }
+        let mut fd = libc::pollfd {
+            fd: self.socket.stream().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the session keeps the descriptor live for this zero-time poll.
+        unsafe { libc::poll(&mut fd, 1, 0) == 0 }
     }
 
     /// Returns true if the negotiated session supports v2 and every bit in `cap`.
@@ -1353,7 +1410,7 @@ impl GuestClient for Session<'_> {
         // Only consume/retire the channel once local validation has succeeded.
         self.next = None;
         let mut io = Exchange {
-            stream: self.stream,
+            stream: self.socket.stream(),
             deadline,
         };
         io.write_all(&(encoded.len() as u32).to_be_bytes())?;

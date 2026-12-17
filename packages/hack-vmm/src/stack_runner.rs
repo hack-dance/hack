@@ -34,9 +34,10 @@ use crate::{
     machine::{
         AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, MAX_MACHINE_MEMORY_MIB,
         MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard, VerifiedProcessState,
-        connect_ready_agent, inspect_verified_process_state, is_worker_live, library_path_env_var,
-        now_unix_ms, process_start_token, read_bounded_json_file, remove_owned_stale_socket,
-        spawn_detached_worker, spawn_detached_worker_with_inherited_fds, startup_interrupted,
+        connect_ready_agent, connect_ready_agent_until, inspect_verified_process_state,
+        is_worker_live, library_path_env_var, now_unix_ms, process_start_token,
+        read_bounded_json_file, remove_owned_stale_socket, spawn_detached_worker,
+        spawn_detached_worker_with_inherited_fds, startup_interrupted,
         validate_absolute_guest_path, validate_absolute_host_path, validate_machine_name,
         validate_unix_socket_path, verify_process_alive, wait_for_unverified_worker_exit,
         wait_or_terminate_verified_process, with_ready_agent_session, write_atomic_json_file,
@@ -54,7 +55,7 @@ use hack_vm_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     env, fs,
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -67,6 +68,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicI32, Ordering},
+        mpsc::{self, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant},
@@ -2680,6 +2682,1376 @@ fn verify_service_readiness(
     Ok(checked)
 }
 
+/// Maximum concurrent per-service agent sessions opened by the event-driven DAG
+/// scheduler (`hack-vm-agent` caps total simultaneous peers at `MAX_PEERS = 16`, so
+/// capping DAG fan-out at 8 preserves >= 7 slots for the primary session and `ps`/`logs`).
+const MAX_DAG_CONCURRENCY: usize = 8;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_DAG_SPAWN_FAIL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_DAG_SPAWN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn spawn_dag_worker<'scope, 'env, F>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    name: String,
+    f: F,
+) -> io::Result<thread::ScopedJoinHandle<'scope, ()>>
+where
+    F: FnOnce() + Send + 'scope,
+{
+    #[cfg(test)]
+    {
+        let idx = TEST_DAG_SPAWN_COUNT.with(|c| {
+            let n = c.get();
+            c.set(n.saturating_add(1));
+            n
+        });
+        if TEST_DAG_SPAWN_FAIL_AT.with(|f| f.get()) == Some(idx) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("injected OS thread spawn refusal at worker {idx}"),
+            ));
+        }
+    }
+    thread::Builder::new().name(name).spawn_scoped(scope, f)
+}
+
+// The agent waits ten seconds for the next frame. Start this shorter window
+// at checkout, so time spent in host-side readiness probes counts as well.
+const DAG_REUSE_WINDOW: Duration = Duration::from_secs(4);
+/// Minimum remaining budget required before issuing a primary-session keepalive `Facts` RPC,
+/// preventing an arbitrarily short timeout from retiring the primary session right near expiry.
+const MIN_KEEPALIVE_BUDGET: Duration = Duration::from_millis(250);
+
+/// Verified connections belong to one bootstrap or restart, including both
+/// restart phases. Each active worker owns its session exclusively. The limit
+/// on in-flight workers bounds the number of open peers, including idle ones:
+/// a new connection is made only after the last idle one has been taken.
+struct DagPeers<'a> {
+    sock: &'a Path,
+    idle: std::sync::Mutex<Vec<(Instant, Session<'static>)>>,
+}
+
+impl<'a> DagPeers<'a> {
+    fn new(sock: &'a Path) -> Self {
+        Self {
+            sock,
+            idle: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take(&self) -> Option<Session<'static>> {
+        loop {
+            // Never hold the lock across socket operations or a worker callback.
+            let (expires, peer) = self.idle.lock().ok()?.pop()?;
+            if Instant::now() < expires && peer.is_idle() {
+                return Some(peer);
+            }
+        }
+    }
+
+    // Only a completed operation may return its peer. A lost reply or a
+    // panic drops the connection and propagates through the worker as usual.
+    fn recycle(&self, expires: Instant, peer: Session<'static>) {
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.push((expires, peer));
+        }
+    }
+}
+
+/// Verify that a parallel peer agent session belongs to the exact same guest VM boot
+/// and agent incarnation as the primary session before issuing container mutations.
+fn verify_peer_session_identity(
+    peer: &Session<'_>,
+    expected_boot: &str,
+    expected_incarnation: &str,
+    stage: &'static str,
+    svc_id: &str,
+) -> Result<(), VmmError> {
+    if peer.boot != expected_boot || peer.incarnation != expected_incarnation {
+        return Err(VmmError::supervisor(
+            stage,
+            format!(
+                "guest agent identity changed while handling service '{svc_id}' (expected boot={expected_boot} incarnation={expected_incarnation}, observed boot={} incarnation={})",
+                peer.boot, peer.incarnation
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// RAII completion guard ensuring every spawned DAG worker sends an explicit outcome
+/// even if the worker panics/unwinds before reaching its normal send path.
+struct DagWorkerGuard<T, F: FnOnce() -> T> {
+    pos: usize,
+    tx: Option<mpsc::Sender<(usize, T)>>,
+    on_unwind: Option<F>,
+}
+
+impl<T, F: FnOnce() -> T> DagWorkerGuard<T, F> {
+    fn new(pos: usize, tx: mpsc::Sender<(usize, T)>, on_unwind: F) -> Self {
+        Self {
+            pos,
+            tx: Some(tx),
+            on_unwind: Some(on_unwind),
+        }
+    }
+
+    fn send(mut self, value: T) {
+        self.on_unwind = None;
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send((self.pos, value));
+        }
+    }
+}
+
+impl<T, F: FnOnce() -> T> Drop for DagWorkerGuard<T, F> {
+    fn drop(&mut self) {
+        if let (Some(tx), Some(make_err)) = (self.tx.take(), self.on_unwind.take()) {
+            let _ = tx.send((self.pos, make_err()));
+        }
+    }
+}
+
+/// Structured outcome summary from reverse-DAG teardown in `stack_down_locked`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DagDownOutcome {
+    stopped_count: usize,
+    spawn_fallbacks: usize,
+    identity_mismatch: bool,
+    timed_out: bool,
+}
+
+/// Start one service container, activate its declared TCP forwards when requested, and
+/// verify its configured readiness probes against `deadline`.
+#[allow(clippy::too_many_arguments)]
+fn start_and_verify_one_service(
+    session: &mut Session<'_>,
+    svc: &StackServiceSpec,
+    forwards: &[BoundForward],
+    start_forwards: bool,
+    stage: &'static str,
+    start_context: &'static str,
+    deadline: Instant,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<StackServiceState, VmmError> {
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(VmmError::supervisor(
+            stage,
+            format!("cancelled before starting service '{}'", svc.id),
+        ));
+    }
+    let remaining = remaining_budget(
+        deadline,
+        stage,
+        &format!("{stage} timed out before starting service '{}'", svc.id),
+    )?;
+    session.set_timeout(remaining);
+    let (mut service_state, generation) = start_stack_container(session, svc, start_context)?;
+
+    if start_forwards {
+        for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
+            if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(VmmError::supervisor(
+                    stage,
+                    format!(
+                        "cancelled before starting TCP forward for service '{}'",
+                        svc.id
+                    ),
+                ));
+            }
+            let fwd_rem = remaining_budget(
+                deadline,
+                stage,
+                &format!(
+                    "{stage} timed out before starting TCP forward for service '{}'",
+                    svc.id
+                ),
+            )?;
+            session.set_timeout(fwd_rem);
+            let res = session
+                .tcp_forward_start(fwd.vsock_port, fwd.guest_port)
+                .map_err(|source| VmmError::Protocol {
+                    context: "starting stack TCP port forward",
+                    source,
+                })?;
+            if !res.active {
+                return Err(VmmError::supervisor(
+                    "stack_tcp_forward",
+                    format!(
+                        "guest reported inactive TCP forward for service '{}' (vsock={}, guest={})",
+                        svc.id, fwd.vsock_port, fwd.guest_port
+                    ),
+                ));
+            }
+        }
+    }
+
+    service_state.health_checked =
+        verify_service_readiness(session, svc, generation, forwards, deadline, cancel_flag)?;
+    service_state.completed_init = svc.wait_for_exit;
+    Ok(service_state)
+}
+
+/// Build per-node forward (`dependents`, `remaining_deps`) and reverse (`dependencies`,
+/// `remaining_dependents`) adjacency tables over `target_indices`.
+struct ServiceDag {
+    remaining_deps: Vec<usize>,
+    dependents: Vec<Vec<usize>>,
+    remaining_dependents: Vec<usize>,
+    dependencies: Vec<Vec<usize>>,
+}
+
+impl ServiceDag {
+    fn build(manifest: &StackManifest, target_indices: &[usize]) -> Self {
+        let n = target_indices.len();
+        let id_to_pos: HashMap<&str, usize> = target_indices
+            .iter()
+            .enumerate()
+            .map(|(pos, &idx)| (manifest.services[idx].id.as_str(), pos))
+            .collect();
+        let mut remaining_deps = vec![0usize; n];
+        let mut dependents = vec![Vec::new(); n];
+        let mut remaining_dependents = vec![0usize; n];
+        let mut dependencies = vec![Vec::new(); n];
+
+        for (pos, &idx) in target_indices.iter().enumerate() {
+            let mut seen = BTreeSet::new();
+            for dep_id in &manifest.services[idx].depends_on {
+                if let Some(&dep_pos) = id_to_pos.get(dep_id.as_str())
+                    && seen.insert(dep_pos)
+                {
+                    remaining_deps[pos] += 1;
+                    dependents[dep_pos].push(pos);
+                    remaining_dependents[dep_pos] += 1;
+                    dependencies[pos].push(dep_pos);
+                }
+            }
+        }
+
+        Self {
+            remaining_deps,
+            dependents,
+            remaining_dependents,
+            dependencies,
+        }
+    }
+}
+
+/// Targets are in validated topological order, with any skipped init services removed.
+/// Every adjacent pair needs a direct edge to force a single order in both directions.
+/// A missing edge leaves those neighbors free to overlap in the selected graph.
+fn targets_form_chain(services: &[StackServiceSpec], targets: &[usize]) -> bool {
+    targets
+        .windows(2)
+        .all(|pair| services[pair[1]].depends_on.contains(&services[pair[0]].id))
+}
+
+/// Start and verify readiness for `target_indices` using an event-driven DAG scheduler.
+///
+/// When a peer socket is available and selected services can overlap, each starts
+/// on a bounded parallel agent session (`MAX_DAG_CONCURRENCY = 8`) the exact instant its
+/// own dependencies pass readiness, eliminating artificial wave barriers between unrelated
+/// branches (for example `migrate` starting as soon as `db` is healthy while `build-api`
+/// finishes, or `web` starting as soon as `api` is healthy while `worker` starts).
+///
+/// Dependency chains and callers without a peer socket run directly on
+/// `session`. Completed services are always appended to `out` in deterministic topological
+/// order, including on partial failure.
+#[allow(clippy::too_many_arguments)]
+fn run_dag_start(
+    session: &mut Session<'_>,
+    peers: Option<&DagPeers<'_>>,
+    manifest: &StackManifest,
+    target_indices: &[usize],
+    forwards: &[BoundForward],
+    start_forwards: bool,
+    stage: &'static str,
+    start_context: &'static str,
+    deadline: Instant,
+    interrupted: Option<&AtomicBool>,
+    out: &mut Vec<StackServiceState>,
+) -> Result<(), VmmError> {
+    if target_indices.is_empty() {
+        return Ok(());
+    }
+    let Some(peers) = peers.filter(|_| target_indices.len() > 1) else {
+        // Single-session fallback (mock-socket callers and single-service targets):
+        // start all independent services in each wave before waiting on that wave's
+        // readiness probes so sibling services initialize concurrently inside the guest.
+        let mut dag = ServiceDag::build(manifest, target_indices);
+        let mut ready: Vec<usize> = (0..target_indices.len())
+            .filter(|&pos| dag.remaining_deps[pos] == 0)
+            .collect();
+        while !ready.is_empty() {
+            let mut started_wave = Vec::with_capacity(ready.len());
+            for &pos in &ready {
+                if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    return Err(VmmError::supervisor(
+                        stage,
+                        format!("interrupted during {stage}"),
+                    ));
+                }
+                let svc = &manifest.services[target_indices[pos]];
+                let remaining = remaining_budget(
+                    deadline,
+                    stage,
+                    &format!("{stage} timed out before starting service '{}'", svc.id),
+                )?;
+                session.set_timeout(remaining);
+                let (service_state, generation) =
+                    start_stack_container(session, svc, start_context)?;
+                if start_forwards {
+                    for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
+                        let fwd_rem = remaining_budget(
+                            deadline,
+                            stage,
+                            &format!(
+                                "{stage} timed out before starting TCP forward for service '{}'",
+                                svc.id
+                            ),
+                        )?;
+                        session.set_timeout(fwd_rem);
+                        let res = session
+                            .tcp_forward_start(fwd.vsock_port, fwd.guest_port)
+                            .map_err(|source| VmmError::Protocol {
+                                context: "starting stack TCP port forward",
+                                source,
+                            })?;
+                        if !res.active {
+                            return Err(VmmError::supervisor(
+                                "stack_tcp_forward",
+                                format!(
+                                    "guest reported inactive TCP forward for service '{}' (vsock={}, guest={})",
+                                    svc.id, fwd.vsock_port, fwd.guest_port
+                                ),
+                            ));
+                        }
+                    }
+                }
+                started_wave.push((pos, service_state, generation));
+            }
+            let mut next_ready = Vec::new();
+            for (pos, mut st, generation) in started_wave {
+                let svc = &manifest.services[target_indices[pos]];
+                st.health_checked = verify_service_readiness(
+                    session,
+                    svc,
+                    generation,
+                    forwards,
+                    deadline,
+                    interrupted,
+                )?;
+                st.completed_init = svc.wait_for_exit;
+                out.push(st);
+                for &child in &dag.dependents[pos] {
+                    dag.remaining_deps[child] -= 1;
+                    if dag.remaining_deps[child] == 0 {
+                        next_ready.push(child);
+                    }
+                }
+            }
+            next_ready.sort_unstable();
+            ready = next_ready;
+        }
+        return Ok(());
+    };
+
+    // A chain can only have one ready service. Keep the negotiated session and
+    // the same start, forward and readiness checks as the parallel workers.
+    if targets_form_chain(&manifest.services, target_indices) {
+        for &idx in target_indices {
+            out.push(start_and_verify_one_service(
+                session,
+                &manifest.services[idx],
+                forwards,
+                start_forwards,
+                stage,
+                start_context,
+                deadline,
+                interrupted,
+            )?);
+        }
+        // The worker loop observes cancellation and expiry after its final reply too.
+        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(VmmError::supervisor(
+                stage,
+                format!("interrupted during {stage}"),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(VmmError::supervisor(
+                stage,
+                format!("{stage} timed out while starting services"),
+            ));
+        }
+        return Ok(());
+    }
+
+    let n = target_indices.len();
+    let mut dag = ServiceDag::build(manifest, target_indices);
+    let mut ready_queue: VecDeque<usize> =
+        (0..n).filter(|&pos| dag.remaining_deps[pos] == 0).collect();
+    let mut completed: Vec<Option<StackServiceState>> = vec![None; n];
+    let mut completion_seen = vec![false; n];
+    let cancel_flag = AtomicBool::new(false);
+    let mut first_err: Option<VmmError> = None;
+    let expected_boot = session.boot.clone();
+    let expected_incarnation = session.incarnation.clone();
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<(usize, Result<StackServiceState, VmmError>)>();
+        let mut active_handles: Vec<(usize, thread::ScopedJoinHandle<'_, ()>)> =
+            Vec::with_capacity(n);
+        let mut in_flight = 0usize;
+        let mut last_keepalive = Instant::now();
+
+        loop {
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                && !cancel_flag.swap(true, Ordering::SeqCst)
+                && first_err.is_none()
+            {
+                first_err = Some(VmmError::supervisor(
+                    stage,
+                    format!("interrupted during {stage}"),
+                ));
+            }
+            if Instant::now() >= deadline
+                && !cancel_flag.swap(true, Ordering::SeqCst)
+                && first_err.is_none()
+            {
+                first_err = Some(VmmError::supervisor(
+                    stage,
+                    format!("{stage} timed out while starting services"),
+                ));
+            }
+
+            while !cancel_flag.load(Ordering::SeqCst)
+                && in_flight < MAX_DAG_CONCURRENCY
+                && let Some(pos) = ready_queue.pop_front()
+            {
+                let svc = &manifest.services[target_indices[pos]];
+                let tx_worker = tx.clone();
+                let cancel_ref = &cancel_flag;
+                let boot_ref = expected_boot.as_str();
+                let inc_ref = expected_incarnation.as_str();
+                match spawn_dag_worker(scope, format!("dag-start-{}", svc.id), move || {
+                    let guard = DagWorkerGuard::new(pos, tx_worker, move || {
+                        Err(VmmError::supervisor(
+                            stage,
+                            format!("DAG start worker panicked for service '{}'", svc.id),
+                        ))
+                    });
+                    let outcome = (|| -> Result<StackServiceState, VmmError> {
+                        if cancel_ref.load(Ordering::SeqCst) {
+                            return Err(VmmError::supervisor(
+                                stage,
+                                format!("cancelled before starting service '{}'", svc.id),
+                            ));
+                        }
+                        let reuse_until = Instant::now() + DAG_REUSE_WINDOW;
+                        let mut peer_session = if let Some(peer) = peers.take() {
+                            peer
+                        } else {
+                            let _ = remaining_budget(
+                                deadline,
+                                stage,
+                                &format!(
+                                    "{stage} timed out before connecting to start service '{}'",
+                                    svc.id
+                                ),
+                            )?;
+                            let stream =
+                                connect_ready_agent_until(peers.sock, deadline, Some(cancel_ref))?;
+                            if cancel_ref.load(Ordering::SeqCst) {
+                                return Err(VmmError::supervisor(
+                                    stage,
+                                    format!("cancelled before starting service '{}'", svc.id),
+                                ));
+                            }
+                            let hs_rem = remaining_budget(
+                                deadline,
+                                stage,
+                                &format!(
+                                    "{stage} timed out during agent handshake for service '{}'",
+                                    svc.id
+                                ),
+                            )?;
+                            Session::ready_owned(stream, hs_rem).map_err(|source| {
+                                VmmError::Protocol {
+                                    context: "connecting to stack agent for service start",
+                                    source,
+                                }
+                            })?
+                        };
+                        verify_peer_session_identity(
+                            &peer_session,
+                            boot_ref,
+                            inc_ref,
+                            stage,
+                            &svc.id,
+                        )?;
+                        let state = start_and_verify_one_service(
+                            &mut peer_session,
+                            svc,
+                            forwards,
+                            start_forwards,
+                            stage,
+                            start_context,
+                            deadline,
+                            Some(cancel_ref),
+                        )?;
+                        peers.recycle(reuse_until, peer_session);
+                        Ok(state)
+                    })();
+                    guard.send(outcome);
+                }) {
+                    Ok(handle) => {
+                        in_flight += 1;
+                        active_handles.push((pos, handle));
+                    }
+                    Err(source) => {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        if first_err.is_none() {
+                            first_err = Some(VmmError::Io {
+                                context: "spawning DAG service start worker thread",
+                                source,
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if in_flight == 0 {
+                break;
+            }
+
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok((pos, Ok(st))) => {
+                    if !completion_seen[pos] {
+                        completion_seen[pos] = true;
+                        in_flight = in_flight.saturating_sub(1);
+                    }
+                    completed[pos] = Some(st);
+                    if !cancel_flag.load(Ordering::SeqCst) {
+                        for &child in &dag.dependents[pos] {
+                            dag.remaining_deps[child] -= 1;
+                            if dag.remaining_deps[child] == 0 {
+                                ready_queue.push_back(child);
+                            }
+                        }
+                    }
+                }
+                Ok((pos, Err(err))) => {
+                    if !completion_seen[pos] {
+                        completion_seen[pos] = true;
+                        in_flight = in_flight.saturating_sub(1);
+                    }
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // Reap any finished workers so a worker that exited without sending
+                    // can never leave `in_flight > 0` past timeout.
+                    let mut idx = 0;
+                    while idx < active_handles.len() {
+                        if active_handles[idx].1.is_finished() {
+                            let (pos, handle) = active_handles.swap_remove(idx);
+                            let panicked = handle.join().is_err();
+                            while let Ok((rpos, res)) = rx.try_recv() {
+                                if !completion_seen[rpos] {
+                                    completion_seen[rpos] = true;
+                                    in_flight = in_flight.saturating_sub(1);
+                                }
+                                match res {
+                                    Ok(st) => {
+                                        completed[rpos] = Some(st);
+                                        if !cancel_flag.load(Ordering::SeqCst) {
+                                            for &child in &dag.dependents[rpos] {
+                                                dag.remaining_deps[child] -= 1;
+                                                if dag.remaining_deps[child] == 0 {
+                                                    ready_queue.push_back(child);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        cancel_flag.store(true, Ordering::SeqCst);
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                            if !completion_seen[pos] {
+                                completion_seen[pos] = true;
+                                in_flight = in_flight.saturating_sub(1);
+                                cancel_flag.store(true, Ordering::SeqCst);
+                                if first_err.is_none() {
+                                    let svc_id = &manifest.services[target_indices[pos]].id;
+                                    first_err = Some(VmmError::supervisor(
+                                        stage,
+                                        if panicked {
+                                            format!(
+                                                "DAG start worker panicked for service '{svc_id}'"
+                                            )
+                                        } else {
+                                            format!(
+                                                "DAG start worker exited without completion for service '{svc_id}'"
+                                            )
+                                        },
+                                    ));
+                                }
+                            }
+                        } else {
+                            idx += 1;
+                        }
+                    }
+
+                    if !cancel_flag.load(Ordering::SeqCst)
+                        && session.is_idle()
+                        && last_keepalive.elapsed() >= Duration::from_secs(1)
+                        && let Some(rem) = deadline.checked_duration_since(Instant::now())
+                        && rem >= MIN_KEEPALIVE_BUDGET
+                    {
+                        session.set_timeout(rem.min(Duration::from_secs(2)));
+                        let _ = session.execute(&hack_vm_protocol::Request::Facts {});
+                        last_keepalive = Instant::now();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        drop(tx);
+        for (pos, handle) in active_handles {
+            if handle.join().is_err() && first_err.is_none() {
+                let svc_id = &manifest.services[target_indices[pos]].id;
+                first_err = Some(VmmError::supervisor(
+                    stage,
+                    format!("DAG start worker panicked for service '{svc_id}'"),
+                ));
+            }
+        }
+        while let Ok((rpos, res)) = rx.try_recv() {
+            if !completion_seen[rpos] {
+                completion_seen[rpos] = true;
+            }
+            match res {
+                Ok(st) => completed[rpos] = Some(st),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+    });
+
+    for slot in completed.into_iter().flatten() {
+        out.push(slot);
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Stop `target_indices` in reverse dependency order (keeping writable state for in-place
+/// restart) using an event-driven reverse-DAG scheduler.
+///
+/// Each service begins stopping the instant all of its own dependents have stopped, without
+/// waiting for unrelated slow leaf services. Fails closed on the first error while recording
+/// every actually stopped service ID into `stopped_ids` so partial state is persisted cleanly.
+fn run_dag_stop_keep_state(
+    session: &mut Session<'_>,
+    peers: Option<&DagPeers<'_>>,
+    manifest: &StackManifest,
+    target_indices: &[usize],
+    deadline: Instant,
+    interrupted: Option<&AtomicBool>,
+    stopped_ids: &mut Vec<String>,
+) -> Result<(), VmmError> {
+    if target_indices.is_empty() {
+        return Ok(());
+    }
+    let mut target_signals = Vec::with_capacity(target_indices.len());
+    for &idx in target_indices {
+        target_signals.push(manifest.services[idx].resolved_stop_signal()?);
+    }
+    if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(VmmError::supervisor(
+            "stack_restart",
+            "interrupted while stopping stack services for restart",
+        ));
+    }
+    let Some(peers) = peers.filter(|_| !targets_form_chain(&manifest.services, target_indices))
+    else {
+        for (pos, &idx) in target_indices.iter().enumerate().rev() {
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(VmmError::supervisor(
+                    "stack_restart",
+                    "interrupted while stopping stack services for restart",
+                ));
+            }
+            let id = &manifest.services[idx].id;
+            stop_if_present(session, id, target_signals[pos], deadline)?;
+            stopped_ids.push(id.clone());
+        }
+        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(VmmError::supervisor(
+                "stack_restart",
+                "interrupted while stopping stack services for restart",
+            ));
+        }
+        return Ok(());
+    };
+
+    let n = target_indices.len();
+    let mut dag = ServiceDag::build(manifest, target_indices);
+    let mut ready_queue: VecDeque<usize> = (0..n)
+        .rev()
+        .filter(|&pos| dag.remaining_dependents[pos] == 0)
+        .collect();
+    let mut stopped_flags = vec![false; n];
+    let mut completion_seen = vec![false; n];
+    let cancel_flag = AtomicBool::new(false);
+    let mut first_err: Option<VmmError> = None;
+    let expected_boot = session.boot.clone();
+    let expected_incarnation = session.incarnation.clone();
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<(usize, Result<(), VmmError>)>();
+        let mut active_handles: Vec<(usize, thread::ScopedJoinHandle<'_, ()>)> =
+            Vec::with_capacity(n);
+        let mut in_flight = 0usize;
+        let mut last_keepalive = Instant::now();
+
+        loop {
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                && !cancel_flag.swap(true, Ordering::SeqCst)
+                && first_err.is_none()
+            {
+                first_err = Some(VmmError::supervisor(
+                    "stack_restart",
+                    "interrupted while stopping stack services for restart",
+                ));
+            }
+            if Instant::now() >= deadline
+                && !cancel_flag.swap(true, Ordering::SeqCst)
+                && first_err.is_none()
+            {
+                first_err = Some(VmmError::supervisor(
+                    "stack_restart",
+                    "restart timed out while stopping stack services",
+                ));
+            }
+
+            while !cancel_flag.load(Ordering::SeqCst)
+                && in_flight < MAX_DAG_CONCURRENCY
+                && let Some(pos) = ready_queue.pop_front()
+            {
+                let id = manifest.services[target_indices[pos]].id.as_str();
+                let stop_signal = target_signals[pos];
+                let tx_worker = tx.clone();
+                let cancel_ref = &cancel_flag;
+                let boot_ref = expected_boot.as_str();
+                let inc_ref = expected_incarnation.as_str();
+                match spawn_dag_worker(scope, format!("dag-stop-{id}"), move || {
+                    let guard = DagWorkerGuard::new(pos, tx_worker, move || {
+                        Err(VmmError::supervisor(
+                            "stack_restart",
+                            format!("DAG stop worker panicked for service '{id}'"),
+                        ))
+                    });
+                    let outcome = (|| -> Result<(), VmmError> {
+                        if cancel_ref.load(Ordering::SeqCst) {
+                            return Err(VmmError::supervisor(
+                                "stack_restart",
+                                format!("cancelled before stopping service '{id}'"),
+                            ));
+                        }
+                        let reuse_until = Instant::now() + DAG_REUSE_WINDOW;
+                        let mut peer_session = if let Some(peer) = peers.take() {
+                            peer
+                        } else {
+                            let _ = remaining_budget(
+                                deadline,
+                                "stack_restart",
+                                &format!("restart timed out before stopping service '{id}'"),
+                            )?;
+                            let stream =
+                                connect_ready_agent_until(peers.sock, deadline, Some(cancel_ref))?;
+                            if cancel_ref.load(Ordering::SeqCst) {
+                                return Err(VmmError::supervisor(
+                                    "stack_restart",
+                                    format!("cancelled before stopping service '{id}'"),
+                                ));
+                            }
+                            let hs_rem = remaining_budget(
+                                deadline,
+                                "stack_restart",
+                                &format!("restart timed out connecting to stop service '{id}'"),
+                            )?;
+                            Session::ready_owned(stream, hs_rem).map_err(|source| {
+                                VmmError::Protocol {
+                                    context: "connecting to stack agent to stop service",
+                                    source,
+                                }
+                            })?
+                        };
+                        verify_peer_session_identity(
+                            &peer_session,
+                            boot_ref,
+                            inc_ref,
+                            "stack_restart",
+                            id,
+                        )?;
+                        if cancel_ref.load(Ordering::SeqCst) {
+                            return Err(VmmError::supervisor(
+                                "stack_restart",
+                                format!("cancelled before stopping service '{id}'"),
+                            ));
+                        }
+                        stop_if_present(&mut peer_session, id, stop_signal, deadline)?;
+                        peers.recycle(reuse_until, peer_session);
+                        Ok(())
+                    })();
+                    guard.send(outcome);
+                }) {
+                    Ok(handle) => {
+                        in_flight += 1;
+                        active_handles.push((pos, handle));
+                    }
+                    Err(source) => {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        if first_err.is_none() {
+                            first_err = Some(VmmError::Io {
+                                context: "spawning DAG service stop worker thread",
+                                source,
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if in_flight == 0 {
+                break;
+            }
+
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok((pos, Ok(()))) => {
+                    if !completion_seen[pos] {
+                        completion_seen[pos] = true;
+                        in_flight = in_flight.saturating_sub(1);
+                    }
+                    stopped_flags[pos] = true;
+                    if !cancel_flag.load(Ordering::SeqCst) {
+                        for &dep in &dag.dependencies[pos] {
+                            dag.remaining_dependents[dep] -= 1;
+                            if dag.remaining_dependents[dep] == 0 {
+                                ready_queue.push_back(dep);
+                            }
+                        }
+                    }
+                }
+                Ok((pos, Err(err))) => {
+                    if !completion_seen[pos] {
+                        completion_seen[pos] = true;
+                        in_flight = in_flight.saturating_sub(1);
+                    }
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let mut idx = 0;
+                    while idx < active_handles.len() {
+                        if active_handles[idx].1.is_finished() {
+                            let (pos, handle) = active_handles.swap_remove(idx);
+                            let panicked = handle.join().is_err();
+                            while let Ok((rpos, res)) = rx.try_recv() {
+                                if !completion_seen[rpos] {
+                                    completion_seen[rpos] = true;
+                                    in_flight = in_flight.saturating_sub(1);
+                                }
+                                match res {
+                                    Ok(()) => {
+                                        stopped_flags[rpos] = true;
+                                        if !cancel_flag.load(Ordering::SeqCst) {
+                                            for &dep in &dag.dependencies[rpos] {
+                                                dag.remaining_dependents[dep] -= 1;
+                                                if dag.remaining_dependents[dep] == 0 {
+                                                    ready_queue.push_back(dep);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        cancel_flag.store(true, Ordering::SeqCst);
+                                        if first_err.is_none() {
+                                            first_err = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                            if !completion_seen[pos] {
+                                completion_seen[pos] = true;
+                                in_flight = in_flight.saturating_sub(1);
+                                cancel_flag.store(true, Ordering::SeqCst);
+                                if first_err.is_none() {
+                                    let svc_id = &manifest.services[target_indices[pos]].id;
+                                    first_err = Some(VmmError::supervisor(
+                                        "stack_restart",
+                                        if panicked {
+                                            format!(
+                                                "DAG stop worker panicked for service '{svc_id}'"
+                                            )
+                                        } else {
+                                            format!(
+                                                "DAG stop worker exited without completion for service '{svc_id}'"
+                                            )
+                                        },
+                                    ));
+                                }
+                            }
+                        } else {
+                            idx += 1;
+                        }
+                    }
+
+                    if !cancel_flag.load(Ordering::SeqCst)
+                        && session.is_idle()
+                        && last_keepalive.elapsed() >= Duration::from_secs(1)
+                        && let Some(rem) = deadline.checked_duration_since(Instant::now())
+                        && rem >= MIN_KEEPALIVE_BUDGET
+                    {
+                        session.set_timeout(rem.min(Duration::from_secs(2)));
+                        let _ = session.execute(&hack_vm_protocol::Request::Facts {});
+                        last_keepalive = Instant::now();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        drop(tx);
+        for (pos, handle) in active_handles {
+            if handle.join().is_err() && first_err.is_none() {
+                let svc_id = &manifest.services[target_indices[pos]].id;
+                first_err = Some(VmmError::supervisor(
+                    "stack_restart",
+                    format!("DAG stop worker panicked for service '{svc_id}'"),
+                ));
+            }
+        }
+        while let Ok((rpos, res)) = rx.try_recv() {
+            if !completion_seen[rpos] {
+                completion_seen[rpos] = true;
+            }
+            match res {
+                Ok(()) => stopped_flags[rpos] = true,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+    });
+
+    for pos in (0..n).rev() {
+        if stopped_flags[pos] {
+            stopped_ids.push(manifest.services[target_indices[pos]].id.clone());
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Best-effort reverse-DAG graceful container stop for `stack_down_locked`.
+///
+/// Dependencies are still stopped even if a dependent already exited or errored,
+/// preserving `stack_down`'s idempotent teardown guarantee while removing wave barriers.
+/// Strict dependency chains run directly on `session` without opening extra peer connections.
+/// If OS thread creation fails under pressure, falls back sequentially onto the existing
+/// primary `session` after draining already-started workers; if a peer session reports a
+/// different guest boot/incarnation, stops dispatching immediately so another VM is never
+/// mutated.
+#[allow(clippy::too_many_arguments)]
+fn run_dag_stop_down(
+    session: &mut Session<'_>,
+    agent_sock: &Path,
+    manifest: &StackManifest,
+    target_indices: &[usize],
+    stop_signals: &BTreeMap<String, ContainerStopSignal>,
+    total_timeout: Duration,
+    per_rpc_timeout: Duration,
+    containers_stopped: &mut Vec<String>,
+) -> DagDownOutcome {
+    run_dag_stop_down_with_keepalive(
+        session,
+        agent_sock,
+        manifest,
+        target_indices,
+        stop_signals,
+        total_timeout,
+        per_rpc_timeout,
+        Duration::from_secs(1),
+        containers_stopped,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dag_stop_down_with_keepalive(
+    session: &mut Session<'_>,
+    agent_sock: &Path,
+    manifest: &StackManifest,
+    target_indices: &[usize],
+    stop_signals: &BTreeMap<String, ContainerStopSignal>,
+    total_timeout: Duration,
+    per_rpc_timeout: Duration,
+    keepalive_interval: Duration,
+    containers_stopped: &mut Vec<String>,
+) -> DagDownOutcome {
+    let n = target_indices.len();
+    if n == 0 {
+        return DagDownOutcome::default();
+    }
+    let resolve_sig = |idx: usize| -> ContainerStopSignal {
+        let svc = &manifest.services[idx];
+        stop_signals
+            .get(svc.id.as_str())
+            .copied()
+            .or_else(|| svc.resolved_stop_signal().ok())
+            .unwrap_or(ContainerStopSignal::Term)
+    };
+    let grace_for_step = |step_timeout: Duration| -> u32 {
+        u32::try_from(
+            step_timeout
+                .as_millis()
+                .min(u128::from(DEFAULT_CONTAINER_STOP_GRACE_MS)),
+        )
+        .unwrap_or(DEFAULT_CONTAINER_STOP_GRACE_MS)
+    };
+    let deadline = Instant::now() + total_timeout;
+    let mut outcome = DagDownOutcome::default();
+
+    if targets_form_chain(&manifest.services, target_indices) {
+        for &idx in target_indices.iter().rev() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                outcome.timed_out = true;
+                break;
+            };
+            if rem.is_zero() {
+                outcome.timed_out = true;
+                break;
+            }
+            let step_timeout = rem.min(per_rpc_timeout);
+            let id = manifest.services[idx].id.as_str();
+            session.set_timeout(step_timeout);
+            if stop_container_for_down(session, id, resolve_sig(idx), grace_for_step(step_timeout))
+            {
+                containers_stopped.push(id.to_owned());
+                outcome.stopped_count += 1;
+            }
+        }
+        return outcome;
+    }
+
+    let mut dag = ServiceDag::build(manifest, target_indices);
+    let mut ready_queue: VecDeque<usize> = (0..n)
+        .rev()
+        .filter(|&pos| dag.remaining_dependents[pos] == 0)
+        .collect();
+    let mut stopped_flags = vec![false; n];
+    let mut completion_seen = vec![false; n];
+    let expected_boot = session.boot.clone();
+    let expected_incarnation = session.incarnation.clone();
+    let cancel_connect = AtomicBool::new(false);
+    let mut spawn_exhausted = false;
+
+    #[derive(Clone, Copy)]
+    enum DownStep {
+        Stopped,
+        Failed,
+        IdentityMismatch,
+    }
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<(usize, DownStep)>();
+        let mut active_handles: Vec<(usize, thread::ScopedJoinHandle<'_, ()>)> =
+            Vec::with_capacity(n);
+        let mut in_flight = 0usize;
+        let mut last_keepalive = Instant::now();
+        let poll_slice = keepalive_interval.min(Duration::from_millis(50));
+
+        loop {
+            if Instant::now() >= deadline {
+                outcome.timed_out = true;
+                cancel_connect.store(true, Ordering::SeqCst);
+            }
+
+            while !outcome.identity_mismatch
+                && !outcome.timed_out
+                && !spawn_exhausted
+                && in_flight < MAX_DAG_CONCURRENCY
+                && let Some(pos) = ready_queue.pop_front()
+            {
+                let idx = target_indices[pos];
+                let id = manifest.services[idx].id.as_str();
+                let sig = resolve_sig(idx);
+                let tx_worker = tx.clone();
+                let boot_ref = expected_boot.as_str();
+                let inc_ref = expected_incarnation.as_str();
+                let cancel_ref = &cancel_connect;
+                match spawn_dag_worker(scope, format!("dag-down-{id}"), move || {
+                    let guard = DagWorkerGuard::new(pos, tx_worker, || DownStep::Failed);
+                    let step = match deadline.checked_duration_since(Instant::now()) {
+                        Some(rem) if !rem.is_zero() => {
+                            let step_timeout = rem.min(per_rpc_timeout);
+                            let step_deadline = Instant::now() + step_timeout;
+                            match connect_ready_agent_until(
+                                agent_sock,
+                                step_deadline,
+                                Some(cancel_ref),
+                            ) {
+                                Ok(s) => match step_deadline
+                                    .checked_duration_since(Instant::now())
+                                    .filter(|d| !d.is_zero())
+                                {
+                                    Some(hs_rem) => match Session::ready(&s, hs_rem) {
+                                        Ok(mut ps) => {
+                                            if ps.boot != boot_ref || ps.incarnation != inc_ref {
+                                                DownStep::IdentityMismatch
+                                            } else if let Some(rpc_rem) = step_deadline
+                                                .checked_duration_since(Instant::now())
+                                                .filter(|d| !d.is_zero())
+                                            {
+                                                ps.set_timeout(rpc_rem);
+                                                if stop_container_for_down(
+                                                    &mut ps,
+                                                    id,
+                                                    sig,
+                                                    grace_for_step(rpc_rem),
+                                                ) {
+                                                    DownStep::Stopped
+                                                } else {
+                                                    DownStep::Failed
+                                                }
+                                            } else {
+                                                DownStep::Failed
+                                            }
+                                        }
+                                        Err(_) => DownStep::Failed,
+                                    },
+                                    None => DownStep::Failed,
+                                },
+                                Err(_) => DownStep::Failed,
+                            }
+                        }
+                        _ => DownStep::Failed,
+                    };
+                    guard.send(step);
+                }) {
+                    Ok(handle) => {
+                        in_flight += 1;
+                        active_handles.push((pos, handle));
+                    }
+                    Err(_) => {
+                        spawn_exhausted = true;
+                        outcome.spawn_fallbacks += 1;
+                        ready_queue.push_front(pos);
+                        break;
+                    }
+                }
+            }
+
+            if in_flight == 0 {
+                break;
+            }
+
+            match rx.recv_timeout(poll_slice) {
+                Ok((pos, step)) => {
+                    if !completion_seen[pos] {
+                        completion_seen[pos] = true;
+                        in_flight = in_flight.saturating_sub(1);
+                    }
+                    match step {
+                        DownStep::Stopped => {
+                            stopped_flags[pos] = true;
+                            for &dep in &dag.dependencies[pos] {
+                                dag.remaining_dependents[dep] -= 1;
+                                if dag.remaining_dependents[dep] == 0 {
+                                    ready_queue.push_back(dep);
+                                }
+                            }
+                        }
+                        DownStep::Failed => {
+                            for &dep in &dag.dependencies[pos] {
+                                dag.remaining_dependents[dep] -= 1;
+                                if dag.remaining_dependents[dep] == 0 {
+                                    ready_queue.push_back(dep);
+                                }
+                            }
+                        }
+                        DownStep::IdentityMismatch => {
+                            outcome.identity_mismatch = true;
+                            cancel_connect.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let mut idx = 0;
+                    while idx < active_handles.len() {
+                        if active_handles[idx].1.is_finished() {
+                            let (pos, handle) = active_handles.swap_remove(idx);
+                            let _ = handle.join();
+                            while let Ok((rpos, step)) = rx.try_recv() {
+                                if !completion_seen[rpos] {
+                                    completion_seen[rpos] = true;
+                                    in_flight = in_flight.saturating_sub(1);
+                                }
+                                match step {
+                                    DownStep::Stopped => {
+                                        stopped_flags[rpos] = true;
+                                        for &dep in &dag.dependencies[rpos] {
+                                            dag.remaining_dependents[dep] -= 1;
+                                            if dag.remaining_dependents[dep] == 0 {
+                                                ready_queue.push_back(dep);
+                                            }
+                                        }
+                                    }
+                                    DownStep::Failed => {
+                                        for &dep in &dag.dependencies[rpos] {
+                                            dag.remaining_dependents[dep] -= 1;
+                                            if dag.remaining_dependents[dep] == 0 {
+                                                ready_queue.push_back(dep);
+                                            }
+                                        }
+                                    }
+                                    DownStep::IdentityMismatch => {
+                                        outcome.identity_mismatch = true;
+                                        cancel_connect.store(true, Ordering::SeqCst);
+                                    }
+                                }
+                            }
+                            if !completion_seen[pos] {
+                                completion_seen[pos] = true;
+                                in_flight = in_flight.saturating_sub(1);
+                                for &dep in &dag.dependencies[pos] {
+                                    dag.remaining_dependents[dep] -= 1;
+                                    if dag.remaining_dependents[dep] == 0 {
+                                        ready_queue.push_back(dep);
+                                    }
+                                }
+                            }
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+
+            // Keep the primary agent session alive across long parallel teardowns so the
+            // guest agent's 10s idle read deadline never drops it before `tcp_forward_stop`
+            // and `shutdown(true)` run after `run_dag_stop_down` returns. Skip keepalives
+            // when remaining budget is below `MIN_KEEPALIVE_BUDGET` so an arbitrarily short
+            // timeout cannot retire the primary session.
+            if !outcome.identity_mismatch
+                && !outcome.timed_out
+                && session.is_idle()
+                && last_keepalive.elapsed() >= keepalive_interval
+                && let Some(rem) = deadline.checked_duration_since(Instant::now())
+                && rem >= MIN_KEEPALIVE_BUDGET
+            {
+                session.set_timeout(rem.min(per_rpc_timeout).min(Duration::from_secs(2)));
+                let _ = session.execute(&hack_vm_protocol::Request::Facts {});
+                last_keepalive = Instant::now();
+            }
+        }
+
+        drop(tx);
+        for (_pos, handle) in active_handles {
+            let _ = handle.join();
+        }
+        while let Ok((rpos, step)) = rx.try_recv() {
+            if !completion_seen[rpos] {
+                completion_seen[rpos] = true;
+            }
+            match step {
+                DownStep::Stopped => {
+                    stopped_flags[rpos] = true;
+                    for &dep in &dag.dependencies[rpos] {
+                        dag.remaining_dependents[dep] -= 1;
+                        if dag.remaining_dependents[dep] == 0 {
+                            ready_queue.push_back(dep);
+                        }
+                    }
+                }
+                DownStep::Failed => {
+                    for &dep in &dag.dependencies[rpos] {
+                        dag.remaining_dependents[dep] -= 1;
+                        if dag.remaining_dependents[dep] == 0 {
+                            ready_queue.push_back(dep);
+                        }
+                    }
+                }
+                DownStep::IdentityMismatch => {
+                    outcome.identity_mismatch = true;
+                }
+            }
+        }
+    });
+
+    // If OS thread spawning failed under resource pressure, finish remaining ready
+    // services sequentially over the already-established primary session (zero extra threads).
+    if spawn_exhausted && !outcome.identity_mismatch {
+        while let Some(pos) = ready_queue.pop_front() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                outcome.timed_out = true;
+                break;
+            };
+            if rem.is_zero() {
+                outcome.timed_out = true;
+                break;
+            }
+            let step_timeout = rem.min(per_rpc_timeout);
+            let idx = target_indices[pos];
+            let id = manifest.services[idx].id.as_str();
+            session.set_timeout(step_timeout);
+            if stop_container_for_down(session, id, resolve_sig(idx), grace_for_step(step_timeout))
+            {
+                stopped_flags[pos] = true;
+            }
+            for &dep in &dag.dependencies[pos] {
+                dag.remaining_dependents[dep] -= 1;
+                if dag.remaining_dependents[dep] == 0 {
+                    ready_queue.push_back(dep);
+                }
+            }
+        }
+    }
+
+    for pos in (0..n).rev() {
+        if stopped_flags[pos] {
+            containers_stopped.push(manifest.services[target_indices[pos]].id.clone());
+            outcome.stopped_count += 1;
+        }
+    }
+    outcome
+}
+
 /// Summary of stack initialization after service readiness checks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StackSessionBootstrap {
@@ -2689,23 +4061,24 @@ pub struct StackSessionBootstrap {
     pub memory: Option<MemoryStatsSummary>,
 }
 
-/// Mount VirtioFS shares, start all services wave-by-wave in deterministic topological order
+/// Mount VirtioFS shares, start all services in topological dependency order
 /// via `ContainerStart`, enable guest `AF_VSOCK` -> loopback TCP forwards, and verify
 /// configured readiness checks (`wait_for_exit`, `health_exec_argv`, `health_http_path`)
-/// for each wave before starting dependent waves.
+/// before starting dependent services.
 ///
-/// `timeout` is enforced as a single aggregate deadline across all waves and readiness checks.
+/// `timeout` is enforced as a single aggregate deadline across all services and readiness checks.
 pub fn bootstrap_stack_session(
     session: &mut Session<'_>,
     manifest: &StackManifest,
     forwards: &[BoundForward],
     timeout: Duration,
 ) -> Result<StackSessionBootstrap, VmmError> {
-    bootstrap_stack_session_until(session, manifest, forwards, timeout, None)
+    bootstrap_stack_session_until(session, None, manifest, forwards, timeout, None)
 }
 
 fn bootstrap_stack_session_until(
     session: &mut Session<'_>,
+    agent_sock: Option<&Path>,
     manifest: &StackManifest,
     forwards: &[BoundForward],
     timeout: Duration,
@@ -2757,75 +4130,29 @@ fn bootstrap_stack_session_until(
         shares_mounted += 1;
     }
 
-    let waves = topological_service_waves(&manifest.services)?;
-    let mut service_order = Vec::with_capacity(manifest.services.len());
+    let target_indices: Vec<usize> = topological_service_waves(&manifest.services)?
+        .into_iter()
+        .flatten()
+        .collect();
+    let service_order: Vec<String> = target_indices
+        .iter()
+        .map(|&idx| manifest.services[idx].id.clone())
+        .collect();
     let mut started_services = Vec::with_capacity(manifest.services.len());
-
-    for wave in waves {
-        // Start all independent services in this wave first so sibling services (e.g. db + cache)
-        // initialize concurrently inside the microVM before waiting on readiness probes.
-        let mut wave_states = Vec::with_capacity(wave.len());
-        for &idx in &wave {
-            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                return Err(VmmError::supervisor(
-                    "stack_up",
-                    "interrupted while bootstrapping stack services",
-                ));
-            }
-            let svc = &manifest.services[idx];
-            let remaining = remaining_budget(
-                deadline,
-                "stack_up",
-                &format!("stack up timed out before starting service '{}'", svc.id),
-            )?;
-            session.set_timeout(remaining);
-            let (service_state, generation) =
-                start_stack_container(session, svc, "starting stack service container")?;
-            service_order.push(svc.id.clone());
-            // Start any TCP forwards declared for this service immediately after it starts.
-            for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
-                let remaining = remaining_budget(
-                    deadline,
-                    "stack_up",
-                    &format!(
-                        "stack up timed out before starting TCP forward for service '{}'",
-                        svc.id
-                    ),
-                )?;
-                session.set_timeout(remaining);
-                let res = session
-                    .tcp_forward_start(fwd.vsock_port, fwd.guest_port)
-                    .map_err(|source| VmmError::Protocol {
-                        context: "starting stack TCP port forward",
-                        source,
-                    })?;
-                if !res.active {
-                    return Err(VmmError::supervisor(
-                        "stack_tcp_forward",
-                        format!(
-                            "guest reported inactive TCP forward for service '{}' (vsock={}, guest={})",
-                            svc.id, fwd.vsock_port, fwd.guest_port
-                        ),
-                    ));
-                }
-            }
-            wave_states.push((idx, service_state, generation));
-        }
-
-        for (idx, mut service_state, generation) in wave_states {
-            let svc = &manifest.services[idx];
-            service_state.health_checked = verify_service_readiness(
-                session,
-                svc,
-                generation,
-                forwards,
-                deadline,
-                interrupted,
-            )?;
-            service_state.completed_init = svc.wait_for_exit;
-            started_services.push(service_state);
-        }
-    }
+    let peers = agent_sock.map(DagPeers::new);
+    run_dag_start(
+        session,
+        peers.as_ref(),
+        manifest,
+        &target_indices,
+        forwards,
+        true,
+        "stack_up",
+        "starting stack service container",
+        deadline,
+        interrupted,
+        &mut started_services,
+    )?;
 
     let memory = deadline
         .checked_duration_since(Instant::now())
@@ -3446,6 +4773,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             |session, _facts| {
                 bootstrap_stack_session_until(
                     session,
+                    Some(&agent_sock),
                     &manifest,
                     &bound_forwards,
                     options.timeout,
@@ -3948,6 +5276,7 @@ pub fn restart_stack_session(
     let mut restarted = Vec::new();
     restart_stack_session_until(
         session,
+        None,
         manifest,
         forwards,
         service,
@@ -4096,6 +5425,7 @@ fn stop_container_for_down(
 #[allow(clippy::too_many_arguments)]
 fn restart_stack_session_until(
     session: &mut Session<'_>,
+    agent_sock: Option<&Path>,
     manifest: &StackManifest,
     forwards: &[BoundForward],
     service: Option<&str>,
@@ -4113,7 +5443,7 @@ fn restart_stack_session_until(
     }
     let deadline = Instant::now() + timeout;
 
-    let waves: Vec<Vec<usize>> = if let Some(target_id) = service {
+    let target_indices: Vec<usize> = if let Some(target_id) = service {
         validate_service_id(target_id)?;
         let Some(idx) = manifest.services.iter().position(|s| s.id == target_id) else {
             return Err(VmmError::invalid_input(
@@ -4124,81 +5454,53 @@ fn restart_stack_session_until(
                 ),
             ));
         };
-        vec![vec![idx]]
+        vec![idx]
     } else {
         topological_service_waves(&manifest.services)?
+            .into_iter()
+            .flatten()
+            .collect()
     };
 
     // Prevalidate every targeted service's stop_signal before stopping any container.
-    for wave in &waves {
-        for &idx in wave {
-            let _ = manifest.services[idx].resolved_stop_signal()?;
-        }
+    for &idx in &target_indices {
+        let _ = manifest.services[idx].resolved_stop_signal()?;
     }
 
-    // Stop target services in reverse topological wave order before restarting.
+    let peers = agent_sock.map(DagPeers::new);
+    // Stop target services in reverse dependency order before restarting.
     let mut stopped_ids = Vec::new();
-    for wave in waves.iter().rev() {
-        for &idx in wave.iter().rev() {
-            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                let _ = on_stopped(&stopped_ids);
-                return Err(VmmError::supervisor(
-                    "stack_restart",
-                    "interrupted while stopping stack services for restart",
-                ));
-            }
-            let svc = &manifest.services[idx];
-            let id = &svc.id;
-            let stop_signal = svc.resolved_stop_signal()?;
-            if let Err(err) = stop_if_present(session, id, stop_signal, deadline) {
-                if !stopped_ids.is_empty() {
-                    let _ = on_stopped(&stopped_ids);
-                }
-                return Err(err);
-            }
-            stopped_ids.push(id.clone());
+    if let Err(err) = run_dag_stop_keep_state(
+        session,
+        peers.as_ref(),
+        manifest,
+        &target_indices,
+        deadline,
+        interrupted,
+        &mut stopped_ids,
+    ) {
+        if !stopped_ids.is_empty() {
+            let _ = on_stopped(&stopped_ids);
         }
+        return Err(err);
     }
     on_stopped(&stopped_ids)?;
 
-    // Restart target services in forward topological wave order, reusing live VM, shares,
-    // and existing AF_VSOCK TCP forwards.
-    for wave in waves {
-        let mut wave_states = Vec::with_capacity(wave.len());
-        for &idx in &wave {
-            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                return Err(VmmError::supervisor(
-                    "stack_restart",
-                    "interrupted while restarting stack services",
-                ));
-            }
-            let svc = &manifest.services[idx];
-            let remaining = remaining_budget(
-                deadline,
-                "stack_restart",
-                &format!("restart timed out before starting service '{}'", svc.id),
-            )?;
-            session.set_timeout(remaining);
-            let (service_state, generation) =
-                start_stack_container(session, svc, "restarting stack service container")?;
-            wave_states.push((idx, service_state, generation));
-        }
-        for (idx, mut service_state, generation) in wave_states {
-            let svc = &manifest.services[idx];
-            service_state.health_checked = verify_service_readiness(
-                session,
-                svc,
-                generation,
-                forwards,
-                deadline,
-                interrupted,
-            )?;
-            service_state.completed_init = svc.wait_for_exit;
-            restarted.push(service_state);
-        }
-    }
-
-    Ok(())
+    // Restart target services in forward dependency order, reusing live VM, shares,
+    // existing AF_VSOCK TCP forwards, and any recent idle peer connections.
+    run_dag_start(
+        session,
+        peers.as_ref(),
+        manifest,
+        &target_indices,
+        forwards,
+        false,
+        "stack_restart",
+        "restarting stack service container",
+        deadline,
+        interrupted,
+        restarted,
+    )
 }
 
 /// Restart one service (or all stack services) in-place inside a running direct microVM stack.
@@ -4270,6 +5572,7 @@ pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport
             source,
         })?;
     let state_path = options.state_dir.join("stack-state.json");
+    let agent_sock = state.agent_sock.clone();
     let forwards = state.forwards.clone();
     let mut restarted = Vec::new();
     let restart_budget = remaining_budget(
@@ -4279,6 +5582,7 @@ pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport
     )?;
     let outcome = restart_stack_session_until(
         &mut session,
+        Some(&agent_sock),
         &manifest,
         &forwards,
         options.service.as_deref(),
@@ -4402,6 +5706,32 @@ fn confirm_recorded_proxy_exited(
     }
 }
 
+/// Ensure a teardown primary session is still idle/usable before issuing follow-up forward
+/// cleanup and guest shutdown. If an earlier RPC retired or closed `session`, reconnect to
+/// `agent_sock` and adopt the replacement only when `(boot, incarnation)` matches.
+fn recover_down_session_if_needed(
+    session: &mut Session<'static>,
+    agent_sock: &Path,
+    rpc_timeout: Duration,
+) -> bool {
+    if session.is_idle() {
+        session.set_timeout(rpc_timeout);
+        return true;
+    }
+    let Ok(stream) = connect_ready_agent(agent_sock, rpc_timeout) else {
+        return false;
+    };
+    let Ok(mut fresh) = Session::ready_owned(stream, rpc_timeout) else {
+        return false;
+    };
+    if fresh.boot != session.boot || fresh.incarnation != session.incarnation {
+        return false;
+    }
+    fresh.set_timeout(rpc_timeout);
+    *session = fresh;
+    true
+}
+
 fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownReport, VmmError> {
     let Some(state) = load_stack_state_opt(state_dir)? else {
         clean_stack_owned_sockets(state_dir, &[])?;
@@ -4475,28 +5805,70 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     if worker_alive {
         let rpc_timeout = timeout.min(Duration::from_secs(5));
         if let Ok(stream) = connect_ready_agent(&state.agent_sock, rpc_timeout)
-            && let Ok(mut session) = Session::ready(&stream, rpc_timeout)
+            && let Ok(mut session) = Session::ready_owned(stream, rpc_timeout)
         {
             if session.has_capability(CAP_CONTAINER) {
-                containers_stopped.extend(stop_services_for_down(
-                    &mut session,
-                    state_dir,
-                    &state,
-                    DEFAULT_CONTAINER_STOP_GRACE_MS,
-                ));
-            }
-            if session.has_capability(CAP_SOCKETS) {
-                for fwd in &state.forwards {
-                    if session.tcp_forward_stop(fwd.vsock_port).is_ok() {
-                        forwards_stopped.push(fwd.vsock_port);
-                    }
+                let (service_order, stop_signals) = resolve_down_stop_plan(state_dir, &state);
+                // Stop services in reverse dependency order concurrently without coarse wave
+                // barriers when the digest-verified admitted manifest covers every recorded
+                // service; strict chains stay on the primary session, and missing/unverified
+                // manifests fall back to sequential reverse-order stops.
+                let dag_down: Option<(StackManifest, Vec<usize>)> = if service_order.len() > 1 {
+                    load_admitted_manifest(state_dir, state.admitted_manifest_sha256.as_deref())
+                        .ok()
+                        .and_then(|manifest| {
+                            let known: BTreeSet<&str> =
+                                service_order.iter().map(String::as_str).collect();
+                            let target_indices: Vec<usize> =
+                                topological_service_waves(&manifest.services)
+                                    .ok()?
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|&idx| {
+                                        known.contains(manifest.services[idx].id.as_str())
+                                    })
+                                    .collect();
+                            (target_indices.len() == known.len())
+                                .then_some((manifest, target_indices))
+                        })
+                } else {
+                    None
+                };
+
+                if let Some((manifest, target_indices)) = dag_down {
+                    let _down_outcome = run_dag_stop_down(
+                        &mut session,
+                        &state.agent_sock,
+                        &manifest,
+                        &target_indices,
+                        &stop_signals,
+                        timeout,
+                        rpc_timeout,
+                        &mut containers_stopped,
+                    );
+                } else {
+                    containers_stopped.extend(stop_services_for_down(
+                        &mut session,
+                        state_dir,
+                        &state,
+                        DEFAULT_CONTAINER_STOP_GRACE_MS,
+                    ));
                 }
             }
-            if session.has_capability(CAP_POWER) {
-                // A late or failed reply still means the guest may be syncing its
-                // disks, so the worker keeps the full grace below.
-                let _ = session.shutdown(true);
-                shutdown_requested = true;
+            if recover_down_session_if_needed(&mut session, &state.agent_sock, rpc_timeout) {
+                if session.has_capability(CAP_SOCKETS) {
+                    for fwd in &state.forwards {
+                        if session.tcp_forward_stop(fwd.vsock_port).is_ok() {
+                            forwards_stopped.push(fwd.vsock_port);
+                        }
+                    }
+                }
+                if session.has_capability(CAP_POWER) {
+                    // A late or failed reply still means the guest may be syncing its
+                    // disks, so the worker keeps the full grace below.
+                    let _ = session.shutdown(true);
+                    shutdown_requested = true;
+                }
             }
         }
     }
@@ -4677,6 +6049,34 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn serial_targets_follow_the_selected_graph_in_topological_order() {
+        let mut services = sample_manifest().services;
+        // Declaration order is api, db. Execution order is db, api.
+        assert!(targets_form_chain(&services, &[]));
+        assert!(targets_form_chain(&services, &[0]));
+        assert!(targets_form_chain(&services, &[1, 0]));
+
+        let mut init = services[0].clone();
+        init.id = "init".to_owned();
+        init.wait_for_exit = true;
+        services.push(init);
+        services[0].depends_on = vec!["init".to_owned()];
+        assert!(targets_form_chain(&services, &[1, 2, 0]));
+        // Skipping init removes both edges. An explicit db dependency restores the chain.
+        assert!(!targets_form_chain(&services, &[1, 0]));
+        services[0].depends_on.push("db".to_owned());
+        assert!(targets_form_chain(&services, &[1, 0]));
+
+        let mut cache = services[2].clone();
+        cache.id = "cache".to_owned();
+        cache.wait_for_exit = false;
+        services.push(cache);
+        services[0].depends_on.push("cache".to_owned());
+        assert!(!targets_form_chain(&services, &[2, 3]));
+        assert!(!targets_form_chain(&services, &[1, 2, 3, 0]));
     }
 
     #[test]
@@ -8299,6 +9699,7 @@ mod tests {
         let mut restarted = Vec::new();
         restart_stack_session_until(
             &mut session,
+            None,
             &manifest,
             &[],
             None,
@@ -8365,6 +9766,7 @@ mod tests {
         let mut legacy_restarted = Vec::new();
         restart_stack_session_until(
             &mut legacy_session,
+            None,
             &manifest,
             &[],
             Some("postgres"),
@@ -8462,6 +9864,7 @@ mod tests {
             assert!(
                 restart_stack_session_until(
                     &mut z_sess,
+                    None,
                     &bad_manifest,
                     &[],
                     None,
@@ -9632,6 +11035,2011 @@ mod tests {
         assert_eq!(persisted.service_order, vec!["db"]);
 
         server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_wave_readiness_and_reverse_wave_stops_preserve_order_and_partial_failure() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ParallelWaveContainers {
+            in_flight_exec: AtomicUsize,
+            max_concurrent_exec: AtomicUsize,
+            in_flight_stop: AtomicUsize,
+            max_concurrent_stop: AtomicUsize,
+            fail_stop_id: Mutex<Option<String>>,
+            started: Mutex<Vec<String>>,
+            stopped: Mutex<Vec<String>>,
+        }
+
+        impl Default for ParallelWaveContainers {
+            fn default() -> Self {
+                Self {
+                    in_flight_exec: AtomicUsize::new(0),
+                    max_concurrent_exec: AtomicUsize::new(0),
+                    in_flight_stop: AtomicUsize::new(0),
+                    max_concurrent_stop: AtomicUsize::new(0),
+                    fail_stop_id: Mutex::new(None),
+                    started: Mutex::new(Vec::new()),
+                    stopped: Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        impl ContainerOps for ParallelWaveContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.started.lock().unwrap().push(input.id.clone());
+                Ok(ContainerStartOutcome {
+                    pid: 500 + self.started.lock().unwrap().len() as u32,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 100,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let s = self.start_container(input)?;
+                Ok(ContainerStartGenOutcome {
+                    pid: s.pid,
+                    generation: 1,
+                    erofs_mount_us: s.erofs_mount_us,
+                    overlay_mount_us: s.overlay_mount_us,
+                    start_us: s.start_us,
+                })
+            }
+            fn exec_container(
+                &self,
+                _input: &ContainerExecInput,
+            ) -> io::Result<ContainerExecOutcome> {
+                let cur = self.in_flight_exec.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_concurrent_exec.fetch_max(cur, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(60));
+                self.in_flight_exec.fetch_sub(1, Ordering::SeqCst);
+                Ok(ContainerExecOutcome {
+                    exit_code: 0,
+                    stdout: b"ok\n".to_vec(),
+                    stderr: Vec::new(),
+                    exec_us: 60_000,
+                })
+            }
+            fn wait_container_ready(
+                &self,
+                input: &ContainerWaitReadyInput,
+            ) -> io::Result<AgentContainerWaitReadyOutcome> {
+                let outcome = self.exec_container(&ContainerExecInput {
+                    id: input.id.clone(),
+                    argv: input.argv.clone(),
+                    env: input.env.clone(),
+                    workdir: input.workdir.clone(),
+                    timeout_ms: input.probe_timeout_ms,
+                    max_output_bytes: 0,
+                })?;
+                Ok(AgentContainerWaitReadyOutcome {
+                    ready: outcome.exit_code == 0,
+                    container_exited: false,
+                    exit_code: outcome.exit_code,
+                    attempts: 1,
+                    wait_us: outcome.exec_us,
+                })
+            }
+            fn stop_container_keep_state(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                let cur = self.in_flight_stop.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_concurrent_stop.fetch_max(cur, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(60));
+                self.in_flight_stop.fetch_sub(1, Ordering::SeqCst);
+                if self.fail_stop_id.lock().unwrap().as_deref() == Some(id) {
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                self.stopped.lock().unwrap().push(id.to_owned());
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 60_000,
+                })
+            }
+        }
+
+        let dir = short_temp_dir("hvm-pwave");
+        let sock = dir.join("agent.sock");
+        let dir_srv = dir.clone();
+        let containers = Arc::new(ParallelWaveContainers::default());
+        let containers_srv = containers.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000991".to_owned(),
+                    "00000000-0000-4000-8000-000000000992".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(containers_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        // Wave 0 = [db, cache] (siblings with exec healthchecks), Wave 1 = [api] depending on both.
+        let mut manifest = sample_manifest();
+        manifest.name = "pwave".to_owned();
+        manifest.shares.clear();
+        manifest.services = vec![
+            StackServiceSpec {
+                id: "db".to_owned(),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                argv: vec!["/bin/db".to_owned()],
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                memory_max_mib: None,
+                depends_on: Vec::new(),
+                ports: Vec::new(),
+                health_http_path: None,
+                health_exec_argv: Some(vec!["/bin/true".to_owned()]),
+                wait_for_exit: false,
+                stop_signal: None,
+            },
+            StackServiceSpec {
+                id: "cache".to_owned(),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                argv: vec!["/bin/cache".to_owned()],
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                memory_max_mib: None,
+                depends_on: Vec::new(),
+                ports: Vec::new(),
+                health_http_path: None,
+                health_exec_argv: Some(vec!["/bin/true".to_owned()]),
+                wait_for_exit: false,
+                stop_signal: None,
+            },
+            StackServiceSpec {
+                id: "api".to_owned(),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                argv: vec!["/bin/api".to_owned()],
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                memory_max_mib: None,
+                depends_on: vec!["db".to_owned(), "cache".to_owned()],
+                ports: Vec::new(),
+                health_http_path: None,
+                health_exec_argv: None,
+                wait_for_exit: false,
+                stop_signal: None,
+            },
+        ];
+
+        let stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
+
+        // 1. Bootstrap verifies Wave 0 siblings concurrently before Wave 1 starts.
+        let boot = bootstrap_stack_session_until(
+            &mut session,
+            Some(&sock),
+            &manifest,
+            &[],
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert_eq!(boot.service_order, vec!["db", "cache", "api"]);
+        assert_eq!(
+            containers.max_concurrent_exec.load(Ordering::SeqCst),
+            2,
+            "Wave 0 sibling readiness probes must run concurrently"
+        );
+
+        // 2. Restart stops Wave 1 (api) first, then Wave 0 siblings (cache + db) concurrently.
+        let mut persisted_stopped = Vec::new();
+        let mut restarted = Vec::new();
+        restart_stack_session_until(
+            &mut session,
+            Some(&sock),
+            &manifest,
+            &[],
+            None,
+            Duration::from_secs(5),
+            None,
+            &mut |ids| {
+                persisted_stopped = ids.to_vec();
+                Ok(())
+            },
+            &mut restarted,
+        )
+        .unwrap();
+        assert_eq!(persisted_stopped, vec!["api", "cache", "db"]);
+        assert_eq!(
+            containers.max_concurrent_stop.load(Ordering::SeqCst),
+            2,
+            "Wave 0 sibling stops must run concurrently"
+        );
+        assert_eq!(restarted.len(), 3);
+
+        // 3. A dependency chain must use the primary session even with a peer path.
+        // A missing path makes any extra handshake observable without timing assertions.
+        let missing = dir.join("missing.sock");
+        let mut chain = manifest.clone();
+        chain.services[1].depends_on = vec!["db".to_owned()];
+        containers.started.lock().unwrap().clear();
+        containers.stopped.lock().unwrap().clear();
+        let boot = bootstrap_stack_session_until(
+            &mut session,
+            Some(&missing),
+            &chain,
+            &[],
+            Duration::from_secs(2),
+            None,
+        )
+        .unwrap();
+        assert_eq!(boot.service_order, ["db", "cache", "api"]);
+        assert_eq!(*containers.started.lock().unwrap(), ["db", "cache", "api"]);
+        containers.started.lock().unwrap().clear();
+        persisted_stopped.clear();
+        restarted.clear();
+        restart_stack_session_until(
+            &mut session,
+            Some(&missing),
+            &chain,
+            &[],
+            None,
+            Duration::from_secs(2),
+            None,
+            &mut |ids| {
+                persisted_stopped = ids.to_vec();
+                Ok(())
+            },
+            &mut restarted,
+        )
+        .unwrap();
+        assert_eq!(persisted_stopped, ["api", "cache", "db"]);
+        assert_eq!(*containers.stopped.lock().unwrap(), persisted_stopped);
+        assert_eq!(*containers.started.lock().unwrap(), ["db", "cache", "api"]);
+        assert_eq!(restarted.len(), 3);
+
+        // A failed stop records the confirmed prefix, with no restart or further stops.
+        *containers.fail_stop_id.lock().unwrap() = Some("cache".to_owned());
+        containers.started.lock().unwrap().clear();
+        containers.stopped.lock().unwrap().clear();
+        persisted_stopped.clear();
+        restarted.clear();
+        let err = restart_stack_session_until(
+            &mut session,
+            Some(&missing),
+            &chain,
+            &[],
+            None,
+            Duration::from_secs(2),
+            None,
+            &mut |ids| {
+                persisted_stopped = ids.to_vec();
+                Ok(())
+            },
+            &mut restarted,
+        )
+        .expect_err("a chain must stop at the first conflict");
+        assert!(err.to_string().contains("cache"));
+        assert_eq!(persisted_stopped, ["api"]);
+        assert_eq!(*containers.stopped.lock().unwrap(), persisted_stopped);
+        assert!(containers.started.lock().unwrap().is_empty());
+        assert!(restarted.is_empty());
+
+        // 4. Partial stop failure in a parallel wave still records every sibling that stopped.
+        *containers.fail_stop_id.lock().unwrap() = Some("db".to_owned());
+        let mut partial_stopped = Vec::new();
+        let mut partial_restarted = Vec::new();
+        let err = restart_stack_session_until(
+            &mut session,
+            Some(&sock),
+            &manifest,
+            &[],
+            None,
+            Duration::from_secs(5),
+            None,
+            &mut |ids| {
+                partial_stopped = ids.to_vec();
+                Ok(())
+            },
+            &mut partial_restarted,
+        )
+        .expect_err("conflict on db stop must fail closed");
+        assert!(err.to_string().contains("db"));
+        assert!(
+            partial_stopped.contains(&"api".to_owned())
+                && partial_stopped.contains(&"cache".to_owned())
+                && !partial_stopped.contains(&"db".to_owned()),
+            "partial stop must persist api and cache while omitting failed db, got: {partial_stopped:?}"
+        );
+        assert!(partial_restarted.is_empty());
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_scheduler_starts_and_stops_dependents_without_wave_barriers() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TimedDagMock {
+            t0: Instant,
+            start_delays: HashMap<&'static str, u64>,
+            stop_delays: HashMap<&'static str, u64>,
+            start_begins: Mutex<HashMap<String, Duration>>,
+            start_ends: Mutex<HashMap<String, Duration>>,
+            stop_begins: Mutex<HashMap<String, Duration>>,
+            stop_ends: Mutex<HashMap<String, Duration>>,
+            stop_signals: Mutex<Vec<(String, Option<ContainerStopSignal>)>>,
+            active: AtomicUsize,
+            peak_active: AtomicUsize,
+        }
+
+        impl TimedDagMock {
+            fn bump_active(&self) {
+                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_active.fetch_max(cur, Ordering::SeqCst);
+            }
+        }
+
+        impl ContainerOps for TimedDagMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.bump_active();
+                self.start_begins
+                    .lock()
+                    .unwrap()
+                    .insert(input.id.clone(), self.t0.elapsed());
+                if let Some(&ms) = self.start_delays.get(input.id.as_str()) {
+                    thread::sleep(Duration::from_millis(ms));
+                }
+                self.start_ends
+                    .lock()
+                    .unwrap()
+                    .insert(input.id.clone(), self.t0.elapsed());
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(ContainerStartOutcome {
+                    pid: 500,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 100,
+                })
+            }
+            fn stop_container_keep_state(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stop_signals
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), None));
+                self.stop_begins
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_owned(), self.t0.elapsed());
+                if let Some(&ms) = self.stop_delays.get(id) {
+                    thread::sleep(Duration::from_millis(ms));
+                }
+                self.stop_ends
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_owned(), self.t0.elapsed());
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 50,
+                })
+            }
+            fn stop_container_keep_state_with_signal(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+                signal: ContainerStopSignal,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stop_signals
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), Some(signal)));
+                self.stop_begins
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_owned(), self.t0.elapsed());
+                if let Some(&ms) = self.stop_delays.get(id) {
+                    thread::sleep(Duration::from_millis(ms));
+                }
+                self.stop_ends
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_owned(), self.t0.elapsed());
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 50,
+                })
+            }
+        }
+
+        let dir = short_temp_dir("hvm-dag-nobar");
+        let sock = dir.join("agent.sock");
+        // Multi-service shaped DAG:
+        //   db (15ms, SIGINT) -> migrate (30ms) -> api (15ms) -> web (15ms)
+        //   build-api (220ms) -------------------> api
+        //   db + migrate ------------------------> worker (220ms)  (web does NOT depend on worker!)
+        let mut start_delays = HashMap::new();
+        start_delays.insert("db", 15);
+        start_delays.insert("build-api", 220);
+        start_delays.insert("migrate", 30);
+        start_delays.insert("worker", 220);
+        start_delays.insert("api", 15);
+        start_delays.insert("web", 15);
+        let mut stop_delays = HashMap::new();
+        stop_delays.insert("web", 15);
+        stop_delays.insert("api", 15);
+        stop_delays.insert("migrate", 15);
+        stop_delays.insert("build-api", 15);
+        stop_delays.insert("db", 15);
+        stop_delays.insert("worker", 220);
+
+        let mock = Arc::new(TimedDagMock {
+            t0: Instant::now(),
+            start_delays,
+            stop_delays,
+            start_begins: Mutex::new(HashMap::new()),
+            start_ends: Mutex::new(HashMap::new()),
+            stop_begins: Mutex::new(HashMap::new()),
+            stop_ends: Mutex::new(HashMap::new()),
+            stop_signals: Mutex::new(Vec::new()),
+            active: AtomicUsize::new(0),
+            peak_active: AtomicUsize::new(0),
+        });
+        let mock_srv = Arc::clone(&mock);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000991".to_owned(),
+                    "00000000-0000-4000-8000-000000000992".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(mock_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let mk_svc = |id: &str, deps: &[&str], stop_signal: Option<&str>| StackServiceSpec {
+            id: id.to_owned(),
+            erofs_devices: vec!["/dev/vda".to_owned()],
+            argv: vec!["/bin/true".to_owned()],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+            memory_max_mib: None,
+            depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
+            ports: Vec::new(),
+            health_http_path: None,
+            health_exec_argv: None,
+            wait_for_exit: false,
+            stop_signal: stop_signal.map(ToOwned::to_owned),
+        };
+        let mut manifest = sample_manifest();
+        manifest.shares.clear();
+        manifest.services = vec![
+            mk_svc("db", &[], Some("SIGINT")),
+            mk_svc("build-api", &[], None),
+            mk_svc("migrate", &["db"], None),
+            mk_svc("worker", &["db", "migrate"], None),
+            mk_svc("api", &["db", "migrate", "build-api"], None),
+            mk_svc("web", &["api"], None),
+        ];
+
+        let stream = connect_ready_agent(&sock, Duration::from_secs(5)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(5)).unwrap();
+
+        let boot = bootstrap_stack_session_until(
+            &mut session,
+            Some(&sock),
+            &manifest,
+            &[],
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert_eq!(boot.services.len(), 6);
+        assert!(mock.peak_active.load(Ordering::SeqCst) >= 2);
+
+        {
+            let sb = mock.start_begins.lock().unwrap();
+            let se = mock.start_ends.lock().unwrap();
+            // Event-driven DAG proof 1: `migrate` starts as soon as `db` finishes, BEFORE slow `build-api` finishes!
+            assert!(
+                sb["migrate"] < se["build-api"],
+                "expected migrate ({:?}) to start before build-api finished ({:?})",
+                sb["migrate"],
+                se["build-api"]
+            );
+            // Event-driven DAG proof 2: `web` starts as soon as `api` finishes, BEFORE slow `worker` finishes!
+            assert!(
+                sb["web"] < se["worker"],
+                "expected web ({:?}) to start before worker finished ({:?})",
+                sb["web"],
+                se["worker"]
+            );
+            // Dependency invariants: every parent finished before its child started.
+            assert!(se["db"] <= sb["migrate"]);
+            assert!(se["db"] <= sb["api"]);
+            assert!(se["migrate"] <= sb["api"]);
+            assert!(se["build-api"] <= sb["api"]);
+            assert!(se["api"] <= sb["web"]);
+        }
+
+        // Now verify reverse-DAG keep-state stop: `api` starts stopping as soon as `web` stops,
+        // BEFORE slow unrelated leaf `worker` finishes stopping; `db` waits for BOTH `api` and
+        // `worker`, and receives its configured OCI `SIGINT`.
+        let mut stopped = Vec::new();
+        let mut restarted = Vec::new();
+        restart_stack_session_until(
+            &mut session,
+            Some(&sock),
+            &manifest,
+            &[],
+            None,
+            Duration::from_secs(5),
+            None,
+            &mut |ids| {
+                stopped.extend(ids.iter().cloned());
+                Ok(())
+            },
+            &mut restarted,
+        )
+        .unwrap();
+        assert_eq!(stopped.len(), 6);
+        assert_eq!(restarted.len(), 6);
+        assert!(
+            mock.stop_signals
+                .lock()
+                .unwrap()
+                .contains(&("db".to_owned(), Some(ContainerStopSignal::Int))),
+            "parallel reverse-DAG stop must propagate configured OCI SIGINT to db"
+        );
+        {
+            let stb = mock.stop_begins.lock().unwrap();
+            let ste = mock.stop_ends.lock().unwrap();
+            assert!(
+                stb["api"] < ste["worker"],
+                "expected api stop ({:?}) to begin before slow worker stop finished ({:?})",
+                stb["api"],
+                ste["worker"]
+            );
+            assert!(ste["web"] <= stb["api"]);
+            assert!(ste["api"] <= stb["db"]);
+            assert!(ste["worker"] <= stb["db"]);
+            assert!(ste["migrate"] <= stb["db"]);
+        }
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_scheduler_cancels_siblings_and_skips_dependents_on_failure() {
+        struct FailFastDagMock {
+            started: Mutex<Vec<String>>,
+        }
+        impl ContainerOps for FailFastDagMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.started.lock().unwrap().push(input.id.clone());
+                if input.id == "db" {
+                    return Err(io::Error::other("injected db startup failure"));
+                }
+                Ok(ContainerStartOutcome {
+                    pid: 510,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 50,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let s = self.start_container(input)?;
+                Ok(ContainerStartGenOutcome {
+                    pid: s.pid,
+                    generation: 1,
+                    erofs_mount_us: s.erofs_mount_us,
+                    overlay_mount_us: s.overlay_mount_us,
+                    start_us: s.start_us,
+                })
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                _generation: u64,
+                timeout_ms: u32,
+            ) -> io::Result<AgentContainerWaitOutcome> {
+                // Simulate a long-running init container that times out each wait slice.
+                thread::sleep(Duration::from_millis(u64::from(timeout_ms).min(1_000)));
+                Ok(AgentContainerWaitOutcome {
+                    exited: false,
+                    exit_code: 0,
+                    wait_us: u64::from(timeout_ms) * 1_000,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                Ok(vec![ContainerSummary {
+                    id: "slow-init".to_owned(),
+                    pid: 510,
+                    state: "running".to_owned(),
+                    exit_code: 0,
+                    memory_current_bytes: 0,
+                }])
+            }
+        }
+
+        let dir = short_temp_dir("hvm-dag-fail");
+        let sock = dir.join("agent.sock");
+        let mock = Arc::new(FailFastDagMock {
+            started: Mutex::new(Vec::new()),
+        });
+        let mock_srv = Arc::clone(&mock);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000993".to_owned(),
+                    "00000000-0000-4000-8000-000000000994".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(mock_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let mut manifest = sample_manifest();
+        manifest.shares.clear();
+        manifest.services = vec![
+            StackServiceSpec {
+                id: "db".to_owned(),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                argv: vec!["/bin/true".to_owned()],
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                memory_max_mib: None,
+                depends_on: Vec::new(),
+                ports: Vec::new(),
+                health_http_path: None,
+                health_exec_argv: None,
+                wait_for_exit: false,
+                stop_signal: None,
+            },
+            StackServiceSpec {
+                id: "slow-init".to_owned(),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                argv: vec!["/bin/sleep".to_owned(), "60".to_owned()],
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                memory_max_mib: None,
+                depends_on: Vec::new(),
+                ports: Vec::new(),
+                health_http_path: None,
+                health_exec_argv: None,
+                wait_for_exit: true,
+                stop_signal: None,
+            },
+            StackServiceSpec {
+                id: "web".to_owned(),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                argv: vec!["/bin/true".to_owned()],
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                memory_max_mib: None,
+                depends_on: vec!["db".to_owned(), "slow-init".to_owned()],
+                ports: Vec::new(),
+                health_http_path: None,
+                health_exec_argv: None,
+                wait_for_exit: false,
+                stop_signal: None,
+            },
+        ];
+
+        let stream = connect_ready_agent(&sock, Duration::from_secs(5)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(5)).unwrap();
+        let t0 = Instant::now();
+        let err = bootstrap_stack_session_until(
+            &mut session,
+            Some(&sock),
+            &manifest,
+            &[],
+            Duration::from_secs(6),
+            None,
+        )
+        .expect_err("db startup failure must fail fast");
+        assert!(
+            t0.elapsed() < Duration::from_millis(2_500),
+            "sibling wait_for_exit must cancel on next 1s wait slice instead of waiting out 6s timeout (took {:?})",
+            t0.elapsed()
+        );
+        assert!(
+            !err.to_string().contains("cancelled") && !err.to_string().contains("interrupted"),
+            "root-cause db error must win over sibling cancel error, got: {err}"
+        );
+        assert!(
+            !mock.started.lock().unwrap().iter().any(|id| id == "web"),
+            "dependent web must never start after db failure"
+        );
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_scheduler_caps_concurrency_below_agent_peer_limit() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FanoutMock {
+            active: AtomicUsize,
+            peak: AtomicUsize,
+        }
+        impl ContainerOps for FanoutMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(cur, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(35));
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(ContainerStartOutcome {
+                    pid: 520,
+                    erofs_mount_us: 5,
+                    overlay_mount_us: 5,
+                    start_us: 35_000,
+                })
+            }
+        }
+
+        let dir = short_temp_dir("hvm-dag-cap");
+        let sock = dir.join("agent.sock");
+        let mock = Arc::new(FanoutMock {
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let mock_srv = Arc::clone(&mock);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000995".to_owned(),
+                    "00000000-0000-4000-8000-000000000996".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(mock_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let mut manifest = sample_manifest();
+        manifest.shares.clear();
+        manifest.services = (0..12)
+            .map(|i| StackServiceSpec {
+                id: format!("svc-{i}"),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                argv: vec!["/bin/true".to_owned()],
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                memory_max_mib: None,
+                depends_on: Vec::new(),
+                ports: Vec::new(),
+                health_http_path: None,
+                health_exec_argv: None,
+                wait_for_exit: false,
+                stop_signal: None,
+            })
+            .collect();
+
+        let stream = connect_ready_agent(&sock, Duration::from_secs(5)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(5)).unwrap();
+        let boot = bootstrap_stack_session_until(
+            &mut session,
+            Some(&sock),
+            &manifest,
+            &[],
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert_eq!(boot.services.len(), 12);
+        let peak = mock.peak.load(Ordering::SeqCst);
+        assert!(
+            (2..=MAX_DAG_CONCURRENCY).contains(&peak),
+            "expected bounded parallelism in 2..={MAX_DAG_CONCURRENCY}, observed peak={peak}"
+        );
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn with_injected_dag_spawn_fail_at<R>(fail_at: usize, f: impl FnOnce() -> R) -> R {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                TEST_DAG_SPAWN_FAIL_AT.with(|c| c.set(None));
+                TEST_DAG_SPAWN_COUNT.with(|c| c.set(0));
+            }
+        }
+        TEST_DAG_SPAWN_COUNT.with(|c| c.set(0));
+        TEST_DAG_SPAWN_FAIL_AT.with(|c| c.set(Some(fail_at)));
+        let _guard = ResetGuard;
+        f()
+    }
+
+    #[test]
+    fn dag_start_handles_spawn_refusal_after_started_sibling_and_preserves_partial_success() {
+        struct PartialStartMock {
+            started: Mutex<Vec<String>>,
+        }
+        impl ContainerOps for PartialStartMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                thread::sleep(Duration::from_millis(25));
+                self.started.lock().unwrap().push(input.id.clone());
+                Ok(ContainerStartOutcome {
+                    pid: 601,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 25_000,
+                })
+            }
+        }
+
+        let dir = short_temp_dir("hvm-dag-spst");
+        let sock = dir.join("agent.sock");
+        let mock = Arc::new(PartialStartMock {
+            started: Mutex::new(Vec::new()),
+        });
+        let mock_srv = Arc::clone(&mock);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000001001".to_owned(),
+                    "00000000-0000-4000-8000-000000001002".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(mock_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let mk_svc = |id: &str, deps: &[&str]| StackServiceSpec {
+            id: id.to_owned(),
+            erofs_devices: vec!["/dev/vda".to_owned()],
+            argv: vec!["/bin/true".to_owned()],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+            memory_max_mib: None,
+            depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
+            ports: Vec::new(),
+            health_http_path: None,
+            health_exec_argv: None,
+            wait_for_exit: false,
+            stop_signal: None,
+        };
+        let mut manifest = sample_manifest();
+        manifest.shares.clear();
+        // `db` runs as worker 0 and completes cleanly before unlocking `api` (worker 1) and
+        // `worker` (worker 2, where OS spawn refusal is deterministically injected).
+        manifest.services = vec![
+            mk_svc("db", &[]),
+            mk_svc("api", &["db"]),
+            mk_svc("worker", &["db"]),
+            mk_svc("web", &["api", "worker"]),
+        ];
+
+        let stream = connect_ready_agent(&sock, Duration::from_secs(5)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(5)).unwrap();
+        let mut started_out = Vec::new();
+        let err = with_injected_dag_spawn_fail_at(2, || {
+            run_dag_start(
+                &mut session,
+                Some(&DagPeers::new(&sock)),
+                &manifest,
+                &[0, 1, 2, 3],
+                &[],
+                false,
+                "stack_up",
+                "starting stack service container",
+                Instant::now() + Duration::from_secs(5),
+                None,
+                &mut started_out,
+            )
+        })
+        .expect_err("injected OS thread spawn refusal must return structured error");
+        assert!(
+            err.to_string().contains("injected OS thread spawn refusal"),
+            "unexpected error: {err}"
+        );
+        // `db` completed BEFORE worker 2 failed spawn, so `started_out` MUST preserve `db`,
+        // while `worker` and dependent `web` must never start.
+        let started_ids: Vec<String> = mock.started.lock().unwrap().clone();
+        assert!(
+            started_ids.iter().any(|id| id == "db"),
+            "db must have started before spawn refusal: {started_ids:?}"
+        );
+        assert!(
+            !started_ids.iter().any(|id| id == "worker" || id == "web"),
+            "worker/web must not start after spawn refusal: {started_ids:?}"
+        );
+        assert!(
+            started_out.iter().any(|s| s.id == "db"),
+            "started_out must preserve completed sibling db: {started_out:?}"
+        );
+        assert_eq!(
+            started_out.iter().map(|s| s.id.clone()).collect::<Vec<_>>(),
+            started_ids
+        );
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_stop_keep_state_and_down_handle_spawn_refusal_after_started_sibling() {
+        struct PartialStopMock {
+            keep_stopped: Mutex<Vec<String>>,
+            down_stopped: Mutex<Vec<String>>,
+        }
+        impl ContainerOps for PartialStopMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                thread::sleep(Duration::from_millis(15));
+                self.down_stopped.lock().unwrap().push(id.to_owned());
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 15_000,
+                })
+            }
+            fn stop_container_keep_state(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                thread::sleep(Duration::from_millis(15));
+                self.keep_stopped.lock().unwrap().push(id.to_owned());
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 15_000,
+                })
+            }
+        }
+
+        let dir = short_temp_dir("hvm-dag-spdn");
+        let sock = dir.join("agent.sock");
+        let mock = Arc::new(PartialStopMock {
+            keep_stopped: Mutex::new(Vec::new()),
+            down_stopped: Mutex::new(Vec::new()),
+        });
+        let mock_srv = Arc::clone(&mock);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000001003".to_owned(),
+                    "00000000-0000-4000-8000-000000001004".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(mock_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let mk_svc = |id: &str, deps: &[&str]| StackServiceSpec {
+            id: id.to_owned(),
+            erofs_devices: vec!["/dev/vda".to_owned()],
+            argv: vec!["/bin/true".to_owned()],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+            memory_max_mib: None,
+            depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
+            ports: Vec::new(),
+            health_http_path: None,
+            health_exec_argv: None,
+            wait_for_exit: false,
+            stop_signal: None,
+        };
+        let mut manifest = sample_manifest();
+        manifest.shares.clear();
+        // `web` stops first as worker 0 and unlocks `worker` (worker 1) and `api` (worker 2,
+        // where OS spawn refusal is deterministically injected).
+        manifest.services = vec![
+            mk_svc("db", &[]),
+            mk_svc("api", &["db"]),
+            mk_svc("worker", &["db"]),
+            mk_svc("web", &["api", "worker"]),
+        ];
+
+        let stream = connect_ready_agent(&sock, Duration::from_secs(5)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(5)).unwrap();
+
+        // 1. Keep-state stop: `web` completes as worker 0, then worker 2 (`api`) fails spawn.
+        let mut partial_stopped = Vec::new();
+        let mut restarted = Vec::new();
+        let err = with_injected_dag_spawn_fail_at(2, || {
+            restart_stack_session_until(
+                &mut session,
+                Some(&sock),
+                &manifest,
+                &[],
+                None,
+                Duration::from_secs(5),
+                None,
+                &mut |ids| {
+                    partial_stopped.extend(ids.iter().cloned());
+                    Ok(())
+                },
+                &mut restarted,
+            )
+        })
+        .expect_err("spawn refusal during keep-state stop must fail closed");
+        assert!(
+            err.to_string().contains("injected OS thread spawn refusal"),
+            "unexpected error: {err}"
+        );
+        assert!(restarted.is_empty());
+        let actual_keep = mock.keep_stopped.lock().unwrap().clone();
+        assert!(
+            actual_keep.iter().any(|id| id == "web"),
+            "web must have stopped before spawn refusal: {actual_keep:?}"
+        );
+        assert!(
+            !actual_keep.iter().any(|id| id == "worker" || id == "db"),
+            "worker/db must not be stopped after spawn refusal: {actual_keep:?}"
+        );
+        assert!(
+            partial_stopped.iter().any(|id| id == "web"),
+            "partial_stopped must persist web: {partial_stopped:?}"
+        );
+        assert_eq!(partial_stopped.len(), actual_keep.len());
+
+        // 2. Best-effort `run_dag_stop_down`: after `web` stops (worker 0) and worker 2 fails
+        //    spawn, must drain worker 1 cleanly and finish stopping all remaining services on
+        //    the primary `session`.
+        let mut down_stopped = Vec::new();
+        let stop_signals = BTreeMap::new();
+        let down_outcome = with_injected_dag_spawn_fail_at(2, || {
+            run_dag_stop_down(
+                &mut session,
+                &sock,
+                &manifest,
+                &[0, 1, 2, 3],
+                &stop_signals,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                &mut down_stopped,
+            )
+        });
+        assert_eq!(down_outcome.spawn_fallbacks, 1);
+        assert!(!down_outcome.identity_mismatch);
+        assert!(!down_outcome.timed_out);
+        assert_eq!(down_outcome.stopped_count, 4);
+        assert!(
+            down_stopped.contains(&"web".to_owned())
+                && down_stopped.contains(&"worker".to_owned())
+                && down_stopped.contains(&"api".to_owned())
+                && down_stopped.contains(&"db".to_owned()),
+            "all 4 services must stop cleanly via primary session fallback: {down_stopped:?}"
+        );
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_worker_guard_delivers_unwind_completion_without_hanging() {
+        let (tx, rx) = mpsc::channel::<(usize, Result<(), &'static str>)>();
+        let started = Instant::now();
+        thread::scope(|scope| {
+            let tx_worker = tx.clone();
+            let handle = thread::Builder::new()
+                .name("dag-unwind-test".to_owned())
+                .spawn_scoped(scope, move || {
+                    let _guard = DagWorkerGuard::new(7, tx_worker, || Err("worker panicked"));
+                    panic!("simulated worker panic before send");
+                })
+                .unwrap();
+            // Original `tx` is STILL alive in coordinator scope (matching DAG loops), yet
+            // `rx.recv_timeout` receives the structured unwind outcome promptly.
+            let (pos, res) = rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("guard must deliver unwind outcome even while original tx lives");
+            assert_eq!(pos, 7);
+            assert_eq!(res, Err("worker panicked"));
+            assert!(handle.join().is_err());
+        });
+        drop(tx);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn dag_reuses_only_recent_idle_peers_across_restart_phases() {
+        let dir = short_temp_dir("hvm-dag-reuse");
+        let mock = Arc::new(MockContainers::default());
+        let agent = Agent::new(
+            "00000000-0000-4000-8000-000000002101".to_owned(),
+            "00000000-0000-4000-8000-000000002102".to_owned(),
+            "6.18.60".to_owned(),
+            Arc::new(FakeSystem::new(&dir)),
+        )
+        .with_bootstrap(Arc::new(MockBootstrap::default()))
+        .with_containers(mock.clone())
+        .with_port_forwards(Arc::new(MockPortForwards::default()));
+        let mut manifest = sample_manifest();
+        manifest.services[0].health_http_path = None;
+        let mut cache = manifest.services[1].clone();
+        cache.id = "cache".to_owned();
+        manifest.services.push(cache);
+        let targets = [1, 2, 0]; // db and cache are independent, api depends on db.
+        let missing = dir.join("no-listener.sock");
+        thread::scope(|scope| {
+            let open = || {
+                let (host, guest) = UnixStream::pair().unwrap();
+                scope.spawn(|| hack_vm_agent::serve_connection(guest, &agent));
+                Session::ready_owned(host, Duration::from_secs(5)).unwrap()
+            };
+            let mut primary = open();
+            let peers = DagPeers::new(&missing);
+            peers.recycle(Instant::now(), open());
+            assert!(peers.take().is_none());
+
+            // Only two real verified connections. Opening a third or using a
+            // fresh pool after stop would try the missing listener.
+            peers.recycle(Instant::now() + DAG_REUSE_WINDOW, open());
+            peers.recycle(Instant::now() + DAG_REUSE_WINDOW, open());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stopped = Vec::new();
+            run_dag_stop_keep_state(
+                &mut primary,
+                Some(&peers),
+                &manifest,
+                &targets,
+                deadline,
+                None,
+                &mut stopped,
+            )
+            .unwrap();
+            assert_eq!(stopped, ["api", "cache", "db"]);
+            let mut started = Vec::new();
+            run_dag_start(
+                &mut primary,
+                Some(&peers),
+                &manifest,
+                &targets,
+                &[],
+                false,
+                "stack_restart",
+                "restarting stack service container",
+                deadline,
+                None,
+                &mut started,
+            )
+            .unwrap();
+            let ids: Vec<_> = started.iter().map(|s| s.id.as_str()).collect();
+            assert_eq!(ids, ["db", "cache", "api"]);
+            assert_eq!(mock.started_order.lock().unwrap().len(), 3);
+            assert_eq!(mock.stopped_order.lock().unwrap().len(), 3);
+            assert!(peers.take().is_some());
+            assert!(peers.take().is_some());
+            assert!(peers.take().is_none());
+        });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_scheduler_fails_closed_on_peer_boot_or_incarnation_mismatch() {
+        struct CountingMock {
+            starts: Mutex<Vec<String>>,
+            stops: Mutex<Vec<String>>,
+        }
+        impl ContainerOps for CountingMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.starts.lock().unwrap().push(input.id.clone());
+                Ok(ContainerStartOutcome {
+                    pid: 700,
+                    erofs_mount_us: 1,
+                    overlay_mount_us: 1,
+                    start_us: 1,
+                })
+            }
+            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                self.stops.lock().unwrap().push(id.to_owned());
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 1,
+                })
+            }
+            fn stop_container_keep_state(
+                &self,
+                id: &str,
+                grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stop_container(id, grace_ms)
+            }
+        }
+
+        let dir = short_temp_dir("hvm-dag-id");
+        let sock_a = dir.join("agent-a.sock");
+        let sock_b = dir.join("agent-b.sock");
+        let mock_a = Arc::new(CountingMock {
+            starts: Mutex::new(Vec::new()),
+            stops: Mutex::new(Vec::new()),
+        });
+        let mock_b = Arc::new(CountingMock {
+            starts: Mutex::new(Vec::new()),
+            stops: Mutex::new(Vec::new()),
+        });
+
+        let dir_a = dir.clone();
+        let mock_a_srv = Arc::clone(&mock_a);
+        let listener_a = UnixListener::bind(&sock_a).unwrap();
+        let server_a = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000002001".to_owned(),
+                    "00000000-0000-4000-8000-000000002002".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_a)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(mock_a_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener_a, agent);
+        });
+
+        let dir_b = dir.clone();
+        let mock_b_srv = Arc::clone(&mock_b);
+        let listener_b = UnixListener::bind(&sock_b).unwrap();
+        let server_b = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000003001".to_owned(),
+                    "00000000-0000-4000-8000-000000003002".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_b)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(mock_b_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener_b, agent);
+        });
+
+        let mk_svc = |id: &str, deps: &[&str]| StackServiceSpec {
+            id: id.to_owned(),
+            erofs_devices: vec!["/dev/vda".to_owned()],
+            argv: vec!["/bin/true".to_owned()],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+            memory_max_mib: None,
+            depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
+            ports: Vec::new(),
+            health_http_path: None,
+            health_exec_argv: None,
+            wait_for_exit: false,
+            stop_signal: None,
+        };
+        let mut manifest = sample_manifest();
+        manifest.shares.clear();
+        // Keep an independent sibling. A strict chain reuses the primary session
+        // and never opens a worker connection to the mismatched agent.
+        manifest.services = vec![
+            mk_svc("db", &[]),
+            mk_svc("cache", &[]),
+            mk_svc("web", &["db"]),
+        ];
+
+        // Primary session is bound to agent A, while parallel workers dial `sock_b` (agent B).
+        let stream_a = connect_ready_agent(&sock_a, Duration::from_secs(5)).unwrap();
+        let mut session_a = Session::ready(&stream_a, Duration::from_secs(5)).unwrap();
+
+        let mut started_out = Vec::new();
+        let err = run_dag_start(
+            &mut session_a,
+            Some(&DagPeers::new(&sock_b)),
+            &manifest,
+            &[0, 1, 2],
+            &[],
+            false,
+            "stack_up",
+            "starting stack service container",
+            Instant::now() + Duration::from_secs(5),
+            None,
+            &mut started_out,
+        )
+        .expect_err("mismatched peer boot/incarnation must fail closed on start");
+        assert!(
+            err.to_string().contains("guest agent identity changed"),
+            "unexpected error: {err}"
+        );
+        assert!(started_out.is_empty());
+        assert!(mock_a.starts.lock().unwrap().is_empty());
+        assert!(mock_b.starts.lock().unwrap().is_empty());
+
+        let mut restart_stopped = Vec::new();
+        let err = run_dag_stop_keep_state(
+            &mut session_a,
+            Some(&DagPeers::new(&sock_b)),
+            &manifest,
+            &[0, 1, 2],
+            Instant::now() + Duration::from_secs(5),
+            None,
+            &mut restart_stopped,
+        )
+        .expect_err("mismatched peer boot/incarnation must fail closed on restart");
+        assert!(
+            err.to_string().contains("guest agent identity changed"),
+            "unexpected error: {err}"
+        );
+        assert!(restart_stopped.is_empty());
+        assert!(mock_a.stops.lock().unwrap().is_empty());
+        assert!(mock_b.stops.lock().unwrap().is_empty());
+
+        let mut down_stopped = Vec::new();
+        let stop_signals = BTreeMap::new();
+        let down_outcome = run_dag_stop_down(
+            &mut session_a,
+            &sock_b,
+            &manifest,
+            &[0, 1, 2],
+            &stop_signals,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            &mut down_stopped,
+        );
+        assert!(down_outcome.identity_mismatch);
+        assert_eq!(down_outcome.stopped_count, 0);
+        assert!(down_stopped.is_empty());
+        assert!(mock_a.stops.lock().unwrap().is_empty());
+        assert!(mock_b.stops.lock().unwrap().is_empty());
+
+        // Check identity again on checkout. A cached session from B must
+        // never be used for A, even if new connections would reach A.
+        let peers = DagPeers::new(&sock_a);
+        for _ in 0..2 {
+            let stream = connect_ready_agent(&sock_b, Duration::from_secs(5)).unwrap();
+            let peer = Session::ready_owned(stream, Duration::from_secs(5)).unwrap();
+            peers.recycle(Instant::now() + DAG_REUSE_WINDOW, peer);
+        }
+        let err = run_dag_stop_keep_state(
+            &mut session_a,
+            Some(&peers),
+            &manifest,
+            &[0, 1, 2],
+            Instant::now() + Duration::from_secs(5),
+            None,
+            &mut restart_stopped,
+        )
+        .expect_err("reject a mismatched cached peer");
+        assert!(err.to_string().contains("guest agent identity changed"));
+        assert!(restart_stopped.is_empty());
+        assert!(mock_a.stops.lock().unwrap().is_empty());
+        assert!(mock_b.stops.lock().unwrap().is_empty());
+        drop(peers);
+
+        // Strict chain on `run_dag_stop_down` must reuse primary `session_a` without dialing `sock_b`.
+        let mut chain_down_stopped = Vec::new();
+        let chain_outcome = run_dag_stop_down(
+            &mut session_a,
+            &sock_b,
+            &manifest,
+            &[0, 2],
+            &stop_signals,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            &mut chain_down_stopped,
+        );
+        assert!(!chain_outcome.identity_mismatch);
+        assert_eq!(chain_outcome.stopped_count, 2);
+        assert_eq!(chain_down_stopped, ["web", "db"]);
+        assert_eq!(*mock_a.stops.lock().unwrap(), ["web", "db"]);
+        assert!(mock_b.stops.lock().unwrap().is_empty());
+
+        let _ = session_a.shutdown(false);
+        drop(session_a);
+        drop(stream_a);
+        let stream_b = connect_ready_agent(&sock_b, Duration::from_secs(5)).unwrap();
+        let mut session_b = Session::ready(&stream_b, Duration::from_secs(5)).unwrap();
+        let _ = session_b.shutdown(false);
+        drop(session_b);
+        drop(stream_b);
+        server_a.join().unwrap();
+        server_b.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_stop_down_uses_caller_total_timeout_beyond_single_rpc_cap_and_delivers_stop_signals() {
+        struct SlowStopMock {
+            stops: Mutex<Vec<(String, Option<ContainerStopSignal>)>>,
+        }
+        impl ContainerOps for SlowStopMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                thread::sleep(Duration::from_millis(120));
+                self.stops.lock().unwrap().push((id.to_owned(), None));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 120_000,
+                })
+            }
+            fn stop_container_with_signal(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+                signal: ContainerStopSignal,
+            ) -> io::Result<ContainerStopOutcome> {
+                thread::sleep(Duration::from_millis(120));
+                self.stops
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), Some(signal)));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 120_000,
+                })
+            }
+        }
+
+        let dir = short_temp_dir("hvm-dag-down-t");
+        let sock = dir.join("agent.sock");
+        let mock = Arc::new(SlowStopMock {
+            stops: Mutex::new(Vec::new()),
+        });
+        let mock_srv = Arc::clone(&mock);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000004001".to_owned(),
+                    "00000000-0000-4000-8000-000000004002".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(mock_srv)
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let mk_svc = |id: &str, deps: &[&str], sig: Option<&str>| StackServiceSpec {
+            id: id.to_owned(),
+            erofs_devices: vec!["/dev/vda".to_owned()],
+            argv: vec!["/bin/true".to_owned()],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+            memory_max_mib: None,
+            depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
+            ports: Vec::new(),
+            health_http_path: None,
+            health_exec_argv: None,
+            wait_for_exit: false,
+            stop_signal: sig.map(ToOwned::to_owned),
+        };
+        let mut manifest = sample_manifest();
+        manifest.shares.clear();
+        manifest.services = vec![
+            mk_svc("db", &[], Some("SIGINT")),
+            mk_svc("api", &["db"], None),
+            mk_svc("web", &["api"], None),
+        ];
+
+        let stream = connect_ready_agent(&sock, Duration::from_secs(5)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(5)).unwrap();
+        let mut stop_signals = BTreeMap::new();
+        stop_signals.insert("db".to_owned(), ContainerStopSignal::Int);
+
+        // Two sequential stops (240ms) exceed `per_rpc_timeout` (200ms), while all three stops
+        // (360ms) fit comfortably inside `total_timeout` (2s). Every service including `db`
+        // must still receive its configured stop signal.
+        let mut stopped = Vec::new();
+        let outcome = run_dag_stop_down(
+            &mut session,
+            &sock,
+            &manifest,
+            &[0, 1, 2],
+            &stop_signals,
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+            &mut stopped,
+        );
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.stopped_count, 3);
+        assert_eq!(stopped, ["web", "api", "db"]);
+        assert_eq!(
+            *mock.stops.lock().unwrap(),
+            vec![
+                ("web".to_owned(), None),
+                ("api".to_owned(), None),
+                ("db".to_owned(), Some(ContainerStopSignal::Int)),
+            ]
+        );
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_ready_agent_bounds_saturated_backlog_and_honors_cancellation() {
+        let dir = short_temp_dir("hvm-conn-bnd");
+        let sock = dir.join("agent.sock");
+
+        // 1. Pre-cancelled connect fails closed immediately.
+        let cancelled = AtomicBool::new(true);
+        let err = connect_ready_agent_until(
+            &sock,
+            Instant::now() + Duration::from_secs(5),
+            Some(&cancelled),
+        )
+        .expect_err("pre-cancelled connect must fail immediately");
+        assert!(err.to_string().contains("cancelled"), "got: {err}");
+
+        // 2. Expired deadline fails immediately.
+        let err = connect_ready_agent_until(&sock, Instant::now(), None)
+            .expect_err("expired deadline must fail immediately");
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+
+        // 3. Saturated AF_UNIX accept backlog on Linux never blocks indefinitely and honors
+        //    both bounded deadline expiry and mid-connect cooperative cancellation.
+        #[cfg(target_os = "linux")]
+        {
+            let listener = UnixListener::bind(&sock).unwrap();
+            // SAFETY: `listener` owns a live AF_UNIX socket; backlog 0 admits one pending peer.
+            assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+            let _queued = UnixStream::connect(&sock).unwrap();
+
+            let t0 = Instant::now();
+            let err = connect_ready_agent(&sock, Duration::from_millis(80))
+                .expect_err("saturated backlog must time out instead of blocking");
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "connect_ready_agent blocked past deadline: {:?} ({err})",
+                t0.elapsed()
+            );
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_setter = Arc::clone(&cancel);
+            let trigger = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                cancel_setter.store(true, Ordering::SeqCst);
+            });
+            let t1 = Instant::now();
+            let err = connect_ready_agent_until(
+                &sock,
+                Instant::now() + Duration::from_secs(5),
+                Some(&cancel),
+            )
+            .expect_err("cooperative cancellation must abort saturated connect");
+            trigger.join().unwrap();
+            assert!(
+                t1.elapsed() < Duration::from_millis(500),
+                "cancelled connect blocked too long: {:?} ({err})",
+                t1.elapsed()
+            );
+            assert!(err.to_string().contains("cancelled"), "got: {err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_stop_down_keeps_primary_session_alive_past_agent_idle_deadline() {
+        use hack_vm_protocol::{
+            ALL_CAPABILITIES, Frame, MAX_FRAME, Request, Response, VERSION, read_frame, write_frame,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct SlowDownMock;
+        impl ContainerOps for SlowDownMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn stop_container(
+                &self,
+                _id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                thread::sleep(Duration::from_millis(260));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 260_000,
+                })
+            }
+        }
+
+        /// Serve one primary session enforcing a short per-frame idle deadline (mirroring
+        /// `hack-vm-agent/src/lib.rs`'s 10s idle read deadline without sleeping 10s in tests).
+        fn serve_idle_bounded_primary(
+            stream: UnixStream,
+            agent: Arc<Agent>,
+            idle_deadline: Duration,
+            facts_seen: Arc<AtomicUsize>,
+        ) {
+            let _ = stream.set_read_timeout(Some(idle_deadline));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let mut r = stream.try_clone().unwrap();
+            let mut w = stream;
+            let Ok(Frame {
+                channel: 0,
+                end: true,
+                message: Request::Hello { .. },
+            }) = read_frame::<Request>(&mut r)
+            else {
+                return;
+            };
+            let welcome = Response::Welcome {
+                version: VERSION,
+                max_frame: MAX_FRAME as u32,
+                capabilities: ALL_CAPABILITIES,
+                max_jobs: 16,
+                output_retention: 65_536,
+                boot: "00000000-0000-4000-8000-000000005001".to_owned(),
+                incarnation: "00000000-0000-4000-8000-000000005002".to_owned(),
+            };
+            if write_frame(&mut w, 0, true, &welcome).is_err() {
+                return;
+            }
+            while let Ok(Frame {
+                channel,
+                end: true,
+                message,
+            }) = read_frame::<Request>(&mut r)
+            {
+                if matches!(message, Request::Facts {}) {
+                    facts_seen.fetch_add(1, Ordering::SeqCst);
+                }
+                let reply = agent.dispatch(message);
+                let shutting_down = matches!(reply, Response::ShuttingDown {});
+                if write_frame(&mut w, channel, true, &reply).is_err() || shutting_down {
+                    return;
+                }
+            }
+        }
+
+        let dir = short_temp_dir("hvm-dag-idle");
+        let sock = dir.join("agent.sock");
+        let agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000005001".to_owned(),
+                "00000000-0000-4000-8000-000000005002".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_bootstrap(Arc::new(MockBootstrap::default()))
+            .with_containers(Arc::new(SlowDownMock))
+            .with_port_forwards(Arc::new(MockPortForwards::default())),
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let peer_agent = Arc::clone(&agent);
+        let peer_server = thread::spawn(move || {
+            let _ = serve_listener(listener, peer_agent);
+        });
+
+        let mk_svc = |id: &str, deps: &[&str]| StackServiceSpec {
+            id: id.to_owned(),
+            erofs_devices: vec!["/dev/vda".to_owned()],
+            argv: vec!["/bin/true".to_owned()],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+            memory_max_mib: None,
+            depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
+            ports: Vec::new(),
+            health_http_path: None,
+            health_exec_argv: None,
+            wait_for_exit: false,
+            stop_signal: None,
+        };
+        let mut manifest = sample_manifest();
+        manifest.shares.clear();
+        // Parallel DAG (`web -> db` plus independent `cache`) taking ~520ms (> 200ms idle cap).
+        manifest.services = vec![
+            mk_svc("db", &[]),
+            mk_svc("cache", &[]),
+            mk_svc("web", &["db"]),
+        ];
+        let stop_signals = BTreeMap::new();
+
+        // 1. With keepalive (50ms) < primary idle deadline (200ms), primary session stays alive
+        //    across the ~520ms parallel teardown and completes `tcp_forward_stop` + `shutdown`.
+        let (p_host, p_guest) = UnixStream::pair().unwrap();
+        let facts_seen = Arc::new(AtomicUsize::new(0));
+        let facts_srv = Arc::clone(&facts_seen);
+        let primary_agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000005001".to_owned(),
+                "00000000-0000-4000-8000-000000005002".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_bootstrap(Arc::new(MockBootstrap::default()))
+            .with_containers(Arc::new(SlowDownMock))
+            .with_port_forwards(Arc::new(MockPortForwards::default())),
+        );
+        let primary_srv = thread::spawn(move || {
+            serve_idle_bounded_primary(
+                p_guest,
+                primary_agent,
+                Duration::from_millis(200),
+                facts_srv,
+            );
+        });
+        let mut primary = Session::ready(&p_host, Duration::from_secs(2)).unwrap();
+        let mut stopped = Vec::new();
+        let outcome = run_dag_stop_down_with_keepalive(
+            &mut primary,
+            &sock,
+            &manifest,
+            &[0, 1, 2],
+            &stop_signals,
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            &mut stopped,
+        );
+        assert_eq!(outcome.stopped_count, 3);
+        assert!(!outcome.timed_out);
+        assert!(
+            facts_seen.load(Ordering::SeqCst) >= 3,
+            "expected keepalive Facts frames during parallel teardown, got {}",
+            facts_seen.load(Ordering::SeqCst)
+        );
+        primary.set_timeout(Duration::from_secs(2));
+        primary
+            .tcp_forward_stop(6000)
+            .expect("primary session must remain alive for forward teardown");
+        primary
+            .shutdown(true)
+            .expect("primary session must remain alive for graceful guest shutdown");
+        drop(primary);
+        drop(p_host);
+        primary_srv.join().unwrap();
+
+        // 2. Control: disabling keepalive (>520ms) causes the 200ms idle deadline to drop the
+        //    primary session before follow-up shutdown runs.
+        let (c_host, c_guest) = UnixStream::pair().unwrap();
+        let ctrl_facts = Arc::new(AtomicUsize::new(0));
+        let ctrl_facts_srv = Arc::clone(&ctrl_facts);
+        let ctrl_agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000005001".to_owned(),
+                "00000000-0000-4000-8000-000000005002".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_bootstrap(Arc::new(MockBootstrap::default()))
+            .with_containers(Arc::new(SlowDownMock))
+            .with_port_forwards(Arc::new(MockPortForwards::default())),
+        );
+        let ctrl_srv = thread::spawn(move || {
+            serve_idle_bounded_primary(
+                c_guest,
+                ctrl_agent,
+                Duration::from_millis(200),
+                ctrl_facts_srv,
+            );
+        });
+        let mut ctrl_primary = Session::ready(&c_host, Duration::from_secs(2)).unwrap();
+        let mut ctrl_stopped = Vec::new();
+        let ctrl_outcome = run_dag_stop_down_with_keepalive(
+            &mut ctrl_primary,
+            &sock,
+            &manifest,
+            &[0, 1, 2],
+            &stop_signals,
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+            &mut ctrl_stopped,
+        );
+        assert_eq!(ctrl_outcome.stopped_count, 3);
+        ctrl_primary.set_timeout(Duration::from_secs(2));
+        assert!(
+            ctrl_primary.shutdown(true).is_err(),
+            "control without keepalive must lose the idle-timed-out primary session"
+        );
+        drop(ctrl_primary);
+        drop(c_host);
+        ctrl_srv.join().unwrap();
+
+        // 3. Low remaining budget (< MIN_KEEPALIVE_BUDGET) skips keepalive `Facts` so a tiny
+        //    deadline cannot retire the primary session, and `recover_down_session_if_needed`
+        //    recovers a retired session only when `(boot, incarnation)` matches.
+        let (low_host, low_guest) = UnixStream::pair().unwrap();
+        let low_facts = Arc::new(AtomicUsize::new(0));
+        let low_facts_srv = Arc::clone(&low_facts);
+        let low_agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000005001".to_owned(),
+                "00000000-0000-4000-8000-000000005002".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_bootstrap(Arc::new(MockBootstrap::default()))
+            .with_containers(Arc::new(SlowDownMock))
+            .with_port_forwards(Arc::new(MockPortForwards::default())),
+        );
+        let low_srv = thread::spawn(move || {
+            serve_idle_bounded_primary(low_guest, low_agent, Duration::from_secs(2), low_facts_srv);
+        });
+        let mut low_primary = Session::ready_owned(low_host, Duration::from_secs(2)).unwrap();
+        let facts_before = low_facts.load(Ordering::SeqCst);
+        let mut low_stopped = Vec::new();
+        let _ = run_dag_stop_down_with_keepalive(
+            &mut low_primary,
+            &sock,
+            &manifest,
+            &[0, 1, 2],
+            &stop_signals,
+            Duration::from_millis(120),
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+            &mut low_stopped,
+        );
+        assert_eq!(
+            low_facts.load(Ordering::SeqCst),
+            facts_before,
+            "keepalive must be skipped when remaining budget is below MIN_KEEPALIVE_BUDGET"
+        );
+        assert!(
+            low_primary.is_idle(),
+            "skipping low-budget keepalive must leave primary session idle and usable"
+        );
+        drop(low_primary);
+        low_srv.join().unwrap();
+
+        // Force a retired/closed primary session (after idle drop on `ctrl_primary`), then verify
+        // identity-checked recovery succeeds against matching `sock` and fails closed against a
+        // foreign `(boot, incarnation)` agent.
+        let (r_host, r_guest) = UnixStream::pair().unwrap();
+        let r_facts = Arc::new(AtomicUsize::new(0));
+        let r_agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000005001".to_owned(),
+                "00000000-0000-4000-8000-000000005002".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_bootstrap(Arc::new(MockBootstrap::default()))
+            .with_containers(Arc::new(SlowDownMock))
+            .with_port_forwards(Arc::new(MockPortForwards::default())),
+        );
+        let r_srv = thread::spawn(move || {
+            serve_idle_bounded_primary(r_guest, r_agent, Duration::from_millis(80), r_facts);
+        });
+        let mut retired = Session::ready_owned(r_host, Duration::from_secs(2)).unwrap();
+        r_srv.join().unwrap();
+        assert!(
+            !retired.is_idle(),
+            "closed primary session must not be idle"
+        );
+
+        let foreign_sock = dir.join("foreign.sock");
+        let foreign_listener = UnixListener::bind(&foreign_sock).unwrap();
+        let dir_foreign = dir.clone();
+        let foreign_srv = thread::spawn(move || {
+            let foreign_agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000009991".to_owned(),
+                    "00000000-0000-4000-8000-000000009992".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_foreign)),
+                )
+                .with_bootstrap(Arc::new(MockBootstrap::default()))
+                .with_containers(Arc::new(SlowDownMock))
+                .with_port_forwards(Arc::new(MockPortForwards::default())),
+            );
+            let _ = serve_listener(foreign_listener, foreign_agent);
+        });
+        assert!(
+            !recover_down_session_if_needed(&mut retired, &foreign_sock, Duration::from_secs(2)),
+            "recovery must refuse a foreign (boot, incarnation) agent"
+        );
+        assert!(
+            recover_down_session_if_needed(&mut retired, &sock, Duration::from_secs(2)),
+            "recovery must reconnect against matching (boot, incarnation) agent"
+        );
+        retired
+            .tcp_forward_stop(6000)
+            .expect("recovered session must execute forward teardown");
+        retired
+            .shutdown(true)
+            .expect("recovered session must execute graceful shutdown");
+        drop(retired);
+        peer_server.join().unwrap();
+
+        let f_stream = connect_ready_agent(&foreign_sock, Duration::from_secs(2)).unwrap();
+        let mut f_sess = Session::ready(&f_stream, Duration::from_secs(2)).unwrap();
+        let _ = f_sess.shutdown(false);
+        drop(f_sess);
+        drop(f_stream);
+        foreign_srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -14,6 +14,15 @@ later connection can inspect the same execution. Commands inherit only their
 explicitly supplied environment. Use absolute executable paths when selecting
 guest programs.
 
+Each Linux container start, run or exec forks a monitor and a workload.
+The monitor releases its inherited descriptors after reporting startup and
+before waiting for the workload. A concurrent operation can then see EOF on
+its own startup and output pipes even while the first workload stays alive.
+The agent and workload retain their own copies of the descriptors they use.
+If the kernel refuses `close_range`, the monitor closes descriptors individually
+up to the smaller of the hard file limit and 1,048,576 (the default Linux
+`nr_open`). This fallback assumes descriptors stay below that bound.
+
 The supervisor reserves the ID before spawning outside the registry lock. Each command leads its own
 process group. The supervisor observes terminal status with waitid(WNOWAIT)
 and keeps the leader unreaped through Release. Signal targets the pinned group,

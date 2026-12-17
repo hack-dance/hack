@@ -204,6 +204,15 @@ pub struct StoreTransaction<'a> {
     committed: bool,
 }
 
+/// Input descriptor for one OCI layer fed into squashed single-disk EROFS ingestion.
+pub(crate) struct SquashedLayerSource<'a> {
+    pub blob_path: &'a Path,
+    pub expected_compressed_digest: &'a str,
+    pub expected_compressed_bytes: u64,
+    pub expected_diff_id: &'a str,
+    pub compression: LayerCompression,
+}
+
 impl<'a> StoreTransaction<'a> {
     /// Temporary owner reference token (`"txn:..."`) used while staging layers.
     pub fn owner_ref(&self) -> &str {
@@ -224,6 +233,24 @@ impl<'a> StoreTransaction<'a> {
         let mut staged = request.clone();
         staged.owner_ref = self.txn_owner_ref.clone();
         self.store.ingest_layer_stream_internal(reader, &staged)
+    }
+
+    /// Stage a squashed single-disk EROFS built by streaming all ordered base-to-top OCI layers
+    /// under this transaction's live-locked temporary `txn:...` owner reference.
+    pub(crate) fn ingest_squashed_layers(
+        &self,
+        squashed_diff_id: &str,
+        compressed_digest: &str,
+        layers: &[SquashedLayerSource<'_>],
+        build_options: &ErofsBuildOptions,
+    ) -> Result<IngestLayerResult, StoreError> {
+        self.store.ingest_squashed_layers_internal(
+            squashed_diff_id,
+            compressed_digest,
+            &self.txn_owner_ref,
+            layers,
+            build_options,
+        )
     }
 
     /// Atomically promote staged layers from the temporary transaction token to
@@ -819,25 +846,14 @@ impl ErofsLayerStore {
         }
 
         // Finalize EROFS superblock with deterministic UUID derived from `diff_id`.
-        let (mut finalized_file, report) = writer.finish(diff_id.as_bytes())?;
-
-        // Compute SHA-256 of the finalized EROFS image sequentially from hot page cache AND
-        // verify block 0's CRC32C / block_size / image_bytes in the same pass (zero re-open).
-        let erofs_sha256 = hash_and_verify_erofs_file(
-            &mut finalized_file,
+        let (finalized_file, report) = writer.finish(diff_id.as_bytes())?;
+        let erofs_sha256 = verify_and_sync_staged_blob(
+            finalized_file,
             &staging_path,
             block_size,
             report.image_bytes,
+            &mut temp_guard,
         )?;
-
-        finalized_file.sync_all().map_err(|e| {
-            StoreError::io(
-                "failed to fsync finalized EROFS blob",
-                Some(staging_path.clone()),
-                e,
-            )
-        })?;
-        drop(finalized_file);
 
         // Mark immutable read-only (0o444) before atomic publication.
         set_readonly_mode(&staging_path)?;
@@ -854,7 +870,7 @@ impl ErofsLayerStore {
         // Final recheck under lock in case another writer published while we were building.
         if let Some(existing) = index.layers.get_mut(&key) {
             let existing_blob_path = existing.blob_path(&self.root)?;
-            if verify_erofs_header_with_block_size(&existing_blob_path, block_size).is_ok() {
+            if verify_cached_erofs_blob(&existing_blob_path, existing, block_size) {
                 existing.refs.insert(request.owner_ref.clone());
                 let record = existing.clone();
                 index.save_atomic(&self.index_path())?;
@@ -877,12 +893,299 @@ impl ErofsLayerStore {
         temp_guard.disarm();
         sync_dir(&blobs_dir)?;
 
-        let mut refs = BTreeSet::new();
+        let mut refs = index
+            .layers
+            .get(&key)
+            .map(|existing| existing.refs.clone())
+            .unwrap_or_default();
         refs.insert(request.owner_ref.clone());
         let record = LayerRecord {
             diff_id,
             block_size,
             compressed_digest,
+            erofs_sha256,
+            erofs_bytes: report.image_bytes,
+            unpacked_bytes: report.unpacked_bytes,
+            entry_count: report.inos,
+            refs,
+            created_unix_s: unix_now_s(),
+            blob_file: None,
+        };
+        index.layers.insert(key, record.clone());
+        index.save_atomic(&self.index_path())?;
+
+        Ok(IngestLayerResult {
+            record,
+            blob_path: target_blob_path,
+            deduplicated: false,
+        })
+    }
+
+    /// Ingest an ordered base-to-top sequence of OCI layer blobs into ONE flattened,
+    /// block-compacted, APFS-compressed EROFS image keyed by `(squashed_diff_id, block_size)`.
+    ///
+    /// Every source layer's compressed digest, compressed byte length, and uncompressed
+    /// `diff_id` are cryptographically verified before publication (and compressed digest +
+    /// length are verified before reusing any cached squashed blob).
+    pub(crate) fn ingest_squashed_layers_internal(
+        &self,
+        squashed_diff_id: &str,
+        squashed_compressed_digest: &str,
+        owner_ref: &str,
+        layers: &[SquashedLayerSource<'_>],
+        build_options: &ErofsBuildOptions,
+    ) -> Result<IngestLayerResult, StoreError> {
+        validate_any_owner_ref(owner_ref)?;
+        validate_sha256_digest(squashed_diff_id)?;
+        validate_sha256_digest(squashed_compressed_digest)?;
+        if layers.is_empty() {
+            return Err(StoreError::invalid_manifest(
+                None,
+                "cannot squash empty OCI layer list",
+            ));
+        }
+        if build_options.whiteout_mode != crate::erofs::WhiteoutMode::OverlayFs {
+            return Err(StoreError::invalid_manifest(
+                None,
+                "squashed EROFS ingestion requires WhiteoutMode::OverlayFs",
+            ));
+        }
+        let block_size = build_options.block_size;
+        let max_verify_bytes = build_options
+            .limits
+            .max_output_bytes
+            .max(build_options.limits.effective_decoded_tar_bytes());
+
+        // Verified dedup fast path: verify every input compressed blob's exact digest + length
+        // before attaching a ref to an already-published squashed EROFS blob.
+        if self.has_verified_dedup_candidate(
+            squashed_diff_id,
+            block_size,
+            squashed_compressed_digest,
+        )? {
+            for layer in layers {
+                let file = File::open(layer.blob_path).map_err(|e| {
+                    StoreError::io(
+                        "failed to open OCI layer blob for squashed verification",
+                        Some(layer.blob_path.to_path_buf()),
+                        e,
+                    )
+                })?;
+                verify_compressed_stream(
+                    file,
+                    layer.expected_compressed_digest,
+                    Some(layer.expected_compressed_bytes),
+                    max_verify_bytes,
+                )?;
+            }
+            if let Some(hit) = self.try_dedup_hit(squashed_diff_id, block_size, owner_ref)? {
+                return Ok(hit);
+            }
+        }
+
+        let (staging_path, staging_file, mut temp_guard) = self.create_staging_file(block_size)?;
+        let mut writer = ErofsStreamWriter::new(staging_file, build_options.clone())?;
+        let max_decoded_tar = build_options.limits.effective_decoded_tar_bytes();
+
+        for layer in layers {
+            validate_sha256_digest(layer.expected_compressed_digest)?;
+            validate_sha256_digest(layer.expected_diff_id)?;
+            let file = File::open(layer.blob_path).map_err(|e| {
+                StoreError::io(
+                    "failed to open OCI layer blob for squashed ingestion",
+                    Some(layer.blob_path.to_path_buf()),
+                    e,
+                )
+            })?;
+            let mut compressed_buf =
+                BufReader::with_capacity(HASH_READ_BUF_SIZE, HashingReader::new(file));
+            let codec = resolve_compression(&mut compressed_buf, layer.compression)?;
+
+            let (diff_id_bytes, compressed_bytes, actual_compressed_len) = match codec {
+                ResolvedCompression::Plain => {
+                    let (mut bounded_plain, breached) =
+                        BoundedStreamReader::new(&mut compressed_buf, max_decoded_tar);
+                    if let Err(err) = writer.ingest_oci_layer_squashed(&mut bounded_plain) {
+                        let actual = breached.load(Ordering::Acquire);
+                        if actual > 0 {
+                            return Err(StoreError::LimitExceeded {
+                                limit: "max_decoded_tar_bytes",
+                                max: max_decoded_tar,
+                                actual,
+                            });
+                        }
+                        return Err(err);
+                    }
+                    if let Err(err) = drain_bounded(&mut bounded_plain, MAX_TRAILING_DRAIN_BYTES) {
+                        let actual = breached.load(Ordering::Acquire);
+                        if actual > 0 {
+                            return Err(StoreError::LimitExceeded {
+                                limit: "max_decoded_tar_bytes",
+                                max: max_decoded_tar,
+                                actual,
+                            });
+                        }
+                        return Err(err);
+                    }
+                    drop(bounded_plain);
+                    let (digest, len) = compressed_buf.into_inner().finalize_with_len();
+                    (digest, digest, len)
+                }
+                ResolvedCompression::Gzip => {
+                    let gz = MultiGzDecoder::new(&mut compressed_buf);
+                    let (bounded_gz, breached) = BoundedStreamReader::new(gz, max_decoded_tar);
+                    let mut uncompressed = BufReader::with_capacity(
+                        HASH_READ_BUF_SIZE,
+                        HashingReader::new(bounded_gz),
+                    );
+                    if let Err(err) = writer.ingest_oci_layer_squashed(&mut uncompressed) {
+                        let actual = breached.load(Ordering::Acquire);
+                        if actual > 0 {
+                            return Err(StoreError::LimitExceeded {
+                                limit: "max_decoded_tar_bytes",
+                                max: max_decoded_tar,
+                                actual,
+                            });
+                        }
+                        return Err(err);
+                    }
+                    if let Err(err) = drain_bounded(&mut uncompressed, MAX_TRAILING_DRAIN_BYTES) {
+                        let actual = breached.load(Ordering::Acquire);
+                        if actual > 0 {
+                            return Err(StoreError::LimitExceeded {
+                                limit: "max_decoded_tar_bytes",
+                                max: max_decoded_tar,
+                                actual,
+                            });
+                        }
+                        return Err(err);
+                    }
+                    let diff_bytes = uncompressed.into_inner().finalize_bytes();
+                    drain_bounded(&mut compressed_buf, MAX_TRAILING_DRAIN_BYTES)?;
+                    let (comp_bytes, len) = compressed_buf.into_inner().finalize_with_len();
+                    (diff_bytes, comp_bytes, len)
+                }
+                ResolvedCompression::Zstd => {
+                    let zstd = MultiZstdDecoder::new(&mut compressed_buf);
+                    let (bounded_zstd, breached) = BoundedStreamReader::new(zstd, max_decoded_tar);
+                    let mut uncompressed = BufReader::with_capacity(
+                        HASH_READ_BUF_SIZE,
+                        HashingReader::new(bounded_zstd),
+                    );
+                    if let Err(err) = writer.ingest_oci_layer_squashed(&mut uncompressed) {
+                        let actual = breached.load(Ordering::Acquire);
+                        if actual > 0 {
+                            return Err(StoreError::LimitExceeded {
+                                limit: "max_decoded_tar_bytes",
+                                max: max_decoded_tar,
+                                actual,
+                            });
+                        }
+                        return Err(err);
+                    }
+                    if let Err(err) = drain_bounded(&mut uncompressed, MAX_TRAILING_DRAIN_BYTES) {
+                        let actual = breached.load(Ordering::Acquire);
+                        if actual > 0 {
+                            return Err(StoreError::LimitExceeded {
+                                limit: "max_decoded_tar_bytes",
+                                max: max_decoded_tar,
+                                actual,
+                            });
+                        }
+                        return Err(err);
+                    }
+                    let diff_bytes = uncompressed.into_inner().finalize_bytes();
+                    drain_bounded(&mut compressed_buf, MAX_TRAILING_DRAIN_BYTES)?;
+                    let (comp_bytes, len) = compressed_buf.into_inner().finalize_with_len();
+                    (diff_bytes, comp_bytes, len)
+                }
+            };
+
+            let actual_diff = format_sha256_digest(&diff_id_bytes);
+            let actual_comp = format_sha256_digest(&compressed_bytes);
+            if actual_compressed_len != layer.expected_compressed_bytes {
+                return Err(StoreError::invalid_manifest(
+                    Some(layer.blob_path.to_path_buf()),
+                    format!(
+                        "compressed layer byte length mismatch: expected {} bytes, read {} bytes",
+                        layer.expected_compressed_bytes, actual_compressed_len
+                    ),
+                ));
+            }
+            if actual_comp != layer.expected_compressed_digest {
+                return Err(StoreError::DigestMismatch {
+                    kind: "compressed_digest",
+                    expected: layer.expected_compressed_digest.to_owned(),
+                    actual: actual_comp,
+                });
+            }
+            if actual_diff != layer.expected_diff_id {
+                return Err(StoreError::DigestMismatch {
+                    kind: "diff_id",
+                    expected: layer.expected_diff_id.to_owned(),
+                    actual: actual_diff,
+                });
+            }
+        }
+
+        if let Some(hit) = self.try_dedup_hit(squashed_diff_id, block_size, owner_ref)? {
+            return Ok(hit);
+        }
+
+        let (finalized_file, report) = writer.finish(squashed_diff_id.as_bytes())?;
+        let erofs_sha256 = verify_and_sync_staged_blob(
+            finalized_file,
+            &staging_path,
+            block_size,
+            report.image_bytes,
+            &mut temp_guard,
+        )?;
+
+        set_readonly_mode(&staging_path)?;
+
+        let diff_id_hex = validate_sha256_digest(squashed_diff_id)?;
+        let target_blob_path =
+            blob_path_for_hex_and_block_size(&self.root, diff_id_hex, block_size);
+        let blobs_dir = self.root.join("blobs").join("sha256");
+        let key = layer_index_key(squashed_diff_id, block_size);
+
+        let _guard = self.acquire_store_lock()?;
+        let mut index = LayerIndex::load(&self.index_path())?;
+
+        if let Some(existing) = index.layers.get_mut(&key) {
+            let existing_blob_path = existing.blob_path(&self.root)?;
+            if verify_cached_erofs_blob(&existing_blob_path, existing, block_size) {
+                existing.refs.insert(owner_ref.to_owned());
+                let record = existing.clone();
+                index.save_atomic(&self.index_path())?;
+                return Ok(IngestLayerResult {
+                    record,
+                    blob_path: existing_blob_path,
+                    deduplicated: true,
+                });
+            }
+        }
+
+        fs::rename(&staging_path, &target_blob_path).map_err(|e| {
+            StoreError::io(
+                "failed to atomically publish squashed EROFS blob",
+                Some(target_blob_path.clone()),
+                e,
+            )
+        })?;
+        temp_guard.disarm();
+        sync_dir(&blobs_dir)?;
+
+        let mut refs = index
+            .layers
+            .get(&key)
+            .map(|existing| existing.refs.clone())
+            .unwrap_or_default();
+        refs.insert(owner_ref.to_owned());
+        let record = LayerRecord {
+            diff_id: squashed_diff_id.to_owned(),
+            block_size,
+            compressed_digest: squashed_compressed_digest.to_owned(),
             erofs_sha256,
             erofs_bytes: report.image_bytes,
             unpacked_bytes: report.unpacked_bytes,
@@ -1261,6 +1564,7 @@ impl ErofsLayerStore {
                 Ok(file) => match file.try_lock() {
                     Ok(()) => {
                         abandoned.insert(txn_ref);
+                        let _ = file.unlock();
                         drop(file);
                     }
                     Err(TryLockError::WouldBlock) => {}
@@ -1449,10 +1753,7 @@ impl ErofsLayerStore {
             return Ok(false);
         }
         let blob_path = existing.blob_path(&self.root)?;
-        match verify_erofs_header_with_block_size(&blob_path, block_size) {
-            Ok(info) => Ok(info.image_bytes == existing.erofs_bytes),
-            Err(_) => Ok(false),
-        }
+        Ok(verify_cached_erofs_blob(&blob_path, existing, block_size))
     }
 
     fn try_dedup_hit(
@@ -1471,8 +1772,8 @@ impl ErofsLayerStore {
         };
 
         let blob_path = existing.blob_path(&self.root)?;
-        // Recheck on-disk blob integrity and block size before trusting the cache hit.
-        if verify_erofs_header_with_block_size(&blob_path, block_size).is_err() {
+        // Recheck full on-disk EROFS header, length, and SHA-256 digest before trusting a cache hit.
+        if !verify_cached_erofs_blob(&blob_path, existing, block_size) {
             return Ok(None);
         }
 
@@ -1917,7 +2218,9 @@ impl<'a> TempFileGuard<'a> {
         {
             active.remove(&path);
         }
-        self.lock_file.take();
+        if let Some(file) = self.lock_file.take() {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -1929,6 +2232,251 @@ impl Drop for TempFileGuard<'_> {
                 active.remove(&path);
             }
         }
-        self.lock_file.take();
+        if let Some(file) = self.lock_file.take() {
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// Verify that an existing published EROFS blob matches its recorded block size, exact byte
+/// length, valid EROFS block-0 superblock, and full SHA-256 content digest.
+fn verify_cached_erofs_blob(
+    blob_path: &Path,
+    existing: &LayerRecord,
+    block_size: ErofsBlockSize,
+) -> bool {
+    let Ok(mut file) = File::open(blob_path) else {
+        return false;
+    };
+    match hash_and_verify_erofs_file(&mut file, blob_path, block_size, existing.erofs_bytes) {
+        Ok(actual_sha256) => actual_sha256 == existing.erofs_sha256,
+        Err(_) => false,
+    }
+}
+
+/// Hash and verify freshly written data while it is still in the page cache.
+/// A successful APFS replacement has synced the verified compressed file.
+/// Otherwise sync the original open descriptor before publishing the blob.
+fn verify_and_sync_staged_blob(
+    mut file: File,
+    path: &Path,
+    block_size: ErofsBlockSize,
+    image_bytes: u64,
+    temp_guard: &mut TempFileGuard<'_>,
+) -> Result<String, StoreError> {
+    let digest = hash_and_verify_erofs_file(&mut file, path, block_size, image_bytes)?;
+    #[cfg(target_os = "macos")]
+    if apfs_compression_enabled()
+        && try_apfs_compress_staging_blob(path, block_size, image_bytes, &digest, temp_guard)
+    {
+        return Ok(digest);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = temp_guard;
+    file.sync_all().map_err(|e| {
+        StoreError::io(
+            "failed to fsync finalized EROFS blob",
+            Some(path.to_path_buf()),
+            e,
+        )
+    })?;
+    Ok(digest)
+}
+
+#[cfg(target_os = "macos")]
+fn apfs_compression_enabled() -> bool {
+    !std::env::var_os("HACK_IMAGE_STORE_APFS_COMPRESS")
+        .is_some_and(|v| v == "0" || v == "false" || v == "no")
+}
+
+/// Opportunistically apply APFS transparent filesystem compression (`UF_COMPRESSED`)
+/// to an immutable EROFS staging blob on macOS before `0o444` publication.
+///
+/// The guest Linux kernel (`libkrunfw.5.dylib`, built without `CONFIG_EROFS_FS_ZIP`)
+/// still reads standard uncompressed 4 KiB / 16 KiB EROFS blocks transparently via
+/// host `pread`, while APFS stores 64 KiB compressed chunks on disk (~2.5-3.5x lower
+/// real `st_blocks` allocation).
+///
+/// Always verifies bit-exact readback SHA-256, exact logical size, valid EROFS block 0,
+/// and strictly fewer allocated 512-byte blocks before replacing `staging_path`.
+/// Opt out with `HACK_IMAGE_STORE_APFS_COMPRESS=0`.
+#[cfg(target_os = "macos")]
+fn try_apfs_compress_staging_blob(
+    staging_path: &Path,
+    block_size: ErofsBlockSize,
+    expected_image_bytes: u64,
+    expected_erofs_sha256: &str,
+    temp_guard: &mut TempFileGuard<'_>,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
+
+    let Ok(orig_meta) = fs::metadata(staging_path) else {
+        return false;
+    };
+    let orig_blocks = orig_meta.blocks();
+    if orig_blocks == 0 {
+        return false;
+    }
+
+    let mut compressed_os = staging_path.as_os_str().to_os_string();
+    compressed_os.push(".afsc");
+    let compressed_path = PathBuf::from(compressed_os);
+    if let Ok(mut active) = temp_guard.active_staging.lock() {
+        active.insert(compressed_path.clone());
+    }
+
+    struct AfscCleanup<'a> {
+        path: PathBuf,
+        active_staging: &'a Mutex<BTreeSet<PathBuf>>,
+        keep: bool,
+    }
+
+    impl Drop for AfscCleanup<'_> {
+        fn drop(&mut self) {
+            if !self.keep {
+                let _ = fs::remove_file(&self.path);
+            }
+            if let Ok(mut active) = self.active_staging.lock() {
+                active.remove(&self.path);
+            }
+        }
+    }
+
+    let mut cleanup = AfscCleanup {
+        path: compressed_path.clone(),
+        active_staging: temp_guard.active_staging,
+        keep: false,
+    };
+
+    let Ok(status) = Command::new("/usr/bin/ditto")
+        .arg("--hfsCompression")
+        .arg(staging_path)
+        .arg(&compressed_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    else {
+        return false;
+    };
+    if !status.success() {
+        return false;
+    }
+
+    let Ok(comp_lmeta) = fs::symlink_metadata(&compressed_path) else {
+        return false;
+    };
+    if !comp_lmeta.file_type().is_file() {
+        return false;
+    }
+
+    use std::os::unix::fs::OpenOptionsExt;
+    // Darwin `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x00000100`.
+    const DARWIN_O_NOFOLLOW: i32 = 0x0100;
+    let Ok(mut comp_file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(DARWIN_O_NOFOLLOW)
+        .open(&compressed_path)
+    else {
+        return false;
+    };
+    let Ok(comp_meta) = comp_file.metadata() else {
+        return false;
+    };
+    if !comp_meta.is_file()
+        || comp_meta.dev() != comp_lmeta.dev()
+        || comp_meta.ino() != comp_lmeta.ino()
+        || comp_meta.len() != expected_image_bytes
+        || comp_meta.blocks() >= orig_blocks
+    {
+        return false;
+    }
+    if comp_file.try_lock().is_err() {
+        return false;
+    }
+    let Ok(actual_sha256) = hash_and_verify_erofs_file(
+        &mut comp_file,
+        &compressed_path,
+        block_size,
+        expected_image_bytes,
+    ) else {
+        return false;
+    };
+    if actual_sha256 != expected_erofs_sha256 {
+        return false;
+    }
+    if comp_file.sync_all().is_err() {
+        return false;
+    }
+
+    if fs::rename(&compressed_path, staging_path).is_err() {
+        return false;
+    }
+    cleanup.keep = true;
+    if let Some(old_lock) = temp_guard.lock_file.replace(comp_file) {
+        let _ = old_lock.unlock();
+    }
+    true
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod apfs_compress_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn apfs_compresses_compressible_erofs_blob_with_bit_exact_readback() {
+        let dir = std::env::temp_dir().join(format!(
+            "hack-image-store-apfs-test-{}-{}",
+            std::process::id(),
+            unix_now_s()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = ErofsLayerStore::open(&dir).expect("open store");
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            // 512 KiB highly compressible payload (simulates ELF/text/node_modules).
+            let payload = vec![b'A'; 512 * 1024];
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "usr/share/payload.txt", &payload[..])
+                .expect("append tar entry");
+            builder.finish().expect("finish tar");
+        }
+
+        let res = store
+            .ingest_layer_stream(
+                io::Cursor::new(tar_bytes),
+                &IngestLayerRequest::with_block_size("test:apfs-compress", ErofsBlockSize::Kib4),
+            )
+            .expect("ingest layer");
+
+        let meta = fs::metadata(&res.blob_path).expect("stat published blob");
+        assert_eq!(meta.len(), res.record.erofs_bytes);
+        let allocated_bytes = meta.blocks().saturating_mul(512);
+        // Logical EROFS is > 512 KiB; APFS UF_COMPRESSED must shrink real blocks dramatically.
+        assert!(
+            allocated_bytes < meta.len() / 2,
+            "expected APFS compression to shrink allocated bytes ({allocated_bytes}) well below logical size ({})",
+            meta.len()
+        );
+
+        let mut file = File::open(&res.blob_path).expect("open blob");
+        let verified_sha = hash_and_verify_erofs_file(
+            &mut file,
+            &res.blob_path,
+            ErofsBlockSize::Kib4,
+            res.record.erofs_bytes,
+        )
+        .expect("bit-exact EROFS verification after APFS compression");
+        assert_eq!(verified_sha, res.record.erofs_sha256);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

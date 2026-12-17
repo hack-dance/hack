@@ -36,6 +36,7 @@ enum Command {
         owner_ref: String,
         platform: Option<String>,
         manifest_digest: Option<String>,
+        squash: bool,
         json: bool,
     },
     IngestOciArchive {
@@ -254,6 +255,7 @@ where
             let mut owner_ref = DEFAULT_OWNER_REF.to_owned();
             let mut platform: Option<String> = None;
             let mut manifest_digest: Option<String> = None;
+            let mut squash = false;
             let mut json = false;
 
             while let Some(arg) = iter.next() {
@@ -283,6 +285,12 @@ where
                     "--manifest" => {
                         manifest_digest = Some(next_flag_value(&mut iter, "--manifest", inline)?);
                     }
+                    "--squash" => {
+                        if inline.is_some() {
+                            return Err("flag '--squash' does not accept a value".to_owned());
+                        }
+                        squash = true;
+                    }
                     "--json" => {
                         if inline.is_some() {
                             return Err("flag '--json' does not accept a value".to_owned());
@@ -304,6 +312,7 @@ where
                 owner_ref,
                 platform,
                 manifest_digest,
+                squash,
                 json,
             })
         }
@@ -634,7 +643,7 @@ Shared host OCI + dual 4 KiB / 16 KiB EROFS layer store CLI
 
 USAGE:
   hack-image-store ingest --tar <path> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--json]
-  hack-image-store ingest-oci --layout <dir> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--platform <os/arch>] [--manifest <digest>] [--json]
+  hack-image-store ingest-oci --layout <dir> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--platform <os/arch>] [--manifest <digest>] [--squash] [--json]
   hack-image-store ingest-oci-archive --store <dir> --archive <tar_path> --ref <image_ref> [--platform <os/arch>] [--block-size 4k|16k] [--manifest <digest>] [--json]
   hack-image-store plan-vmm --store <dir> [--ref <image-ref>] [--tar <path>...] [--block-size 4k|16k] [--start-device-index <0..25>] [--verify-full] [--json]
   hack-image-store plan-stack --store <dir> --ref <image>... [--block-size 4k|16k] [--start-device-index <0..25>] [--verify-erofs] [--json]
@@ -730,16 +739,11 @@ fn resolve_ingest_platform(platform: Option<String>) -> Result<String, String> {
 fn run_ingest_oci(
     layout_dir: &Path,
     store_dir: &Path,
-    block_size: ErofsBlockSize,
-    owner_ref: String,
-    platform: Option<String>,
-    manifest_digest: Option<String>,
+    mut options: OciIngestOptions,
     json: bool,
 ) -> Result<(), String> {
     let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
-    let mut options = OciIngestOptions::with_block_size(owner_ref, block_size);
-    options.platform = Some(resolve_ingest_platform(platform)?);
-    options.manifest_digest = manifest_digest;
+    options.platform = Some(resolve_ingest_platform(options.platform)?);
 
     let ingested: IngestedOciImage =
         ingest_oci_layout(&store, layout_dir, options).map_err(|e| e.to_string())?;
@@ -1175,16 +1179,15 @@ fn main() -> ExitCode {
             owner_ref,
             platform,
             manifest_digest,
+            squash,
             json,
-        } => run_ingest_oci(
-            &layout,
-            &store,
-            block_size,
-            owner_ref,
-            platform,
-            manifest_digest,
-            json,
-        ),
+        } => {
+            let mut options = OciIngestOptions::with_block_size(owner_ref, block_size);
+            options.platform = platform;
+            options.manifest_digest = manifest_digest;
+            options.squash = squash;
+            run_ingest_oci(&layout, &store, options, json)
+        }
         Command::IngestOciArchive {
             archive,
             store,
@@ -1323,6 +1326,7 @@ mod tests {
                 owner_ref: "cli".to_owned(),
                 platform: None,
                 manifest_digest: None,
+                squash: false,
                 json: false,
             }
         );
@@ -1335,6 +1339,7 @@ mod tests {
             "--ref=img:oci-app",
             "--platform=linux/arm64",
             "--manifest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--squash",
             "--json",
         ]))
         .expect("parse ingest-oci full");
@@ -1350,6 +1355,7 @@ mod tests {
                     "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                         .to_owned()
                 ),
+                squash: true,
                 json: true,
             }
         );

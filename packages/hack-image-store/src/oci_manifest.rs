@@ -28,7 +28,7 @@ use crate::runtime::{
 };
 use crate::store::{
     ErofsLayerStore, GZIP_MAGIC, IngestLayerRequest, IngestLayerResult, LayerCompression,
-    MultiZstdDecoder, StoreTransaction, ZSTD_MAGIC, ZSTD_SKIP_MAGIC_TAIL,
+    MultiZstdDecoder, SquashedLayerSource, StoreTransaction, ZSTD_MAGIC, ZSTD_SKIP_MAGIC_TAIL,
 };
 use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
@@ -388,6 +388,9 @@ pub struct OciIngestOptions {
     pub max_layers: usize,
     /// Per-layer EROFS builder options and safety bounds (`block_size` is synced from `self.block_size`).
     pub build_options: ErofsBuildOptions,
+    /// When true, flatten all ordered OCI layers into a single content-addressed EROFS image
+    /// (eliminating per-layer `virtio-blk` devices and multi-layer OverlayFS lookup depth).
+    pub squash: bool,
 }
 
 impl OciIngestOptions {
@@ -402,6 +405,7 @@ impl OciIngestOptions {
             max_concurrency: MAX_LAYER_CONCURRENCY,
             max_layers: MAX_OCI_LAYERS,
             build_options: ErofsBuildOptions::default(),
+            squash: false,
         }
     }
 
@@ -830,118 +834,183 @@ pub fn ingest_oci_layout(
     // atomically promote refs to `options.owner_ref` and publish all image aliases.
     let txn = store.begin_transaction("oci")?;
 
-    let layer_count = layer_jobs.len();
-    let worker_count = options
-        .max_concurrency
-        .clamp(1, MAX_LAYER_CONCURRENCY)
-        .min(layer_count);
-
-    let next_idx = AtomicUsize::new(0);
-    let cancelled = AtomicBool::new(false);
-    let results: Mutex<Vec<Option<IngestLayerResult>>> = Mutex::new(vec![None; layer_count]);
-    let first_error: Mutex<Option<(usize, StoreError)>> = Mutex::new(None);
-
-    let jobs_ref = &layer_jobs;
-    let txn_ref = &txn;
-    let build_opts_ref = &effective_build_options;
-    let results_ref = &results;
-    let first_error_ref = &first_error;
-    let next_idx_ref = &next_idx;
-    let cancelled_ref = &cancelled;
-
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(move || {
-                loop {
-                    if cancelled_ref.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = jobs_ref.get(idx) else {
-                        break;
-                    };
-
-                    let outcome = ingest_single_layer_job(txn_ref, job, build_opts_ref);
-                    match outcome {
-                        Ok(res) => match results_ref.lock() {
-                            Ok(mut guard) => {
-                                if let Some(slot) = guard.get_mut(idx) {
-                                    *slot = Some(res);
-                                }
-                            }
-                            Err(_) => {
-                                cancelled_ref.store(true, Ordering::Release);
-                                break;
-                            }
-                        },
-                        Err(err) => {
-                            cancelled_ref.store(true, Ordering::Release);
-                            if let Ok(mut err_guard) = first_error_ref.lock() {
-                                let replace = match err_guard.as_ref() {
-                                    None => true,
-                                    Some((prev_idx, _)) => idx < *prev_idx,
-                                };
-                                if replace {
-                                    *err_guard = Some((idx, err));
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    if let Some((_, err)) = first_error
-        .into_inner()
-        .map_err(|_| StoreError::LockPoisoned)?
-    {
-        // Dropping `txn` here rolls back only `txn.owner_ref()` without releasing
-        // any pre-existing refs held by `options.owner_ref`.
-        return Err(err);
-    }
-
-    let ordered_results = results.into_inner().map_err(|_| StoreError::LockPoisoned)?;
-    let mut ingested_layers = Vec::with_capacity(layer_count);
-    let mut runtime_layers = Vec::with_capacity(layer_count);
-    let mut erofs_paths = Vec::with_capacity(layer_count);
-    let mut deduplicated_layers = 0usize;
-
-    for (job, maybe_res) in layer_jobs.into_iter().zip(ordered_results) {
-        let Some(res) = maybe_res else {
+    let (ingested_layers, runtime_layers, erofs_paths, deduplicated_layers) = if options.squash {
+        if effective_build_options.whiteout_mode != crate::erofs::WhiteoutMode::OverlayFs {
             return Err(StoreError::invalid_manifest(
-                Some(job.blob_path),
-                format!(
-                    "parallel worker did not produce a result for layer {}",
-                    job.layer_index
-                ),
+                None,
+                "squashed OCI ingestion requires WhiteoutMode::OverlayFs",
             ));
-        };
-        if res.deduplicated {
-            deduplicated_layers += 1;
         }
-        erofs_paths.push(res.blob_path.clone());
-        runtime_layers.push(ErofsLayerInput {
+        let mut diff_hasher = Sha256::new();
+        diff_hasher.update(b"hack-erofs-squash-v3\0whiteout=overlayfs\0");
+        let mut comp_hasher = Sha256::new();
+        comp_hasher.update(b"hack-erofs-squash-comp-v3\0whiteout=overlayfs\0");
+        for job in &layer_jobs {
+            diff_hasher.update(job.diff_id.as_bytes());
+            diff_hasher.update(b"\0");
+            comp_hasher.update(job.compressed_digest.as_bytes());
+            comp_hasher.update(b"\0");
+        }
+        let squashed_diff_id = format_sha256_digest(&diff_hasher.finalize());
+        let squashed_comp_digest = format_sha256_digest(&comp_hasher.finalize());
+        let sources: Vec<SquashedLayerSource<'_>> = layer_jobs
+            .iter()
+            .map(|job| SquashedLayerSource {
+                blob_path: &job.blob_path,
+                expected_compressed_digest: &job.compressed_digest,
+                expected_compressed_bytes: job.compressed_size,
+                expected_diff_id: &job.diff_id,
+                compression: job.compression,
+            })
+            .collect();
+        let res = txn.ingest_squashed_layers(
+            &squashed_diff_id,
+            &squashed_comp_digest,
+            &sources,
+            &effective_build_options,
+        )?;
+        let dedup = usize::from(res.deduplicated);
+        let erofs_paths = vec![res.blob_path.clone()];
+        let runtime_layers = vec![ErofsLayerInput {
             diff_id: res.record.diff_id.clone(),
-            compressed_digest: job.compressed_digest.clone(),
+            compressed_digest: squashed_comp_digest.clone(),
             erofs_path: res.blob_path.clone(),
             erofs_sha256: res.record.erofs_sha256.clone(),
             erofs_bytes: res.record.erofs_bytes,
-        });
-        ingested_layers.push(IngestedOciLayer {
-            layer_index: job.layer_index,
+        }];
+        let ingested_layers = vec![IngestedOciLayer {
+            layer_index: 0,
             diff_id: res.record.diff_id,
-            compressed_digest: job.compressed_digest,
-            media_type: job.media_type,
+            compressed_digest: squashed_comp_digest,
+            media_type: OCI_LAYER_TAR_MEDIA_TYPE.to_owned(),
             erofs_path: res.blob_path,
             erofs_sha256: res.record.erofs_sha256,
             erofs_bytes: res.record.erofs_bytes,
             unpacked_bytes: res.record.unpacked_bytes,
             entry_count: res.record.entry_count,
             deduplicated: res.deduplicated,
+        }];
+        (ingested_layers, runtime_layers, erofs_paths, dedup)
+    } else {
+        let layer_count = layer_jobs.len();
+        let worker_count = options
+            .max_concurrency
+            .clamp(1, MAX_LAYER_CONCURRENCY)
+            .min(layer_count);
+
+        let next_idx = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let results: Mutex<Vec<Option<IngestLayerResult>>> = Mutex::new(vec![None; layer_count]);
+        let first_error: Mutex<Option<(usize, StoreError)>> = Mutex::new(None);
+
+        let jobs_ref = &layer_jobs;
+        let txn_ref = &txn;
+        let build_opts_ref = &effective_build_options;
+        let results_ref = &results;
+        let first_error_ref = &first_error;
+        let next_idx_ref = &next_idx;
+        let cancelled_ref = &cancelled;
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(move || {
+                    loop {
+                        if cancelled_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs_ref.get(idx) else {
+                            break;
+                        };
+
+                        let outcome = ingest_single_layer_job(txn_ref, job, build_opts_ref);
+                        match outcome {
+                            Ok(res) => match results_ref.lock() {
+                                Ok(mut guard) => {
+                                    if let Some(slot) = guard.get_mut(idx) {
+                                        *slot = Some(res);
+                                    }
+                                }
+                                Err(_) => {
+                                    cancelled_ref.store(true, Ordering::Release);
+                                    break;
+                                }
+                            },
+                            Err(err) => {
+                                cancelled_ref.store(true, Ordering::Release);
+                                if let Ok(mut err_guard) = first_error_ref.lock() {
+                                    let replace = match err_guard.as_ref() {
+                                        None => true,
+                                        Some((prev_idx, _)) => idx < *prev_idx,
+                                    };
+                                    if replace {
+                                        *err_guard = Some((idx, err));
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
         });
-    }
+
+        if let Some((_, err)) = first_error
+            .into_inner()
+            .map_err(|_| StoreError::LockPoisoned)?
+        {
+            // Dropping `txn` here rolls back only `txn.owner_ref()` without releasing
+            // any pre-existing refs held by `options.owner_ref`.
+            return Err(err);
+        }
+
+        let ordered_results = results.into_inner().map_err(|_| StoreError::LockPoisoned)?;
+        let mut ingested_layers = Vec::with_capacity(layer_count);
+        let mut runtime_layers = Vec::with_capacity(layer_count);
+        let mut erofs_paths = Vec::with_capacity(layer_count);
+        let mut deduplicated_layers = 0usize;
+
+        for (job, maybe_res) in layer_jobs.into_iter().zip(ordered_results) {
+            let Some(res) = maybe_res else {
+                return Err(StoreError::invalid_manifest(
+                    Some(job.blob_path),
+                    format!(
+                        "parallel worker did not produce a result for layer {}",
+                        job.layer_index
+                    ),
+                ));
+            };
+            if res.deduplicated {
+                deduplicated_layers += 1;
+            }
+            erofs_paths.push(res.blob_path.clone());
+            runtime_layers.push(ErofsLayerInput {
+                diff_id: res.record.diff_id.clone(),
+                compressed_digest: job.compressed_digest.clone(),
+                erofs_path: res.blob_path.clone(),
+                erofs_sha256: res.record.erofs_sha256.clone(),
+                erofs_bytes: res.record.erofs_bytes,
+            });
+            ingested_layers.push(IngestedOciLayer {
+                layer_index: job.layer_index,
+                diff_id: res.record.diff_id,
+                compressed_digest: job.compressed_digest,
+                media_type: job.media_type,
+                erofs_path: res.blob_path,
+                erofs_sha256: res.record.erofs_sha256,
+                erofs_bytes: res.record.erofs_bytes,
+                unpacked_bytes: res.record.unpacked_bytes,
+                entry_count: res.record.entry_count,
+                deduplicated: res.deduplicated,
+            });
+        }
+        (
+            ingested_layers,
+            runtime_layers,
+            erofs_paths,
+            deduplicated_layers,
+        )
+    };
 
     let image_digest = ImageDigest::parse(manifest_desc.digest.clone())
         .map_err(|e| StoreError::invalid_manifest(Some(manifest_path.clone()), e.to_string()))?;
@@ -2096,4 +2165,350 @@ fn ingest_docker_save_dir(
         layers: ingested_layers,
         deduplicated_layers,
     })
+}
+
+#[cfg(test)]
+mod squash_tests {
+    use super::*;
+    use crate::erofs::{read_erofs_file, verify_erofs_image};
+    use crate::vmm_plan::VmmStackPlan;
+    use flate2::{Compression, write::GzEncoder};
+
+    fn make_tar_gz(entries: &[(&str, &[u8])]) -> (Vec<u8>, String, String) {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for &(path, data) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_uid(0);
+                hdr.set_gid(0);
+                hdr.set_mtime(0);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, path, data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let diff_id = format_sha256_digest(&Sha256::digest(&tar_bytes));
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&tar_bytes).unwrap();
+        let comp = gz.finish().unwrap();
+        let comp_digest = format_sha256_digest(&Sha256::digest(&comp));
+        (comp, comp_digest, diff_id)
+    }
+
+    fn write_oci_layout(dir: &Path, layers: &[(Vec<u8>, String, String)]) {
+        let blobs = dir.join("blobs/sha256");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::write(dir.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
+
+        let mut layer_descs = Vec::new();
+        let mut diff_ids = Vec::new();
+        for (bytes, comp_digest, diff_id) in layers {
+            let hex = comp_digest.strip_prefix("sha256:").unwrap();
+            fs::write(blobs.join(hex), bytes).unwrap();
+            layer_descs.push(serde_json::json!({
+                "mediaType": OCI_LAYER_TAR_GZIP_MEDIA_TYPE,
+                "digest": comp_digest,
+                "size": bytes.len(),
+            }));
+            diff_ids.push(diff_id.clone());
+        }
+
+        let config = serde_json::json!({
+            "architecture": "arm64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": diff_ids },
+            "config": { "Cmd": ["/bin/sh"] }
+        });
+        let config_bytes = serde_json::to_vec(&config).unwrap();
+        let config_digest = format_sha256_digest(&Sha256::digest(&config_bytes));
+        fs::write(
+            blobs.join(config_digest.strip_prefix("sha256:").unwrap()),
+            &config_bytes,
+        )
+        .unwrap();
+
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+            "config": {
+                "mediaType": OCI_IMAGE_CONFIG_MEDIA_TYPE,
+                "digest": config_digest,
+                "size": config_bytes.len(),
+            },
+            "layers": layer_descs,
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let manifest_digest = format_sha256_digest(&Sha256::digest(&manifest_bytes));
+        fs::write(
+            blobs.join(manifest_digest.strip_prefix("sha256:").unwrap()),
+            &manifest_bytes,
+        )
+        .unwrap();
+
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_IMAGE_INDEX_MEDIA_TYPE,
+            "manifests": [{
+                "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                "digest": manifest_digest,
+                "size": manifest_bytes.len(),
+                "platform": { "os": "linux", "architecture": "arm64" },
+                "annotations": { "org.opencontainers.image.ref.name": "test/squash:v1" }
+            }]
+        });
+        fs::write(dir.join("index.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn squash_applies_overrides_whiteouts_opaque_dirs_and_compacts_dead_blocks() {
+        let root =
+            std::env::temp_dir().join(format!("hack-img-squash-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let layout_dir = root.join("oci");
+        let store_dir = root.join("store");
+
+        let large_deleted = vec![b'X'; 256 * 1024];
+        let layer0 = make_tar_gz(&[
+            ("etc/keep.txt", b"keep-v0"),
+            ("etc/override.txt", b"old-v0"),
+            ("etc/remove.txt", b"gone-v0"),
+            ("var/big-deleted.bin", &large_deleted),
+            ("opt/dir/old1.txt", b"old-1"),
+            ("opt/dir/sub/old2.txt", b"old-2"),
+        ]);
+        let layer0_comp_hex = layer0.1.strip_prefix("sha256:").unwrap().to_owned();
+        // Layer 1 tests: file override, .wh.<file> deletion, and .wh..wh..opq appearing AFTER
+        // a current-layer child under a nested subdirectory.
+        let layer1 = make_tar_gz(&[
+            ("etc/override.txt", b"new-v1"),
+            ("etc/.wh.remove.txt", b""),
+            ("var/.wh.big-deleted.bin", b""),
+            ("opt/dir/sub/new2.txt", b"new-2"),
+            ("opt/dir/.wh..wh..opq", b""),
+            ("opt/dir/new1.txt", b"new-1"),
+        ]);
+        write_oci_layout(&layout_dir, &[layer0, layer1]);
+
+        let store = ErofsLayerStore::open(&store_dir).unwrap();
+        let mut opts = OciIngestOptions::with_block_size("test/squash:v1", ErofsBlockSize::Kib4);
+        opts.platform = Some("linux/arm64".to_owned());
+        opts.squash = true;
+
+        let ingested = ingest_oci_layout(&store, &layout_dir, opts.clone()).unwrap();
+        assert_eq!(ingested.layers.len(), 1);
+        assert_eq!(ingested.prepared.erofs_layers.len(), 1);
+        assert_eq!(ingested.deduplicated_layers, 0);
+
+        let blob = &ingested.layers[0].erofs_path;
+        let summary = verify_erofs_image(blob).unwrap();
+        assert_eq!(
+            summary.whiteouts, 0,
+            "squashed EROFS must contain zero whiteout devices"
+        );
+        assert_eq!(
+            summary.opaque_dirs, 0,
+            "squashed EROFS must contain zero opaque xattrs"
+        );
+        // Dead 256 KiB file must be compacted out of the finalized image (~48 KiB live metadata+files).
+        assert!(
+            summary.image_bytes <= 64 * 1024,
+            "expected dead 256 KiB block compaction, got {} bytes",
+            summary.image_bytes
+        );
+
+        assert_eq!(read_erofs_file(blob, "etc/keep.txt").unwrap(), b"keep-v0");
+        assert_eq!(
+            read_erofs_file(blob, "etc/override.txt").unwrap(),
+            b"new-v1"
+        );
+        assert!(read_erofs_file(blob, "etc/remove.txt").is_err());
+        assert!(read_erofs_file(blob, "var/big-deleted.bin").is_err());
+        assert!(read_erofs_file(blob, "opt/dir/old1.txt").is_err());
+        assert!(read_erofs_file(blob, "opt/dir/sub/old2.txt").is_err());
+        assert_eq!(read_erofs_file(blob, "opt/dir/new1.txt").unwrap(), b"new-1");
+        assert_eq!(
+            read_erofs_file(blob, "opt/dir/sub/new2.txt").unwrap(),
+            b"new-2"
+        );
+
+        // Second ingest deduplicates cleanly after verifying all input compressed blobs.
+        let second = ingest_oci_layout(&store, &layout_dir, opts.clone()).unwrap();
+        assert_eq!(second.layers.len(), 1);
+        assert_eq!(second.deduplicated_layers, 1);
+        assert_eq!(
+            second.layers[0].erofs_sha256,
+            ingested.layers[0].erofs_sha256
+        );
+
+        // Tampering a compressed input blob must fail closed even when the squashed blob is cached.
+        let blob_file = layout_dir.join("blobs/sha256").join(&layer0_comp_hex);
+        let mut tampered = fs::read(&blob_file).unwrap();
+        tampered[0] ^= 0xff;
+        fs::write(&blob_file, &tampered).unwrap();
+        let err = ingest_oci_layout(&store, &layout_dir, opts).unwrap_err();
+        assert!(
+            matches!(err, StoreError::DigestMismatch { .. }),
+            "expected DigestMismatch on tampered cached squashed input, got {err:?}"
+        );
+
+        // VmmStackPlan produces exactly 1 disk for the squashed image.
+        let stack_plan = VmmStackPlan::from_store_refs(
+            &store,
+            vec!["test/squash:v1".to_owned()],
+            ErofsBlockSize::Kib4,
+            0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stack_plan.disks.len(), 1);
+        assert_eq!(stack_plan.images[0].erofs_devices, vec!["/dev/vda"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn squash_rejects_preserve_oci_and_rebuilds_same_length_corrupted_cached_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("hack-img-squash-integrity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let layout_dir = root.join("oci");
+        let store_dir = root.join("store");
+
+        let payload = vec![0x42u8; 16 * 1024];
+        let layer0 = make_tar_gz(&[("etc/data.bin", &payload), ("etc/remove.txt", b"gone")]);
+        let layer1 = make_tar_gz(&[("etc/.wh.remove.txt", b"")]);
+        let l0_comp_digest = layer0.1.clone();
+        let l0_diff_id = layer0.2.clone();
+        let l0_size = layer0.0.len() as u64;
+        let l1_comp_digest = layer1.1.clone();
+        let l1_diff_id = layer1.2.clone();
+        let l1_size = layer1.0.len() as u64;
+        write_oci_layout(&layout_dir, &[layer0, layer1]);
+
+        let store = ErofsLayerStore::open(&store_dir).unwrap();
+
+        // 1. PreserveOci must be refused for squashed ingestion so it can never poison cache.
+        let mut preserve_opts =
+            OciIngestOptions::with_block_size("test/sq:preserve", ErofsBlockSize::Kib4);
+        preserve_opts.squash = true;
+        preserve_opts.build_options.whiteout_mode = crate::erofs::WhiteoutMode::PreserveOci;
+        let preserve_err = ingest_oci_layout(&store, &layout_dir, preserve_opts)
+            .expect_err("PreserveOci must fail closed for squashed ingestion");
+        assert!(matches!(preserve_err, StoreError::InvalidManifest { .. }));
+
+        // 2. Normal OverlayFs squashed ingest succeeds and caches the verified blob.
+        let mut overlay_opts =
+            OciIngestOptions::with_block_size("test/sq:v1", ErofsBlockSize::Kib4);
+        overlay_opts.squash = true;
+        let first = ingest_oci_layout(&store, &layout_dir, overlay_opts).unwrap();
+        assert_eq!(first.deduplicated_layers, 0);
+        let squashed_diff_id = first.layers[0].diff_id.clone();
+        let squashed_comp_digest = first.layers[0].compressed_digest.clone();
+        let cached_blob = first.layers[0].erofs_path.clone();
+        let original_sha = first.layers[0].erofs_sha256.clone();
+
+        // Attach an additional owner pin and a live transaction ref to the cached blob.
+        store
+            .add_ref_with_block_size(&squashed_diff_id, ErofsBlockSize::Kib4, "owner-pinned")
+            .unwrap();
+        let live_txn = store.begin_transaction("keep-txn").unwrap();
+        let live_txn_ref = live_txn.owner_ref().to_owned();
+        let l0_path = layout_dir
+            .join("blobs/sha256")
+            .join(l0_comp_digest.strip_prefix("sha256:").unwrap());
+        let l1_path = layout_dir
+            .join("blobs/sha256")
+            .join(l1_comp_digest.strip_prefix("sha256:").unwrap());
+        let txn_sources = [
+            crate::store::SquashedLayerSource {
+                blob_path: &l0_path,
+                expected_compressed_digest: &l0_comp_digest,
+                expected_compressed_bytes: l0_size,
+                expected_diff_id: &l0_diff_id,
+                compression: LayerCompression::Gzip,
+            },
+            crate::store::SquashedLayerSource {
+                blob_path: &l1_path,
+                expected_compressed_digest: &l1_comp_digest,
+                expected_compressed_bytes: l1_size,
+                expected_diff_id: &l1_diff_id,
+                compression: LayerCompression::Gzip,
+            },
+        ];
+        let build_4k = ErofsBuildOptions {
+            block_size: ErofsBlockSize::Kib4,
+            ..ErofsBuildOptions::default()
+        };
+        let txn_attach = live_txn
+            .ingest_squashed_layers(
+                &squashed_diff_id,
+                &squashed_comp_digest,
+                &txn_sources,
+                &build_4k,
+            )
+            .unwrap();
+        assert!(txn_attach.deduplicated);
+
+        // 3. Mutate a payload byte outside block 0 while keeping exact header and exact byte length.
+        let mut bytes = fs::read(&cached_blob).unwrap();
+        assert!(bytes.len() > 4096);
+        bytes[4096] ^= 0xff;
+        fs::set_permissions(&cached_blob, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&cached_blob, &bytes).unwrap();
+        fs::set_permissions(&cached_blob, fs::Permissions::from_mode(0o444)).unwrap();
+
+        // 4. Subsequent squashed ingest must reject the corrupted cached blob, rebuild cleanly,
+        //    and preserve every prior owner and active transaction reference under the store lock.
+        let mut recheck_opts =
+            OciIngestOptions::with_block_size("test/sq:v2", ErofsBlockSize::Kib4);
+        recheck_opts.squash = true;
+        let rebuilt = ingest_oci_layout(&store, &layout_dir, recheck_opts).unwrap();
+        assert_eq!(
+            rebuilt.deduplicated_layers, 0,
+            "corrupted cached squashed blob must not be deduplicated"
+        );
+        assert_eq!(rebuilt.layers[0].erofs_sha256, original_sha);
+        assert_eq!(
+            read_erofs_file(&rebuilt.layers[0].erofs_path, "etc/data.bin").unwrap(),
+            payload
+        );
+        assert!(read_erofs_file(&rebuilt.layers[0].erofs_path, "etc/remove.txt").is_err());
+
+        let (record_after, _) = store
+            .get_layer_with_block_size(&squashed_diff_id, ErofsBlockSize::Kib4)
+            .unwrap()
+            .expect("repaired layer must remain indexed");
+        assert!(record_after.refs.contains("test/sq:v1"));
+        assert!(record_after.refs.contains("owner-pinned"));
+        assert!(record_after.refs.contains(&live_txn_ref));
+        assert!(record_after.refs.contains("test/sq:v2"));
+
+        // Releasing the new owner must NOT allow GC to evict the repaired blob while prior owners
+        // and the active transaction remain attached.
+        store
+            .release_ref_with_block_size(&squashed_diff_id, ErofsBlockSize::Kib4, "test/sq:v2")
+            .unwrap();
+        let gc_protected = store.gc_unreferenced().unwrap();
+        assert!(gc_protected.removed_layers.is_empty());
+        assert!(cached_blob.exists());
+
+        // Dropping the remaining owners and live transaction allows GC to reclaim it cleanly.
+        store
+            .release_ref_with_block_size(&squashed_diff_id, ErofsBlockSize::Kib4, "test/sq:v1")
+            .unwrap();
+        store
+            .release_ref_with_block_size(&squashed_diff_id, ErofsBlockSize::Kib4, "owner-pinned")
+            .unwrap();
+        drop(live_txn);
+        let gc_final = store.gc_unreferenced().unwrap();
+        assert_eq!(gc_final.removed_layers, vec![squashed_diff_id]);
+        assert!(!cached_blob.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -2708,7 +2708,7 @@ Backups & retention:
 - Safety limits: never adopts or deletes legacy backups created before phase/identity tracking, `rollback-uncertain` backups, `assets-displaced` backups holding displaced assets, unrecognized/non-private/symlinked directories, or any backup holding `assets/` while the live assets directory is absent.
 
 Notes:
-- Updates the current hack binary, companion helpers (`hack-config-compiler`, `hack-lifecycle-supervisor`), and assets.
+- Updates the installed binary (`hack` or the slim launcher's `hack-real`), companion helpers (`hack-config-compiler`, `hack-lifecycle-supervisor`), and assets. Renamed copies cannot self-update.
 - `--repair` reinstalls the current (or `--tag`) release from verified archive bytes to restore missing or mismatched helpers and asset modes (v5 standalone installs only).
 - `--check --json --observe` only reports: current, latest, availability, install kind and the upgrade command for this install.
 

@@ -37,6 +37,7 @@ import {
   resolveUpdateTarget,
   selectCliTarballAsset,
 } from "../lib/self-update.ts";
+import { escapeTerminalControls } from "../lib/terminal-text.ts";
 import { observeUpdate } from "../lib/update-observe.ts";
 import {
   type InstalledBinary,
@@ -110,7 +111,7 @@ const spec = defineCommand({
     "- Safety limits: never adopts or deletes legacy backups created before phase/identity tracking, `rollback-uncertain` backups, `assets-displaced` backups holding displaced assets, unrecognized/non-private/symlinked directories, or any backup holding `assets/` while the live assets directory is absent.",
     "",
     "Notes:",
-    "- Updates the current hack binary, companion helpers (`hack-config-compiler`, `hack-lifecycle-supervisor`), and assets.",
+    "- Updates the installed binary (`hack` or the slim launcher's `hack-real`), companion helpers (`hack-config-compiler`, `hack-lifecycle-supervisor`), and assets. Renamed copies cannot self-update.",
     "- `--repair` reinstalls the current (or `--tag`) release from verified archive bytes to restore missing or mismatched helpers and asset modes (v5 standalone installs only).",
     "- `--check --json --observe` only reports: current, latest, availability, install kind and the upgrade command for this install.",
   ].join("\n"),
@@ -133,24 +134,37 @@ export function candidateUpdateRefusal(launcher: CandidateLauncher): string {
   return "Refusing to self-update the opt-in native candidate. Install a separately reviewed candidate bundle to update it.";
 }
 
-/** Only an installed release can distinguish a runtime override from a
- * legacy native candidate without looking for a different hack on PATH. */
+/** A compiled CLI must never search PATH for another install to replace.
+ * Only source runs need discovery, and legacy native candidates must refuse
+ * before that lookup even when they lack a launcher marker. */
 function updateInvocation(
   version: string
-): "candidate" | "installed" | "source" {
-  if (process.env.HACK_CANDIDATE_ENTRYPOINT) {
-    return "candidate";
+):
+  | { readonly ok: true; readonly executable: string }
+  | { readonly ok: false; readonly error: string } {
+  const compiled = Bun.main.startsWith("/$bunfs/");
+  const name = basename(process.execPath);
+  if (
+    process.env.HACK_CANDIDATE_ENTRYPOINT ||
+    (compiled
+      ? name === "hack-cli" || version.includes("-")
+      : process.env.HACK_RUNTIME_BACKEND === "native")
+  ) {
+    return {
+      ok: false,
+      error: candidateUpdateRefusal(currentCandidateLauncher()),
+    };
   }
-  if (Bun.main.startsWith("/$bunfs/")) {
-    const name = basename(process.execPath);
-    if (name === "hack-cli" || version.includes("-next.")) {
-      return "candidate";
-    }
-    if (name === "hack" || name === "hack-real") {
-      return "installed";
-    }
+  if (!compiled) {
+    return { ok: true, executable: resolveSourceUpdateTarget() };
   }
-  return process.env.HACK_RUNTIME_BACKEND === "native" ? "candidate" : "source";
+  if (name !== "hack" && name !== "hack-real") {
+    return {
+      ok: false,
+      error: `Refusing to self-update a renamed executable: ${escapeTerminalControls(process.execPath)}. Run the installed hack command instead.`,
+    };
+  }
+  return { ok: true, executable: process.execPath };
 }
 
 const handleUpdate: CommandHandlerFor<Spec> = async ({
@@ -161,13 +175,10 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
     return await handleObserve({ ctx, args });
   }
   const invocation = updateInvocation(ctx.cli.version);
-  if (invocation === "candidate") {
+  if (!invocation.ok) {
     return writeResult({
       json: args.options.json === true,
-      result: {
-        ok: false,
-        error: candidateUpdateRefusal(currentCandidateLauncher()),
-      },
+      result: invocation,
     });
   }
 
@@ -185,7 +196,7 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
   const repair = args.options.repair === true;
   const bin = await resolveSelfUpdateBinaryPath({
     repair,
-    executable: invocation === "installed" ? process.execPath : undefined,
+    executable: invocation.executable,
   });
   if (!bin.ok) {
     return writeResult({
@@ -568,17 +579,14 @@ async function ensureMutagenAfterUpdate(): Promise<MutagenProvisionResult> {
 
 async function resolveSelfUpdateBinaryPath(opts: {
   readonly repair: boolean;
-  readonly executable: string | undefined;
+  readonly executable: string;
 }): Promise<
   | { readonly ok: true; readonly path: string }
   | { readonly ok: false; readonly error: string }
 > {
   // The slim launcher is a shell script. Replace its running hack-real and
   // adjacent helpers without looking up a different hack or replacing the shim.
-  const candidate = opts.executable ?? resolveHackBinaryCandidate();
-  if (!candidate) {
-    return { ok: false, error: "Unable to resolve current hack binary path." };
-  }
+  const candidate = opts.executable;
 
   const install = await detectHackInstall({ path: candidate });
   if (install.status === "missing") {
@@ -653,7 +661,7 @@ async function resolveSelfUpdateBinaryPath(opts: {
   return { ok: true, path: candidate };
 }
 
-function resolveHackBinaryCandidate(): string | null {
+function resolveSourceUpdateTarget(): string {
   if (basename(process.execPath) === "hack") {
     return process.execPath;
   }

@@ -87,8 +87,9 @@ hack update
 Run the installed command you want to update. The standard installer updates
 that `hack` executable. The slim installer keeps its launcher and updates
 `hack-real` beside it. Both use the same update and repair commands, even
-when you set `HACK_RUNTIME_BACKEND=native`. Use the channel manager to update
-`hack-next` separately.
+when you set `HACK_RUNTIME_BACKEND=native`. A renamed copy refuses to update
+or repair another installation on your path. Use the channel manager to
+update `hack-next` separately.
 
 Verify the new CLI version before running any v5-only flag or restarting services:
 

@@ -6,6 +6,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  realpath,
   rename,
   rm,
   symlink,
@@ -27,7 +28,9 @@ require(archives.length === 1, "exactly one host release archive is required");
 const archive = archives[0];
 require(archive !== undefined, "host release archive");
 const version = archive.slice("hack-".length, -suffix.length);
-const directory = await mkdtemp(join(tmpdir(), "hack-release-compiler-"));
+const directory = await realpath(
+  await mkdtemp(join(tmpdir(), "hack-release-compiler-"))
+);
 try {
   const extracted = join(directory, "extracted");
   const releases = join(directory, "releases");
@@ -125,6 +128,65 @@ try {
   );
 } finally {
   await rm(directory, { recursive: true, force: true });
+}
+
+/** Exercise the installed bytes with a different hack first on PATH.
+ * A synthetic Homebrew path gives a deterministic refusal before any download. */
+async function checkUpdateTarget(opts: {
+  readonly bin: string;
+  readonly env: Record<string, string>;
+  readonly executable: string;
+  readonly fixture: string;
+  readonly project: string;
+  readonly version: string;
+}): Promise<void> {
+  const cellar = join(
+    opts.fixture,
+    "opt/homebrew/Cellar/hack",
+    opts.version,
+    "bin"
+  );
+  await mkdir(cellar, { recursive: true });
+  const managed = join(cellar, opts.executable);
+  const renamed = join(opts.fixture, "hack-backup");
+  const bundle = join(opts.fixture, "hack-cli");
+  await copyFile(join(opts.bin, opts.executable), managed);
+  let current = managed;
+  for (const [path, args, message] of [
+    [managed, ["--check"], "installed via Homebrew"],
+    [
+      renamed,
+      ["--repair", "--yes"],
+      "Refusing to self-update a renamed executable",
+    ],
+    [
+      bundle,
+      ["--check"],
+      "Refusing to self-update the opt-in native candidate",
+    ],
+  ] as const) {
+    if (current !== path) {
+      await rename(current, path);
+      current = path;
+    }
+    for (const backend of ["compose", "native"]) {
+      const update = await run({
+        command: [path, "update", ...args, "--json"],
+        cwd: opts.project,
+        env: { ...opts.env, HACK_RUNTIME_BACKEND: backend },
+        offline: true,
+        expectedExit: 1,
+      });
+      const refusal = record(update.stdout);
+      require(refusal.ok === false &&
+        typeof refusal.error === "string" &&
+        refusal.error.includes(message) &&
+        (path === bundle ||
+          refusal.error.includes(
+            path
+          )), `${opts.executable} on ${backend}: ${message}`);
+    }
+  }
 }
 
 /** Use the assembled download/install scripts, then only their installed executable bytes. */
@@ -267,50 +329,14 @@ async function checkInstallation(opts: {
   });
   require(reported.stdout ===
     `hack v${opts.version}\n`, `installed hack --version reports the archive version ${opts.version}, got ${JSON.stringify(reported.stdout.slice(0, 80))}`);
-  // A Homebrew location produces a deterministic refusal before any release
-  // request. Move a copy of the executable there and leave the original hack
-  // on PATH. Both installation layouts must inspect their own file.
-  const cellar = join(fixture, "opt/homebrew/Cellar/hack", opts.version, "bin");
-  await mkdir(cellar, { recursive: true });
-  const managed = join(cellar, executable);
-  await copyFile(join(bin, executable), managed);
-  for (const backend of ["compose", "native"]) {
-    const update = await run({
-      command: [managed, "update", "--check", "--json"],
-      cwd: project,
-      env: {
-        ...env,
-        PATH: `${bin}:${env.PATH}`,
-        HACK_RUNTIME_BACKEND: backend,
-      },
-      offline: true,
-      expectedExit: 1,
-    });
-    const refusal = record(update.stdout);
-    require(refusal.ok === false &&
-      typeof refusal.error === "string" &&
-      refusal.error.includes("installed via Homebrew") &&
-      refusal.error.includes(
-        managed
-      ), `${opts.kind} updater must inspect its own binary on ${backend}`);
-  }
-  // A direct invocation of the bundle executable can lack the launcher's
-  // marker. It must still refuse before inspecting either installation.
-  const bundle = join(cellar, "hack-cli");
-  await rename(managed, bundle);
-  const direct = await run({
-    command: [bundle, "update", "--check", "--json"],
-    cwd: project,
+  await checkUpdateTarget({
+    bin,
     env: { ...env, PATH: `${bin}:${env.PATH}` },
-    offline: true,
-    expectedExit: 1,
+    executable,
+    fixture,
+    project,
+    version: opts.version,
   });
-  const candidate = record(direct.stdout);
-  require(candidate.ok === false &&
-    typeof candidate.error === "string" &&
-    candidate.error.includes(
-      "Refusing to self-update the opt-in native candidate"
-    ), "direct candidate update refusal");
   for (const [from, to] of [
     [join(bin, executable), join(relocated, "hack")],
     [

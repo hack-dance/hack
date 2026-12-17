@@ -1,17 +1,18 @@
 ---
 name: hack-native
 description: >
-  Select, prepare and recover Hack's native engine, the opt-in preview that runs a project without
-  Docker on Apple Silicon macOS. Trigger when asked to switch a project between the Compose and
-  native engines; set up the native runtime; run the native preflight; recover an interrupted
-  native start or stop; or report native disk usage.
+  Select, prepare and recover Hack's native engine. This preview runs projects without Docker on
+  Apple Silicon macOS. Trigger when asked to switch a project between the Compose and native
+  engines; set up the native runtime; run the native preflight; recover an interrupted native
+  start or stop; or report native disk usage.
 ---
 
 # Hack native engine
 
 ## Native engine (preview)
 
-- The native engine is a preview on Apple Silicon macOS powered by Hack's bundled Hack VMM (`hack-vmm` with `libkrun`). It runs services in a Linux VM without Docker. Hack v4 stable releases run Compose only. Existing Compose users can keep Compose and their data. The future stable v5 default on Apple Silicon remains conditional on qualification. Native is unavailable on Linux and Intel macOS.
+- The native engine is a preview on Apple Silicon macOS powered by Hack's bundled Hack VMM (`hack-vmm` with `libkrun`). It runs services in a Linux VM without Docker. Hack v4 stable releases run Compose only. Native is unavailable on Linux and Intel macOS.
+- Standard v5 builds with automatic selection default to native for new native-format projects on Apple Silicon when the matching bundle is installed and macOS supports virtualization. Verified Compose data keeps the instance on Compose. If Hack cannot verify ownership or finds both engines' data, check the checkout, branch and Docker context before retrying. Hack never retries a failed start on the other engine.
 - Run the separate `hack-next` candidate (`5.0.0-next.N`) via `"$HOME/.hack-next/bin/hack-next"` because installation does not edit `PATH`. Linux candidates use Compose only. Stop stable `hackd` before testing a project that might use Compose. Compose shares `~/.hack` with stable by default. Native uses the private homes recorded by the manager.
 - On Apple Silicon, older candidate launchers set `HACK_RUNTIME_BACKEND` and default to native. When both manager and bundle support project selection, the environment overrides `runtime.engine` in the project, which overrides the global setting. Without a setting, a new native-format project uses native. A saved Compose launch, matching container (even stopped) or retained project volume keeps the instance on Compose. If Hack cannot verify ownership, check the Docker context, checkout and branch before retrying.
 - Check the configured and active engine in the checkout with `hack-next config get runtime.engine --json`. For one command, set `HACK_RUNTIME_BACKEND=compose` or `HACK_RUNTIME_BACKEND=native`. On v5 builds that use `runtime.engine`, run `hack config get runtime.engine --json` to check it and `hack config set runtime.engine native` or `hack config set runtime.engine compose` to choose it. Add `--global` for the machine default. Do not write `runtime.engine` with Hack v4 stable.

@@ -111,7 +111,10 @@ import {
 import {
   activeEngineLabel,
   activeRuntimeEngine,
+  type EngineSelection,
+  inspectedProjectRoots,
   runtimeEngineScope,
+  standardNativeIdentity,
 } from "../lib/runtime-engine.ts";
 import {
   composeServiceAddresses,
@@ -693,8 +696,8 @@ async function runNativeStatus(opts: {
 }): Promise<number> {
   const explicitBranch = resolveRequestedBranchFilter(opts.branchOpt);
   const engine = {
+    ...activeRuntimeEngine(),
     engine: "native" as const,
-    engine_source: activeRuntimeEngine().engine_source,
     provider: null,
   };
   // Once, whichever native observer answers (HACK-2026).
@@ -1320,11 +1323,13 @@ async function outputDaemonProjects({
     const { profiling, state_token: _stateToken, ...cached } = daemon.json;
     // Policy changes do not wait for Docker's next cache refresh.
     const registry = await readProjectsRegistry();
+    const selection = namedStandardSelection(filterLabel);
     if (
       !(await cachedRegistrationsCurrent(
         cached.projects,
         registry.projects,
-        filterLabel
+        filterLabel,
+        selection
       ))
     ) {
       return false;
@@ -1362,6 +1367,13 @@ async function outputDaemonProjects({
                   : undefined;
               return {
                 ...row,
+                // Keep the matching observation and report the caller's choice.
+                ...(selection && typeof row.project_id === "string"
+                  ? {
+                      engine_source: selection.engine_source,
+                      engine_reason: selection.engine_reason,
+                    }
+                  : {}),
                 provider: row.engine === "compose" ? composeProvider : null,
                 ...(routes ? { routes } : {}),
               };
@@ -1409,11 +1421,27 @@ function hasComposeRow(rows: unknown): boolean {
   );
 }
 
-/** Discard a snapshot that predates checkout deletion, restoration or pruning. */
+/** A machine default alone says nothing about a cached project. */
+function namedStandardSelection(filter: string | null) {
+  if (!filter || standardNativeIdentity === undefined) {
+    return;
+  }
+  const selection = runtimeEngineScope.getStore();
+  if (
+    selection &&
+    (selection.engine_source !== "default" ||
+      inspectedProjectRoots.has(selection))
+  ) {
+    return selection;
+  }
+}
+
+/** Reject stale registrations and observations made with a different engine. */
 async function cachedRegistrationsCurrent(
   rows: unknown,
   projects: readonly RegisteredProject[],
-  filter: string | null
+  filter: string | null,
+  selection: EngineSelection | undefined
 ): Promise<boolean> {
   if (!Array.isArray(rows)) {
     return false;
@@ -1423,6 +1451,7 @@ async function cachedRegistrationsCurrent(
       !filter ||
       normalizeProjectName(project.name) === normalizeProjectName(filter)
   );
+  const inspected = selection && inspectedProjectRoots.get(selection);
   const byId = new Map(selected.map((project) => [project.id, project]));
   const present = new Map(
     await Promise.all(
@@ -1440,7 +1469,9 @@ async function cachedRegistrationsCurrent(
     if (
       !project ||
       project.repoRoot !== row.repo_root ||
-      present.get(project.id) === (row.status === "missing")
+      present.get(project.id) === (row.status === "missing") ||
+      (inspected && inspected !== resolve(project.repoRoot)) ||
+      (selection && row.engine !== selection.engine)
     ) {
       return false;
     }

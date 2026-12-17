@@ -158,7 +158,7 @@ We did not run a private registry install.
 
 ## On the native preview
 
-The [native backend](../native/overview.md), an opt-in preview on Apple Silicon
+The [native backend](../native/overview.md), a preview on Apple Silicon
 macOS, runs services in its own Linux VM without Docker. These points come from
 its [full guide](../../guides/native-candidate.md); we did not run them for this
 page.

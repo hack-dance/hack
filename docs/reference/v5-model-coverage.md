@@ -178,9 +178,27 @@ an automatic switch.
 The model assumes stable files, verified launch inputs and one observation
 per stage. It omits registry races, lost receipts, renamed copies, concurrent
 starts and daemon changes that reverse between identity reads. It does not
-check installation, VM availability or real data retention. The standard CLI
-still defaults to Compose. Qualify both installed paths with a fresh project
-and a retained volume containing known data before changing that default.
+check installation, VM availability or real data retention.
+
+### Standard installation eligibility
+
+[StandardEngine](../../tests/models/tla/standard-engine/StandardEngine.tla)
+models one project start in `resolveCliEngine` and `chooseStandardEngine`.
+The [state chart](../diagrams/standard-engine.svg)
+([PNG](../diagrams/standard-engine.png), [source](../diagrams/standard-engine.mmd))
+shows where the CLI can refuse before binding an engine.
+Its 144 input combinations cover three effective pins, two capability outcomes,
+four local states, three Compose observations and two fallback outcomes.
+`Preserve` requires the explicit choice, absence before implicit native, a
+viable fallback without conflicting state and one engine after dispatch.
+TLC explored 443 distinct states. Four controls violated `Preserve` by guessing
+on unknown evidence, ignoring retained native state, allowing an offline
+fallback or switching after dispatch. The [fixtures](../../tests/standard-engine.test.ts)
+cover the decision, transport and detached owner handoff.
+The model assumes stable observations, a matching bundle and correct evidence
+classification. It omits setup, boot, project support, daemon races and lost
+receipts. Qualify the installed paths with a fresh project and a retained
+volume containing known data before enabling this change.
 
 ## Maintained finite instances
 
@@ -195,6 +213,7 @@ liveness/reachability controls have their own documented assumptions.
 | [project-prerequisites](../../tests/models/tla/project-prerequisites/ProjectPrerequisites.tla) | 13 | 2 |
 | [lifecycle-supervisor](../../tests/models/tla/lifecycle-supervisor/LifecycleSupervisor.tla) | 426 | 4 |
 | [lifecycle-controller](../../tests/models/tla/lifecycle-controller/LifecycleController.tla) | 21 | 2 |
+| [standard-engine](../../tests/models/tla/standard-engine/StandardEngine.tla) | 443 | 5 |
 | [step-store](../../tests/models/tla/step-store/StepStore.tla) | 1,082,240 | 12 |
 | [stat-keyed-hash](../../tests/models/tla/stat-keyed-hash/StatKeyedHash.tla) | 108,942 | 5 |
 | [adoption-candidate-pin](../../tests/models/tla/adoption-candidate-pin/CandidatePin.tla) | 474 | 7 |

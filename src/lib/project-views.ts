@@ -41,6 +41,7 @@ import { readGlobalConfig } from "./config.ts";
 import {
   ENGINE_CONFIG_KEY,
   type EngineSelection,
+  inspectedProjectRoots,
   parseRuntimeEngine,
   runtimeEngineScope,
   selectRuntimeEngine,
@@ -335,8 +336,22 @@ export async function buildProjectViews(
   const global = parseRuntimeEngine(environment?.trim())
     ? undefined
     : parseRuntimeEngine(await readGlobalConfig({ path: ENGINE_CONFIG_KEY }));
-  const selectEngine = (project: ProjectView["configuredEngine"]) =>
-    selectRuntimeEngine({ environment, project, global });
+  const scoped =
+    opts.filter && opts.observeNative !== false
+      ? runtimeEngineScope.getStore()
+      : undefined;
+  const inspected = scoped && inspectedProjectRoots.get(scoped);
+  const selectEngine = (
+    project: ProjectView["configuredEngine"],
+    root: string | null
+  ) =>
+    scoped &&
+    inspected &&
+    root &&
+    !project &&
+    canonicalPath(inspected) === canonicalPath(root)
+      ? scoped
+      : selectRuntimeEngine({ environment, project, global });
   const out: ProjectView[] = [];
   for (const { name, catalog } of rows.sort((a, b) =>
     a.name.localeCompare(b.name)
@@ -368,7 +383,8 @@ export async function buildProjectViews(
           runtime: opts.runtime,
           runtimeOk: opts.runtimeOk,
           muxSessions,
-          selectEngine,
+          selectEngine: (setting) =>
+            selectEngine(setting, catalog.original.repoRoot),
         })
       );
       continue;
@@ -415,7 +431,7 @@ export async function buildProjectViews(
           .map(async (view) => {
             const selection =
               view.kind === "registered"
-                ? selectEngine(view.configuredEngine)
+                ? selectEngine(view.configuredEngine, view.repoRoot)
                 : selectRuntimeEngine({});
             const base = projectObservation({
               view,

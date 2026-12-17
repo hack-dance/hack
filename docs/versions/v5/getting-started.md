@@ -21,8 +21,15 @@ hack_v5_compose --version
 
 Check for `5.0.0-next.38`. The helper applies the override to each command
 without changing your shell's default engine. In the text, `hack` refers to
-that same CLI. If you already have a standard v5 build using Compose, use
-`hack` in place of `hack_v5_compose`.
+that same CLI. For a standard v5 build, replace the helper above with
+the following definition to keep every command in this tutorial on Compose,
+including on an Apple Silicon Mac that would select native.
+
+```sh
+hack_v5_compose() {
+  HACK_RUNTIME_BACKEND=compose hack "$@"
+}
+```
 
 ```mermaid
 ---

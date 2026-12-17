@@ -144,7 +144,7 @@ export const FOCUSED_SKILLS: readonly FocusedSkillSpec[] = [
     heading: "Hack native engine",
     routing: {
       summary:
-        "Select, prepare and recover Hack's native engine, the opt-in preview that runs a project without Docker on Apple Silicon macOS.",
+        "Select, prepare and recover Hack's native engine. This preview runs projects without Docker on Apple Silicon macOS.",
       triggers: [
         "switch a project between the Compose and native engines",
         "set up the native runtime",

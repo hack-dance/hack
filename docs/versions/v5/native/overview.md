@@ -8,10 +8,10 @@ preview ships through the separate `hack-next` v5 candidate channel
 Silicon macOS it selects **native unless overridden** with its receipt-owned
 homes (set `HACK_RUNTIME_BACKEND=compose` to run the candidate on Compose,
 which shares `~/.hack` with stable — stop stable `hackd` first); on Linux,
-`hack-next` uses Compose only and refuses native. Existing Compose users can
-keep Compose and their existing data; the future stable v5 default on Apple
-Silicon stays conditional on qualification (see
-[Turn on the native engine (preview)](../install.md#turn-on-the-native-engine-preview)).
+`hack-next` uses Compose only and refuses native. Standard v5 builds with
+[automatic selection](../install.md#check-the-selected-engine) prefer native
+on eligible Apple Silicon Macs and preserve existing Compose data. These
+builds are still being qualified.
 
 Native setup, live log following, and full real-VM acceptance remain **under verification**;
 start with disposable projects and synthetic data. See
@@ -40,11 +40,9 @@ Project file format (native-format `.hack/hack.config.json` with
 
 - **Separate channel and engine choice.** On the current `v5.0.0-next.38`
   candidate, invoking `"$HOME/.hack-next/bin/hack-next"` selects native on
-  Apple Silicon unless overridden (`HACK_RUNTIME_BACKEND=compose`). Existing
-  Compose users can keep Compose and their existing data; the future stable v5
-  default on Apple Silicon remains conditional on qualification, and
-  `runtime.engine` stays selectable per project or globally (do not write
-  `runtime.engine` with stable `v4.3.1`).
+  Apple Silicon unless overridden (`HACK_RUNTIME_BACKEND=compose`). Standard
+  v5 builds respect `runtime.engine` at project and machine level.
+  Do not set it with stable v4.3.1.
 - **Not for every platform.** It runs on Apple Silicon macOS only. Intel Macs,
   Linux and Windows use Compose.
 - **Not a full replacement for Compose yet.** It supports a limited set of commands

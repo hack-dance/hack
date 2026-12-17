@@ -36,12 +36,20 @@ unreviewed download through a shell. Managed containers use the slim path in
 \`hack-remote\`; slim mode does not provision a full container runtime.
 
 Hack v4 stable releases run Docker Compose only and do not include v5's native
-engine (do not write \`runtime.engine\` with v4 stable). Existing Compose users
-can keep Compose and their existing data; the future stable v5 default on Apple
-Silicon remains conditional on qualification. Today, the native engine preview
-(Hack VMM, \`hack-vmm\`) ships in the separate \`hack-next\` v5 candidate
-channel (\`5.0.0-next.N\`, invoked as \`"$HOME/.hack-next/bin/hack-next"\`
-because installation does not edit \`PATH\`). On Apple Silicon, older launchers
+engine (do not write \`runtime.engine\` with v4 stable).
+
+Standard v5 builds with automatic selection default to native for new
+native-format projects on Apple Silicon Macs with a matching runtime bundle
+and virtualization support. Verified Compose data keeps the instance on
+Compose. Linux and Intel Macs use Compose. Check
+\`hack config get runtime.engine --json\` in the v5 checkout before setup.
+When the machine selects native, the standard installer skips the Compose
+proxy. Run \`hack native setup\` and review the downloads with the user.
+
+The separate \`hack-next\` v5 candidate channel includes the native engine
+preview (Hack VMM, \`hack-vmm\`) on Apple Silicon. Invoke the candidate
+(\`5.0.0-next.N\`) as \`"$HOME/.hack-next/bin/hack-next"\`
+because installation does not edit \`PATH\`. On Apple Silicon, older launchers
 default to native. When both the manager and bundle support project selection,
 an existing project can stay on Compose automatically. Stop stable \`hackd\`
 before testing a project that might use Compose. Compose shares \`~/.hack\`

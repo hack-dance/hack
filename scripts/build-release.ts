@@ -3,6 +3,11 @@
 import { chmod, mkdir, readdir, rm } from "node:fs/promises";
 import { basename, relative, resolve } from "node:path";
 import {
+  NATIVE_RELEASE_DATA,
+  NATIVE_RELEASE_EXECUTABLES,
+  releaseNativeIdentity,
+} from "../src/lib/standard-native-bundle.ts";
+import {
   renderProjectBranchesSchemaJson,
   renderProjectConfigSchemaJson,
   renderProjectEnvSchemaJson,
@@ -12,24 +17,6 @@ import { buildConfigCompiler } from "./build-config-compiler.ts";
 import { buildLifecycleSupervisor } from "./build-lifecycle-supervisor.ts";
 import { writeStableDownloadInstallers } from "./installer/stable-download.ts";
 import { CLI_COMPILE_DEFINE_ARGS } from "./lib/cli-compile-define.ts";
-
-const NATIVE_RELEASE_EXECUTABLES = [
-  "hack-native",
-  "hack-relay-guest",
-  "hack-storage-root-witness",
-  "hack-vmm",
-  "hack-image-store",
-  "hack-vm-agent",
-] as const;
-const NATIVE_RELEASE_DATA = [
-  "native-storage-tool.json",
-  "provider-pins.json",
-  "libkrun.dylib",
-  "libkrunfw.5.dylib",
-  "storage-template.ext4.zst",
-  "overlay-template.ext4.zst",
-  "agent-rootfs.tar.gz",
-] as const;
 
 interface BuildArgs {
   readonly outDirRaw: string | null;
@@ -109,6 +96,28 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
 
   await buildConfigCompiler();
   await buildLifecycleSupervisor();
+  // Only the standard Apple Silicon release participates. A build without
+  // a runtime must never discover a different installation via HOME.
+  const standard = target.platform === "darwin" && target.arch === "arm64";
+  const identity = args.nativeBundle
+    ? await releaseNativeIdentity(resolve(args.nativeBundle))
+    : "";
+  if (identity) {
+    const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], {
+      cwd: repoRoot,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    if (
+      head.exitCode !== 0 ||
+      identity.split(":")[0] !== head.stdout.toString().trim()
+    ) {
+      throw new Error(
+        "The native bundle must come from this release revision."
+      );
+    }
+  }
   const binaryPath = resolve(distRoot, "hack");
   const buildExit = await run({
     cmd: [
@@ -119,6 +128,9 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
       ...CLI_COMPILE_DEFINE_ARGS,
       "--define",
       `__HACK_BUILD_VERSION__=${JSON.stringify(version)}`,
+      ...(standard
+        ? ["--define", `__HACK_STANDARD_NATIVE__=${JSON.stringify(identity)}`]
+        : []),
       // A compiled hack must not load a .env (which could set BUN_OPTIONS)
       // or a bunfig.toml (preloads) from the directory it runs in: that
       // directory may be an untrusted project. Same flags as the prerelease
@@ -617,8 +629,6 @@ export function renderInstallScript(
     "fi",
     "",
     'ensure_brew_pkg "chafa" "used for hack the planet" "y"',
-    'ensure_brew_pkg "dnsmasq" "required for *.hack DNS" "y"',
-    'ensure_brew_pkg "mkcert" "used for hack global cert" "n"',
     "",
     'echo "Installed hack to $INSTALL_BIN/hack"',
     'if [[ ":$PATH:" != *":$INSTALL_BIN:"* ]]; then',
@@ -652,6 +662,27 @@ export function renderInstallScript(
     'if [ -z "${HACK_ASSETS_DIR:-}" ]; then',
     '  export HACK_ASSETS_DIR="$INSTALL_ASSETS"',
     "fi",
+    ...(opts.nativeBundle
+      ? [
+          // Check the machine engine before probing or offering the Compose
+          // proxy and its optional Homebrew dependencies.
+          'case "${HACK_RUNTIME_BACKEND:-}" in',
+          "  native|compose) engine=$HACK_RUNTIME_BACKEND ;;",
+          '  "") engine=$("$INSTALL_BIN/hack" config get --global runtime.engine) || engine=unknown ;;',
+          "  *) engine=unknown ;;",
+          "esac",
+          'case "$engine" in',
+          "  native)",
+          '    echo "Next: hack native setup"',
+          '    echo "For the Compose proxy: HACK_RUNTIME_BACKEND=compose hack global install"',
+          "    exit 0 ;;",
+          "  compose) ;;",
+          '  *) echo "Check the machine engine with hack config get --global runtime.engine before setup." >&2; exit 1 ;;',
+          "esac",
+        ]
+      : []),
+    'ensure_brew_pkg "dnsmasq" "required for *.hack DNS" "y"',
+    'ensure_brew_pkg "mkcert" "used for hack global cert" "n"',
     'if prompt_confirm "Run \'hack global install\' now?" "y"; then',
     '  if ! "$INSTALL_BIN/hack" global install; then',
     '    echo "hack global install did not finish. Fix the problem above, then rerun: hack global install"',

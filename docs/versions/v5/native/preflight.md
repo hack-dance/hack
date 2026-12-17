@@ -1,7 +1,7 @@
 # Check a Compose project for native
 
 Native preflight lists the blockers and notes that would affect a Compose-file
-project on the native backend (an opt-in preview on Apple Silicon), with a fix for each finding. It runs no VM, image
+project on the native backend on Apple Silicon, with a fix for each finding. It runs no VM, image
 pull or lifecycle hook, and writes nothing to the project.
 
 ```sh

@@ -375,6 +375,62 @@ for (const [kind, render, running] of [
   });
 }
 
+test("the standard installer checks proxy packages only for Compose", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-proxy-packages-"));
+  try {
+    const bin = join(root, "bin");
+    const calls = join(root, "calls");
+    await mkdir(bin);
+    await Bun.write(
+      join(root, "install.sh"),
+      renderInstallScript({ nativeBundle: true })
+    );
+    for (const name of ["hack-config-compiler", "hack-lifecycle-supervisor"]) {
+      await Bun.write(join(root, name), "#!/bin/sh\nexit 1\n");
+    }
+    await Bun.write(
+      join(root, "hack"),
+      `#!/bin/sh
+echo "hack $*" >> "$HOME/calls"
+case "$*" in
+  "config get --global runtime.engine") echo "$MACHINE_ENGINE" ;;
+  "global install") exit 0 ;;
+  *) exit 1 ;;
+esac
+`
+    );
+    // Even unattended installs probe installed packages before offering them.
+    await Bun.write(
+      join(bin, "brew"),
+      '#!/bin/sh\necho "brew $*" >> "$HOME/calls"\n'
+    );
+    await chmod(join(bin, "brew"), 0o755);
+    for (const engine of ["native", "compose"]) {
+      await Bun.write(calls, "");
+      await run({
+        cmd: ["bash", "install.sh"],
+        cwd: root,
+        env: {
+          HOME: root,
+          HACK_INSTALL_BIN: bin,
+          HACK_INSTALL_NONINTERACTIVE: "1",
+          MACHINE_ENGINE: engine,
+          PATH: `${bin}:/usr/bin:/bin`,
+        },
+      });
+      expect((await Bun.file(calls).text()).trim().split("\n")).toEqual([
+        "brew list chafa",
+        "hack config get --global runtime.engine",
+        ...(engine === "compose"
+          ? ["brew list dnsmasq", "brew list mkcert", "hack global install"]
+          : []),
+      ]);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // A reinstall over an existing native install must replace the storage-root
 // witness, which is installed without owner write permission, and must not
 // write into a `hack-native` that is still running.
@@ -403,6 +459,19 @@ for (const [kind, render] of [
       ]) {
         await Bun.write(join(bundle, name), `#!/bin/sh\necho ${name}\n`);
       }
+      // The normal installer asks this exact CLI for its machine engine.
+      // Unattended native setup must not call the Compose proxy installer.
+      await Bun.write(
+        join(bundle, "hack"),
+        `#!/bin/sh
+if [ "$*" = "config get --global runtime.engine" ]; then
+  echo native
+  exit 0
+fi
+echo "unexpected installer invocation" >&2
+exit 1
+`
+      );
       await Bun.write(join(bundle, "assets", "schemas", "a.json"), "{}\n");
       await Bun.write(join(bundle, "assets", ".marker"), "dotfile\n");
       const writeNative = async (version: string): Promise<void> => {
@@ -441,6 +510,7 @@ for (const [kind, render] of [
         const child = Bun.spawn(["bash", installer], {
           cwd: root,
           env: {
+            HACK_INSTALL_NONINTERACTIVE: "1",
             PATH: `${bin}:/usr/bin:/bin`,
             HOME: home,
             HACK_INSTALL_BIN: bin,
@@ -450,11 +520,15 @@ for (const [kind, render] of [
           stdout: "pipe",
           stderr: "pipe",
         });
-        const [code, stderr] = await Promise.all([
+        const [code, stderr, stdout] = await Promise.all([
           child.exited,
           new Response(child.stderr).text(),
           new Response(child.stdout).text(),
         ]);
+        if (kind === "standard") {
+          expect(stdout).toContain("Next: hack native setup");
+          expect(stdout).not.toContain("global install did not finish");
+        }
         return { code, stderr };
       };
 

@@ -1,10 +1,10 @@
 # Upgrade from v4
 
-This is the one guide for moving a machine and its projects from Hack v4 to v5
-once stable v5 is available. Your projects keep their `.hack/` folder and Docker
-volumes, and Compose stays the backend. Read
-[Breaking changes from v4](guides/breaking-changes.md) first if you have scripts
-that call `hack`.
+This guide covers upgrading a machine and its projects from Hack v4 once
+stable v5 is available. Your projects keep their `.hack/` folder and Docker
+volumes. Upgrading the CLI does not move data between engines. Read
+[Breaking changes from v4](guides/breaking-changes.md) first if you have
+scripts that call `hack`.
 
 > **Before stable v5 is published:** `hack update` targets stable releases only
 > and stays on v4.3.x until stable v5 ships. To test v5 today, use the separate
@@ -33,10 +33,11 @@ flowchart TD
 
 ## What changes
 
-- **You can keep using Compose.** Upgrading the CLI does not migrate your
-  Docker data or move existing projects to the [native preview](native/start.md).
-  On Apple Silicon, the default for new projects in stable v5 still depends on
-  release testing.
+- **Projects with Compose data stay on Compose by default.** In standard v5 builds with
+  [automatic selection](install.md#check-the-selected-engine), a new project
+  can default to native on an eligible Apple Silicon Mac. Check the choice
+  with `hack config get runtime.engine --json` after upgrading. If Hack cannot
+  check the legacy project’s Docker state, restore Docker access first.
 - **Sessions need tmux.** zellij is no longer supported.
 - **Env files move to a YAML layout.** Migration is a separate, reversible step,
   and it keeps your old files until you ask it to remove them.
@@ -71,9 +72,9 @@ hack daemon stop
 
 ## 2. Upgrade the CLI
 
-Once stable v5 is available, upgrade using the same install method you used for
-v4 (the separate `hack-next` prerelease channel uses
-`hack-next --manager upgrade --version <newer prerelease>`, not `hack update`):
+Once stable v5 is available, use the same install method you used for v4.
+A stable update does not select the .38 candidate. See [Install](install.md)
+to try that prerelease separately.
 
 ```sh
 # Homebrew
@@ -168,10 +169,12 @@ hack daemon start --json
 when it runs the same executable. If it reports a service that points at
 another executable, run `hack daemon install` to repoint it.
 
-Refresh machine setup once, so DNS and the proxy use v5's templates:
+For Compose projects, refresh the shared DNS and proxy setup once.
+Review the plan before changing the machine.
 
 ```sh
-hack global install
+HACK_RUNTIME_BACKEND=compose hack global install --plan --json
+HACK_RUNTIME_BACKEND=compose hack global install
 ```
 
 ## 3. Check, snapshot and apply

@@ -5,9 +5,13 @@ The native backend is an Apple Silicon preview using bundled **Hack VMM**
 `v5.0.0-next.38` `hack-next` candidate channel (`"$HOME/.hack-next/bin/hack-next"`),
 Apple Silicon selects native unless overridden (`HACK_RUNTIME_BACKEND=compose`
 uses Compose and shares `~/.hack` with stable — stop stable `hackd` first);
-Linux uses Compose only. Existing Compose users can keep Compose and their data,
-and the future stable v5 default on Apple Silicon remains conditional on
-qualification. Native setup and real-VM acceptance remain **under verification**:
+Linux uses Compose only. A standard v5 build with
+[automatic selection](../install.md#check-the-selected-engine) can choose
+native for a new project on an eligible Mac. Run `hack native setup` with that
+same build to prepare its own runtime. A managed candidate uses a different
+home. Existing Compose data stays with Compose.
+
+Native setup and real-VM acceptance remain **under verification**:
 setup success does not prove that a VM or your application works. Use a
 disposable project and synthetic data. Read [the limits](limits.md) first.
 

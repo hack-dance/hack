@@ -68,9 +68,10 @@ The separate `v5.0.0-next.38` `hack-next` command
 editing `PATH`) selects **native on Apple Silicon macOS unless overridden**
 with its receipt-owned homes (pass `HACK_RUNTIME_BACKEND=compose` to run the
 candidate on Compose, sharing `~/.hack` with stable — stop stable `hackd`
-first; on Linux, `hack-next` uses Compose only). Existing Compose users can
-keep Compose and their existing data; the future stable v5 default on Apple
-Silicon stays conditional on qualification. We make no speed, memory or
+first; on Linux, `hack-next` uses Compose only). Standard v5 builds with
+[automatic selection](install.md#check-the-selected-engine) can default to
+native on an eligible Apple Silicon Mac. Projects with Compose data stay on
+Compose. We make no speed, memory or
 battery claim for native.
 
 - [Try native on Apple Silicon](native/start.md): enable, prepare, start, wait for readiness (`--wait`), recover and return to Compose.

@@ -392,7 +392,8 @@ test("guidance describes both engines and both project formats without stale nam
     expect(rendered).not.toContain("authored `.hack/hack.project.json`");
   }
   for (const rendered of Object.values(RENDERED_SURFACES)) {
-    expect(rendered).toContain("Two engines run a project's services");
+    expect(rendered).toContain("Compose needs a Docker-compatible engine");
+    expect(rendered).toContain("Native runs without Docker");
     expect(rendered).not.toContain("Docker Desktop UI");
   }
   // Init writes the native format by default and uses --compose for legacy Compose.
@@ -468,6 +469,25 @@ test("guidance recommends detached hack up -d plus a bounded readiness wait", ()
   const nativeText = nativeSection?.bullets.join("\n") ?? "";
   expect(nativeText).toContain("`hack up -d`");
   expect(nativeText).toContain("`data.phase` as `ready-observed`");
+});
+
+test("standard engine advice scopes automatic selection to eligible v5 installs", () => {
+  for (const rendered of Object.values(RENDERED_SURFACES)) {
+    expect(rendered).toContain("Hack v4 uses Compose only");
+    expect(rendered).toContain("Standard v5 builds with automatic selection");
+    expect(rendered).toContain(
+      "new native-format projects on eligible Apple Silicon Macs"
+    );
+    expect(rendered).toContain("hack config get runtime.engine --json");
+  }
+  const native = INSTRUCTION_SECTIONS.find(
+    (section) => section.id === "native-engine"
+  )?.bullets.join("\n");
+  expect(native).toContain("macOS supports virtualization");
+  expect(native).toContain(
+    "Verified Compose data keeps the instance on Compose"
+  );
+  expect(native).toContain("never retries a failed start on the other engine");
 });
 
 test("candidate engine advice accounts for the launcher and retained Compose data", () => {

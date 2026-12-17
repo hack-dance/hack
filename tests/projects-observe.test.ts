@@ -136,8 +136,21 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-async function run(args: string[], extra: Record<string, string> = {}) {
-  const child = Bun.spawn([process.execPath, entrypoint, "projects", ...args], {
+async function run(
+  args: string[],
+  extra: Record<string, string> = {},
+  opts: { readonly standard?: boolean } = {}
+) {
+  // Same define as the standard Apple Silicon CLI without its native payload.
+  // This makes the implicit Compose decision deterministic on every test host.
+  const command = [
+    process.execPath,
+    ...(opts.standard ? ["--define", '__HACK_STANDARD_NATIVE__=""'] : []),
+    entrypoint,
+    "projects",
+    ...args,
+  ];
+  const child = Bun.spawn(command, {
     cwd,
     env: privateCliEnv({
       root,
@@ -541,3 +554,110 @@ test("a cached Compose row gets the provider label from one read of the engine",
     await server.stop(true);
   }
 });
+
+test("a named standard listing rejects another engine's daemon observation", async () => {
+  cwd = root;
+  const app = await project("named", true);
+  await writeFile(
+    join(app.projectDir, "hack.project.json"),
+    JSON.stringify({ schema_version: 1, name: app.name, services: {} })
+  );
+  await writeFile(registry, JSON.stringify({ version: 1, projects: [app] }));
+  const daemonDir = join(state, GLOBAL_DAEMON_DIR_NAME);
+  await mkdir(daemonDir);
+  const filters: (string | null)[] = [];
+  let engine = "native";
+  const server = Bun.serve({
+    unix: join(daemonDir, "hackd.sock"),
+    fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/status") {
+        return Response.json({ version: DAEMON_CLI_VERSION });
+      }
+      if (url.pathname !== "/v1/projects") {
+        return new Response(null, { status: 404 });
+      }
+      filters.push(url.searchParams.get("filter"));
+      return Response.json({
+        projects: [
+          {
+            project_id: app.id,
+            name: app.name,
+            repo_root: app.repoRoot,
+            status: "running",
+            engine,
+            engine_source: "default",
+            backend: engine,
+            services: [{ name: "daemon-only" }],
+          },
+        ],
+      });
+    },
+  });
+  try {
+    const args = ["--project", app.name, "--json"];
+    // Neither a machine default nor a matching named pin invalidates this row.
+    const all = await run(["--json"], {}, { standard: true });
+    expect(all.code, all.stderr).toBe(0);
+    expect(JSON.parse(all.stdout).projects).toMatchObject([
+      { engine: "native", services: [{ name: "daemon-only" }] },
+    ]);
+    const pinned = await run(
+      args,
+      { HACK_RUNTIME_BACKEND: "native" },
+      { standard: true }
+    );
+    expect(pinned.code, pinned.stderr).toBe(0);
+    expect(JSON.parse(pinned.stdout).projects).toMatchObject([
+      {
+        engine: "native",
+        engine_source: "environment",
+        services: [{ name: "daemon-only" }],
+      },
+    ]);
+    expect(filters).toEqual([null, app.name]);
+    expect(await Bun.file(join(root, "calls")).exists()).toBe(false);
+
+    // A daemon without an invocation reason can still supply matching state.
+    engine = "compose";
+    const match = await run(args, {}, { standard: true });
+    expect(match.code, match.stderr).toBe(0);
+    expect(filters).toEqual([null, app.name, app.name]);
+    expect(JSON.parse(match.stdout).projects).toMatchObject([
+      {
+        engine: "compose",
+        engine_reason: "bundle_missing",
+        provider: "Docker Desktop",
+        services: [{ name: "daemon-only" }],
+      },
+    ]);
+    const calls = join(root, "calls");
+    const providerCalls = (await readFile(calls, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line)[0])
+      .sort();
+    expect(providerCalls).toEqual(["context", "info"]);
+
+    engine = "native";
+    const result = await run(args, {}, { standard: true });
+    expect(result.code, result.stderr).toBe(0);
+    expect(filters).toEqual([null, app.name, app.name, app.name]);
+    expect(JSON.parse(result.stdout).projects).toMatchObject([
+      {
+        project_id: app.id,
+        repo_root: app.repoRoot,
+        engine: "compose",
+        engine_source: "default",
+        engine_reason: "bundle_missing",
+        provider: "Docker Desktop",
+        backend: "compose",
+        services: [],
+      },
+    ]);
+    expect(result.stdout).not.toContain("daemon-only");
+    expect(await readFile(calls, "utf8")).toContain('["ps","-a"');
+  } finally {
+    await server.stop(true);
+  }
+}, 30_000);

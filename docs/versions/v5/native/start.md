@@ -12,9 +12,10 @@ editing `PATH`. On Apple Silicon macOS, invoking
 selects **native unless overridden** with its receipt-owned homes — pass
 `HACK_RUNTIME_BACKEND=compose` to run the same candidate on Compose (shares
 `~/.hack` with stable; stop stable `hackd` first). On Linux, `hack-next` uses
-Compose only. Existing Compose users can keep Compose and their existing data,
-and the future stable v5 default on Apple Silicon remains conditional on
-qualification. Use a disposable project with synthetic data. Native does not
+Compose only. Standard v5 builds with [automatic selection](../install.md#check-the-selected-engine)
+can choose native on an eligible Apple Silicon Mac. A project with Compose
+data stays on Compose unless you explicitly choose another engine.
+Use a disposable project with synthetic data. Native does not
 move Compose/Docker volumes or support every Compose feature. Project config
 format (`.hack/hack.config.json` vs `.hack/docker-compose.yml`) and
 `runtime.engine` (`compose` vs `native`) are separate choices; do not run
@@ -47,10 +48,12 @@ launcher directly as `"$HOME/.hack-next/bin/hack-next"` (prose shorthand
 `hack-next` below refers to this path). On Apple Silicon macOS, that launcher
 selects the native engine unless overridden (`HACK_RUNTIME_BACKEND=compose`)
 with its receipt-owned homes, so you do not need to edit `runtime.engine` (and
-must not write `runtime.engine` using stable `v4.3.1`). For future stable v5
-builds, engine selection via `runtime.engine` remains separate while the Apple
-Silicon default stays conditional on qualification ([Turn on the native engine
-(preview)](../install.md#turn-on-the-native-engine-preview)).
+must not write `runtime.engine` using stable `v4.3.1`).
+
+For a standard v5 build, check `hack config get runtime.engine --json`
+in the checkout first. If it selects native, use that build’s `hack` for
+setup and for every project command. A candidate home and a standard
+runtime home hold separate data.
 
 Prepare the bundled Hack VMM runtime once for this candidate home:
 

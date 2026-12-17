@@ -471,6 +471,26 @@ keep their separate homes. Before upgrading, select the version with your data
 and replace the old manager using the procedure below. Rollback selects the
 earlier executable against its recorded home. It cannot reverse a provider or
 application data format change.
+
+For example, a newer CLI can record which Docker daemon owns a native-format
+project running on Compose. After a rollback to `5.0.0-next.38`, `ps --json` on
+Compose can report “Native Compose state is unsafe or changed” even for a
+stopped project. Keep the original Docker settings and the saved project state.
+Do not delete or edit the record.
+
+If this started after rollback, let candidate commands exit and stop affected
+native runtimes. Select the installed version that last ran the project.
+Replace `NEWER` with its prerelease number and use the same checkout and branch.
+
+```sh
+"$HOME/.hack-next/bin/hack-next" --manager select --version 5.0.0-next.NEWER
+"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json
+```
+
+Once you confirm Compose, run `"$HOME/.hack-next/bin/hack-next" ps --json`.
+If it still refuses, verify the original Docker context and daemon before
+trying to start the project.
+
 `stable` deselects the prerelease: `hack-next` then reports that no prerelease is
 selected, all bundles and homes are retained, and your stable `hack` is unchanged.
 

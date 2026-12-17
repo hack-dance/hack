@@ -214,6 +214,15 @@ Follow the channel you installed.
   and stop affected native runtimes first. Keep the version directory that owns
   the shared homes. Rolling back the executable cannot undo data changes.
 
+After rollback, .38 can report “Native Compose state is unsafe or changed”
+for a native-format project that a newer CLI ran on Compose. Keep the saved
+state and the original Docker settings. Once the channel is idle, use
+`"$HOME/.hack-next/bin/hack-next" --manager select --version 5.0.0-next.NEWER`.
+Replace `NEWER` with the installed version number that last ran the project.
+In the same checkout and branch, confirm Compose with
+`"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`
+before trying `"$HOME/.hack-next/bin/hack-next" ps --json` again.
+
 The v5 CLI adds `hack update --check --json --observe` to show the upgrade
 command for your installation. Its stable updater checks GitHub's SHA-256
 digest and refuses an archive without one. A CLI update can leave the old

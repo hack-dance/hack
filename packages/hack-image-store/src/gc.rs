@@ -485,7 +485,7 @@ impl ErofsLayerStore {
             if !path.is_file() {
                 continue;
             }
-            if self.is_staging_active(&path)? {
+            if self.is_staging_active(&path)? || self.is_afsc_parent_locked(&path)? {
                 continue;
             }
             let file = match File::open(&path) {
@@ -502,6 +502,9 @@ impl ErofsLayerStore {
             match file.try_lock() {
                 Ok(()) => {
                     let bytes = file.metadata().map_or(0, |m| m.len());
+                    // Explicitly unlock before closing so a concurrent `posix_spawn` on macOS
+                    // cannot transiently extend the OFD `flock(2)` across the probe-to-unlink gap.
+                    let _ = file.unlock();
                     drop(file);
                     temps.push(OrphanTempCandidate { path, bytes });
                 }
@@ -521,8 +524,47 @@ impl ErofsLayerStore {
         Ok(temps)
     }
 
+    /// Protect in-flight macOS APFS compression sibling files (`<staging>.afsc`) across
+    /// independent store handles and processes while their parent staging blob holds `flock(2)`.
+    fn is_afsc_parent_locked(&self, path: &Path) -> Result<bool, StoreError> {
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(false);
+        };
+        let Some(parent_name) = file_name.strip_suffix(".afsc") else {
+            return Ok(false);
+        };
+        let parent_path = path.with_file_name(parent_name);
+        if self.is_staging_active(&parent_path)? {
+            return Ok(true);
+        }
+        let parent_file = match File::open(&parent_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(StoreError::io(
+                    "failed opening parent staging file for .afsc GC lock probe",
+                    Some(parent_path),
+                    err,
+                ));
+            }
+        };
+        match parent_file.try_lock() {
+            Ok(()) => {
+                let _ = parent_file.unlock();
+                drop(parent_file);
+                Ok(false)
+            }
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(err)) => Err(StoreError::io(
+                "failed probing parent staging lock for .afsc during GC",
+                Some(parent_path),
+                err,
+            )),
+        }
+    }
+
     fn remove_abandoned_temp_if_unlocked(&self, path: &Path) -> Result<Option<u64>, StoreError> {
-        if self.is_staging_active(path)? {
+        if self.is_staging_active(path)? || self.is_afsc_parent_locked(path)? {
             return Ok(None);
         }
         let file = match File::open(path) {
@@ -539,6 +581,7 @@ impl ErofsLayerStore {
         match file.try_lock() {
             Ok(()) => {
                 let bytes = remove_file_counting_bytes(path)?;
+                let _ = file.unlock();
                 drop(file);
                 Ok(Some(bytes))
             }

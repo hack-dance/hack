@@ -1416,69 +1416,103 @@ fn read_pinned_json_file<T: DeserializeOwned>(
     })
 }
 
-/// Query an immutable kernel-assigned start token for a live non-zombie process.
+/// Three-state kernel start-token probe separating live processes, confirmed
+/// unreaped zombies/dead tasks, and unavailable identity reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessTokenProbe {
+    Running(u64),
+    ZombieOrDead,
+    Unavailable,
+}
+
+/// Probe a process's kernel start-time token, distinguishing unreaped zombies
+/// from inspection errors or nonexistent PIDs.
 ///
-/// - On macOS: calls `proc_pidinfo(PROC_PIDTBSDINFO)`, rejects zombies (`SZOMB`),
-///   and returns `pbi_start_tvsec * 1_000_000 + pbi_start_tvusec` (microseconds),
-///   matching the 2-line `agent.pid` contract consumed by `runtime-core`.
-/// - On Linux: parses `/proc/<pid>/stat`, rejects state `'Z'`/`'X'`, and returns
-///   field 22 (`starttime`, clock ticks since boot).
+/// - On macOS: calls `proc_pidinfo(PROC_PIDTBSDINFO, arg=1)` so unreaped zombies
+///   return `SZOMB` (`ZombieOrDead`) instead of `ESRCH` while `kill(pid, 0)` still
+///   succeeds, and live processes return `pbi_start_tvsec * 1_000_000 + pbi_start_tvusec`
+///   (microseconds), matching the 2-line `agent.pid` contract consumed by `runtime-core`.
+/// - On Linux: parses `/proc/<pid>/stat`, mapping `Z`/`X`/`x` states to
+///   `ZombieOrDead` and field 22 (`starttime`, clock ticks since boot) to
+///   `Running(starttime)`.
 #[cfg(target_os = "macos")]
-pub(crate) fn process_start_token(pid: u32) -> Option<u64> {
-    let raw_pid = i32::try_from(pid).ok()?;
+pub(crate) fn probe_process_start_token(pid: u32) -> ProcessTokenProbe {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return ProcessTokenProbe::Unavailable;
+    };
     if raw_pid <= 0 {
-        return None;
+        return ProcessTokenProbe::Unavailable;
     }
 
     // SAFETY: `libc::proc_bsdinfo` is a C POD struct valid when zero-initialized.
     let mut bsd: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let bsd_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // SAFETY: `bsd` is a writable `proc_bsdinfo` buffer of `bsd_size` bytes.
+    // Passing nonzero `arg = 1` includes unreaped zombies so `pbi_status == SZOMB`
+    // can be observed directly rather than falling through to `kill(pid, 0) == 0`.
     let got = unsafe {
         libc::proc_pidinfo(
             raw_pid,
             libc::PROC_PIDTBSDINFO,
-            0,
+            1,
             (&mut bsd as *mut libc::proc_bsdinfo).cast(),
             bsd_size,
         )
     };
     if got < bsd_size {
-        return None;
+        return ProcessTokenProbe::Unavailable;
     }
-    // Darwin `SZOMB == 5`: zombie process has already terminated.
-    const DARWIN_SZOMB: u32 = 5;
-    if bsd.pbi_status == DARWIN_SZOMB {
-        return None;
+    if bsd.pbi_status == libc::SZOMB {
+        return ProcessTokenProbe::ZombieOrDead;
     }
 
     let start_micros = bsd
         .pbi_start_tvsec
         .saturating_mul(1_000_000)
         .saturating_add(bsd.pbi_start_tvusec);
-    (start_micros != 0).then_some(start_micros)
+    if start_micros != 0 {
+        ProcessTokenProbe::Running(start_micros)
+    } else {
+        ProcessTokenProbe::Unavailable
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn process_start_token(pid: u32) -> Option<u64> {
+pub(crate) fn probe_process_start_token(pid: u32) -> ProcessTokenProbe {
     if pid == 0 {
-        return None;
+        return ProcessTokenProbe::Unavailable;
     }
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, after_comm) = stat.rsplit_once(") ")?;
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return ProcessTokenProbe::Unavailable;
+    };
+    let Some((_, after_comm)) = stat.rsplit_once(") ") else {
+        return ProcessTokenProbe::Unavailable;
+    };
     let mut fields = after_comm.split_whitespace();
-    let state = fields.next()?;
+    let Some(state) = fields.next() else {
+        return ProcessTokenProbe::Unavailable;
+    };
     if matches!(state, "Z" | "X" | "x") {
-        return None;
+        return ProcessTokenProbe::ZombieOrDead;
     }
     // Field 3 is `state` (consumed above), so field 22 (`starttime`) is index 18 remaining.
-    let starttime = fields.nth(18)?.parse::<u64>().ok()?;
-    (starttime != 0).then_some(starttime)
+    match fields.nth(18).and_then(|raw| raw.parse::<u64>().ok()) {
+        Some(starttime) if starttime != 0 => ProcessTokenProbe::Running(starttime),
+        _ => ProcessTokenProbe::Unavailable,
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn process_start_token(_pid: u32) -> Option<u64> {
-    None
+pub(crate) fn probe_process_start_token(_pid: u32) -> ProcessTokenProbe {
+    ProcessTokenProbe::Unavailable
+}
+
+/// Read a non-zero kernel start-time token for a live (non-zombie) process.
+pub(crate) fn process_start_token(pid: u32) -> Option<u64> {
+    match probe_process_start_token(pid) {
+        ProcessTokenProbe::Running(tok) => Some(tok),
+        ProcessTokenProbe::ZombieOrDead | ProcessTokenProbe::Unavailable => None,
+    }
 }
 
 /// Non-blocking reap helper in case `pid` happens to be an exited direct child of
@@ -1509,23 +1543,40 @@ pub(crate) enum VerifiedProcessState {
     Unknown,
 }
 
+pub(crate) fn inspect_verified_process_state_from_probe(
+    pid: u32,
+    expected_token: u64,
+    probe_exists: impl FnOnce(u32) -> io::Result<bool>,
+    probe_token: impl FnOnce(u32) -> ProcessTokenProbe,
+) -> VerifiedProcessState {
+    if pid == 0 || expected_token == 0 {
+        return VerifiedProcessState::Unknown;
+    }
+    match probe_token(pid) {
+        ProcessTokenProbe::Running(tok) if tok == expected_token => VerifiedProcessState::Alive,
+        ProcessTokenProbe::Running(_) | ProcessTokenProbe::ZombieOrDead => {
+            VerifiedProcessState::ExitedOrReplaced
+        }
+        ProcessTokenProbe::Unavailable => match probe_exists(pid) {
+            Ok(false) => VerifiedProcessState::ExitedOrReplaced,
+            Ok(true) | Err(_) => VerifiedProcessState::Unknown,
+        },
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn inspect_verified_process_state_with(
     pid: u32,
     expected_token: u64,
     probe_exists: impl FnOnce(u32) -> io::Result<bool>,
     read_token: impl FnOnce(u32) -> Option<u64>,
 ) -> VerifiedProcessState {
-    if pid == 0 || expected_token == 0 {
-        return VerifiedProcessState::Unknown;
-    }
-    match read_token(pid) {
-        Some(tok) if tok == expected_token => VerifiedProcessState::Alive,
-        Some(_) => VerifiedProcessState::ExitedOrReplaced,
-        None => match probe_exists(pid) {
-            Ok(false) => VerifiedProcessState::ExitedOrReplaced,
-            Ok(true) | Err(_) => VerifiedProcessState::Unknown,
-        },
-    }
+    inspect_verified_process_state_from_probe(pid, expected_token, probe_exists, |target_pid| {
+        match read_token(target_pid) {
+            Some(tok) => ProcessTokenProbe::Running(tok),
+            None => ProcessTokenProbe::Unavailable,
+        }
+    })
 }
 
 /// Inspect `(pid, expected_token)` distinguishing confirmed alive, confirmed exited/replaced,
@@ -1538,7 +1589,7 @@ pub(crate) fn inspect_verified_process_state(
         return VerifiedProcessState::Unknown;
     }
     try_reap_direct_child(pid);
-    inspect_verified_process_state_with(
+    inspect_verified_process_state_from_probe(
         pid,
         expected_token,
         |target_pid| {
@@ -1558,7 +1609,7 @@ pub(crate) fn inspect_verified_process_state(
                 }
             }
         },
-        process_start_token,
+        probe_process_start_token,
     )
 }
 
@@ -2159,17 +2210,42 @@ where
     }
 }
 
-/// Connect to an already-running machine/stack `agent.sock`.
+/// Connect to an already-running machine/stack `agent.sock` using a nonblocking connect
+/// bounded by `timeout` so a saturated Unix socket listen backlog cannot block indefinitely.
 pub(crate) fn connect_ready_agent(
     agent_sock: &Path,
     timeout: Duration,
 ) -> Result<UnixStream, VmmError> {
-    let stream = UnixStream::connect(agent_sock).map_err(|source| VmmError::Io {
-        context: "connecting to running guest agent Unix socket",
-        source,
-    })?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let deadline = Instant::now() + timeout;
+    connect_ready_agent_until(agent_sock, deadline, None)
+}
+
+/// Connect to an already-running machine/stack `agent.sock` bounded by `deadline` and an
+/// optional cooperative cancellation flag.
+pub(crate) fn connect_ready_agent_until(
+    agent_sock: &Path,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<UnixStream, VmmError> {
+    let stream = crate::control_client::connect_unix_stream_with_deadline_cancelable(
+        agent_sock,
+        deadline,
+        "connect_ready_agent",
+        "connecting to running guest agent Unix socket",
+        cancel,
+    )?;
+    let Some(rem) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Err(VmmError::supervisor(
+            "connect_ready_agent",
+            "timed out connecting to running guest agent Unix socket",
+        ));
+    };
+    let floor = rem.max(Duration::from_micros(1));
+    let _ = stream.set_read_timeout(Some(floor));
+    let _ = stream.set_write_timeout(Some(floor));
     Ok(stream)
 }
 
@@ -4109,6 +4185,70 @@ mod tests {
         assert!(!verify_process_alive(self_pid, tok.wrapping_add(1)));
         assert!(!verify_process_alive(0, tok));
         assert!(!verify_process_alive(self_pid, 0));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn unreaped_zombie_resolves_as_exited_even_while_kill_zero_succeeds() {
+        // Pure state-machine check: ZombieOrDead must confirm exit without falling through
+        // to `kill(pid, 0) == 0` -> Unknown, while Unavailable + Ok(true) remains Unknown.
+        assert_eq!(
+            inspect_verified_process_state_from_probe(
+                4242,
+                77,
+                |_| Ok(true),
+                |_| ProcessTokenProbe::ZombieOrDead,
+            ),
+            VerifiedProcessState::ExitedOrReplaced
+        );
+        assert_eq!(
+            inspect_verified_process_state_from_probe(
+                4242,
+                77,
+                |_| Ok(true),
+                |_| ProcessTokenProbe::Unavailable,
+            ),
+            VerifiedProcessState::Unknown
+        );
+
+        // Real OS zombie: spawn a short-lived child, wait for the kernel to mark it zombie
+        // WITHOUT reaping it yet, verify `kill(pid, 0) == 0`, and confirm our probe resolves
+        // it to `ExitedOrReplaced` rather than `Unknown`.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn short-lived child");
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut observed = probe_process_start_token(pid);
+        while observed != ProcessTokenProbe::ZombieOrDead && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            observed = probe_process_start_token(pid);
+        }
+        assert_eq!(
+            observed,
+            ProcessTokenProbe::ZombieOrDead,
+            "exited unreaped child must report ZombieOrDead via kernel probe"
+        );
+        // SAFETY: probing our own unreaped child with signal 0.
+        let kill_rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        assert_eq!(
+            kill_rc, 0,
+            "unreaped zombie still answers kill(pid, 0) == 0"
+        );
+        assert_eq!(
+            inspect_verified_process_state_from_probe(
+                pid,
+                1,
+                |_| Ok(true),
+                probe_process_start_token,
+            ),
+            VerifiedProcessState::ExitedOrReplaced
+        );
+        let _ = child.wait();
     }
 
     struct FakeSystem {

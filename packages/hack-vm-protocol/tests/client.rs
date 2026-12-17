@@ -154,6 +154,7 @@ fn incompatible_selection_or_reply_channel_is_refused() {
         if version == 1 {
             let mut session = session.unwrap();
             assert_eq!(session.execute(&Request::List {}), Err(Error::Invalid));
+            assert!(!session.is_idle());
             assert_eq!(session.execute(&Request::List {}), Err(Error::Closed));
         } else {
             assert!(matches!(session, Err(Error::Invalid)));
@@ -247,6 +248,60 @@ fn readiness_requires_facts_from_the_negotiated_guest() {
         } else {
             assert!(matches!(session, Err(Error::Invalid)));
         }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn owned_session_keeps_its_channel_and_rejects_idle_disconnect_or_data() {
+    for extra_data in [false, true] {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            welcome(&mut guest, 1);
+            let facts = read_frame::<Request>(&mut guest).unwrap();
+            assert_eq!(facts.channel, 1);
+            assert_eq!(facts.message, Request::Facts {});
+            write_frame(
+                &mut guest,
+                1,
+                true,
+                &Response::Facts {
+                    arch: "aarch64".into(),
+                    kernel: "linux".into(),
+                    agent_version: "1".into(),
+                    unix_ms: 0,
+                    boot: UUID.into(),
+                    incarnation: UUID.into(),
+                },
+            )
+            .unwrap();
+            let next = read_frame::<Request>(&mut guest).unwrap();
+            assert_eq!(next.channel, 2);
+            assert_eq!(next.message, Request::List {});
+            write_frame(&mut guest, 2, true, &Response::Handles { handles: vec![] }).unwrap();
+            if extra_data {
+                guest.write_all(&[1]).unwrap();
+                tx.send(Some(guest)).unwrap();
+            } else {
+                drop(guest);
+                tx.send(None).unwrap();
+            }
+        });
+        let mut session = Session::ready_owned(host, Duration::from_secs(2)).unwrap();
+        assert!(session.is_idle());
+        let session = thread::spawn(move || {
+            assert_eq!(
+                session.execute(&Request::List {}),
+                Ok(Response::Handles { handles: vec![] })
+            );
+            session
+        })
+        .join()
+        .unwrap();
+        let peer = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!session.is_idle());
+        drop(peer);
         server.join().unwrap();
     }
 }

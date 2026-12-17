@@ -2610,6 +2610,165 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // A selected graph with no possible overlap must use the primary session.
+    name: "direct-chain",
+    module: "DirectChain",
+    states: 9805,
+    invariant: "ExactChoice",
+    negativeWorkers: 1,
+    fields: ['mode = "peers"', "selected = {1, 2}", "edges = {<<1, 2>>}"],
+    additionalControls: [
+      {
+        name: "forward",
+        negative: true,
+        workers: 1,
+        invariant: "StopOrder",
+        fields: ["restart = TRUE", "selected = {1, 2}", "stopped = {1}"],
+      },
+      {
+        name: "retry",
+        negative: true,
+        workers: 1,
+        invariant: "AllStoppedFirst",
+        fields: ["stopFailed = TRUE", "started = {1}", "stopped = {}"],
+      },
+      {
+        name: "early",
+        negative: true,
+        workers: 1,
+        invariant: "ParentsReady",
+        fields: ["started = {1, 2}", "ready = {}", "edges = {<<1, 2>>}"],
+      },
+      {
+        name: "unfiltered",
+        negative: true,
+        workers: 1,
+        invariant: "ExactChoice",
+        fields: [
+          "restart = TRUE",
+          'mode = "primary"',
+          "selected = {1, 3}",
+          "edges = {<<1, 2>>, <<2, 3>>, <<3, 4>>}",
+        ],
+      },
+    ],
+  },
+  {
+    // A waiting monitor must never pin a sibling's startup pipe.
+    name: "monitor-pipes",
+    module: "MonitorPipes",
+    states: 213,
+    invariant: "AvailableWhileLive",
+    negativeWorkers: 1,
+    fields: ['child = "live"', 'monitor = "waiting"', 'writers = {"monitor"}'],
+    additionalControls: [
+      {
+        name: "report",
+        negative: true,
+        workers: 1,
+        invariant: "ReportFirst",
+        fields: ['monitor = "waiting"', "needsPid = TRUE", "reported = FALSE"],
+      },
+      {
+        name: "early",
+        negative: true,
+        workers: 1,
+        invariant: "OnlyEOF",
+        fields: ["eof = TRUE", 'child = "setup"', 'writers = {"child"}'],
+      },
+      {
+        name: "status",
+        negative: true,
+        workers: 1,
+        invariant: "PreserveStatus",
+        fields: [
+          'monitor = "reaped"',
+          'status = "failure"',
+          'result = "success"',
+        ],
+        alternativeWitnesses: [
+          ['monitor = "reaped"', 'status = "signal"', 'result = "success"'],
+        ],
+      },
+    ],
+  },
+  {
+    // A successful session belongs to one start or restart, across both phases.
+    name: "direct-peers",
+    module: "DirectPeers",
+    states: 91,
+    invariant: "Matching",
+    negativeWorkers: 1,
+    fields: [
+      'pool = "active"',
+      'identity = "otherBoot"',
+      'phase = "start"',
+      'ack = {"stop"}',
+    ],
+    alternativeWitnesses: [
+      [
+        'pool = "active"',
+        'identity = "otherAgent"',
+        'phase = "start"',
+        'ack = {"stop"}',
+      ],
+    ],
+    additionalControls: [
+      {
+        name: "old",
+        negative: true,
+        workers: 1,
+        invariant: "Fresh",
+        fields: ['pool = "checking"', 'age = "expired"', 'phase = "start"'],
+      },
+      {
+        name: "dirty",
+        negative: true,
+        workers: 1,
+        invariant: "Quiet",
+        fields: ['pool = "checking"', "clean = FALSE", 'phase = "start"'],
+      },
+      {
+        name: "share",
+        negative: true,
+        workers: 1,
+        invariant: "Exclusive",
+        fields: ['pool = "checking"', "held = {1, 2}"],
+      },
+      {
+        name: "lost",
+        negative: true,
+        workers: 1,
+        invariant: "CompletedOnly",
+        fields: [
+          'pool = "idle"',
+          "failed = TRUE",
+          'issued = {"stop"}',
+          "ack = {}",
+        ],
+      },
+      {
+        name: "retry",
+        negative: true,
+        workers: 1,
+        invariant: "NoReplay",
+        fields: [
+          'pool = "checking"',
+          "failed = TRUE",
+          'issued = {"stop"}',
+          "ack = {}",
+        ],
+      },
+      {
+        name: "leak",
+        negative: true,
+        workers: 1,
+        invariant: "Scoped",
+        fields: ['pool = "idle"', 'phase = "done"'],
+      },
+    ],
+  },
+  {
     // HACK-3478, experimental in-place restart. The negative control lets the
     // owner report a failure after effects as the pre-effect refusal, so the
     // CLI falls back over a changed graph.

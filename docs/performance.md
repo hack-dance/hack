@@ -1006,3 +1006,11 @@ The Rust runtime emits opt-in [versioned timing spans](reference/timings.md) on 
 dedicated inherited pipe. The TypeScript reader and public CLI timing flags are not
 implemented yet. Current wrappers add observations without changing lifecycle state
 machines; local format tests do not establish command coverage or low overhead.
+
+### Direct VM stack scheduling
+
+For direct VM starts and in-place restarts, measure dependency chains and
+independent services separately. A chain reuses the existing agent connection
+for each step. Parallel workers may reuse an idle, identity-checked connection
+after a successful operation within the same start or restart. A failed request
+is never replayed. Count connection handshakes separately from service requests.

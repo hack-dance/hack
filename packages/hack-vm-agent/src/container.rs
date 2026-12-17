@@ -1895,6 +1895,136 @@ mod linux_runtime {
         }
     }
 
+    /// Finish the intermediate process after its workload has forked.
+    ///
+    /// # Safety
+    /// The caller must be the single-threaded monitor with a private descriptor
+    /// table. All reports are sent and only waiting for its own child remains.
+    unsafe fn wait_for_workload(child: libc::pid_t) -> ! {
+        // SAFETY: The monitor never execs. Drop even unrelated CLOEXEC writers
+        // inherited from concurrent starts before waiting, or a sibling can
+        // wait for pipe EOF for the entire lifetime of this workload. The
+        // agent and workload each have their own descriptor table.
+        unsafe {
+            close_fork_fds_from(0);
+
+            let mut status = 0;
+            loop {
+                if libc::waitpid(child, &mut status, 0) == child {
+                    libc::_exit(decode_wait_status(status));
+                }
+                if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    libc::_exit(1);
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// Only for a fork child with a private descriptor table. Everything at
+    /// or above `first` must be disposable. Do not allocate or reopen /proc
+    /// here because the child may already be inside a workload's root.
+    unsafe fn close_fork_fds_from(first: libc::c_int) {
+        // SAFETY: close_range operates only on this child's descriptor table.
+        // Older kernels lack it, and filters may refuse it. Bound the fallback
+        // by Linux's default nr_open even if the hard limit is unlimited.
+        unsafe {
+            if libc::syscall(libc::SYS_close_range, first as u32, u32::MAX, 0u32) == 0 {
+                return;
+            }
+            let mut limits = libc::rlimit64 {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let hard = if libc::syscall(
+                libc::SYS_prlimit64,
+                0,
+                libc::RLIMIT_NOFILE,
+                std::ptr::null::<libc::rlimit64>(),
+                &mut limits,
+            ) == 0
+            {
+                limits.rlim_max
+            } else {
+                u64::MAX
+            };
+            for fd in first..fallback_fd_end(hard) {
+                let _ = libc::close(fd);
+            }
+        }
+    }
+
+    fn fallback_fd_end(hard: u64) -> libc::c_int {
+        hard.min(1 << 20) as libc::c_int
+    }
+
+    #[test]
+    fn monitor_fallback_bounds_even_an_unlimited_file_table() {
+        assert_eq!(fallback_fd_end(4096), 4096);
+        assert_eq!(fallback_fd_end(1_073_741_816), 1 << 20);
+        assert_eq!(fallback_fd_end(u64::MAX), 1 << 20);
+    }
+
+    #[test]
+    fn waiting_monitor_releases_a_sibling_startup_pipe_before_its_workload_exits() {
+        use std::io::Write as _;
+
+        let (reader, writer) = io::pipe().unwrap();
+        let (gate, mut release) = io::pipe().unwrap();
+        let blocked = gate.as_raw_fd();
+
+        // SAFETY: Both children use only raw syscalls and _exit after fork.
+        let monitor = unsafe { libc::fork() };
+        assert!(monitor >= 0, "fork failed");
+        if monitor == 0 {
+            // SAFETY: The monitor has no other threads. Its child drops the
+            // sibling writer, as a successful exec with CLOEXEC would do.
+            unsafe {
+                let child = libc::fork();
+                if child < 0 {
+                    libc::_exit(100);
+                }
+                if child == 0 {
+                    // Keep only the release pipe. Other tests can have live
+                    // CLOEXEC writers in the parent at the moment of fork.
+                    if blocked != 0 && libc::dup2(blocked, 0) != 0 {
+                        libc::_exit(102);
+                    }
+                    close_fork_fds_from(1);
+                    let mut byte = 0u8;
+                    loop {
+                        let n = libc::read(0, (&mut byte as *mut u8).cast(), 1);
+                        if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        libc::_exit(if n == 1 && byte == 1 { 23 } else { 101 });
+                    }
+                }
+                wait_for_workload(child);
+            }
+        }
+
+        drop(gate);
+        drop(writer);
+        let result = read_fd_until_eof_outcome(reader.as_raw_fd(), 4, Duration::from_secs(2));
+        // Always release and reap before asserting, including on the failing control.
+        let sent = release.write_all(&[1]);
+        drop(release);
+        let mut status = 0;
+        loop {
+            // SAFETY: This test owns the unreaped monitor and the status slot.
+            let waited = unsafe { libc::waitpid(monitor, &mut status, 0) };
+            if waited < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            assert_eq!(waited, monitor);
+            break;
+        }
+        sent.unwrap();
+        assert_eq!(decode_wait_status(status), 23);
+        assert!(matches!(result, PipeReadOutcome::Eof(data) if data.is_empty()));
+    }
+
     const fn linux_makedev(major: u32, minor: u32) -> libc::dev_t {
         let maj = major as u64;
         let min = minor as u64;
@@ -2461,37 +2591,11 @@ mod linux_runtime {
     /// # Safety
     /// Must only be called in a single-threaded post-fork child process after closing or duping
     /// any descriptors below `min_fd` that the child still needs.
+    #[cfg(test)]
     pub(super) unsafe fn close_inherited_fds_from(min_fd: libc::c_uint) {
-        // SAFETY: `SYS_close_range` (Linux 5.9+) is a direct async-signal-safe syscall taking
-        // `(first: c_uint, last: c_uint, flags: c_uint)`.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                min_fd,
-                libc::c_uint::MAX,
-                0 as libc::c_uint,
-            )
-        };
-        if rc == 0 {
-            return;
-        }
-        // Fallback for older kernels without `close_range`: scan up to a bounded `RLIMIT_NOFILE`.
-        let mut rlim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0
-            && rlim.rlim_cur > libc::rlim_t::from(min_fd)
-        {
-            rlim.rlim_cur.min(65_536) as libc::c_int
-        } else {
-            4096
-        };
-        let mut fd = min_fd as libc::c_int;
-        while fd < max_fd {
-            // SAFETY: Closing arbitrary fd integers is async-signal-safe (`EBADF` ignored).
-            let _ = unsafe { libc::close(fd) };
-            fd += 1;
+        // SAFETY: Delegates to `close_fork_fds_from` in a single-threaded fork child.
+        unsafe {
+            close_fork_fds_from(min_fd as libc::c_int);
         }
     }
 
@@ -4615,20 +4719,8 @@ mod linux_runtime {
                     let _ = libc::close(out_w_fd);
                     let _ = libc::close(err_stream_w_fd);
                     let _ = libc::close(err_pipe_w_fd);
-                    close_inherited_fds_from(3);
 
-                    let mut status: libc::c_int = 0;
-                    loop {
-                        let waited = libc::waitpid(gpid, &mut status, 0);
-                        if waited < 0 {
-                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            libc::_exit(1);
-                        }
-                        break;
-                    }
-                    libc::_exit(decode_wait_status(status));
+                    wait_for_workload(gpid);
                 }
             }
 
@@ -4890,21 +4982,8 @@ mod linux_runtime {
                     let _ = libc::close(out_w_fd);
                     let _ = libc::close(err_stream_w_fd);
                     let _ = libc::close(err_pipe_w_fd);
-                    close_inherited_fds_from(3);
 
-                    let mut status: libc::c_int = 0;
-                    loop {
-                        let waited = libc::waitpid(gpid, &mut status, 0);
-                        if waited < 0 {
-                            let err = io::Error::last_os_error();
-                            if err.kind() == io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            libc::_exit(1);
-                        }
-                        break;
-                    }
-                    libc::_exit(decode_wait_status(status));
+                    wait_for_workload(gpid);
                 }
             }
 
@@ -5209,20 +5288,8 @@ mod linux_runtime {
                     let _ = libc::write(pid_w_fd, pid_bytes.as_ptr().cast(), pid_bytes.len());
                     let _ = libc::close(pid_w_fd);
                     let _ = libc::close(err_w_fd);
-                    close_inherited_fds_from(3);
 
-                    let mut status: libc::c_int = 0;
-                    loop {
-                        let waited = libc::waitpid(gpid, &mut status, 0);
-                        if waited < 0 {
-                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            libc::_exit(1);
-                        }
-                        break;
-                    }
-                    libc::_exit(decode_wait_status(status));
+                    wait_for_workload(gpid);
                 }
             }
 

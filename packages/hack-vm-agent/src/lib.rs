@@ -789,6 +789,22 @@ impl Agent {
                 };
                 return container::handle_container_stop(self.containers.as_ref(), id, grace_ms);
             }
+            ContainerStopWithSignal { .. } => {
+                let Request::ContainerStopWithSignal {
+                    id,
+                    grace_ms,
+                    signal,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_stop_with_signal(
+                    self.containers.as_ref(),
+                    id,
+                    grace_ms,
+                    signal,
+                );
+            }
             ContainerStopKeepState { .. } => {
                 let Request::ContainerStopKeepState { id, grace_ms } = req else {
                     unreachable!()
@@ -797,6 +813,22 @@ impl Agent {
                     self.containers.as_ref(),
                     id,
                     grace_ms,
+                );
+            }
+            ContainerStopKeepStateWithSignal { .. } => {
+                let Request::ContainerStopKeepStateWithSignal {
+                    id,
+                    grace_ms,
+                    signal,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_stop_keep_state_with_signal(
+                    self.containers.as_ref(),
+                    id,
+                    grace_ms,
+                    signal,
                 );
             }
             TcpForwardStart {

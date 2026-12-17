@@ -1309,3 +1309,167 @@ fn container_start_gen_and_wait_session_gating_and_reply_validation() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn container_stop_with_signal_session_gating_and_reply_validation() {
+    use hack_vm_protocol::{
+        CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL, ContainerStopSignal,
+        client::{ContainerStopKeepStateOutcome, ContainerStopped},
+    };
+
+    // 1. Without CAP_CONTAINER_STOP_SIGNAL, both methods fail locally before sending.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, CAP_CONTAINER | CAP_CONTAINER_PERSIST);
+            assert_eq!(read_frame::<Request>(&mut guest).err(), Some(Error::Closed));
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_stop_with_signal("pg", 1_000, ContainerStopSignal::Int),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            s.container_stop_keep_state_with_signal("pg", 1_000, ContainerStopSignal::Int),
+            Err(Error::Invalid)
+        );
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+
+    // 2. With CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL (no PERSIST), stop succeeds while
+    //    keep-state stop fails locally before sending.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL);
+            let f1 = read_frame::<Request>(&mut guest).unwrap();
+            assert_eq!(
+                f1.message,
+                Request::ContainerStopWithSignal {
+                    id: "pg".into(),
+                    grace_ms: 2_000,
+                    signal: ContainerStopSignal::Int,
+                }
+            );
+            write_frame(
+                &mut guest,
+                f1.channel,
+                true,
+                &Response::ContainerStopped {
+                    id: "pg".into(),
+                    exit_code: 0,
+                    stop_us: 120,
+                },
+            )
+            .unwrap();
+            // Mismatched response id must be rejected.
+            let f2 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(
+                &mut guest,
+                f2.channel,
+                true,
+                &Response::ContainerStopped {
+                    id: "other".into(),
+                    exit_code: 0,
+                    stop_us: 10,
+                },
+            )
+            .unwrap();
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_stop_keep_state_with_signal("pg", 1_000, ContainerStopSignal::Int),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            s.container_stop_with_signal("pg", 2_000, ContainerStopSignal::Int),
+            Ok(ContainerStopped {
+                id: "pg".into(),
+                exit_code: 0,
+                stop_us: 120,
+            })
+        );
+        assert_eq!(
+            s.container_stop_with_signal("pg", 2_000, ContainerStopSignal::Int),
+            Err(Error::Invalid)
+        );
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+
+    // 3. With CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL, keep-state
+    //    roundtrips Stopped/Absent/Conflict and rejects mismatched response id.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(
+                &mut guest,
+                2,
+                CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL,
+            );
+            let f1 = read_frame::<Request>(&mut guest).unwrap();
+            assert_eq!(
+                f1.message,
+                Request::ContainerStopKeepStateWithSignal {
+                    id: "pg".into(),
+                    grace_ms: 3_000,
+                    signal: ContainerStopSignal::Int,
+                }
+            );
+            write_frame(
+                &mut guest,
+                f1.channel,
+                true,
+                &Response::ContainerStopped {
+                    id: "pg".into(),
+                    exit_code: 0,
+                    stop_us: 80,
+                },
+            )
+            .unwrap();
+            let f2 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(&mut guest, f2.channel, true, &Response::Absent {}).unwrap();
+            let f3 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(&mut guest, f3.channel, true, &Response::Conflict {}).unwrap();
+            let f4 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(
+                &mut guest,
+                f4.channel,
+                true,
+                &Response::ContainerStopped {
+                    id: "wrong".into(),
+                    exit_code: 0,
+                    stop_us: 10,
+                },
+            )
+            .unwrap();
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_stop_keep_state_with_signal("pg", 3_000, ContainerStopSignal::Int),
+            Ok(ContainerStopKeepStateOutcome::Stopped(ContainerStopped {
+                id: "pg".into(),
+                exit_code: 0,
+                stop_us: 80,
+            }))
+        );
+        assert_eq!(
+            s.container_stop_keep_state_with_signal("pg", 3_000, ContainerStopSignal::Int),
+            Ok(ContainerStopKeepStateOutcome::Absent)
+        );
+        assert_eq!(
+            s.container_stop_keep_state_with_signal("pg", 3_000, ContainerStopSignal::Int),
+            Ok(ContainerStopKeepStateOutcome::Conflict)
+        );
+        assert_eq!(
+            s.container_stop_keep_state_with_signal("pg", 3_000, ContainerStopSignal::Int),
+            Err(Error::Invalid)
+        );
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+}

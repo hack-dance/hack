@@ -514,6 +514,7 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
     assert_eq!(CAP_CONTAINER, 1 << 6);
     assert_eq!(CAP_CONTAINER_PERSIST, 1 << 7);
     assert_eq!(CAP_CONTAINER_WAIT, 1 << 8);
+    assert_eq!(CAP_CONTAINER_STOP_SIGNAL, 1 << 9);
     assert_eq!(
         ALL_CAPABILITIES,
         CAP_BOOTSTRAP
@@ -525,6 +526,7 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
             | CAP_CONTAINER
             | CAP_CONTAINER_PERSIST
             | CAP_CONTAINER_WAIT
+            | CAP_CONTAINER_STOP_SIGNAL
     );
 
     let requests = [
@@ -1718,4 +1720,81 @@ fn container_wait_and_start_gen_wire_roundtrip_and_refusals() {
         ),
         Err(Error::Invalid)
     );
+}
+
+#[test]
+fn container_stop_signal_wire_roundtrip_name_parsing_and_refusals() {
+    let all_signals = [
+        (ContainerStopSignal::Term, "SIGTERM", "TERM"),
+        (ContainerStopSignal::Int, "SIGINT", "INT"),
+        (ContainerStopSignal::Quit, "SIGQUIT", "QUIT"),
+        (ContainerStopSignal::Hup, "SIGHUP", "HUP"),
+        (ContainerStopSignal::Usr1, "SIGUSR1", "USR1"),
+        (ContainerStopSignal::Usr2, "SIGUSR2", "USR2"),
+    ];
+    for (sig, full, short) in all_signals {
+        assert_eq!(ContainerStopSignal::parse_oci_name(full), Some(sig));
+        assert_eq!(ContainerStopSignal::parse_oci_name(short), Some(sig));
+        assert_eq!(sig.as_oci_name(), full);
+
+        let stop_req = Request::ContainerStopWithSignal {
+            id: "postgres".into(),
+            grace_ms: 5_000,
+            signal: sig,
+        };
+        assert_eq!(
+            stop_req.required_capability(),
+            CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL
+        );
+        check(stop_req);
+
+        let keep_req = Request::ContainerStopKeepStateWithSignal {
+            id: "postgres".into(),
+            grace_ms: 5_000,
+            signal: sig,
+        };
+        assert_eq!(
+            keep_req.required_capability(),
+            CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL
+        );
+        check(keep_req);
+    }
+
+    // Disallowed/unsafe/numeric/non-canonical names must be rejected.
+    for bad in [
+        "", "SIGKILL", "KILL", "SIGSTOP", "STOP", "9", "15", "2", "sigint", " SIGINT", "SIGINT ",
+        "SIGFOO",
+    ] {
+        assert_eq!(
+            ContainerStopSignal::parse_oci_name(bad),
+            None,
+            "unexpectedly accepted stop signal {bad:?}"
+        );
+    }
+
+    // Corrupting the wire signal byte to out-of-allowlist values (0, 7, 9/SIGKILL, 19/SIGSTOP, 255)
+    // must be rejected on decode.
+    let mut base = Vec::new();
+    write_frame(
+        &mut base,
+        7,
+        true,
+        &Request::ContainerStopWithSignal {
+            id: "db".into(),
+            grace_ms: 1_000,
+            signal: ContainerStopSignal::Int,
+        },
+    )
+    .unwrap();
+    let last_idx = base.len() - 1;
+    assert_eq!(base[last_idx], 2);
+    for bad_code in [0u8, 7, 9, 15, 19, 255] {
+        let mut bad_frame = base.clone();
+        bad_frame[last_idx] = bad_code;
+        assert_eq!(
+            read_frame::<Request>(&bad_frame[..]),
+            Err(Error::Invalid),
+            "wire code {bad_code} must be rejected"
+        );
+    }
 }

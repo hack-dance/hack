@@ -31,6 +31,9 @@ pub const CAP_CONTAINER: u64 = 1 << 6;
 /// Preserve a persistent container's writable overlay upper layer across in-VM restart
 /// (`ContainerStopKeepState`).
 pub const CAP_CONTAINER_PERSIST: u64 = 1 << 7;
+/// Generation-bound event-driven persistent container exit waits
+/// (`ContainerStartGen`, `ContainerWait`).
+pub const CAP_CONTAINER_WAIT: u64 = 1 << 8;
 /// Bitmask of all implemented v2 capabilities.
 pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_DAEMON
@@ -39,7 +42,8 @@ pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_POWER
     | CAP_FS_NOTIFY
     | CAP_CONTAINER
-    | CAP_CONTAINER_PERSIST;
+    | CAP_CONTAINER_PERSIST
+    | CAP_CONTAINER_WAIT;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -475,6 +479,15 @@ macro_rules! field_doc {
     (stopped) => {
         "True when an active vsock-to-loopback TCP forwarder was stopped."
     };
+    (generation) => {
+        "Monotonic, strictly positive boot-scoped container generation (>= 1)."
+    };
+    (exited) => {
+        "True when the requested container generation exited before the wait timeout."
+    };
+    (wait_us) => {
+        "Elapsed microseconds spent waiting for container exit."
+    };
 }
 macro_rules! messages {
     ($name:ident, $family:literal; $( $(#[$doc:meta])* $tag:literal => $variant:ident { $( $field:ident : $codec:ty ),* } ),+ $(,)?) => {
@@ -573,7 +586,12 @@ messages!(Request,1;
     34=>TcpForwardStop{vsock_port:ForwardVsockPort},
     /// Gracefully stop a persistent container while retaining its writable overlay upper layer
     /// for the next `ContainerStart` of the same ID (v2, requires `CAP_CONTAINER | CAP_CONTAINER_PERSIST`).
-    35=>ContainerStopKeepState{id:ContainerId,grace_ms:ContainerGraceMs}
+    35=>ContainerStopKeepState{id:ContainerId,grace_ms:ContainerGraceMs},
+    /// Start a persistent isolated container on EROFS + OverlayFS and return its monotonic
+    /// boot-scoped generation identifier (v2, requires `CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+    36=>ContainerStartGen{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32},
+    /// Block up to `timeout_ms` until container `(id, generation)` exits (v2, requires `CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+    37=>ContainerWait{id:ContainerId,generation:ContainerGeneration,timeout_ms:ContainerWaitTimeoutMs}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -641,7 +659,11 @@ messages!(Response,2;
     /// Active `AF_VSOCK`-to-loopback TCP forwarder status (v2, `CAP_SOCKETS`).
     32=>TcpForwardStarted{vsock_port:ForwardVsockPort,guest_port:TcpPort,active:Flag},
     /// Stopped `AF_VSOCK`-to-loopback TCP forwarder status (v2, `CAP_SOCKETS`).
-    33=>TcpForwardStopped{vsock_port:ForwardVsockPort,stopped:Flag}
+    33=>TcpForwardStopped{vsock_port:ForwardVsockPort,stopped:Flag},
+    /// Persistent container started with monotonic boot-scoped generation (v2, `CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+    34=>ContainerStartedGen{id:ContainerId,pid:U32,generation:ContainerGeneration,erofs_mount_us:U64,overlay_mount_us:U64,start_us:U64},
+    /// Outcome of a bounded generation-bound container exit wait (v2, `CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+    35=>ContainerWaitResult{id:ContainerId,generation:ContainerGeneration,exited:Flag,exit_code:ContainerExitCode,wait_us:U64}
 );
 
 impl Request {
@@ -682,6 +704,9 @@ impl Request {
             | Self::ContainerThaw { .. }
             | Self::ContainerStop { .. } => CAP_CONTAINER,
             Self::ContainerStopKeepState { .. } => CAP_CONTAINER | CAP_CONTAINER_PERSIST,
+            Self::ContainerStartGen { .. } | Self::ContainerWait { .. } => {
+                CAP_CONTAINER | CAP_CONTAINER_WAIT
+            }
         }
     }
 }

@@ -43,8 +43,9 @@ use crate::{
     },
 };
 use hack_vm_protocol::{
-    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_MEMORY, CAP_POWER, CAP_SOCKETS,
-    client::{ContainerExecSpec, ContainerStartSpec, GuestClient, Session},
+    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_CONTAINER_WAIT, CAP_MEMORY, CAP_POWER,
+    CAP_SOCKETS,
+    client::{ContainerExecSpec, ContainerStartSpec, ContainerWaitOutcome, GuestClient, Session},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1746,14 +1747,139 @@ fn wait_for_exec_health_while(
     }
 }
 
-/// Poll `ContainerPs` until an init/migration service exits cleanly (`exit_code == 0`).
-/// Fails fast on non-zero exit code or if the container is missing.
+/// Wait for an init/migration service to exit cleanly (`exit_code == 0`).
+///
+/// When `CAP_CONTAINER_WAIT` is negotiated and a monotonic `generation` was captured at start,
+/// blocks inside the guest via generation-bound `ContainerWait` (event-driven `pidfd` in bounded
+/// 1s slices for interruptibility and keepalive), eliminating `ContainerPs` polling on the
+/// negotiated path. Once a generation has been captured, every subsequent observation retains that
+/// generation (including bounded retries on `Full`). Falls back to `ContainerPs` backoff polling
+/// only for older guest agents that did not negotiate `CAP_CONTAINER_WAIT`.
+/// Fails fast on non-zero exit code, generation conflict, missing container, or expired deadline.
 fn wait_for_container_exit_while(
     session: &mut Session<'_>,
     service_id: &str,
+    generation: Option<u64>,
     deadline: Instant,
     interrupted: Option<&AtomicBool>,
 ) -> Result<(), VmmError> {
+    if let Some(generation) = generation
+        && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT)
+    {
+        const FULL_BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
+        const WAIT_RPC_HEADROOM: Duration = Duration::from_millis(50);
+        let mut full_attempt = 0usize;
+
+        loop {
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(VmmError::supervisor(
+                    "stack_init_exit",
+                    format!("interrupted while waiting for init service '{service_id}' to exit"),
+                ));
+            }
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(VmmError::supervisor(
+                    "stack_init_exit",
+                    format!("timed out waiting for init service '{service_id}' to complete"),
+                ));
+            };
+            // Keep the transport timeout strictly within the remaining aggregate budget and
+            // reserve framing headroom inside that budget when selecting the guest wait slice.
+            let slice_ms = remaining
+                .saturating_sub(WAIT_RPC_HEADROOM)
+                .min(Duration::from_secs(1))
+                .as_millis()
+                .clamp(1, 1_000) as u32;
+            session.set_timeout(remaining);
+            match session
+                .container_wait(service_id, generation, slice_ms)
+                .map_err(|source| VmmError::Protocol {
+                    context: "waiting for stack init service completion",
+                    source,
+                })? {
+                ContainerWaitOutcome::Exited { exit_code: 0, .. } => {
+                    if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                        return Err(VmmError::supervisor(
+                            "stack_init_exit",
+                            format!(
+                                "interrupted while waiting for init service '{service_id}' to exit"
+                            ),
+                        ));
+                    }
+                    let Some(post_remaining) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err(VmmError::supervisor(
+                            "stack_init_exit",
+                            format!(
+                                "timed out waiting for init service '{service_id}' to complete"
+                            ),
+                        ));
+                    };
+                    session.set_timeout(post_remaining);
+                    return Ok(());
+                }
+                ContainerWaitOutcome::Exited { exit_code, .. } => {
+                    return Err(VmmError::supervisor(
+                        "stack_init_exit",
+                        format!(
+                            "init service '{service_id}' exited with non-zero code {exit_code}"
+                        ),
+                    ));
+                }
+                ContainerWaitOutcome::TimedOut { .. } => {
+                    full_attempt = 0;
+                    continue;
+                }
+                ContainerWaitOutcome::Conflict => {
+                    return Err(VmmError::supervisor(
+                        "stack_init_exit",
+                        format!(
+                            "init service '{service_id}' generation {generation} changed or conflicted while waiting"
+                        ),
+                    ));
+                }
+                ContainerWaitOutcome::Absent => {
+                    return Err(VmmError::supervisor(
+                        "stack_init_exit",
+                        format!("init service '{service_id}' not found in guest container list"),
+                    ));
+                }
+                ContainerWaitOutcome::Full => {
+                    // Guest waiter cap reached: retain strict generation binding by retrying
+                    // ContainerWait with bounded backoff against the aggregate deadline rather
+                    // than falling back to generation-less ContainerPs.
+                    let Some(rem) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err(VmmError::supervisor(
+                            "stack_init_exit",
+                            format!(
+                                "timed out waiting for init service '{service_id}' to complete (guest wait slots full)"
+                            ),
+                        ));
+                    };
+                    let sleep_ms = FULL_BACKOFF_MS[full_attempt.min(FULL_BACKOFF_MS.len() - 1)];
+                    full_attempt = full_attempt.saturating_add(1);
+                    thread::sleep(Duration::from_millis(sleep_ms).min(rem));
+                }
+                ContainerWaitOutcome::Unknown => {
+                    return Err(VmmError::supervisor(
+                        "stack_init_exit",
+                        format!(
+                            "guest agent reported unknown wait outcome for init service '{service_id}'"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     const BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
     let mut attempt = 0usize;
 
@@ -1804,18 +1930,67 @@ fn wait_for_container_exit_while(
     }
 }
 
+fn start_stack_container(
+    session: &mut Session<'_>,
+    svc: &StackServiceSpec,
+    context: &'static str,
+) -> Result<(StackServiceState, Option<u64>), VmmError> {
+    let spec = ContainerStartSpec {
+        id: svc.id.clone(),
+        erofs_devices: svc.erofs_devices.clone(),
+        argv: svc.argv.clone(),
+        env: svc.env.clone(),
+        workdir: svc.workdir.clone(),
+        memory_max_mib: svc.memory_max_mib.unwrap_or(0),
+    };
+    if svc.wait_for_exit && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT) {
+        let started = session
+            .container_start_gen(spec)
+            .map_err(|source| VmmError::Protocol { context, source })?;
+        Ok((
+            StackServiceState {
+                id: started.id,
+                pid: started.pid,
+                erofs_mount_us: started.erofs_mount_us,
+                overlay_mount_us: started.overlay_mount_us,
+                start_us: started.start_us,
+                health_checked: false,
+                completed_init: false,
+            },
+            Some(started.generation),
+        ))
+    } else {
+        let started = session
+            .container_start(spec)
+            .map_err(|source| VmmError::Protocol { context, source })?;
+        Ok((
+            StackServiceState {
+                id: started.id,
+                pid: started.pid,
+                erofs_mount_us: started.erofs_mount_us,
+                overlay_mount_us: started.overlay_mount_us,
+                start_us: started.start_us,
+                health_checked: false,
+                completed_init: false,
+            },
+            None,
+        ))
+    }
+}
+
 /// Run configured readiness verification for a started stack service against a shared deadline.
 /// Returns `Ok(true)` when at least one readiness check executed and passed.
 fn verify_service_readiness(
     session: &mut Session<'_>,
     svc: &StackServiceSpec,
+    generation: Option<u64>,
     forwards: &[BoundForward],
     deadline: Instant,
     interrupted: Option<&AtomicBool>,
 ) -> Result<bool, VmmError> {
     let mut checked = false;
     if svc.wait_for_exit {
-        wait_for_container_exit_while(session, &svc.id, deadline, interrupted)?;
+        wait_for_container_exit_while(session, &svc.id, generation, deadline, interrupted)?;
         return Ok(true);
     }
     if let Some(ref exec_argv) = svc.health_exec_argv {
@@ -1970,19 +2145,8 @@ fn bootstrap_stack_session_until(
                 &format!("stack up timed out before starting service '{}'", svc.id),
             )?;
             session.set_timeout(remaining);
-            let started = session
-                .container_start(ContainerStartSpec {
-                    id: svc.id.clone(),
-                    erofs_devices: svc.erofs_devices.clone(),
-                    argv: svc.argv.clone(),
-                    env: svc.env.clone(),
-                    workdir: svc.workdir.clone(),
-                    memory_max_mib: svc.memory_max_mib.unwrap_or(0),
-                })
-                .map_err(|source| VmmError::Protocol {
-                    context: "starting stack service container",
-                    source,
-                })?;
+            let (service_state, generation) =
+                start_stack_container(session, svc, "starting stack service container")?;
             service_order.push(svc.id.clone());
             // Start any TCP forwards declared for this service immediately after it starts.
             for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
@@ -2011,24 +2175,19 @@ fn bootstrap_stack_session_until(
                     ));
                 }
             }
-            wave_states.push((
-                idx,
-                StackServiceState {
-                    id: started.id,
-                    pid: started.pid,
-                    erofs_mount_us: started.erofs_mount_us,
-                    overlay_mount_us: started.overlay_mount_us,
-                    start_us: started.start_us,
-                    health_checked: false,
-                    completed_init: false,
-                },
-            ));
+            wave_states.push((idx, service_state, generation));
         }
 
-        for (idx, mut service_state) in wave_states {
+        for (idx, mut service_state, generation) in wave_states {
             let svc = &manifest.services[idx];
-            service_state.health_checked =
-                verify_service_readiness(session, svc, forwards, deadline, interrupted)?;
+            service_state.health_checked = verify_service_readiness(
+                session,
+                svc,
+                generation,
+                forwards,
+                deadline,
+                interrupted,
+            )?;
             service_state.completed_init = svc.wait_for_exit;
             started_services.push(service_state);
         }
@@ -3168,36 +3327,20 @@ fn restart_stack_session_until(
                 &format!("restart timed out before starting service '{}'", svc.id),
             )?;
             session.set_timeout(remaining);
-            let started = session
-                .container_start(ContainerStartSpec {
-                    id: svc.id.clone(),
-                    erofs_devices: svc.erofs_devices.clone(),
-                    argv: svc.argv.clone(),
-                    env: svc.env.clone(),
-                    workdir: svc.workdir.clone(),
-                    memory_max_mib: svc.memory_max_mib.unwrap_or(0),
-                })
-                .map_err(|source| VmmError::Protocol {
-                    context: "restarting stack service container",
-                    source,
-                })?;
-            wave_states.push((
-                idx,
-                StackServiceState {
-                    id: started.id,
-                    pid: started.pid,
-                    erofs_mount_us: started.erofs_mount_us,
-                    overlay_mount_us: started.overlay_mount_us,
-                    start_us: started.start_us,
-                    health_checked: false,
-                    completed_init: false,
-                },
-            ));
+            let (service_state, generation) =
+                start_stack_container(session, svc, "restarting stack service container")?;
+            wave_states.push((idx, service_state, generation));
         }
-        for (idx, mut service_state) in wave_states {
+        for (idx, mut service_state, generation) in wave_states {
             let svc = &manifest.services[idx];
-            service_state.health_checked =
-                verify_service_readiness(session, svc, forwards, deadline, interrupted)?;
+            service_state.health_checked = verify_service_readiness(
+                session,
+                svc,
+                generation,
+                forwards,
+                deadline,
+                interrupted,
+            )?;
             service_state.completed_init = svc.wait_for_exit;
             restarted.push(service_state);
         }
@@ -3549,8 +3692,9 @@ mod tests {
         bootstrap::BootstrapOps,
         container::{
             ContainerExecInput, ContainerExecOutcome, ContainerFreezeOutcome, ContainerOps,
-            ContainerRunInput, ContainerRunOutcome, ContainerStartInput, ContainerStartOutcome,
-            ContainerStopOutcome,
+            ContainerRunInput, ContainerRunOutcome, ContainerStartGenOutcome, ContainerStartInput,
+            ContainerStartOutcome, ContainerStopOutcome,
+            ContainerWaitOutcome as AgentContainerWaitOutcome,
         },
         port_forward::{PortForwardHandle, PortForwardOps},
         serve_listener,
@@ -4764,6 +4908,18 @@ mod tests {
                 &self,
                 input: &ContainerStartInput,
             ) -> io::Result<ContainerStartOutcome> {
+                let started = self.start_container_gen(input)?;
+                Ok(ContainerStartOutcome {
+                    pid: started.pid,
+                    erofs_mount_us: started.erofs_mount_us,
+                    overlay_mount_us: started.overlay_mount_us,
+                    start_us: started.start_us,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
                 self.events
                     .lock()
                     .unwrap()
@@ -4772,12 +4928,43 @@ mod tests {
                     .lock()
                     .unwrap()
                     .insert(input.id.clone(), ("running".to_owned(), 0));
-                let pid = (self.next_pid.fetch_add(1, Ordering::Relaxed) as u32) + 200;
-                Ok(ContainerStartOutcome {
+                let seq = self.next_pid.fetch_add(1, Ordering::Relaxed);
+                let pid = (seq as u32) + 200;
+                Ok(ContainerStartGenOutcome {
                     pid,
+                    generation: seq + 1,
                     erofs_mount_us: 50,
                     overlay_mount_us: 30,
                     start_us: 100,
+                })
+            }
+            fn wait_container(
+                &self,
+                id: &str,
+                _generation: u64,
+                _timeout_ms: u32,
+            ) -> io::Result<AgentContainerWaitOutcome> {
+                let p = self.migrate_polls.fetch_add(1, Ordering::SeqCst);
+                if p == 0 {
+                    return Ok(AgentContainerWaitOutcome {
+                        exited: false,
+                        exit_code: 0,
+                        wait_us: 500,
+                    });
+                }
+                let code = if self.fail_migrate_exit.load(Ordering::SeqCst) {
+                    42
+                } else {
+                    0
+                };
+                if let Some((state, exit_code)) = self.running.lock().unwrap().get_mut(id) {
+                    *state = "exited".to_owned();
+                    *exit_code = code;
+                }
+                Ok(AgentContainerWaitOutcome {
+                    exited: true,
+                    exit_code: code,
+                    wait_us: 800,
                 })
             }
             fn exec_container(
@@ -5365,6 +5552,31 @@ mod tests {
                     erofs_mount_us: 10,
                     overlay_mount_us: 10,
                     start_us: 20,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let seq = self.next_pid.fetch_add(1, Ordering::SeqCst);
+                Ok(ContainerStartGenOutcome {
+                    pid: (seq as u32) + 700,
+                    generation: seq + 1,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                _generation: u64,
+                _timeout_ms: u32,
+            ) -> io::Result<AgentContainerWaitOutcome> {
+                Ok(AgentContainerWaitOutcome {
+                    exited: true,
+                    exit_code: 0,
+                    wait_us: 20,
                 })
             }
             fn exec_container(
@@ -6410,6 +6622,556 @@ mod tests {
         );
         drop(z_guard);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_wait_for_exit_uses_container_wait_zero_ps_retries_full_with_generation_and_falls_back_on_legacy()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingWaitContainers {
+            start_calls: AtomicUsize,
+            start_gen_calls: AtomicUsize,
+            wait_calls: AtomicUsize,
+            ps_calls: AtomicUsize,
+            full_responses_left: AtomicUsize,
+            replace_on_full: AtomicBool,
+            active_gen: AtomicU64,
+            next_gen: AtomicU64,
+        }
+        impl Default for CountingWaitContainers {
+            fn default() -> Self {
+                Self {
+                    start_calls: AtomicUsize::new(0),
+                    start_gen_calls: AtomicUsize::new(0),
+                    wait_calls: AtomicUsize::new(0),
+                    ps_calls: AtomicUsize::new(0),
+                    full_responses_left: AtomicUsize::new(0),
+                    replace_on_full: AtomicBool::new(false),
+                    active_gen: AtomicU64::new(0),
+                    next_gen: AtomicU64::new(1),
+                }
+            }
+        }
+        impl ContainerOps for CountingWaitContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.start_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ContainerStartOutcome {
+                    pid: 301,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                self.start_gen_calls.fetch_add(1, Ordering::SeqCst);
+                let generation = self.next_gen.fetch_add(1, Ordering::SeqCst);
+                self.active_gen.store(generation, Ordering::SeqCst);
+                Ok(ContainerStartGenOutcome {
+                    pid: 301,
+                    generation,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                generation: u64,
+                _timeout_ms: u32,
+            ) -> io::Result<AgentContainerWaitOutcome> {
+                self.wait_calls.fetch_add(1, Ordering::SeqCst);
+                let prev = self.full_responses_left.load(Ordering::SeqCst);
+                if prev > 0 {
+                    self.full_responses_left.fetch_sub(1, Ordering::SeqCst);
+                    if self.replace_on_full.load(Ordering::SeqCst) {
+                        // Simulate stop + restart into a newer generation that then exits 0.
+                        self.active_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+                }
+                if self.active_gen.load(Ordering::SeqCst) != generation {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                }
+                Ok(AgentContainerWaitOutcome {
+                    exited: true,
+                    exit_code: 0,
+                    wait_us: 120,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                self.ps_calls.fetch_add(1, Ordering::SeqCst);
+                // Legacy ContainerPs would report exited=0 for any replacement generation!
+                Ok(vec![ContainerSummary {
+                    id: "migrate".to_owned(),
+                    pid: 301,
+                    state: "exited".to_owned(),
+                    exit_code: 0,
+                    memory_current_bytes: 0,
+                }])
+            }
+        }
+
+        let manifest = StackManifest {
+            name: "wait-cap-demo".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: None,
+            agent: None,
+            owner_token: None,
+            disks: Vec::new(),
+            shares: Vec::new(),
+            services: vec![
+                StackServiceSpec {
+                    id: "migrate".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/migrate".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: Vec::new(),
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: true,
+                },
+                StackServiceSpec {
+                    id: "web".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/web".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: vec!["migrate".to_owned()],
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                },
+            ],
+        };
+
+        // Case 1: CAP_CONTAINER_WAIT completes init wait with ZERO ContainerPs polls.
+        let dir1 = short_temp_dir("hvm-cw-ok");
+        let sock1 = dir1.join("agent.sock");
+        let c1 = Arc::new(CountingWaitContainers::default());
+        let c1_srv = Arc::clone(&c1);
+        let dir1_srv = dir1.clone();
+        let l1 = UnixListener::bind(&sock1).unwrap();
+        let s1 = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000991".to_owned(),
+                    "00000000-0000-4000-8000-000000000992".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir1_srv)),
+                )
+                .with_containers(c1_srv),
+            );
+            let _ = serve_listener(l1, agent);
+        });
+        let st1 = connect_ready_agent(&sock1, Duration::from_secs(2)).unwrap();
+        let mut sess1 = Session::ready(&st1, Duration::from_secs(2)).unwrap();
+        let boot1 = bootstrap_stack_session(&mut sess1, &manifest, &[], Duration::from_secs(5))
+            .expect("CAP_CONTAINER_WAIT bootstrap succeeds");
+        assert_eq!(boot1.service_order, vec!["migrate", "web"]);
+        assert_eq!(c1.start_gen_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c1.wait_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c1.ps_calls.load(Ordering::SeqCst), 0);
+        // Long-lived wave-2 service `web` uses regular ContainerStart.
+        assert_eq!(c1.start_calls.load(Ordering::SeqCst), 1);
+
+        // Case 2: Transient `Full` retries generation-bound ContainerWait (zero ContainerPs) and succeeds.
+        c1.full_responses_left.store(2, Ordering::SeqCst);
+        let boot2 = bootstrap_stack_session(&mut sess1, &manifest, &[], Duration::from_secs(5))
+            .expect("transient Full retry with same generation succeeds");
+        assert_eq!(boot2.service_order, vec!["migrate", "web"]);
+        assert_eq!(c1.wait_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(c1.ps_calls.load(Ordering::SeqCst), 0);
+
+        // Case 3: `Full -> replacement generation -> successful replacement exit` MUST NOT fall
+        // back to generation-less ContainerPs; retry sees Conflict and never starts `web`.
+        let web_starts_before = c1.start_calls.load(Ordering::SeqCst);
+        c1.full_responses_left.store(1, Ordering::SeqCst);
+        c1.replace_on_full.store(true, Ordering::SeqCst);
+        let full_replace_err =
+            bootstrap_stack_session(&mut sess1, &manifest, &[], Duration::from_secs(5))
+                .expect_err("Full followed by replacement generation must fail closed");
+        assert!(
+            full_replace_err
+                .to_string()
+                .contains("changed or conflicted"),
+            "expected generation conflict, got: {full_replace_err}"
+        );
+        assert_eq!(c1.ps_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(c1.start_calls.load(Ordering::SeqCst), web_starts_before);
+
+        let _ = sess1.shutdown(false);
+        drop(sess1);
+        drop(st1);
+        s1.join().unwrap();
+        let _ = fs::remove_dir_all(&dir1);
+
+        // Case 4: Older guest without CAP_CONTAINER_WAIT uses ContainerStart + ContainerPs.
+        let dir2 = short_temp_dir("hvm-cw-leg");
+        let sock2 = dir2.join("agent.sock");
+        let c2 = Arc::new(CountingWaitContainers::default());
+        let c2_srv = Arc::clone(&c2);
+        let dir2_srv = dir2.clone();
+        let l2 = UnixListener::bind(&sock2).unwrap();
+        let s2 = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000993".to_owned(),
+                    "00000000-0000-4000-8000-000000000994".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir2_srv)),
+                )
+                .with_containers(c2_srv),
+            );
+            let _ = serve_listener(l2, agent);
+        });
+        let st2 = connect_ready_agent(&sock2, Duration::from_secs(2)).unwrap();
+        let mut sess2 = Session::offer(
+            &st2,
+            Duration::from_secs(2),
+            (1, hack_vm_protocol::VERSION),
+            CAP_CONTAINER | CAP_POWER,
+        )
+        .unwrap();
+        assert!(!sess2.has_capability(CAP_CONTAINER_WAIT));
+        let boot3 = bootstrap_stack_session(&mut sess2, &manifest, &[], Duration::from_secs(5))
+            .expect("legacy agent without CAP_CONTAINER_WAIT falls back cleanly");
+        assert_eq!(boot3.service_order, vec!["migrate", "web"]);
+        assert_eq!(c2.start_gen_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(c2.wait_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(c2.start_calls.load(Ordering::SeqCst), 2);
+        assert!(c2.ps_calls.load(Ordering::SeqCst) >= 1);
+        let _ = sess2.shutdown(false);
+        drop(sess2);
+        drop(st2);
+        s2.join().unwrap();
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn stack_wait_for_exit_fails_closed_on_generation_conflict_and_nonzero_exit() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailingWaitContainers {
+            conflict: AtomicBool,
+            started_web: AtomicBool,
+            ps_calls: AtomicUsize,
+        }
+        impl ContainerOps for FailingWaitContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                if input.id == "web" {
+                    self.started_web.store(true, Ordering::SeqCst);
+                }
+                Ok(ContainerStartOutcome {
+                    pid: 401,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                Ok(ContainerStartGenOutcome {
+                    pid: 400,
+                    generation: 7,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                generation: u64,
+                _timeout_ms: u32,
+            ) -> io::Result<AgentContainerWaitOutcome> {
+                assert_eq!(generation, 7);
+                if self.conflict.load(Ordering::SeqCst) {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                }
+                Ok(AgentContainerWaitOutcome {
+                    exited: true,
+                    exit_code: 17,
+                    wait_us: 50,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                self.ps_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+        }
+
+        let manifest = StackManifest {
+            name: "wait-fail-demo".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: None,
+            agent: None,
+            owner_token: None,
+            disks: Vec::new(),
+            shares: Vec::new(),
+            services: vec![
+                StackServiceSpec {
+                    id: "migrate".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/migrate".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: Vec::new(),
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: true,
+                },
+                StackServiceSpec {
+                    id: "web".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/web".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: vec!["migrate".to_owned()],
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                },
+            ],
+        };
+
+        let dir = short_temp_dir("hvm-cw-fail");
+        let sock = dir.join("agent.sock");
+        let c = Arc::new(FailingWaitContainers {
+            conflict: AtomicBool::new(true),
+            started_web: AtomicBool::new(false),
+            ps_calls: AtomicUsize::new(0),
+        });
+        let c_srv = Arc::clone(&c);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000995".to_owned(),
+                    "00000000-0000-4000-8000-000000000996".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_containers(c_srv),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let st = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess = Session::ready(&st, Duration::from_secs(2)).unwrap();
+
+        // Generation conflict must fail closed without falling back to ContainerPs or starting `web`.
+        let conflict_err =
+            bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+                .expect_err("generation conflict must fail closed");
+        assert!(conflict_err.to_string().contains("generation 7"));
+        assert!(!c.started_web.load(Ordering::SeqCst));
+        assert_eq!(c.ps_calls.load(Ordering::SeqCst), 0);
+
+        // Non-zero exit code must fail closed without falling back to ContainerPs or starting `web`.
+        c.conflict.store(false, Ordering::SeqCst);
+        let exit_err = bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+            .expect_err("non-zero exit must fail closed");
+        assert!(exit_err.to_string().contains("non-zero code 17"));
+        assert!(!c.started_web.load(Ordering::SeqCst));
+        assert_eq!(c.ps_calls.load(Ordering::SeqCst), 0);
+
+        let _ = sess.shutdown(false);
+        drop(sess);
+        drop(st);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_wait_for_exit_enforces_aggregate_deadline_on_delayed_final_wave_and_retires_timed_out_session()
+     {
+        struct DelayedWaitContainers {
+            delay_ms: AtomicU64,
+            return_exited: AtomicBool,
+            last_slice_ms: AtomicU64,
+        }
+        impl ContainerOps for DelayedWaitContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                Ok(ContainerStartGenOutcome {
+                    pid: 450,
+                    generation: 1,
+                    erofs_mount_us: 5,
+                    overlay_mount_us: 5,
+                    start_us: 10,
+                })
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                _generation: u64,
+                timeout_ms: u32,
+            ) -> io::Result<AgentContainerWaitOutcome> {
+                self.last_slice_ms
+                    .store(u64::from(timeout_ms), Ordering::SeqCst);
+                let delay = self.delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    thread::sleep(Duration::from_millis(delay));
+                }
+                Ok(AgentContainerWaitOutcome {
+                    exited: self.return_exited.load(Ordering::SeqCst),
+                    exit_code: 0,
+                    wait_us: delay * 1_000,
+                })
+            }
+        }
+
+        // Single final-wave init service so no subsequent wave could hide an expired deadline.
+        let final_wave_manifest = StackManifest {
+            name: "final-wave-init".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: None,
+            agent: None,
+            owner_token: None,
+            disks: Vec::new(),
+            shares: Vec::new(),
+            services: vec![StackServiceSpec {
+                id: "final-init".to_owned(),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                argv: vec!["/bin/init".to_owned()],
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                memory_max_mib: None,
+                depends_on: Vec::new(),
+                ports: Vec::new(),
+                health_http_path: None,
+                health_exec_argv: None,
+                wait_for_exit: true,
+            }],
+        };
+
+        let dir = short_temp_dir("hvm-cw-tmo");
+        let sock = dir.join("agent.sock");
+        let c = Arc::new(DelayedWaitContainers {
+            delay_ms: AtomicU64::new(140),
+            return_exited: AtomicBool::new(true),
+            last_slice_ms: AtomicU64::new(0),
+        });
+        let c_srv = Arc::clone(&c);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000997".to_owned(),
+                    "00000000-0000-4000-8000-000000000998".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_containers(c_srv),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        // Case 1: Delayed Exited(0) exceeding the aggregate 70ms deadline is rejected within budget
+        // (transport times out at ~70ms instead of blocking for 1_000ms+ headroom), and the
+        // timed-out session is retired so subsequent RPCs on it fail closed with Error::Closed.
+        let st1 = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess1 = Session::ready(&st1, Duration::from_secs(2)).unwrap();
+        let start1 = Instant::now();
+        let err1 = bootstrap_stack_session(
+            &mut sess1,
+            &final_wave_manifest,
+            &[],
+            Duration::from_millis(70),
+        )
+        .expect_err("delayed Exited(0) past aggregate deadline must fail");
+        let elapsed1 = start1.elapsed();
+        assert!(
+            elapsed1 < Duration::from_millis(500),
+            "wait must not block for extra 1s transport headroom, took {elapsed1:?}"
+        );
+        let msg1 = err1.to_string();
+        assert!(
+            msg1.contains("timed out") || msg1.contains("Deadline"),
+            "expected timeout/deadline error, got: {msg1}"
+        );
+        // Verify guest wait slice reserved transport headroom inside the 70ms budget.
+        assert!(
+            c.last_slice_ms.load(Ordering::SeqCst) <= 25,
+            "expected slice_ms to reserve headroom inside 70ms budget, got {}",
+            c.last_slice_ms.load(Ordering::SeqCst)
+        );
+        // Timed-out session must be retired and refuse further RPCs.
+        assert_eq!(
+            sess1.execute(&hack_vm_protocol::Request::Facts {}),
+            Err(hack_vm_protocol::Error::Closed)
+        );
+        drop(sess1);
+        drop(st1);
+
+        // Case 2: Delayed TimedOut reply past the aggregate deadline fails closed within budget.
+        c.return_exited.store(false, Ordering::SeqCst);
+        c.delay_ms.store(90, Ordering::SeqCst);
+        let st2 = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess2 = Session::ready(&st2, Duration::from_secs(2)).unwrap();
+        let start2 = Instant::now();
+        let err2 = bootstrap_stack_session(
+            &mut sess2,
+            &final_wave_manifest,
+            &[],
+            Duration::from_millis(80),
+        )
+        .expect_err("delayed TimedOut past aggregate deadline must fail");
+        assert!(start2.elapsed() < Duration::from_millis(500));
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("timed out") || msg2.contains("Deadline"),
+            "expected timeout/deadline error, got: {msg2}"
+        );
+        drop(sess2);
+        drop(st2);
+
+        // Clean shutdown on a fresh connection.
+        let st3 = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess3 = Session::ready(&st3, Duration::from_secs(2)).unwrap();
+        let _ = sess3.shutdown(false);
+        drop(sess3);
+        drop(st3);
+        server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

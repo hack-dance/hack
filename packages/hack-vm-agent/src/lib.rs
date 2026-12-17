@@ -710,6 +710,42 @@ impl Agent {
                     },
                 );
             }
+            ContainerStartGen { .. } => {
+                let Request::ContainerStartGen {
+                    id,
+                    erofs_devices,
+                    argv,
+                    env,
+                    workdir,
+                    memory_max_mib,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_start_gen(
+                    self.containers.as_ref(),
+                    ContainerStartInput {
+                        id,
+                        erofs_devices,
+                        argv,
+                        env,
+                        workdir,
+                        memory_max_mib,
+                    },
+                );
+            }
+            ContainerWait {
+                id,
+                generation,
+                timeout_ms,
+            } => {
+                return container::handle_container_wait(
+                    self.containers.as_ref(),
+                    id.clone(),
+                    *generation,
+                    *timeout_ms,
+                );
+            }
             ContainerExec { .. } => {
                 let Request::ContainerExec {
                     id,

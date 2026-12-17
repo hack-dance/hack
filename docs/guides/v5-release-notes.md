@@ -31,9 +31,10 @@ declared sign-in prerequisites before startup. See [the CLI reference](../refere
 
 ### Run branch instances from linked worktrees
 
-With automatic branch selection enabled, an attached linked worktree starts
-its own instance and hostname. A detached worktree needs an explicit branch
-name. Compose-backed projects on native follow the same selection. See
+With a Compose file and automatic branch selection enabled, an attached
+linked worktree starts its own instance on either backend. A detached
+worktree needs an explicit branch name. For a native-format project on
+the native backend, pass `--branch <name>` to start a branch instance. See
 [branch instances](../cli.md#branch-instances-and-linked-worktrees).
 
 ### Inspect and manage services and resources

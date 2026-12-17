@@ -621,6 +621,27 @@ if (
 }
 for (const [file, facts] of [
   ["architecture.md", ["proxy network", "proxy_network", "hack global up"]],
+  [
+    "cli.md",
+    [
+      "refuses a route that resolves to the worktree branch",
+      "With a Compose file, these commands",
+    ],
+  ],
+  ["env.md", ["pass `--branch <name>` to select a branch instance"]],
+  ["core.md", ["refuses a route that resolves to the worktree branch"]],
+  [
+    "native/install.md",
+    ["can restart an idle pool", "keeps the folders of an existing VM"],
+  ],
+  [
+    "native/full-reference.md",
+    [
+      "For a native-format project, use `--branch <name>`",
+      "restarts an idle pool",
+      "if a service or job mounts source and the machine grants access",
+    ],
+  ],
   ["reference/cli.md", ["--native-preflight"]],
   ["native/preflight.md", ["runtime_review.status", "ready: false"]],
   ["guides/proxy-network-repair.md", ["hack global up", "ok: null"]],
@@ -673,6 +694,7 @@ for (const file of [
 ] as const) {
   const text = await Bun.file(resolve(v5Root, file)).text();
   for (const contradiction of [
+    "A start from an unshared root is refused while the pool runs",
     "uses the Compose backend by default",
     "The standard stable Apple Silicon install includes it",
     "Stable v5 runs projects on the Compose backend",
@@ -690,7 +712,7 @@ for (const file of [
   ]) {
     if (text.replace(/\s+/g, " ").includes(contradiction)) {
       throw new Error(
-        `v5 doc contradicts current hack-next / conditional v5 default policy: ${file} contains "${contradiction}"`
+        `v5 doc contradicts current engine or folder selection: ${file} contains "${contradiction}"`
       );
     }
   }

@@ -21,8 +21,10 @@ hack ps
 ```
 
 The branch instance has its own hostnames such as
-`api.review-work.<project>.hack.local`. In a detached
-linked worktree without `--branch`, `hack ps` (Compose and native) and native
+`api.review-work.<project>.hack.local`.
+
+In a detached linked worktree with a Compose file and no `--branch`,
+`hack ps` (Compose and native) and native
 `hack status` list the base instance and every branch instance and mark which one
 this checkout maps to (Compose `hack status` lists registered projects and their
 branch instances), while state-changing and single-instance commands (`up`, `down`,

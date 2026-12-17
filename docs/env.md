@@ -1506,9 +1506,10 @@ Linked worktree behavior:
 - when a repo uses linked git worktrees, Hack prefers a shared key under the git common dir
 - sibling worktrees can decrypt the same committed secrets without manually copying gitignored files
 - if a checkout-local `.hack.secret.key` exists, it still wins for that checkout
-- `hack up` in a linked worktree auto-selects a branch instance (`worktree.auto_branch`); that
-  selection determines which instance's resolved env is the one actually injected, so keep the
-  key readable from every checkout that runs `hack up`
+- With a Compose file, `hack up` in a linked worktree uses the checked-out branch
+  by default (`worktree.auto_branch`). For a native-format project on the native
+  backend, pass `--branch <name>` to select a branch instance. Hack injects
+  the selected instance's environment. Keep its key readable from each checkout.
 
 Linked worktrees also read the primary checkout's eligible local YAML overrides
 (`hack.env.local.yaml`, or its legacy-compatible local-default path, and the selected

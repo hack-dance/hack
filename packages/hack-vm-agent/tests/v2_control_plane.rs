@@ -16,9 +16,10 @@ use hack_vm_agent::{
     system::SystemOps,
 };
 use hack_vm_protocol::{
-    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_CONTAINER_WAIT,
-    CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerSummary, DaemonKind,
-    DaemonLifecycle, Error, Request, Response,
+    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST,
+    CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT, CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY,
+    CAP_POWER, CAP_SOCKETS, ContainerStopSignal, ContainerSummary, DaemonKind, DaemonLifecycle,
+    Error, Request, Response,
     client::{
         ContainerExecSpec, ContainerRunSpec, ContainerStartSpec,
         ContainerWaitOutcome as ClientContainerWaitOutcome, DaemonState, GuestClient, Session,
@@ -599,6 +600,16 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
                 generation: 1,
                 timeout_ms: 100,
             },
+            Request::ContainerStopWithSignal {
+                id: "denied-web".into(),
+                grace_ms: 1_000,
+                signal: ContainerStopSignal::Int,
+            },
+            Request::ContainerStopKeepStateWithSignal {
+                id: "denied-web".into(),
+                grace_ms: 1_000,
+                signal: ContainerStopSignal::Int,
+            },
             Request::TcpForwardStart {
                 vsock_port: 5100,
                 guest_port: 8080,
@@ -632,7 +643,8 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
             | CAP_FS_NOTIFY
             | CAP_CONTAINER
             | CAP_CONTAINER_PERSIST
-            | CAP_CONTAINER_WAIT,
+            | CAP_CONTAINER_WAIT
+            | CAP_CONTAINER_STOP_SIGNAL,
         ALL_CAPABILITIES
     );
 

@@ -13,7 +13,9 @@
 //!    (`ContainerStart`, `ContainerExec` via `setns`, `ContainerPs`, `ContainerFreeze`,
 //!    `ContainerThaw`, `ContainerStop`).
 
-use hack_vm_protocol::{ContainerSummary, MAX_CONTAINER_OUTPUT_BYTES, Response};
+use hack_vm_protocol::{
+    ContainerStopSignal, ContainerSummary, MAX_CONTAINER_OUTPUT_BYTES, Response,
+};
 use std::{io, path::Path};
 
 /// Default `PATH` injected inside a container when the caller omits `PATH=...`.
@@ -288,6 +290,21 @@ pub trait ContainerOps: Send + Sync {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
+    /// Gracefully stop using an allowlisted OCI stop signal (`CAP_CONTAINER_STOP_SIGNAL`),
+    /// reap, and unmount a persistent container.
+    fn stop_container_with_signal(
+        &self,
+        id: &str,
+        grace_ms: u32,
+        signal: ContainerStopSignal,
+    ) -> io::Result<ContainerStopOutcome> {
+        if signal == ContainerStopSignal::Term {
+            self.stop_container(id, grace_ms)
+        } else {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
     /// Gracefully stop (`SIGTERM` then `SIGKILL`), reap, and unmount a persistent container
     /// while retaining its writable overlay upper layer for the next [`Self::start_container`]
     /// of the same container ID (`CAP_CONTAINER | CAP_CONTAINER_PERSIST`).
@@ -297,6 +314,21 @@ pub trait ContainerOps: Send + Sync {
         _grace_ms: u32,
     ) -> io::Result<ContainerStopOutcome> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// Gracefully stop using an allowlisted OCI stop signal while retaining the container's
+    /// writable overlay upper layer (`CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL`).
+    fn stop_container_keep_state_with_signal(
+        &self,
+        id: &str,
+        grace_ms: u32,
+        signal: ContainerStopSignal,
+    ) -> io::Result<ContainerStopOutcome> {
+        if signal == ContainerStopSignal::Term {
+            self.stop_container_keep_state(id, grace_ms)
+        } else {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
     }
 
     /// Atomically close admission for new container runs/starts/execs during shutdown.
@@ -674,6 +706,26 @@ pub fn handle_container_stop(ops: &dyn ContainerOps, id: String, grace_ms: u32) 
     }
 }
 
+/// Handle `Request::ContainerStopWithSignal` via an injectable [`ContainerOps`] runtime boundary.
+pub fn handle_container_stop_with_signal(
+    ops: &dyn ContainerOps,
+    id: String,
+    grace_ms: u32,
+    signal: ContainerStopSignal,
+) -> Response {
+    if !is_valid_container_id(&id) || grace_ms > MAX_CONTAINER_GRACE_MS {
+        return Response::Invalid {};
+    }
+    match ops.stop_container_with_signal(&id, grace_ms, signal) {
+        Ok(outcome) => Response::ContainerStopped {
+            id,
+            exit_code: outcome.exit_code.clamp(-128, 255),
+            stop_us: outcome.stop_us,
+        },
+        Err(err) => map_container_error(err),
+    }
+}
+
 /// Handle `Request::ContainerStartGen` via an injectable [`ContainerOps`] runtime boundary.
 pub fn handle_container_start_gen(ops: &dyn ContainerOps, input: ContainerStartInput) -> Response {
     if validate_container_start_input(&input).is_err() {
@@ -732,6 +784,26 @@ pub fn handle_container_stop_keep_state(
         return Response::Invalid {};
     }
     match ops.stop_container_keep_state(&id, grace_ms) {
+        Ok(outcome) => Response::ContainerStopped {
+            id,
+            exit_code: outcome.exit_code.clamp(-128, 255),
+            stop_us: outcome.stop_us,
+        },
+        Err(err) => map_container_error(err),
+    }
+}
+
+/// Handle `Request::ContainerStopKeepStateWithSignal` via an injectable [`ContainerOps`] runtime boundary.
+pub fn handle_container_stop_keep_state_with_signal(
+    ops: &dyn ContainerOps,
+    id: String,
+    grace_ms: u32,
+    signal: ContainerStopSignal,
+) -> Response {
+    if !is_valid_container_id(&id) || grace_ms > MAX_CONTAINER_GRACE_MS {
+        return Response::Invalid {};
+    }
+    match ops.stop_container_keep_state_with_signal(&id, grace_ms, signal) {
         Ok(outcome) => Response::ContainerStopped {
             id,
             exit_code: outcome.exit_code.clamp(-128, 255),
@@ -3457,14 +3529,37 @@ mod linux_runtime {
         }
     }
 
+    const fn container_stop_signal_to_libc(signal: super::ContainerStopSignal) -> libc::c_int {
+        match signal {
+            super::ContainerStopSignal::Term => libc::SIGTERM,
+            super::ContainerStopSignal::Int => libc::SIGINT,
+            super::ContainerStopSignal::Quit => libc::SIGQUIT,
+            super::ContainerStopSignal::Hup => libc::SIGHUP,
+            super::ContainerStopSignal::Usr1 => libc::SIGUSR1,
+            super::ContainerStopSignal::Usr2 => libc::SIGUSR2,
+        }
+    }
+
+    /// Terminate and reap a persistent container's processes using its pinned `pidfd`s and cgroup.
+    /// Defaults to `SIGTERM`; see [`terminate_persistent_container_with_signal`].
+    #[cfg(test)]
+    pub(super) fn terminate_persistent_container(ctr: &mut PersistentContainer, grace_ms: u32) {
+        terminate_persistent_container_with_signal(ctr, grace_ms, super::ContainerStopSignal::Term);
+    }
+
     /// Terminate and reap a persistent container's processes using its pinned `pidfd`s and cgroup.
     /// Does not unmount filesystems yet so caller can wait for in-flight execs to settle first.
     ///
-    /// During the graceful window, delivers `SIGTERM` strictly to container PID 1 so multi-process
-    /// supervisors (such as PostgreSQL postmaster or `init`) coordinate child shutdown cleanly
-    /// without sibling signal interference. If the grace deadline expires without exit, escalates
-    /// through `cgroup.kill` and `SIGKILL` before blocking `waitpid` reaps the monitor child.
-    pub(super) fn terminate_persistent_container(ctr: &mut PersistentContainer, grace_ms: u32) {
+    /// During the graceful window, delivers `stop_signal` strictly to container PID 1 so
+    /// multi-process supervisors (such as PostgreSQL postmaster with `SIGINT` or `init`)
+    /// coordinate child shutdown cleanly without sibling signal interference. If the grace
+    /// deadline expires without exit, escalates through `cgroup.kill` and `SIGKILL` before
+    /// blocking `waitpid` reaps the monitor child.
+    pub(super) fn terminate_persistent_container_with_signal(
+        ctr: &mut PersistentContainer,
+        grace_ms: u32,
+        stop_signal: super::ContainerStopSignal,
+    ) {
         ctr.refresh_exit_status();
 
         if matches!(ctr.exit_state, MonitorExitState::Unknown) {
@@ -3480,7 +3575,7 @@ mod linux_runtime {
         }
 
         if ctr.exit_state.is_running() {
-            // If frozen, thaw first so SIGTERM/SIGKILL can be delivered promptly.
+            // If frozen, thaw first so graceful stop/SIGKILL can be delivered promptly.
             if ctr.frozen
                 && let Some(ref cg) = ctr.cgroup_dir
             {
@@ -3490,11 +3585,12 @@ mod linux_runtime {
             }
 
             if grace_ms > 0 {
-                // Deliver SIGTERM strictly to container PID 1 via its pinned pidfd so PID 1
-                // coordinates graceful child teardown; stubborn descendants are escalated via
-                // `cgroup.kill` after `grace_ms`.
+                // Deliver the configured OCI stop signal strictly to container PID 1 via its
+                // pinned pidfd so PID 1 coordinates graceful child teardown; stubborn descendants
+                // are escalated via `cgroup.kill` after `grace_ms`.
+                let libc_sig = container_stop_signal_to_libc(stop_signal);
                 if let Some(ref pidfd) = ctr.container_pidfd {
-                    let _ = pidfd_send_signal(pidfd, libc::SIGTERM);
+                    let _ = pidfd_send_signal(pidfd, libc_sig);
                 }
 
                 let deadline = Instant::now() + Duration::from_millis(u64::from(grace_ms));
@@ -3584,9 +3680,10 @@ mod linux_runtime {
             had_stopping_slot: bool,
             grace_ms: u32,
             keep_state: bool,
+            stop_signal: super::ContainerStopSignal,
         ) -> io::Result<ContainerStopOutcome> {
             let stop_start = Instant::now();
-            terminate_persistent_container(&mut ctr, grace_ms);
+            terminate_persistent_container_with_signal(&mut ctr, grace_ms, stop_signal);
 
             // Drop pinned /proc and pidfd handles before mount cleanup.
             drop(ctr.proc_dir_fd);
@@ -4945,6 +5042,15 @@ mod linux_runtime {
         }
 
         fn stop_container(&self, id: &str, grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+            self.stop_container_with_signal(id, grace_ms, super::ContainerStopSignal::Term)
+        }
+
+        fn stop_container_with_signal(
+            &self,
+            id: &str,
+            grace_ms: u32,
+            signal: super::ContainerStopSignal,
+        ) -> io::Result<ContainerStopOutcome> {
             let (ctr, had_stopping_slot, stale_preserved_rw, quarantined_rw) = {
                 let mut state = self
                     .state
@@ -5001,13 +5107,26 @@ mod linux_runtime {
                 }
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             };
-            self.finish_stop_container(id, ctr, had_stopping_slot, grace_ms, false)
+            self.finish_stop_container(id, ctr, had_stopping_slot, grace_ms, false, signal)
         }
 
         fn stop_container_keep_state(
             &self,
             id: &str,
             grace_ms: u32,
+        ) -> io::Result<ContainerStopOutcome> {
+            self.stop_container_keep_state_with_signal(
+                id,
+                grace_ms,
+                super::ContainerStopSignal::Term,
+            )
+        }
+
+        fn stop_container_keep_state_with_signal(
+            &self,
+            id: &str,
+            grace_ms: u32,
+            signal: super::ContainerStopSignal,
         ) -> io::Result<ContainerStopOutcome> {
             let ctr = {
                 let mut state = self
@@ -5044,7 +5163,7 @@ mod linux_runtime {
                     }
                 }
             };
-            self.finish_stop_container(id, ctr, true, grace_ms, true)
+            self.finish_stop_container(id, ctr, true, grace_ms, true, signal)
         }
 
         fn close_admission(&self) {
@@ -5103,7 +5222,14 @@ mod linux_runtime {
                 };
 
                 for (id, ctr, had_stopping) in drained {
-                    let _ = self.finish_stop_container(&id, ctr, had_stopping, 500, false);
+                    let _ = self.finish_stop_container(
+                        &id,
+                        ctr,
+                        had_stopping,
+                        500,
+                        false,
+                        super::ContainerStopSignal::Term,
+                    );
                 }
                 for rw_dir in preserved_to_clean {
                     cleanup_rw_dir(&rw_dir);
@@ -7750,5 +7876,341 @@ mod tests {
         assert!(gen2.exited && gen2.exit_code == 0);
         assert!(runtime.stop_all_containers());
         assert_eq!(runtime.state.lock().unwrap().active_waiters, 0);
+    }
+
+    #[test]
+    fn handle_container_stop_with_signal_forwards_signal_validates_and_respects_default_trait() {
+        use std::sync::Mutex;
+
+        struct SignalMock {
+            calls: Mutex<Vec<(String, u32, ContainerStopSignal, bool)>>,
+        }
+        impl ContainerOps for SignalMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                unreachable!()
+            }
+            fn stop_container_with_signal(
+                &self,
+                id: &str,
+                grace_ms: u32,
+                signal: ContainerStopSignal,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), grace_ms, signal, false));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 42,
+                })
+            }
+            fn stop_container_keep_state_with_signal(
+                &self,
+                id: &str,
+                grace_ms: u32,
+                signal: ContainerStopSignal,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), grace_ms, signal, true));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 21,
+                })
+            }
+        }
+
+        let mock = SignalMock {
+            calls: Mutex::new(Vec::new()),
+        };
+        assert_eq!(
+            handle_container_stop_with_signal(
+                &mock,
+                "bad id".into(),
+                100,
+                ContainerStopSignal::Int
+            ),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            handle_container_stop_with_signal(
+                &mock,
+                "pg".into(),
+                MAX_CONTAINER_GRACE_MS + 1,
+                ContainerStopSignal::Int
+            ),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            handle_container_stop_with_signal(&mock, "pg".into(), 1_500, ContainerStopSignal::Int),
+            Response::ContainerStopped {
+                id: "pg".into(),
+                exit_code: 0,
+                stop_us: 42,
+            }
+        );
+        assert_eq!(
+            handle_container_stop_keep_state_with_signal(
+                &mock,
+                "pg".into(),
+                1_500,
+                ContainerStopSignal::Quit
+            ),
+            Response::ContainerStopped {
+                id: "pg".into(),
+                exit_code: 0,
+                stop_us: 21,
+            }
+        );
+        assert_eq!(
+            *mock.calls.lock().unwrap(),
+            vec![
+                ("pg".to_owned(), 1_500, ContainerStopSignal::Int, false),
+                ("pg".to_owned(), 1_500, ContainerStopSignal::Quit, true),
+            ]
+        );
+
+        // Default ContainerOps trait delegates Term to stop_container* and rejects non-Term
+        // with Unsupported (mapped to Invalid) rather than silently sending SIGTERM.
+        struct LegacyMock;
+        impl ContainerOps for LegacyMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                unreachable!()
+            }
+            fn stop_container(
+                &self,
+                _id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+            fn stop_container_keep_state(
+                &self,
+                _id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 11,
+                })
+            }
+        }
+        assert_eq!(
+            handle_container_stop_with_signal(
+                &LegacyMock,
+                "pg".into(),
+                100,
+                ContainerStopSignal::Term
+            ),
+            Response::ContainerStopped {
+                id: "pg".into(),
+                exit_code: 0,
+                stop_us: 10,
+            }
+        );
+        assert_eq!(
+            handle_container_stop_with_signal(
+                &LegacyMock,
+                "pg".into(),
+                100,
+                ContainerStopSignal::Int
+            ),
+            Response::Unknown {}
+        );
+        assert_eq!(
+            handle_container_stop_keep_state_with_signal(
+                &LegacyMock,
+                "pg".into(),
+                100,
+                ContainerStopSignal::Term
+            ),
+            Response::ContainerStopped {
+                id: "pg".into(),
+                exit_code: 0,
+                stop_us: 11,
+            }
+        );
+        assert_eq!(
+            handle_container_stop_keep_state_with_signal(
+                &LegacyMock,
+                "pg".into(),
+                100,
+                ContainerStopSignal::Int
+            ),
+            Response::Unknown {}
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminate_persistent_container_with_signal_delivers_oci_stop_signal_to_pid1() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::time::{Duration, Instant};
+
+        extern "C" fn exit_zero_handler(_: libc::c_int) {
+            unsafe { libc::_exit(0) };
+        }
+        extern "C" fn exit_42_handler(_: libc::c_int) {
+            unsafe { libc::_exit(42) };
+        }
+
+        // Spawn monitor -> PID 1 child that ignores SIGTERM and either traps `trap_sig` to exit
+        // with `exit_code` or ignores `trap_sig` as well to test escalation.
+        fn spawn_signal_test_pair(
+            trap_sig: libc::c_int,
+            handler: Option<extern "C" fn(libc::c_int)>,
+        ) -> (libc::pid_t, libc::pid_t) {
+            let mut pid_fds = [0 as libc::c_int; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(pid_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            let mut ready_fds = [0 as libc::c_int; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(ready_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            let monitor_pid = unsafe { libc::fork() };
+            assert!(monitor_pid >= 0);
+            if monitor_pid == 0 {
+                unsafe {
+                    libc::close(pid_fds[0]);
+                    libc::close(ready_fds[0]);
+                    let _ = libc::setsid();
+                    let child_pid = libc::fork();
+                    if child_pid < 0 {
+                        libc::_exit(99);
+                    }
+                    if child_pid == 0 {
+                        libc::close(pid_fds[1]);
+                        let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+                        // Ignore SIGTERM (models PostgreSQL Smart Shutdown stall on active clients).
+                        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                        match handler {
+                            Some(h) => {
+                                let mut sa: libc::sigaction = std::mem::zeroed();
+                                sa.sa_sigaction = h as *const () as usize;
+                                libc::sigemptyset(&mut sa.sa_mask);
+                                libc::sigaction(trap_sig, &sa, std::ptr::null_mut());
+                            }
+                            None => {
+                                libc::signal(trap_sig, libc::SIG_IGN);
+                            }
+                        }
+                        let _ = libc::write(ready_fds[1], b"r".as_ptr().cast(), 1);
+                        libc::close(ready_fds[1]);
+                        loop {
+                            libc::pause();
+                        }
+                    }
+                    libc::close(ready_fds[1]);
+                    let pid_bytes = (child_pid as i32).to_be_bytes();
+                    let _ = libc::write(pid_fds[1], pid_bytes.as_ptr().cast(), 4);
+                    libc::close(pid_fds[1]);
+                    let mut st: libc::c_int = 0;
+                    loop {
+                        let rc = libc::waitpid(child_pid, &mut st, 0);
+                        if rc < 0 {
+                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            libc::_exit(1);
+                        }
+                        break;
+                    }
+                    if libc::WIFEXITED(st) {
+                        libc::_exit(libc::WEXITSTATUS(st));
+                    }
+                    if libc::WIFSIGNALED(st) {
+                        libc::_exit(128 + libc::WTERMSIG(st));
+                    }
+                    libc::_exit(1);
+                }
+            }
+            let pid_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(pid_fds[0]) };
+            let ready_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(ready_fds[0]) };
+            unsafe {
+                libc::close(pid_fds[1]);
+                libc::close(ready_fds[1]);
+            }
+            let mut pid_buf = [0u8; 4];
+            let n = unsafe { libc::read(pid_r.as_raw_fd(), pid_buf.as_mut_ptr().cast(), 4) };
+            assert_eq!(n, 4);
+            let mut rb = [0u8; 1];
+            let rn = unsafe { libc::read(ready_r.as_raw_fd(), rb.as_mut_ptr().cast(), 1) };
+            assert_eq!(rn, 1);
+            (monitor_pid, i32::from_be_bytes(pid_buf) as libc::pid_t)
+        }
+
+        // Case 1: SIGINT fast-shutdown (ignores SIGTERM, exits 0 immediately on SIGINT).
+        let (mon1, child1) = spawn_signal_test_pair(libc::SIGINT, Some(exit_zero_handler));
+        let mon1_pidfd = linux_runtime::pidfd_open_cloexec(mon1).expect("pidfd_open monitor 1");
+        let child1_pidfd = linux_runtime::pidfd_open_cloexec(child1).expect("pidfd_open child 1");
+        let mut ctr1 = linux_runtime::PersistentContainer::new_for_test(
+            mon1,
+            Some(mon1_pidfd),
+            child1,
+            Some(child1_pidfd),
+        );
+        let t1 = Instant::now();
+        linux_runtime::terminate_persistent_container_with_signal(
+            &mut ctr1,
+            2_000,
+            ContainerStopSignal::Int,
+        );
+        assert_eq!(ctr1.exit_code_for_test(), Some(0));
+        assert!(
+            t1.elapsed() < Duration::from_millis(500),
+            "SIGINT stop should finish immediately without waiting grace_ms, took {:?}",
+            t1.elapsed()
+        );
+        let mut st = 0;
+        assert_eq!(unsafe { libc::waitpid(mon1, &mut st, libc::WNOHANG) }, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+
+        // Case 2: SIGUSR1 custom trap exits 42 immediately.
+        let (mon2, child2) = spawn_signal_test_pair(libc::SIGUSR1, Some(exit_42_handler));
+        let mon2_pidfd = linux_runtime::pidfd_open_cloexec(mon2).expect("pidfd_open monitor 2");
+        let child2_pidfd = linux_runtime::pidfd_open_cloexec(child2).expect("pidfd_open child 2");
+        let mut ctr2 = linux_runtime::PersistentContainer::new_for_test(
+            mon2,
+            Some(mon2_pidfd),
+            child2,
+            Some(child2_pidfd),
+        );
+        let t2 = Instant::now();
+        linux_runtime::terminate_persistent_container_with_signal(
+            &mut ctr2,
+            2_000,
+            ContainerStopSignal::Usr1,
+        );
+        assert_eq!(ctr2.exit_code_for_test(), Some(42));
+        assert!(t2.elapsed() < Duration::from_millis(500));
+
+        // Case 3: Child ignoring SIGINT waits out grace_ms then escalates to SIGKILL (137).
+        let (mon3, child3) = spawn_signal_test_pair(libc::SIGINT, None);
+        let mon3_pidfd = linux_runtime::pidfd_open_cloexec(mon3).expect("pidfd_open monitor 3");
+        let child3_pidfd = linux_runtime::pidfd_open_cloexec(child3).expect("pidfd_open child 3");
+        let mut ctr3 = linux_runtime::PersistentContainer::new_for_test(
+            mon3,
+            Some(mon3_pidfd),
+            child3,
+            Some(child3_pidfd),
+        );
+        let t3 = Instant::now();
+        linux_runtime::terminate_persistent_container_with_signal(
+            &mut ctr3,
+            35,
+            ContainerStopSignal::Int,
+        );
+        assert_eq!(ctr3.exit_code_for_test(), Some(137));
+        assert!(t3.elapsed() >= Duration::from_millis(30));
     }
 }

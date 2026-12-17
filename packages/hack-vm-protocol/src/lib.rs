@@ -34,6 +34,9 @@ pub const CAP_CONTAINER_PERSIST: u64 = 1 << 7;
 /// Generation-bound event-driven persistent container exit waits
 /// (`ContainerStartGen`, `ContainerWait`).
 pub const CAP_CONTAINER_WAIT: u64 = 1 << 8;
+/// Allowlisted OCI graceful stop signals for persistent containers
+/// (`ContainerStopWithSignal`, `ContainerStopKeepStateWithSignal`).
+pub const CAP_CONTAINER_STOP_SIGNAL: u64 = 1 << 9;
 /// Bitmask of all implemented v2 capabilities.
 pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_DAEMON
@@ -43,7 +46,8 @@ pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_FS_NOTIFY
     | CAP_CONTAINER
     | CAP_CONTAINER_PERSIST
-    | CAP_CONTAINER_WAIT;
+    | CAP_CONTAINER_WAIT
+    | CAP_CONTAINER_STOP_SIGNAL;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -144,6 +148,57 @@ pub enum Signal {
     Interrupt,
     Terminate,
     Kill,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// Allowlisted OCI graceful stop signals delivered strictly to container PID 1
+/// (`CAP_CONTAINER_STOP_SIGNAL`).
+///
+/// Uncatchable signals (`SIGKILL`, `SIGSTOP`) and arbitrary numeric signal values are excluded so
+/// graceful termination preserves supervisor/database shutdown semantics and wire portability.
+pub enum ContainerStopSignal {
+    /// `SIGTERM` (default OCI stop signal).
+    #[default]
+    Term,
+    /// `SIGINT` (e.g. PostgreSQL fast shutdown).
+    Int,
+    /// `SIGQUIT` (e.g. nginx graceful shutdown).
+    Quit,
+    /// `SIGHUP`.
+    Hup,
+    /// `SIGUSR1`.
+    Usr1,
+    /// `SIGUSR2`.
+    Usr2,
+}
+
+impl ContainerStopSignal {
+    /// Parse a strict OCI/Compose stop signal name (`SIGTERM`/`TERM`, `SIGINT`/`INT`,
+    /// `SIGQUIT`/`QUIT`, `SIGHUP`/`HUP`, `SIGUSR1`/`USR1`, `SIGUSR2`/`USR2`).
+    /// Rejects `SIGKILL`, `SIGSTOP`, numeric signal values, whitespace, and unknown names.
+    pub fn parse_oci_name(raw: &str) -> Option<Self> {
+        match raw {
+            "SIGTERM" | "TERM" => Some(Self::Term),
+            "SIGINT" | "INT" => Some(Self::Int),
+            "SIGQUIT" | "QUIT" => Some(Self::Quit),
+            "SIGHUP" | "HUP" => Some(Self::Hup),
+            "SIGUSR1" | "USR1" => Some(Self::Usr1),
+            "SIGUSR2" | "USR2" => Some(Self::Usr2),
+            _ => None,
+        }
+    }
+
+    /// Canonical uppercase POSIX/OCI signal name (`"SIGTERM"`, `"SIGINT"`, ...).
+    pub const fn as_oci_name(self) -> &'static str {
+        match self {
+            Self::Term => "SIGTERM",
+            Self::Int => "SIGINT",
+            Self::Quit => "SIGQUIT",
+            Self::Hup => "SIGHUP",
+            Self::Usr1 => "SIGUSR1",
+            Self::Usr2 => "SIGUSR2",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Independently retained process output.
@@ -591,7 +646,13 @@ messages!(Request,1;
     /// boot-scoped generation identifier (v2, requires `CAP_CONTAINER | CAP_CONTAINER_WAIT`).
     36=>ContainerStartGen{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32},
     /// Block up to `timeout_ms` until container `(id, generation)` exits (v2, requires `CAP_CONTAINER | CAP_CONTAINER_WAIT`).
-    37=>ContainerWait{id:ContainerId,generation:ContainerGeneration,timeout_ms:ContainerWaitTimeoutMs}
+    37=>ContainerWait{id:ContainerId,generation:ContainerGeneration,timeout_ms:ContainerWaitTimeoutMs},
+    /// Gracefully stop and clean up a persistent container using an allowlisted OCI stop signal
+    /// (v2, requires `CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL`).
+    38=>ContainerStopWithSignal{id:ContainerId,grace_ms:ContainerGraceMs,signal:ContainerStopSignalCode},
+    /// Gracefully stop a persistent container using an allowlisted OCI stop signal while retaining
+    /// its writable overlay upper layer (v2, requires `CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL`).
+    39=>ContainerStopKeepStateWithSignal{id:ContainerId,grace_ms:ContainerGraceMs,signal:ContainerStopSignalCode}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -706,6 +767,10 @@ impl Request {
             Self::ContainerStopKeepState { .. } => CAP_CONTAINER | CAP_CONTAINER_PERSIST,
             Self::ContainerStartGen { .. } | Self::ContainerWait { .. } => {
                 CAP_CONTAINER | CAP_CONTAINER_WAIT
+            }
+            Self::ContainerStopWithSignal { .. } => CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL,
+            Self::ContainerStopKeepStateWithSignal { .. } => {
+                CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL
             }
         }
     }

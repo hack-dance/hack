@@ -1,4 +1,7 @@
-use super::{ContainerSummary, DaemonKind, DaemonLifecycle, Error, Handle, Signal, Stream};
+use super::{
+    ContainerStopSignal, ContainerSummary, DaemonKind, DaemonLifecycle, Error, Handle, Signal,
+    Stream,
+};
 
 pub fn take<'a>(r: &mut &'a [u8], n: usize) -> Result<&'a [u8], Error> {
     let (value, rest) = r.split_at_checked(n).ok_or(Error::Invalid)?;
@@ -297,6 +300,16 @@ const OFF: bool = false;
 const ON: bool = true;
 choice!(Flag,bool;0=>OFF,1=>ON);
 choice!(SignalCode,Signal;1=>Signal::Interrupt,2=>Signal::Terminate,3=>Signal::Kill);
+choice!(
+    ContainerStopSignalCode,
+    ContainerStopSignal;
+    1 => ContainerStopSignal::Term,
+    2 => ContainerStopSignal::Int,
+    3 => ContainerStopSignal::Quit,
+    4 => ContainerStopSignal::Hup,
+    5 => ContainerStopSignal::Usr1,
+    6 => ContainerStopSignal::Usr2
+);
 choice!(StreamCode,Stream;1=>Stream::Stdout,2=>Stream::Stderr);
 choice!(DaemonKindCode,DaemonKind;1=>DaemonKind::Dockerd,2=>DaemonKind::Containerd,3=>DaemonKind::Buildkitd);
 choice!(DaemonLifecycleCode,DaemonLifecycle;1=>DaemonLifecycle::Stopped,2=>DaemonLifecycle::Starting,3=>DaemonLifecycle::Running,4=>DaemonLifecycle::Quiescing);

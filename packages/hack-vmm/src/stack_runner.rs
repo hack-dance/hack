@@ -43,8 +43,8 @@ use crate::{
     },
 };
 use hack_vm_protocol::{
-    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_CONTAINER_WAIT, CAP_MEMORY, CAP_POWER,
-    CAP_SOCKETS,
+    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL,
+    CAP_CONTAINER_WAIT, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerStopSignal,
     client::{ContainerExecSpec, ContainerStartSpec, ContainerWaitOutcome, GuestClient, Session},
 };
 use serde::{Deserialize, Serialize};
@@ -208,6 +208,29 @@ pub struct StackServiceSpec {
     /// starting dependent waves (`depends_on: service_completed_successfully`).
     #[serde(default)]
     pub wait_for_exit: bool,
+    /// Optional OCI graceful stop signal delivered strictly to container PID 1 on restart/down
+    /// (`SIGTERM`/`TERM`, `SIGINT`/`INT`, `SIGQUIT`/`QUIT`, `SIGHUP`/`HUP`, `SIGUSR1`/`USR1`,
+    /// `SIGUSR2`/`USR2`). Defaults to `SIGTERM` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+}
+
+impl StackServiceSpec {
+    /// Resolve and strictly validate the configured OCI stop signal (defaulting to `SIGTERM`).
+    pub fn resolved_stop_signal(&self) -> Result<ContainerStopSignal, VmmError> {
+        let Some(raw) = self.stop_signal.as_deref() else {
+            return Ok(ContainerStopSignal::Term);
+        };
+        ContainerStopSignal::parse_oci_name(raw).ok_or_else(|| {
+            VmmError::invalid_input(
+                "services.stop_signal",
+                format!(
+                    "service '{}' specifies unsupported stop_signal '{}' (allowed: SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGUSR1, SIGUSR2)",
+                    self.id, raw
+                ),
+            )
+        })
+    }
 }
 
 /// Multi-service direct EROFS microVM stack manifest loaded by `hack-vmm stack up`.
@@ -297,6 +320,9 @@ pub struct StackServiceState {
     /// during bootstrap or restart and have no live process to freeze or thaw.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub completed_init: bool,
+    /// Canonical OCI graceful stop signal persisted for `stack down` (`"SIGINT"`, `"SIGQUIT"`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
 }
 
 /// Persisted runtime state stored atomically at `<state_dir>/stack-state.json`.
@@ -867,6 +893,7 @@ impl StackManifest {
                     ),
                 ));
             }
+            let _ = svc.resolved_stop_signal()?;
         }
 
         // Validate dependency graph acyclicity & existence.
@@ -1943,6 +1970,14 @@ fn start_stack_container(
         workdir: svc.workdir.clone(),
         memory_max_mib: svc.memory_max_mib.unwrap_or(0),
     };
+    let persisted_stop_signal = svc
+        .stop_signal
+        .as_deref()
+        .map(|_| {
+            svc.resolved_stop_signal()
+                .map(|sig| sig.as_oci_name().to_owned())
+        })
+        .transpose()?;
     if svc.wait_for_exit && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT) {
         let started = session
             .container_start_gen(spec)
@@ -1956,6 +1991,7 @@ fn start_stack_container(
                 start_us: started.start_us,
                 health_checked: false,
                 completed_init: false,
+                stop_signal: persisted_stop_signal,
             },
             Some(started.generation),
         ))
@@ -1972,6 +2008,7 @@ fn start_stack_container(
                 start_us: started.start_us,
                 health_checked: false,
                 completed_init: false,
+                stop_signal: persisted_stop_signal,
             },
             None,
         ))
@@ -2097,6 +2134,9 @@ fn bootstrap_stack_session_until(
             required: CAP_SOCKETS,
             negotiated: session.capabilities,
         });
+    }
+    for svc in &manifest.services {
+        let _ = svc.resolved_stop_signal()?;
     }
 
     let deadline = Instant::now() + timeout;
@@ -3216,6 +3256,7 @@ fn remaining_budget(
 fn stop_if_present(
     session: &mut Session<'_>,
     service_id: &str,
+    stop_signal: ContainerStopSignal,
     deadline: Instant,
 ) -> Result<(), VmmError> {
     let remaining = remaining_budget(
@@ -3230,7 +3271,14 @@ fn stop_if_present(
     )
     .unwrap_or(DEFAULT_CONTAINER_STOP_GRACE_MS);
     session.set_timeout(remaining);
-    match session.container_stop_keep_state(service_id, grace_ms) {
+    let result = if stop_signal != ContainerStopSignal::Term
+        && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL)
+    {
+        session.container_stop_keep_state_with_signal(service_id, grace_ms, stop_signal)
+    } else {
+        session.container_stop_keep_state(service_id, grace_ms)
+    };
+    match result {
         Ok(
             hack_vm_protocol::client::ContainerStopKeepStateOutcome::Stopped(_)
             | hack_vm_protocol::client::ContainerStopKeepStateOutcome::Absent,
@@ -3247,6 +3295,84 @@ fn stop_if_present(
             context: "stopping stack service container for restart",
             source,
         }),
+    }
+}
+
+fn resolve_down_stop_plan(
+    state_dir: &Path,
+    state: &StackState,
+) -> (Vec<String>, BTreeMap<String, ContainerStopSignal>) {
+    let mut signals = BTreeMap::new();
+    let mut order = state.service_order.clone();
+    // Recover configured signals (and topological service order for provisional startup states
+    // where `service_order` has not been published yet) from the digest-verified admitted
+    // manifest first so even interrupted bootstrap or partial restart preserves OCI stop signals.
+    if let Ok(manifest) =
+        load_admitted_manifest(state_dir, state.admitted_manifest_sha256.as_deref())
+    {
+        if order.is_empty() {
+            order = topological_service_order(&manifest.services)
+                .map(|idxs| {
+                    idxs.into_iter()
+                        .map(|idx| manifest.services[idx].id.clone())
+                        .collect()
+                })
+                .unwrap_or_else(|_| manifest.services.iter().map(|s| s.id.clone()).collect());
+        }
+        for svc in &manifest.services {
+            if let Ok(sig) = svc.resolved_stop_signal()
+                && sig != ContainerStopSignal::Term
+            {
+                signals.insert(svc.id.clone(), sig);
+            }
+        }
+    }
+    for svc in &state.services {
+        if let Some(sig) = svc
+            .stop_signal
+            .as_deref()
+            .and_then(ContainerStopSignal::parse_oci_name)
+        {
+            signals.insert(svc.id.clone(), sig);
+        }
+    }
+    (order, signals)
+}
+
+fn stop_services_for_down(
+    session: &mut Session<'_>,
+    state_dir: &Path,
+    state: &StackState,
+    grace_ms: u32,
+) -> Vec<String> {
+    let (service_order, stop_signals) = resolve_down_stop_plan(state_dir, state);
+    let mut stopped = Vec::new();
+    for id in service_order.iter().rev() {
+        let sig = stop_signals
+            .get(id.as_str())
+            .copied()
+            .unwrap_or(ContainerStopSignal::Term);
+        if stop_container_for_down(session, id, sig, grace_ms) {
+            stopped.push(id.clone());
+        }
+    }
+    stopped
+}
+
+fn stop_container_for_down(
+    session: &mut Session<'_>,
+    service_id: &str,
+    stop_signal: ContainerStopSignal,
+    grace_ms: u32,
+) -> bool {
+    if stop_signal != ContainerStopSignal::Term
+        && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL)
+    {
+        session
+            .container_stop_with_signal(service_id, grace_ms, stop_signal)
+            .is_ok()
+    } else {
+        session.container_stop(service_id, grace_ms).is_ok()
     }
 }
 
@@ -3286,6 +3412,13 @@ fn restart_stack_session_until(
         topological_service_waves(&manifest.services)?
     };
 
+    // Prevalidate every targeted service's stop_signal before stopping any container.
+    for wave in &waves {
+        for &idx in wave {
+            let _ = manifest.services[idx].resolved_stop_signal()?;
+        }
+    }
+
     // Stop target services in reverse topological wave order before restarting.
     let mut stopped_ids = Vec::new();
     for wave in waves.iter().rev() {
@@ -3297,8 +3430,10 @@ fn restart_stack_session_until(
                     "interrupted while stopping stack services for restart",
                 ));
             }
-            let id = &manifest.services[idx].id;
-            if let Err(err) = stop_if_present(session, id, deadline) {
+            let svc = &manifest.services[idx];
+            let id = &svc.id;
+            let stop_signal = svc.resolved_stop_signal()?;
+            if let Err(err) = stop_if_present(session, id, stop_signal, deadline) {
                 if !stopped_ids.is_empty() {
                     let _ = on_stopped(&stopped_ids);
                 }
@@ -3589,14 +3724,12 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
             && let Ok(mut session) = Session::ready(&stream, rpc_timeout)
         {
             if session.has_capability(CAP_CONTAINER) {
-                for id in state.service_order.iter().rev() {
-                    if session
-                        .container_stop(id, DEFAULT_CONTAINER_STOP_GRACE_MS)
-                        .is_ok()
-                    {
-                        containers_stopped.push(id.clone());
-                    }
-                }
+                containers_stopped.extend(stop_services_for_down(
+                    &mut session,
+                    state_dir,
+                    &state,
+                    DEFAULT_CONTAINER_STOP_GRACE_MS,
+                ));
             }
             if session.has_capability(CAP_SOCKETS) {
                 for fwd in &state.forwards {
@@ -3765,6 +3898,7 @@ mod tests {
                     health_http_path: Some("/healthz".to_owned()),
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "db".to_owned(),
@@ -3782,6 +3916,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
             ],
         }
@@ -4833,6 +4968,7 @@ mod tests {
             health_http_path: None,
             health_exec_argv: None,
             wait_for_exit: false,
+            stop_signal: None,
         };
         let services = vec![
             make_svc("web", &["migrate", "cache"]),
@@ -5132,6 +5268,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: Some(vec!["pg_isready".to_owned()]),
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "cache".to_owned(),
@@ -5145,6 +5282,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "migrate".to_owned(),
@@ -5158,6 +5296,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: true,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -5171,6 +5310,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
             ],
         };
@@ -5464,6 +5604,7 @@ mod tests {
                     start_us: 1,
                     health_checked: false,
                     completed_init: false,
+                    stop_signal: None,
                 },
                 StackServiceState {
                     id: "api".to_owned(),
@@ -5473,6 +5614,7 @@ mod tests {
                     start_us: 1,
                     health_checked: false,
                     completed_init: false,
+                    stop_signal: None,
                 },
             ],
             forwards: Vec::new(),
@@ -5719,6 +5861,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "migrate".to_owned(),
@@ -5732,6 +5875,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: true,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -5745,6 +5889,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
             ],
         };
@@ -6745,6 +6890,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: true,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -6758,6 +6904,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
             ],
         };
@@ -6948,6 +7095,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: true,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -6961,6 +7109,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
             ],
         };
@@ -7080,6 +7229,7 @@ mod tests {
                 health_http_path: None,
                 health_exec_argv: None,
                 wait_for_exit: true,
+                stop_signal: None,
             }],
         };
 
@@ -7172,6 +7322,445 @@ mod tests {
         drop(sess3);
         drop(st3);
         server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_stop_signal_validates_persists_canonical_name_and_falls_back_on_legacy_agent() {
+        use std::sync::Mutex;
+
+        struct RecordingStopContainers {
+            stops: Mutex<Vec<(String, Option<ContainerStopSignal>, bool)>>,
+        }
+        impl ContainerOps for RecordingStopContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                unreachable!()
+            }
+            fn start_container(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                Ok(ContainerStartOutcome {
+                    pid: 101,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 5,
+                    start_us: 20,
+                })
+            }
+            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                self.stops
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), None, false));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+            fn stop_container_with_signal(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+                signal: ContainerStopSignal,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stops
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), Some(signal), false));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+            fn stop_container_keep_state(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stops.lock().unwrap().push((id.to_owned(), None, true));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+            fn stop_container_keep_state_with_signal(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+                signal: ContainerStopSignal,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stops
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), Some(signal), true));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+        }
+
+        let dir = short_temp_dir("hvm-stopsig");
+        let make_manifest = |pg_sig: Option<&str>| StackManifest {
+            name: "stop-sig".into(),
+            cpus: 2,
+            memory_mib: 256,
+            rootfs: Some(dir.join("rootfs")),
+            agent: None,
+            owner_token: None,
+            disks: vec![],
+            shares: vec![],
+            services: vec![
+                StackServiceSpec {
+                    id: "postgres".into(),
+                    erofs_devices: vec!["/dev/vdb".into()],
+                    argv: vec!["/usr/bin/postgres".into()],
+                    env: vec![],
+                    workdir: "/".into(),
+                    memory_max_mib: None,
+                    depends_on: vec![],
+                    ports: vec![],
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: pg_sig.map(str::to_owned),
+                },
+                StackServiceSpec {
+                    id: "web".into(),
+                    erofs_devices: vec!["/dev/vdc".into()],
+                    argv: vec!["/usr/bin/web".into()],
+                    env: vec![],
+                    workdir: "/".into(),
+                    memory_max_mib: None,
+                    depends_on: vec!["postgres".into()],
+                    ports: vec![],
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: None,
+                },
+            ],
+        };
+
+        // 1. Validation accepts allowlisted OCI stop signals and rejects unsafe/invalid values.
+        for good in [
+            "SIGINT", "INT", "SIGQUIT", "SIGHUP", "SIGUSR1", "SIGUSR2", "SIGTERM",
+        ] {
+            make_manifest(Some(good))
+                .validate(&dir)
+                .unwrap_or_else(|e| panic!("expected valid stop_signal {good}: {e}"));
+        }
+        for bad in ["SIGKILL", "KILL", "SIGSTOP", "9", "", "SIGFOO"] {
+            assert!(
+                make_manifest(Some(bad)).validate(&dir).is_err(),
+                "expected invalid stop_signal {bad:?} to fail validation"
+            );
+        }
+
+        // 2. Negotiated CAP_CONTAINER_STOP_SIGNAL persists canonical "SIGINT" and dispatches
+        //    ContainerStopKeepStateWithSignal / ContainerStopWithSignal for non-SIGTERM services,
+        //    while default SIGTERM services keep legacy stop RPCs.
+        let manifest = make_manifest(Some("INT"));
+        let containers = Arc::new(RecordingStopContainers {
+            stops: Mutex::new(Vec::new()),
+        });
+        let sock = dir.join("agent.sock");
+        let agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-a000-000000000088".into(),
+                "00000000-0000-4000-a000-00000000008a".into(),
+                "6.18.60".into(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(containers.clone()),
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server_agent = Arc::clone(&agent);
+        let server = thread::spawn(move || {
+            let _ = serve_listener(listener, server_agent);
+        });
+
+        let stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
+        let report =
+            bootstrap_stack_session(&mut session, &manifest, &[], Duration::from_secs(2)).unwrap();
+        let pg_state = report
+            .services
+            .iter()
+            .find(|s| s.id == "postgres")
+            .expect("postgres state");
+        assert_eq!(pg_state.stop_signal.as_deref(), Some("SIGINT"));
+        let web_state = report
+            .services
+            .iter()
+            .find(|s| s.id == "web")
+            .expect("web state");
+        assert_eq!(web_state.stop_signal, None);
+
+        let mut restarted = Vec::new();
+        restart_stack_session_until(
+            &mut session,
+            &manifest,
+            &[],
+            None,
+            Duration::from_secs(2),
+            None,
+            &mut |_| Ok(()),
+            &mut restarted,
+        )
+        .unwrap();
+        assert!(stop_container_for_down(
+            &mut session,
+            "postgres",
+            ContainerStopSignal::Int,
+            1_000,
+        ));
+        assert!(stop_container_for_down(
+            &mut session,
+            "web",
+            ContainerStopSignal::Term,
+            1_000,
+        ));
+        assert_eq!(
+            *containers.stops.lock().unwrap(),
+            vec![
+                ("web".to_owned(), None, true),
+                ("postgres".to_owned(), Some(ContainerStopSignal::Int), true),
+                ("postgres".to_owned(), Some(ContainerStopSignal::Int), false),
+                ("web".to_owned(), None, false),
+            ]
+        );
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+
+        // 3. Legacy agent without CAP_CONTAINER_STOP_SIGNAL falls back cleanly to legacy stop RPCs.
+        containers.stops.lock().unwrap().clear();
+        let legacy_sock = dir.join("legacy.sock");
+        let legacy_caps = hack_vm_protocol::ALL_CAPABILITIES & !CAP_CONTAINER_STOP_SIGNAL;
+        let legacy_agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-a000-000000000089".into(),
+                "00000000-0000-4000-a000-00000000008b".into(),
+                "6.18.60".into(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(containers.clone()),
+        );
+        let legacy_listener = UnixListener::bind(&legacy_sock).unwrap();
+        let legacy_srv_agent = Arc::clone(&legacy_agent);
+        let legacy_server = thread::spawn(move || {
+            let _ = serve_listener(legacy_listener, legacy_srv_agent);
+        });
+
+        let legacy_stream = connect_ready_agent(&legacy_sock, Duration::from_secs(2)).unwrap();
+        let mut legacy_session = Session::offer(
+            &legacy_stream,
+            Duration::from_secs(2),
+            (1, hack_vm_protocol::VERSION),
+            legacy_caps,
+        )
+        .unwrap();
+        assert!(!legacy_session.has_capability(CAP_CONTAINER_STOP_SIGNAL));
+        let mut legacy_restarted = Vec::new();
+        restart_stack_session_until(
+            &mut legacy_session,
+            &manifest,
+            &[],
+            Some("postgres"),
+            Duration::from_secs(2),
+            None,
+            &mut |_| Ok(()),
+            &mut legacy_restarted,
+        )
+        .unwrap();
+        assert!(stop_container_for_down(
+            &mut legacy_session,
+            "postgres",
+            ContainerStopSignal::Int,
+            1_000,
+        ));
+        assert_eq!(
+            *containers.stops.lock().unwrap(),
+            vec![
+                ("postgres".to_owned(), None, true),
+                ("postgres".to_owned(), None, false),
+            ]
+        );
+        let _ = legacy_session.shutdown(false);
+        drop(legacy_session);
+        drop(legacy_stream);
+        legacy_server.join().unwrap();
+
+        // 4. P2-2 regression: direct bootstrap/restart session calls prevalidate every targeted
+        //    service's stop_signal before issuing ANY start or stop RPC.
+        {
+            struct ZeroRpcContainers {
+                starts: std::sync::atomic::AtomicUsize,
+                stops: std::sync::atomic::AtomicUsize,
+            }
+            impl ContainerOps for ZeroRpcContainers {
+                fn run_container(
+                    &self,
+                    _input: &ContainerRunInput,
+                ) -> io::Result<ContainerRunOutcome> {
+                    unreachable!()
+                }
+                fn start_container(
+                    &self,
+                    _input: &ContainerStartInput,
+                ) -> io::Result<ContainerStartOutcome> {
+                    self.starts.fetch_add(1, Ordering::SeqCst);
+                    unreachable!("prevalidation must reject before start_container")
+                }
+                fn stop_container(
+                    &self,
+                    _id: &str,
+                    _grace_ms: u32,
+                ) -> io::Result<ContainerStopOutcome> {
+                    self.stops.fetch_add(1, Ordering::SeqCst);
+                    unreachable!("prevalidation must reject before stop_container")
+                }
+                fn stop_container_keep_state(
+                    &self,
+                    _id: &str,
+                    _grace_ms: u32,
+                ) -> io::Result<ContainerStopOutcome> {
+                    self.stops.fetch_add(1, Ordering::SeqCst);
+                    unreachable!("prevalidation must reject before stop_container_keep_state")
+                }
+            }
+
+            let zero_ops = Arc::new(ZeroRpcContainers {
+                starts: std::sync::atomic::AtomicUsize::new(0),
+                stops: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let z_sock = dir.join("preval.sock");
+            let z_agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-a000-000000000090".into(),
+                    "00000000-0000-4000-a000-000000000091".into(),
+                    "6.18.60".into(),
+                    Arc::new(FakeSystem::new(&dir)),
+                )
+                .with_containers(zero_ops.clone()),
+            );
+            let z_listener = UnixListener::bind(&z_sock).unwrap();
+            let z_srv = thread::spawn(move || {
+                let _ = serve_listener(z_listener, z_agent);
+            });
+            let z_stream = connect_ready_agent(&z_sock, Duration::from_secs(2)).unwrap();
+            let mut z_sess = Session::ready(&z_stream, Duration::from_secs(2)).unwrap();
+
+            // `web` (stopped first in reverse wave order) is valid, `postgres` (later) is invalid.
+            let bad_manifest = make_manifest(Some("SIGKILL"));
+            assert!(
+                bootstrap_stack_session(&mut z_sess, &bad_manifest, &[], Duration::from_secs(2))
+                    .is_err()
+            );
+            let mut out = Vec::new();
+            assert!(
+                restart_stack_session_until(
+                    &mut z_sess,
+                    &bad_manifest,
+                    &[],
+                    None,
+                    Duration::from_secs(2),
+                    None,
+                    &mut |_| Ok(()),
+                    &mut out,
+                )
+                .is_err()
+            );
+            assert_eq!(zero_ops.starts.load(Ordering::SeqCst), 0);
+            assert_eq!(zero_ops.stops.load(Ordering::SeqCst), 0);
+            let _ = z_sess.shutdown(false);
+            drop(z_sess);
+            drop(z_stream);
+            z_srv.join().unwrap();
+        }
+
+        // 5. P2-1 & provisional-recovery regression: partial restart (postgres omitted from
+        //    `state.services`) AND provisional startup (`service_order: []`) both recover reverse
+        //    topological order and SIGINT from the digest-verified admitted manifest, while a
+        //    tampered digest is rejected.
+        {
+            let admitted_dir = dir.join("partial-down");
+            fs::create_dir_all(&admitted_dir).unwrap();
+            let digest = write_admitted_manifest(&admitted_dir, &manifest).unwrap();
+            let partial_state = StackState {
+                schema_version: 1,
+                name: manifest.name.clone(),
+                worker_pid: 1,
+                worker_start_token: 1,
+                proxy_pid: None,
+                proxy_start_token: None,
+                boot_uuid: "00000000-0000-4000-a000-000000000001".into(),
+                incarnation_uuid: "00000000-0000-4000-a000-000000000002".into(),
+                started_unix_ms: 0,
+                agent_sock: admitted_dir.join("agent.sock"),
+                control_sock: admitted_dir.join("control.sock"),
+                libkrun_path: PathBuf::from("/usr/lib/libkrun.dylib"),
+                admitted_manifest_sha256: Some(digest.clone()),
+                service_order: vec!["postgres".into(), "web".into()],
+                services: vec![], // postgres omitted after failed readiness during restart
+                forwards: vec![],
+                provisional: false,
+            };
+            let (order, recovered) = resolve_down_stop_plan(&admitted_dir, &partial_state);
+            assert_eq!(order, vec!["postgres", "web"]);
+            assert_eq!(recovered.get("postgres"), Some(&ContainerStopSignal::Int));
+            assert_eq!(recovered.get("web"), None);
+
+            // Provisional startup state (empty `service_order` and `services`) recovers reverse
+            // topological order and dispatches SIGINT to `postgres` during down.
+            let provisional_state = StackState {
+                service_order: vec![],
+                provisional: true,
+                ..partial_state.clone()
+            };
+            containers.stops.lock().unwrap().clear();
+            let prov_sock = dir.join("prov.sock");
+            let prov_agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-a000-000000000092".into(),
+                    "00000000-0000-4000-a000-000000000093".into(),
+                    "6.18.60".into(),
+                    Arc::new(FakeSystem::new(&dir)),
+                )
+                .with_containers(containers.clone()),
+            );
+            let prov_listener = UnixListener::bind(&prov_sock).unwrap();
+            let prov_srv = thread::spawn(move || {
+                let _ = serve_listener(prov_listener, prov_agent);
+            });
+            let prov_stream = connect_ready_agent(&prov_sock, Duration::from_secs(2)).unwrap();
+            let mut prov_sess = Session::ready(&prov_stream, Duration::from_secs(2)).unwrap();
+            let stopped =
+                stop_services_for_down(&mut prov_sess, &admitted_dir, &provisional_state, 1_000);
+            assert_eq!(stopped, vec!["web", "postgres"]);
+            assert_eq!(
+                *containers.stops.lock().unwrap(),
+                vec![
+                    ("web".to_owned(), None, false),
+                    ("postgres".to_owned(), Some(ContainerStopSignal::Int), false),
+                ]
+            );
+            let _ = prov_sess.shutdown(false);
+            drop(prov_sess);
+            drop(prov_stream);
+            prov_srv.join().unwrap();
+
+            // Tampered admitted manifest digest must NOT be trusted.
+            let mut tampered_state = provisional_state;
+            tampered_state.admitted_manifest_sha256 = Some("0".repeat(64));
+            let (tampered_order, tampered_sigs) =
+                resolve_down_stop_plan(&admitted_dir, &tampered_state);
+            assert!(tampered_order.is_empty());
+            assert!(tampered_sigs.is_empty());
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -39,12 +39,12 @@ can keep Compose and their existing data; the future stable v5 default on Apple
 Silicon remains conditional on qualification. Today, the native engine preview
 (Hack VMM, `hack-vmm`) ships in the separate `hack-next` v5 candidate
 channel (`5.0.0-next.N`, invoked as `"$HOME/.hack-next/bin/hack-next"`
-because installation does not edit `PATH`): on Apple Silicon macOS,
-`hack-next` selects native with its receipt-owned homes unless overridden
-(`HACK_RUNTIME_BACKEND=compose` switches the candidate to Compose and shares
-`~/.hack` with stable — stop stable `hackd` first), while Linux
-`hack-next` uses Compose only. Selecting and preparing the native engine is
-the `hack-native` skill.
+because installation does not edit `PATH`). On Apple Silicon, older launchers
+default to native. When both the manager and bundle support project selection,
+an existing project can stay on Compose automatically. Stop stable `hackd`
+before testing a project that might use Compose. Compose shares `~/.hack`
+with stable by default. Linux candidates use Compose only. See the
+`hack-native` skill for engine selection and setup.
 
 ## Update stable
 
@@ -96,6 +96,9 @@ published asset inventory. Do not
 infer channel layout from a skill version, a package version, or the presence of a
 launcher alone. Read the owned channel's `.channel.json` without modifying it.
 A source checkout is not evidence that installer assets have been published.
+Use the documented manager for your channel instead of `hack-next update`.
+Never remove locks or rewrite receipts to bypass a refusal.
+
 The Apple Silicon macOS candidate carries the native engine and also runs
 Compose. Releases that publish Linux assets carry Compose-only candidates for
 glibc Linux on x86_64 and arm64; there the native engine refuses. Intel macOS,
@@ -106,20 +109,45 @@ musl-based Linux and Windows have no candidate.
 For `hack.prerelease-install/v2` or `hack.prerelease-install/v3`, keep the verified absolute executable
 `<verified-root>/bin/hack-next` as `candidate` below. The default root is
 `$HOME/.hack-next`; a separately selected root must use its own verified path.
-Use the installed launcher, never a Python manager path:
+Use the installed launcher. Check status and version first.
 
 ```sh
 "$candidate" --manager status
 "$candidate" --version
-"$candidate" --manager upgrade --version 5.0.0-next.N
-"$candidate" --manager rollback
-"$candidate" --manager stable
+```
+
+Choose only the requested operation after checking the conditions below.
+
+```sh
+# "$candidate" --manager upgrade --version 5.0.0-next.N
+# "$candidate" --manager rollback
+# "$candidate" --manager stable
 ```
 
 The upgrade version must be an explicit existing published candidate. Inspect its
 assets and compatibility before choosing it. Version selection does not imply
 manager replacement: replacing a different compiled manager requires a reviewed
 predecessor digest. Do not invent one or bypass a refusal.
+
+Check the installed manager's release notes for online upgrade support.
+The receipt schema alone cannot tell you. With that support, `install`
+can add a bundle without changing an existing selection. `upgrade` switches
+new launches while MCP servers and host commands continue to run. Running
+commands keep their original version. Check their versions and PIDs with
+`--manager status` before asking anyone to restart them.
+
+Before an upgrade with an older manager, let candidate commands exit and
+stop affected native projects and their runtime. Do the same before
+`select`, `rollback`, `stable` or `uninstall --apply` even with online upgrades.
+Use ordinary shutdown commands that keep the data. Respect lock, pending
+journal and ownership refusals. Never prune volumes to retry.
+
+On macOS, managers with shared-home support keep the selected installation's
+original `native-home` and `cli-home` across upgrades. Keep the version directory
+that owns them. Older installations can have separate homes. Check
+`native_home` in manager status before switching. Rollback changes the
+executable and uses its recorded home. It cannot undo application data
+changes. Verify the data after rollback. Compose uses the caller's Hack home.
 
 A bootstrap child shell cannot change the caller's PATH. For a verified default
 root, the one explicit current-shell step is:
@@ -166,12 +194,6 @@ Never point it at a v2 or v3 root, migrate layouts implicitly, or change a legac
 with the standalone bootstrap. Select an explicit separate root for the new layout.
 Unknown or malformed schemas require inspection; do not guess a manager command.
 
-Before upgrade or rollback, stop the selected candidate's projects with its
-ordinary retained-data shutdown and stop its owned native runtime as documented.
-"hack-next update" is not the upgrade path. Do not remove locks, rewrite receipts,
-prune volumes, or bypass pending-journal, active-launch or ownership refusals.
-New versions get fresh homes; selection does not migrate application data.
-After rollback, verify retained application data through the restored runtime.
 Python-free installer evidence does not establish that every optional setup or
 runtime feature is Python-free. DNS/TLS activation and feature prerequisites are
 separate setup and readiness gates; preserve their native approvals.

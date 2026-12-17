@@ -469,3 +469,17 @@ test("guidance recommends detached hack up -d plus a bounded readiness wait", ()
   expect(nativeText).toContain("`hack up -d`");
   expect(nativeText).toContain("`data.phase` as `ready-observed`");
 });
+
+test("candidate engine advice accounts for the launcher and retained Compose data", () => {
+  const guidance = INSTRUCTION_SECTIONS.find(
+    (section) => section.id === "native-engine"
+  )?.bullets.join("\n");
+  expect(guidance).toContain(
+    "both manager and bundle support project selection"
+  );
+  expect(guidance).toContain("retained project volume");
+  expect(guidance).toContain("hack-next config get runtime.engine --json");
+  expect(guidance).not.toContain(
+    "Under `hack-next`, `runtime.engine` is ignored"
+  );
+});

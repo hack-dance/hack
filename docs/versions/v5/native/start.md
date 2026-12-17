@@ -638,9 +638,11 @@ HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --detach --path
 Candidate Compose mode uses your ordinary `~/.hack` home rather than the
 private native home, so stop stable `hackd` before running `hack-next` on
 Compose (see [stop stable hackd before a Compose run](install.md#stop-stable-hackd-before-a-compose-run)).
-Under `hack-next`, `runtime.engine` is ignored because the launcher always
-exports `HACK_RUNTIME_BACKEND`. On a v5 build where `runtime.engine` selects
-the backend, choose Compose explicitly with
+The .38 launcher sets `HACK_RUNTIME_BACKEND`, so it ignores `runtime.engine`.
+With a newer manager and bundle that support [project selection](../install.md),
+check the active engine in the checkout with
+`"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`.
+On a standard v5 build, choose Compose explicitly with
 `hack config set --path /absolute/project runtime.engine compose` and
 `hack up --detach --path /absolute/project`.
 

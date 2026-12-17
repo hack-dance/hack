@@ -179,7 +179,11 @@ the cause and wait for the previous run to stop before you repeat
 [Check readiness and retry a failed start](../native/start.md#check-readiness-and-retry-a-failed-start)
 for when Hack can wait for cleanup.
 
-Native starts and restarts the whole project. Use the [native command table and
+On the native engine, a project with a Compose file can start selected
+services and their dependencies with `up`, for example
+`"$HOME/.hack-next/bin/hack-next" up web`. A native-format project starts
+as a whole. In both formats, `restart` applies to the whole project.
+See the [native command table and
 startup limits](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md) for the supported forms, refusal codes,
 and the equivalent Compose capabilities. Live log following is
 [under verification](../native/log-follow.md).

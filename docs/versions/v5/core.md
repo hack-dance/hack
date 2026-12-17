@@ -45,9 +45,10 @@ stable `hackd` first), while using Compose on Linux. The future stable v5
 default on Apple Silicon remains conditional on qualification. Project file
 format (native-format `.hack/hack.config.json` with `schema_version` vs
 `.hack/docker-compose.yml`) and engine choice (`runtime.engine`: `compose` or
-`native`) are separate decisions (under `hack-next`, `runtime.engine` is
-ignored because the launcher exports `HACK_RUNTIME_BACKEND`; do not write
-`runtime.engine` with `v4.3.1`). `hack status` and `hack doctor` show the
+`native`) are separate decisions. The .38 launcher sets `HACK_RUNTIME_BACKEND`,
+so it ignores `runtime.engine`. Newer candidates can use project settings when
+both the manager and bundle support [project selection](install.md).
+Do not write `runtime.engine` with `v4.3.1`. `hack status` and `hack doctor` show the
 active engine and where the choice came from. See
 [Try native on Apple Silicon](native/start.md) and
 [the native backend overview](native/overview.md). A Compose example does not

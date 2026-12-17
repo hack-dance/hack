@@ -33,13 +33,13 @@ use crate::{
     },
     machine::{
         AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, MAX_MACHINE_MEMORY_MIB,
-        MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard, connect_ready_agent,
-        is_worker_live, library_path_env_var, now_unix_ms, process_start_token,
-        read_bounded_json_file, remove_owned_stale_socket, spawn_detached_worker,
-        startup_interrupted, validate_absolute_guest_path, validate_absolute_host_path,
-        validate_machine_name, validate_unix_socket_path, verify_process_alive,
-        wait_for_unverified_worker_exit, wait_or_terminate_verified_process,
-        with_ready_agent_session, write_atomic_json_file,
+        MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard, VerifiedProcessState,
+        connect_ready_agent, inspect_verified_process_state, is_worker_live, library_path_env_var,
+        now_unix_ms, process_start_token, read_bounded_json_file, remove_owned_stale_socket,
+        spawn_detached_worker, spawn_detached_worker_with_inherited_fds, startup_interrupted,
+        validate_absolute_guest_path, validate_absolute_host_path, validate_machine_name,
+        validate_unix_socket_path, verify_process_alive, wait_for_unverified_worker_exit,
+        wait_or_terminate_verified_process, with_ready_agent_session, write_atomic_json_file,
     },
 };
 use hack_vm_protocol::{
@@ -1139,6 +1139,93 @@ impl Drop for SignalWakeGuard {
     }
 }
 
+/// Destination for publishing [`ProxyReadyReport`] once all host TCP listeners are bound.
+enum ProxyReadySink<'a> {
+    File(&'a Path),
+    Fd(OwnedFd),
+}
+
+fn ensure_fd_at_least_3(fd: OwnedFd) -> Result<OwnedFd, VmmError> {
+    if fd.as_raw_fd() >= 3 {
+        return Ok(fd);
+    }
+    // SAFETY: `F_DUPFD_CLOEXEC` duplicates `fd` onto the lowest available descriptor `>= 3`
+    // with `FD_CLOEXEC` set atomically, preventing stdio redirection (0/1/2) from clobbering it.
+    let duped = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if duped < 0 {
+        return Err(VmmError::Io {
+            context: "duplicating port-proxy readiness pipe above stdio descriptors",
+            source: io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: `duped` is a newly allocated valid descriptor >= 3 owned exclusively here.
+    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
+}
+
+fn create_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), VmmError> {
+    let mut fds = [0 as libc::c_int; 2];
+    #[cfg(target_os = "linux")]
+    // SAFETY: `fds` is a valid two-element writable array for `pipe2(2)`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(VmmError::Io {
+            context: "creating port-proxy readiness pipe",
+            source: io::Error::last_os_error(),
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `fds` is a valid two-element writable array for `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(VmmError::Io {
+                context: "creating port-proxy readiness pipe",
+                source: io::Error::last_os_error(),
+            });
+        }
+        for &fd in &fds {
+            // SAFETY: `fd` is a newly created valid pipe descriptor.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                // SAFETY: Close both descriptors before returning on error.
+                unsafe {
+                    let _ = libc::close(fds[0]);
+                    let _ = libc::close(fds[1]);
+                }
+                return Err(VmmError::Io {
+                    context: "setting FD_CLOEXEC on port-proxy readiness pipe",
+                    source: err,
+                });
+            }
+        }
+    }
+    // SAFETY: Both descriptors are newly created valid fds owned exclusively by this scope.
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    Ok((ensure_fd_at_least_3(r)?, ensure_fd_at_least_3(w)?))
+}
+
+fn write_all_fd(fd: libc::c_int, bytes: &[u8]) -> io::Result<()> {
+    let mut written = 0usize;
+    while written < bytes.len() {
+        // SAFETY: `fd` is an open writable descriptor and `bytes[written..]` is valid memory.
+        let n = unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zero-byte write to port-proxy readiness pipe",
+            ));
+        }
+        written += n as usize;
+    }
+    Ok(())
+}
+
 /// Bind all configured `127.0.0.1:<host_port>` listeners, publish `ready_path` atomically,
 /// and proxy accepted TCP streams to each corresponding `libkrun` vsock Unix socket until
 /// `stop_flag` becomes true.
@@ -1149,12 +1236,23 @@ pub fn run_port_proxy_loop(
 ) -> Result<(), VmmError> {
     // External callers toggle `stop_flag` directly without signaling the wakeup pipe,
     // so bound `poll(2)` wait to 50ms while keeping accept latency event-driven (0ms).
-    run_port_proxy_loop_inner(spec, ready_path, stop_flag, 50, false)
+    run_port_proxy_loop_inner(spec, ProxyReadySink::File(ready_path), stop_flag, 50, false)
+}
+
+/// Bind all configured `127.0.0.1:<host_port>` listeners, write the bounded JSON
+/// [`ProxyReadyReport`] to `ready_fd` and close it immediately, then proxy accepted TCP streams
+/// until `stop_flag` becomes true.
+pub fn run_port_proxy_loop_to_fd(
+    spec: &ProxySpec,
+    ready_fd: OwnedFd,
+    stop_flag: &Arc<AtomicBool>,
+) -> Result<(), VmmError> {
+    run_port_proxy_loop_inner(spec, ProxyReadySink::Fd(ready_fd), stop_flag, 50, false)
 }
 
 fn run_port_proxy_loop_inner(
     spec: &ProxySpec,
-    ready_path: &Path,
+    ready_sink: ProxyReadySink<'_>,
     stop_flag: &Arc<AtomicBool>,
     poll_timeout_ms: libc::c_int,
     register_signal_wake: bool,
@@ -1206,7 +1304,30 @@ fn run_port_proxy_loop_inner(
         start_token,
         bindings: bound,
     };
-    write_atomic_json_file(ready_path, &report, 0o600)?;
+    match ready_sink {
+        ProxyReadySink::File(ready_path) => {
+            write_atomic_json_file(ready_path, &report, 0o600)?;
+        }
+        ProxyReadySink::Fd(ready_fd) => {
+            let bytes = serde_json::to_vec(&report).map_err(|source| VmmError::Json {
+                context: "serializing port-proxy readiness report",
+                reason: source.to_string(),
+            })?;
+            if bytes.len() as u64 > MAX_PERSISTED_JSON_BYTES {
+                return Err(VmmError::invalid_input(
+                    "proxy_ready",
+                    "serialized port-proxy readiness report exceeds size limit",
+                ));
+            }
+            write_all_fd(ready_fd.as_raw_fd(), &bytes).map_err(|source| VmmError::Io {
+                context: "writing port-proxy readiness report to inherited pipe",
+                source,
+            })?;
+            // Close the write end immediately so the parent sees EOF without delay and this
+            // long-lived proxy process never retains the readiness pipe descriptor.
+            drop(ready_fd);
+        }
+    }
 
     let wake_index = listeners.len();
     let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(listeners.len() + 1);
@@ -1312,7 +1433,91 @@ pub fn run_port_proxy(spec_path: &Path, ready_path: &Path) -> Result<(), VmmErro
     let stop_flag = Arc::new(AtomicBool::new(false));
     // Production proxy blocks indefinitely in `poll(2)` with zero idle wakeups;
     // SIGTERM/SIGINT wakes `poll(2)` immediately through the shutdown pipe.
-    run_port_proxy_loop_inner(&spec, ready_path, &stop_flag, -1, true)
+    run_port_proxy_loop_inner(
+        &spec,
+        ProxyReadySink::File(ready_path),
+        &stop_flag,
+        -1,
+        true,
+    )
+}
+
+/// Single-byte authorization token written by `stack_up` on `--release-fd` strictly after
+/// provisional `stack-state.json` ownership publication succeeds.
+const PROXY_OWNERSHIP_RELEASE_BYTE: u8 = b'G';
+
+/// Block on the launcher-owned release pipe until `stack_up` publishes provisional ownership
+/// (`PROXY_OWNERSHIP_RELEASE_BYTE`). If the launcher dies (e.g. `SIGKILL`) or fails before
+/// publication, the pipe closes with EOF and this returns an error so the proxy exits immediately
+/// without binding host ports or becoming an orphan.
+pub fn await_proxy_ownership_release(release_fd: OwnedFd) -> Result<(), VmmError> {
+    let mut byte = [0u8; 1];
+    loop {
+        // SAFETY: `release_fd` is a valid owned readable pipe descriptor and `byte` is writable.
+        let n = unsafe { libc::read(release_fd.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(VmmError::Io {
+                context: "waiting for port-proxy ownership publication release",
+                source: err,
+            });
+        }
+        drop(release_fd);
+        if n == 0 {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                "launcher exited before publishing port-proxy ownership",
+            ));
+        }
+        if byte[0] != PROXY_OWNERSHIP_RELEASE_BYTE {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                format!(
+                    "unexpected port-proxy ownership release byte 0x{:02x}",
+                    byte[0]
+                ),
+            ));
+        }
+        return Ok(());
+    }
+}
+
+/// Safe entrypoint for `--internal-vmm-port-proxy --spec <path> --ready-fd <fd>` (and optional
+/// `--release-fd <fd>`), taking exclusively owned pipe descriptors.
+pub fn run_port_proxy_with_ready_fd(
+    spec_path: &Path,
+    ready_fd: OwnedFd,
+    release_fd: Option<OwnedFd>,
+) -> Result<(), VmmError> {
+    let _ = validate_absolute_host_path("spec", spec_path)?;
+    if let Some(rel) = release_fd {
+        await_proxy_ownership_release(rel)?;
+    }
+
+    PORT_PROXY_STOP.store(false, Ordering::SeqCst);
+    // SAFETY: `handle_port_proxy_signal` only touches atomics and calls async-signal-safe
+    // `write(2)` on a nonblocking pipe write fd.
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_port_proxy_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_port_proxy_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    let spec: ProxySpec = read_bounded_json_file(
+        spec_path,
+        MAX_PERSISTED_JSON_BYTES,
+        "reading stack port-proxy spec",
+    )?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    run_port_proxy_loop_inner(&spec, ProxyReadySink::Fd(ready_fd), &stop_flag, -1, true)
 }
 
 /// Entrypoint for `--internal-vmm-stack-worker --state-dir <dir> --libkrun <path>`.
@@ -1894,12 +2099,53 @@ fn clean_stack_owned_sockets(
     Ok(())
 }
 
-fn wait_for_proxy_ready(
-    ready_path: &Path,
-    guard: &mut DetachedStartupGuard,
+fn validate_proxy_ready_bindings(
+    spec: &ProxySpec,
+    bindings: &[BoundForward],
+) -> Result<(), VmmError> {
+    if bindings.len() != spec.bindings.len() {
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            format!(
+                "port-proxy readiness binding count mismatch (expected {}, got {})",
+                spec.bindings.len(),
+                bindings.len()
+            ),
+        ));
+    }
+    for (expected, actual) in spec.bindings.iter().zip(bindings.iter()) {
+        if actual.service_id != expected.service_id
+            || actual.guest_port != expected.guest_port
+            || actual.vsock_port != expected.vsock_port
+            || actual.host_socket_path != expected.host_socket_path
+            || actual.host_port == 0
+            || (expected.host_port != 0 && actual.host_port != expected.host_port)
+        {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                format!(
+                    "port-proxy readiness binding for service '{}' did not match admitted forward spec",
+                    expected.service_id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn wait_for_proxy_ready_fd(
+    read_fd: &OwnedFd,
+    expected_pid: Option<u32>,
+    expected_start_token: Option<u64>,
+    expected_spec: Option<&ProxySpec>,
+    mut guard: Option<&mut DetachedStartupGuard>,
     timeout: Duration,
 ) -> Result<ProxyReadyReport, VmmError> {
+    let max_bytes = MAX_PERSISTED_JSON_BYTES as usize;
     let deadline = Instant::now() + timeout;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+
     loop {
         if startup_interrupted() {
             return Err(VmmError::supervisor(
@@ -1907,42 +2153,151 @@ fn wait_for_proxy_ready(
                 "interrupted while waiting for stack port-proxy readiness",
             ));
         }
-        if let Some(status) = guard.try_wait().map_err(|source| VmmError::Io {
-            context: "checking detached stack port-proxy status",
-            source,
-        })? {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                format!(
+                    "timed out after {}ms waiting for port-proxy readiness pipe",
+                    timeout.as_millis()
+                ),
+            ));
+        };
+        let poll_ms = remaining
+            .min(Duration::from_millis(50))
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: read_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `pollfd` referencing live `read_fd`.
+        let ready = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(VmmError::Io {
+                context: "polling port-proxy readiness pipe",
+                source: err,
+            });
+        }
+        if ready == 0 {
+            if let Some(ref mut g) = guard
+                && let Some(status) = g.try_wait().map_err(|source| VmmError::Io {
+                    context: "checking detached stack port-proxy status",
+                    source,
+                })?
+            {
+                return Err(VmmError::supervisor(
+                    "stack_port_proxy",
+                    format!("stack port-proxy exited early ({status}) before binding host ports"),
+                ));
+            }
+            continue;
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(VmmError::Io {
+                context: "polling port-proxy readiness pipe",
+                source: io::Error::from_raw_os_error(libc::EBADF),
+            });
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let allow = (max_bytes + 1).saturating_sub(buf.len()).min(chunk.len());
+            // SAFETY: `read_fd` is live and `chunk[..allow]` is writable.
+            let n = unsafe { libc::read(read_fd.as_raw_fd(), chunk.as_mut_ptr().cast(), allow) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(VmmError::Io {
+                    context: "reading port-proxy readiness pipe",
+                    source: err,
+                });
+            }
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n as usize]);
+            if buf.len() > max_bytes {
+                return Err(VmmError::invalid_input(
+                    "proxy_ready",
+                    "port-proxy readiness payload exceeds size limit",
+                ));
+            }
+        }
+    }
+
+    if buf.is_empty() {
+        if let Some(ref mut g) = guard
+            && let Some(status) = g.try_wait().map_err(|source| VmmError::Io {
+                context: "checking detached stack port-proxy status",
+                source,
+            })?
+        {
             return Err(VmmError::supervisor(
                 "stack_port_proxy",
                 format!("stack port-proxy exited early ({status}) before binding host ports"),
             ));
         }
-
-        if ready_path.is_file() {
-            return read_bounded_json_file(
-                ready_path,
-                MAX_PERSISTED_JSON_BYTES,
-                "reading proxy-ready.json",
-            );
-        }
-
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(VmmError::supervisor(
-                "stack_port_proxy",
-                format!(
-                    "timed out after {}ms waiting for port-proxy readiness at '{}'",
-                    timeout.as_millis(),
-                    ready_path.display()
-                ),
-            ));
-        };
-        if startup_interrupted() {
-            return Err(VmmError::supervisor(
-                "stack_port_proxy",
-                "interrupted while waiting for stack port-proxy readiness",
-            ));
-        }
-        thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            "stack port-proxy closed readiness pipe before sending readiness report",
+        ));
     }
+
+    let report: ProxyReadyReport =
+        serde_json::from_slice(&buf).map_err(|source| VmmError::Json {
+            context: "parsing port-proxy readiness pipe payload",
+            reason: source.to_string(),
+        })?;
+    if let Some(pid) = expected_pid
+        && report.pid != pid
+    {
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            format!(
+                "port-proxy readiness report pid mismatch (expected {pid}, got {})",
+                report.pid
+            ),
+        ));
+    }
+    if report.start_token == 0 {
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            "port-proxy readiness report missing verified start_token",
+        ));
+    }
+    if let Some(expected_tok) = expected_start_token
+        && expected_tok != 0
+        && report.start_token != expected_tok
+    {
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            format!(
+                "port-proxy readiness report start_token mismatch (expected {expected_tok}, got {})",
+                report.start_token
+            ),
+        ));
+    }
+    if let Some(spec) = expected_spec {
+        validate_proxy_ready_bindings(spec, &report.bindings)?;
+    }
+    // Reject a proxy that wrote valid JSON and immediately exited before entering its accept loop.
+    if let Some(ref mut g) = guard
+        && let Some(status) = g.try_wait().map_err(|source| VmmError::Io {
+            context: "verifying detached stack port-proxy liveness after readiness",
+            source,
+        })?
+    {
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            format!("stack port-proxy exited ({status}) immediately after reporting readiness"),
+        ));
+    }
+    Ok(report)
 }
 
 fn write_admitted_manifest(state_dir: &Path, manifest: &StackManifest) -> Result<String, VmmError> {
@@ -2211,19 +2566,31 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
                     .collect(),
             };
             let proxy_spec_path = options.state_dir.join("proxy-spec.json");
-            let proxy_ready_path = options.state_dir.join("proxy-ready.json");
-            let _ = fs::remove_file(&proxy_ready_path);
+            let _ = fs::remove_file(options.state_dir.join("proxy-ready.json"));
             write_atomic_json_file(&proxy_spec_path, &proxy_spec, 0o600)?;
 
+            let (ready_r, ready_w) = create_cloexec_pipe()?;
+            let (release_r, release_w) = create_cloexec_pipe()?;
             let mut proxy_cmd = Command::new(&exe);
             proxy_cmd
                 .arg("--internal-vmm-port-proxy")
                 .arg("--spec")
                 .arg(&proxy_spec_path)
-                .arg("--ready")
-                .arg(&proxy_ready_path);
+                .arg("--ready-fd")
+                .arg(ready_w.as_raw_fd().to_string())
+                .arg("--release-fd")
+                .arg(release_r.as_raw_fd().to_string());
             let proxy_log = options.state_dir.join("proxy.log");
-            let pguard = spawn_detached_worker(&mut proxy_cmd, &proxy_log)?;
+            let spawn_res = spawn_detached_worker_with_inherited_fds(
+                &mut proxy_cmd,
+                &proxy_log,
+                &[ready_w.as_raw_fd(), release_r.as_raw_fd()],
+            );
+            // Close child-side pipe ends immediately in the parent so EOF fires cleanly if the
+            // child exits early or if the launcher dies before publishing provisional ownership.
+            drop(ready_w);
+            drop(release_r);
+            let pguard = spawn_res?;
             let ppid = pguard.pid();
             let ptok_initial = pguard.start_token();
             proxy_guard_opt = Some(pguard);
@@ -2234,26 +2601,45 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
                 &provisional_state,
                 0o600,
             )?;
+            // Release the proxy ONLY after provisional ownership is durably published so a
+            // launcher SIGKILL before publication causes the proxy to exit via EOF on release_fd.
+            write_all_fd(release_w.as_raw_fd(), &[PROXY_OWNERSHIP_RELEASE_BYTE]).map_err(
+                |source| VmmError::Io {
+                    context: "releasing port-proxy after provisional ownership publication",
+                    source,
+                },
+            )?;
+            drop(release_w);
 
-            let ready = wait_for_proxy_ready(
-                &proxy_ready_path,
-                proxy_guard_opt
-                    .as_mut()
-                    .expect("proxy guard was stored immediately after spawn"),
+            let ready = wait_for_proxy_ready_fd(
+                &ready_r,
+                Some(ppid),
+                Some(ptok_initial),
+                Some(&proxy_spec),
+                Some(
+                    proxy_guard_opt
+                        .as_mut()
+                        .expect("proxy guard was stored immediately after spawn"),
+                ),
                 options.timeout.min(Duration::from_secs(10)),
             )?;
-            let ptok = if ready.start_token != 0 {
-                ready.start_token
-            } else {
+            drop(ready_r);
+            // Keep the launcher's kernel-derived start_token authoritative; only adopt the
+            // reported token if the kernel lookup initially returned 0.
+            let ptok = if ptok_initial != 0 {
                 ptok_initial
+            } else {
+                ready.start_token
             };
-            provisional_state.proxy_start_token = Some(ptok);
-            provisional_state.forwards = ready.bindings.clone();
-            write_atomic_json_file(
-                &options.state_dir.join("stack-state.json"),
-                &provisional_state,
-                0o600,
-            )?;
+            if ptok != ptok_initial || ready.bindings != provisional_state.forwards {
+                provisional_state.proxy_start_token = Some(ptok);
+                provisional_state.forwards = ready.bindings.clone();
+                write_atomic_json_file(
+                    &options.state_dir.join("stack-state.json"),
+                    &provisional_state,
+                    0o600,
+                )?;
+            }
             (Some(ppid), Some(ptok), ready.bindings)
         };
 
@@ -2277,6 +2663,20 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             return Err(VmmError::supervisor(
                 "stack_up",
                 "interrupted while completing stack startup",
+            ));
+        }
+
+        // Recheck detached proxy liveness before publishing final non-provisional state and
+        // disarming the startup guard.
+        if let Some(ref mut pguard) = proxy_guard_opt
+            && let Some(status) = pguard.try_wait().map_err(|source| VmmError::Io {
+                context: "verifying stack port-proxy liveness before finalizing stack_up",
+                source,
+            })?
+        {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                format!("stack port-proxy exited ({status}) during guest bootstrap"),
             ));
         }
 
@@ -2943,6 +3343,33 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
     stack_down_locked(&options.state_dir, options.timeout)
 }
 
+fn confirm_recorded_proxy_exited(
+    stack_name: &str,
+    proxy_pid: Option<u32>,
+    proxy_start_token: Option<u64>,
+    inspect: impl FnOnce(u32, u64) -> VerifiedProcessState,
+) -> Result<(), VmmError> {
+    let Some(pid) = proxy_pid else {
+        return Ok(());
+    };
+    let tok = proxy_start_token.unwrap_or(0);
+    match inspect(pid, tok) {
+        VerifiedProcessState::ExitedOrReplaced => Ok(()),
+        VerifiedProcessState::Alive => Err(VmmError::supervisor(
+            "stack_down",
+            format!(
+                "stack '{stack_name}' port-proxy (pid={pid}) remained alive after termination; preserving ownership state"
+            ),
+        )),
+        VerifiedProcessState::Unknown => Err(VmmError::supervisor(
+            "stack_down",
+            format!(
+                "stack '{stack_name}' port-proxy (pid={pid}) identity could not be confirmed exited; preserving ownership state"
+            ),
+        )),
+    }
+}
+
 fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownReport, VmmError> {
     let Some(state) = load_stack_state_opt(state_dir)? else {
         clean_stack_owned_sockets(state_dir, &[])?;
@@ -2966,6 +3393,47 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     let proxy_alive = match (state.proxy_pid, state.proxy_start_token) {
         (Some(pid), Some(tok)) => verify_process_alive(pid, tok),
         _ => false,
+    };
+
+    // Start verified host port-proxy shutdown on a helper thread so proxy exit can overlap with
+    // guest container teardown. Joined via RAII guard before state cleanup or any error return,
+    // and re-verified dead before deleting ownership state files.
+    struct ProxyStopJoinGuard(Option<thread::JoinHandle<()>>);
+    impl ProxyStopJoinGuard {
+        fn join(&mut self) -> Result<(), VmmError> {
+            if let Some(handle) = self.0.take() {
+                handle.join().map_err(|_| {
+                    VmmError::supervisor("stack_down", "port-proxy teardown helper thread panicked")
+                })?;
+            }
+            Ok(())
+        }
+    }
+    impl Drop for ProxyStopJoinGuard {
+        fn drop(&mut self) {
+            let _ = self.join();
+        }
+    }
+
+    let mut proxy_stop_guard = if let (Some(pid), Some(tok)) =
+        (state.proxy_pid, state.proxy_start_token)
+        && proxy_alive
+    {
+        match thread::Builder::new()
+            .name("stack-proxy-stop".to_owned())
+            .spawn(move || {
+                // Port-proxy waits for SIGTERM, so terminate immediately with 0s pre-signal grace.
+                let _ = wait_or_terminate_verified_process(pid, tok, Duration::ZERO);
+            }) {
+            Ok(handle) => ProxyStopJoinGuard(Some(handle)),
+            Err(_) => {
+                // Fallback synchronously if thread spawn fails under resource pressure.
+                let _ = wait_or_terminate_verified_process(pid, tok, Duration::ZERO);
+                ProxyStopJoinGuard(None)
+            }
+        }
+    } else {
+        ProxyStopJoinGuard(None)
     };
 
     let mut containers_stopped = Vec::new();
@@ -3004,12 +3472,6 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     }
 
     let mut graceful = true;
-    if let (Some(pid), Some(tok)) = (state.proxy_pid, state.proxy_start_token)
-        && proxy_alive
-    {
-        // Port-proxy waits for SIGTERM, so terminate immediately with 0s pre-signal grace.
-        let _ = wait_or_terminate_verified_process(pid, tok, Duration::ZERO);
-    }
     if worker_alive {
         let grace = if shutdown_requested {
             timeout
@@ -3029,6 +3491,7 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
                 timeout.min(Duration::from_millis(250))
             };
             if !wait_for_unverified_worker_exit(state.worker_pid, &state.agent_sock, wait_budget) {
+                let _ = proxy_stop_guard.join();
                 return Err(VmmError::supervisor(
                     "stack_down",
                     format!(
@@ -3042,6 +3505,15 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
             graceful = shutdown_requested;
         }
     }
+    // Join the proxy teardown thread, surface any panic, and confirm any recorded proxy
+    // ownership is definitively exited/replaced (never Unknown or Alive) before deleting state.
+    proxy_stop_guard.join()?;
+    confirm_recorded_proxy_exited(
+        &state.name,
+        state.proxy_pid,
+        state.proxy_start_token,
+        inspect_verified_process_state,
+    )?;
 
     let fwd_socks: Vec<PathBuf> = state
         .forwards
@@ -5502,6 +5974,442 @@ mod tests {
         drop(shutdown_session);
         drop(shutdown_stream);
         server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_proxy_signals_readiness_over_inherited_pipe_without_file_and_proxies_traffic() {
+        let dir = short_temp_dir("hvm-prx-fd");
+        let uds_path = dir.join("svc.sock");
+        let uds_listener = UnixListener::bind(&uds_path).unwrap();
+        let echo_thread = thread::spawn(move || {
+            let (mut stream, _) = uds_listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).unwrap();
+            stream.write_all(&buf[..n]).unwrap();
+        });
+
+        let spec = ProxySpec {
+            bindings: vec![ProxyBindingSpec {
+                service_id: "web".to_owned(),
+                host_port: 0,
+                guest_port: 8080,
+                vsock_port: 6000,
+                host_socket_path: uds_path.clone(),
+            }],
+        };
+
+        let (ready_r, ready_w) = create_cloexec_pipe().unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let spec_clone = spec.clone();
+        let proxy_thread =
+            thread::spawn(move || run_port_proxy_loop_to_fd(&spec_clone, ready_w, &stop_clone));
+
+        let report = wait_for_proxy_ready_fd(
+            &ready_r,
+            Some(std::process::id()),
+            process_start_token(std::process::id()),
+            Some(&spec),
+            None,
+            Duration::from_secs(2),
+        )
+        .expect("pipe readiness report must succeed immediately");
+        assert_eq!(report.pid, std::process::id());
+        assert_ne!(report.start_token, 0);
+        assert_eq!(report.bindings.len(), 1);
+        let host_port = report.bindings[0].host_port;
+        assert_ne!(host_port, 0);
+        // No readiness file is created on disk in pipe mode.
+        assert!(!dir.join("proxy-ready.json").exists());
+
+        // Verify live TCP-to-UDS forwarding over the bound port.
+        let mut client = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], host_port)),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        client.write_all(b"ping-pipe").unwrap();
+        let mut reply = [0u8; 9];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ping-pipe");
+
+        stop_flag.store(true, Ordering::SeqCst);
+        proxy_thread.join().unwrap().unwrap();
+        echo_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_for_proxy_ready_fd_rejects_eof_oversized_identity_binding_and_release_failures() {
+        // 1. Early EOF without payload fails closed.
+        let (r1, w1) = create_cloexec_pipe().unwrap();
+        drop(w1);
+        let eof_err = wait_for_proxy_ready_fd(
+            &r1,
+            Some(1234),
+            None,
+            None,
+            None,
+            Duration::from_millis(200),
+        )
+        .expect_err("empty EOF must fail");
+        assert!(eof_err.to_string().contains("closed readiness pipe"));
+
+        // 2. Oversized payload > MAX_PERSISTED_JSON_BYTES fails closed.
+        let (r2, w2) = create_cloexec_pipe().unwrap();
+        let writer = thread::spawn(move || {
+            let huge = vec![b'x'; (MAX_PERSISTED_JSON_BYTES as usize) + 64];
+            let _ = write_all_fd(w2.as_raw_fd(), &huge);
+        });
+        let big_err = wait_for_proxy_ready_fd(&r2, None, None, None, None, Duration::from_secs(2))
+            .expect_err("oversized payload must fail");
+        writer.join().unwrap();
+        assert!(big_err.to_string().contains("size limit"));
+
+        // 3. PID mismatch fails closed.
+        let (r3, w3) = create_cloexec_pipe().unwrap();
+        let mismatch = ProxyReadyReport {
+            pid: 999_999,
+            start_token: 42,
+            bindings: Vec::new(),
+        };
+        write_all_fd(w3.as_raw_fd(), &serde_json::to_vec(&mismatch).unwrap()).unwrap();
+        drop(w3);
+        let pid_err =
+            wait_for_proxy_ready_fd(&r3, Some(111_111), None, None, None, Duration::from_secs(2))
+                .expect_err("PID mismatch must fail closed");
+        assert!(pid_err.to_string().contains("pid mismatch"));
+
+        // 4. Nonzero start_token mismatch fails closed.
+        let (r4, w4) = create_cloexec_pipe().unwrap();
+        write_all_fd(w4.as_raw_fd(), &serde_json::to_vec(&mismatch).unwrap()).unwrap();
+        drop(w4);
+        let tok_err = wait_for_proxy_ready_fd(
+            &r4,
+            Some(999_999),
+            Some(99),
+            None,
+            None,
+            Duration::from_secs(2),
+        )
+        .expect_err("start_token mismatch must fail closed");
+        assert!(tok_err.to_string().contains("start_token mismatch"));
+
+        // 5. Binding mismatch against admitted ProxySpec fails closed (including wrong fixed port).
+        let spec = ProxySpec {
+            bindings: vec![ProxyBindingSpec {
+                service_id: "web".to_owned(),
+                host_port: 8080,
+                guest_port: 3000,
+                vsock_port: 6000,
+                host_socket_path: PathBuf::from("/tmp/fwd.sock"),
+            }],
+        };
+        let (r5, w5) = create_cloexec_pipe().unwrap();
+        let bad_binding = ProxyReadyReport {
+            pid: 999_999,
+            start_token: 42,
+            bindings: vec![BoundForward {
+                service_id: "web".to_owned(),
+                host_port: 9090,
+                guest_port: 3000,
+                vsock_port: 6000,
+                host_socket_path: PathBuf::from("/tmp/fwd.sock"),
+            }],
+        };
+        write_all_fd(w5.as_raw_fd(), &serde_json::to_vec(&bad_binding).unwrap()).unwrap();
+        drop(w5);
+        let bind_err = wait_for_proxy_ready_fd(
+            &r5,
+            Some(999_999),
+            Some(42),
+            Some(&spec),
+            None,
+            Duration::from_secs(2),
+        )
+        .expect_err("mismatched host_port must fail closed");
+        assert!(
+            bind_err
+                .to_string()
+                .contains("did not match admitted forward spec")
+        );
+
+        // 6. Silent open pipe times out cleanly.
+        let (r6, _w6) = create_cloexec_pipe().unwrap();
+        let tmo_err =
+            wait_for_proxy_ready_fd(&r6, None, None, None, None, Duration::from_millis(40))
+                .expect_err("silent pipe must time out");
+        assert!(tmo_err.to_string().contains("timed out"));
+
+        // 7. Ownership release gate: EOF (launcher death before publication) & bad byte fail closed;
+        //    expected release byte succeeds cleanly.
+        let (rel_r1, rel_w1) = create_cloexec_pipe().unwrap();
+        drop(rel_w1);
+        assert!(await_proxy_ownership_release(rel_r1).is_err());
+
+        let (rel_r2, rel_w2) = create_cloexec_pipe().unwrap();
+        write_all_fd(rel_w2.as_raw_fd(), b"X").unwrap();
+        drop(rel_w2);
+        assert!(await_proxy_ownership_release(rel_r2).is_err());
+
+        let (rel_r3, rel_w3) = create_cloexec_pipe().unwrap();
+        write_all_fd(rel_w3.as_raw_fd(), &[PROXY_OWNERSHIP_RELEASE_BYTE]).unwrap();
+        drop(rel_w3);
+        assert!(await_proxy_ownership_release(rel_r3).is_ok());
+    }
+
+    #[test]
+    fn confirm_recorded_proxy_exited_preserves_ownership_on_alive_or_unknown_identity() {
+        use crate::machine::inspect_verified_process_state_with;
+
+        // Confirmed exited/replaced authorizes state cleanup.
+        assert!(
+            confirm_recorded_proxy_exited("demo", Some(4242), Some(77), |_, _| {
+                VerifiedProcessState::ExitedOrReplaced
+            })
+            .is_ok()
+        );
+        // No recorded proxy authorizes cleanup.
+        assert!(
+            confirm_recorded_proxy_exited("demo", None, None, |_, _| {
+                VerifiedProcessState::Unknown
+            })
+            .is_ok()
+        );
+        // Alive proxy refuses cleanup.
+        let alive_err = confirm_recorded_proxy_exited("demo", Some(4242), Some(77), |_, _| {
+            VerifiedProcessState::Alive
+        })
+        .expect_err("alive proxy must preserve ownership state");
+        assert!(alive_err.to_string().contains("remained alive"));
+
+        // Injected identity-inspection failure (process exists or EPERM, start_token returns None)
+        // produces Unknown and refuses ownership deletion.
+        let unknown_state = inspect_verified_process_state_with(4242, 77, |_| Ok(true), |_| None);
+        assert_eq!(unknown_state, VerifiedProcessState::Unknown);
+        let perm_err_state = inspect_verified_process_state_with(
+            4242,
+            77,
+            |_| Err(io::Error::from_raw_os_error(libc::EPERM)),
+            |_| None,
+        );
+        assert_eq!(perm_err_state, VerifiedProcessState::Unknown);
+        let unknown_err = confirm_recorded_proxy_exited("demo", Some(4242), Some(77), |p, t| {
+            inspect_verified_process_state_with(p, t, |_| Ok(true), |_| None)
+        })
+        .expect_err("unknown proxy identity must preserve ownership state");
+        assert!(
+            unknown_err
+                .to_string()
+                .contains("preserving ownership state")
+        );
+
+        // Missing/zero token on recorded proxy also resolves to Unknown and refuses cleanup.
+        let zero_tok_err = confirm_recorded_proxy_exited("demo", Some(4242), Some(0), |p, t| {
+            inspect_verified_process_state_with(p, t, |_| Ok(false), |_| None)
+        })
+        .expect_err("zero start_token must fail closed");
+        assert!(
+            zero_tok_err
+                .to_string()
+                .contains("preserving ownership state")
+        );
+    }
+
+    /// Helper subprocess for `spawn_detached_worker_release_gate_and_post_readiness_liveness_checks`,
+    /// exercising real inherited Rust `OwnedFd` pipe descriptors (including elevated fd >= 12)
+    /// without relying on nonportable `/bin/sh` fd redirections or spawned `sleep` subshells.
+    #[test]
+    #[ignore = "helper subprocess invoked by spawn_detached_worker_release_gate_and_post_readiness_liveness_checks"]
+    fn proxy_pipe_fixture_child() {
+        let ready_fd: libc::c_int = env::var("HACK_PROXY_FIXTURE_READY_FD")
+            .expect("missing ready fd")
+            .parse()
+            .expect("valid ready fd");
+        let release_fd: libc::c_int = env::var("HACK_PROXY_FIXTURE_RELEASE_FD")
+            .expect("missing release fd")
+            .parse()
+            .expect("valid release fd");
+        let mode = env::var("HACK_PROXY_FIXTURE_MODE").expect("missing mode");
+        // SAFETY: Both descriptors were inherited exclusively for this test fixture subprocess.
+        let ready = unsafe { OwnedFd::from_raw_fd(ready_fd) };
+        let release = unsafe { OwnedFd::from_raw_fd(release_fd) };
+
+        if await_proxy_ownership_release(release).is_err() {
+            std::process::exit(7);
+        }
+        let pid = std::process::id();
+        let start_token = process_start_token(pid).expect("kernel start_token for fixture child");
+        let report = ProxyReadyReport {
+            pid,
+            start_token,
+            bindings: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&report).unwrap();
+        write_all_fd(ready.as_raw_fd(), &bytes).unwrap();
+        drop(ready);
+        if mode == "exit_after_ready" {
+            std::process::exit(0);
+        }
+        // Stay alive without spawning any child process until terminated by the parent guard.
+        loop {
+            // SAFETY: `pause(2)` sleeps indefinitely in this process until signaled.
+            unsafe {
+                libc::pause();
+            }
+        }
+    }
+
+    fn dup_fd_above_12(fd: OwnedFd) -> OwnedFd {
+        // SAFETY: `F_DUPFD_CLOEXEC` duplicates `fd` onto a descriptor `>= 12`, explicitly testing
+        // elevated descriptor numbers above single-digit shell redirection limits.
+        let duped = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 12) };
+        assert!(duped >= 12, "F_DUPFD_CLOEXEC >= 12 failed");
+        unsafe { OwnedFd::from_raw_fd(duped) }
+    }
+
+    #[test]
+    fn spawn_detached_worker_release_gate_and_post_readiness_liveness_checks() {
+        let dir = short_temp_dir("hvm-inh-fd");
+        let log_path = dir.join("child.log");
+        let test_exe = env::current_exe().expect("resolve current test binary");
+
+        let build_fixture_cmd = |ready_w: &OwnedFd, rel_r: &OwnedFd, mode: &str| {
+            let mut cmd = Command::new(&test_exe);
+            cmd.arg("--exact")
+                .arg("stack_runner::tests::proxy_pipe_fixture_child")
+                .arg("--ignored")
+                .arg("--nocapture")
+                .env(
+                    "HACK_PROXY_FIXTURE_READY_FD",
+                    ready_w.as_raw_fd().to_string(),
+                )
+                .env(
+                    "HACK_PROXY_FIXTURE_RELEASE_FD",
+                    rel_r.as_raw_fd().to_string(),
+                )
+                .env("HACK_PROXY_FIXTURE_MODE", mode);
+            cmd
+        };
+
+        // 1. Positive control with elevated descriptors (>= 12): child blocks on release pipe until
+        //    parent publishes ownership, writes exact PID + kernel start_token, and stays alive.
+        let (ready_r, ready_w_low) = create_cloexec_pipe().unwrap();
+        let (rel_r_low, rel_w) = create_cloexec_pipe().unwrap();
+        let ready_w = dup_fd_above_12(ready_w_low);
+        let rel_r = dup_fd_above_12(rel_r_low);
+        assert!(ready_w.as_raw_fd() >= 12 && rel_r.as_raw_fd() >= 12);
+
+        let mut cmd = build_fixture_cmd(&ready_w, &rel_r, "live");
+        let mut guard = spawn_detached_worker_with_inherited_fds(
+            &mut cmd,
+            &log_path,
+            &[ready_w.as_raw_fd(), rel_r.as_raw_fd()],
+        )
+        .expect("spawn with elevated inherited fds must succeed");
+        drop(ready_w);
+        drop(rel_r);
+
+        let expected_tok = guard.start_token();
+        assert_ne!(expected_tok, 0);
+        write_all_fd(rel_w.as_raw_fd(), &[PROXY_OWNERSHIP_RELEASE_BYTE]).unwrap();
+        drop(rel_w);
+
+        let report = wait_for_proxy_ready_fd(
+            &ready_r,
+            Some(guard.pid()),
+            Some(expected_tok),
+            None,
+            Some(&mut guard),
+            Duration::from_secs(5),
+        )
+        .expect("live child must pass readiness with verified pid and start_token");
+        assert_eq!(report.pid, guard.pid());
+        assert_eq!(report.start_token, expected_tok);
+        drop(guard);
+
+        // 2. Launcher death before publication: closing release pipe without releasing causes
+        //    child to exit immediately without writing readiness (never lingering as an orphan).
+        let (die_ready_r, die_ready_w_low) = create_cloexec_pipe().unwrap();
+        let (die_rel_r_low, die_rel_w) = create_cloexec_pipe().unwrap();
+        let die_ready_w = dup_fd_above_12(die_ready_w_low);
+        let die_rel_r = dup_fd_above_12(die_rel_r_low);
+        let mut die_cmd = build_fixture_cmd(&die_ready_w, &die_rel_r, "live");
+        let mut die_guard = spawn_detached_worker_with_inherited_fds(
+            &mut die_cmd,
+            &log_path,
+            &[die_ready_w.as_raw_fd(), die_rel_r.as_raw_fd()],
+        )
+        .expect("spawn gated child must succeed deterministically while blocked on release pipe");
+        drop(die_ready_w);
+        drop(die_rel_r);
+        drop(die_rel_w);
+
+        let early_err = wait_for_proxy_ready_fd(
+            &die_ready_r,
+            Some(die_guard.pid()),
+            Some(die_guard.start_token()),
+            None,
+            Some(&mut die_guard),
+            Duration::from_secs(5),
+        )
+        .expect_err("unreleased child must exit without readiness");
+        let early_msg = early_err.to_string();
+        assert!(
+            early_msg.contains("exited early") || early_msg.contains("closed readiness pipe"),
+            "unexpected unreleased-child error: {early_msg}"
+        );
+        drop(die_guard);
+
+        // 3. Valid readiness report followed immediately by child exit must be rejected.
+        let (z_ready_r, z_ready_w_low) = create_cloexec_pipe().unwrap();
+        let (z_rel_r_low, z_rel_w) = create_cloexec_pipe().unwrap();
+        let z_ready_w = dup_fd_above_12(z_ready_w_low);
+        let z_rel_r = dup_fd_above_12(z_rel_r_low);
+        let mut z_cmd = build_fixture_cmd(&z_ready_w, &z_rel_r, "exit_after_ready");
+        let mut z_guard = spawn_detached_worker_with_inherited_fds(
+            &mut z_cmd,
+            &log_path,
+            &[z_ready_w.as_raw_fd(), z_rel_r.as_raw_fd()],
+        )
+        .expect("spawn short-lived readiness child");
+        drop(z_ready_w);
+        drop(z_rel_r);
+        let z_tok = z_guard.start_token();
+        write_all_fd(z_rel_w.as_raw_fd(), &[PROXY_OWNERSHIP_RELEASE_BYTE]).unwrap();
+        drop(z_rel_w);
+        // Wait (without reaping via `WNOWAIT`) until the child has definitely exited so the
+        // post-report `guard.try_wait()` check deterministically observes and reaps its exit.
+        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    z_guard.pid() as libc::id_t,
+                    &mut siginfo,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        let exited_err = wait_for_proxy_ready_fd(
+            &z_ready_r,
+            Some(z_guard.pid()),
+            Some(z_tok),
+            None,
+            Some(&mut z_guard),
+            Duration::from_secs(5),
+        )
+        .expect_err("proxy exiting immediately after sending valid JSON must be rejected");
+        assert!(
+            exited_err
+                .to_string()
+                .contains("immediately after reporting readiness"),
+            "unexpected post-readiness exit error: {exited_err}"
+        );
+        drop(z_guard);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,8 @@ pub mod system;
 
 use bootstrap::{BootstrapOps, OsBootstrap};
 use container::{
-    ContainerExecInput, ContainerOps, ContainerRunInput, ContainerStartInput, OsContainerRuntime,
+    ContainerExecInput, ContainerOps, ContainerRunInput, ContainerStartInput,
+    ContainerWaitReadyInput, OsContainerRuntime,
 };
 use daemon::{DaemonManager, DaemonOps, OsDaemonOps};
 use fs_notify::{FsNotifyOps, OsFsNotify};
@@ -744,6 +745,34 @@ impl Agent {
                     id.clone(),
                     *generation,
                     *timeout_ms,
+                );
+            }
+            ContainerWaitReady { .. } => {
+                let Request::ContainerWaitReady {
+                    id,
+                    generation,
+                    argv,
+                    env,
+                    workdir,
+                    timeout_ms,
+                    interval_ms,
+                    probe_timeout_ms,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_wait_ready(
+                    self.containers.as_ref(),
+                    ContainerWaitReadyInput {
+                        id,
+                        generation,
+                        argv,
+                        env,
+                        workdir,
+                        timeout_ms,
+                        interval_ms,
+                        probe_timeout_ms,
+                    },
                 );
             }
             ContainerExec { .. } => {

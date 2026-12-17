@@ -31,8 +31,8 @@ pub struct Scope {
     pub owner: String,
 }
 
-/// Conservative same-guest fence. A different boot or backing disk requires a future
-/// separately owned handoff; this codec never infers that two guests share the same data.
+/// Identifies one guest boot. Only the witnessed engine path can bind a retired
+/// enrollment to a later boot of the same pool on the exact same backing disk.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuestIdentity {

@@ -1339,16 +1339,19 @@ mod tests {
             dir: scratch.clone(),
             child: None,
         };
-        let binary = scratch.join("provider");
+        // Ubuntu 26.04 ships a multicall coreutils binary. Keep the sleep
+        // basename so it sleeps instead of rejecting an unknown command.
+        let binary = scratch.join("sleep");
         assert!(!executable_running(&binary).unwrap());
-        // exec has completed when spawn returns; unlink the actual ELF, not a shell script.
+        // Copy the executable so unlinking it leaves a live, deleted ELF.
         fs::copy("/bin/sleep", &binary).unwrap();
-        cleanup.child = Some(
+        let child = cleanup.child.insert(
             std::process::Command::new(&binary)
                 .arg("30")
                 .spawn()
                 .unwrap(),
         );
+        assert!(executable_running(&binary).unwrap());
         fs::remove_file(&binary).unwrap();
         assert_eq!(
             executable_running(&binary).unwrap_err().code,
@@ -1361,6 +1364,7 @@ mod tests {
                 .code,
             "stop_uncertain"
         );
+        assert!(child.try_wait().unwrap().is_none());
     }
 
     #[cfg(target_os = "linux")]

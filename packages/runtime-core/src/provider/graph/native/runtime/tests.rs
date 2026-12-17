@@ -472,7 +472,13 @@ fn ordinary_persistent_start_refuses_before_provider_or_any_owner_publication() 
 }
 
 fn witnessed_receipt(fixture: &Fixture) -> Receipt {
-    let (_, session) = fixture.session(fixture.prepared(json!({"web":{}}), &BTreeMap::new()));
+    witnessed_receipt_for(fixture, RUN, BOOT)
+}
+
+fn witnessed_receipt_for(fixture: &Fixture, run: &str, boot: &str) -> Receipt {
+    let (_, mut session) =
+        fixture.session(fixture.prepared_for(run, json!({"web":{}}), &BTreeMap::new()));
+    session.receipt.boot = boot.into();
     let mut wire = serde_json::to_value(&session.receipt).unwrap();
     wire["version"] = json!(4);
     wire["data"] = json!({"database":persistent_reference(&session.receipt)});
@@ -480,7 +486,7 @@ fn witnessed_receipt(fixture: &Fixture) -> Receipt {
         json!({"web":[{"storage":"database","target":"/data","read_only":false}]});
     wire["data_tool"] = json!({"version":1,"artifact":"a".repeat(64),"bytes":8192,"root":{"device":0,"inode":1},"helper":{"device":0,"inode":2}});
     let receipt: Receipt = serde_json::from_value(wire).unwrap();
-    receipt.validate(RUN, OWNER).unwrap();
+    receipt.validate(run, OWNER).unwrap();
     journal::save(&session.root, &receipt).unwrap();
     receipt
 }
@@ -2351,6 +2357,100 @@ fn old_boot_removed_history_releases_capacity_only_after_strict_owner_and_remova
 }
 
 const ENDED_BOOT_NEXT: &str = "87654321-abcd-abcd-abcd-123456789abc";
+
+#[test]
+fn reopening_witnessed_storage_requires_retired_original_on_the_same_disk() {
+    use persistent_data::{Binding, engine::witnessed::binding_for_guest, witnessed::decode};
+    let fixture = Fixture::new(basic());
+    let mut receipt = witnessed_receipt(&fixture);
+    let root = journal::directory(&fixture.candidate, RUN).unwrap();
+    let reference = serde_json::to_value(&receipt.data["database"]).unwrap();
+    let original: Binding = serde_json::from_value(reference["binding"].clone()).unwrap();
+    let owner = decode(&serde_json::to_vec(&json!({
+        "kind": "native-persistent-data-witness-owner", "version": 2,
+        "binding": original,
+        "enrollment": {
+            "status": "enrolled", "volume": reference["state"]["volume"],
+            "root": {"device":0, "inode":42, "uid":0, "gid":0},
+            "witness": {"name": format!("user.hack.storage.{}", "a".repeat(64)), "value": "b".repeat(64)}
+        }
+    })).unwrap()).unwrap();
+    let bind = |guest: &persistent_data::GuestIdentity| {
+        binding_for_guest(&fixture.candidate, &owner, guest)
+    };
+    let mut next = original.clone();
+    next.guest.boot_id = ENDED_BOOT_NEXT.into();
+    assert!(bind(&next.guest).is_err()); // Preparing, even with an enrolled reference
+    receipt.phase = Phase::Removed;
+    for resource in receipt.resources.values_mut() {
+        resource.phase = "removed".into();
+    }
+    journal::save(&root, &receipt).unwrap();
+    assert!(bind(&next.guest).unwrap() == next);
+    assert!(bind(&original.guest).unwrap() == original);
+
+    for changed in 0..5 {
+        let mut guest = next.guest.clone();
+        match changed {
+            0 => guest.owner = "e".repeat(32),
+            1 => guest.storage.device += 1,
+            2 => guest.storage.inode += 1,
+            3 => guest.storage.bytes += 1,
+            4 => guest.storage.uuid = ENDED_BOOT_NEXT.into(),
+            _ => unreachable!(),
+        }
+        assert!(bind(&guest).is_err());
+    }
+    for (pointer, value) in [
+        ("/data_tool", Value::Null),
+        ("/data/database/state/volume/directory/inode", json!(57)),
+        (
+            "/data/database/state/volume/created_at",
+            json!("2026-10-08T00:00:02Z"),
+        ),
+        ("/data/database/binding/guest/storage/bytes", json!(256)),
+    ] {
+        let mut other = serde_json::to_value(&receipt).unwrap();
+        *other.pointer_mut(pointer).unwrap() = value;
+        if other["data_tool"].is_null() {
+            other.as_object_mut().unwrap().remove("data_tool");
+        }
+        let other: Receipt = serde_json::from_value(other).unwrap();
+        journal::save(&root, &other).unwrap();
+        assert!(bind(&next.guest).is_err());
+    }
+    journal::save(&root, &receipt).unwrap();
+    fs::write(
+        root.join("storage-call.pending"),
+        b"native-storage-call-v1\n",
+    )
+    .unwrap();
+    assert!(bind(&next.guest).is_err());
+    fs::remove_file(root.join("storage-call.pending")).unwrap();
+    assert!(bind(&next.guest).unwrap() == next);
+
+    // A later consumer cannot borrow the first run's retirement. Its own
+    // retirement cannot stand in for the original enrollment either.
+    let run = "d".repeat(32);
+    let mut later = witnessed_receipt_for(&fixture, &run, ENDED_BOOT_NEXT);
+    let later_root = journal::directory(&fixture.candidate, &run).unwrap();
+    let mut third = original.clone();
+    third.guest.boot_id = "43218765-abcd-abcd-abcd-123456789abc".into();
+    assert!(bind(&third.guest).is_err());
+    later.phase = Phase::Removed;
+    for resource in later.resources.values_mut() {
+        resource.phase = "removed".into();
+    }
+    journal::save(&later_root, &later).unwrap();
+    let pending = later_root.join("storage-call.pending");
+    fs::write(&pending, b"native-storage-call-v1\n").unwrap();
+    assert!(bind(&third.guest).is_err());
+    fs::remove_file(pending).unwrap();
+    assert!(bind(&third.guest).unwrap() == third);
+    fs::rename(&root, fixture.root.join("missing-run")).unwrap();
+    assert!(bind(&third.guest).is_err());
+    assert!(bind(&next.guest).is_err());
+}
 
 /// The guest of the run's boot stopped (`runtime down --force`, a crash or a host
 /// reboot): the engine keeps its containers on the pool's disk, stopped, and the next

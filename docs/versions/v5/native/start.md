@@ -535,6 +535,14 @@ or a write still needs verification, it keeps the record to prevent a second
 write. Keep the original project and native home. Do not delete pending
 records or edit the storage files.
 
+On `next`, a native-format project can reuse persistent storage after a normal
+VM shutdown. Run `hack down` before stopping the VM. Start the project again
+with `hack up` from the same checkout, branch and native home. Hack checks the
+original disk, the volume and its private marker, and confirms that earlier
+runs released it. If a check fails, keep the home and the project records.
+A VM stop while a project is still running can leave unfinished work that
+this check cannot recover.
+
 If the foreground owner exited during startup, run the same `down --recover`
 while the original pool is still running. Recovery retains project data and
 requires matching records for this run. If it refuses, run `hack ps --json`:

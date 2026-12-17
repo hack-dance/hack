@@ -730,9 +730,9 @@ pub(super) fn load_any_boot(
 /// Whether a receipt of an ended boot may be recovered in the current boot (HACK-2715):
 /// only a graph2 receipt (no persistent data, live source or custom topology) with no
 /// managed environment allocation. Persistent data references and environment
-/// allocations are bound to the guest boot that made them, and no guest rollover of
-/// either exists, so such a run of an ended boot is refused with its data and evidence
-/// kept. Source and topology recovery are outside the recovery proof in any boot
+/// allocations are bound to the guest boot that made them. Reopening a volume
+/// after verified removal does not recover an unfinished run. Its data and evidence
+/// are kept. Source and topology recovery are outside the recovery proof in any boot
 /// (`require_recovery_settled`). `lifecycle::pool_users::after_forced_stop` names the
 /// same rule to the user before `runtime down --force`.
 pub(super) fn ended_boot_recoverable(

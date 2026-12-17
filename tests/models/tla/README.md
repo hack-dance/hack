@@ -1,5 +1,16 @@
 # Runtime state models
 
+## Reopening retained native storage
+
+[`StorageReopen.tla`](native-storage-reopen/StorageReopen.tla) checks two new
+boots after an initial enrollment. The run uses the live boot while the
+original enrollment stays unchanged. TLC explores 100 states. Thirteen
+controls remove individual checks or alter a binding. A fourteenth control
+reaches the second successful reopen. See the [source mapping and
+limits](native-storage-reopen/COVERAGE.md).
+
+## Persistent enrollment
+
 `native-persistent-enrollment/Enrollment.tla` follows the Rust
 `provider::graph::native::persistent_data::enrollment` owner. Its finite domain is
 one storage slot, absent/original/replacement volume identities and two independent

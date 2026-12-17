@@ -893,6 +893,55 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "native-storage-reopen",
+    module: "StorageReopen",
+    states: 100,
+    invariant: "Preserve",
+    fields: ['phase = "verified"', 'problem = "disk"'],
+    additionalControls: [
+      ...[
+        "pool",
+        "origin",
+        "consumer",
+        "pending",
+        "birth",
+        "root",
+        "witness",
+        "lease",
+        "record",
+        "pin",
+      ].map((name) => ({
+        name,
+        negative: true,
+        fields: [
+          'phase = "verified"',
+          `problem = "${name === "pin" ? "origin" : name}"`,
+        ],
+      })),
+      {
+        name: "rewrite",
+        negative: true,
+        fields: ['phase = "inspect"', "ownerBoot = 2"],
+      },
+      {
+        name: "stale",
+        negative: true,
+        fields: ['phase = "pin"', "boot = 2", "runBoot = 1"],
+      },
+      {
+        name: "reachable",
+        negative: true,
+        invariant: "ReopenedTwice",
+        fields: [
+          'phase = "verified"',
+          "ownerBoot = 1",
+          "runBoot = 3",
+          "boot = 3",
+        ],
+      },
+    ],
+  },
+  {
     name: "native-frontend-recovery",
     module: "Recovery",
     states: 1752,

@@ -375,6 +375,62 @@ for (const [kind, render, running] of [
   });
 }
 
+test("the standard installer checks proxy packages only for Compose", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-proxy-packages-"));
+  try {
+    const bin = join(root, "bin");
+    const calls = join(root, "calls");
+    await mkdir(bin);
+    await Bun.write(
+      join(root, "install.sh"),
+      renderInstallScript({ nativeBundle: true })
+    );
+    for (const name of ["hack-config-compiler", "hack-lifecycle-supervisor"]) {
+      await Bun.write(join(root, name), "#!/bin/sh\nexit 1\n");
+    }
+    await Bun.write(
+      join(root, "hack"),
+      `#!/bin/sh
+echo "hack $*" >> "$HOME/calls"
+case "$*" in
+  "config get --global runtime.engine") echo "$MACHINE_ENGINE" ;;
+  "global install") exit 0 ;;
+  *) exit 1 ;;
+esac
+`
+    );
+    // Even unattended installs probe installed packages before offering them.
+    await Bun.write(
+      join(bin, "brew"),
+      '#!/bin/sh\necho "brew $*" >> "$HOME/calls"\n'
+    );
+    await chmod(join(bin, "brew"), 0o755);
+    for (const engine of ["native", "compose"]) {
+      await Bun.write(calls, "");
+      await run({
+        cmd: ["bash", "install.sh"],
+        cwd: root,
+        env: {
+          HOME: root,
+          HACK_INSTALL_BIN: bin,
+          HACK_INSTALL_NONINTERACTIVE: "1",
+          MACHINE_ENGINE: engine,
+          PATH: `${bin}:/usr/bin:/bin`,
+        },
+      });
+      expect((await Bun.file(calls).text()).trim().split("\n")).toEqual([
+        "brew list chafa",
+        "hack config get --global runtime.engine",
+        ...(engine === "compose"
+          ? ["brew list dnsmasq", "brew list mkcert", "hack global install"]
+          : []),
+      ]);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // A reinstall over an existing native install must replace the storage-root
 // witness, which is installed without owner write permission, and must not
 // write into a `hack-native` that is still running.

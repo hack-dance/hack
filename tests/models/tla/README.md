@@ -65,6 +65,14 @@ each run's scratch. It uses the same Java and pinned jar as `test:models`.
 This check runs on demand, outside `bun test` and CI; each TLC invocation retains
 the 120-second timeout.
 
+## Stable updater backup retention
+
+[UpdateBackups](update-backups/COVERAGE.md) checks that a link at the
+assets path or inside the installed directory cannot trigger removal of a
+backup holding the linked files. The 152 states include one interrupted
+attempt and retry. Three fault controls cover cleanup order, directory type
+and backup identity. Two witnesses reach normal expiry and recovery.
+
 ## Native foreground recovery lease takeover
 
 The companion [PreReady coverage](native-frontend-recovery/COVERAGE.md) checks

@@ -120,6 +120,23 @@ repair is needed.
 
 ### What `hack update` refuses and how update backups work
 
+The v5 updater checks your existing assets before replacing them. If it stops
+at an assets path, keep a copy of your custom files and check the path it names.
+
+- If your dotfile manager links the assets directory, move the link aside and
+  create a real directory at that path. Leave the link target intact. Copy
+  back the custom files you need as regular files in real directories.
+- If a symlink or special file such as a named pipe is inside the directory,
+  move that entry outside it. The updater rejects these entries before it
+  cleans up old backups. If the link points into a backup, copy the files you
+  need to a separate location before retrying. That backup may expire.
+- The updater needs write access to the parent directory to create a backup.
+  Check the parent of `~/.hack/assets` or the location you chose with
+  `HACK_ASSETS_DIR`. If you relocate your assets, set `HACK_ASSETS_DIR` to the
+  new assets directory for every Hack command.
+
+Retry the same update or repair command after fixing the path.
+
 - **Refused (installation unchanged):** Homebrew installs, symlinks, local-dev
   wrappers, candidate launchers (`hack-next` / `hack-v5`), non-writable binaries
   or bin directories, downgrades via `--tag`, missing platform assets, missing

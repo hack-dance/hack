@@ -42,14 +42,15 @@ The separate `v5.0.0-next.38` `hack-next` candidate channel
 `libkrun`) on Apple Silicon macOS and selects native unless overridden
 (`HACK_RUNTIME_BACKEND=compose`, which shares `~/.hack` with stable — stop
 stable `hackd` first), while using Compose on Linux. The .38 launcher sets
-`HACK_RUNTIME_BACKEND`, so it overrides `runtime.engine`. Do not set
-`runtime.engine` with stable v4.3.1.
+`HACK_RUNTIME_BACKEND`, so it overrides `runtime.engine`. Newer candidates can
+use project settings when both the manager and bundle support
+[project selection](install.md). Do not set `runtime.engine` with stable v4.3.1.
 
 The project format and the engine are separate choices. Standard v5 builds
 with [automatic selection](install.md#check-the-selected-engine) can use
-native for a new project on an eligible Apple Silicon Mac. Existing Compose
-data keeps the project on Compose. To check the selection in these builds,
-run `hack config get runtime.engine --json` in the project. See
+native for a new native-format project on an eligible Apple Silicon Mac.
+Existing Compose data keeps an unpinned project on Compose. To check the
+selection, run `hack config get runtime.engine --json` in the project. See
 [Try native on Apple Silicon](native/start.md) and
 [the native backend overview](native/overview.md). A Compose example does not
 imply native support for the same flag.

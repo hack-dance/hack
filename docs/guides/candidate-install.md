@@ -205,9 +205,12 @@ bundled `hack-cli` directly or create a private `HACK_HOME` to test Compose.
 | Native (Apple Silicon macOS) | `HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | The receipt-owned `cli-home` and `native-home` | Native routing, set up through [the native backend reference](native-candidate.md) |
 | Compose | `HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | Your own `HACK_HOME` (default `~/.hack`) and `HACK_GLOBAL_CONFIG_PATH` | Your existing global Caddy, CoreDNS and local CA |
 
-Projects and linked worktrees the native pool was started with can run together
-and share that pool's VM and HTTPS router. Add another project root while the
-pool is stopped. A start from an unshared root is refused while the pool runs; see [one pool, several project roots](native-candidate.md#explicit-writable-development-source).
+Projects and linked worktrees can share the native pool's VM and HTTPS router.
+For a project with a Compose file, `up` can restart an idle pool to add an
+approved project folder. If other projects use the pool, run
+`"$HOME/.hack-next/bin/hack-next" down` in each first. A native-format start
+keeps the folders of an existing VM.
+See [one pool, several project roots](native-candidate.md#explicit-writable-development-source).
 
 With `HACK_RUNTIME_BACKEND=compose`, `hack-next` verifies the selected bundle as
 usual and then runs its `hack-cli` on the Compose backend. It keeps your Hack home,
@@ -471,6 +474,26 @@ keep their separate homes. Before upgrading, select the version with your data
 and replace the old manager using the procedure below. Rollback selects the
 earlier executable against its recorded home. It cannot reverse a provider or
 application data format change.
+
+For example, a newer CLI can record which Docker daemon owns a native-format
+project running on Compose. After a rollback to `5.0.0-next.38`, `ps --json` on
+Compose can report “Native Compose state is unsafe or changed” even for a
+stopped project. Keep the original Docker settings and the saved project state.
+Do not delete or edit the record.
+
+If this started after rollback, let candidate commands exit and stop affected
+native runtimes. Select the installed version that last ran the project.
+Replace `NEWER` with its prerelease number and use the same checkout and branch.
+
+```sh
+"$HOME/.hack-next/bin/hack-next" --manager select --version 5.0.0-next.NEWER
+"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json
+```
+
+Once you confirm Compose, run `"$HOME/.hack-next/bin/hack-next" ps --json`.
+If it still refuses, verify the original Docker context and daemon before
+trying to start the project.
+
 `stable` deselects the prerelease: `hack-next` then reports that no prerelease is
 selected, all bundles and homes are retained, and your stable `hack` is unchanged.
 

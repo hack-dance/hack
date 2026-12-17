@@ -449,17 +449,24 @@ The installer removes its stage; a later install under the exclusive manager loc
 also reclaims abandoned stages with the expected private ownership and name.
 Unsafe entries refuse before reclamation.
 
-An upgrade retains the previous bundle and home. Selection changes require the
-owning candidate CLI to confirm quiescence. A running runtime, timeout, malformed
-receipt or uncertain ownership blocks the switch. Stop owned applications through
-their ordinary commands before retrying; a failed probe is not evidence of an idle
-runtime.
+An upgrade retains the previous bundle and home. With the manager shipped in
+`5.0.0-next.38`, let candidate commands finish and stop affected native projects
+and their runtime before upgrading. [Managers with online upgrades](candidate-install.md#managers-with-online-upgrades)
+can install a bundle and switch new launches while existing commands keep
+running on their original versions. Check `hack-next --manager status` for
+the selected version and running processes.
 
-Rollback selects a retained, verified candidate installation. With shared-home support, each upgrade keeps the
-selected installation’s original native and CLI homes. Selecting a version
-that already had its own home returns to that home. Returning to stable selects the existing stable executable
-and its original Docker state. Preserve candidate data for a later retry rather
-than trying to make another executable read the prerelease's receipts.
+Even with online upgrades, `select`, `rollback`, `stable` and `uninstall --apply`
+require launchers to exit and affected native runtimes to be idle. If a check
+times out or ownership is uncertain, keep the current selection and inspect
+the reported problem before retrying.
+
+Rollback selects a retained, verified candidate installation. With shared-home
+support, each upgrade keeps the original native and CLI homes on macOS. Keep
+the version directory that owns them. An older version with its own home uses
+that home again. Rollback cannot undo data changes. The `stable` operation
+deselects the prerelease and keeps all its bundles and homes. Run your
+existing stable `hack` directly.
 
 ### Uninstall without deleting candidate data
 

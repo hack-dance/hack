@@ -5,7 +5,7 @@ Use `hack` as the single interface for local-first runtime orchestration (servic
 
 Product boundary:
 - Supported CLI surface: project init and config, up/down/restart, run/exec, open, logs, env, host exec/shell, sessions, doctor, update/upgrade, and daemon.
-- Two engines run a project's services: Compose (the default; needs a Docker-compatible engine) and native (an opt-in preview on Apple Silicon macOS that needs no Docker). `hack config get runtime.engine --json` reports the configured and active engine.
+- Hack v4 uses Compose only. Compose needs a Docker-compatible engine. Standard v5 builds with automatic selection default to native for new native-format projects on eligible Apple Silicon Macs. Native runs without Docker. Check `hack config get runtime.engine --json` in the v5 checkout before choosing setup steps.
 - Hosted auth/account/org/team flows, the web dashboard, and built-in GitHub/Linear integrations are retired.
 - Hack Desktop is an optional, unsupported preview for macOS 15 or newer and Linux, published as release assets; it runs the selected `hack` CLI and is not needed to use Hack. The older macOS app in the Hack repository (`apps/macos`) is a different, unsupported app and is not distributed.
 - Experimental and unsupported: remote/gateway/node/dispatch commands. They are hidden from default help (list with `hack help --all`) and warn on use; do not use them unless explicitly requested.

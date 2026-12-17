@@ -6,7 +6,11 @@ const SHELL_LINE_CONTROLS = /[\p{Cc}\u2028\u2029]/u;
 
 /** Format argv as one POSIX shell line, preserving even trailing newlines in arguments. */
 export function printedShellCommand(argv: readonly string[]): string {
-  const command = argv.map(quoteShellWord).join(" ");
+  return singleLineShellCommand(argv.map(quoteShellWord).join(" "));
+}
+
+/** Keep an already quoted invocation, including any launcher prefix, on one line. */
+export function singleLineShellCommand(command: string): string {
   if (!SHELL_LINE_CONTROLS.test(command)) {
     return command;
   }

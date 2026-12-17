@@ -629,8 +629,6 @@ export function renderInstallScript(
     "fi",
     "",
     'ensure_brew_pkg "chafa" "used for hack the planet" "y"',
-    'ensure_brew_pkg "dnsmasq" "required for *.hack DNS" "y"',
-    'ensure_brew_pkg "mkcert" "used for hack global cert" "n"',
     "",
     'echo "Installed hack to $INSTALL_BIN/hack"',
     'if [[ ":$PATH:" != *":$INSTALL_BIN:"* ]]; then',
@@ -666,8 +664,8 @@ export function renderInstallScript(
     "fi",
     ...(opts.nativeBundle
       ? [
-          // The normal installer can be used unattended. Never offer to
-          // install the Compose proxy for a native machine selection.
+          // Check the machine engine before probing or offering the Compose
+          // proxy and its optional Homebrew dependencies.
           'case "${HACK_RUNTIME_BACKEND:-}" in',
           "  native|compose) engine=$HACK_RUNTIME_BACKEND ;;",
           '  "") engine=$("$INSTALL_BIN/hack" config get --global runtime.engine) || engine=unknown ;;',
@@ -683,6 +681,8 @@ export function renderInstallScript(
           "esac",
         ]
       : []),
+    'ensure_brew_pkg "dnsmasq" "required for *.hack DNS" "y"',
+    'ensure_brew_pkg "mkcert" "used for hack global cert" "n"',
     'if prompt_confirm "Run \'hack global install\' now?" "y"; then',
     '  if ! "$INSTALL_BIN/hack" global install; then',
     '    echo "hack global install did not finish. Fix the problem above, then rerun: hack global install"',

@@ -40,6 +40,7 @@ use crate::{
         validate_absolute_guest_path, validate_absolute_host_path, validate_machine_name,
         validate_unix_socket_path, verify_process_alive, wait_for_unverified_worker_exit,
         wait_or_terminate_verified_process, with_ready_agent_session, write_atomic_json_file,
+        write_atomic_json_file_if_changed,
     },
 };
 use hack_vm_protocol::{
@@ -56,9 +57,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{fs::PermissionsExt, net::UnixStream},
     },
     path::{Path, PathBuf},
@@ -1095,24 +1096,283 @@ pub fn build_stack_vm_config(
 // Detached TCP-to-Vsock Port Proxy (`--internal-vmm-port-proxy`)
 // ============================================================================
 
-fn splice_tcp_and_unix(mut tcp: TcpStream, uds_path: &Path) {
-    let Ok(mut unix) = UnixStream::connect(uds_path) else {
-        let _ = tcp.shutdown(Shutdown::Both);
-        return;
-    };
-    let _ = tcp.set_nodelay(true);
-    let (Ok(mut tcp_read), Ok(mut unix_write)) = (tcp.try_clone(), unix.try_clone()) else {
-        return;
-    };
+/// Maximum simultaneous TCP<->UDS connections multiplexed inside `--internal-vmm-port-proxy`.
+const MAX_PROXY_CONNS: usize = 128;
+/// One read per direction per poll, even for a continuously readable peer.
+const PROXY_RELAY_BUF_SIZE: usize = 64 * 1024;
+/// Preserve 16 KiB per direction in aggregate while reserving enough space for every
+/// direction to make progress even if every other peer stops reading.
+const PROXY_MIN_READ: usize = 4 * 1024;
+const PROXY_PENDING_LIMIT: usize = MAX_PROXY_CONNS * 2 * 16 * 1024;
+const PROXY_SPARE_BYTES: usize = PROXY_PENDING_LIMIT - MAX_PROXY_CONNS * 2 * PROXY_MIN_READ;
+/// Bound accept attempts per listener per reactor iteration (including failed connects/configs)
+/// so a flood of connections to an unavailable backend cannot starve established relays or shutdown.
+const MAX_ACCEPTS_PER_LISTENER_TICK: usize = 16;
+/// Bounded listener backoff when the OS refuses `accept(2)` or `socket(2)` with `EMFILE`/`ENFILE`.
+const PROXY_ACCEPT_EMFILE_BACKOFF: Duration = Duration::from_millis(50);
+/// Reserve descriptors for wakeup pipe, stdio, and headroom above the listeners before sizing
+/// the effective per-process connection cap.
+const PROXY_RESERVED_FDS: usize = 16;
 
-    let t2u = thread::spawn(move || {
-        let _ = io::copy(&mut tcp_read, &mut unix_write);
-        let _ = unix_write.shutdown(Shutdown::Write);
-    });
+fn is_fd_exhaustion(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+}
 
-    let _ = io::copy(&mut unix, &mut tcp);
-    let _ = tcp.shutdown(Shutdown::Write);
-    let _ = t2u.join();
+fn effective_proxy_max_conns_for_nofile(nofile_soft: u64, listener_count: usize) -> usize {
+    let soft = usize::try_from(nofile_soft).unwrap_or(usize::MAX);
+    let reserved = listener_count.saturating_add(PROXY_RESERVED_FDS);
+    let usable = soft.saturating_sub(reserved);
+    (usable / 2).clamp(1, MAX_PROXY_CONNS)
+}
+
+fn effective_proxy_max_conns(listener_count: usize) -> usize {
+    let mut rlim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `rlim` is valid writable storage for `getrlimit(RLIMIT_NOFILE)`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0
+        || rlim.rlim_cur == libc::RLIM_INFINITY
+    {
+        return MAX_PROXY_CONNS;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    effective_proxy_max_conns_for_nofile(rlim.rlim_cur as u64, listener_count)
+}
+
+fn configure_nonblocking_cloexec_nosigpipe(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `fd` is a live socket descriptor owned by the caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let on: libc::c_int = 1;
+        // SAFETY: `fd` is a live socket descriptor and `on` is a valid `c_int`.
+        let _ = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&on as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+    Ok(())
+}
+
+/// Initiate a nonblocking `AF_UNIX` stream connection to `path`.
+/// Returns `(fd, connecting)` where `connecting == true` means the caller must wait for
+/// `POLLOUT` and verify `SO_ERROR == 0` before relaying bytes.
+fn connect_unix_nonblocking(path: &Path) -> io::Result<(OwnedFd, bool)> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: `sockaddr_un` is a C POD struct valid when zero-initialized.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid unix socket path",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+
+    // SAFETY: Creating a fresh `AF_UNIX` `SOCK_STREAM` socket.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a newly created valid fd owned exclusively here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    configure_nonblocking_cloexec_nosigpipe(fd.as_raw_fd())?;
+
+    // SAFETY: `fd` is live and `addr` is NUL-terminated with full `sockaddr_un` size.
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        return Ok((fd, false));
+    }
+    let err = io::Error::last_os_error();
+    // A full AF_UNIX accept queue returns EAGAIN on Linux. There is no
+    // connection in flight in that case, even if SO_ERROR happens to be zero.
+    if err.raw_os_error() == Some(libc::EINPROGRESS)
+        || (cfg!(not(target_os = "linux")) && err.kind() == io::ErrorKind::WouldBlock)
+    {
+        return Ok((fd, true));
+    }
+    Err(err)
+}
+
+fn check_socket_connect_error(fd: RawFd) -> bool {
+    let mut so_err: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is a live socket descriptor and `so_err` has matching `len`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&mut so_err as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && so_err == 0
+}
+
+fn proxy_send_nonblocking(fd: RawFd, data: &[u8]) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::MSG_DONTWAIT;
+    // SAFETY: `data` is valid readable memory and `fd` is a live nonblocking socket.
+    let n = unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), flags) };
+    if n > 0 {
+        Some(n as usize)
+    } else if n < 0 && proxy_retryable() {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+fn proxy_retryable() -> bool {
+    matches!(
+        io::Error::last_os_error().kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+struct ProxyScratch {
+    bytes: Box<[u8]>,
+    spare: usize,
+}
+
+impl ProxyScratch {
+    fn new() -> Self {
+        Self {
+            bytes: vec![0; PROXY_RELAY_BUF_SIZE].into_boxed_slice(),
+            spare: PROXY_SPARE_BYTES,
+        }
+    }
+
+    fn read_limit(&self) -> usize {
+        self.bytes.len().min(PROXY_MIN_READ + self.spare)
+    }
+
+    fn account(&mut self, pending: usize) {
+        self.spare -= pending.saturating_sub(PROXY_MIN_READ);
+    }
+
+    fn save_tail(&mut self, sent: usize, received: usize) -> Box<[u8]> {
+        self.account(received - sent);
+        Box::from(&self.bytes[sent..received])
+    }
+}
+
+#[derive(Default)]
+struct ProxyHalf {
+    // The reactor owns one scratch buffer. A slow writer owns only the unsent
+    // part of one read. Do not read ahead again until this has drained.
+    pending: Box<[u8]>,
+    sent: usize,
+    shut: bool,
+}
+
+impl ProxyHalf {
+    fn has_data(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn close_direction(&mut self, dst: RawFd) {
+        self.pending = Box::default();
+        self.sent = 0;
+        if !self.shut {
+            // SAFETY: `dst` remains owned by the reactor. Shutting down only `dst`'s write
+            // half (never `SHUT_RD` on `src`, which can provoke a TCP RST) allows the reverse
+            // direction to finish draining queued or in-flight data (for example an early
+            // HTTP 413 response while an upload hits EPIPE).
+            unsafe {
+                let _ = libc::shutdown(dst, libc::SHUT_WR);
+            }
+            self.shut = true;
+        }
+    }
+
+    /// Advance one relay direction. Returns `false` when this direction closed due to a
+    /// fatal I/O error (leaving the reverse direction free to finish draining).
+    fn step(&mut self, src: RawFd, dst: RawFd, scratch: &mut ProxyScratch) -> bool {
+        if self.shut {
+            return true;
+        }
+        if self.has_data() {
+            let Some(n) = proxy_send_nonblocking(dst, &self.pending[self.sent..]) else {
+                self.close_direction(dst);
+                return false;
+            };
+            self.sent += n;
+            if self.sent == self.pending.len() {
+                self.pending = Box::default();
+                self.sent = 0;
+            }
+            return true;
+        }
+
+        // SAFETY: scratch is borrowed exclusively here, read_limit is bounded
+        // by its size, and src is a live socket owned by the reactor.
+        let n = unsafe {
+            libc::recv(
+                src,
+                scratch.bytes.as_mut_ptr().cast(),
+                scratch.read_limit(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 {
+            if !proxy_retryable() {
+                self.close_direction(dst);
+                return false;
+            }
+            return true;
+        }
+        if n == 0 {
+            // SAFETY: dst is still owned. Only this direction reached EOF.
+            unsafe {
+                let _ = libc::shutdown(dst, libc::SHUT_WR);
+            }
+            self.shut = true;
+            return true;
+        }
+        let received = n as usize;
+        let Some(sent) = proxy_send_nonblocking(dst, &scratch.bytes[..received]) else {
+            self.close_direction(dst);
+            return false;
+        };
+        if sent < received {
+            self.pending = scratch.save_tail(sent, received);
+        }
+        true
+    }
+}
+
+struct ProxyConn {
+    tcp_fd: OwnedFd,
+    unix_fd: OwnedFd,
+    unix_connecting: bool,
+    tcp_to_unix: ProxyHalf,
+    unix_to_tcp: ProxyHalf,
 }
 
 fn create_wakeup_pipe() -> Result<(OwnedFd, OwnedFd), VmmError> {
@@ -1361,31 +1621,109 @@ fn run_port_proxy_loop_inner(
         }
     }
 
-    let wake_index = listeners.len();
-    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(listeners.len() + 1);
-    for (listener, _) in &listeners {
+    let listener_count = listeners.len();
+    let max_conns = effective_proxy_max_conns(listener_count);
+    let wake_index = listener_count;
+    let mut conns: Vec<ProxyConn> = Vec::new();
+    let mut scratch = ProxyScratch::new();
+    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(listener_count + 1 + 16);
+    let mut accept_backoff_until: Option<Instant> = None;
+
+    while !stop_flag.load(Ordering::SeqCst) && !PORT_PROXY_STOP.load(Ordering::SeqCst) {
+        if accept_backoff_until.is_some_and(|until| Instant::now() >= until) {
+            accept_backoff_until = None;
+        }
+        pfds.clear();
+        let can_accept = conns.len() < max_conns && accept_backoff_until.is_none();
+        for (listener, _) in &listeners {
+            pfds.push(libc::pollfd {
+                fd: if can_accept { listener.as_raw_fd() } else { -1 },
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         pfds.push(libc::pollfd {
-            fd: listener.as_raw_fd(),
+            fd: wake_read.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         });
-    }
-    pfds.push(libc::pollfd {
-        fd: wake_read.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    });
-
-    while !stop_flag.load(Ordering::SeqCst) && !PORT_PROXY_STOP.load(Ordering::SeqCst) {
-        for pfd in &mut pfds {
-            pfd.revents = 0;
+        // Recount allocated tails while building the poll list. New tails
+        // are charged immediately, freed space is reused on the next poll.
+        scratch.spare = PROXY_SPARE_BYTES;
+        for conn in &conns {
+            scratch.account(conn.tcp_to_unix.pending.len());
+            scratch.account(conn.unix_to_tcp.pending.len());
+            if conn.unix_connecting {
+                pfds.push(libc::pollfd {
+                    fd: -1,
+                    events: 0,
+                    revents: 0,
+                });
+                pfds.push(libc::pollfd {
+                    fd: conn.unix_fd.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                });
+            } else {
+                let tcp_events = (if !conn.tcp_to_unix.shut && !conn.tcp_to_unix.has_data() {
+                    libc::POLLIN
+                } else {
+                    0
+                }) | (if conn.unix_to_tcp.has_data() {
+                    libc::POLLOUT
+                } else {
+                    0
+                });
+                let unix_events = (if !conn.unix_to_tcp.shut && !conn.unix_to_tcp.has_data() {
+                    libc::POLLIN
+                } else {
+                    0
+                }) | (if conn.tcp_to_unix.has_data() {
+                    libc::POLLOUT
+                } else {
+                    0
+                });
+                pfds.push(libc::pollfd {
+                    fd: if tcp_events == 0 {
+                        -1
+                    } else {
+                        conn.tcp_fd.as_raw_fd()
+                    },
+                    events: tcp_events,
+                    revents: 0,
+                });
+                pfds.push(libc::pollfd {
+                    fd: if unix_events == 0 {
+                        -1
+                    } else {
+                        conn.unix_fd.as_raw_fd()
+                    },
+                    events: unix_events,
+                    revents: 0,
+                });
+            }
         }
-        // SAFETY: All listener fds and `wake_read` remain owned and live across `poll(2)`.
+
+        let effective_timeout_ms = if let Some(until) = accept_backoff_until {
+            let backoff_ms = until
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, i32::MAX as u128) as libc::c_int;
+            if poll_timeout_ms < 0 {
+                backoff_ms
+            } else {
+                poll_timeout_ms.min(backoff_ms)
+            }
+        } else {
+            poll_timeout_ms
+        };
+
+        // SAFETY: All listener, wakeup, and active connection fds remain owned across `poll(2)`.
         let ready = unsafe {
             libc::poll(
                 pfds.as_mut_ptr(),
                 pfds.len() as libc::nfds_t,
-                poll_timeout_ms,
+                effective_timeout_ms,
             )
         };
         if ready < 0 {
@@ -1404,31 +1742,126 @@ fn run_port_proxy_loop_inner(
         if (pfds[wake_index].revents & libc::POLLIN) != 0 {
             let mut drain = [0u8; 64];
             // SAFETY: `wake_read` is a live nonblocking pipe descriptor.
-            unsafe {
-                let _ = libc::read(
+            while unsafe {
+                libc::read(
                     wake_read.as_raw_fd(),
                     drain.as_mut_ptr().cast(),
                     drain.len(),
-                );
+                )
+            } > 0
+            {}
+            if stop_flag.load(Ordering::SeqCst) || PORT_PROXY_STOP.load(Ordering::SeqCst) {
+                break;
             }
             continue;
         }
-        for (idx, (listener, uds_path)) in listeners.iter().enumerate() {
-            if (pfds[idx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) == 0 {
+
+        // Step existing connections first so finished slots free up before accepting new peers.
+        // Each pair of poll results belongs to the connection at its original index.
+        // Walk backwards so swap_remove only moves peers we already processed.
+        for idx in (0..conns.len()).rev() {
+            let pfd_base = wake_index + 1 + 2 * idx;
+            let tcp_revents = pfds[pfd_base].revents;
+            let unix_revents = pfds[pfd_base + 1].revents;
+
+            let keep = if tcp_revents == 0 && unix_revents == 0 {
+                true
+            } else if ((tcp_revents | unix_revents) & libc::POLLNVAL) != 0 {
+                false
+            } else if conns[idx].unix_connecting {
+                if (unix_revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0 {
+                    if check_socket_connect_error(conns[idx].unix_fd.as_raw_fd()) {
+                        conns[idx].unix_connecting = false;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            } else {
+                let conn = &mut conns[idx];
+                let t2u_ready = (!conn.tcp_to_unix.shut
+                    && !conn.tcp_to_unix.has_data()
+                    && (tcp_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+                    || (conn.tcp_to_unix.has_data()
+                        && (unix_revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0);
+                let u2t_ready = (!conn.unix_to_tcp.shut
+                    && !conn.unix_to_tcp.has_data()
+                    && (unix_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+                    || (conn.unix_to_tcp.has_data()
+                        && (tcp_revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0);
+
+                if t2u_ready {
+                    conn.tcp_to_unix.step(
+                        conn.tcp_fd.as_raw_fd(),
+                        conn.unix_fd.as_raw_fd(),
+                        &mut scratch,
+                    );
+                }
+                if u2t_ready {
+                    conn.unix_to_tcp.step(
+                        conn.unix_fd.as_raw_fd(),
+                        conn.tcp_fd.as_raw_fd(),
+                        &mut scratch,
+                    );
+                }
+                !(conn.tcp_to_unix.shut && conn.unix_to_tcp.shut)
+            };
+
+            if !keep {
+                conns.swap_remove(idx);
+                accept_backoff_until = None;
+            }
+        }
+
+        // Accept new TCP connections up to `max_conns` with bounded attempts per listener tick
+        // so sustained refused-backend traffic cannot starve active relays or shutdown.
+        for (lidx, (listener, uds_path)) in listeners.iter().enumerate() {
+            if stop_flag.load(Ordering::SeqCst) || PORT_PROXY_STOP.load(Ordering::SeqCst) {
+                break;
+            }
+            if accept_backoff_until.is_some()
+                || (pfds[lidx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) == 0
+            {
                 continue;
             }
-            loop {
+            let mut attempts = 0usize;
+            while conns.len() < max_conns && attempts < MAX_ACCEPTS_PER_LISTENER_TICK {
+                if stop_flag.load(Ordering::SeqCst) || PORT_PROXY_STOP.load(Ordering::SeqCst) {
+                    break;
+                }
+                attempts += 1;
                 match listener.accept() {
                     Ok((tcp, _peer)) => {
-                        let _ = tcp.set_nonblocking(false);
                         let _ = tcp.set_nodelay(true);
-                        let target = uds_path.clone();
-                        let _ = thread::Builder::new()
-                            .name("stack-port-splice".to_owned())
-                            .spawn(move || splice_tcp_and_unix(tcp, &target));
+                        let tcp_fd = OwnedFd::from(tcp);
+                        if configure_nonblocking_cloexec_nosigpipe(tcp_fd.as_raw_fd()).is_err() {
+                            continue;
+                        }
+                        let (unix_fd, unix_connecting) = match connect_unix_nonblocking(uds_path) {
+                            Ok(pair) => pair,
+                            Err(err) if is_fd_exhaustion(&err) => {
+                                accept_backoff_until =
+                                    Some(Instant::now() + PROXY_ACCEPT_EMFILE_BACKOFF);
+                                break;
+                            }
+                            Err(_) => continue,
+                        };
+                        conns.push(ProxyConn {
+                            tcp_fd,
+                            unix_fd,
+                            unix_connecting,
+                            tcp_to_unix: ProxyHalf::default(),
+                            unix_to_tcp: ProxyHalf::default(),
+                        });
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if is_fd_exhaustion(&err) => {
+                        accept_backoff_until = Some(Instant::now() + PROXY_ACCEPT_EMFILE_BACKOFF);
+                        break;
+                    }
                     Err(_) => break,
                 }
             }
@@ -1445,8 +1878,10 @@ pub fn run_port_proxy(spec_path: &Path, ready_path: &Path) -> Result<(), VmmErro
     PORT_PROXY_STOP.store(false, Ordering::SeqCst);
 
     // SAFETY: `handle_port_proxy_signal` only touches atomics and calls async-signal-safe
-    // `write(2)` on a nonblocking pipe write fd.
+    // `write(2)` on a nonblocking pipe write fd; ignoring `SIGPIPE` ensures peer resets
+    // surface as `EPIPE` rather than terminating the detached proxy.
     unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::signal(
             libc::SIGTERM,
             handle_port_proxy_signal as *const () as libc::sighandler_t,
@@ -1531,8 +1966,10 @@ pub fn run_port_proxy_with_ready_fd(
 
     PORT_PROXY_STOP.store(false, Ordering::SeqCst);
     // SAFETY: `handle_port_proxy_signal` only touches atomics and calls async-signal-safe
-    // `write(2)` on a nonblocking pipe write fd.
+    // `write(2)` on a nonblocking pipe write fd; ignoring `SIGPIPE` ensures peer resets
+    // surface as `EPIPE` rather than terminating the detached proxy.
     unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::signal(
             libc::SIGTERM,
             handle_port_proxy_signal as *const () as libc::sighandler_t,
@@ -2756,6 +3193,7 @@ fn load_admitted_manifest(
 /// Launch a multi-service direct EROFS stack in a detached microVM worker (+ detached
 /// TCP-to-vsock port-proxy when service ports are declared).
 pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
+    let started_at = Instant::now();
     let _ = validate_absolute_host_path("manifest", &options.manifest_path)?;
     let _ = validate_absolute_host_path("state_dir", &options.state_dir)?;
     let manifest = StackManifest::load(&options.manifest_path, &options.state_dir)?;
@@ -2906,7 +3344,9 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             0o600,
         )?;
 
+        let proxy_spec_path = options.state_dir.join("proxy-spec.json");
         let (proxy_pid, proxy_start_token, bound_forwards) = if forwards.is_empty() {
+            let _ = fs::remove_file(&proxy_spec_path);
             (None, None, Vec::new())
         } else {
             let proxy_spec = ProxySpec {
@@ -2921,9 +3361,8 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
                     })
                     .collect(),
             };
-            let proxy_spec_path = options.state_dir.join("proxy-spec.json");
             let _ = fs::remove_file(options.state_dir.join("proxy-ready.json"));
-            write_atomic_json_file(&proxy_spec_path, &proxy_spec, 0o600)?;
+            write_atomic_json_file_if_changed(&proxy_spec_path, &proxy_spec, 0o600)?;
 
             let (ready_r, ready_w) = create_cloexec_pipe()?;
             let (release_r, release_w) = create_cloexec_pipe()?;
@@ -3022,6 +3461,17 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             ));
         }
 
+        if stack_hint_free_enabled() {
+            let remaining = options.timeout.saturating_sub(started_at.elapsed());
+            let _ = hint_free_pages_on_control_socket(&control_sock, remaining);
+            if interrupt_guard.is_interrupted() {
+                return Err(VmmError::supervisor(
+                    "stack_up",
+                    "interrupted while reclaiming free guest pages after stack startup",
+                ));
+            }
+        }
+
         // Recheck detached proxy liveness before publishing final non-provisional state and
         // disarming the startup guard.
         if let Some(ref mut pguard) = proxy_guard_opt
@@ -3092,6 +3542,116 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             let _ = clean_stack_owned_sockets(&options.state_dir, &fwd_socks);
             Err(err)
         }
+    }
+}
+
+fn stack_hint_free_enabled() -> bool {
+    !env::var_os("HACK_VMM_STACK_HINT_FREE").is_some_and(|v| v == "0" || v == "false")
+        && !env::var_os("HACK_VMM_STACK_COMPACT").is_some_and(|v| v == "0" || v == "false")
+        && !env::var_os("SMOLVM_BALLOON_RECLAIM").is_some_and(|v| v == "0" || v == "false")
+}
+
+/// Parse a `libkrun` control-socket `HINT_FREE` reply (`"OK hinted <bytes> bytes in <ms> ms"`).
+fn parse_hint_free_reply(reply: &str) -> Option<u64> {
+    let trimmed = reply.trim();
+    let rest = trimmed.strip_prefix("OK hinted ")?;
+    let bytes_token = rest.split_ascii_whitespace().next()?;
+    let bytes = bytes_token.parse::<u64>().ok()?;
+    let after_bytes = rest[bytes_token.len()..].trim_start();
+    after_bytes.starts_with("bytes").then_some(bytes)
+}
+
+/// Request an immediate synchronous virtio-balloon free-page-hint sweep (`HINT_FREE <ms>`)
+/// over `libkrun`'s optional `control.sock`.
+///
+/// Fails open (`None`) when `control.sock` is absent or the loaded `libkrun`/guest does not
+/// support `HINT_FREE`. The caller's remaining budget covers the entire exchange, including
+/// nonblocking connect and any partial reads or writes.
+fn hint_free_pages_on_control_socket(control_sock: &Path, timeout: Duration) -> Option<u64> {
+    let budget = timeout.min(Duration::from_millis(500));
+    if budget < Duration::from_millis(50) {
+        return None;
+    }
+    let deadline = Instant::now() + budget;
+    let (fd, connecting) = connect_unix_nonblocking(control_sock).ok()?;
+    let mut stream = UnixStream::from(fd);
+    if connecting {
+        wait_for_control_socket(&stream, libc::POLLOUT, deadline)?;
+        stream.take_error().ok()?.is_none().then_some(())?;
+        stream.peer_addr().ok()?;
+    }
+
+    let cmd = format!("HINT_FREE {}\n", budget.as_millis());
+    let mut pending = cmd.as_bytes();
+    while !pending.is_empty() {
+        wait_for_control_socket(&stream, libc::POLLOUT, deadline)?;
+        match stream.write(pending) {
+            Ok(0) => return None,
+            Ok(n) => pending = &pending[n..],
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+
+    let mut reply = [0u8; 256];
+    let mut used = 0;
+    while used < reply.len() {
+        wait_for_control_socket(&stream, libc::POLLIN, deadline)?;
+        match stream.read(&mut reply[used..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                used += n;
+                if reply[used - n..used].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+    parse_hint_free_reply(std::str::from_utf8(&reply[..used]).ok()?)
+}
+
+fn wait_for_control_socket(
+    stream: &UnixStream,
+    events: libc::c_short,
+    deadline: Instant,
+) -> Option<()> {
+    let mut socket = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let timeout_ms = i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).ok()?;
+        // SAFETY: the stream owns the descriptor and socket is a single live pollfd.
+        let rc = unsafe { libc::poll(&mut socket, 1, timeout_ms) };
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        // A closed peer can report only POLLHUP on Darwin. Let read consume
+        // the last bytes or EOF even when the reply had no trailing newline.
+        let ready = if events == libc::POLLIN {
+            socket.revents & (libc::POLLIN | libc::POLLHUP) != 0
+        } else {
+            socket.revents & events != 0 && socket.revents & (libc::POLLERR | libc::POLLHUP) == 0
+        };
+        return (rc > 0 && ready && Instant::now() < deadline).then_some(());
     }
 }
 
@@ -3735,21 +4295,15 @@ pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport
         &mut restarted,
     );
 
-    // Record every service that actually completed restart+readiness (even on partial failure)
-    // while leaving unstarted targets omitted from `state.services`.
-    for updated in &restarted {
-        if let Some(slot) = state.services.iter_mut().find(|s| s.id == updated.id) {
-            *slot = updated.clone();
-        } else {
-            state.services.push(updated.clone());
-        }
-    }
-    if outcome.is_ok() && options.service.is_none() {
-        state.service_order = restarted.iter().map(|s| s.id.clone()).collect();
-    }
-    let write_res = write_atomic_json_file(&state_path, &state, 0o600);
-    outcome?;
-    write_res?;
+    finish_restart_persistence_and_reclaim(
+        &mut state,
+        &state_path,
+        &restarted,
+        options.service.is_none(),
+        outcome,
+        deadline,
+        interrupt_guard.flag(),
+    )?;
 
     Ok(StackRestartReport {
         name: state.name,
@@ -3757,6 +4311,49 @@ pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport
         services: restarted,
         elapsed_ms: started_at.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+fn finish_restart_persistence_and_reclaim(
+    state: &mut StackState,
+    state_path: &Path,
+    restarted: &[StackServiceState],
+    full_restart: bool,
+    outcome: Result<(), VmmError>,
+    deadline: Instant,
+    interrupted: &AtomicBool,
+) -> Result<(), VmmError> {
+    // Record every service that actually completed restart+readiness (even on partial failure)
+    // while leaving unstarted targets omitted from `state.services`.
+    for updated in restarted {
+        if let Some(slot) = state.services.iter_mut().find(|s| s.id == updated.id) {
+            *slot = updated.clone();
+        } else {
+            state.services.push(updated.clone());
+        }
+    }
+    if outcome.is_ok() && full_restart {
+        state.service_order = restarted.iter().map(|s| s.id.clone()).collect();
+    }
+    // Persist the actual restarted state before running synchronous balloon reclaim so an
+    // interruption or crash during reclaim never loses restarted container ownership on disk.
+    let write_res = write_atomic_json_file(state_path, state, 0o600);
+    outcome?;
+    write_res?;
+
+    if stack_hint_free_enabled()
+        && let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    {
+        let _ = hint_free_pages_on_control_socket(&state.control_sock, remaining);
+    }
+    if interrupted.load(Ordering::SeqCst) {
+        return Err(VmmError::supervisor(
+            "stack_restart",
+            "interrupted while reclaiming free guest pages after stack restart",
+        ));
+    }
+    Ok(())
 }
 
 /// Stop all stack services, TCP forwards, guest VM, and detached port-proxy cleanly (idempotent).
@@ -3955,8 +4552,9 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
         .collect();
     let _ = fs::remove_file(state_dir.join("stack-state.json"));
     let _ = fs::remove_file(state_dir.join(ADMITTED_MANIFEST_FILE));
-    let _ = fs::remove_file(state_dir.join("proxy-spec.json"));
     let _ = fs::remove_file(state_dir.join("proxy-ready.json"));
+    // Preserve `proxy-spec.json` (like `vm-config.json`) so repeated `stack up` skips
+    // redundant APFS `fsync` via `write_atomic_json_file_if_changed` when forwards match.
     clean_stack_owned_sockets(state_dir, &fwd_socks)?;
 
     Ok(StackDownReport {
@@ -3993,6 +4591,7 @@ mod tests {
     };
     use hack_vm_protocol::ContainerSummary;
     use std::{
+        net::Shutdown,
         os::unix::net::UnixListener,
         process::Stdio,
         sync::{Mutex, atomic::AtomicU64},
@@ -8260,6 +8859,778 @@ mod tests {
         let _ = legacy_sess.shutdown(false);
         drop(legacy_sess);
         drop(legacy_st);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_proxy_preserves_space_for_every_stalled_direction() {
+        let mut scratch = ProxyScratch::new();
+        scratch.bytes.fill(0x5a);
+        let mut tails = Vec::new();
+        for i in 0..2 * MAX_PROXY_CONNS {
+            let size = scratch.read_limit();
+            assert!((PROXY_MIN_READ..=PROXY_RELAY_BUF_SIZE).contains(&size));
+            let sent = if i == 0 { 37 } else { 0 };
+            let tail = scratch.save_tail(sent, size);
+            assert_eq!(tail.len(), size - sent);
+            tails.push(tail);
+        }
+        assert_eq!(
+            tails.iter().map(|v| v.len()).sum::<usize>(),
+            PROXY_PENDING_LIMIT
+        );
+        assert_eq!(scratch.spare, 0);
+        tails.swap_remove(0);
+        scratch.spare = PROXY_SPARE_BYTES;
+        for tail in &tails {
+            scratch.account(tail.len());
+        }
+        assert_eq!(scratch.read_limit(), PROXY_RELAY_BUF_SIZE - 37);
+    }
+
+    #[test]
+    fn port_proxy_keeps_only_a_stalled_writers_tail_until_half_close() {
+        let (mut sender, src) = UnixStream::pair().unwrap();
+        let (mut dst, mut reader) = UnixStream::pair().unwrap();
+        dst.set_nonblocking(true).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let mut scratch = ProxyScratch::new();
+        let mut queued = 0;
+        for fill in [&scratch.bytes[..], &scratch.bytes[..1]] {
+            loop {
+                match dst.write(fill) {
+                    Ok(n) if n > 0 => queued += n,
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    other => panic!("unexpected send queue result {other:?}"),
+                }
+            }
+        }
+        let mut half = ProxyHalf::default();
+        let payload = b"waiting on a slow reader";
+        sender.write_all(payload).unwrap();
+        sender.shutdown(Shutdown::Write).unwrap();
+        let step = |half: &mut ProxyHalf, buf: &mut ProxyScratch| {
+            half.step(src.as_raw_fd(), dst.as_raw_fd(), buf)
+        };
+        assert!(step(&mut half, &mut scratch));
+        assert_eq!(&*half.pending, payload);
+        scratch.bytes.fill(0x55);
+        assert!(step(&mut half, &mut scratch));
+        assert!(!half.shut);
+        reader.read_exact(&mut vec![0; queued]).unwrap();
+        assert!(step(&mut half, &mut scratch));
+        assert!(!half.has_data());
+        assert!(!half.shut);
+        assert!(step(&mut half, &mut scratch));
+        assert!(half.shut);
+        let mut reply = Vec::new();
+        reader.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, payload);
+    }
+
+    #[test]
+    fn port_proxy_multiplexes_concurrent_large_streams_and_half_close() {
+        let dir = short_temp_dir("hvm-pxm");
+        let uds_path = dir.join("f6000.sock");
+        let ready_path = dir.join("proxy-ready.json");
+        let uds_listener = UnixListener::bind(&uds_path).unwrap();
+
+        const CONNS: usize = 12;
+        const PAYLOAD_LEN: usize = 192 * 1024;
+        let backend = thread::spawn(move || {
+            let mut workers = Vec::with_capacity(CONNS);
+            for _ in 0..CONNS {
+                let (mut stream, _) = uds_listener.accept().unwrap();
+                workers.push(thread::spawn(move || {
+                    let mut received = Vec::with_capacity(PAYLOAD_LEN);
+                    stream.read_to_end(&mut received).unwrap();
+                    stream.write_all(&received).unwrap();
+                    let _ = stream.shutdown(Shutdown::Write);
+                }));
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+        });
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let ready_clone = ready_path.clone();
+        let spec = ProxySpec {
+            bindings: vec![ProxyBindingSpec {
+                service_id: "api".to_owned(),
+                host_port: 0,
+                guest_port: 8080,
+                vsock_port: 6000,
+                host_socket_path: uds_path,
+            }],
+        };
+        let proxy_thread =
+            thread::spawn(move || run_port_proxy_loop(&spec, &ready_clone, &stop_clone));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready_path.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let ready: ProxyReadyReport =
+            read_bounded_json_file(&ready_path, MAX_PERSISTED_JSON_BYTES, "read ready").unwrap();
+        let bound_port = ready.bindings[0].host_port;
+
+        let mut clients = Vec::with_capacity(CONNS);
+        for i in 0..CONNS {
+            clients.push(thread::spawn(move || {
+                let mut stream = TcpStream::connect(("127.0.0.1", bound_port)).unwrap();
+                let len = PAYLOAD_LEN + i * (PROXY_RELAY_BUF_SIZE + 1);
+                let payload: Vec<u8> = (0..len).map(|j| ((j + i * 31) % 251) as u8).collect();
+                let mut writer = stream.try_clone().unwrap();
+                let expected = payload.clone();
+                let send_thread = thread::spawn(move || {
+                    writer.write_all(&payload).unwrap();
+                    writer.shutdown(Shutdown::Write).unwrap();
+                });
+                let mut echoed = Vec::with_capacity(PAYLOAD_LEN);
+                stream.read_to_end(&mut echoed).unwrap();
+                send_thread.join().unwrap();
+                assert_eq!(echoed.len(), expected.len());
+                assert_eq!(echoed, expected);
+            }));
+        }
+        for c in clients {
+            c.join().unwrap();
+        }
+
+        stop_flag.store(true, Ordering::SeqCst);
+        proxy_thread.join().unwrap().expect("proxy exits cleanly");
+        backend.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_proxy_isolates_refused_backend_and_stops_cleanly_with_idle_peer() {
+        let dir = short_temp_dir("hvm-pxr");
+        let missing_uds = dir.join("missing.sock");
+        let live_uds = dir.join("live.sock");
+        let ready_path = dir.join("proxy-ready.json");
+        let uds_listener = UnixListener::bind(&live_uds).unwrap();
+
+        let backend = thread::spawn(move || {
+            let (mut stream, _) = uds_listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream.write_all(b"ready").unwrap();
+            assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+        });
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let ready_clone = ready_path.clone();
+        let spec = ProxySpec {
+            bindings: vec![
+                ProxyBindingSpec {
+                    service_id: "missing".to_owned(),
+                    host_port: 0,
+                    guest_port: 8081,
+                    vsock_port: 6001,
+                    host_socket_path: missing_uds,
+                },
+                ProxyBindingSpec {
+                    service_id: "live".to_owned(),
+                    host_port: 0,
+                    guest_port: 8080,
+                    vsock_port: 6000,
+                    host_socket_path: live_uds,
+                },
+            ],
+        };
+        let proxy_thread =
+            thread::spawn(move || run_port_proxy_loop(&spec, &ready_clone, &stop_clone));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready_path.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let ready: ProxyReadyReport =
+            read_bounded_json_file(&ready_path, MAX_PERSISTED_JSON_BYTES, "read ready").unwrap();
+        let missing_port = ready.bindings[0].host_port;
+        let live_port = ready.bindings[1].host_port;
+
+        let mut refused_client = TcpStream::connect(("127.0.0.1", missing_port)).unwrap();
+        refused_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut probe = [0u8; 8];
+        let read_res = refused_client.read(&mut probe);
+        match read_res {
+            Ok(0) => {}
+            Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected refused peer to close, got {other:?}"),
+        }
+
+        let mut idle_client = TcpStream::connect(("127.0.0.1", live_port)).unwrap();
+        idle_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut marker = [0; 5];
+        idle_client.read_exact(&mut marker).unwrap();
+        assert_eq!(&marker, b"ready");
+        let stop_started = Instant::now();
+        stop_flag.store(true, Ordering::SeqCst);
+        proxy_thread.join().unwrap().expect("proxy exits cleanly");
+        assert!(stop_started.elapsed() < Duration::from_secs(1));
+        backend.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hint_free_does_not_wait_for_a_full_unix_accept_queue() {
+        let dir = short_temp_dir("hvm-queue");
+        let sock = dir.join("control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        // SAFETY: listener owns a live AF_UNIX socket. On Linux a backlog
+        // of zero admits one client before the next connect would block.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let queued = UnixStream::connect(&sock).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = thread::spawn(move || {
+            let result = hint_free_pages_on_control_socket(&sock, Duration::from_millis(50));
+            let _ = tx.send(result);
+        });
+        let result = rx.recv_timeout(Duration::from_millis(600));
+        drop(listener);
+        drop(queued);
+        client.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, Ok(None));
+    }
+
+    #[test]
+    fn hint_free_accepts_a_reply_terminated_by_eof() {
+        let dir = short_temp_dir("hvm-eof");
+        let sock = dir.join("control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut cmd = [0; 14];
+            stream.read_exact(&mut cmd).unwrap();
+            assert_eq!(&cmd, b"HINT_FREE 200\n");
+            stream.write_all(b"OK hinted 4096 bytes in 3 ms").unwrap();
+        });
+        let result = hint_free_pages_on_control_socket(&sock, Duration::from_millis(200));
+        server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, Some(4096));
+    }
+
+    #[test]
+    fn hint_free_does_not_reset_its_budget_for_an_incomplete_reply() {
+        let dir = short_temp_dir("hvm-slow");
+        let sock = dir.join("control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut cmd = [0; 13];
+            stream.read_exact(&mut cmd).unwrap();
+            assert_eq!(&cmd, b"HINT_FREE 50\n");
+            let _ = stream.write_all(b"OK hinted ");
+            thread::sleep(Duration::from_millis(120));
+            let _ = stream.write_all(b"1024 bytes in 120 ms\n");
+        });
+        let result = hint_free_pages_on_control_socket(&sock, Duration::from_millis(50));
+        server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn hint_free_pages_on_control_socket_parses_ok_and_fails_open_safely() {
+        assert_eq!(
+            parse_hint_free_reply("OK hinted 67108864 bytes in 4 ms\n"),
+            Some(67_108_864)
+        );
+        assert_eq!(
+            parse_hint_free_reply("OK hinted 0 bytes in 1 ms\n"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_hint_free_reply("ERR ENOTSUP the guest did not negotiate free page hinting\n"),
+            None
+        );
+        assert_eq!(
+            parse_hint_free_reply("ERR ENODEV no balloon device\n"),
+            None
+        );
+        assert_eq!(parse_hint_free_reply("OK hinted nope bytes\n"), None);
+
+        let dir = short_temp_dir("hvm-hf");
+        let absent = dir.join("absent.sock");
+        assert_eq!(
+            hint_free_pages_on_control_socket(&absent, Duration::from_millis(200)),
+            None
+        );
+
+        let sock = dir.join("control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut req1 = [0u8; 64];
+            let n1 = s1.read(&mut req1).unwrap();
+            assert_eq!(std::str::from_utf8(&req1[..n1]).unwrap(), "HINT_FREE 200\n");
+            s1.write_all(b"OK hinted 50331648 bytes in 6 ms\n").unwrap();
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut req2 = [0u8; 64];
+            let _ = s2.read(&mut req2);
+            s2.write_all(b"ERR ENOTSUP the guest did not negotiate free page hinting\n")
+                .unwrap();
+
+            let (mut s3, _) = listener.accept().unwrap();
+            let mut req3 = [0u8; 64];
+            let _ = s3.read(&mut req3);
+            thread::sleep(Duration::from_millis(450));
+            drop(s3);
+        });
+
+        assert_eq!(
+            hint_free_pages_on_control_socket(&sock, Duration::from_millis(200)),
+            Some(50_331_648)
+        );
+        assert_eq!(
+            hint_free_pages_on_control_socket(&sock, Duration::from_millis(200)),
+            None
+        );
+        let stall_start = Instant::now();
+        assert_eq!(
+            hint_free_pages_on_control_socket(&sock, Duration::from_millis(50)),
+            None
+        );
+        assert!(stall_start.elapsed() < Duration::from_millis(400));
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_proxy_preserves_early_backend_response_when_upload_hits_epipe() {
+        let dir = short_temp_dir("hvm-px-413");
+        let uds_path = dir.join("backend.sock");
+        let ready_path = dir.join("proxy-ready.json");
+        let uds_listener = UnixListener::bind(&uds_path).unwrap();
+
+        let expected_response = format!(
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 256\r\nConnection: close\r\n\r\n{}",
+            "R".repeat(256)
+        );
+        let resp_for_backend = expected_response.clone();
+
+        let backend = thread::spawn(move || {
+            let (mut stream, _) = uds_listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut req_head = [0u8; 16];
+            stream.read_exact(&mut req_head).unwrap();
+            // Reject the large upload immediately: send the complete HTTP error response
+            // and close both sides while the client still has hundreds of KiB to upload.
+            stream.write_all(resp_for_backend.as_bytes()).unwrap();
+            let _ = stream.shutdown(Shutdown::Both);
+        });
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let ready_clone = ready_path.clone();
+        let spec = ProxySpec {
+            bindings: vec![ProxyBindingSpec {
+                service_id: "upload".to_owned(),
+                host_port: 0,
+                guest_port: 8080,
+                vsock_port: 6000,
+                host_socket_path: uds_path,
+            }],
+        };
+        let proxy_thread =
+            thread::spawn(move || run_port_proxy_loop(&spec, &ready_clone, &stop_clone));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready_path.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let ready: ProxyReadyReport =
+            read_bounded_json_file(&ready_path, MAX_PERSISTED_JSON_BYTES, "read ready").unwrap();
+        let port = ready.bindings[0].host_port;
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut writer = client.try_clone().unwrap();
+        let uploader = thread::spawn(move || {
+            let payload = vec![b'U'; 512 * 1024];
+            let _ = writer.write_all(&payload);
+            let _ = writer.shutdown(Shutdown::Write);
+        });
+
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).unwrap();
+        uploader.join().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&received),
+            expected_response,
+            "EPIPE on upload forwarding must never discard the backend's queued reverse response"
+        );
+
+        stop_flag.store(true, Ordering::SeqCst);
+        proxy_thread.join().unwrap().expect("proxy exits cleanly");
+        backend.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_proxy_bounds_accept_burst_against_refused_backend_without_starving_relays_or_shutdown()
+    {
+        let dir = short_temp_dir("hvm-px-flood");
+        let missing_uds = dir.join("missing.sock");
+        let live_uds = dir.join("live.sock");
+        let ready_path = dir.join("proxy-ready.json");
+        let uds_listener = UnixListener::bind(&live_uds).unwrap();
+
+        let backend = thread::spawn(move || {
+            let (mut stream, _) = uds_listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut buf = [0u8; 32];
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if stream.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let ready_clone = ready_path.clone();
+        let spec = ProxySpec {
+            bindings: vec![
+                ProxyBindingSpec {
+                    service_id: "missing".to_owned(),
+                    host_port: 0,
+                    guest_port: 8081,
+                    vsock_port: 6001,
+                    host_socket_path: missing_uds,
+                },
+                ProxyBindingSpec {
+                    service_id: "live".to_owned(),
+                    host_port: 0,
+                    guest_port: 8080,
+                    vsock_port: 6000,
+                    host_socket_path: live_uds,
+                },
+            ],
+        };
+        let proxy_thread =
+            thread::spawn(move || run_port_proxy_loop(&spec, &ready_clone, &stop_clone));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready_path.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let ready: ProxyReadyReport =
+            read_bounded_json_file(&ready_path, MAX_PERSISTED_JSON_BYTES, "read ready").unwrap();
+        let missing_port = ready.bindings[0].host_port;
+        let live_port = ready.bindings[1].host_port;
+
+        let mut live_client = TcpStream::connect(("127.0.0.1", live_port)).unwrap();
+        live_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let flood_stop = Arc::new(AtomicBool::new(false));
+        let flood_stop_clone = Arc::clone(&flood_stop);
+        let flooder = thread::spawn(move || {
+            while !flood_stop_clone.load(Ordering::Relaxed) {
+                if let Ok(stream) = TcpStream::connect(("127.0.0.1", missing_port)) {
+                    drop(stream);
+                }
+            }
+        });
+
+        // Established relay must remain responsive under sustained refused-backend arrivals.
+        for i in 0..10u8 {
+            let msg = [b'A' + i; 16];
+            let t0 = Instant::now();
+            live_client.write_all(&msg).unwrap();
+            let mut reply = [0u8; 16];
+            live_client.read_exact(&mut reply).unwrap();
+            assert_eq!(reply, msg);
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "established relay starved during refused-backend accept burst ({:?})",
+                t0.elapsed()
+            );
+        }
+
+        // Shutdown must also complete promptly while the refused-backend flood is still active.
+        let stop_started = Instant::now();
+        stop_flag.store(true, Ordering::SeqCst);
+        proxy_thread.join().unwrap().expect("proxy exits cleanly");
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(1),
+            "shutdown starved during refused-backend accept burst ({:?})",
+            stop_started.elapsed()
+        );
+
+        flood_stop.store(true, Ordering::Relaxed);
+        flooder.join().unwrap();
+        drop(live_client);
+        backend.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_proxy_respects_low_nofile_limit_and_avoids_emfile_cpu_spin() {
+        use std::os::unix::process::CommandExt;
+
+        assert_eq!(effective_proxy_max_conns_for_nofile(256, 4), 118);
+        assert_eq!(effective_proxy_max_conns_for_nofile(40, 1), 11);
+        assert_eq!(effective_proxy_max_conns_for_nofile(16, 2), 1);
+        assert_eq!(
+            effective_proxy_max_conns_for_nofile(4096, 2),
+            MAX_PROXY_CONNS
+        );
+
+        let exe = env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.arg("--exact")
+            .arg("stack_runner::tests::port_proxy_low_nofile_child_helper")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env("HACK_VMM_TEST_LOW_NOFILE", "1");
+        // SAFETY: `getrlimit` and `setrlimit` are async-signal-safe syscalls.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut rlim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                rlim.rlim_cur = rlim.rlim_cur.min(40);
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "low-RLIMIT_NOFILE subprocess failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "invoked by port_proxy_respects_low_nofile_limit_and_avoids_emfile_cpu_spin"]
+    fn port_proxy_low_nofile_child_helper() {
+        if env::var_os("HACK_VMM_TEST_LOW_NOFILE").is_none() {
+            return;
+        }
+        fn self_cpu_ms() -> u64 {
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+            let user_ms =
+                (usage.ru_utime.tv_sec as u64) * 1000 + (usage.ru_utime.tv_usec as u64) / 1000;
+            let sys_ms =
+                (usage.ru_stime.tv_sec as u64) * 1000 + (usage.ru_stime.tv_usec as u64) / 1000;
+            user_ms + sys_ms
+        }
+
+        let dir = short_temp_dir("hvm-px-fd");
+        let uds_path = dir.join("echo.sock");
+        let ready_path = dir.join("proxy-ready.json");
+        let uds_listener = UnixListener::bind(&uds_path).unwrap();
+
+        let backend_done = Arc::new(AtomicBool::new(false));
+        let backend_done_clone = Arc::clone(&backend_done);
+        let backend = thread::spawn(move || {
+            uds_listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !backend_done_clone.load(Ordering::Relaxed) && Instant::now() < deadline {
+                match uds_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 16];
+                        if let Ok(n) = s.read(&mut buf)
+                            && n > 0
+                        {
+                            let _ = s.write_all(&buf[..n]);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock || is_fd_exhaustion(&e) => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let ready_clone = ready_path.clone();
+        let spec = ProxySpec {
+            bindings: vec![ProxyBindingSpec {
+                service_id: "echo".to_owned(),
+                host_port: 0,
+                guest_port: 8080,
+                vsock_port: 6000,
+                host_socket_path: uds_path,
+            }],
+        };
+        let proxy_thread =
+            thread::spawn(move || run_port_proxy_loop(&spec, &ready_clone, &stop_clone));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready_path.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let ready: ProxyReadyReport =
+            read_bounded_json_file(&ready_path, MAX_PERSISTED_JSON_BYTES, "read ready").unwrap();
+        let port = ready.bindings[0].host_port;
+
+        // Exhaust almost every descriptor in this low-NOFILE process so `accept()` or `socket()`
+        // hits real `EMFILE` while pending TCP connects arrive.
+        let mut held_files = Vec::new();
+        while let Ok(f) = fs::File::open("/dev/null") {
+            held_files.push(f);
+        }
+        // Release 1 FD so a client socket can connect and queue on the proxy listener while
+        // the proxy itself has 0 FDs left for accept+UDS connect (triggering EMFILE).
+        let _ = held_files.pop();
+        let pending_client = TcpStream::connect(("127.0.0.1", port)).ok();
+
+        let cpu_before = self_cpu_ms();
+        thread::sleep(Duration::from_millis(250));
+        let cpu_delta = self_cpu_ms().saturating_sub(cpu_before);
+        assert!(
+            cpu_delta < 120,
+            "proxy spun under EMFILE descriptor exhaustion (consumed {cpu_delta}ms CPU in 250ms)"
+        );
+
+        // Release held descriptors and verify the proxy recovers cleanly after EMFILE backoff.
+        drop(pending_client);
+        held_files.clear();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.write_all(b"ok-after-fd").unwrap();
+        let mut reply = [0u8; 11];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ok-after-fd");
+        drop(client);
+
+        stop_flag.store(true, Ordering::SeqCst);
+        proxy_thread.join().unwrap().expect("proxy exits cleanly");
+        backend_done.store(true, Ordering::Relaxed);
+        backend.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_persists_restarted_state_and_propagates_interruption_during_reclaim() {
+        let dir = short_temp_dir("hvm-rst-int");
+        let control_sock = dir.join("control.sock");
+        let state_path = dir.join("stack-state.json");
+        let listener = UnixListener::bind(&control_sock).unwrap();
+
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let interrupted_srv = Arc::clone(&interrupted);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 64];
+            let _ = stream.read(&mut req);
+            thread::sleep(Duration::from_millis(60));
+            // Simulate SIGINT/SIGTERM arriving while synchronous reclaim is in flight.
+            interrupted_srv.store(true, Ordering::SeqCst);
+            let _ = stream.write_all(b"OK hinted 4096 bytes in 60 ms\n");
+        });
+
+        let mut state = StackState {
+            schema_version: 1,
+            name: "demo".to_owned(),
+            worker_pid: 100,
+            worker_start_token: 1,
+            proxy_pid: None,
+            proxy_start_token: None,
+            boot_uuid: "00000000-0000-4000-a000-000000000001".to_owned(),
+            incarnation_uuid: "00000000-0000-4000-a000-000000000002".to_owned(),
+            started_unix_ms: 0,
+            agent_sock: dir.join("agent.sock"),
+            control_sock,
+            libkrun_path: PathBuf::from("/usr/lib/libkrun.dylib"),
+            admitted_manifest_sha256: None,
+            service_order: vec!["db".to_owned()],
+            services: vec![StackServiceState {
+                id: "db".to_owned(),
+                pid: 10,
+                erofs_mount_us: 1,
+                overlay_mount_us: 1,
+                start_us: 1,
+                health_checked: true,
+                completed_init: false,
+                stop_signal: None,
+            }],
+            forwards: Vec::new(),
+            provisional: false,
+        };
+        let restarted = vec![StackServiceState {
+            id: "db".to_owned(),
+            pid: 99,
+            erofs_mount_us: 2,
+            overlay_mount_us: 2,
+            start_us: 2,
+            health_checked: true,
+            completed_init: false,
+            stop_signal: None,
+        }];
+
+        let err = finish_restart_persistence_and_reclaim(
+            &mut state,
+            &state_path,
+            &restarted,
+            true,
+            Ok(()),
+            Instant::now() + Duration::from_secs(2),
+            &interrupted,
+        )
+        .expect_err("interruption during synchronous reclaim must be propagated");
+        assert!(
+            err.to_string()
+                .contains("interrupted while reclaiming free guest pages after stack restart"),
+            "unexpected error: {err}"
+        );
+
+        // Actual restarted state must already be persisted on disk despite the reclaim interrupt.
+        let persisted: StackState =
+            read_bounded_json_file(&state_path, MAX_PERSISTED_JSON_BYTES, "read state").unwrap();
+        assert_eq!(persisted.services.len(), 1);
+        assert_eq!(persisted.services[0].pid, 99);
+        assert_eq!(persisted.service_order, vec!["db"]);
+
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

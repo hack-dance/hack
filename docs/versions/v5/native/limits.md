@@ -13,17 +13,18 @@ in the full table for the Compose capabilities that remain unavailable on native
 
 ## Other limits
 
-Projects the pool was started with can run together. For Compose-format starts,
-if a running pool does not share a project root, `hack up` restarts the pool to
-add it when nothing uses the pool (one line says so). When another project is
-running there, or the pool is starting or stopping, `hack up` refuses the start
-and names up to three of those projects: run `hack down` in them first. A pool
-accepts up to eight project shares. Use
+Projects can run together in a pool with up to eight shared project folders.
+When a project with a Compose file needs a new approved folder, `up`
+restarts an idle pool to add it and prints a notice. If the pool is busy,
+`up` refuses to add the folder before startup hooks run. It names up to
+three projects it can identify. Run `down` in each project using the pool,
+or wait for a start, stop or image build to finish, then retry. Use
 [`native prepare-share`](setup.md#https-routes-and-source-sharing) to add
 several granted folders before the next boot without starting each project.
-Native-format starts do not restart or re-share an existing VM: a native-format
-project attaches its source share only when creating a new VM for a workload
-that mounts project source and this Mac grants source sharing.
+
+For a native-format project, `up` keeps the folders of an existing VM.
+When creating a VM, it adds the project folder only if a service or job
+mounts project source and this Mac grants access.
 
 Each route and published port uses one application bridge socket. A new
 development project pool normally has 16 application sockets and eight host

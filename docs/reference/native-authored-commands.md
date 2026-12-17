@@ -2,7 +2,7 @@
 
 An explicit `HACK_RUNTIME_BACKEND=native` selection delegates an authored
 `.hack/hack.project.json` project to the separate native foreground owner. The
-current command slice supports whole-project foreground or detached `up`, foreground `restart` and detached `restart --json`,
+supported commands include whole-project `up` and `restart` in the foreground or background,
 owner-mediated `down` and explicit stored-generation `down --recover`, saved-run
 `ps`, live service `logs --follow`, finite `logs --no-follow`, terminal or finite service `exec` and one-off
 service `run` on macOS with an absolute `HACK_NATIVE_BINARY` and private canonical
@@ -92,7 +92,7 @@ path or project detail. The two refusal columns are separate, stable contracts:
 | `logs` | `logs SERVICE --follow` (the default), or `--no-follow`; `--tail` from 0 through 1000 with follow, 1 through 1000 with no-follow (default 200), plain or `--json`; `--since` and `--timestamps` with follow | Omitted or malformed service selection; out-of-range `--tail`; TTY-configured services in follow mode | More than one service; non-integer `--tail`; pretty format, `--until`, query filters and `--profile` (native logs refuse them for every project); `--env`, `--recover`, `--detach`, command and workdir options |
 | `exec` | `exec SERVICE -- COMMAND ARG...`; terminal input/output selects a TTY session, otherwise finite exec with closed stdin; optional absolute `--workdir` | Empty command or empty first argument, NUL bytes, more than 256 arguments, an argument over 16 KiB or 64 KiB in total, relative `--workdir`, `--profile`, `--env` | `--detach` (background commands do not run authored projects yet); `--json` (it requires `--detach`); service subsets, follow, tail and format options, `--recover` |
 | `run` | `run SERVICE -- COMMAND ARG...` through a ready foreground owner, closed stdin, no TTY, optional absolute `--workdir`; the service's managed env as `exec` gets it; member must have no mounts other than its own env launcher | The `exec` refusals in this column; source, persistent-data or env-file mounts, and env values that cannot be passed, refuse before the one-off effect | The `exec` refusals in this column |
-| `restart` | Whole-project proven stop followed by fresh foreground `up`; `--branch`, `--profile` and `--env` select the fresh generation. `--wait` is accepted and changes nothing, because the foreground restart already returns only at ready. `--json` restarts detached through the launcher and prints one JSON result | Service subsets, `--target`, frontend recovery and other unsupported foreground options; an unproven stop prevents startup (with nothing running and nothing retained, `restart` starts the project) | `--detach` (no backend accepts it); `--recover`; a malformed `--target` or frontend recovery value |
+| `restart` | Stops the whole project and starts it again in its previous foreground or background mode. `--branch`, `--profile` and `--env` select the fresh generation. `--wait` is accepted and changes nothing. `--json` restarts detached through the launcher and prints one JSON result | Service subsets, `--target`, frontend recovery and other unsupported foreground options. An unconfirmed stop prevents startup. With nothing running and nothing retained, `restart` starts the project on the `next` branch. | `--detach` (no backend accepts it), `--recover`, a malformed `--target` or frontend recovery value |
 
 Both backends remain experimental. This table records the refusal boundary of the
 current slices; it is not a parity claim against the Compose owner and does not
@@ -203,8 +203,10 @@ It does not model every Compose-file native publication protocol.
 
 ## Foreground `up`
 
-Startup shares the configured `HACK_COMPOSE_STARTUP_TIMEOUT_MS` budget across
-input preparation and native review, with a native maximum of 300000 milliseconds.
+Startup shares one budget across input preparation and native review. The
+default is 90 seconds. Set `native.startTimeoutSeconds` to a whole number
+from 60 to 300. For one invocation, `HACK_COMPOSE_STARTUP_TIMEOUT_MS`
+overrides the project setting and accepts 1,000 to 300,000 milliseconds.
 Each startup compiler call is bounded by the time the startup budget has left,
 capped at 60 seconds, rather than by a fixed 10-second clock. Compiler calls outside
 startup (the down hooks' input check after Ctrl-C or a stop request, and checks after
@@ -292,8 +294,7 @@ no VM was created, instead of creating one with unrestricted outbound access.
 and starting it for this project. The first start takes longer." or "The native
 runtime is not running; starting it for this project."). A detached owner reports the
 phase to its launcher, which prints `Pool: ready` once the VM is up. The VM's start
-does not count against the project's startup budget
-(`HACK_COMPOSE_STARTUP_TIMEOUT_MS`); Ctrl-C cancels it.
+does not count against the project's startup budget. Ctrl-C cancels it.
 
 If the VM cannot be started, the start fails at stage `runtime-start` with outcome
 `not-started` and the runtime's own code. The CLI reports `E_STARTUP_INCOMPLETE`:
@@ -702,17 +703,21 @@ corpus, actual dead-owner recovery or resource overhead; those remain separate g
 ## Whole-project `restart`
 
 `restart` with `HACK_RUNTIME_BACKEND=native` stops the current authored generation
-and then starts a fresh foreground generation in one command. The stop half is the
-same owner-mediated whole-project `down`: it asks the live foreground owner, or the
-private no-host endpoint of a ready no-host generation, to stop and requires
-authenticated Removed with exact endpoint/start/Ready/source retirement. Nothing
-starts until that proof completes. A changed or dead owner, an uncertain
+and then starts a fresh one. A project started with `up -d` restarts in the
+background. A foreground project stays in the foreground unless you pass
+`--json`.
+
+The stop follows the same path as a whole-project `down`. Hack asks the
+live foreground owner or the private endpoint of a ready no-host generation
+to stop. It verifies the `Removed` receipt and confirms retirement of the
+matching endpoint, start record, Ready record and source before starting
+again. A changed or dead owner, an uncertain
 stop or a cancellation during the stop refuses with `E_LIFECYCLE_FAILED`, restarts
 nothing and retains the selected state.
 
-A project with nothing running and nothing retained has no generation to stop,
-so `restart` is then the start half alone, as `restart` of a stopped project is
-on the Compose engine (HACK-3004). The stop owner must have sent no request.
+On `5.0.0-next.38`, use `up` for the first start or after a clean stop.
+On the `next` branch, `restart` can also start a project with nothing running
+and nothing retained. The stop owner must have sent no request.
 Hack also verifies that the selection has no saved Ready mapping, startup or
 recovery intent, owner record or pending HTTPS lease. In the foreground it
 prints "Nothing is running for this project, so there is nothing to stop.
@@ -732,8 +737,9 @@ generation reuses the same project and `--branch` namespace, so persistent-data
 identity is unchanged across the cycle. This command adds no volume deletion,
 data migration or dead-owner recovery authority.
 
-The start half is the ordinary foreground `up`. It reacquires input and managed
-values, performs a fresh native review and remains attached until owned shutdown.
+The start half follows the same path as `up`. The owner reacquires input and
+managed values, performs a fresh native review and stays with the project
+until shutdown.
 `--profile` and `--env` (including `--env base`) select the fresh generation exactly
 as on `up`; the stopped generation's selection is not reused. Because the start
 half is `up`, `host.up.before`, `host.up.after` and `host.processes` run again
@@ -745,8 +751,9 @@ stopped while the start was under way, `E_DOCKER_UNAVAILABLE`. The start half st
 a VM that is not running, as `up` does. Retained startup evidence
 from an incomplete retirement refuses the fresh start without replay. A Ctrl-C that
 arrives after the proven stop and before the fresh start returns 130 with nothing
-restarted. Each half uses the configured `HACK_COMPOSE_STARTUP_TIMEOUT_MS` budget
-separately; neither renews the other.
+restarted. The stop and start have separate deadlines. The project setting
+`native.startTimeoutSeconds` applies only to the start. An explicit
+`HACK_COMPOSE_STARTUP_TIMEOUT_MS` sets the budget for each half.
 
 `restart --json` runs the same stop and start as a detached restart through the
 launcher, as `up --detach --json` does, and reports one JSON lifecycle result.

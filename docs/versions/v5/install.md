@@ -161,10 +161,13 @@ with the engine that created them.
 ## Set up the machine
 
 For a standard v5 build that selects native, run `hack native setup` and
-review the download prompt. The native installer path skips the Compose
-proxy. See [Prepare the native runtime](native/setup.md) for sharing and
-HTTPS. For Compose, use the CLI that will run
-your projects. Start Docker first. Setting up the shared proxy, DNS and
+review the download prompt. When the machine selects native, the standard
+installer skips the Compose proxy and the Homebrew prompts for `dnsmasq`
+and `mkcert`. See [Prepare the native runtime](native/setup.md) for sharing
+and HTTPS.
+
+For Compose, use the CLI that will run your projects. Start Docker first.
+Setting up the shared proxy, DNS and
 certificate trust can require your administrator password.
 
 **Stable v4.3.1** uses `.hack` and `.hack.gy`. If the installer skipped
@@ -241,8 +244,22 @@ Follow the channel you installed.
   select a prerelease. Read [Upgrade from v4](upgrade.md) before upgrading
   across major versions.
 - For a prerelease, [use the candidate manager](native/install.md#upgrade-roll-back-and-return-to-stable).
-  The .38 manager requires running candidate commands to finish before switching
-  versions.
+  With the .38 manager, let candidate commands finish and stop affected native
+  projects and their runtime before upgrading. Check your installed manager's
+  release notes for online upgrade support. When supported, new launches use
+  the new version while running commands keep their old version.
+  Check `hack-next --manager status` before rollback. Let candidate commands exit
+  and stop affected native runtimes first. Keep the version directory that owns
+  the shared homes. Rolling back the executable cannot undo data changes.
+
+After rollback, .38 can report “Native Compose state is unsafe or changed”
+for a native-format project that a newer CLI ran on Compose. Keep the saved
+state and the original Docker settings. Once the channel is idle, use
+`"$HOME/.hack-next/bin/hack-next" --manager select --version 5.0.0-next.NEWER`.
+Replace `NEWER` with the installed version number that last ran the project.
+In the same checkout and branch, confirm Compose with
+`"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`
+before trying `"$HOME/.hack-next/bin/hack-next" ps --json` again.
 
 The v5 CLI adds `hack update --check --json --observe` to show the upgrade
 command for your installation. Its stable updater checks GitHub's SHA-256
@@ -316,5 +333,8 @@ recorded VM state. The launcher checks again before starting the VM. There
 is no setting or flag that skips the check.
 
 Use the CLI that owns your runtime. For a standard v5 build, see
-[Check the selected engine](#check-the-selected-engine). For a managed
-prerelease, see [Test both backends](native/install.md#test-both-backends).
+[Check the selected engine](#check-the-selected-engine). The
+[.38 prerelease launcher](native/install.md#test-both-backends) sets
+`HACK_RUNTIME_BACKEND` for you. If you have a newer manager and bundle
+that support project selection, check the active engine in the checkout
+with `"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`.

@@ -1076,6 +1076,37 @@ test("install guidance branches on installed schema and real release assets with
   expect(skill).toContain("does not establish that every optional setup or");
 });
 
+test("install guidance checks the v5 engine before choosing setup", () => {
+  const install = renderHackInstallSkill().replace(/\s+/g, " ");
+  expect(install).toContain("Hack v4 stable releases run Docker Compose only");
+  expect(install).toContain("Standard v5 builds with automatic selection");
+  expect(install).toContain(
+    "matching runtime bundle and virtualization support"
+  );
+  expect(install).toContain(
+    "Verified Compose data keeps the instance on Compose"
+  );
+  expect(install).toContain("Linux and Intel Macs use Compose");
+  expect(install).toContain("hack config get runtime.engine --json");
+  expect(install).toContain("standard installer skips the Compose proxy");
+});
+
+test("candidate upgrade guidance separates online launches from rollback and data recovery", () => {
+  const standalone = renderHackInstallSkill()
+    .split("### Standalone v2 and v3 channels")[1]
+    ?.split("### New Python-free installation")[0]
+    ?.replace(/\s+/g, " ");
+  expect(standalone).toContain("Check the installed manager");
+  expect(standalone).toContain("Running commands keep their original version");
+  expect(standalone).toContain("let candidate commands exit");
+  expect(standalone).toContain("original `native-home` and `cli-home`");
+  expect(standalone).toContain("Keep the version directory that owns them");
+  expect(standalone).toContain("Rollback changes the executable");
+  expect(renderHackInstallSkill()).not.toContain(
+    "New versions get fresh homes"
+  );
+});
+
 test("plugin listing images come from the desktop mark and every OpenAI interface names them", async () => {
   const markSource = await Bun.file(
     join(repoRoot, PLUGIN_BRAND_MARK_SOURCE)

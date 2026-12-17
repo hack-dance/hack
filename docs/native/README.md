@@ -18,8 +18,9 @@ Mac. The pool runs its pinned Docker Engine inside the VM; it does not use your
 host's Docker app. Preparing that runtime home is still a separate step.
 
 It is not a different container format. Your images and your Compose file are the
-same. Projects the pool was started with share its VM resources. A running pool refuses
-a start from an unshared project root.
+same. Several projects can share one VM. For a project with a Compose file,
+`up` can restart an idle pool to add an approved project folder. A native-format
+start keeps the folders of an existing VM. See [project shares](limits.md#other-limits).
 
 Your project stays the same. The `.hack/` folder, the commands (`hack up`,
 `hack down`, `hack logs`), and your env and secrets work on both backends.

@@ -391,7 +391,8 @@ export async function recoverDisplacedReleaseAssets(opts: {
 
 /**
  * Under the update lock, reclaim only verified, strictly aged backup
- * directories whose completion phase makes removal safe.
+ * directories whose completion phase makes removal safe. The caller must
+ * validate the full installed assets tree first, including nested entries.
  *
  * Best-effort: an unexpected per-directory cleanup failure (such as EBUSY,
  * EPERM, or an identity change) skips that backup and reports it in `skipped`
@@ -400,6 +401,7 @@ export async function recoverDisplacedReleaseAssets(opts: {
  * Never removes:
  * - unrecognised, foreign-owned, non-private, symlinked, or legacy backups;
  * - any `rollback-uncertain` backup;
+ * - backups holding `assets/` without a live directory at the assets path;
  * - any `assets-displaced` backup that still contains displaced `assets/`;
  * - any incomplete (`staging`, `assets-published`, or already-recovered
  *   `assets-displaced`) backup younger than `maxIncompleteAgeMs` (or future-dated);
@@ -436,8 +438,9 @@ export async function reclaimReleaseBackups(opts: {
     opts.maxIncompleteAgeMs ?? DEFAULT_MAX_INCOMPLETE_BACKUP_AGE_MS
   );
 
-  const assetsDirExists =
-    (await lstat(opts.assetsDir).catch(() => null)) !== null;
+  // A link or special file cannot establish that live assets replaced the backup.
+  const liveDirectory =
+    (await lstat(opts.assetsDir).catch(() => null))?.isDirectory() === true;
   const backups = await listVerifiedBackups(opts);
   const toReclaim: VerifiedReleaseBackup[] = [];
 
@@ -449,7 +452,7 @@ export async function reclaimReleaseBackups(opts: {
         backup.status === "complete" &&
         backup.completedAtMs !== null &&
         backup.completedAtMs <= nowMs &&
-        (assetsDirExists || !backup.hasDisplacedAssets)
+        (liveDirectory || !backup.hasDisplacedAssets)
     )
     .sort(
       (a, b) =>
@@ -463,7 +466,7 @@ export async function reclaimReleaseBackups(opts: {
   }
 
   for (const backup of backups) {
-    if (!assetsDirExists && backup.hasDisplacedAssets) {
+    if (!liveDirectory && backup.hasDisplacedAssets) {
       // Defense-in-depth: never reclaim any backup still holding `assets/`
       // while the live `assetsDir` is absent (e.g. failed rollback write).
       continue;

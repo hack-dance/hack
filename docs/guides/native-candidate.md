@@ -125,15 +125,17 @@ candidate version provenance. The entrypoint alone does not identify a release.
 `hack-v5` passes arguments, exit codes and signals through `exec`; it never replaces
 the installed `hack`.
 
-Native `up` accepts an explicit branch or the branch inferred from a linked Git
-worktree when its exact source root can be shared with a fresh or matching pool.
-The runtime checks source compatibility before startup hooks; `restart` repeats
-this check before stopping the existing graph. A running VM's mounts never change, so
-a root that a running pool does not already share needs a restart of the pool. When
-nothing uses the pool live, `up` restarts it for the root and prints one line saying
-so. Otherwise it refuses: stop the projects that use the pool (`down` in
-each) and run `up` again. Projects and worktrees the pool was started with can run together; see
-[one pool, several project roots](#explicit-writable-development-source).
+For a project with a Compose file, native `up` accepts an explicit branch or
+infers the checked-out branch in a linked Git worktree with automatic branch
+selection enabled. For a native-format project, use `--branch <name>` to
+select a branch instance. Otherwise the command selects the base instance.
+
+For a project with a Compose file, the runtime checks source sharing before
+startup hooks. `restart` repeats this check before stopping the existing graph.
+If the VM needs another approved project folder, `up` restarts an idle pool
+and prints a notice. If other projects use the pool, run `down` in each and
+retry. A native-format start keeps the shares of an existing VM.
+See [one pool, several project roots](#explicit-writable-development-source).
 
 Unfiltered writable source sharing still requires `HACK_NATIVE_SHARED_SOURCE=1`.
 An exact repository at `$HOME/.codex/worktrees/<id>/<repo>` is allowed only when
@@ -2823,9 +2825,12 @@ unfiltered mode for a checkout whose local files must remain hidden from its ser
 Only the exact canonical project root is accepted; home/credential directories,
 aliased roots, and changes to a running pool's mount intent are refused.
 
-Projects and linked worktrees the development pool was started with can run
-together in one native home. The first root is the
-pool's primary share. Native `up` in another root adds that root itself when the
+Projects and linked worktrees can run together in one native home. The first
+root is the pool's primary share. For a native-format project, `up` keeps the
+shares of an existing VM. When creating a VM, it adds the project folder only
+if a service or job mounts source and the machine grants access.
+
+For a project with a Compose file, `up` in another root adds that root when the
 pool is **stopped**, before any lifecycle hook runs, with the same unfiltered-source
 consent the first root gave; the share is mounted at the next boot. The explicit
 form is `runtime project-share add --project-share /absolute/other-project --unfiltered-source --json`.
@@ -2958,8 +2963,9 @@ line naming the native backend as a beta for Apple Silicon macOS, delivered by t
 When a native start needs a provider or image-cache lock already in use,
 it can wait up to five seconds for the other operation to finish. If the wait
 expires, startup reports the holder it observed and asks you to run
-`hack up` again. A running pool still needs to already share the project's
-root because its mounts stay fixed until it stops.
+`hack up` again. The VM's mounts stay fixed while it runs. If a Compose-file
+project needs another folder, `up` can [restart an idle pool](#explicit-writable-development-source)
+to add it.
 
 Explicit `HACK_RUNTIME_BACKEND=native` with absolute `HACK_NATIVE_BINARY` and
 `HACK_NATIVE_HOME` selects native observations for normal `hack ps`, for
@@ -3284,15 +3290,17 @@ journal.
 Without that grant, `up` and `restart` refuse with `E_PERMISSION` before any stop or
 runtime request; set it and run the command again.
 
-This path does not support selected services, `--target`, or the Compose features
-listed in
+For a project with a Compose file, `hack up` accepts service names and starts
+the selected services and their dependencies. `hack restart` applies to the
+whole project. Service names on `restart` and `--target` on either command
+give `E_USAGE`. The native engine refuses the features listed in
 [Compose projects that stay on the Compose backend](#compose-projects-that-stay-on-the-compose-backend),
-such as external networks. `--target` and service names each refuse with a one-line
-`E_USAGE` message that names the option and the supported form. `hack up --detach`
+such as external networks. `hack up --detach`
 and `hack up --json` start the same owners in a background session, as described
-under native `hack up -d` above. `hack restart --detach` still refuses with
-`E_USAGE`: run `hack restart` in the foreground in its own terminal and use
-`hack ps` and `hack logs` from another. Routed services and host dependencies require the
+under native `hack up -d` above. `hack restart --detach` gives `E_USAGE`.
+Run `hack restart` to keep the previous foreground or background mode, or
+`hack restart --json` for a detached restart with one JSON result.
+Routed services and host dependencies require the
 explicit native selections described below. Unsupported Compose or environment input
 (for example an unsafe environment file or private interpolation in a public field) and
 unreviewed route labels refuse with `E_NATIVE_PROJECT_UNSUPPORTED`. The input

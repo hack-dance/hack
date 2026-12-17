@@ -135,6 +135,7 @@ const KNOWN_RENDER_FINGERPRINTS: Readonly<
     "c40c0a442b298c6cf9ad3a70", // HACK-3252: up -d plus bounded readiness wait
     "6a2ce5f13d734adb01d976a6", // HACK-3252: accept successful one-shot readiness
     "9f4801b1cc386fba17d50b2a", // HACK-3540: raw Markdown .md docs entry paths and Hack VMM preview wording
+    "db964f7321f5f7b826ced267", // Standard v5 automatic engine selection
   ]),
   "hack-init-skill": new Set([
     "cd15fb6d8ed8e25071d05e75", // v3.1.0..v4.0.3
@@ -191,6 +192,7 @@ const KNOWN_RENDER_FINGERPRINTS: Readonly<
     "b2f0c7e285048899b6d10516", // HACK-3259: do not read generated env/override files; use hack env explain
     "4d7a972807947eecca920d32", // HACK-3252: up -d plus bounded readiness wait
     "6f566bacfd3724eab38fd00d", // HACK-3252: accept successful one-shot readiness
+    "bd8d625a50210a081ccf8e52", // Standard v5 automatic engine selection
   ]),
 };
 

@@ -14,6 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { isRecord } from "./guards.ts";
 import { withProjectsRegistryLock } from "./projects-registry-lock.ts";
 import {
   makeOwnedTreeWritable,
@@ -28,6 +29,7 @@ import {
   verifyStagedReleaseCompanions,
   verifyStagedReleaseVersion,
 } from "./release-version.ts";
+import { escapeTerminalControls } from "./terminal-text.ts";
 
 async function present(path: string) {
   return await lstat(path).catch((error: NodeJS.ErrnoException) => {
@@ -38,17 +40,48 @@ async function present(path: string) {
   });
 }
 
-async function assertTree(path: string) {
+async function assertInstalledAssets(path: string, info: Stats) {
+  if (!info.isDirectory()) {
+    const entry = info.isSymbolicLink() ? "symlink" : "entry";
+    throw new Error(
+      `The updater needs a real directory at ${escapeTerminalControls(path)}. Move the ${entry} aside, create the directory and restore any custom assets as regular files before retrying.`
+    );
+  }
+  await assertTree(path, "installed");
+}
+
+async function assertTree(path: string, tree: "installed" | "release") {
   const info = await lstat(path);
   if (info.isDirectory()) {
     for (const name of await readdir(path)) {
-      await assertTree(join(path, name));
+      await assertTree(join(path, name), tree);
     }
   } else if (!info.isFile()) {
+    if (tree === "installed") {
+      throw new Error(
+        `Found a link or special file at ${escapeTerminalControls(path)}. Move this entry outside the assets directory before retrying. Restore any custom assets as regular files.`
+      );
+    }
     throw new Error(
-      `Install tree contains a link or special file at ${path}; installation unchanged.`
+      `Release contains a link or special file at ${escapeTerminalControls(path)}. Installation unchanged.`
     );
   }
+}
+
+// Describe the failed operation itself. A separate access check can race the write.
+function backupAccessError(parent: string, cause: unknown): never {
+  if (
+    isRecord(cause) &&
+    (cause.code === "EACCES" ||
+      cause.code === "EPERM" ||
+      cause.code === "EROFS")
+  ) {
+    throw new Error(
+      `Cannot create the update backup under ${escapeTerminalControls(parent)} (${cause.code}). The updater needs write access to the parent of the assets directory. Check the location and permissions before retrying.`,
+      { cause }
+    );
+  }
+  throw cause;
 }
 
 async function syncDirectory(path: string) {
@@ -112,7 +145,7 @@ async function copyTreePreservingModes(opts: {
   }
   if (!srcInfo.isFile()) {
     throw new Error(
-      `Install tree contains a link or special file at ${opts.source}; installation unchanged.`
+      `Install tree contains a link or special file at ${escapeTerminalControls(opts.source)}. Installation unchanged.`
     );
   }
   const existing = await present(opts.dest);
@@ -235,8 +268,11 @@ export async function publishRelease(opts: {
   readonly maxIncompleteBackupAgeMs?: number;
 }) {
   const now = opts.now ?? (() => new Date());
+  const assetsParent = dirname(opts.assetsDir);
   await mkdir(dirname(opts.binaryPath), { recursive: true });
-  await mkdir(dirname(opts.assetsDir), { recursive: true });
+  await mkdir(assetsParent, { recursive: true }).catch((cause: unknown) =>
+    backupAccessError(assetsParent, cause)
+  );
   return await withProjectsRegistryLock({
     lockPath: `${opts.binaryPath}.update.lock`,
     label: "CLI update",
@@ -245,14 +281,6 @@ export async function publishRelease(opts: {
       await recoverDisplacedReleaseAssets({
         binaryPath: opts.binaryPath,
         assetsDir: opts.assetsDir,
-      });
-      const backupCleanup = await reclaimReleaseBackups({
-        binaryPath: opts.binaryPath,
-        assetsDir: opts.assetsDir,
-        now,
-        keepComplete: opts.keepCompleteBackups,
-        maxCompleteAgeMs: opts.maxCompleteBackupAgeMs,
-        maxIncompleteAgeMs: opts.maxIncompleteBackupAgeMs,
       });
       const oldBinary = await present(opts.binaryPath);
       const oldAssets = await present(opts.assetsDir);
@@ -279,20 +307,29 @@ export async function publishRelease(opts: {
       if (
         (oldBinary && !oldBinary.isFile()) ||
         (oldCompiler && !oldCompiler.isFile()) ||
-        (oldSupervisor && !oldSupervisor.isFile()) ||
-        (oldAssets && !oldAssets.isDirectory())
+        (oldSupervisor && !oldSupervisor.isFile())
       ) {
         throw new Error(
           "Refused non-regular installation target; installation unchanged."
         );
       }
       if (oldAssets) {
-        await assertTree(opts.assetsDir);
+        await assertInstalledAssets(opts.assetsDir, oldAssets);
       }
-      await assertTree(opts.extractedReleaseDir);
+      await assertTree(opts.extractedReleaseDir, "release");
+      // A rejected link anywhere in the installed tree can point to the last
+      // copy of a file in an otherwise expired backup. Validate before cleanup.
+      const backupCleanup = await reclaimReleaseBackups({
+        binaryPath: opts.binaryPath,
+        assetsDir: opts.assetsDir,
+        now,
+        keepComplete: opts.keepCompleteBackups,
+        maxCompleteAgeMs: opts.maxCompleteBackupAgeMs,
+        maxIncompleteAgeMs: opts.maxIncompleteBackupAgeMs,
+      });
       const backup = await mkdtemp(
-        join(dirname(opts.assetsDir), ".hack-update-backup-")
-      );
+        join(assetsParent, ".hack-update-backup-")
+      ).catch((cause: unknown) => backupAccessError(assetsParent, cause));
       await chmod(backup, 0o700);
       const backupInfo = await lstat(backup);
       const assetsStage = join(backup, "new-assets");

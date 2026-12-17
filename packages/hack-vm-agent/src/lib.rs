@@ -13,7 +13,8 @@ pub mod system;
 
 use bootstrap::{BootstrapOps, OsBootstrap};
 use container::{
-    ContainerExecInput, ContainerOps, ContainerRunInput, ContainerStartInput, OsContainerRuntime,
+    ContainerExecInput, ContainerOps, ContainerRunInput, ContainerStartInput,
+    ContainerWaitReadyInput, OsContainerRuntime,
 };
 use daemon::{DaemonManager, DaemonOps, OsDaemonOps};
 use fs_notify::{FsNotifyOps, OsFsNotify};
@@ -710,6 +711,70 @@ impl Agent {
                     },
                 );
             }
+            ContainerStartGen { .. } => {
+                let Request::ContainerStartGen {
+                    id,
+                    erofs_devices,
+                    argv,
+                    env,
+                    workdir,
+                    memory_max_mib,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_start_gen(
+                    self.containers.as_ref(),
+                    ContainerStartInput {
+                        id,
+                        erofs_devices,
+                        argv,
+                        env,
+                        workdir,
+                        memory_max_mib,
+                    },
+                );
+            }
+            ContainerWait {
+                id,
+                generation,
+                timeout_ms,
+            } => {
+                return container::handle_container_wait(
+                    self.containers.as_ref(),
+                    id.clone(),
+                    *generation,
+                    *timeout_ms,
+                );
+            }
+            ContainerWaitReady { .. } => {
+                let Request::ContainerWaitReady {
+                    id,
+                    generation,
+                    argv,
+                    env,
+                    workdir,
+                    timeout_ms,
+                    interval_ms,
+                    probe_timeout_ms,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_wait_ready(
+                    self.containers.as_ref(),
+                    ContainerWaitReadyInput {
+                        id,
+                        generation,
+                        argv,
+                        env,
+                        workdir,
+                        timeout_ms,
+                        interval_ms,
+                        probe_timeout_ms,
+                    },
+                );
+            }
             ContainerExec { .. } => {
                 let Request::ContainerExec {
                     id,
@@ -753,6 +818,22 @@ impl Agent {
                 };
                 return container::handle_container_stop(self.containers.as_ref(), id, grace_ms);
             }
+            ContainerStopWithSignal { .. } => {
+                let Request::ContainerStopWithSignal {
+                    id,
+                    grace_ms,
+                    signal,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_stop_with_signal(
+                    self.containers.as_ref(),
+                    id,
+                    grace_ms,
+                    signal,
+                );
+            }
             ContainerStopKeepState { .. } => {
                 let Request::ContainerStopKeepState { id, grace_ms } = req else {
                     unreachable!()
@@ -761,6 +842,22 @@ impl Agent {
                     self.containers.as_ref(),
                     id,
                     grace_ms,
+                );
+            }
+            ContainerStopKeepStateWithSignal { .. } => {
+                let Request::ContainerStopKeepStateWithSignal {
+                    id,
+                    grace_ms,
+                    signal,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_stop_keep_state_with_signal(
+                    self.containers.as_ref(),
+                    id,
+                    grace_ms,
+                    signal,
                 );
             }
             TcpForwardStart {

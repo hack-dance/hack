@@ -306,10 +306,38 @@ test("native open JSON uses the saved compiler preference with no authored/env/c
 test("native open selects the exact named saved instance and does not substitute the default", async () => {
   const root = await fixture();
   await save({ root, instance: "review" });
-  expect((await invoke(root, ["--json"])).code).toBe(1);
+  const missing = await invoke(root, ["--json"]);
+  expect(missing.code).toBe(1);
+  expect(JSON.parse(missing.stdout).error.detail).toEqual({
+    reason: "not_started",
+  });
+  expect(missing.stdout).not.toContain("https://");
   const result = await invoke(root, ["--branch", "review", "--json"]);
   expect(result.code).toBe(0);
   expect(JSON.parse(result.stdout)).toEqual({ url: RESOLUTION.open_origin });
+});
+
+test("open keeps the saved-state permission remedy for an unsafe store", async () => {
+  const root = await fixture();
+  await save({ root });
+  await chmod(join(root, ".hack", ".internal", "native-compose"), 0o755);
+  const result = await invoke(root, ["--json"]);
+  expect(result.code).toBe(1);
+  const { error } = JSON.parse(result.stdout);
+  expect(error.code).toBe("E_CONFIG_INVALID");
+  expect(error.message).toContain("chmod 700");
+  expect(error.detail?.reason).toBeUndefined();
+});
+
+test("open explains how to start a missing branch without printing its name", async () => {
+  const root = await fixture();
+  await save({ root });
+  const result = await invoke(root, ["--branch", PRIVATE_CANARY]);
+  expect(result.code).toBe(1);
+  expect(result.stdout + result.stderr).toContain(
+    "HACK_RUNTIME_BACKEND=compose hack up -d with the same --branch"
+  );
+  expect(result.stdout + result.stderr).not.toContain("https://");
 });
 
 for (const mode of ["malformed", "pending", "unrouted", "unsaved"] as const) {
@@ -324,6 +352,15 @@ for (const mode of ["malformed", "pending", "unrouted", "unsaved"] as const) {
     expect(`${result.stdout}\n${result.stderr}`).toContain(
       mode === "unrouted" ? "E_NATIVE_PROJECT_UNSUPPORTED" : "E_CONFIG_INVALID"
     );
+    const { error } = JSON.parse(result.stdout);
+    if (mode === "unrouted") {
+      expect(error.detail).toEqual({ reason: "no_http_route" });
+      expect(error.message).toContain("routes.http");
+    } else {
+      expect(error.detail?.reason).toBe(
+        mode === "unsaved" ? "not_started" : undefined
+      );
+    }
   });
 }
 
@@ -357,12 +394,40 @@ test("legacy open JSON preserves authored host behavior without a native store",
   await Bun.write(join(root, ".hack", "docker-compose.yml"), "services: {}\n");
   const result = await invoke(root, ["--json"]);
   expect(result.code).toBe(0);
-  expect(JSON.parse(result.stdout)).toEqual({ url: "https://192.0.2.10" });
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    url: "https://192.0.2.10",
+    serving: false,
+    dns: "resolves",
+  });
   expect(
     await Bun.file(
       join(root, ".hack", ".internal", "native-compose", ".gitignore")
     ).exists()
   ).toBe(false);
+});
+
+test("open treats an empty settled receipt like an instance with no saved start", async () => {
+  const root = await fixture();
+  const store = await openNativeComposeGenerationStore({
+    projectRoot: root,
+    instance: null,
+  });
+  try {
+    const empty = await store.loadCurrent();
+    expect(empty.generation).toBeNull();
+    expect(empty.pending).toBeNull();
+    expect(empty.beforeHooksPending).toBe(false);
+    expect(empty.storageWitnessesPending).toBe(false);
+  } finally {
+    await store.close();
+  }
+  const result = await invoke(root, ["--json"]);
+  expect(result.code).toBe(1);
+  const { error } = JSON.parse(result.stdout);
+  expect(error.code).toBe("E_CONFIG_INVALID");
+  expect(error.detail).toEqual({ reason: "not_started" });
+  expect(error.message).toContain("HACK_RUNTIME_BACKEND=compose hack up -d");
+  expect(result.stdout).not.toContain("https://");
 });
 
 test("native/legacy conflict refuses before legacy host selection", async () => {

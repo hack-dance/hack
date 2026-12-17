@@ -513,6 +513,9 @@ fn v2_capabilities_version_negotiation_and_bounds() {
 fn v2_control_plane_roundtrip_and_required_capabilities() {
     assert_eq!(CAP_CONTAINER, 1 << 6);
     assert_eq!(CAP_CONTAINER_PERSIST, 1 << 7);
+    assert_eq!(CAP_CONTAINER_WAIT, 1 << 8);
+    assert_eq!(CAP_CONTAINER_STOP_SIGNAL, 1 << 9);
+    assert_eq!(CAP_CONTAINER_WAIT_READY, 1 << 10);
     assert_eq!(
         ALL_CAPABILITIES,
         CAP_BOOTSTRAP
@@ -523,6 +526,9 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
             | CAP_FS_NOTIFY
             | CAP_CONTAINER
             | CAP_CONTAINER_PERSIST
+            | CAP_CONTAINER_WAIT
+            | CAP_CONTAINER_STOP_SIGNAL
+            | CAP_CONTAINER_WAIT_READY
     );
 
     let requests = [
@@ -1594,5 +1600,327 @@ fn persistent_containers_and_tcp_forward_wire_roundtrip_and_refusals() {
             }
         ),
         Err(Error::Size)
+    );
+}
+
+#[test]
+fn container_wait_and_start_gen_wire_roundtrip_and_refusals() {
+    let start_gen = Request::ContainerStartGen {
+        id: "migrate".into(),
+        erofs_devices: vec!["/dev/vdb".into()],
+        argv: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+        env: vec!["A=1".into()],
+        workdir: "/app".into(),
+        memory_max_mib: 128,
+    };
+    assert_eq!(
+        start_gen.required_capability(),
+        CAP_CONTAINER | CAP_CONTAINER_WAIT
+    );
+    let mut wire = Vec::new();
+    write_frame(&mut wire, 5, true, &start_gen).unwrap();
+    let decoded = read_frame::<Request>(&wire[..]).unwrap();
+    assert_eq!(decoded.message, start_gen);
+
+    let wait_req = Request::ContainerWait {
+        id: "migrate".into(),
+        generation: 7,
+        timeout_ms: 1_000,
+    };
+    assert_eq!(
+        wait_req.required_capability(),
+        CAP_CONTAINER | CAP_CONTAINER_WAIT
+    );
+    wire.clear();
+    write_frame(&mut wire, 6, true, &wait_req).unwrap();
+    let decoded_wait = read_frame::<Request>(&wire[..]).unwrap();
+    assert_eq!(decoded_wait.message, wait_req);
+
+    // Invalid generation (0) and out-of-range timeout_ms (0, 30_001) are refused before writing.
+    assert_eq!(
+        write_frame(
+            Vec::new(),
+            1,
+            true,
+            &Request::ContainerWait {
+                id: "migrate".into(),
+                generation: 0,
+                timeout_ms: 100,
+            }
+        ),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        write_frame(
+            Vec::new(),
+            1,
+            true,
+            &Request::ContainerWait {
+                id: "migrate".into(),
+                generation: 1,
+                timeout_ms: 0,
+            }
+        ),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        write_frame(
+            Vec::new(),
+            1,
+            true,
+            &Request::ContainerWait {
+                id: "migrate".into(),
+                generation: 1,
+                timeout_ms: 30_001,
+            }
+        ),
+        Err(Error::Invalid)
+    );
+
+    // Response roundtrips + generation == 0 refusal.
+    let started_resp = Response::ContainerStartedGen {
+        id: "migrate".into(),
+        pid: 4242,
+        generation: 7,
+        erofs_mount_us: 100,
+        overlay_mount_us: 50,
+        start_us: 250,
+    };
+    wire.clear();
+    write_frame(&mut wire, 5, true, &started_resp).unwrap();
+    assert_eq!(
+        read_frame::<Response>(&wire[..]).unwrap().message,
+        started_resp
+    );
+
+    let wait_resp = Response::ContainerWaitResult {
+        id: "migrate".into(),
+        generation: 7,
+        exited: true,
+        exit_code: 0,
+        wait_us: 120,
+    };
+    wire.clear();
+    write_frame(&mut wire, 6, true, &wait_resp).unwrap();
+    assert_eq!(
+        read_frame::<Response>(&wire[..]).unwrap().message,
+        wait_resp
+    );
+
+    assert_eq!(
+        write_frame(
+            Vec::new(),
+            1,
+            true,
+            &Response::ContainerWaitResult {
+                id: "migrate".into(),
+                generation: 0,
+                exited: true,
+                exit_code: 0,
+                wait_us: 10,
+            }
+        ),
+        Err(Error::Invalid)
+    );
+}
+
+#[test]
+fn container_stop_signal_wire_roundtrip_name_parsing_and_refusals() {
+    let all_signals = [
+        (ContainerStopSignal::Term, "SIGTERM", "TERM"),
+        (ContainerStopSignal::Int, "SIGINT", "INT"),
+        (ContainerStopSignal::Quit, "SIGQUIT", "QUIT"),
+        (ContainerStopSignal::Hup, "SIGHUP", "HUP"),
+        (ContainerStopSignal::Usr1, "SIGUSR1", "USR1"),
+        (ContainerStopSignal::Usr2, "SIGUSR2", "USR2"),
+    ];
+    for (sig, full, short) in all_signals {
+        assert_eq!(ContainerStopSignal::parse_oci_name(full), Some(sig));
+        assert_eq!(ContainerStopSignal::parse_oci_name(short), Some(sig));
+        assert_eq!(sig.as_oci_name(), full);
+
+        let stop_req = Request::ContainerStopWithSignal {
+            id: "postgres".into(),
+            grace_ms: 5_000,
+            signal: sig,
+        };
+        assert_eq!(
+            stop_req.required_capability(),
+            CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL
+        );
+        check(stop_req);
+
+        let keep_req = Request::ContainerStopKeepStateWithSignal {
+            id: "postgres".into(),
+            grace_ms: 5_000,
+            signal: sig,
+        };
+        assert_eq!(
+            keep_req.required_capability(),
+            CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL
+        );
+        check(keep_req);
+    }
+
+    // Disallowed/unsafe/numeric/non-canonical names must be rejected.
+    for bad in [
+        "", "SIGKILL", "KILL", "SIGSTOP", "STOP", "9", "15", "2", "sigint", " SIGINT", "SIGINT ",
+        "SIGFOO",
+    ] {
+        assert_eq!(
+            ContainerStopSignal::parse_oci_name(bad),
+            None,
+            "unexpectedly accepted stop signal {bad:?}"
+        );
+    }
+
+    // Corrupting the wire signal byte to out-of-allowlist values (0, 7, 9/SIGKILL, 19/SIGSTOP, 255)
+    // must be rejected on decode.
+    let mut base = Vec::new();
+    write_frame(
+        &mut base,
+        7,
+        true,
+        &Request::ContainerStopWithSignal {
+            id: "db".into(),
+            grace_ms: 1_000,
+            signal: ContainerStopSignal::Int,
+        },
+    )
+    .unwrap();
+    let last_idx = base.len() - 1;
+    assert_eq!(base[last_idx], 2);
+    for bad_code in [0u8, 7, 9, 15, 19, 255] {
+        let mut bad_frame = base.clone();
+        bad_frame[last_idx] = bad_code;
+        assert_eq!(
+            read_frame::<Request>(&bad_frame[..]),
+            Err(Error::Invalid),
+            "wire code {bad_code} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn container_wait_ready_wire_roundtrip_and_refusals() {
+    let req = Request::ContainerWaitReady {
+        id: "postgres".into(),
+        generation: 4,
+        argv: vec!["pg_isready".into(), "-U".into(), "postgres".into()],
+        env: vec!["PGPASSWORD=secret".into()],
+        workdir: "/".into(),
+        timeout_ms: 1_000,
+        interval_ms: 20,
+        probe_timeout_ms: 500,
+    };
+    assert_eq!(
+        req.required_capability(),
+        CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY
+    );
+    check(req);
+
+    // Boundary refusals: generation 0, timeout 0/30_001, interval 9/1_001, probe_timeout 49/5_001.
+    let bad_requests = [
+        Request::ContainerWaitReady {
+            id: "postgres".into(),
+            generation: 0,
+            argv: vec!["pg_isready".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 1_000,
+            interval_ms: 20,
+            probe_timeout_ms: 500,
+        },
+        Request::ContainerWaitReady {
+            id: "postgres".into(),
+            generation: 1,
+            argv: vec!["pg_isready".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 0,
+            interval_ms: 20,
+            probe_timeout_ms: 500,
+        },
+        Request::ContainerWaitReady {
+            id: "postgres".into(),
+            generation: 1,
+            argv: vec!["pg_isready".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 30_001,
+            interval_ms: 20,
+            probe_timeout_ms: 500,
+        },
+        Request::ContainerWaitReady {
+            id: "postgres".into(),
+            generation: 1,
+            argv: vec!["pg_isready".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 1_000,
+            interval_ms: 9,
+            probe_timeout_ms: 500,
+        },
+        Request::ContainerWaitReady {
+            id: "postgres".into(),
+            generation: 1,
+            argv: vec!["pg_isready".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 1_000,
+            interval_ms: 1_001,
+            probe_timeout_ms: 500,
+        },
+        Request::ContainerWaitReady {
+            id: "postgres".into(),
+            generation: 1,
+            argv: vec!["pg_isready".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 1_000,
+            interval_ms: 20,
+            probe_timeout_ms: 49,
+        },
+        Request::ContainerWaitReady {
+            id: "postgres".into(),
+            generation: 1,
+            argv: vec!["pg_isready".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 1_000,
+            interval_ms: 20,
+            probe_timeout_ms: 5_001,
+        },
+    ];
+    for bad in bad_requests {
+        assert_eq!(write_frame(Vec::new(), 1, true, &bad), Err(Error::Invalid));
+    }
+
+    let resp = Response::ContainerWaitReadyResult {
+        id: "postgres".into(),
+        generation: 4,
+        ready: true,
+        container_exited: false,
+        exit_code: 0,
+        attempts: 3,
+        wait_us: 45_000,
+    };
+    check(resp);
+    assert_eq!(
+        write_frame(
+            Vec::new(),
+            1,
+            true,
+            &Response::ContainerWaitReadyResult {
+                id: "postgres".into(),
+                generation: 0,
+                ready: true,
+                container_exited: false,
+                exit_code: 0,
+                attempts: 1,
+                wait_us: 10,
+            }
+        ),
+        Err(Error::Invalid)
     );
 }

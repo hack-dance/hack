@@ -6,7 +6,7 @@ use gpui_kit::{
     Animation, AnimationExt, AnyElement, Context, Div, ElementId, IntoElement, ParentElement,
     SharedString, Stateful, Styled, Window, div, prelude::*, px,
 };
-use hack_desktop_core::setup::{Remedy, Status};
+use hack_desktop_core::setup::{Card, Remedy, Status};
 use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::components::{StyledExt as _, Ui, icon};
 use hack_desktop_ui::icons::Glyph;
@@ -106,6 +106,7 @@ impl StepState {
             Self::Blocked => "Waits on 1",
             Self::VersionMismatch => "CLI mismatch",
             Self::Failed => "Failed",
+            Self::Unchecked if step == Step::Domains => "Unknown",
             Self::Unchecked => "Couldn’t check",
             Self::Todo | Self::NeedsAction if step == Step::Login => "Optional",
             _ => "",
@@ -238,10 +239,19 @@ fn progress_meta(app: &HackApp, step: Step, state: StepState) -> String {
         if let Some(meta) = fixture.meta {
             return meta.into();
         }
-        if let Some(count) = fixture.dns
+        if step == Step::Domains
             && state == StepState::NeedsAction
+            && let Some(card) = step.card(&app.setup.report)
         {
-            return format!("{count} of 8");
+            let observed = card.checks.iter().filter(|c| !c.not_checked);
+            let passed = observed
+                .clone()
+                .filter(|c| c.status == Status::Passed)
+                .count();
+            let total = observed.count();
+            if total > 0 {
+                return format!("{passed} of {total}");
+            }
         }
     }
     let _ = app;
@@ -531,13 +541,21 @@ fn screen(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> AnyE
                                 })
                                 .text_size(px(14.))
                                 .line_height(px(20.))
-                                .child(summary),
+                                .child(summary.clone()),
                         )
-                        .children(note.map(|text| {
+                        .children(note.as_ref().map(|text| {
                             div()
+                                .id("setup-step-note")
+                                .role(gpui_kit::Role::Label)
+                                .aria_label(text.clone())
+                                .map(|label| {
+                                    #[cfg(all(test, feature = "screenshots", hack_terminal))]
+                                    let label = label.test_support();
+                                    label
+                                })
                                 .type_step(text::BODY)
                                 .text_color(p.text_secondary)
-                                .child(text)
+                                .child(text.clone())
                         })),
                 ),
         );
@@ -606,7 +624,14 @@ fn screen(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> AnyE
                         .text_color(p.text_secondary)
                         .child(notice.clone())
                 }))
-                .child(div().mt(space::S7).child(details(app, step, ui, cx)));
+                .child(div().mt(space::S7).child(details(
+                    app,
+                    step,
+                    &summary,
+                    note.as_deref(),
+                    ui,
+                    cx,
+                )));
         }
     }
     stage(64., body, footer(app, step, state, ui, cx))
@@ -896,7 +921,29 @@ fn footer(
     )
 }
 
-fn details(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> Div {
+// A missing resolver can be last in a long list. One refused tool can also
+// explain several failures. Promote only a reason shared by all affected checks.
+fn shared_dns_problem(card: &Card) -> Option<&str> {
+    if card.id != Step::Domains.id() {
+        return None;
+    }
+    let mut problems = card
+        .checks
+        .iter()
+        .filter(|check| !check.not_checked && check.status != Status::Passed);
+    let first = problems.next()?;
+    (!first.detail.trim().is_empty() && problems.all(|check| check.detail == first.detail))
+        .then_some(first.detail.as_str())
+}
+
+fn details(
+    app: &HackApp,
+    step: Step,
+    summary: &str,
+    note: Option<&str>,
+    ui: &Ui,
+    cx: &mut Context<HackApp>,
+) -> Div {
     let p = ui.p;
     let opened = app.setup_flow.details_open;
     let mut container = div().flex().flex_col().gap(space::S4).child(
@@ -921,17 +968,6 @@ fn details(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> Div
         ),
     );
     if opened {
-        #[cfg(feature = "screenshots")]
-        if let Some(count) = app
-            .setup_flow
-            .fixture
-            .as_ref()
-            .and_then(|fixture| fixture.dns)
-            && step == Step::Domains
-            && app.setup_flow.state(step, &app.setup) == StepState::NeedsAction
-        {
-            return container.child(dns_fixture_details(count, ui));
-        }
         let mut rows = div()
             .flex()
             .flex_col()
@@ -943,22 +979,25 @@ fn details(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> Div
             step != Step::Docker || step.native_runtime(&app.setup.report) || card.id == "docker"
         }) {
             let native = card.id.contains(':');
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(space::S2)
-                    .when(native || card.id.starts_with("install-"), |d| {
-                        d.child(div().type_step(text::BODY_STRONG).child(card.title.clone()))
-                    })
-                    .child(
-                        div()
-                            .font_family(ui.mono.clone())
-                            .type_step(text::MONO)
-                            .text_color(p.text_secondary)
-                            .child(card.detail.clone()),
-                    ),
-            );
+            let routing = card.id == Step::Domains.id();
+            if !routing || card.detail != summary {
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(space::S2)
+                        .when(native || card.id.starts_with("install-"), |d| {
+                            d.child(div().type_step(text::BODY_STRONG).child(card.title.clone()))
+                        })
+                        .child(
+                            div()
+                                .font_family(ui.mono.clone())
+                                .type_step(text::MONO)
+                                .text_color(p.text_secondary)
+                                .child(card.detail.clone()),
+                        ),
+                );
+            }
             for check in &card.checks {
                 let state = match check.status {
                     _ if check.not_checked => "Not checked",
@@ -985,7 +1024,15 @@ fn details(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> Div
                                 .text_color(p.text_muted)
                                 .child(check.id.clone()),
                         )
-                        .child(div().type_step(text::SMALL).child(check.detail.clone())),
+                        .when(
+                            !routing
+                                || check.not_checked
+                                || check.status == Status::Passed
+                                || note != Some(check.detail.as_str()),
+                            |row| {
+                                row.child(div().type_step(text::SMALL).child(check.detail.clone()))
+                            },
+                        ),
                 );
             }
             if native
@@ -1040,41 +1087,6 @@ fn dns_piece_name(id: &str) -> String {
     }
 }
 
-#[cfg(feature = "screenshots")]
-fn dns_fixture_details(count: usize, ui: &Ui) -> Div {
-    div()
-        .py(space::S2)
-        .rounded(radius::PANEL)
-        .hairline(ui.p.border)
-        .children(
-            crate::setup_frames::dns_pieces()
-                .enumerate()
-                .map(|(index, (name, id))| {
-                    let state = if index < count {
-                        StepState::Passed
-                    } else {
-                        StepState::NeedsAction
-                    };
-                    div()
-                        .min_h(px(32.))
-                        .px(space::S6)
-                        .flex()
-                        .items_center()
-                        .gap(space::S4)
-                        .type_step(text::BODY)
-                        .child(div().flex_none().child(state.icon(ui)))
-                        .child(div().flex_1().child(name))
-                        .child(
-                            div()
-                                .font_family(ui.mono.clone())
-                                .type_step(text::SMALL)
-                                .text_color(ui.p.text_secondary)
-                                .child(id),
-                        )
-                }),
-        )
-}
-
 fn success_copy(step: Step, app: &HackApp) -> String {
     let detail = || {
         step.card(&app.setup.report)
@@ -1096,6 +1108,17 @@ fn success_copy(step: Step, app: &HackApp) -> String {
         Step::Https => "Hack’s certificates are trusted.".into(),
         Step::Login => "Hack starts at login.".into(),
     }
+}
+
+/// A failed setup step already shows its diagnosis above the command.
+#[cfg(hack_terminal)]
+pub(crate) fn shows_failure_note(app: &HackApp, control: &str, reason: &str) -> bool {
+    let Some(step) = app.setup_flow.step() else {
+        return false;
+    };
+    control == setup_command::control_id(step)
+        && app.setup_step_state(step) == StepState::Failed
+        && status_copy(step, StepState::Failed, app).1.as_deref() == Some(reason)
 }
 
 fn status_copy(step: Step, state: StepState, app: &HackApp) -> (String, Option<String>) {
@@ -1171,7 +1194,10 @@ fn status_copy(step: Step, state: StepState, app: &HackApp) -> (String, Option<S
                 .cards(&app.setup.report)
                 .find(|card| card.status == Status::Unknown) =>
         {
-            copy(&card.detail)
+            (
+                card.detail.clone(),
+                shared_dns_problem(card).map(str::to_owned),
+            )
         }
         StepState::NeedsAction
             if step == Step::Cli
@@ -1212,7 +1238,12 @@ fn status_copy(step: Step, state: StepState, app: &HackApp) -> (String, Option<S
             Step::Docker => {
                 return card.map_or_else(|| copy("Docker isn’t reachable."), |c| copy(&c.detail));
             }
-            Step::Domains => "Local domains need attention.",
+            Step::Domains => {
+                return (
+                    "Local domains need attention.".into(),
+                    card.and_then(shared_dns_problem).map(str::to_owned),
+                );
+            }
             Step::Https => "Browsers may warn until Hack’s certificates are trusted.",
             Step::Login => "Not set up. hackd stops when you log out.",
         }),
@@ -1223,6 +1254,35 @@ fn status_copy(step: Step, state: StepState, app: &HackApp) -> (String, Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_shared_problem_summarizes_dns_checks() {
+        use hack_desktop_core::setup::Check;
+        let mut card = Card {
+            id: Step::Domains.id().into(),
+            title: "Local domains".into(),
+            status: Status::Unknown,
+            detail: "Confirmed 5 of 8 DNS pieces".into(),
+            remedy: Remedy::None,
+            checks: vec![],
+        };
+        assert_eq!(shared_dns_problem(&card), None);
+        for domain in ["one.test", "two.test", "three.test"] {
+            card.checks.push(Check {
+                id: format!("dnsmasq.conf:{domain}"),
+                status: Status::Unknown,
+                detail: "Could not check Homebrew".into(),
+                not_checked: false,
+            });
+        }
+        assert_eq!(shared_dns_problem(&card), Some("Could not check Homebrew"));
+        card.checks[1].detail = "A different problem".into();
+        assert_eq!(shared_dns_problem(&card), None);
+        card.checks[1].not_checked = true;
+        assert_eq!(shared_dns_problem(&card), Some("Could not check Homebrew"));
+        card.id = "dns:other".into();
+        assert_eq!(shared_dns_problem(&card), None);
+    }
 
     #[test]
     fn docker_buttons_name_the_installed_engine_and_only_offer_installs_when_missing() {

@@ -27,8 +27,8 @@ use hack_vmm::{
         DEFAULT_STACK_DOWN_TIMEOUT, DEFAULT_STACK_EXEC_MAX_OUTPUT_BYTES,
         DEFAULT_STACK_EXEC_TIMEOUT_MS, DEFAULT_STACK_UP_TIMEOUT, StackDownOptions,
         StackExecOptions, StackRestartOptions, StackServiceToggleOptions, StackUpOptions,
-        run_port_proxy, run_stack_worker, stack_down, stack_exec, stack_freeze, stack_ps,
-        stack_restart, stack_thaw, stack_up,
+        run_port_proxy, run_port_proxy_with_ready_fd, run_stack_worker, stack_down, stack_exec,
+        stack_freeze, stack_ps, stack_restart, stack_thaw, stack_up,
     },
 };
 use serde::Serialize;
@@ -132,8 +132,15 @@ enum Command {
     },
     InternalVmmPortProxy {
         spec: PathBuf,
-        ready: PathBuf,
+        ready: PortProxyReadyTarget,
+        release_fd: Option<i32>,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PortProxyReadyTarget {
+    File(PathBuf),
+    Fd(i32),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -492,7 +499,9 @@ where
         }
         "--internal-vmm-port-proxy" => {
             let mut spec: Option<PathBuf> = None;
-            let mut ready: Option<PathBuf> = None;
+            let mut ready_file: Option<PathBuf> = None;
+            let mut ready_fd: Option<i32> = None;
+            let mut release_fd: Option<i32> = None;
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "--spec" => {
@@ -505,7 +514,31 @@ where
                         let val = iter
                             .next()
                             .ok_or_else(|| "missing path after '--ready'".to_owned())?;
-                        ready = Some(PathBuf::from(val));
+                        ready_file = Some(PathBuf::from(val));
+                    }
+                    "--ready-fd" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing descriptor after '--ready-fd'".to_owned())?;
+                        let parsed = val
+                            .parse::<i32>()
+                            .map_err(|_| format!("invalid '--ready-fd' value: '{val}'"))?;
+                        if parsed < 3 {
+                            return Err("'--ready-fd' must be >= 3".to_owned());
+                        }
+                        ready_fd = Some(parsed);
+                    }
+                    "--release-fd" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing descriptor after '--release-fd'".to_owned())?;
+                        let parsed = val
+                            .parse::<i32>()
+                            .map_err(|_| format!("invalid '--release-fd' value: '{val}'"))?;
+                        if parsed < 3 {
+                            return Err("'--release-fd' must be >= 3".to_owned());
+                        }
+                        release_fd = Some(parsed);
                     }
                     other => {
                         return Err(format!(
@@ -516,9 +549,29 @@ where
             }
             let spec =
                 spec.ok_or_else(|| "required flag '--spec <path>' was not provided".to_owned())?;
-            let ready = ready
-                .ok_or_else(|| "required flag '--ready <path>' was not provided".to_owned())?;
-            Ok(Command::InternalVmmPortProxy { spec, ready })
+            let ready = match (ready_file, ready_fd) {
+                (Some(path), None) => PortProxyReadyTarget::File(path),
+                (None, Some(fd)) => PortProxyReadyTarget::Fd(fd),
+                (Some(_), Some(_)) => {
+                    return Err("'--ready' and '--ready-fd' are mutually exclusive".to_owned());
+                }
+                (None, None) => {
+                    return Err(
+                        "required flag '--ready <path>' or '--ready-fd <fd>' was not provided"
+                            .to_owned(),
+                    );
+                }
+            };
+            if let (PortProxyReadyTarget::Fd(rfd), Some(rel_fd)) = (&ready, release_fd)
+                && *rfd == rel_fd
+            {
+                return Err("'--ready-fd' and '--release-fd' must be distinct".to_owned());
+            }
+            Ok(Command::InternalVmmPortProxy {
+                spec,
+                ready,
+                release_fd,
+            })
         }
         "--internal-vmm-worker" => {
             let mut config: Option<PathBuf> = None;
@@ -2059,11 +2112,109 @@ fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
             run_stack_worker(&state_dir, &libkrun)?;
             Ok((String::new(), ExitCode::SUCCESS))
         }
-        Command::InternalVmmPortProxy { spec, ready } => {
-            run_port_proxy(&spec, &ready)?;
+        Command::InternalVmmPortProxy {
+            spec,
+            ready,
+            release_fd,
+        } => {
+            let owned_release = match release_fd {
+                Some(fd) => Some(adopt_inherited_pipe_fd(fd, false, "release_fd")?),
+                None => None,
+            };
+            match ready {
+                PortProxyReadyTarget::File(path) => {
+                    if let Some(rel) = owned_release {
+                        hack_vmm::stack_runner::await_proxy_ownership_release(rel)?;
+                    }
+                    run_port_proxy(&spec, &path)?;
+                }
+                PortProxyReadyTarget::Fd(fd) => {
+                    let owned_ready = adopt_inherited_pipe_fd(fd, true, "ready_fd")?;
+                    run_port_proxy_with_ready_fd(&spec, owned_ready, owned_release)?;
+                }
+            }
             Ok((String::new(), ExitCode::SUCCESS))
         }
     }
+}
+
+/// Adopt a parent-inherited pipe descriptor passed to `--internal-vmm-port-proxy` after
+/// verifying it is `>= 3`, open, marked `FD_CLOEXEC`, actually a FIFO/pipe (`S_IFIFO`), and
+/// opened with the required access direction.
+///
+/// Ownership contract: this private CLI helper is only invoked once per distinct `--ready-fd` /
+/// `--release-fd` argument during fresh `--internal-vmm-port-proxy` startup, where the parent
+/// launcher explicitly cleared `FD_CLOEXEC` on those pipe ends exclusively for this process.
+fn adopt_inherited_pipe_fd(
+    raw_fd: i32,
+    expect_writable: bool,
+    field: &'static str,
+) -> Result<std::os::fd::OwnedFd, VmmError> {
+    use std::os::fd::FromRawFd as _;
+
+    if raw_fd < 3 {
+        return Err(VmmError::invalid_input(
+            field,
+            "inherited port-proxy pipe descriptor must be >= 3",
+        ));
+    }
+    // SAFETY: `F_GETFD` safely probes whether `raw_fd` is an open descriptor.
+    let fd_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        return Err(VmmError::Io {
+            context: "probing inherited port-proxy pipe descriptor",
+            source: io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: Setting `FD_CLOEXEC` on a verified open descriptor is safe and prevents further leaks.
+    if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(VmmError::Io {
+            context: "setting FD_CLOEXEC on inherited port-proxy pipe descriptor",
+            source: io::Error::last_os_error(),
+        });
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `raw_fd` is open and `st` is writable.
+    if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
+        return Err(VmmError::Io {
+            context: "statting inherited port-proxy pipe descriptor",
+            source: io::Error::last_os_error(),
+        });
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+        return Err(VmmError::invalid_input(
+            field,
+            "inherited port-proxy descriptor must be a pipe",
+        ));
+    }
+    // SAFETY: `F_GETFL` safely inspects the descriptor's access mode.
+    let fl_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if fl_flags < 0 {
+        return Err(VmmError::Io {
+            context: "reading access flags of inherited port-proxy pipe descriptor",
+            source: io::Error::last_os_error(),
+        });
+    }
+    let acc = fl_flags & libc::O_ACCMODE;
+    let direction_ok = if expect_writable {
+        acc == libc::O_WRONLY || acc == libc::O_RDWR
+    } else {
+        acc == libc::O_RDONLY || acc == libc::O_RDWR
+    };
+    if !direction_ok {
+        return Err(VmmError::invalid_input(
+            field,
+            if expect_writable {
+                "inherited port-proxy --ready-fd must be writable"
+            } else {
+                "inherited port-proxy --release-fd must be readable"
+            },
+        ));
+    }
+    // SAFETY: Per the internal CLI inheritance contract above, this process uniquely owns the
+    // validated pipe descriptor inherited from the launcher and invokes this helper at most once
+    // per distinct descriptor integer.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) })
 }
 
 fn serialize_pretty_json<T: Serialize>(
@@ -3405,8 +3556,68 @@ mod tests {
             ]),
             Ok(Command::InternalVmmPortProxy {
                 spec: PathBuf::from("/tmp/st/proxy-spec.json"),
-                ready: PathBuf::from("/tmp/st/proxy-ready.json"),
+                ready: PortProxyReadyTarget::File(PathBuf::from("/tmp/st/proxy-ready.json")),
+                release_fd: None,
             })
+        );
+
+        assert_eq!(
+            parse_args([
+                "--internal-vmm-port-proxy".to_owned(),
+                "--spec".to_owned(),
+                "/tmp/st/proxy-spec.json".to_owned(),
+                "--ready-fd".to_owned(),
+                "7".to_owned(),
+                "--release-fd".to_owned(),
+                "8".to_owned(),
+            ]),
+            Ok(Command::InternalVmmPortProxy {
+                spec: PathBuf::from("/tmp/st/proxy-spec.json"),
+                ready: PortProxyReadyTarget::Fd(7),
+                release_fd: Some(8),
+            })
+        );
+        assert!(
+            parse_args([
+                "--internal-vmm-port-proxy".to_owned(),
+                "--spec".to_owned(),
+                "/tmp/st/proxy-spec.json".to_owned(),
+                "--ready-fd".to_owned(),
+                "7".to_owned(),
+                "--release-fd".to_owned(),
+                "7".to_owned(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--internal-vmm-port-proxy".to_owned(),
+                "--spec".to_owned(),
+                "/tmp/st/proxy-spec.json".to_owned(),
+                "--ready".to_owned(),
+                "/tmp/st/proxy-ready.json".to_owned(),
+                "--ready-fd".to_owned(),
+                "7".to_owned(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--internal-vmm-port-proxy".to_owned(),
+                "--spec".to_owned(),
+                "/tmp/st/proxy-spec.json".to_owned(),
+                "--ready-fd".to_owned(),
+                "2".to_owned(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "--internal-vmm-port-proxy".to_owned(),
+                "--spec".to_owned(),
+                "/tmp/st/proxy-spec.json".to_owned(),
+            ])
+            .is_err()
         );
 
         assert!(parse_args(["stack".to_owned()]).is_err());
@@ -3422,5 +3633,41 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn adopt_inherited_pipe_fd_validates_pipe_type_direction_and_sets_cloexec() {
+        use std::os::fd::AsRawFd as _;
+
+        // Rejects stdio and invalid descriptors.
+        assert!(adopt_inherited_pipe_fd(2, true, "ready_fd").is_err());
+        assert!(adopt_inherited_pipe_fd(1_048_576, true, "ready_fd").is_err());
+
+        // Rejects a regular file descriptor (non-pipe).
+        let tmp = std::env::temp_dir().join(format!("hack-vmm-adopt-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .unwrap();
+        assert!(adopt_inherited_pipe_fd(file.as_raw_fd(), true, "ready_fd").is_err());
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+
+        // Validates pipe direction and takes ownership cleanly for matching ends.
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // Wrong directions rejected without closing the fds.
+        assert!(adopt_inherited_pipe_fd(fds[0], true, "ready_fd").is_err());
+        assert!(adopt_inherited_pipe_fd(fds[1], false, "release_fd").is_err());
+        // Matching directions adopted with FD_CLOEXEC set.
+        let owned_r = adopt_inherited_pipe_fd(fds[0], false, "release_fd").unwrap();
+        let owned_w = adopt_inherited_pipe_fd(fds[1], true, "ready_fd").unwrap();
+        let r_flags = unsafe { libc::fcntl(owned_r.as_raw_fd(), libc::F_GETFD) };
+        let w_flags = unsafe { libc::fcntl(owned_w.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(r_flags & libc::FD_CLOEXEC, 0);
+        assert_ne!(w_flags & libc::FD_CLOEXEC, 0);
     }
 }

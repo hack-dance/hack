@@ -33,18 +33,23 @@ use crate::{
     },
     machine::{
         AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, MAX_MACHINE_MEMORY_MIB,
-        MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard, connect_ready_agent,
-        is_worker_live, library_path_env_var, now_unix_ms, process_start_token,
-        read_bounded_json_file, remove_owned_stale_socket, spawn_detached_worker,
-        startup_interrupted, validate_absolute_guest_path, validate_absolute_host_path,
-        validate_machine_name, validate_unix_socket_path, verify_process_alive,
-        wait_for_unverified_worker_exit, wait_or_terminate_verified_process,
-        with_ready_agent_session, write_atomic_json_file,
+        MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard, VerifiedProcessState,
+        connect_ready_agent, inspect_verified_process_state, is_worker_live, library_path_env_var,
+        now_unix_ms, process_start_token, read_bounded_json_file, remove_owned_stale_socket,
+        spawn_detached_worker, spawn_detached_worker_with_inherited_fds, startup_interrupted,
+        validate_absolute_guest_path, validate_absolute_host_path, validate_machine_name,
+        validate_unix_socket_path, verify_process_alive, wait_for_unverified_worker_exit,
+        wait_or_terminate_verified_process, with_ready_agent_session, write_atomic_json_file,
     },
 };
 use hack_vm_protocol::{
-    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_MEMORY, CAP_POWER, CAP_SOCKETS,
-    client::{ContainerExecSpec, ContainerStartSpec, GuestClient, Session},
+    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL,
+    CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS,
+    ContainerStopSignal,
+    client::{
+        ContainerExecSpec, ContainerStartSpec, ContainerWaitOutcome, ContainerWaitReadyOutcome,
+        ContainerWaitReadySpec, GuestClient, Session,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -207,6 +212,29 @@ pub struct StackServiceSpec {
     /// starting dependent waves (`depends_on: service_completed_successfully`).
     #[serde(default)]
     pub wait_for_exit: bool,
+    /// Optional OCI graceful stop signal delivered strictly to container PID 1 on restart/down
+    /// (`SIGTERM`/`TERM`, `SIGINT`/`INT`, `SIGQUIT`/`QUIT`, `SIGHUP`/`HUP`, `SIGUSR1`/`USR1`,
+    /// `SIGUSR2`/`USR2`). Defaults to `SIGTERM` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+}
+
+impl StackServiceSpec {
+    /// Resolve and strictly validate the configured OCI stop signal (defaulting to `SIGTERM`).
+    pub fn resolved_stop_signal(&self) -> Result<ContainerStopSignal, VmmError> {
+        let Some(raw) = self.stop_signal.as_deref() else {
+            return Ok(ContainerStopSignal::Term);
+        };
+        ContainerStopSignal::parse_oci_name(raw).ok_or_else(|| {
+            VmmError::invalid_input(
+                "services.stop_signal",
+                format!(
+                    "service '{}' specifies unsupported stop_signal '{}' (allowed: SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGUSR1, SIGUSR2)",
+                    self.id, raw
+                ),
+            )
+        })
+    }
 }
 
 /// Multi-service direct EROFS microVM stack manifest loaded by `hack-vmm stack up`.
@@ -296,6 +324,9 @@ pub struct StackServiceState {
     /// during bootstrap or restart and have no live process to freeze or thaw.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub completed_init: bool,
+    /// Canonical OCI graceful stop signal persisted for `stack down` (`"SIGINT"`, `"SIGQUIT"`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
 }
 
 /// Persisted runtime state stored atomically at `<state_dir>/stack-state.json`.
@@ -866,6 +897,7 @@ impl StackManifest {
                     ),
                 ));
             }
+            let _ = svc.resolved_stop_signal()?;
         }
 
         // Validate dependency graph acyclicity & existence.
@@ -1139,6 +1171,93 @@ impl Drop for SignalWakeGuard {
     }
 }
 
+/// Destination for publishing [`ProxyReadyReport`] once all host TCP listeners are bound.
+enum ProxyReadySink<'a> {
+    File(&'a Path),
+    Fd(OwnedFd),
+}
+
+fn ensure_fd_at_least_3(fd: OwnedFd) -> Result<OwnedFd, VmmError> {
+    if fd.as_raw_fd() >= 3 {
+        return Ok(fd);
+    }
+    // SAFETY: `F_DUPFD_CLOEXEC` duplicates `fd` onto the lowest available descriptor `>= 3`
+    // with `FD_CLOEXEC` set atomically, preventing stdio redirection (0/1/2) from clobbering it.
+    let duped = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if duped < 0 {
+        return Err(VmmError::Io {
+            context: "duplicating port-proxy readiness pipe above stdio descriptors",
+            source: io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: `duped` is a newly allocated valid descriptor >= 3 owned exclusively here.
+    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
+}
+
+fn create_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), VmmError> {
+    let mut fds = [0 as libc::c_int; 2];
+    #[cfg(target_os = "linux")]
+    // SAFETY: `fds` is a valid two-element writable array for `pipe2(2)`.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(VmmError::Io {
+            context: "creating port-proxy readiness pipe",
+            source: io::Error::last_os_error(),
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `fds` is a valid two-element writable array for `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(VmmError::Io {
+                context: "creating port-proxy readiness pipe",
+                source: io::Error::last_os_error(),
+            });
+        }
+        for &fd in &fds {
+            // SAFETY: `fd` is a newly created valid pipe descriptor.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                // SAFETY: Close both descriptors before returning on error.
+                unsafe {
+                    let _ = libc::close(fds[0]);
+                    let _ = libc::close(fds[1]);
+                }
+                return Err(VmmError::Io {
+                    context: "setting FD_CLOEXEC on port-proxy readiness pipe",
+                    source: err,
+                });
+            }
+        }
+    }
+    // SAFETY: Both descriptors are newly created valid fds owned exclusively by this scope.
+    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    Ok((ensure_fd_at_least_3(r)?, ensure_fd_at_least_3(w)?))
+}
+
+fn write_all_fd(fd: libc::c_int, bytes: &[u8]) -> io::Result<()> {
+    let mut written = 0usize;
+    while written < bytes.len() {
+        // SAFETY: `fd` is an open writable descriptor and `bytes[written..]` is valid memory.
+        let n = unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zero-byte write to port-proxy readiness pipe",
+            ));
+        }
+        written += n as usize;
+    }
+    Ok(())
+}
+
 /// Bind all configured `127.0.0.1:<host_port>` listeners, publish `ready_path` atomically,
 /// and proxy accepted TCP streams to each corresponding `libkrun` vsock Unix socket until
 /// `stop_flag` becomes true.
@@ -1149,12 +1268,23 @@ pub fn run_port_proxy_loop(
 ) -> Result<(), VmmError> {
     // External callers toggle `stop_flag` directly without signaling the wakeup pipe,
     // so bound `poll(2)` wait to 50ms while keeping accept latency event-driven (0ms).
-    run_port_proxy_loop_inner(spec, ready_path, stop_flag, 50, false)
+    run_port_proxy_loop_inner(spec, ProxyReadySink::File(ready_path), stop_flag, 50, false)
+}
+
+/// Bind all configured `127.0.0.1:<host_port>` listeners, write the bounded JSON
+/// [`ProxyReadyReport`] to `ready_fd` and close it immediately, then proxy accepted TCP streams
+/// until `stop_flag` becomes true.
+pub fn run_port_proxy_loop_to_fd(
+    spec: &ProxySpec,
+    ready_fd: OwnedFd,
+    stop_flag: &Arc<AtomicBool>,
+) -> Result<(), VmmError> {
+    run_port_proxy_loop_inner(spec, ProxyReadySink::Fd(ready_fd), stop_flag, 50, false)
 }
 
 fn run_port_proxy_loop_inner(
     spec: &ProxySpec,
-    ready_path: &Path,
+    ready_sink: ProxyReadySink<'_>,
     stop_flag: &Arc<AtomicBool>,
     poll_timeout_ms: libc::c_int,
     register_signal_wake: bool,
@@ -1206,7 +1336,30 @@ fn run_port_proxy_loop_inner(
         start_token,
         bindings: bound,
     };
-    write_atomic_json_file(ready_path, &report, 0o600)?;
+    match ready_sink {
+        ProxyReadySink::File(ready_path) => {
+            write_atomic_json_file(ready_path, &report, 0o600)?;
+        }
+        ProxyReadySink::Fd(ready_fd) => {
+            let bytes = serde_json::to_vec(&report).map_err(|source| VmmError::Json {
+                context: "serializing port-proxy readiness report",
+                reason: source.to_string(),
+            })?;
+            if bytes.len() as u64 > MAX_PERSISTED_JSON_BYTES {
+                return Err(VmmError::invalid_input(
+                    "proxy_ready",
+                    "serialized port-proxy readiness report exceeds size limit",
+                ));
+            }
+            write_all_fd(ready_fd.as_raw_fd(), &bytes).map_err(|source| VmmError::Io {
+                context: "writing port-proxy readiness report to inherited pipe",
+                source,
+            })?;
+            // Close the write end immediately so the parent sees EOF without delay and this
+            // long-lived proxy process never retains the readiness pipe descriptor.
+            drop(ready_fd);
+        }
+    }
 
     let wake_index = listeners.len();
     let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(listeners.len() + 1);
@@ -1312,7 +1465,91 @@ pub fn run_port_proxy(spec_path: &Path, ready_path: &Path) -> Result<(), VmmErro
     let stop_flag = Arc::new(AtomicBool::new(false));
     // Production proxy blocks indefinitely in `poll(2)` with zero idle wakeups;
     // SIGTERM/SIGINT wakes `poll(2)` immediately through the shutdown pipe.
-    run_port_proxy_loop_inner(&spec, ready_path, &stop_flag, -1, true)
+    run_port_proxy_loop_inner(
+        &spec,
+        ProxyReadySink::File(ready_path),
+        &stop_flag,
+        -1,
+        true,
+    )
+}
+
+/// Single-byte authorization token written by `stack_up` on `--release-fd` strictly after
+/// provisional `stack-state.json` ownership publication succeeds.
+const PROXY_OWNERSHIP_RELEASE_BYTE: u8 = b'G';
+
+/// Block on the launcher-owned release pipe until `stack_up` publishes provisional ownership
+/// (`PROXY_OWNERSHIP_RELEASE_BYTE`). If the launcher dies (e.g. `SIGKILL`) or fails before
+/// publication, the pipe closes with EOF and this returns an error so the proxy exits immediately
+/// without binding host ports or becoming an orphan.
+pub fn await_proxy_ownership_release(release_fd: OwnedFd) -> Result<(), VmmError> {
+    let mut byte = [0u8; 1];
+    loop {
+        // SAFETY: `release_fd` is a valid owned readable pipe descriptor and `byte` is writable.
+        let n = unsafe { libc::read(release_fd.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(VmmError::Io {
+                context: "waiting for port-proxy ownership publication release",
+                source: err,
+            });
+        }
+        drop(release_fd);
+        if n == 0 {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                "launcher exited before publishing port-proxy ownership",
+            ));
+        }
+        if byte[0] != PROXY_OWNERSHIP_RELEASE_BYTE {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                format!(
+                    "unexpected port-proxy ownership release byte 0x{:02x}",
+                    byte[0]
+                ),
+            ));
+        }
+        return Ok(());
+    }
+}
+
+/// Safe entrypoint for `--internal-vmm-port-proxy --spec <path> --ready-fd <fd>` (and optional
+/// `--release-fd <fd>`), taking exclusively owned pipe descriptors.
+pub fn run_port_proxy_with_ready_fd(
+    spec_path: &Path,
+    ready_fd: OwnedFd,
+    release_fd: Option<OwnedFd>,
+) -> Result<(), VmmError> {
+    let _ = validate_absolute_host_path("spec", spec_path)?;
+    if let Some(rel) = release_fd {
+        await_proxy_ownership_release(rel)?;
+    }
+
+    PORT_PROXY_STOP.store(false, Ordering::SeqCst);
+    // SAFETY: `handle_port_proxy_signal` only touches atomics and calls async-signal-safe
+    // `write(2)` on a nonblocking pipe write fd.
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_port_proxy_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_port_proxy_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    let spec: ProxySpec = read_bounded_json_file(
+        spec_path,
+        MAX_PERSISTED_JSON_BYTES,
+        "reading stack port-proxy spec",
+    )?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    run_port_proxy_loop_inner(&spec, ProxyReadySink::Fd(ready_fd), &stop_flag, -1, true)
 }
 
 /// Entrypoint for `--internal-vmm-stack-worker --state-dir <dir> --libkrun <path>`.
@@ -1436,17 +1673,164 @@ fn parse_http_status_code(response: &[u8]) -> Option<u16> {
     parts.next()?.parse::<u16>().ok()
 }
 
-/// Poll `ContainerExec` inside `service_id` until it exits 0 or the shared deadline expires.
-/// Fails fast if `ContainerPs` reports the container has already exited.
+/// Wait for `service_id`'s exec health probe to exit `0` before the shared deadline expires.
+///
+/// When `CAP_CONTAINER_WAIT_READY` is negotiated and a monotonic `generation` was captured at
+/// start, delegates health polling to the guest via generation-bound `ContainerWaitReady` in
+/// bounded 2s slices (eliminating host↔guest `ContainerExec` and `ContainerPs` polling RPCs).
+/// Once a generation is captured, every subsequent observation retains that generation (including
+/// bounded retries on `Full`). Falls back to host-side `ContainerExec` + `ContainerPs` polling
+/// only for older guest agents that did not negotiate `CAP_CONTAINER_WAIT_READY`.
+#[allow(clippy::too_many_arguments)]
 fn wait_for_exec_health_while(
     session: &mut Session<'_>,
     service_id: &str,
+    generation: Option<u64>,
     argv: &[String],
     env: &[String],
     workdir: &str,
     deadline: Instant,
     interrupted: Option<&AtomicBool>,
 ) -> Result<(), VmmError> {
+    if let Some(generation) = generation
+        && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY)
+    {
+        const FULL_BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
+        const WAIT_RPC_HEADROOM: Duration = Duration::from_millis(50);
+        const GUEST_HEALTH_INTERVAL_MS: u32 = 20;
+        let mut full_attempt = 0usize;
+        let mut last_detail = String::from("health exec not yet attempted");
+
+        loop {
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(VmmError::supervisor(
+                    "stack_health_exec",
+                    format!("interrupted while waiting for exec health of service '{service_id}'"),
+                ));
+            }
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(VmmError::supervisor(
+                    "stack_health_exec",
+                    format!(
+                        "exec health probe for service '{service_id}' timed out: {last_detail}"
+                    ),
+                ));
+            };
+
+            // Preserve the legacy 2,000 ms per-probe budget whenever aggregate budget permits
+            // while reserving framing headroom inside `remaining`.
+            let slice_ms = remaining
+                .saturating_sub(WAIT_RPC_HEADROOM)
+                .min(Duration::from_secs(2))
+                .as_millis()
+                .clamp(1, 2_000) as u32;
+            let probe_timeout_ms = slice_ms.clamp(50, 2_000);
+            session.set_timeout(remaining);
+            match session
+                .container_wait_ready(ContainerWaitReadySpec {
+                    id: service_id.to_owned(),
+                    generation,
+                    argv: argv.to_vec(),
+                    env: env.to_vec(),
+                    workdir: workdir.to_owned(),
+                    timeout_ms: slice_ms,
+                    interval_ms: GUEST_HEALTH_INTERVAL_MS,
+                    probe_timeout_ms,
+                })
+                .map_err(|source| VmmError::Protocol {
+                    context: "waiting for stack service exec health readiness",
+                    source,
+                })? {
+                ContainerWaitReadyOutcome::Ready { .. } => {
+                    if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                        return Err(VmmError::supervisor(
+                            "stack_health_exec",
+                            format!(
+                                "interrupted while waiting for exec health of service '{service_id}'"
+                            ),
+                        ));
+                    }
+                    let Some(post_remaining) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err(VmmError::supervisor(
+                            "stack_health_exec",
+                            format!(
+                                "exec health probe for service '{service_id}' timed out: {last_detail}"
+                            ),
+                        ));
+                    };
+                    session.set_timeout(post_remaining);
+                    return Ok(());
+                }
+                ContainerWaitReadyOutcome::ContainerExited { exit_code, .. } => {
+                    return Err(VmmError::supervisor(
+                        "stack_health_exec",
+                        format!(
+                            "service '{service_id}' exited with code {exit_code} before passing exec health probe"
+                        ),
+                    ));
+                }
+                ContainerWaitReadyOutcome::TimedOut {
+                    last_exit_code,
+                    attempts,
+                    ..
+                } => {
+                    full_attempt = 0;
+                    if attempts > 0 {
+                        last_detail = format!("exit code {last_exit_code}");
+                    }
+                }
+                ContainerWaitReadyOutcome::Absent => {
+                    return Err(VmmError::supervisor(
+                        "stack_health_exec",
+                        format!(
+                            "service '{service_id}' disappeared before passing exec health probe"
+                        ),
+                    ));
+                }
+                ContainerWaitReadyOutcome::Conflict => {
+                    return Err(VmmError::supervisor(
+                        "stack_health_exec",
+                        format!(
+                            "service '{service_id}' generation {generation} changed or conflicted before passing exec health probe"
+                        ),
+                    ));
+                }
+                ContainerWaitReadyOutcome::Unknown => {
+                    return Err(VmmError::supervisor(
+                        "stack_health_exec",
+                        format!(
+                            "service '{service_id}' generation {generation} readiness state became unknown"
+                        ),
+                    ));
+                }
+                ContainerWaitReadyOutcome::Full => {
+                    // Preserve generation protection: never downgrade to generation-less
+                    // ContainerExec/ContainerPs polling once a generation was captured.
+                    let Some(rem) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err(VmmError::supervisor(
+                            "stack_health_exec",
+                            format!(
+                                "exec health probe for service '{service_id}' timed out while guest waiters were full"
+                            ),
+                        ));
+                    };
+                    let sleep_ms = FULL_BACKOFF_MS[full_attempt.min(FULL_BACKOFF_MS.len() - 1)];
+                    full_attempt = full_attempt.saturating_add(1);
+                    thread::sleep(Duration::from_millis(sleep_ms).min(rem));
+                }
+            }
+        }
+    }
+
     const BACKOFF_MS: &[u64] = &[20, 50, 100];
     let mut attempt = 0usize;
     let mut last_detail = String::from("health exec not yet attempted");
@@ -1541,14 +1925,139 @@ fn wait_for_exec_health_while(
     }
 }
 
-/// Poll `ContainerPs` until an init/migration service exits cleanly (`exit_code == 0`).
-/// Fails fast on non-zero exit code or if the container is missing.
+/// Wait for an init/migration service to exit cleanly (`exit_code == 0`).
+///
+/// When `CAP_CONTAINER_WAIT` is negotiated and a monotonic `generation` was captured at start,
+/// blocks inside the guest via generation-bound `ContainerWait` (event-driven `pidfd` in bounded
+/// 1s slices for interruptibility and keepalive), eliminating `ContainerPs` polling on the
+/// negotiated path. Once a generation has been captured, every subsequent observation retains that
+/// generation (including bounded retries on `Full`). Falls back to `ContainerPs` backoff polling
+/// only for older guest agents that did not negotiate `CAP_CONTAINER_WAIT`.
+/// Fails fast on non-zero exit code, generation conflict, missing container, or expired deadline.
 fn wait_for_container_exit_while(
     session: &mut Session<'_>,
     service_id: &str,
+    generation: Option<u64>,
     deadline: Instant,
     interrupted: Option<&AtomicBool>,
 ) -> Result<(), VmmError> {
+    if let Some(generation) = generation
+        && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT)
+    {
+        const FULL_BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
+        const WAIT_RPC_HEADROOM: Duration = Duration::from_millis(50);
+        let mut full_attempt = 0usize;
+
+        loop {
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(VmmError::supervisor(
+                    "stack_init_exit",
+                    format!("interrupted while waiting for init service '{service_id}' to exit"),
+                ));
+            }
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(VmmError::supervisor(
+                    "stack_init_exit",
+                    format!("timed out waiting for init service '{service_id}' to complete"),
+                ));
+            };
+            // Keep the transport timeout strictly within the remaining aggregate budget and
+            // reserve framing headroom inside that budget when selecting the guest wait slice.
+            let slice_ms = remaining
+                .saturating_sub(WAIT_RPC_HEADROOM)
+                .min(Duration::from_secs(1))
+                .as_millis()
+                .clamp(1, 1_000) as u32;
+            session.set_timeout(remaining);
+            match session
+                .container_wait(service_id, generation, slice_ms)
+                .map_err(|source| VmmError::Protocol {
+                    context: "waiting for stack init service completion",
+                    source,
+                })? {
+                ContainerWaitOutcome::Exited { exit_code: 0, .. } => {
+                    if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                        return Err(VmmError::supervisor(
+                            "stack_init_exit",
+                            format!(
+                                "interrupted while waiting for init service '{service_id}' to exit"
+                            ),
+                        ));
+                    }
+                    let Some(post_remaining) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err(VmmError::supervisor(
+                            "stack_init_exit",
+                            format!(
+                                "timed out waiting for init service '{service_id}' to complete"
+                            ),
+                        ));
+                    };
+                    session.set_timeout(post_remaining);
+                    return Ok(());
+                }
+                ContainerWaitOutcome::Exited { exit_code, .. } => {
+                    return Err(VmmError::supervisor(
+                        "stack_init_exit",
+                        format!(
+                            "init service '{service_id}' exited with non-zero code {exit_code}"
+                        ),
+                    ));
+                }
+                ContainerWaitOutcome::TimedOut { .. } => {
+                    full_attempt = 0;
+                    continue;
+                }
+                ContainerWaitOutcome::Conflict => {
+                    return Err(VmmError::supervisor(
+                        "stack_init_exit",
+                        format!(
+                            "init service '{service_id}' generation {generation} changed or conflicted while waiting"
+                        ),
+                    ));
+                }
+                ContainerWaitOutcome::Absent => {
+                    return Err(VmmError::supervisor(
+                        "stack_init_exit",
+                        format!("init service '{service_id}' not found in guest container list"),
+                    ));
+                }
+                ContainerWaitOutcome::Full => {
+                    // Guest waiter cap reached: retain strict generation binding by retrying
+                    // ContainerWait with bounded backoff against the aggregate deadline rather
+                    // than falling back to generation-less ContainerPs.
+                    let Some(rem) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err(VmmError::supervisor(
+                            "stack_init_exit",
+                            format!(
+                                "timed out waiting for init service '{service_id}' to complete (guest wait slots full)"
+                            ),
+                        ));
+                    };
+                    let sleep_ms = FULL_BACKOFF_MS[full_attempt.min(FULL_BACKOFF_MS.len() - 1)];
+                    full_attempt = full_attempt.saturating_add(1);
+                    thread::sleep(Duration::from_millis(sleep_ms).min(rem));
+                }
+                ContainerWaitOutcome::Unknown => {
+                    return Err(VmmError::supervisor(
+                        "stack_init_exit",
+                        format!(
+                            "guest agent reported unknown wait outcome for init service '{service_id}'"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     const BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
     let mut attempt = 0usize;
 
@@ -1599,24 +2108,89 @@ fn wait_for_container_exit_while(
     }
 }
 
+fn start_stack_container(
+    session: &mut Session<'_>,
+    svc: &StackServiceSpec,
+    context: &'static str,
+) -> Result<(StackServiceState, Option<u64>), VmmError> {
+    let spec = ContainerStartSpec {
+        id: svc.id.clone(),
+        erofs_devices: svc.erofs_devices.clone(),
+        argv: svc.argv.clone(),
+        env: svc.env.clone(),
+        workdir: svc.workdir.clone(),
+        memory_max_mib: svc.memory_max_mib.unwrap_or(0),
+    };
+    let persisted_stop_signal = svc
+        .stop_signal
+        .as_deref()
+        .map(|_| {
+            svc.resolved_stop_signal()
+                .map(|sig| sig.as_oci_name().to_owned())
+        })
+        .transpose()?;
+    let needs_generation = (svc.wait_for_exit
+        && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT))
+        || (svc.health_exec_argv.is_some()
+            && session
+                .has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY));
+    if needs_generation {
+        let started = session
+            .container_start_gen(spec)
+            .map_err(|source| VmmError::Protocol { context, source })?;
+        Ok((
+            StackServiceState {
+                id: started.id,
+                pid: started.pid,
+                erofs_mount_us: started.erofs_mount_us,
+                overlay_mount_us: started.overlay_mount_us,
+                start_us: started.start_us,
+                health_checked: false,
+                completed_init: false,
+                stop_signal: persisted_stop_signal,
+            },
+            Some(started.generation),
+        ))
+    } else {
+        let started = session
+            .container_start(spec)
+            .map_err(|source| VmmError::Protocol { context, source })?;
+        Ok((
+            StackServiceState {
+                id: started.id,
+                pid: started.pid,
+                erofs_mount_us: started.erofs_mount_us,
+                overlay_mount_us: started.overlay_mount_us,
+                start_us: started.start_us,
+                health_checked: false,
+                completed_init: false,
+                stop_signal: persisted_stop_signal,
+            },
+            None,
+        ))
+    }
+}
+
 /// Run configured readiness verification for a started stack service against a shared deadline.
 /// Returns `Ok(true)` when at least one readiness check executed and passed.
 fn verify_service_readiness(
     session: &mut Session<'_>,
     svc: &StackServiceSpec,
+    generation: Option<u64>,
     forwards: &[BoundForward],
     deadline: Instant,
     interrupted: Option<&AtomicBool>,
 ) -> Result<bool, VmmError> {
     let mut checked = false;
     if svc.wait_for_exit {
-        wait_for_container_exit_while(session, &svc.id, deadline, interrupted)?;
+        wait_for_container_exit_while(session, &svc.id, generation, deadline, interrupted)?;
         return Ok(true);
     }
     if let Some(ref exec_argv) = svc.health_exec_argv {
         wait_for_exec_health_while(
             session,
             &svc.id,
+            generation,
             exec_argv,
             &svc.env,
             &svc.workdir,
@@ -1718,6 +2292,9 @@ fn bootstrap_stack_session_until(
             negotiated: session.capabilities,
         });
     }
+    for svc in &manifest.services {
+        let _ = svc.resolved_stop_signal()?;
+    }
 
     let deadline = Instant::now() + timeout;
     let mut shares_mounted = 0usize;
@@ -1765,19 +2342,8 @@ fn bootstrap_stack_session_until(
                 &format!("stack up timed out before starting service '{}'", svc.id),
             )?;
             session.set_timeout(remaining);
-            let started = session
-                .container_start(ContainerStartSpec {
-                    id: svc.id.clone(),
-                    erofs_devices: svc.erofs_devices.clone(),
-                    argv: svc.argv.clone(),
-                    env: svc.env.clone(),
-                    workdir: svc.workdir.clone(),
-                    memory_max_mib: svc.memory_max_mib.unwrap_or(0),
-                })
-                .map_err(|source| VmmError::Protocol {
-                    context: "starting stack service container",
-                    source,
-                })?;
+            let (service_state, generation) =
+                start_stack_container(session, svc, "starting stack service container")?;
             service_order.push(svc.id.clone());
             // Start any TCP forwards declared for this service immediately after it starts.
             for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
@@ -1806,24 +2372,19 @@ fn bootstrap_stack_session_until(
                     ));
                 }
             }
-            wave_states.push((
-                idx,
-                StackServiceState {
-                    id: started.id,
-                    pid: started.pid,
-                    erofs_mount_us: started.erofs_mount_us,
-                    overlay_mount_us: started.overlay_mount_us,
-                    start_us: started.start_us,
-                    health_checked: false,
-                    completed_init: false,
-                },
-            ));
+            wave_states.push((idx, service_state, generation));
         }
 
-        for (idx, mut service_state) in wave_states {
+        for (idx, mut service_state, generation) in wave_states {
             let svc = &manifest.services[idx];
-            service_state.health_checked =
-                verify_service_readiness(session, svc, forwards, deadline, interrupted)?;
+            service_state.health_checked = verify_service_readiness(
+                session,
+                svc,
+                generation,
+                forwards,
+                deadline,
+                interrupted,
+            )?;
             service_state.completed_init = svc.wait_for_exit;
             started_services.push(service_state);
         }
@@ -1894,12 +2455,53 @@ fn clean_stack_owned_sockets(
     Ok(())
 }
 
-fn wait_for_proxy_ready(
-    ready_path: &Path,
-    guard: &mut DetachedStartupGuard,
+fn validate_proxy_ready_bindings(
+    spec: &ProxySpec,
+    bindings: &[BoundForward],
+) -> Result<(), VmmError> {
+    if bindings.len() != spec.bindings.len() {
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            format!(
+                "port-proxy readiness binding count mismatch (expected {}, got {})",
+                spec.bindings.len(),
+                bindings.len()
+            ),
+        ));
+    }
+    for (expected, actual) in spec.bindings.iter().zip(bindings.iter()) {
+        if actual.service_id != expected.service_id
+            || actual.guest_port != expected.guest_port
+            || actual.vsock_port != expected.vsock_port
+            || actual.host_socket_path != expected.host_socket_path
+            || actual.host_port == 0
+            || (expected.host_port != 0 && actual.host_port != expected.host_port)
+        {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                format!(
+                    "port-proxy readiness binding for service '{}' did not match admitted forward spec",
+                    expected.service_id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn wait_for_proxy_ready_fd(
+    read_fd: &OwnedFd,
+    expected_pid: Option<u32>,
+    expected_start_token: Option<u64>,
+    expected_spec: Option<&ProxySpec>,
+    mut guard: Option<&mut DetachedStartupGuard>,
     timeout: Duration,
 ) -> Result<ProxyReadyReport, VmmError> {
+    let max_bytes = MAX_PERSISTED_JSON_BYTES as usize;
     let deadline = Instant::now() + timeout;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+
     loop {
         if startup_interrupted() {
             return Err(VmmError::supervisor(
@@ -1907,42 +2509,151 @@ fn wait_for_proxy_ready(
                 "interrupted while waiting for stack port-proxy readiness",
             ));
         }
-        if let Some(status) = guard.try_wait().map_err(|source| VmmError::Io {
-            context: "checking detached stack port-proxy status",
-            source,
-        })? {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                format!(
+                    "timed out after {}ms waiting for port-proxy readiness pipe",
+                    timeout.as_millis()
+                ),
+            ));
+        };
+        let poll_ms = remaining
+            .min(Duration::from_millis(50))
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: read_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `pollfd` referencing live `read_fd`.
+        let ready = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(VmmError::Io {
+                context: "polling port-proxy readiness pipe",
+                source: err,
+            });
+        }
+        if ready == 0 {
+            if let Some(ref mut g) = guard
+                && let Some(status) = g.try_wait().map_err(|source| VmmError::Io {
+                    context: "checking detached stack port-proxy status",
+                    source,
+                })?
+            {
+                return Err(VmmError::supervisor(
+                    "stack_port_proxy",
+                    format!("stack port-proxy exited early ({status}) before binding host ports"),
+                ));
+            }
+            continue;
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(VmmError::Io {
+                context: "polling port-proxy readiness pipe",
+                source: io::Error::from_raw_os_error(libc::EBADF),
+            });
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let allow = (max_bytes + 1).saturating_sub(buf.len()).min(chunk.len());
+            // SAFETY: `read_fd` is live and `chunk[..allow]` is writable.
+            let n = unsafe { libc::read(read_fd.as_raw_fd(), chunk.as_mut_ptr().cast(), allow) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(VmmError::Io {
+                    context: "reading port-proxy readiness pipe",
+                    source: err,
+                });
+            }
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n as usize]);
+            if buf.len() > max_bytes {
+                return Err(VmmError::invalid_input(
+                    "proxy_ready",
+                    "port-proxy readiness payload exceeds size limit",
+                ));
+            }
+        }
+    }
+
+    if buf.is_empty() {
+        if let Some(ref mut g) = guard
+            && let Some(status) = g.try_wait().map_err(|source| VmmError::Io {
+                context: "checking detached stack port-proxy status",
+                source,
+            })?
+        {
             return Err(VmmError::supervisor(
                 "stack_port_proxy",
                 format!("stack port-proxy exited early ({status}) before binding host ports"),
             ));
         }
-
-        if ready_path.is_file() {
-            return read_bounded_json_file(
-                ready_path,
-                MAX_PERSISTED_JSON_BYTES,
-                "reading proxy-ready.json",
-            );
-        }
-
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(VmmError::supervisor(
-                "stack_port_proxy",
-                format!(
-                    "timed out after {}ms waiting for port-proxy readiness at '{}'",
-                    timeout.as_millis(),
-                    ready_path.display()
-                ),
-            ));
-        };
-        if startup_interrupted() {
-            return Err(VmmError::supervisor(
-                "stack_port_proxy",
-                "interrupted while waiting for stack port-proxy readiness",
-            ));
-        }
-        thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            "stack port-proxy closed readiness pipe before sending readiness report",
+        ));
     }
+
+    let report: ProxyReadyReport =
+        serde_json::from_slice(&buf).map_err(|source| VmmError::Json {
+            context: "parsing port-proxy readiness pipe payload",
+            reason: source.to_string(),
+        })?;
+    if let Some(pid) = expected_pid
+        && report.pid != pid
+    {
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            format!(
+                "port-proxy readiness report pid mismatch (expected {pid}, got {})",
+                report.pid
+            ),
+        ));
+    }
+    if report.start_token == 0 {
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            "port-proxy readiness report missing verified start_token",
+        ));
+    }
+    if let Some(expected_tok) = expected_start_token
+        && expected_tok != 0
+        && report.start_token != expected_tok
+    {
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            format!(
+                "port-proxy readiness report start_token mismatch (expected {expected_tok}, got {})",
+                report.start_token
+            ),
+        ));
+    }
+    if let Some(spec) = expected_spec {
+        validate_proxy_ready_bindings(spec, &report.bindings)?;
+    }
+    // Reject a proxy that wrote valid JSON and immediately exited before entering its accept loop.
+    if let Some(ref mut g) = guard
+        && let Some(status) = g.try_wait().map_err(|source| VmmError::Io {
+            context: "verifying detached stack port-proxy liveness after readiness",
+            source,
+        })?
+    {
+        return Err(VmmError::supervisor(
+            "stack_port_proxy",
+            format!("stack port-proxy exited ({status}) immediately after reporting readiness"),
+        ));
+    }
+    Ok(report)
 }
 
 fn write_admitted_manifest(state_dir: &Path, manifest: &StackManifest) -> Result<String, VmmError> {
@@ -2211,19 +2922,31 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
                     .collect(),
             };
             let proxy_spec_path = options.state_dir.join("proxy-spec.json");
-            let proxy_ready_path = options.state_dir.join("proxy-ready.json");
-            let _ = fs::remove_file(&proxy_ready_path);
+            let _ = fs::remove_file(options.state_dir.join("proxy-ready.json"));
             write_atomic_json_file(&proxy_spec_path, &proxy_spec, 0o600)?;
 
+            let (ready_r, ready_w) = create_cloexec_pipe()?;
+            let (release_r, release_w) = create_cloexec_pipe()?;
             let mut proxy_cmd = Command::new(&exe);
             proxy_cmd
                 .arg("--internal-vmm-port-proxy")
                 .arg("--spec")
                 .arg(&proxy_spec_path)
-                .arg("--ready")
-                .arg(&proxy_ready_path);
+                .arg("--ready-fd")
+                .arg(ready_w.as_raw_fd().to_string())
+                .arg("--release-fd")
+                .arg(release_r.as_raw_fd().to_string());
             let proxy_log = options.state_dir.join("proxy.log");
-            let pguard = spawn_detached_worker(&mut proxy_cmd, &proxy_log)?;
+            let spawn_res = spawn_detached_worker_with_inherited_fds(
+                &mut proxy_cmd,
+                &proxy_log,
+                &[ready_w.as_raw_fd(), release_r.as_raw_fd()],
+            );
+            // Close child-side pipe ends immediately in the parent so EOF fires cleanly if the
+            // child exits early or if the launcher dies before publishing provisional ownership.
+            drop(ready_w);
+            drop(release_r);
+            let pguard = spawn_res?;
             let ppid = pguard.pid();
             let ptok_initial = pguard.start_token();
             proxy_guard_opt = Some(pguard);
@@ -2234,26 +2957,45 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
                 &provisional_state,
                 0o600,
             )?;
+            // Release the proxy ONLY after provisional ownership is durably published so a
+            // launcher SIGKILL before publication causes the proxy to exit via EOF on release_fd.
+            write_all_fd(release_w.as_raw_fd(), &[PROXY_OWNERSHIP_RELEASE_BYTE]).map_err(
+                |source| VmmError::Io {
+                    context: "releasing port-proxy after provisional ownership publication",
+                    source,
+                },
+            )?;
+            drop(release_w);
 
-            let ready = wait_for_proxy_ready(
-                &proxy_ready_path,
-                proxy_guard_opt
-                    .as_mut()
-                    .expect("proxy guard was stored immediately after spawn"),
+            let ready = wait_for_proxy_ready_fd(
+                &ready_r,
+                Some(ppid),
+                Some(ptok_initial),
+                Some(&proxy_spec),
+                Some(
+                    proxy_guard_opt
+                        .as_mut()
+                        .expect("proxy guard was stored immediately after spawn"),
+                ),
                 options.timeout.min(Duration::from_secs(10)),
             )?;
-            let ptok = if ready.start_token != 0 {
-                ready.start_token
-            } else {
+            drop(ready_r);
+            // Keep the launcher's kernel-derived start_token authoritative; only adopt the
+            // reported token if the kernel lookup initially returned 0.
+            let ptok = if ptok_initial != 0 {
                 ptok_initial
+            } else {
+                ready.start_token
             };
-            provisional_state.proxy_start_token = Some(ptok);
-            provisional_state.forwards = ready.bindings.clone();
-            write_atomic_json_file(
-                &options.state_dir.join("stack-state.json"),
-                &provisional_state,
-                0o600,
-            )?;
+            if ptok != ptok_initial || ready.bindings != provisional_state.forwards {
+                provisional_state.proxy_start_token = Some(ptok);
+                provisional_state.forwards = ready.bindings.clone();
+                write_atomic_json_file(
+                    &options.state_dir.join("stack-state.json"),
+                    &provisional_state,
+                    0o600,
+                )?;
+            }
             (Some(ppid), Some(ptok), ready.bindings)
         };
 
@@ -2277,6 +3019,20 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             return Err(VmmError::supervisor(
                 "stack_up",
                 "interrupted while completing stack startup",
+            ));
+        }
+
+        // Recheck detached proxy liveness before publishing final non-provisional state and
+        // disarming the startup guard.
+        if let Some(ref mut pguard) = proxy_guard_opt
+            && let Some(status) = pguard.try_wait().map_err(|source| VmmError::Io {
+                context: "verifying stack port-proxy liveness before finalizing stack_up",
+                source,
+            })?
+        {
+            return Err(VmmError::supervisor(
+                "stack_port_proxy",
+                format!("stack port-proxy exited ({status}) during guest bootstrap"),
             ));
         }
 
@@ -2657,6 +3413,7 @@ fn remaining_budget(
 fn stop_if_present(
     session: &mut Session<'_>,
     service_id: &str,
+    stop_signal: ContainerStopSignal,
     deadline: Instant,
 ) -> Result<(), VmmError> {
     let remaining = remaining_budget(
@@ -2671,7 +3428,14 @@ fn stop_if_present(
     )
     .unwrap_or(DEFAULT_CONTAINER_STOP_GRACE_MS);
     session.set_timeout(remaining);
-    match session.container_stop_keep_state(service_id, grace_ms) {
+    let result = if stop_signal != ContainerStopSignal::Term
+        && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL)
+    {
+        session.container_stop_keep_state_with_signal(service_id, grace_ms, stop_signal)
+    } else {
+        session.container_stop_keep_state(service_id, grace_ms)
+    };
+    match result {
         Ok(
             hack_vm_protocol::client::ContainerStopKeepStateOutcome::Stopped(_)
             | hack_vm_protocol::client::ContainerStopKeepStateOutcome::Absent,
@@ -2688,6 +3452,84 @@ fn stop_if_present(
             context: "stopping stack service container for restart",
             source,
         }),
+    }
+}
+
+fn resolve_down_stop_plan(
+    state_dir: &Path,
+    state: &StackState,
+) -> (Vec<String>, BTreeMap<String, ContainerStopSignal>) {
+    let mut signals = BTreeMap::new();
+    let mut order = state.service_order.clone();
+    // Recover configured signals (and topological service order for provisional startup states
+    // where `service_order` has not been published yet) from the digest-verified admitted
+    // manifest first so even interrupted bootstrap or partial restart preserves OCI stop signals.
+    if let Ok(manifest) =
+        load_admitted_manifest(state_dir, state.admitted_manifest_sha256.as_deref())
+    {
+        if order.is_empty() {
+            order = topological_service_order(&manifest.services)
+                .map(|idxs| {
+                    idxs.into_iter()
+                        .map(|idx| manifest.services[idx].id.clone())
+                        .collect()
+                })
+                .unwrap_or_else(|_| manifest.services.iter().map(|s| s.id.clone()).collect());
+        }
+        for svc in &manifest.services {
+            if let Ok(sig) = svc.resolved_stop_signal()
+                && sig != ContainerStopSignal::Term
+            {
+                signals.insert(svc.id.clone(), sig);
+            }
+        }
+    }
+    for svc in &state.services {
+        if let Some(sig) = svc
+            .stop_signal
+            .as_deref()
+            .and_then(ContainerStopSignal::parse_oci_name)
+        {
+            signals.insert(svc.id.clone(), sig);
+        }
+    }
+    (order, signals)
+}
+
+fn stop_services_for_down(
+    session: &mut Session<'_>,
+    state_dir: &Path,
+    state: &StackState,
+    grace_ms: u32,
+) -> Vec<String> {
+    let (service_order, stop_signals) = resolve_down_stop_plan(state_dir, state);
+    let mut stopped = Vec::new();
+    for id in service_order.iter().rev() {
+        let sig = stop_signals
+            .get(id.as_str())
+            .copied()
+            .unwrap_or(ContainerStopSignal::Term);
+        if stop_container_for_down(session, id, sig, grace_ms) {
+            stopped.push(id.clone());
+        }
+    }
+    stopped
+}
+
+fn stop_container_for_down(
+    session: &mut Session<'_>,
+    service_id: &str,
+    stop_signal: ContainerStopSignal,
+    grace_ms: u32,
+) -> bool {
+    if stop_signal != ContainerStopSignal::Term
+        && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL)
+    {
+        session
+            .container_stop_with_signal(service_id, grace_ms, stop_signal)
+            .is_ok()
+    } else {
+        session.container_stop(service_id, grace_ms).is_ok()
     }
 }
 
@@ -2727,6 +3569,13 @@ fn restart_stack_session_until(
         topological_service_waves(&manifest.services)?
     };
 
+    // Prevalidate every targeted service's stop_signal before stopping any container.
+    for wave in &waves {
+        for &idx in wave {
+            let _ = manifest.services[idx].resolved_stop_signal()?;
+        }
+    }
+
     // Stop target services in reverse topological wave order before restarting.
     let mut stopped_ids = Vec::new();
     for wave in waves.iter().rev() {
@@ -2738,8 +3587,10 @@ fn restart_stack_session_until(
                     "interrupted while stopping stack services for restart",
                 ));
             }
-            let id = &manifest.services[idx].id;
-            if let Err(err) = stop_if_present(session, id, deadline) {
+            let svc = &manifest.services[idx];
+            let id = &svc.id;
+            let stop_signal = svc.resolved_stop_signal()?;
+            if let Err(err) = stop_if_present(session, id, stop_signal, deadline) {
                 if !stopped_ids.is_empty() {
                     let _ = on_stopped(&stopped_ids);
                 }
@@ -2768,36 +3619,20 @@ fn restart_stack_session_until(
                 &format!("restart timed out before starting service '{}'", svc.id),
             )?;
             session.set_timeout(remaining);
-            let started = session
-                .container_start(ContainerStartSpec {
-                    id: svc.id.clone(),
-                    erofs_devices: svc.erofs_devices.clone(),
-                    argv: svc.argv.clone(),
-                    env: svc.env.clone(),
-                    workdir: svc.workdir.clone(),
-                    memory_max_mib: svc.memory_max_mib.unwrap_or(0),
-                })
-                .map_err(|source| VmmError::Protocol {
-                    context: "restarting stack service container",
-                    source,
-                })?;
-            wave_states.push((
-                idx,
-                StackServiceState {
-                    id: started.id,
-                    pid: started.pid,
-                    erofs_mount_us: started.erofs_mount_us,
-                    overlay_mount_us: started.overlay_mount_us,
-                    start_us: started.start_us,
-                    health_checked: false,
-                    completed_init: false,
-                },
-            ));
+            let (service_state, generation) =
+                start_stack_container(session, svc, "restarting stack service container")?;
+            wave_states.push((idx, service_state, generation));
         }
-        for (idx, mut service_state) in wave_states {
+        for (idx, mut service_state, generation) in wave_states {
             let svc = &manifest.services[idx];
-            service_state.health_checked =
-                verify_service_readiness(session, svc, forwards, deadline, interrupted)?;
+            service_state.health_checked = verify_service_readiness(
+                session,
+                svc,
+                generation,
+                forwards,
+                deadline,
+                interrupted,
+            )?;
             service_state.completed_init = svc.wait_for_exit;
             restarted.push(service_state);
         }
@@ -2943,6 +3778,33 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
     stack_down_locked(&options.state_dir, options.timeout)
 }
 
+fn confirm_recorded_proxy_exited(
+    stack_name: &str,
+    proxy_pid: Option<u32>,
+    proxy_start_token: Option<u64>,
+    inspect: impl FnOnce(u32, u64) -> VerifiedProcessState,
+) -> Result<(), VmmError> {
+    let Some(pid) = proxy_pid else {
+        return Ok(());
+    };
+    let tok = proxy_start_token.unwrap_or(0);
+    match inspect(pid, tok) {
+        VerifiedProcessState::ExitedOrReplaced => Ok(()),
+        VerifiedProcessState::Alive => Err(VmmError::supervisor(
+            "stack_down",
+            format!(
+                "stack '{stack_name}' port-proxy (pid={pid}) remained alive after termination; preserving ownership state"
+            ),
+        )),
+        VerifiedProcessState::Unknown => Err(VmmError::supervisor(
+            "stack_down",
+            format!(
+                "stack '{stack_name}' port-proxy (pid={pid}) identity could not be confirmed exited; preserving ownership state"
+            ),
+        )),
+    }
+}
+
 fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownReport, VmmError> {
     let Some(state) = load_stack_state_opt(state_dir)? else {
         clean_stack_owned_sockets(state_dir, &[])?;
@@ -2968,6 +3830,47 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
         _ => false,
     };
 
+    // Start verified host port-proxy shutdown on a helper thread so proxy exit can overlap with
+    // guest container teardown. Joined via RAII guard before state cleanup or any error return,
+    // and re-verified dead before deleting ownership state files.
+    struct ProxyStopJoinGuard(Option<thread::JoinHandle<()>>);
+    impl ProxyStopJoinGuard {
+        fn join(&mut self) -> Result<(), VmmError> {
+            if let Some(handle) = self.0.take() {
+                handle.join().map_err(|_| {
+                    VmmError::supervisor("stack_down", "port-proxy teardown helper thread panicked")
+                })?;
+            }
+            Ok(())
+        }
+    }
+    impl Drop for ProxyStopJoinGuard {
+        fn drop(&mut self) {
+            let _ = self.join();
+        }
+    }
+
+    let mut proxy_stop_guard = if let (Some(pid), Some(tok)) =
+        (state.proxy_pid, state.proxy_start_token)
+        && proxy_alive
+    {
+        match thread::Builder::new()
+            .name("stack-proxy-stop".to_owned())
+            .spawn(move || {
+                // Port-proxy waits for SIGTERM, so terminate immediately with 0s pre-signal grace.
+                let _ = wait_or_terminate_verified_process(pid, tok, Duration::ZERO);
+            }) {
+            Ok(handle) => ProxyStopJoinGuard(Some(handle)),
+            Err(_) => {
+                // Fallback synchronously if thread spawn fails under resource pressure.
+                let _ = wait_or_terminate_verified_process(pid, tok, Duration::ZERO);
+                ProxyStopJoinGuard(None)
+            }
+        }
+    } else {
+        ProxyStopJoinGuard(None)
+    };
+
     let mut containers_stopped = Vec::new();
     let mut forwards_stopped = Vec::new();
     let mut shutdown_requested = false;
@@ -2978,14 +3881,12 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
             && let Ok(mut session) = Session::ready(&stream, rpc_timeout)
         {
             if session.has_capability(CAP_CONTAINER) {
-                for id in state.service_order.iter().rev() {
-                    if session
-                        .container_stop(id, DEFAULT_CONTAINER_STOP_GRACE_MS)
-                        .is_ok()
-                    {
-                        containers_stopped.push(id.clone());
-                    }
-                }
+                containers_stopped.extend(stop_services_for_down(
+                    &mut session,
+                    state_dir,
+                    &state,
+                    DEFAULT_CONTAINER_STOP_GRACE_MS,
+                ));
             }
             if session.has_capability(CAP_SOCKETS) {
                 for fwd in &state.forwards {
@@ -3004,12 +3905,6 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     }
 
     let mut graceful = true;
-    if let (Some(pid), Some(tok)) = (state.proxy_pid, state.proxy_start_token)
-        && proxy_alive
-    {
-        // Port-proxy waits for SIGTERM, so terminate immediately with 0s pre-signal grace.
-        let _ = wait_or_terminate_verified_process(pid, tok, Duration::ZERO);
-    }
     if worker_alive {
         let grace = if shutdown_requested {
             timeout
@@ -3029,6 +3924,7 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
                 timeout.min(Duration::from_millis(250))
             };
             if !wait_for_unverified_worker_exit(state.worker_pid, &state.agent_sock, wait_budget) {
+                let _ = proxy_stop_guard.join();
                 return Err(VmmError::supervisor(
                     "stack_down",
                     format!(
@@ -3042,6 +3938,15 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
             graceful = shutdown_requested;
         }
     }
+    // Join the proxy teardown thread, surface any panic, and confirm any recorded proxy
+    // ownership is definitively exited/replaced (never Unknown or Alive) before deleting state.
+    proxy_stop_guard.join()?;
+    confirm_recorded_proxy_exited(
+        &state.name,
+        state.proxy_pid,
+        state.proxy_start_token,
+        inspect_verified_process_state,
+    )?;
 
     let fwd_socks: Vec<PathBuf> = state
         .forwards
@@ -3077,8 +3982,10 @@ mod tests {
         bootstrap::BootstrapOps,
         container::{
             ContainerExecInput, ContainerExecOutcome, ContainerFreezeOutcome, ContainerOps,
-            ContainerRunInput, ContainerRunOutcome, ContainerStartInput, ContainerStartOutcome,
-            ContainerStopOutcome,
+            ContainerRunInput, ContainerRunOutcome, ContainerStartGenOutcome, ContainerStartInput,
+            ContainerStartOutcome, ContainerStopOutcome,
+            ContainerWaitOutcome as AgentContainerWaitOutcome, ContainerWaitReadyInput,
+            ContainerWaitReadyOutcome as AgentContainerWaitReadyOutcome,
         },
         port_forward::{PortForwardHandle, PortForwardOps},
         serve_listener,
@@ -3149,6 +4056,7 @@ mod tests {
                     health_http_path: Some("/healthz".to_owned()),
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "db".to_owned(),
@@ -3166,6 +4074,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
             ],
         }
@@ -4217,6 +5126,7 @@ mod tests {
             health_http_path: None,
             health_exec_argv: None,
             wait_for_exit: false,
+            stop_signal: None,
         };
         let services = vec![
             make_svc("web", &["migrate", "cache"]),
@@ -4292,6 +5202,18 @@ mod tests {
                 &self,
                 input: &ContainerStartInput,
             ) -> io::Result<ContainerStartOutcome> {
+                let started = self.start_container_gen(input)?;
+                Ok(ContainerStartOutcome {
+                    pid: started.pid,
+                    erofs_mount_us: started.erofs_mount_us,
+                    overlay_mount_us: started.overlay_mount_us,
+                    start_us: started.start_us,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
                 self.events
                     .lock()
                     .unwrap()
@@ -4300,12 +5222,85 @@ mod tests {
                     .lock()
                     .unwrap()
                     .insert(input.id.clone(), ("running".to_owned(), 0));
-                let pid = (self.next_pid.fetch_add(1, Ordering::Relaxed) as u32) + 200;
-                Ok(ContainerStartOutcome {
+                let seq = self.next_pid.fetch_add(1, Ordering::Relaxed);
+                let pid = (seq as u32) + 200;
+                Ok(ContainerStartGenOutcome {
                     pid,
+                    generation: seq + 1,
                     erofs_mount_us: 50,
                     overlay_mount_us: 30,
                     start_us: 100,
+                })
+            }
+            fn wait_container(
+                &self,
+                id: &str,
+                _generation: u64,
+                _timeout_ms: u32,
+            ) -> io::Result<AgentContainerWaitOutcome> {
+                let p = self.migrate_polls.fetch_add(1, Ordering::SeqCst);
+                if p == 0 {
+                    return Ok(AgentContainerWaitOutcome {
+                        exited: false,
+                        exit_code: 0,
+                        wait_us: 500,
+                    });
+                }
+                let code = if self.fail_migrate_exit.load(Ordering::SeqCst) {
+                    42
+                } else {
+                    0
+                };
+                if let Some((state, exit_code)) = self.running.lock().unwrap().get_mut(id) {
+                    *state = "exited".to_owned();
+                    *exit_code = code;
+                }
+                Ok(AgentContainerWaitOutcome {
+                    exited: true,
+                    exit_code: code,
+                    wait_us: 800,
+                })
+            }
+            fn wait_container_ready(
+                &self,
+                input: &ContainerWaitReadyInput,
+            ) -> io::Result<AgentContainerWaitReadyOutcome> {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("exec:{}", input.id));
+                self.exec_envs.lock().unwrap().push(input.env.clone());
+                if input.id == "db" {
+                    let n = self.exec_attempts.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_db_crash.load(Ordering::SeqCst) {
+                        self.running
+                            .lock()
+                            .unwrap()
+                            .insert("db".to_owned(), ("exited".to_owned(), 137));
+                        return Ok(AgentContainerWaitReadyOutcome {
+                            ready: false,
+                            container_exited: true,
+                            exit_code: 137,
+                            attempts: 1,
+                            wait_us: 100,
+                        });
+                    }
+                    if n == 0 {
+                        return Ok(AgentContainerWaitReadyOutcome {
+                            ready: false,
+                            container_exited: false,
+                            exit_code: 1,
+                            attempts: 1,
+                            wait_us: 100,
+                        });
+                    }
+                }
+                Ok(AgentContainerWaitReadyOutcome {
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 0,
+                    attempts: 1,
+                    wait_us: 100,
                 })
             }
             fn exec_container(
@@ -4473,6 +5468,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: Some(vec!["pg_isready".to_owned()]),
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "cache".to_owned(),
@@ -4486,6 +5482,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "migrate".to_owned(),
@@ -4499,6 +5496,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: true,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -4512,6 +5510,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
             ],
         };
@@ -4805,6 +5804,7 @@ mod tests {
                     start_us: 1,
                     health_checked: false,
                     completed_init: false,
+                    stop_signal: None,
                 },
                 StackServiceState {
                     id: "api".to_owned(),
@@ -4814,6 +5814,7 @@ mod tests {
                     start_us: 1,
                     health_checked: false,
                     completed_init: false,
+                    stop_signal: None,
                 },
             ],
             forwards: Vec::new(),
@@ -4893,6 +5894,31 @@ mod tests {
                     erofs_mount_us: 10,
                     overlay_mount_us: 10,
                     start_us: 20,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let seq = self.next_pid.fetch_add(1, Ordering::SeqCst);
+                Ok(ContainerStartGenOutcome {
+                    pid: (seq as u32) + 700,
+                    generation: seq + 1,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                _generation: u64,
+                _timeout_ms: u32,
+            ) -> io::Result<AgentContainerWaitOutcome> {
+                Ok(AgentContainerWaitOutcome {
+                    exited: true,
+                    exit_code: 0,
+                    wait_us: 20,
                 })
             }
             fn exec_container(
@@ -5035,6 +6061,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "migrate".to_owned(),
@@ -5048,6 +6075,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: true,
+                    stop_signal: None,
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -5061,6 +6089,7 @@ mod tests {
                     health_http_path: None,
                     health_exec_argv: None,
                     wait_for_exit: false,
+                    stop_signal: None,
                 },
             ],
         };
@@ -5501,6 +6530,1736 @@ mod tests {
         let _ = shutdown_session.shutdown(false);
         drop(shutdown_session);
         drop(shutdown_stream);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn port_proxy_signals_readiness_over_inherited_pipe_without_file_and_proxies_traffic() {
+        let dir = short_temp_dir("hvm-prx-fd");
+        let uds_path = dir.join("svc.sock");
+        let uds_listener = UnixListener::bind(&uds_path).unwrap();
+        let echo_thread = thread::spawn(move || {
+            let (mut stream, _) = uds_listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).unwrap();
+            stream.write_all(&buf[..n]).unwrap();
+        });
+
+        let spec = ProxySpec {
+            bindings: vec![ProxyBindingSpec {
+                service_id: "web".to_owned(),
+                host_port: 0,
+                guest_port: 8080,
+                vsock_port: 6000,
+                host_socket_path: uds_path.clone(),
+            }],
+        };
+
+        let (ready_r, ready_w) = create_cloexec_pipe().unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let spec_clone = spec.clone();
+        let proxy_thread =
+            thread::spawn(move || run_port_proxy_loop_to_fd(&spec_clone, ready_w, &stop_clone));
+
+        let report = wait_for_proxy_ready_fd(
+            &ready_r,
+            Some(std::process::id()),
+            process_start_token(std::process::id()),
+            Some(&spec),
+            None,
+            Duration::from_secs(2),
+        )
+        .expect("pipe readiness report must succeed immediately");
+        assert_eq!(report.pid, std::process::id());
+        assert_ne!(report.start_token, 0);
+        assert_eq!(report.bindings.len(), 1);
+        let host_port = report.bindings[0].host_port;
+        assert_ne!(host_port, 0);
+        // No readiness file is created on disk in pipe mode.
+        assert!(!dir.join("proxy-ready.json").exists());
+
+        // Verify live TCP-to-UDS forwarding over the bound port.
+        let mut client = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], host_port)),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        client.write_all(b"ping-pipe").unwrap();
+        let mut reply = [0u8; 9];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ping-pipe");
+
+        stop_flag.store(true, Ordering::SeqCst);
+        proxy_thread.join().unwrap().unwrap();
+        echo_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_for_proxy_ready_fd_rejects_eof_oversized_identity_binding_and_release_failures() {
+        // 1. Early EOF without payload fails closed.
+        let (r1, w1) = create_cloexec_pipe().unwrap();
+        drop(w1);
+        let eof_err = wait_for_proxy_ready_fd(
+            &r1,
+            Some(1234),
+            None,
+            None,
+            None,
+            Duration::from_millis(200),
+        )
+        .expect_err("empty EOF must fail");
+        assert!(eof_err.to_string().contains("closed readiness pipe"));
+
+        // 2. Oversized payload > MAX_PERSISTED_JSON_BYTES fails closed.
+        let (r2, w2) = create_cloexec_pipe().unwrap();
+        let writer = thread::spawn(move || {
+            let huge = vec![b'x'; (MAX_PERSISTED_JSON_BYTES as usize) + 64];
+            let _ = write_all_fd(w2.as_raw_fd(), &huge);
+        });
+        let big_err = wait_for_proxy_ready_fd(&r2, None, None, None, None, Duration::from_secs(2))
+            .expect_err("oversized payload must fail");
+        writer.join().unwrap();
+        assert!(big_err.to_string().contains("size limit"));
+
+        // 3. PID mismatch fails closed.
+        let (r3, w3) = create_cloexec_pipe().unwrap();
+        let mismatch = ProxyReadyReport {
+            pid: 999_999,
+            start_token: 42,
+            bindings: Vec::new(),
+        };
+        write_all_fd(w3.as_raw_fd(), &serde_json::to_vec(&mismatch).unwrap()).unwrap();
+        drop(w3);
+        let pid_err =
+            wait_for_proxy_ready_fd(&r3, Some(111_111), None, None, None, Duration::from_secs(2))
+                .expect_err("PID mismatch must fail closed");
+        assert!(pid_err.to_string().contains("pid mismatch"));
+
+        // 4. Nonzero start_token mismatch fails closed.
+        let (r4, w4) = create_cloexec_pipe().unwrap();
+        write_all_fd(w4.as_raw_fd(), &serde_json::to_vec(&mismatch).unwrap()).unwrap();
+        drop(w4);
+        let tok_err = wait_for_proxy_ready_fd(
+            &r4,
+            Some(999_999),
+            Some(99),
+            None,
+            None,
+            Duration::from_secs(2),
+        )
+        .expect_err("start_token mismatch must fail closed");
+        assert!(tok_err.to_string().contains("start_token mismatch"));
+
+        // 5. Binding mismatch against admitted ProxySpec fails closed (including wrong fixed port).
+        let spec = ProxySpec {
+            bindings: vec![ProxyBindingSpec {
+                service_id: "web".to_owned(),
+                host_port: 8080,
+                guest_port: 3000,
+                vsock_port: 6000,
+                host_socket_path: PathBuf::from("/tmp/fwd.sock"),
+            }],
+        };
+        let (r5, w5) = create_cloexec_pipe().unwrap();
+        let bad_binding = ProxyReadyReport {
+            pid: 999_999,
+            start_token: 42,
+            bindings: vec![BoundForward {
+                service_id: "web".to_owned(),
+                host_port: 9090,
+                guest_port: 3000,
+                vsock_port: 6000,
+                host_socket_path: PathBuf::from("/tmp/fwd.sock"),
+            }],
+        };
+        write_all_fd(w5.as_raw_fd(), &serde_json::to_vec(&bad_binding).unwrap()).unwrap();
+        drop(w5);
+        let bind_err = wait_for_proxy_ready_fd(
+            &r5,
+            Some(999_999),
+            Some(42),
+            Some(&spec),
+            None,
+            Duration::from_secs(2),
+        )
+        .expect_err("mismatched host_port must fail closed");
+        assert!(
+            bind_err
+                .to_string()
+                .contains("did not match admitted forward spec")
+        );
+
+        // 6. Silent open pipe times out cleanly.
+        let (r6, _w6) = create_cloexec_pipe().unwrap();
+        let tmo_err =
+            wait_for_proxy_ready_fd(&r6, None, None, None, None, Duration::from_millis(40))
+                .expect_err("silent pipe must time out");
+        assert!(tmo_err.to_string().contains("timed out"));
+
+        // 7. Ownership release gate: EOF (launcher death before publication) & bad byte fail closed;
+        //    expected release byte succeeds cleanly.
+        let (rel_r1, rel_w1) = create_cloexec_pipe().unwrap();
+        drop(rel_w1);
+        assert!(await_proxy_ownership_release(rel_r1).is_err());
+
+        let (rel_r2, rel_w2) = create_cloexec_pipe().unwrap();
+        write_all_fd(rel_w2.as_raw_fd(), b"X").unwrap();
+        drop(rel_w2);
+        assert!(await_proxy_ownership_release(rel_r2).is_err());
+
+        let (rel_r3, rel_w3) = create_cloexec_pipe().unwrap();
+        write_all_fd(rel_w3.as_raw_fd(), &[PROXY_OWNERSHIP_RELEASE_BYTE]).unwrap();
+        drop(rel_w3);
+        assert!(await_proxy_ownership_release(rel_r3).is_ok());
+    }
+
+    #[test]
+    fn confirm_recorded_proxy_exited_preserves_ownership_on_alive_or_unknown_identity() {
+        use crate::machine::inspect_verified_process_state_with;
+
+        // Confirmed exited/replaced authorizes state cleanup.
+        assert!(
+            confirm_recorded_proxy_exited("demo", Some(4242), Some(77), |_, _| {
+                VerifiedProcessState::ExitedOrReplaced
+            })
+            .is_ok()
+        );
+        // No recorded proxy authorizes cleanup.
+        assert!(
+            confirm_recorded_proxy_exited("demo", None, None, |_, _| {
+                VerifiedProcessState::Unknown
+            })
+            .is_ok()
+        );
+        // Alive proxy refuses cleanup.
+        let alive_err = confirm_recorded_proxy_exited("demo", Some(4242), Some(77), |_, _| {
+            VerifiedProcessState::Alive
+        })
+        .expect_err("alive proxy must preserve ownership state");
+        assert!(alive_err.to_string().contains("remained alive"));
+
+        // Injected identity-inspection failure (process exists or EPERM, start_token returns None)
+        // produces Unknown and refuses ownership deletion.
+        let unknown_state = inspect_verified_process_state_with(4242, 77, |_| Ok(true), |_| None);
+        assert_eq!(unknown_state, VerifiedProcessState::Unknown);
+        let perm_err_state = inspect_verified_process_state_with(
+            4242,
+            77,
+            |_| Err(io::Error::from_raw_os_error(libc::EPERM)),
+            |_| None,
+        );
+        assert_eq!(perm_err_state, VerifiedProcessState::Unknown);
+        let unknown_err = confirm_recorded_proxy_exited("demo", Some(4242), Some(77), |p, t| {
+            inspect_verified_process_state_with(p, t, |_| Ok(true), |_| None)
+        })
+        .expect_err("unknown proxy identity must preserve ownership state");
+        assert!(
+            unknown_err
+                .to_string()
+                .contains("preserving ownership state")
+        );
+
+        // Missing/zero token on recorded proxy also resolves to Unknown and refuses cleanup.
+        let zero_tok_err = confirm_recorded_proxy_exited("demo", Some(4242), Some(0), |p, t| {
+            inspect_verified_process_state_with(p, t, |_| Ok(false), |_| None)
+        })
+        .expect_err("zero start_token must fail closed");
+        assert!(
+            zero_tok_err
+                .to_string()
+                .contains("preserving ownership state")
+        );
+    }
+
+    /// Helper subprocess for `spawn_detached_worker_release_gate_and_post_readiness_liveness_checks`,
+    /// exercising real inherited Rust `OwnedFd` pipe descriptors (including elevated fd >= 12)
+    /// without relying on nonportable `/bin/sh` fd redirections or spawned `sleep` subshells.
+    #[test]
+    #[ignore = "helper subprocess invoked by spawn_detached_worker_release_gate_and_post_readiness_liveness_checks"]
+    fn proxy_pipe_fixture_child() {
+        let ready_fd: libc::c_int = env::var("HACK_PROXY_FIXTURE_READY_FD")
+            .expect("missing ready fd")
+            .parse()
+            .expect("valid ready fd");
+        let release_fd: libc::c_int = env::var("HACK_PROXY_FIXTURE_RELEASE_FD")
+            .expect("missing release fd")
+            .parse()
+            .expect("valid release fd");
+        let mode = env::var("HACK_PROXY_FIXTURE_MODE").expect("missing mode");
+        // SAFETY: Both descriptors were inherited exclusively for this test fixture subprocess.
+        let ready = unsafe { OwnedFd::from_raw_fd(ready_fd) };
+        let release = unsafe { OwnedFd::from_raw_fd(release_fd) };
+
+        if await_proxy_ownership_release(release).is_err() {
+            std::process::exit(7);
+        }
+        let pid = std::process::id();
+        let start_token = process_start_token(pid).expect("kernel start_token for fixture child");
+        let report = ProxyReadyReport {
+            pid,
+            start_token,
+            bindings: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&report).unwrap();
+        write_all_fd(ready.as_raw_fd(), &bytes).unwrap();
+        drop(ready);
+        if mode == "exit_after_ready" {
+            std::process::exit(0);
+        }
+        // Stay alive without spawning any child process until terminated by the parent guard.
+        loop {
+            // SAFETY: `pause(2)` sleeps indefinitely in this process until signaled.
+            unsafe {
+                libc::pause();
+            }
+        }
+    }
+
+    fn dup_fd_above_12(fd: OwnedFd) -> OwnedFd {
+        // SAFETY: `F_DUPFD_CLOEXEC` duplicates `fd` onto a descriptor `>= 12`, explicitly testing
+        // elevated descriptor numbers above single-digit shell redirection limits.
+        let duped = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 12) };
+        assert!(duped >= 12, "F_DUPFD_CLOEXEC >= 12 failed");
+        unsafe { OwnedFd::from_raw_fd(duped) }
+    }
+
+    #[test]
+    fn spawn_detached_worker_release_gate_and_post_readiness_liveness_checks() {
+        let dir = short_temp_dir("hvm-inh-fd");
+        let log_path = dir.join("child.log");
+        let test_exe = env::current_exe().expect("resolve current test binary");
+
+        let build_fixture_cmd = |ready_w: &OwnedFd, rel_r: &OwnedFd, mode: &str| {
+            let mut cmd = Command::new(&test_exe);
+            cmd.arg("--exact")
+                .arg("stack_runner::tests::proxy_pipe_fixture_child")
+                .arg("--ignored")
+                .arg("--nocapture")
+                .env(
+                    "HACK_PROXY_FIXTURE_READY_FD",
+                    ready_w.as_raw_fd().to_string(),
+                )
+                .env(
+                    "HACK_PROXY_FIXTURE_RELEASE_FD",
+                    rel_r.as_raw_fd().to_string(),
+                )
+                .env("HACK_PROXY_FIXTURE_MODE", mode);
+            cmd
+        };
+
+        // 1. Positive control with elevated descriptors (>= 12): child blocks on release pipe until
+        //    parent publishes ownership, writes exact PID + kernel start_token, and stays alive.
+        let (ready_r, ready_w_low) = create_cloexec_pipe().unwrap();
+        let (rel_r_low, rel_w) = create_cloexec_pipe().unwrap();
+        let ready_w = dup_fd_above_12(ready_w_low);
+        let rel_r = dup_fd_above_12(rel_r_low);
+        assert!(ready_w.as_raw_fd() >= 12 && rel_r.as_raw_fd() >= 12);
+
+        let mut cmd = build_fixture_cmd(&ready_w, &rel_r, "live");
+        let mut guard = spawn_detached_worker_with_inherited_fds(
+            &mut cmd,
+            &log_path,
+            &[ready_w.as_raw_fd(), rel_r.as_raw_fd()],
+        )
+        .expect("spawn with elevated inherited fds must succeed");
+        drop(ready_w);
+        drop(rel_r);
+
+        let expected_tok = guard.start_token();
+        assert_ne!(expected_tok, 0);
+        write_all_fd(rel_w.as_raw_fd(), &[PROXY_OWNERSHIP_RELEASE_BYTE]).unwrap();
+        drop(rel_w);
+
+        let report = wait_for_proxy_ready_fd(
+            &ready_r,
+            Some(guard.pid()),
+            Some(expected_tok),
+            None,
+            Some(&mut guard),
+            Duration::from_secs(5),
+        )
+        .expect("live child must pass readiness with verified pid and start_token");
+        assert_eq!(report.pid, guard.pid());
+        assert_eq!(report.start_token, expected_tok);
+        drop(guard);
+
+        // 2. Launcher death before publication: closing release pipe without releasing causes
+        //    child to exit immediately without writing readiness (never lingering as an orphan).
+        let (die_ready_r, die_ready_w_low) = create_cloexec_pipe().unwrap();
+        let (die_rel_r_low, die_rel_w) = create_cloexec_pipe().unwrap();
+        let die_ready_w = dup_fd_above_12(die_ready_w_low);
+        let die_rel_r = dup_fd_above_12(die_rel_r_low);
+        let mut die_cmd = build_fixture_cmd(&die_ready_w, &die_rel_r, "live");
+        let mut die_guard = spawn_detached_worker_with_inherited_fds(
+            &mut die_cmd,
+            &log_path,
+            &[die_ready_w.as_raw_fd(), die_rel_r.as_raw_fd()],
+        )
+        .expect("spawn gated child must succeed deterministically while blocked on release pipe");
+        drop(die_ready_w);
+        drop(die_rel_r);
+        drop(die_rel_w);
+
+        let early_err = wait_for_proxy_ready_fd(
+            &die_ready_r,
+            Some(die_guard.pid()),
+            Some(die_guard.start_token()),
+            None,
+            Some(&mut die_guard),
+            Duration::from_secs(5),
+        )
+        .expect_err("unreleased child must exit without readiness");
+        let early_msg = early_err.to_string();
+        assert!(
+            early_msg.contains("exited early") || early_msg.contains("closed readiness pipe"),
+            "unexpected unreleased-child error: {early_msg}"
+        );
+        drop(die_guard);
+
+        // 3. Valid readiness report followed immediately by child exit must be rejected.
+        let (z_ready_r, z_ready_w_low) = create_cloexec_pipe().unwrap();
+        let (z_rel_r_low, z_rel_w) = create_cloexec_pipe().unwrap();
+        let z_ready_w = dup_fd_above_12(z_ready_w_low);
+        let z_rel_r = dup_fd_above_12(z_rel_r_low);
+        let mut z_cmd = build_fixture_cmd(&z_ready_w, &z_rel_r, "exit_after_ready");
+        let mut z_guard = spawn_detached_worker_with_inherited_fds(
+            &mut z_cmd,
+            &log_path,
+            &[z_ready_w.as_raw_fd(), z_rel_r.as_raw_fd()],
+        )
+        .expect("spawn short-lived readiness child");
+        drop(z_ready_w);
+        drop(z_rel_r);
+        let z_tok = z_guard.start_token();
+        write_all_fd(z_rel_w.as_raw_fd(), &[PROXY_OWNERSHIP_RELEASE_BYTE]).unwrap();
+        drop(z_rel_w);
+        // Wait (without reaping via `WNOWAIT`) until the child has definitely exited so the
+        // post-report `guard.try_wait()` check deterministically observes and reaps its exit.
+        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    z_guard.pid() as libc::id_t,
+                    &mut siginfo,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        let exited_err = wait_for_proxy_ready_fd(
+            &z_ready_r,
+            Some(z_guard.pid()),
+            Some(z_tok),
+            None,
+            Some(&mut z_guard),
+            Duration::from_secs(5),
+        )
+        .expect_err("proxy exiting immediately after sending valid JSON must be rejected");
+        assert!(
+            exited_err
+                .to_string()
+                .contains("immediately after reporting readiness"),
+            "unexpected post-readiness exit error: {exited_err}"
+        );
+        drop(z_guard);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_wait_for_exit_uses_container_wait_zero_ps_retries_full_with_generation_and_falls_back_on_legacy()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingWaitContainers {
+            start_calls: AtomicUsize,
+            start_gen_calls: AtomicUsize,
+            wait_calls: AtomicUsize,
+            ps_calls: AtomicUsize,
+            full_responses_left: AtomicUsize,
+            replace_on_full: AtomicBool,
+            active_gen: AtomicU64,
+            next_gen: AtomicU64,
+        }
+        impl Default for CountingWaitContainers {
+            fn default() -> Self {
+                Self {
+                    start_calls: AtomicUsize::new(0),
+                    start_gen_calls: AtomicUsize::new(0),
+                    wait_calls: AtomicUsize::new(0),
+                    ps_calls: AtomicUsize::new(0),
+                    full_responses_left: AtomicUsize::new(0),
+                    replace_on_full: AtomicBool::new(false),
+                    active_gen: AtomicU64::new(0),
+                    next_gen: AtomicU64::new(1),
+                }
+            }
+        }
+        impl ContainerOps for CountingWaitContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.start_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ContainerStartOutcome {
+                    pid: 301,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                self.start_gen_calls.fetch_add(1, Ordering::SeqCst);
+                let generation = self.next_gen.fetch_add(1, Ordering::SeqCst);
+                self.active_gen.store(generation, Ordering::SeqCst);
+                Ok(ContainerStartGenOutcome {
+                    pid: 301,
+                    generation,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                generation: u64,
+                _timeout_ms: u32,
+            ) -> io::Result<AgentContainerWaitOutcome> {
+                self.wait_calls.fetch_add(1, Ordering::SeqCst);
+                let prev = self.full_responses_left.load(Ordering::SeqCst);
+                if prev > 0 {
+                    self.full_responses_left.fetch_sub(1, Ordering::SeqCst);
+                    if self.replace_on_full.load(Ordering::SeqCst) {
+                        // Simulate stop + restart into a newer generation that then exits 0.
+                        self.active_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+                }
+                if self.active_gen.load(Ordering::SeqCst) != generation {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                }
+                Ok(AgentContainerWaitOutcome {
+                    exited: true,
+                    exit_code: 0,
+                    wait_us: 120,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                self.ps_calls.fetch_add(1, Ordering::SeqCst);
+                // Legacy ContainerPs would report exited=0 for any replacement generation!
+                Ok(vec![ContainerSummary {
+                    id: "migrate".to_owned(),
+                    pid: 301,
+                    state: "exited".to_owned(),
+                    exit_code: 0,
+                    memory_current_bytes: 0,
+                }])
+            }
+        }
+
+        let manifest = StackManifest {
+            name: "wait-cap-demo".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: None,
+            agent: None,
+            owner_token: None,
+            disks: Vec::new(),
+            shares: Vec::new(),
+            services: vec![
+                StackServiceSpec {
+                    id: "migrate".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/migrate".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: Vec::new(),
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: true,
+                    stop_signal: None,
+                },
+                StackServiceSpec {
+                    id: "web".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/web".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: vec!["migrate".to_owned()],
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: None,
+                },
+            ],
+        };
+
+        // Case 1: CAP_CONTAINER_WAIT completes init wait with ZERO ContainerPs polls.
+        let dir1 = short_temp_dir("hvm-cw-ok");
+        let sock1 = dir1.join("agent.sock");
+        let c1 = Arc::new(CountingWaitContainers::default());
+        let c1_srv = Arc::clone(&c1);
+        let dir1_srv = dir1.clone();
+        let l1 = UnixListener::bind(&sock1).unwrap();
+        let s1 = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000991".to_owned(),
+                    "00000000-0000-4000-8000-000000000992".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir1_srv)),
+                )
+                .with_containers(c1_srv),
+            );
+            let _ = serve_listener(l1, agent);
+        });
+        let st1 = connect_ready_agent(&sock1, Duration::from_secs(2)).unwrap();
+        let mut sess1 = Session::ready(&st1, Duration::from_secs(2)).unwrap();
+        let boot1 = bootstrap_stack_session(&mut sess1, &manifest, &[], Duration::from_secs(5))
+            .expect("CAP_CONTAINER_WAIT bootstrap succeeds");
+        assert_eq!(boot1.service_order, vec!["migrate", "web"]);
+        assert_eq!(c1.start_gen_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c1.wait_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c1.ps_calls.load(Ordering::SeqCst), 0);
+        // Long-lived wave-2 service `web` uses regular ContainerStart.
+        assert_eq!(c1.start_calls.load(Ordering::SeqCst), 1);
+
+        // Case 2: Transient `Full` retries generation-bound ContainerWait (zero ContainerPs) and succeeds.
+        c1.full_responses_left.store(2, Ordering::SeqCst);
+        let boot2 = bootstrap_stack_session(&mut sess1, &manifest, &[], Duration::from_secs(5))
+            .expect("transient Full retry with same generation succeeds");
+        assert_eq!(boot2.service_order, vec!["migrate", "web"]);
+        assert_eq!(c1.wait_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(c1.ps_calls.load(Ordering::SeqCst), 0);
+
+        // Case 3: `Full -> replacement generation -> successful replacement exit` MUST NOT fall
+        // back to generation-less ContainerPs; retry sees Conflict and never starts `web`.
+        let web_starts_before = c1.start_calls.load(Ordering::SeqCst);
+        c1.full_responses_left.store(1, Ordering::SeqCst);
+        c1.replace_on_full.store(true, Ordering::SeqCst);
+        let full_replace_err =
+            bootstrap_stack_session(&mut sess1, &manifest, &[], Duration::from_secs(5))
+                .expect_err("Full followed by replacement generation must fail closed");
+        assert!(
+            full_replace_err
+                .to_string()
+                .contains("changed or conflicted"),
+            "expected generation conflict, got: {full_replace_err}"
+        );
+        assert_eq!(c1.ps_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(c1.start_calls.load(Ordering::SeqCst), web_starts_before);
+
+        let _ = sess1.shutdown(false);
+        drop(sess1);
+        drop(st1);
+        s1.join().unwrap();
+        let _ = fs::remove_dir_all(&dir1);
+
+        // Case 4: Older guest without CAP_CONTAINER_WAIT uses ContainerStart + ContainerPs.
+        let dir2 = short_temp_dir("hvm-cw-leg");
+        let sock2 = dir2.join("agent.sock");
+        let c2 = Arc::new(CountingWaitContainers::default());
+        let c2_srv = Arc::clone(&c2);
+        let dir2_srv = dir2.clone();
+        let l2 = UnixListener::bind(&sock2).unwrap();
+        let s2 = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000993".to_owned(),
+                    "00000000-0000-4000-8000-000000000994".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir2_srv)),
+                )
+                .with_containers(c2_srv),
+            );
+            let _ = serve_listener(l2, agent);
+        });
+        let st2 = connect_ready_agent(&sock2, Duration::from_secs(2)).unwrap();
+        let mut sess2 = Session::offer(
+            &st2,
+            Duration::from_secs(2),
+            (1, hack_vm_protocol::VERSION),
+            CAP_CONTAINER | CAP_POWER,
+        )
+        .unwrap();
+        assert!(!sess2.has_capability(CAP_CONTAINER_WAIT));
+        let boot3 = bootstrap_stack_session(&mut sess2, &manifest, &[], Duration::from_secs(5))
+            .expect("legacy agent without CAP_CONTAINER_WAIT falls back cleanly");
+        assert_eq!(boot3.service_order, vec!["migrate", "web"]);
+        assert_eq!(c2.start_gen_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(c2.wait_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(c2.start_calls.load(Ordering::SeqCst), 2);
+        assert!(c2.ps_calls.load(Ordering::SeqCst) >= 1);
+        let _ = sess2.shutdown(false);
+        drop(sess2);
+        drop(st2);
+        s2.join().unwrap();
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn stack_wait_for_exit_fails_closed_on_generation_conflict_and_nonzero_exit() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailingWaitContainers {
+            conflict: AtomicBool,
+            started_web: AtomicBool,
+            ps_calls: AtomicUsize,
+        }
+        impl ContainerOps for FailingWaitContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                if input.id == "web" {
+                    self.started_web.store(true, Ordering::SeqCst);
+                }
+                Ok(ContainerStartOutcome {
+                    pid: 401,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                Ok(ContainerStartGenOutcome {
+                    pid: 400,
+                    generation: 7,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                generation: u64,
+                _timeout_ms: u32,
+            ) -> io::Result<AgentContainerWaitOutcome> {
+                assert_eq!(generation, 7);
+                if self.conflict.load(Ordering::SeqCst) {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                }
+                Ok(AgentContainerWaitOutcome {
+                    exited: true,
+                    exit_code: 17,
+                    wait_us: 50,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                self.ps_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+        }
+
+        let manifest = StackManifest {
+            name: "wait-fail-demo".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: None,
+            agent: None,
+            owner_token: None,
+            disks: Vec::new(),
+            shares: Vec::new(),
+            services: vec![
+                StackServiceSpec {
+                    id: "migrate".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/migrate".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: Vec::new(),
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: true,
+                    stop_signal: None,
+                },
+                StackServiceSpec {
+                    id: "web".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/web".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: vec!["migrate".to_owned()],
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: None,
+                },
+            ],
+        };
+
+        let dir = short_temp_dir("hvm-cw-fail");
+        let sock = dir.join("agent.sock");
+        let c = Arc::new(FailingWaitContainers {
+            conflict: AtomicBool::new(true),
+            started_web: AtomicBool::new(false),
+            ps_calls: AtomicUsize::new(0),
+        });
+        let c_srv = Arc::clone(&c);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000995".to_owned(),
+                    "00000000-0000-4000-8000-000000000996".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_containers(c_srv),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        let st = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess = Session::ready(&st, Duration::from_secs(2)).unwrap();
+
+        // Generation conflict must fail closed without falling back to ContainerPs or starting `web`.
+        let conflict_err =
+            bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+                .expect_err("generation conflict must fail closed");
+        assert!(conflict_err.to_string().contains("generation 7"));
+        assert!(!c.started_web.load(Ordering::SeqCst));
+        assert_eq!(c.ps_calls.load(Ordering::SeqCst), 0);
+
+        // Non-zero exit code must fail closed without falling back to ContainerPs or starting `web`.
+        c.conflict.store(false, Ordering::SeqCst);
+        let exit_err = bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+            .expect_err("non-zero exit must fail closed");
+        assert!(exit_err.to_string().contains("non-zero code 17"));
+        assert!(!c.started_web.load(Ordering::SeqCst));
+        assert_eq!(c.ps_calls.load(Ordering::SeqCst), 0);
+
+        let _ = sess.shutdown(false);
+        drop(sess);
+        drop(st);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_wait_for_exit_enforces_aggregate_deadline_on_delayed_final_wave_and_retires_timed_out_session()
+     {
+        struct DelayedWaitContainers {
+            delay_ms: AtomicU64,
+            return_exited: AtomicBool,
+            last_slice_ms: AtomicU64,
+        }
+        impl ContainerOps for DelayedWaitContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                Ok(ContainerStartGenOutcome {
+                    pid: 450,
+                    generation: 1,
+                    erofs_mount_us: 5,
+                    overlay_mount_us: 5,
+                    start_us: 10,
+                })
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                _generation: u64,
+                timeout_ms: u32,
+            ) -> io::Result<AgentContainerWaitOutcome> {
+                self.last_slice_ms
+                    .store(u64::from(timeout_ms), Ordering::SeqCst);
+                let delay = self.delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    thread::sleep(Duration::from_millis(delay));
+                }
+                Ok(AgentContainerWaitOutcome {
+                    exited: self.return_exited.load(Ordering::SeqCst),
+                    exit_code: 0,
+                    wait_us: delay * 1_000,
+                })
+            }
+        }
+
+        // Single final-wave init service so no subsequent wave could hide an expired deadline.
+        let final_wave_manifest = StackManifest {
+            name: "final-wave-init".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: None,
+            agent: None,
+            owner_token: None,
+            disks: Vec::new(),
+            shares: Vec::new(),
+            services: vec![StackServiceSpec {
+                id: "final-init".to_owned(),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                argv: vec!["/bin/init".to_owned()],
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                memory_max_mib: None,
+                depends_on: Vec::new(),
+                ports: Vec::new(),
+                health_http_path: None,
+                health_exec_argv: None,
+                wait_for_exit: true,
+                stop_signal: None,
+            }],
+        };
+
+        let dir = short_temp_dir("hvm-cw-tmo");
+        let sock = dir.join("agent.sock");
+        let c = Arc::new(DelayedWaitContainers {
+            delay_ms: AtomicU64::new(140),
+            return_exited: AtomicBool::new(true),
+            last_slice_ms: AtomicU64::new(0),
+        });
+        let c_srv = Arc::clone(&c);
+        let dir_srv = dir.clone();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000997".to_owned(),
+                    "00000000-0000-4000-8000-000000000998".to_owned(),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&dir_srv)),
+                )
+                .with_containers(c_srv),
+            );
+            let _ = serve_listener(listener, agent);
+        });
+
+        // Case 1: Delayed Exited(0) exceeding the aggregate 70ms deadline is rejected within budget
+        // (transport times out at ~70ms instead of blocking for 1_000ms+ headroom), and the
+        // timed-out session is retired so subsequent RPCs on it fail closed with Error::Closed.
+        let st1 = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess1 = Session::ready(&st1, Duration::from_secs(2)).unwrap();
+        let start1 = Instant::now();
+        let err1 = bootstrap_stack_session(
+            &mut sess1,
+            &final_wave_manifest,
+            &[],
+            Duration::from_millis(70),
+        )
+        .expect_err("delayed Exited(0) past aggregate deadline must fail");
+        let elapsed1 = start1.elapsed();
+        assert!(
+            elapsed1 < Duration::from_millis(500),
+            "wait must not block for extra 1s transport headroom, took {elapsed1:?}"
+        );
+        let msg1 = err1.to_string();
+        assert!(
+            msg1.contains("timed out") || msg1.contains("Deadline"),
+            "expected timeout/deadline error, got: {msg1}"
+        );
+        // Verify guest wait slice reserved transport headroom inside the 70ms budget.
+        assert!(
+            c.last_slice_ms.load(Ordering::SeqCst) <= 25,
+            "expected slice_ms to reserve headroom inside 70ms budget, got {}",
+            c.last_slice_ms.load(Ordering::SeqCst)
+        );
+        // Timed-out session must be retired and refuse further RPCs.
+        assert_eq!(
+            sess1.execute(&hack_vm_protocol::Request::Facts {}),
+            Err(hack_vm_protocol::Error::Closed)
+        );
+        drop(sess1);
+        drop(st1);
+
+        // Case 2: Delayed TimedOut reply past the aggregate deadline fails closed within budget.
+        c.return_exited.store(false, Ordering::SeqCst);
+        c.delay_ms.store(90, Ordering::SeqCst);
+        let st2 = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess2 = Session::ready(&st2, Duration::from_secs(2)).unwrap();
+        let start2 = Instant::now();
+        let err2 = bootstrap_stack_session(
+            &mut sess2,
+            &final_wave_manifest,
+            &[],
+            Duration::from_millis(80),
+        )
+        .expect_err("delayed TimedOut past aggregate deadline must fail");
+        assert!(start2.elapsed() < Duration::from_millis(500));
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("timed out") || msg2.contains("Deadline"),
+            "expected timeout/deadline error, got: {msg2}"
+        );
+        drop(sess2);
+        drop(st2);
+
+        // Clean shutdown on a fresh connection.
+        let st3 = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess3 = Session::ready(&st3, Duration::from_secs(2)).unwrap();
+        let _ = sess3.shutdown(false);
+        drop(sess3);
+        drop(st3);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_stop_signal_validates_persists_canonical_name_and_falls_back_on_legacy_agent() {
+        use std::sync::Mutex;
+
+        struct RecordingStopContainers {
+            stops: Mutex<Vec<(String, Option<ContainerStopSignal>, bool)>>,
+        }
+        impl ContainerOps for RecordingStopContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                unreachable!()
+            }
+            fn start_container(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                Ok(ContainerStartOutcome {
+                    pid: 101,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 5,
+                    start_us: 20,
+                })
+            }
+            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                self.stops
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), None, false));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+            fn stop_container_with_signal(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+                signal: ContainerStopSignal,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stops
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), Some(signal), false));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+            fn stop_container_keep_state(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stops.lock().unwrap().push((id.to_owned(), None, true));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+            fn stop_container_keep_state_with_signal(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+                signal: ContainerStopSignal,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stops
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), Some(signal), true));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+        }
+
+        let dir = short_temp_dir("hvm-stopsig");
+        let make_manifest = |pg_sig: Option<&str>| StackManifest {
+            name: "stop-sig".into(),
+            cpus: 2,
+            memory_mib: 256,
+            rootfs: Some(dir.join("rootfs")),
+            agent: None,
+            owner_token: None,
+            disks: vec![],
+            shares: vec![],
+            services: vec![
+                StackServiceSpec {
+                    id: "postgres".into(),
+                    erofs_devices: vec!["/dev/vdb".into()],
+                    argv: vec!["/usr/bin/postgres".into()],
+                    env: vec![],
+                    workdir: "/".into(),
+                    memory_max_mib: None,
+                    depends_on: vec![],
+                    ports: vec![],
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: pg_sig.map(str::to_owned),
+                },
+                StackServiceSpec {
+                    id: "web".into(),
+                    erofs_devices: vec!["/dev/vdc".into()],
+                    argv: vec!["/usr/bin/web".into()],
+                    env: vec![],
+                    workdir: "/".into(),
+                    memory_max_mib: None,
+                    depends_on: vec!["postgres".into()],
+                    ports: vec![],
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: None,
+                },
+            ],
+        };
+
+        // 1. Validation accepts allowlisted OCI stop signals and rejects unsafe/invalid values.
+        for good in [
+            "SIGINT", "INT", "SIGQUIT", "SIGHUP", "SIGUSR1", "SIGUSR2", "SIGTERM",
+        ] {
+            make_manifest(Some(good))
+                .validate(&dir)
+                .unwrap_or_else(|e| panic!("expected valid stop_signal {good}: {e}"));
+        }
+        for bad in ["SIGKILL", "KILL", "SIGSTOP", "9", "", "SIGFOO"] {
+            assert!(
+                make_manifest(Some(bad)).validate(&dir).is_err(),
+                "expected invalid stop_signal {bad:?} to fail validation"
+            );
+        }
+
+        // 2. Negotiated CAP_CONTAINER_STOP_SIGNAL persists canonical "SIGINT" and dispatches
+        //    ContainerStopKeepStateWithSignal / ContainerStopWithSignal for non-SIGTERM services,
+        //    while default SIGTERM services keep legacy stop RPCs.
+        let manifest = make_manifest(Some("INT"));
+        let containers = Arc::new(RecordingStopContainers {
+            stops: Mutex::new(Vec::new()),
+        });
+        let sock = dir.join("agent.sock");
+        let agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-a000-000000000088".into(),
+                "00000000-0000-4000-a000-00000000008a".into(),
+                "6.18.60".into(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(containers.clone()),
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server_agent = Arc::clone(&agent);
+        let server = thread::spawn(move || {
+            let _ = serve_listener(listener, server_agent);
+        });
+
+        let stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
+        let report =
+            bootstrap_stack_session(&mut session, &manifest, &[], Duration::from_secs(2)).unwrap();
+        let pg_state = report
+            .services
+            .iter()
+            .find(|s| s.id == "postgres")
+            .expect("postgres state");
+        assert_eq!(pg_state.stop_signal.as_deref(), Some("SIGINT"));
+        let web_state = report
+            .services
+            .iter()
+            .find(|s| s.id == "web")
+            .expect("web state");
+        assert_eq!(web_state.stop_signal, None);
+
+        let mut restarted = Vec::new();
+        restart_stack_session_until(
+            &mut session,
+            &manifest,
+            &[],
+            None,
+            Duration::from_secs(2),
+            None,
+            &mut |_| Ok(()),
+            &mut restarted,
+        )
+        .unwrap();
+        assert!(stop_container_for_down(
+            &mut session,
+            "postgres",
+            ContainerStopSignal::Int,
+            1_000,
+        ));
+        assert!(stop_container_for_down(
+            &mut session,
+            "web",
+            ContainerStopSignal::Term,
+            1_000,
+        ));
+        assert_eq!(
+            *containers.stops.lock().unwrap(),
+            vec![
+                ("web".to_owned(), None, true),
+                ("postgres".to_owned(), Some(ContainerStopSignal::Int), true),
+                ("postgres".to_owned(), Some(ContainerStopSignal::Int), false),
+                ("web".to_owned(), None, false),
+            ]
+        );
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+
+        // 3. Legacy agent without CAP_CONTAINER_STOP_SIGNAL falls back cleanly to legacy stop RPCs.
+        containers.stops.lock().unwrap().clear();
+        let legacy_sock = dir.join("legacy.sock");
+        let legacy_caps = hack_vm_protocol::ALL_CAPABILITIES & !CAP_CONTAINER_STOP_SIGNAL;
+        let legacy_agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-a000-000000000089".into(),
+                "00000000-0000-4000-a000-00000000008b".into(),
+                "6.18.60".into(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(containers.clone()),
+        );
+        let legacy_listener = UnixListener::bind(&legacy_sock).unwrap();
+        let legacy_srv_agent = Arc::clone(&legacy_agent);
+        let legacy_server = thread::spawn(move || {
+            let _ = serve_listener(legacy_listener, legacy_srv_agent);
+        });
+
+        let legacy_stream = connect_ready_agent(&legacy_sock, Duration::from_secs(2)).unwrap();
+        let mut legacy_session = Session::offer(
+            &legacy_stream,
+            Duration::from_secs(2),
+            (1, hack_vm_protocol::VERSION),
+            legacy_caps,
+        )
+        .unwrap();
+        assert!(!legacy_session.has_capability(CAP_CONTAINER_STOP_SIGNAL));
+        let mut legacy_restarted = Vec::new();
+        restart_stack_session_until(
+            &mut legacy_session,
+            &manifest,
+            &[],
+            Some("postgres"),
+            Duration::from_secs(2),
+            None,
+            &mut |_| Ok(()),
+            &mut legacy_restarted,
+        )
+        .unwrap();
+        assert!(stop_container_for_down(
+            &mut legacy_session,
+            "postgres",
+            ContainerStopSignal::Int,
+            1_000,
+        ));
+        assert_eq!(
+            *containers.stops.lock().unwrap(),
+            vec![
+                ("postgres".to_owned(), None, true),
+                ("postgres".to_owned(), None, false),
+            ]
+        );
+        let _ = legacy_session.shutdown(false);
+        drop(legacy_session);
+        drop(legacy_stream);
+        legacy_server.join().unwrap();
+
+        // 4. P2-2 regression: direct bootstrap/restart session calls prevalidate every targeted
+        //    service's stop_signal before issuing ANY start or stop RPC.
+        {
+            struct ZeroRpcContainers {
+                starts: std::sync::atomic::AtomicUsize,
+                stops: std::sync::atomic::AtomicUsize,
+            }
+            impl ContainerOps for ZeroRpcContainers {
+                fn run_container(
+                    &self,
+                    _input: &ContainerRunInput,
+                ) -> io::Result<ContainerRunOutcome> {
+                    unreachable!()
+                }
+                fn start_container(
+                    &self,
+                    _input: &ContainerStartInput,
+                ) -> io::Result<ContainerStartOutcome> {
+                    self.starts.fetch_add(1, Ordering::SeqCst);
+                    unreachable!("prevalidation must reject before start_container")
+                }
+                fn stop_container(
+                    &self,
+                    _id: &str,
+                    _grace_ms: u32,
+                ) -> io::Result<ContainerStopOutcome> {
+                    self.stops.fetch_add(1, Ordering::SeqCst);
+                    unreachable!("prevalidation must reject before stop_container")
+                }
+                fn stop_container_keep_state(
+                    &self,
+                    _id: &str,
+                    _grace_ms: u32,
+                ) -> io::Result<ContainerStopOutcome> {
+                    self.stops.fetch_add(1, Ordering::SeqCst);
+                    unreachable!("prevalidation must reject before stop_container_keep_state")
+                }
+            }
+
+            let zero_ops = Arc::new(ZeroRpcContainers {
+                starts: std::sync::atomic::AtomicUsize::new(0),
+                stops: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let z_sock = dir.join("preval.sock");
+            let z_agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-a000-000000000090".into(),
+                    "00000000-0000-4000-a000-000000000091".into(),
+                    "6.18.60".into(),
+                    Arc::new(FakeSystem::new(&dir)),
+                )
+                .with_containers(zero_ops.clone()),
+            );
+            let z_listener = UnixListener::bind(&z_sock).unwrap();
+            let z_srv = thread::spawn(move || {
+                let _ = serve_listener(z_listener, z_agent);
+            });
+            let z_stream = connect_ready_agent(&z_sock, Duration::from_secs(2)).unwrap();
+            let mut z_sess = Session::ready(&z_stream, Duration::from_secs(2)).unwrap();
+
+            // `web` (stopped first in reverse wave order) is valid, `postgres` (later) is invalid.
+            let bad_manifest = make_manifest(Some("SIGKILL"));
+            assert!(
+                bootstrap_stack_session(&mut z_sess, &bad_manifest, &[], Duration::from_secs(2))
+                    .is_err()
+            );
+            let mut out = Vec::new();
+            assert!(
+                restart_stack_session_until(
+                    &mut z_sess,
+                    &bad_manifest,
+                    &[],
+                    None,
+                    Duration::from_secs(2),
+                    None,
+                    &mut |_| Ok(()),
+                    &mut out,
+                )
+                .is_err()
+            );
+            assert_eq!(zero_ops.starts.load(Ordering::SeqCst), 0);
+            assert_eq!(zero_ops.stops.load(Ordering::SeqCst), 0);
+            let _ = z_sess.shutdown(false);
+            drop(z_sess);
+            drop(z_stream);
+            z_srv.join().unwrap();
+        }
+
+        // 5. P2-1 & provisional-recovery regression: partial restart (postgres omitted from
+        //    `state.services`) AND provisional startup (`service_order: []`) both recover reverse
+        //    topological order and SIGINT from the digest-verified admitted manifest, while a
+        //    tampered digest is rejected.
+        {
+            let admitted_dir = dir.join("partial-down");
+            fs::create_dir_all(&admitted_dir).unwrap();
+            let digest = write_admitted_manifest(&admitted_dir, &manifest).unwrap();
+            let partial_state = StackState {
+                schema_version: 1,
+                name: manifest.name.clone(),
+                worker_pid: 1,
+                worker_start_token: 1,
+                proxy_pid: None,
+                proxy_start_token: None,
+                boot_uuid: "00000000-0000-4000-a000-000000000001".into(),
+                incarnation_uuid: "00000000-0000-4000-a000-000000000002".into(),
+                started_unix_ms: 0,
+                agent_sock: admitted_dir.join("agent.sock"),
+                control_sock: admitted_dir.join("control.sock"),
+                libkrun_path: PathBuf::from("/usr/lib/libkrun.dylib"),
+                admitted_manifest_sha256: Some(digest.clone()),
+                service_order: vec!["postgres".into(), "web".into()],
+                services: vec![], // postgres omitted after failed readiness during restart
+                forwards: vec![],
+                provisional: false,
+            };
+            let (order, recovered) = resolve_down_stop_plan(&admitted_dir, &partial_state);
+            assert_eq!(order, vec!["postgres", "web"]);
+            assert_eq!(recovered.get("postgres"), Some(&ContainerStopSignal::Int));
+            assert_eq!(recovered.get("web"), None);
+
+            // Provisional startup state (empty `service_order` and `services`) recovers reverse
+            // topological order and dispatches SIGINT to `postgres` during down.
+            let provisional_state = StackState {
+                service_order: vec![],
+                provisional: true,
+                ..partial_state.clone()
+            };
+            containers.stops.lock().unwrap().clear();
+            let prov_sock = dir.join("prov.sock");
+            let prov_agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-a000-000000000092".into(),
+                    "00000000-0000-4000-a000-000000000093".into(),
+                    "6.18.60".into(),
+                    Arc::new(FakeSystem::new(&dir)),
+                )
+                .with_containers(containers.clone()),
+            );
+            let prov_listener = UnixListener::bind(&prov_sock).unwrap();
+            let prov_srv = thread::spawn(move || {
+                let _ = serve_listener(prov_listener, prov_agent);
+            });
+            let prov_stream = connect_ready_agent(&prov_sock, Duration::from_secs(2)).unwrap();
+            let mut prov_sess = Session::ready(&prov_stream, Duration::from_secs(2)).unwrap();
+            let stopped =
+                stop_services_for_down(&mut prov_sess, &admitted_dir, &provisional_state, 1_000);
+            assert_eq!(stopped, vec!["web", "postgres"]);
+            assert_eq!(
+                *containers.stops.lock().unwrap(),
+                vec![
+                    ("web".to_owned(), None, false),
+                    ("postgres".to_owned(), Some(ContainerStopSignal::Int), false),
+                ]
+            );
+            let _ = prov_sess.shutdown(false);
+            drop(prov_sess);
+            drop(prov_stream);
+            prov_srv.join().unwrap();
+
+            // Tampered admitted manifest digest must NOT be trusted.
+            let mut tampered_state = provisional_state;
+            tampered_state.admitted_manifest_sha256 = Some("0".repeat(64));
+            let (tampered_order, tampered_sigs) =
+                resolve_down_stop_plan(&admitted_dir, &tampered_state);
+            assert!(tampered_order.is_empty());
+            assert!(tampered_sigs.is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_wait_ready_eliminates_exec_ps_polls_preserves_generation_and_falls_back_on_legacy() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingReadyContainers {
+            start_calls: AtomicUsize,
+            start_gen_calls: AtomicUsize,
+            wait_ready_calls: AtomicUsize,
+            exec_calls: AtomicUsize,
+            ps_calls: AtomicUsize,
+            full_left: AtomicUsize,
+            replace_on_full: AtomicBool,
+            return_exited: AtomicBool,
+            return_unknown: AtomicBool,
+            require_probe_budget_ms: AtomicU64,
+            delay_ms: AtomicU64,
+            active_gen: AtomicU64,
+        }
+        impl Default for CountingReadyContainers {
+            fn default() -> Self {
+                Self {
+                    start_calls: AtomicUsize::new(0),
+                    start_gen_calls: AtomicUsize::new(0),
+                    wait_ready_calls: AtomicUsize::new(0),
+                    exec_calls: AtomicUsize::new(0),
+                    ps_calls: AtomicUsize::new(0),
+                    full_left: AtomicUsize::new(0),
+                    replace_on_full: AtomicBool::new(false),
+                    return_exited: AtomicBool::new(false),
+                    return_unknown: AtomicBool::new(false),
+                    require_probe_budget_ms: AtomicU64::new(0),
+                    delay_ms: AtomicU64::new(0),
+                    active_gen: AtomicU64::new(0),
+                }
+            }
+        }
+        impl ContainerOps for CountingReadyContainers {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                unreachable!()
+            }
+            fn start_container(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.start_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ContainerStartOutcome {
+                    pid: 300,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                self.start_gen_calls.fetch_add(1, Ordering::SeqCst);
+                let g = self.active_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(ContainerStartGenOutcome {
+                    pid: 301,
+                    generation: g,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn wait_container_ready(
+                &self,
+                input: &ContainerWaitReadyInput,
+            ) -> io::Result<AgentContainerWaitReadyOutcome> {
+                self.wait_ready_calls.fetch_add(1, Ordering::SeqCst);
+                let delay = self.delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    thread::sleep(Duration::from_millis(delay));
+                }
+                if self.full_left.load(Ordering::SeqCst) > 0 {
+                    self.full_left.fetch_sub(1, Ordering::SeqCst);
+                    if self.replace_on_full.load(Ordering::SeqCst) {
+                        self.active_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+                }
+                if input.generation != self.active_gen.load(Ordering::SeqCst) {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                }
+                if self.return_unknown.load(Ordering::SeqCst) {
+                    return Err(io::Error::other("unknown monitor status"));
+                }
+                if self.return_exited.load(Ordering::SeqCst) {
+                    return Ok(AgentContainerWaitReadyOutcome {
+                        ready: false,
+                        container_exited: true,
+                        exit_code: 13,
+                        attempts: 1,
+                        wait_us: 100,
+                    });
+                }
+                let min_budget = self.require_probe_budget_ms.load(Ordering::SeqCst);
+                if min_budget > 0
+                    && (u64::from(input.timeout_ms) < min_budget
+                        || u64::from(input.probe_timeout_ms) < min_budget)
+                {
+                    // Simulate probe killed by insufficient slice/probe budget before completing.
+                    return Ok(AgentContainerWaitReadyOutcome {
+                        ready: false,
+                        container_exited: false,
+                        exit_code: 124,
+                        attempts: 1,
+                        wait_us: 1_000,
+                    });
+                }
+                Ok(AgentContainerWaitReadyOutcome {
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 0,
+                    attempts: 2,
+                    wait_us: 500,
+                })
+            }
+            fn exec_container(
+                &self,
+                input: &ContainerExecInput,
+            ) -> io::Result<ContainerExecOutcome> {
+                self.exec_calls.fetch_add(1, Ordering::SeqCst);
+                let min_budget = self.require_probe_budget_ms.load(Ordering::SeqCst);
+                let exit_code = if min_budget > 0 && u64::from(input.timeout_ms) < min_budget {
+                    124
+                } else {
+                    0
+                };
+                Ok(ContainerExecOutcome {
+                    exit_code,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    exec_us: 100,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                self.ps_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![ContainerSummary {
+                    id: "db".into(),
+                    pid: 300,
+                    state: "running".into(),
+                    exit_code: 0,
+                    memory_current_bytes: 1024,
+                }])
+            }
+        }
+
+        let dir = short_temp_dir("hvm-cwr");
+        let manifest = StackManifest {
+            name: "wait-ready".into(),
+            cpus: 2,
+            memory_mib: 256,
+            rootfs: Some(dir.join("rootfs")),
+            agent: None,
+            owner_token: None,
+            disks: vec![],
+            shares: vec![],
+            services: vec![
+                StackServiceSpec {
+                    id: "db".into(),
+                    erofs_devices: vec!["/dev/vdb".into()],
+                    argv: vec!["/usr/bin/postgres".into()],
+                    env: vec![],
+                    workdir: "/".into(),
+                    memory_max_mib: None,
+                    depends_on: vec![],
+                    ports: vec![],
+                    health_http_path: None,
+                    health_exec_argv: Some(vec!["pg_isready".into()]),
+                    wait_for_exit: false,
+                    stop_signal: None,
+                },
+                StackServiceSpec {
+                    id: "web".into(),
+                    erofs_devices: vec!["/dev/vdc".into()],
+                    argv: vec!["/usr/bin/web".into()],
+                    env: vec![],
+                    workdir: "/".into(),
+                    memory_max_mib: None,
+                    depends_on: vec!["db".into()],
+                    ports: vec![],
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: None,
+                },
+            ],
+        };
+
+        let c = Arc::new(CountingReadyContainers::default());
+        let sock = dir.join("agent.sock");
+        let agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-a000-0000000000a1".into(),
+                "00000000-0000-4000-a000-0000000000a2".into(),
+                "6.18.60".into(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(c.clone()),
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let _ = serve_listener(listener, agent);
+        });
+
+        // 1. Negotiated CAP_CONTAINER_WAIT_READY completes with ZERO exec & ZERO ps RPCs.
+        let st = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess = Session::ready(&st, Duration::from_secs(2)).unwrap();
+        bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+            .expect("ContainerWaitReady bootstrap succeeds");
+        assert_eq!(c.start_gen_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c.wait_ready_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c.exec_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(c.ps_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Transient Full retries with same generation (zero exec/ps fallback).
+        c.full_left.store(2, Ordering::SeqCst);
+        bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+            .expect("transient Full retry succeeds");
+        assert_eq!(c.wait_ready_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(c.exec_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(c.ps_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Full -> replacement generation -> Conflict fails closed, never starts web.
+        let web_starts_before = c.start_calls.load(Ordering::SeqCst);
+        c.full_left.store(1, Ordering::SeqCst);
+        c.replace_on_full.store(true, Ordering::SeqCst);
+        let conflict_err =
+            bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+                .expect_err("replacement generation after Full must fail closed");
+        assert!(conflict_err.to_string().contains("changed or conflicted"));
+        assert_eq!(c.start_calls.load(Ordering::SeqCst), web_starts_before);
+        assert_eq!(c.exec_calls.load(Ordering::SeqCst), 0);
+        c.replace_on_full.store(false, Ordering::SeqCst);
+
+        // 4. ContainerExited fails fast with exact exit code; Unknown fails closed.
+        c.return_exited.store(true, Ordering::SeqCst);
+        let exit_err = bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+            .expect_err("exited db must fail fast");
+        assert!(exit_err.to_string().contains("exited with code 13"));
+        c.return_exited.store(false, Ordering::SeqCst);
+
+        c.return_unknown.store(true, Ordering::SeqCst);
+        let unk_err = bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
+            .expect_err("unknown monitor state must fail closed");
+        assert!(unk_err.to_string().contains("unknown"));
+        c.return_unknown.store(false, Ordering::SeqCst);
+
+        // 5. Delayed Ready past aggregate deadline is rejected.
+        c.delay_ms.store(120, Ordering::SeqCst);
+        let late_err =
+            bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_millis(70))
+                .expect_err("late Ready past aggregate deadline must fail");
+        let late_msg = late_err.to_string();
+        assert!(
+            late_msg.contains("timed out") || late_msg.contains("Deadline"),
+            "expected timeout/deadline, got: {late_msg}"
+        );
+        c.delay_ms.store(0, Ordering::SeqCst);
+        drop(sess);
+        drop(st);
+
+        // 5b. P1-1 regression: a probe requiring 1,200 ms succeeds on BOTH negotiated
+        //     CAP_CONTAINER_WAIT_READY and legacy ContainerExec paths when aggregate budget permits.
+        c.require_probe_budget_ms.store(1_200, Ordering::SeqCst);
+        let st_slow = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut sess_slow = Session::ready(&st_slow, Duration::from_secs(2)).unwrap();
+        bootstrap_stack_session(&mut sess_slow, &manifest, &[], Duration::from_secs(5))
+            .expect("1,200 ms health probe must succeed on negotiated ContainerWaitReady path");
+        drop(sess_slow);
+        drop(st_slow);
+
+        // 6. Legacy agent without CAP_CONTAINER_WAIT_READY falls back cleanly to ContainerExec
+        //    (and also permits the 1,200 ms probe).
+        let legacy_st = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let legacy_caps = hack_vm_protocol::ALL_CAPABILITIES & !CAP_CONTAINER_WAIT_READY;
+        let mut legacy_sess = Session::offer(
+            &legacy_st,
+            Duration::from_secs(2),
+            (1, hack_vm_protocol::VERSION),
+            legacy_caps,
+        )
+        .unwrap();
+        assert!(!legacy_sess.has_capability(CAP_CONTAINER_WAIT_READY));
+        let wait_ready_before = c.wait_ready_calls.load(Ordering::SeqCst);
+        bootstrap_stack_session(&mut legacy_sess, &manifest, &[], Duration::from_secs(5))
+            .expect("legacy agent without CAP_CONTAINER_WAIT_READY falls back to ContainerExec");
+        assert_eq!(c.wait_ready_calls.load(Ordering::SeqCst), wait_ready_before);
+        assert_eq!(c.exec_calls.load(Ordering::SeqCst), 1);
+        c.require_probe_budget_ms.store(0, Ordering::SeqCst);
+
+        let _ = legacy_sess.shutdown(false);
+        drop(legacy_sess);
+        drop(legacy_st);
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

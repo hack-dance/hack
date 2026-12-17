@@ -16,11 +16,14 @@ pub(crate) struct Overlay {
     pub alternate_cli: Option<(Install, &'static str)>,
     pub state: Option<StepState>,
     pub copy: Option<(&'static str, Option<&'static str>)>,
-    pub dns: Option<usize>,
     pub meta: Option<&'static str>,
 }
 
-pub(crate) const NAMES: [&str; 27] = [
+// Offscreen reports use a fictional launcher. Only the click tests replace
+// it with a real, harmless executable before pressing Run.
+pub(crate) const FIXTURE_CLI: &str = "/work/user/.hack/bin/hack";
+
+pub(crate) const NAMES: [&str; 28] = [
     "h01-welcome",
     "h02-cli-wrong-version",
     "h03-step-checking",
@@ -48,6 +51,7 @@ pub(crate) const NAMES: [&str; 27] = [
     "h31-login-ready",
     "h32-login-blocked",
     "h33-login-preflight-refused",
+    "h34-dns-refused-brew",
 ];
 
 pub(crate) fn load(app: &mut HackApp, name: &str) {
@@ -63,7 +67,7 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
         "h07" | "h27" | "h28" | "h29" => Step::Docker,
         "h08" | "h09" | "h10" | "h11" | "h12" | "h13" | "h21" => Step::Domains,
         "h14" => Step::Https,
-        "h30" => Step::Domains,
+        "h30" | "h34" => Step::Domains,
         "h15" | "h16" | "h31" | "h32" | "h33" => Step::Login,
         "h24" => return,
         _ => unreachable!("unsupported setup frame"),
@@ -110,11 +114,12 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
                 models::{DoctorCheck, DoctorReport},
                 setup,
             };
+            let launcher = "/work/user/.hack-next/bin/hack-next";
             let machine = DoctorRun::machine(Ok(DoctorReport {
                 checks: vec![DoctorCheck {
                     id: "native runtime setup".into(),
                     status: "warn".into(),
-                    detail: "Native runtime is not set up; run hack native setup.".into(),
+                    detail: format!("Native runtime is not set up; run {launcher} native setup."),
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -127,7 +132,7 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
                 &[machine],
                 setup::Platform::Mac,
             );
-            report.cli_program = Some("/work/user/.hack-next/bin/hack-next".into());
+            report.cli_program = Some(launcher.into());
         }
         "h04" | "h05" => report = partial,
         "h28" | "h29" => {
@@ -156,8 +161,11 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
             ));
         }
         "h08" | "h09" | "h10" | "h11" | "h13" | "h21" => {
-            card(&mut report, Step::Domains).status = Status::NeedsAttention;
-            overlay.dns = Some(5);
+            let dns = match &name[..3] {
+                "h11" | "h13" => MacDns::PortInUse,
+                _ => MacDns::NeedsSetup,
+            };
+            *card(&mut report, Step::Domains) = dns.card();
             overlay.copy = match &name[..3] {
                 "h08" | "h09" => Some((
                     "5 of 8 DNS pieces are set up.",
@@ -170,61 +178,8 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
                 _ => None,
             };
         }
-        "h30" => {
-            use hack_desktop_core::{
-                doctor::DoctorRun,
-                models::{DoctorCheck, DoctorReport, ProjectRow, ProjectsPayload},
-                setup,
-            };
-            let check = |id: &str, status: &str, detail: &str| DoctorCheck {
-                id: id.into(),
-                status: status.into(),
-                detail: detail.into(),
-                ..Default::default()
-            };
-            let mut checks = vec![
-                check("dnsmasq:53", "ok", "dnsmasq answers on 127.0.0.1:53"),
-                check("coredns forwarding", "ok", "forwards to the host resolver"),
-            ];
-            for d in ["hack", "hack.gy", "hack.local"] {
-                checks.push(if d == "hack.local" {
-                    check(
-                        &format!("resolver:{d}"),
-                        "error",
-                        "/etc/resolver/hack.local is missing",
-                    )
-                } else {
-                    check(&format!("resolver:{d}"), "ok", "present")
-                });
-                checks.push(check(&format!("dnsmasq.conf:{d}"), "ok", "present"));
-            }
-            let machine = DoctorRun::machine(Ok(DoctorReport {
-                checks,
-                ..Default::default()
-            }));
-            let projects = ProjectsPayload {
-                projects: vec![ProjectRow {
-                    name: "shop".into(),
-                    dev_host: Some("shop.example.test".into()),
-                    ..ProjectRow::default()
-                }],
-                ..ProjectsPayload::default()
-            };
-            let derived = setup::derive(
-                Ok("5.0.0"),
-                Some(&projects),
-                None,
-                None,
-                &[machine],
-                setup::Platform::Mac,
-            );
-            *card(&mut report, Step::Domains) = derived
-                .cards
-                .iter()
-                .find(|c| c.id == Step::Domains.id())
-                .expect("routing card")
-                .clone();
-        }
+        "h30" => *card(&mut report, Step::Domains) = MacDns::MissingProjectCheck.card(),
+        "h34" => *card(&mut report, Step::Domains) = MacDns::RefusedBrew.card(),
         "h31" | "h32" | "h33" => {
             let login = card(&mut report, Step::Login);
             login.status = Status::NeedsAttention;
@@ -234,7 +189,7 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
             login.detail = "hackd is running; the login service is not installed.".into();
         }
         "h12" => {
-            overlay.dns = Some(8);
+            *card(&mut report, Step::Domains) = MacDns::Ready.card();
             overlay.copy = Some(("All 8 DNS pieces are set up.", None));
         }
         "h14" | "h15" => {
@@ -264,9 +219,7 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
         &name[..3],
         "h04" | "h08" | "h09" | "h14" | "h30" | "h31" | "h32" | "h33"
     ) {
-        // Exercise the live Run control against a harmless checked executable.
-        // The source itself still supplies only synthetic setup observations.
-        report.cli_program = Some("/usr/bin/true".into());
+        report.cli_program = Some(FIXTURE_CLI.into());
         report.context = Some(
             ExecutionContext::from_values(&[("HOME".into(), "/".into())])
                 .expect("fixture execution context"),
@@ -292,7 +245,7 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
         }
         "h05" => app.setup.action_busy = true,
         "h06" | "h12" => app.setup_flow.advance_at = Some(Instant::now()),
-        "h09" | "h21" | "h23" | "h30" => app.setup_flow.details_open = true,
+        "h09" | "h21" | "h23" | "h30" | "h34" => app.setup_flow.details_open = true,
         "h33" => {
             app.setup_flow.terminal_notice = Some(
                 "Did not run hack daemon install: The checked daemon uses a different or isolated Hack home; no install was attempted".into(),
@@ -312,7 +265,11 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
         app.setup_flow.outcome = Some(RunOutcome {
             step: target,
             exit: CommandExit::Code(1),
-            diagnosis: Some("Another app is using port 53. Stop it, then try again.".into()),
+            diagnosis: Some(if name.starts_with("h21") {
+                "Administrator access was denied.".into()
+            } else {
+                "Another app is using port 53. Stop it, then try again.".into()
+            }),
         });
     }
     app.setup_flow.fixture = Some(overlay);
@@ -326,16 +283,93 @@ fn card(report: &mut Report, step: Step) -> &mut hack_desktop_core::setup::Card 
         .expect("fixture step")
 }
 
-pub(crate) fn dns_pieces() -> impl Iterator<Item = (&'static str, &'static str)> {
-    [
-        ("Local DNS server answers", "dnsmasq:53"),
-        ("Containers can find project names", "coredns forwarding"),
-        ("Mac sends *.hack to Hack", "resolver:hack"),
-        ("Hack answers for *.hack", "dnsmasq.conf:hack"),
-        ("Mac sends *.hack.gy to Hack", "resolver:hack.gy"),
-        ("Hack answers for *.hack.gy", "dnsmasq.conf:hack.gy"),
-        ("Mac sends *.hack.local to Hack", "resolver:hack.local"),
-        ("Hack answers for *.hack.local", "dnsmasq.conf:hack.local"),
-    ]
-    .into_iter()
+/// Derive the details from the same macOS observations as the setup summary.
+/// The shared ready report otherwise carries a passing Linux DNS check.
+#[derive(Clone, Copy)]
+pub(crate) enum MacDns {
+    NeedsSetup,
+    PortInUse,
+    RefusedBrew,
+    Ready,
+    MissingProjectCheck,
+}
+
+impl MacDns {
+    pub(crate) fn card(self) -> hack_desktop_core::setup::Card {
+        use hack_desktop_core::{
+            doctor::DoctorRun,
+            models::{DoctorCheck, DoctorReport, ProjectRow, ProjectsPayload},
+            setup,
+        };
+
+        let mut projects = ProjectsPayload::default();
+        // Use the default Mac check IDs from Setup so adding a domain also
+        // updates these examples. An extra project is deliberately absent
+        // from Doctor's observations, even when the registry lists it.
+        let mut defaults = setup::derive(
+            Ok("5.0.0"),
+            Some(&projects),
+            None,
+            None,
+            &[],
+            setup::Platform::Mac,
+        );
+        if matches!(self, Self::MissingProjectCheck) {
+            projects.projects.push(ProjectRow {
+                name: "shop".into(),
+                dev_host: Some("shop.example.test".into()),
+                ..ProjectRow::default()
+            });
+        }
+        let mut checks = Vec::new();
+        for check in &card(&mut defaults, Step::Domains).checks {
+            let id = check.id.as_str();
+            let local = id.ends_with(".local");
+            let missing = match self {
+                Self::NeedsSetup => local || id == "resolver:hack.gy",
+                Self::PortInUse => local || id == "dnsmasq:53",
+                Self::MissingProjectCheck => local && id.starts_with("resolver:"),
+                Self::Ready | Self::RefusedBrew => false,
+            };
+            let ok = match id {
+                "dnsmasq:53" => "dnsmasq answers on the loopback interface",
+                "coredns forwarding" => "forwards to the host resolver",
+                _ => "present",
+            };
+            // Refusing brew affects the three config reads, not the
+            // resolver files or the independent port 53 observation.
+            let (status, detail) = if matches!(self, Self::RefusedBrew)
+                && id.starts_with("dnsmasq.conf:")
+            {
+                ("unknown", "Found brew at /work/tools/brew but didn’t run it because its PATH directory is not owner-controlled: /work/tools is writable by everyone (mode 777). Use ls -ld on the listed path to inspect its owner and permissions. Choose a Homebrew installation you control, then check again.".into())
+            } else if !missing {
+                ("ok", ok.to_owned())
+            } else if let Some(domain) = id.strip_prefix("resolver:") {
+                ("error", format!("/etc/resolver/{domain} is missing"))
+            } else if id == "dnsmasq:53" {
+                ("error", "Another app is using port 53".into())
+            } else {
+                ("error", "No DNS rule for this domain".into())
+            };
+            checks.push(DoctorCheck {
+                id: id.into(),
+                status: status.into(),
+                detail,
+                ..Default::default()
+            });
+        }
+        let machine = DoctorRun::machine(Ok(DoctorReport {
+            checks,
+            ..Default::default()
+        }));
+        let mut report = setup::derive(
+            Ok("5.0.0"),
+            Some(&projects),
+            None,
+            None,
+            &[machine],
+            setup::Platform::Mac,
+        );
+        card(&mut report, Step::Domains).clone()
+    }
 }

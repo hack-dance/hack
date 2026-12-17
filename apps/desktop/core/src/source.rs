@@ -1436,6 +1436,7 @@ impl ProbeTools {
                     "Select a supported Docker CLI or an owner-controlled standalone CLI, then check again.",
                 "the code signature is missing or invalid" | "the code signature does not match the expected Developer ID" =>
                     "Restore the signed installation from the publisher and check again.",
+                _ if tool == "brew" && why.contains("not owner-controlled:") => "Use ls -ld on the listed path to inspect its owner and permissions. Choose a Homebrew installation you control, then check again.",
                 _ => "Choose an owner-controlled installation and check its permissions, then check again.",
             };
             format!("Found {name} at {} but didn’t run it because {why}. {fix}", path.display())
@@ -5602,6 +5603,10 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
             assert_eq!(tools.dir.join("docker").exists(), trusted, "{shebang}");
             assert_eq!(tools.unchecked.contains("docker"), !trusted);
         }
+        // Permissions cannot fix an unsupported interpreter argument.
+        write(&bin.join("brew"), Path::new("/bin/sh payload"));
+        let tools = trusted_probe_path(bin.as_os_str()).unwrap();
+        assert!(!tools.refusals["brew"].contains("ls -ld"));
         // An execute-only script cannot be read here, yet the kernel would
         // still follow its #! line: it is refused, never assumed a binary.
         // SAFETY: getuid has no preconditions and cannot fail.
@@ -5997,6 +6002,13 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
         assert!(trusted_tool_path(&dir, uid, true).is_none());
         let why = tool_path_refusal(&dir, uid, true);
         assert!(why.contains("writable by everyone (mode 777)"), "{why}");
+        let tools = trusted_probe_path(dir.as_os_str()).unwrap();
+        let message = &tools.refusals["brew"];
+        assert!(
+            message.contains(&why) && message.contains("ls -ld"),
+            "{message}"
+        );
+        assert!(!Path::new(tools.path()).join("brew").exists());
 
         // Owned by another user (root-owned directories are always allowed,
         // so this case needs a non-root test user).

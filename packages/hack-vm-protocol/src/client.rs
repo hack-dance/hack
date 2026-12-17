@@ -258,6 +258,94 @@ pub struct ContainerStarted {
     pub start_us: u64,
 }
 
+/// Outcome returned by `Session::container_start_gen` (`CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerStartedGen {
+    /// Container identifier echoed from the request.
+    pub id: String,
+    /// Container PID 1 in the guest root PID namespace.
+    pub pid: u32,
+    /// Monotonic, strictly positive boot-scoped container generation (`>= 1`).
+    pub generation: u64,
+    /// Microseconds spent mounting EROFS block layers.
+    pub erofs_mount_us: u64,
+    /// Microseconds spent mounting tmpfs and OverlayFS.
+    pub overlay_mount_us: u64,
+    /// Total elapsed microseconds spent starting the container.
+    pub start_us: u64,
+}
+
+/// Outcome returned by `Session::container_wait` (`CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContainerWaitOutcome {
+    /// The exact `(id, generation)` exited with `exit_code`.
+    Exited {
+        id: String,
+        generation: u64,
+        exit_code: i32,
+        wait_us: u64,
+    },
+    /// The container generation remained running through `timeout_ms`.
+    TimedOut {
+        id: String,
+        generation: u64,
+        wait_us: u64,
+    },
+    /// No active container slot exists for `id`.
+    Absent,
+    /// Slot is starting, stopping, or now belongs to a different generation.
+    Conflict,
+    /// Guest waiter concurrency limit reached (reserved peer slots protected).
+    Full,
+    /// Guest agent shutting down or outcome indeterminate.
+    Unknown,
+}
+
+/// Parameters for generation-bound in-guest container readiness orchestration
+/// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerWaitReadySpec {
+    pub id: String,
+    pub generation: u64,
+    pub argv: Vec<String>,
+    pub env: Vec<String>,
+    pub workdir: String,
+    /// Aggregate wait window for this RPC slice (`1..=30_000` ms).
+    pub timeout_ms: u32,
+    /// Delay between consecutive in-guest health probes (`10..=1_000` ms).
+    pub interval_ms: u32,
+    /// Maximum runtime of a single health probe invocation (`50..=5_000` ms, clamped to remaining).
+    pub probe_timeout_ms: u32,
+}
+
+/// Outcome returned by `Session::container_wait_ready`
+/// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContainerWaitReadyOutcome {
+    /// Health probe succeeded (`exit_code == 0`) while `(id, generation)` remained live.
+    Ready { attempts: u32, wait_us: u64 },
+    /// Bounded wait window elapsed without a passing probe while `(id, generation)` remained live.
+    TimedOut {
+        last_exit_code: i32,
+        attempts: u32,
+        wait_us: u64,
+    },
+    /// Container `(id, generation)` exited before passing the health probe.
+    ContainerExited {
+        exit_code: i32,
+        attempts: u32,
+        wait_us: u64,
+    },
+    /// No container with this ID exists.
+    Absent,
+    /// Generation mismatch, container replaced/stopping/frozen, or agent shutting down.
+    Conflict,
+    /// Guest waiter admission cap reached; retry with the same generation.
+    Full,
+    /// Monitor reaper ownership was lost (`Unknown`); readiness cannot be proven.
+    Unknown,
+}
+
 /// Parameters for executing a command inside a running persistent container via `setns` (`CAP_CONTAINER`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerExecSpec {
@@ -910,6 +998,149 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Start a persistent isolated container on EROFS + OverlayFS and return its monotonic
+    /// boot-scoped `generation` (`CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+    pub fn container_start_gen(
+        &mut self,
+        spec: ContainerStartSpec,
+    ) -> Result<ContainerStartedGen, Error> {
+        let requested_id = spec.id.clone();
+        let req = Request::ContainerStartGen {
+            id: spec.id,
+            erofs_devices: spec.erofs_devices,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            memory_max_mib: spec.memory_max_mib,
+        };
+        match self.execute(&req)? {
+            Response::ContainerStartedGen {
+                id,
+                pid,
+                generation,
+                erofs_mount_us,
+                overlay_mount_us,
+                start_us,
+            } => {
+                if id != requested_id || pid == 0 || generation == 0 {
+                    return Err(Error::Invalid);
+                }
+                Ok(ContainerStartedGen {
+                    id,
+                    pid,
+                    generation,
+                    erofs_mount_us,
+                    overlay_mount_us,
+                    start_us,
+                })
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Block up to `timeout_ms` (`1..=30_000`) waiting for persistent container `(id, generation)`
+    /// (`generation >= 1`) to exit (`CAP_CONTAINER | CAP_CONTAINER_WAIT`).
+    pub fn container_wait(
+        &mut self,
+        id: impl Into<String>,
+        generation: u64,
+        timeout_ms: u32,
+    ) -> Result<ContainerWaitOutcome, Error> {
+        let requested_id = id.into();
+        match self.execute(&Request::ContainerWait {
+            id: requested_id.clone(),
+            generation,
+            timeout_ms,
+        })? {
+            Response::ContainerWaitResult {
+                id,
+                generation: resp_gen,
+                exited,
+                exit_code,
+                wait_us,
+            } => {
+                if id != requested_id || resp_gen != generation {
+                    return Err(Error::Invalid);
+                }
+                if exited {
+                    Ok(ContainerWaitOutcome::Exited {
+                        id,
+                        generation: resp_gen,
+                        exit_code,
+                        wait_us,
+                    })
+                } else {
+                    Ok(ContainerWaitOutcome::TimedOut {
+                        id,
+                        generation: resp_gen,
+                        wait_us,
+                    })
+                }
+            }
+            Response::Absent {} => Ok(ContainerWaitOutcome::Absent),
+            Response::Conflict {} => Ok(ContainerWaitOutcome::Conflict),
+            Response::Full {} => Ok(ContainerWaitOutcome::Full),
+            Response::Unknown {} => Ok(ContainerWaitOutcome::Unknown),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Run bounded generation-bound in-guest container health checks until the probe exits `0`,
+    /// the container exits, or `spec.timeout_ms` elapses
+    /// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
+    pub fn container_wait_ready(
+        &mut self,
+        spec: ContainerWaitReadySpec,
+    ) -> Result<ContainerWaitReadyOutcome, Error> {
+        let req_id = spec.id;
+        let req_generation = spec.generation;
+        match self.execute(&Request::ContainerWaitReady {
+            id: req_id.clone(),
+            generation: req_generation,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            timeout_ms: spec.timeout_ms,
+            interval_ms: spec.interval_ms,
+            probe_timeout_ms: spec.probe_timeout_ms,
+        })? {
+            Response::ContainerWaitReadyResult {
+                id,
+                generation,
+                ready,
+                container_exited,
+                exit_code,
+                attempts,
+                wait_us,
+            } if id == req_id
+                && generation == req_generation
+                && !(ready && container_exited)
+                && (!ready || (exit_code == 0 && attempts > 0)) =>
+            {
+                if ready {
+                    Ok(ContainerWaitReadyOutcome::Ready { attempts, wait_us })
+                } else if container_exited {
+                    Ok(ContainerWaitReadyOutcome::ContainerExited {
+                        exit_code,
+                        attempts,
+                        wait_us,
+                    })
+                } else {
+                    Ok(ContainerWaitReadyOutcome::TimedOut {
+                        last_exit_code: exit_code,
+                        attempts,
+                        wait_us,
+                    })
+                }
+            }
+            Response::Absent {} => Ok(ContainerWaitReadyOutcome::Absent),
+            Response::Conflict {} => Ok(ContainerWaitReadyOutcome::Conflict),
+            Response::Full {} => Ok(ContainerWaitReadyOutcome::Full),
+            Response::Unknown {} => Ok(ContainerWaitReadyOutcome::Unknown),
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// Gracefully stop and clean up a persistent container (`CAP_CONTAINER`).
     /// `grace_ms` must be in `0..=60_000`.
     pub fn container_stop(
@@ -952,6 +1183,65 @@ impl<'a> Session<'a> {
                 exit_code,
                 stop_us,
             } => Ok(ContainerStopKeepStateOutcome::Stopped(ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            })),
+            Response::Absent {} => Ok(ContainerStopKeepStateOutcome::Absent),
+            Response::Conflict {} => Ok(ContainerStopKeepStateOutcome::Conflict),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Gracefully stop and clean up a persistent container using an allowlisted OCI stop signal
+    /// (`CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL`).
+    /// `grace_ms` must be in `0..=60_000`.
+    pub fn container_stop_with_signal(
+        &mut self,
+        id: impl Into<String>,
+        grace_ms: u32,
+        signal: crate::ContainerStopSignal,
+    ) -> Result<ContainerStopped, Error> {
+        let req_id = id.into();
+        match self.execute(&Request::ContainerStopWithSignal {
+            id: req_id.clone(),
+            grace_ms,
+            signal,
+        })? {
+            Response::ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            } if id == req_id => Ok(ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Gracefully stop a persistent container using an allowlisted OCI stop signal while retaining
+    /// its writable overlay upper layer for the next [`Self::container_start`] of the same ID
+    /// (`CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL`).
+    /// `grace_ms` must be in `0..=60_000`.
+    pub fn container_stop_keep_state_with_signal(
+        &mut self,
+        id: impl Into<String>,
+        grace_ms: u32,
+        signal: crate::ContainerStopSignal,
+    ) -> Result<ContainerStopKeepStateOutcome, Error> {
+        let req_id = id.into();
+        match self.execute(&Request::ContainerStopKeepStateWithSignal {
+            id: req_id.clone(),
+            grace_ms,
+            signal,
+        })? {
+            Response::ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            } if id == req_id => Ok(ContainerStopKeepStateOutcome::Stopped(ContainerStopped {
                 id,
                 exit_code,
                 stop_us,
@@ -1041,7 +1331,12 @@ impl GuestClient for Session<'_> {
             | Request::ContainerFreeze { .. }
             | Request::ContainerThaw { .. }
             | Request::ContainerStop { .. }
-            | Request::ContainerStopKeepState { .. } => None,
+            | Request::ContainerStopKeepState { .. }
+            | Request::ContainerStartGen { .. }
+            | Request::ContainerWait { .. }
+            | Request::ContainerStopWithSignal { .. }
+            | Request::ContainerStopKeepStateWithSignal { .. }
+            | Request::ContainerWaitReady { .. } => None,
         };
         if handle.is_some_and(|h| h.boot != self.boot || h.incarnation != self.incarnation) {
             return Err(Error::StaleHandle);

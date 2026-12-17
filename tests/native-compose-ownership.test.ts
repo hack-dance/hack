@@ -1494,8 +1494,66 @@ test("a real hanging process times out and its inherited-pipe descendant is kill
     expect(await exitedWithin(pid, HANG_REAP_DEADLINE_MS)).toBe(true);
   }
 });
+
+/** Keep a real process and the original deadlines. A cold Bun process on a
+ * loaded host can consume the entire first read before it signals its PID. */
+async function prepareStalledProbe(stall: "list" | "inspect"): Promise<void> {
+  const rows = restartingPlaceholder().container ?? [];
+  expect(rows).toHaveLength(4);
+  const inventory = rows.map(({ id, name, project }) => ({
+    id,
+    name: String(name).slice(1),
+    project,
+  }));
+  const targets = inventory
+    .map(({ id }) => String(id))
+    .sort((a, b) => a.localeCompare(b))
+    .join(" ");
+  const reply = rows.map((row, index) =>
+    index === 0 ? { ...row, owner: "f".repeat(32) } : row
+  );
+  for (const [file, data] of [
+    ["list", inventory],
+    ["foreign", reply],
+  ] as const) {
+    await Bun.write(
+      join(root, file),
+      `${data.map((row) => JSON.stringify(row)).join("\n")}\n`
+    );
+  }
+  const docker = join(root, "docker");
+  await Bun.write(
+    docker,
+    `#!/bin/sh
+set -eu
+cd "\${0%/*}"
+stall() {
+  echo "$$" > "$1.tmp"
+  /bin/mv "$1.tmp" "$1"
+  exec /bin/sleep 60
+}
+echo "$1 $2" >> commands
+case "$1 $2" in
+  "container ls")
+    [ "$5" = --format ] || exit 97
+    if [ "${stall}" = list ]; then stall started; fi
+    exec /bin/cat list ;;
+  "container inspect")
+    [ "$3" = --format ] && [ "$#" = 8 ] || exit 97
+    shift 4
+    [ "$*" = "${targets}" ] || exit 98
+    if [ ! -f stalled-0 ]; then stall stalled-0; fi
+    if [ ! -f stalled-1 ]; then stall stalled-1; fi
+    exec /bin/cat foreign ;;
+  *) echo unexpected > mutated; exit 99 ;;
+esac
+`
+  );
+  await chmod(docker, 0o700);
+}
+
 test("abort before spawn and during a real read-only query refuses and reaps the child", async () => {
-  await prepare({ mode: "hang" });
+  await prepareStalledProbe("list");
   await expectRefusal(
     { ...options, signal: AbortSignal.abort() },
     "E_NATIVE_COMPOSE_PROBE_CANCELLED"
@@ -1505,7 +1563,7 @@ test("abort before spawn and during a real read-only query refuses and reaps the
   const attempt = assertNativeComposeOwned({
     ...options,
     signal: controller.signal,
-  });
+  }).catch((error: unknown) => error);
   const deadline = Date.now() + 2000;
   while (
     !(await Bun.file(join(root, "started")).exists()) &&
@@ -1514,13 +1572,9 @@ test("abort before spawn and during a real read-only query refuses and reaps the
     await Bun.sleep(5);
   }
   controller.abort();
+  const result = await attempt;
   expect(await Bun.file(join(root, "started")).exists()).toBe(true);
-  try {
-    await attempt;
-    throw new Error("unexpected probe success");
-  } catch (error: unknown) {
-    expect(error).toMatchObject({ code: "E_NATIVE_COMPOSE_PROBE_CANCELLED" });
-  }
+  expect(result).toMatchObject({ code: "E_NATIVE_COMPOSE_PROBE_CANCELLED" });
   const pid = Number(await readFile(join(root, "started"), "utf8"));
   expect(() => process.kill(pid, 0)).toThrow();
 });
@@ -2159,6 +2213,56 @@ test("post-Compose retries never swallow probe failures or caller-forged topolog
     expect(reads).toBe(1);
   }
 });
+
+for (const outcome of ["cancel", "foreign"] as const) {
+  test(`two stalled four-target inspections still refuse on ${outcome}`, async () => {
+    await prepareStalledProbe("inspect");
+    const controller = new AbortController();
+    const attempts: number[] = [];
+    let observed = false;
+    const result = await waitNativeComposeStartupOwned({
+      ownership: { ...placeholderOptions, signal: controller.signal },
+      restartingServices: ["retry"],
+      deadline: Date.now() + 4000,
+      settleNetworkMembers: true,
+      ready: () => true,
+      observed: () => {
+        observed = true;
+      },
+      onReadRetry: (timeout) => {
+        expect(timeout.read).toBe("container inspect");
+        expect(timeout.target_count).toBe(4);
+        attempts.push(timeout.attempt);
+        if (timeout.attempt === 1 && outcome === "cancel") {
+          controller.abort();
+        }
+      },
+    }).catch((error: unknown) => error);
+    expect(attempts).toEqual([0, 1]);
+    expect(result).toMatchObject({
+      code:
+        outcome === "cancel"
+          ? "E_NATIVE_COMPOSE_PROBE_CANCELLED"
+          : "E_NATIVE_COMPOSE_OWNERSHIP",
+    });
+    expect(observed).toBe(false);
+    if (outcome === "foreign") {
+      expect(nativeComposeOwnershipRefusal(result)).toBe("resource-label");
+    }
+    const scans = outcome === "cancel" ? 2 : 3;
+    expect(await readFile(join(root, "commands"), "utf8")).toBe(
+      "container ls\ncontainer inspect\n".repeat(scans)
+    );
+    for (const attempt of attempts) {
+      const pid = Number(
+        await readFile(join(root, `stalled-${attempt}`), "utf8")
+      );
+      expect(pid).toBeGreaterThan(1);
+      expect(() => process.kill(pid, 0)).toThrow();
+    }
+    expect(await Bun.file(join(root, "mutated")).exists()).toBe(false);
+  });
+}
 
 test("post-Compose cancellation and an exhausted readiness deadline do not retry", async () => {
   await prepare(restartingPlaceholder());

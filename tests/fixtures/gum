@@ -46,10 +46,6 @@ case "$sub" in
     printf "%s" "${GUM_FIXTURE_JOIN_OUTPUT:-fixture-join}"
     exit 0
     ;;
-  format)
-    printf "%s" "${GUM_FIXTURE_FORMAT_OUTPUT:-fixture-format}"
-    exit 0
-    ;;
   table)
     printf "%s\n" "${GUM_FIXTURE_TABLE_OUTPUT:-fixture-table}"
     exit 0

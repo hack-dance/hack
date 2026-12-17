@@ -487,8 +487,9 @@ function installExecutableFunction(): readonly string[] {
  * the recursive copy. A reinstall must replace `hack-storage-root-witness`,
  * which is installed without owner write permission, and may run while the
  * previous `hack-native` is still executing. Each file is staged beside its
- * destination with the source mode and renamed into place, so the copy never
- * opens an installed file for writing and a running runtime keeps its old file.
+ * destination and renamed into place, so a running runtime keeps its old file.
+ * Preserve extracted modes except for the guest agent. A restrictive umask can
+ * leave it at 0700, but the runtime verifies exactly 0755 before boot.
  * The native directory is flat by construction (`stageNativeRelease`); anything
  * else in it fails the install instead of being copied half-way.
  */
@@ -511,10 +512,14 @@ function installAssetsLines(opts: {
     '  mkdir -p "$dest"',
     '  chmod 700 "$dest"',
     '  for entry in "$source"/*; do',
-    '    name="$(basename "$entry")"',
+    '    name="${entry##*/}"',
     '    if [ -L "$entry" ] || [ ! -f "$entry" ]; then',
     '      echo "Unexpected native asset: $name" >&2',
     "      return 1",
+    "    fi",
+    '    if [ "$name" = hack-vm-agent ]; then',
+    '      install_executable "$entry" "$dest/$name" || return 1',
+    "      continue",
     "    fi",
     '    staged="$(mktemp "$dest/.$name.XXXXXX")"',
     '    if cp -p "$entry" "$staged" && mv -f "$staged" "$dest/$name"; then',

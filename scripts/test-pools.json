@@ -138,6 +138,8 @@
     "tests/local-network-hint-call-sites.test.ts",
     "tests/native-authored-start-admission.test.ts",
     "tests/native-compose-adoption-search-depth.test.ts",
+    "tests/native-compose-after-command.test.ts",
+    "tests/native-compose-engine-binding.test.ts",
     "tests/native-compose-open.test.ts",
     "tests/native-config-command.test.ts",
     "tests/native-dev-host-parity.test.ts",
@@ -161,6 +163,7 @@
     "tests/project-target-inspect.test.ts",
     "tests/project-views-branch-identity.test.ts",
     "tests/projects-observe.test.ts",
+    "tests/route-serving-dns.test.ts",
     "tests/secret-store-retire.test.ts",
     "tests/upgrade-check.test.ts"
   ],
@@ -168,6 +171,7 @@
   "linux_stated": {
     "tests/benchmark-native-perf-safety.test.ts": "The platform check only selects a short temporary directory. Fake engines exercise the same ownership, teardown and readiness checks on Linux and macOS (HACK-3516).",
     "tests/candidate-engine.test.ts": "Linux checks the real refusal for native-format projects before a child with the Darwin preload exercises the same named-project lookup as macOS. Both use the fixture registry and fake engines.",
+    "tests/cli-help.test.ts": "The Linux PTY exercises the blank help regression with a fake formatter. The test resolves its private home for the socket length check and compares only help output and helper calls.",
     "tests/config-editor-cli.test.ts": "Edits config files through the CLI with no platform branch. `keychain` appears only as a stored source value. Its canonical-path cases run with a symlinked TMPDIR on Linux (HACK-3043).",
     "tests/native-compose-adoption-edited-candidate.test.ts": "Runs `config adopt` against a fake engine and a fake config compiler through the shared adoption-generation fixture, which resolves its temp root before use; no platform branch and no platform-gated case (HACK-3043).",
     "tests/native-compose-adoption-generation-internal-override.test.ts": "Runs `config adopt` against a fake engine and a fake config compiler through the shared adoption-generation fixture, which resolves its temp root before use; no platform branch and no platform-gated case (HACK-3043).",

@@ -8,7 +8,7 @@ import { execOrThrow } from "../lib/shell.ts";
 import { isColorDisabledByEnv } from "./terminal.ts";
 
 /**
- * Environment for non-interactive gum renderers (log/style/format/table/join).
+ * Environment for non-interactive gum renderers (log/style/table/join).
  *
  * When color is disabled (NO_COLOR / HACK_NO_COLOR) or stdout is not a TTY,
  * force-plain output by clearing force-color variables and setting NO_COLOR,
@@ -939,53 +939,6 @@ export async function gumJoin({
   });
   if (exitCode === 0) {
     return { ok: true, value: stdout };
-  }
-  return { ok: false, reason: "failed", exitCode };
-}
-
-export interface GumFormatInput {
-  readonly template?: readonly string[];
-  readonly input?: string;
-  readonly type?: "markdown" | "template" | "code" | "emoji";
-  readonly theme?: string;
-  readonly language?: string;
-  readonly stripAnsi?: boolean;
-}
-
-export async function gumFormat({
-  template,
-  input,
-  type,
-  theme,
-  language,
-  stripAnsi,
-}: GumFormatInput): Promise<GumOutcome<string>> {
-  const gum = getGumPath();
-  if (!gum) {
-    return { ok: false, reason: "unavailable" };
-  }
-
-  const cmd = [
-    gum,
-    "format",
-    ...valueFlag({ flag: "theme", value: theme }),
-    ...valueFlag({ flag: "language", value: language }),
-    ...booleanFlag({ value: stripAnsi, flag: "strip-ansi" }),
-    ...valueFlag({ flag: "type", value: type }),
-    ...positionals(template ?? []),
-  ];
-
-  const { exitCode, stdout } = await gumRunner.run({
-    cmd,
-    env: buildGumRenderEnv(),
-    stdin: input === undefined ? "inherit" : { text: input },
-    stdout: "pipe",
-  });
-  if (exitCode === 0) {
-    return { ok: true, value: stdout };
-  }
-  if (exitCode === 130) {
-    return { ok: false, reason: "cancelled" };
   }
   return { ok: false, reason: "failed", exitCode };
 }

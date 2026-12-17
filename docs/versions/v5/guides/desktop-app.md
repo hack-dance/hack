@@ -101,18 +101,23 @@ Your choice is saved in the app's settings file
 `~/.config`). No environment variable selects the CLI.
 
 When the app cannot check `hackd`, use **Check again** in Setup. The routing
-card shows how many DNS pieces are set up, such as **5 of 8**. Open **DNS
-details** to see each check's result and diagnostic. A project's own domain,
-which Doctor does not check yet, is listed as **Not checked**; it does not
-change the count or block the step. When a piece is missing, the step offers
-`hack global install` in the terminal panel, where you type your password, and
-checks again when it ends.
+card shows how many DNS checks passed, such as **5 of 8**. When one issue
+explains the failed checks, Setup shows it above **Details**. Open **Details**
+to see individual results. If Doctor cannot check a project domain, Setup
+marks it **Not checked**. Setup excludes those entries from the total and
+lets you continue. When a resolver is missing, Setup offers to run
+`hack global install` in the terminal panel. Enter your password there.
+Setup checks the configuration again when the command finishes. If it fails,
+Setup keeps a short error and its hint visible when you close the terminal.
+Select **Show output** to read the full message.
 
 Doctor runs only tools in directories that no other user can change. A
 directory that only you and the macOS `admin` group can write, as Homebrew
 sets up `/opt/homebrew/bin`, is accepted. A directory that anyone can write,
 that another group can write, or that another user owns is refused, and the
-check names that directory and the permission. A script tool's `#!` line may
+check names that directory and the permission. To inspect the owner and
+permissions, run `ls -ld` with the directory path, for example
+`ls -ld /opt/homebrew/bin`. A script tool's `#!` line may
 pass bash, sh or dash only `-p`, `-u` and `-e` (as `brew` does with
 `#!/bin/bash -pu`); any other argument is refused and named.
 
@@ -189,8 +194,11 @@ check changes or the app relaunches. Open **Doctor** to see machine and project
 checks, or **Check again** to refresh the results.
 
 Setup shows the selected CLI, its version and, when the CLI reports it, the
-engine. The Docker step
-names the installed engine and offers **Skip — I only use native projects**.
+engine. The command label uses `hack-next` when you select the prerelease
+launcher. **Run** and **Copy** use the full path to the checked CLI, even
+when a different version comes first on your shell’s PATH.
+
+The Docker step names the installed engine and offers **Skip — I only use native projects**.
 If Desktop refuses a Compose plugin, the Compose row names the path, reason
 and remedy. Docker engine, DNS and certificate rows show the selected CLI's
 results for their own checks.
@@ -236,9 +244,15 @@ read-only Unix socket (using long-poll updates when `hackd` is running, or a
 10-second check when `hackd` is off), runs the selected `hack` CLI for every
 action, and stores no credentials or extra project state.
 
-- **Status icon** — dim when `hackd` is off, solid when idle, shows the running
-  count when projects are up, and adds a red dot when a project fails or the
-  runtime needs attention.
+- **Status icon** — a red dot means a project, runtime or daemon needs
+  attention. Otherwise the icon shows the running count. If nothing is
+  running, an orange dot means a project is starting or stopping and a
+  gray dot means its status is unknown. The icon dims when `hackd` is off.
+- **Project status** — open the menu for the counts and project names.
+  Only confirmed stops appear under **Stopped**. Hover over a shortened
+  project name or description to read it in full. **Docker status unavailable**
+  means the last check failed. Projects may still be running. Check the
+  connection and press `⌘R` to refresh.
 - **Popover actions** — open Hack Desktop (`⌘O`), start/stop/open/view logs for
   projects, start/restart/stop `hackd` or open its log file, toggle opt-in
   **Start at login** (`SMAppService`), and quit the menu bar helper (`⌘Q`)

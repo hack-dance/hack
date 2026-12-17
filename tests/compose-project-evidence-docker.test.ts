@@ -95,6 +95,34 @@ test.skipIf(!Bun.which("docker"))(
         expect(path.startsWith(root)).toBe(true);
         expect(Buffer.byteLength(path)).toBeLessThan(96);
       }
+      const run = async (phase: string, command: string[]) => {
+        calls.length = 0;
+        const child = Bun.spawn(command, {
+          cwd,
+          env,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 10_000,
+        });
+        const [exit, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        expect(exit, `${phase} ${JSON.stringify(calls)} ${stderr}`).toBe(0);
+        return stdout.trim();
+      };
+      // Start the real client once outside the selector's short read deadline.
+      // A broken client or socket must fail setup. Each case must reach it again.
+      const identity = await run("client setup", [
+        "docker",
+        "info",
+        "--format",
+        "{{.ID}}",
+      ]);
+      expect(identity).toBe("daemon-1");
+      expect(calls).toContain("/info");
       const script = `
       import {resolveCliEngine,selectEngineProject} from ${JSON.stringify(resolve(import.meta.dir, "../src/cli/runtime-engine-selection.ts"))};
       const selected=await resolveCliEngine({selectProject:()=>selectEngineProject({cwd:process.cwd()}),defaultEngine:"native"});
@@ -102,21 +130,11 @@ test.skipIf(!Bun.which("docker"))(
     `;
       for (const scenario of ["volume", "container", "new"] as const) {
         mode = scenario;
-        calls.length = 0;
-        const child = Bun.spawn([process.execPath, "-e", script], {
-          cwd,
-          env,
-          stdin: "ignore",
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const [exit, stdout, stderr] = await Promise.all([
-          child.exited,
-          new Response(child.stdout).text(),
-          new Response(child.stderr).text(),
-        ]);
-        expect(exit, JSON.stringify(calls) + stderr).toBe(0);
-        expect(stdout.trim()).toBe(mode === "new" ? "native" : "compose");
+        const engine = await run(scenario, [process.execPath, "-e", script]);
+        expect(engine).toBe(scenario === "new" ? "native" : "compose");
+        expect(calls.filter((path) => path === "/info")).toHaveLength(
+          scenario === "new" ? 2 : 1
+        );
         expect(calls).toContain("/containers/json");
         expect(calls.filter((path) => path === "/volumes")).toHaveLength(
           { new: 2, volume: 1, container: 0 }[scenario]

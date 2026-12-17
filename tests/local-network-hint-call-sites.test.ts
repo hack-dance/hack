@@ -29,6 +29,10 @@ const DARWIN_PRELOAD = resolve(
   import.meta.dir,
   "helpers/darwin-platform-preload.ts"
 );
+const DNS_PRELOAD = resolve(
+  import.meta.dir,
+  "helpers/route-dns-timeout-preload.ts"
+);
 
 let cleanupRoot: string | null = null;
 
@@ -52,6 +56,7 @@ async function writeStub(path: string, body: string): Promise<void> {
 async function runAsDarwin(opts: {
   readonly devHost: string;
   readonly args: readonly string[];
+  readonly emptyProject?: boolean;
 }) {
   const fixture = await projectNameFixture();
   cleanupRoot = fixture.root;
@@ -62,6 +67,34 @@ async function runAsDarwin(opts: {
   );
   await fixture.writeRegistry([{ ...target.entry, devHost: opts.devHost }]);
 
+  // Only a serving route should reach the browser. The shared project fixture
+  // starts with an explicitly empty Compose service list.
+  const serve = opts.args[0] === "open" && !opts.emptyProject;
+  if (serve) {
+    await writeFile(
+      target.project.composeFile,
+      JSON.stringify({
+        name: "my-app",
+        services: {
+          web: {
+            image: "example.invalid/web:1",
+            labels: { caddy: opts.devHost },
+          },
+        },
+      })
+    );
+    await writeFile(
+      join(fixture.root, "running.json"),
+      JSON.stringify({
+        ID: "fixture-web",
+        Names: "my-app-web-1",
+        State: "running",
+        Status: "Up",
+        Labels:
+          "com.docker.compose.project=my-app,com.docker.compose.service=web",
+      })
+    );
+  }
   const tools = join(fixture.root, "tools");
   await mkdir(tools);
   const openLog = join(fixture.root, "open.log");
@@ -69,16 +102,29 @@ async function runAsDarwin(opts: {
   await writeStub(join(tools, "open"), `printf '%s\\n' "$*" >> "${openLog}"`);
   await writeStub(
     join(tools, "docker"),
-    `printf '%s\\n' "$*" >> "${dockerLog}"\nexit 1`
+    `printf '%s\\n' "$*" >> "${dockerLog}"
+if [ "$1 $2" = "ps -a" ] && [ -f "$HOME/running.json" ]; then
+  exec /bin/cat "$HOME/running.json"
+fi
+exit 1`
   );
 
   const child = Bun.spawn(
-    [process.execPath, "--preload", DARWIN_PRELOAD, CLI, ...opts.args],
+    [
+      process.execPath,
+      "--preload",
+      DARWIN_PRELOAD,
+      "--preload",
+      DNS_PRELOAD,
+      CLI,
+      ...opts.args,
+    ],
     {
       cwd: fixture.root,
       env: {
         ...fixture.env,
         PATH: `${tools}:/usr/bin:/bin`,
+        HACK_RUNTIME_BACKEND: "compose",
         DOCKER_HOST: `unix://${join(fixture.root, "no-docker.sock")}`,
         HACK_NO_INTERACTIVE: "1",
       },
@@ -93,7 +139,8 @@ async function runAsDarwin(opts: {
     new Response(child.stderr).text(),
   ]);
   const opened = await readFile(openLog, "utf8").catch(() => "");
-  return { code, stdout, stderr, opened };
+  const docker = await readFile(dockerLog, "utf8").catch(() => "");
+  return { code, stdout, stderr, opened, docker };
 }
 
 const CLI_CASES = [
@@ -128,6 +175,9 @@ for (const testCase of CLI_CASES) {
     expect(result.code, result.stderr).toBe(0);
     expect(countHints(result.stderr), result.stderr).toBe(1);
     expect(result.stdout).not.toContain("Local Network");
+    if (testCase.label === "hack open") {
+      expect(result.stdout).toContain("  serving · dns: unknown");
+    }
     if (testCase.opensBrowser) {
       expect(result.opened).toContain(LOCAL_HOST);
       expect(result.opened.trim().split("\n")).toHaveLength(1);
@@ -151,6 +201,19 @@ for (const testCase of CLI_CASES) {
     }
   }, 20_000);
 }
+
+test("hack open on an empty project neither opens a browser nor hints about Local Network", async () => {
+  const result = await runAsDarwin({
+    devHost: LOCAL_HOST,
+    args: CLI_CASES[0].args,
+    emptyProject: true,
+  });
+  expect(result.code, result.stderr).toBe(0);
+  expect(result.stdout).toContain("not serving");
+  expect(countHints(result.stderr)).toBe(0);
+  expect(result.opened).toBe("");
+  expect(result.docker).toBe("");
+}, 20_000);
 
 // Doctor runs host probes (Docker, resolver, keychain, curl), so its hint
 // wiring is checked through the shared report step and each path's targets.

@@ -730,12 +730,8 @@ test(
   async () => {
     const root = await scratch();
     const spec = specFor({ root, port: freePort(), mode: "placeholder" });
-    const bystander = await startForeign({
-      mode: "tcp",
-      port: freePort(),
-      home: root,
-    });
     const controller = new AbortController();
+    let bystander: Foreign | undefined;
     let owned: { pid: number; birth: string } | null = null;
     let retries = 0;
     const result = await ensureSharedHostHelper({
@@ -749,6 +745,14 @@ test(
         if (event === "probe-retry") {
           retries += 1;
           if (retries === 3) {
+            // The placeholder never binds. Give the next probe a foreign
+            // identity to find only after startup has reached this retry.
+            bystander = await startForeign({
+              mode: "identity",
+              helper: "unrelated-dev-server",
+              port: spec.port,
+              home: root,
+            });
             controller.abort();
           }
         }
@@ -759,7 +763,7 @@ test(
     expect(owned).not.toBeNull();
     expect(await isAlive(owned ?? { pid: 0, birth: "" })).toBe(false);
     expect(await readClaim(spec)).toBeNull();
-    expect(bystander.exitCode).toBeNull();
+    expect(bystander?.exitCode).toBeNull();
   },
   TIMEOUT
 );

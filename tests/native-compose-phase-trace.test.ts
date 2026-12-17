@@ -330,6 +330,7 @@ test(
         "guard.ownership",
         "guard.storage",
         "guard.fresh-after",
+        "engine.identity",
         "finish.witness-work",
         "finish.pending",
         "finalize.fresh",
@@ -341,6 +342,7 @@ test(
         "finalize.pending-check",
         // No route, after hook or file material: no completion step, so no
         // second finalization pass.
+        "engine.identity",
         "finalize.save",
       ]);
       expect(rows.every((row, index) => row.sequence === index + 1)).toBe(true);

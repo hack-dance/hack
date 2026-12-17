@@ -126,9 +126,14 @@ generation's readiness.
 Each readiness scan uses the remaining start-phase budget in whole milliseconds,
 capped at 60 seconds per scan. Until a timeout has been retried, each Docker
 read gets at most half the time left in its scan, up to 15 seconds. This
-leaves time for one fresh scan if a read stalls. A timeout discards the partial
-scan and retries the complete read-only proof once within the same start deadline. Only an owned,
-ready observation made before that deadline can advance startup. The existing
+leaves time to discard a partial scan and check ownership again if a read
+stalls. If `container inspect` times out, the next scan reserves up to two
+seconds (at most a third of the time left) on container inspections for one
+final scan. An inspection that would finish inside that reserve times out
+early. Hack then requires a fresh, complete proof, even if the previous
+inspection would have finished by the original deadline. All scans share
+that deadline. Hack starts Compose only once. Only an
+owned, ready observation before the deadline can advance startup. The existing
 post-deadline check for a transient restart endpoint can diagnose a topology
 refusal and cannot report readiness.
 
@@ -334,7 +339,12 @@ failure prevents engine startup. An after failure leaves startup pending without
 reporting ready; an owned engine can be stopped with saved `down --recover`.
 Text output for `up` and `restart` prints that command with the selection the user
 typed. It skips authored down hooks (see below), so their cleanup does not run.
-Plain `down` finds no saved generation, and a new `up` refuses the pending one.
+If the first start is still pending and no hook has an unknown outcome, plain
+`down` and `exec` report `E_RECOVERY_REQUIRED`. In JSON, `down` includes
+`detail.reason: "pending_operation"` and the operation name. Check the original
+Docker engine and the same project and branch with `hack ps --json`. An empty
+service list can still leave private file helpers to retire. Use
+`hack down --recover` to stop that instance before retrying the start.
 Cancellation and timeout forward signals to the owned process group. Completion
 requires the group to be absent; a hook that leaves descendants is uncertain.
 
@@ -405,6 +415,62 @@ up/recreate contract; down hooks run on explicit `down`.
 
 ## Saved operations and recovery
 
+For a native-format project on Compose, Hack records private fingerprints of
+the selected Docker connection and daemon when it records the first operation.
+This also applies to projects without routes, private files or persistent data.
+Hack resolves relative Docker client settings from the project checkout.
+Changing contexts or replacing the daemon behind the same socket can leave the
+original workload running, even when the new daemon lists no containers.
+
+If the Docker CLI and socket report different daemons, check the selected
+Docker context and socket before starting. For a saved project that reports
+`compose_engine_changed`, restore the original Docker context, client
+configuration and daemon. For `compose_engine_unverified`,
+first check that Docker can report its daemon ID. Then run `hack ps --json`
+for the same project and branch. If a start is pending, use
+`hack down --recover` on that daemon before trying to start again. A lost
+reply after launch does not prove that the launch failed.
+
+Once Hack records a pending operation, a failed identity check leaves the
+outcome uncertain. Under `native_compose_effect_refusal`, `engine-changed`
+means the daemon or client changed, `engine-unverified` means Hack could
+not verify it and `probe-timeout` means a Docker read ran out of time.
+Check the saved operation on the original daemon before recovery.
+
+For older projects, Hack can use an existing daemon ID, a live container from
+the saved generation or a retained volume with its recorded creation time.
+If Hack cannot identify the daemon, it reports `compose_engine_unknown`.
+The JSON error includes the saved pending operation, whether a current
+generation exists and whether a host hook is pending. It makes no claim
+about which services are running. Restore the original daemon and project
+resources before retrying.
+
+An older start may have created no resources. In that case, independently
+verify which daemon received the original command. Only if you can verify it,
+use the Hack version that wrote the older receipt on that daemon. Check
+`hack ps --json` for the same project and branch. Use `hack down --recover`
+for a pending start or `hack down` for an active generation. Confirm the
+stop before upgrading again. If you cannot verify the original daemon,
+leave the receipt intact. An older client cannot recover a version `4`
+receipt.
+
+After a confirmed stop you can change Docker daemons or contexts if the
+saved project has no storage declarations, retained data, private file
+material, ingress binding or pending work. A status check leaves the
+receipt unchanged. The next operation records the new selection.
+
+`compose_engine_timeout` means the identity check ran out of time. Check
+`hack ps --json` on the original daemon before retrying. Each identity
+read has a five-second limit. Before dispatch it also respects the
+remaining phase budget. Readiness must be observed within the startup
+budget. After a readiness or stop observation, the identity checks to
+confirm it and save the result share a separate five seconds of Docker
+inspection time. User hooks and file retirement use their own budgets.
+
+Hack checks the selection and daemon before dispatch and before recording
+completion. These checks cannot detect a switch away and back entirely between
+two observations.
+
 `open --json` returns the saved compiler-selected origin without launching a
 browser, recompiling authored input, decrypting environment values, or observing
 Docker. `open` without `--json` explicitly opens that same origin in the browser.
@@ -413,6 +479,20 @@ and named declared routes select only origins present in the saved routing repor
 `--branch` selects its exact saved instance. Missing or malformed saved routing,
 pending effects, arbitrary URL targets and logs targets refuse. A stopped instance
 may still return its saved origin; this does not assert application reachability.
+
+An `open` preference without a `routes` section does not create a route.
+The Compose backend can start this file without the global proxy. If the
+instance previously owned a route, the usual retirement checks still apply.
+For a start with no HTTP route, `open --json` returns
+`E_NATIVE_PROJECT_UNSUPPORTED` with `error.detail.reason` set to
+`no_http_route`. Add a route under `routes.http` and start the instance
+again to save an address.
+
+If this checkout or branch has no Compose store or has a settled store
+without a saved start, `open --json` returns `E_CONFIG_INVALID` with `error.detail.reason` set to `not_started`.
+The command suggests a start on the same backend. It does not run the
+compiler or start services. A damaged store or an operation still in
+progress needs its own recovery and never gets this reason.
 
 `ps`, `logs`, `exec`, and `down` use the retained generation. They do not reparse
 authored contents or decrypt the current environment. Profile and overlay changes
@@ -490,10 +570,12 @@ finish. A check that refuses keeps every volume and saved record, so `hack up`
 still works.
 
 When `docker volume rm` fails or is cancelled, Hack checks the volume again
-with a fresh, bounded request: a volume that is gone counts as removed, and one
-that cannot be read back is listed under `uncertainVolumes`. Before its stop, a
-`down --remove-data` retry drops the saved record of any recorded volume the
-engine no longer lists (`absentVolumes`), because the ordinary stop refuses
+with a fresh, bounded request on the original daemon. A volume that is gone
+counts as removed. If the daemon changes or the result cannot be verified,
+Hack lists the volume under `uncertainVolumes` and keeps its saved record,
+even if Docker reported success. Restore the original daemon before retrying.
+Before stopping the project, a `down --remove-data` retry drops the saved
+record of any volume the engine no longer lists (`absentVolumes`). An ordinary stop refuses
 when a recorded volume is missing. This also recovers a run that died after
 Docker removed a volume but before Hack saved the updated record. Dropping a
 record removes no data, and it happens only on a stopped instance with no
@@ -559,10 +641,11 @@ A readiness read timeout that leaves engine intent pending reports
 `error.detail.native_compose_effect_refusal` in JSON. When a Docker read stalls,
 `read` names the command (for example, `container inspect`), `duration_ms` measures
 the read through its timeout, and `remaining_ms` is the time left in the start
-budget at that instant. `attempt` is 0 before the retry and 1 after it. Inspect
-reads include `target_count` and the first eight `targets` as 12-character Docker
+budget at that instant. `attempt` starts at 0 and increases with each new scan
+after a timeout. It reaches 2 only after two consecutive `container inspect`
+timeouts. Inspect reads include `target_count` and the first eight `targets` as 12-character Docker
 IDs or SHA-256 prefixes of volume names. You can match a known volume name by
-hashing it and comparing the prefix. A retried read writes the same fields to
+hashing it and comparing the prefix. Each timeout that triggered a retry writes the same fields to
 stderr even when startup succeeds. Inspect with
 `hack ps --json` or run `hack down --recover` before trying another start.
 When Docker responds and workloads remain unready through the deadline,

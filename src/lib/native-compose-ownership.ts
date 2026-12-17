@@ -1,6 +1,7 @@
 import { DEFAULT_INGRESS_NETWORK } from "../constants.ts";
 import { childEnvironment } from "./child-environment.ts";
 import { isRecord } from "./guards.ts";
+import { nativeComposeDockerDirectory } from "./native-compose-engine-identity.ts";
 import {
   NATIVE_COMPOSE_OWNERSHIP_FORMATS,
   type NativeComposeEngineReadPlan,
@@ -32,6 +33,8 @@ const OUTPUT_LIMIT = 8 * 1024 * 1024;
 const STDERR_LIMIT = 16 * 1024;
 const ARGUMENT_LIMIT = 16 * 1024;
 const DEFAULT_TIMEOUT_MS = 15_000;
+// Bound the cost to a slow retry, even on a long start budget.
+const FINAL_SCAN_RESERVE_MS = 2000;
 /** The most {@link createNativeComposeProbe} accepts for one acquisition. */
 const MAX_PROBE_TIMEOUT_MS = 60_000;
 const NETWORK_MEMBER_SETTLE_MS = 2000;
@@ -520,8 +523,9 @@ export async function observeNativeComposeStartupOwned(
  * permanently missing member cannot stay unready. The
  * settled query never turns a timeout into readiness; this returns `null` either way.
  * The settled query runs after the deadline, so it is bounded by the probe timeout.
- * In-loop acquisitions use the remaining start budget. One timed-out read may
- * restart the entire acquisition, discarding its partial proof.
+ * In-loop acquisitions use the remaining start budget. A timeout discards
+ * the entire acquisition. Two consecutive container inspect stalls may each
+ * restart it. Other timeouts can trigger only the first retry.
  * `clock` (tests only) replaces the wall clock that orders observations against the
  * deadline and the backoff between them. Probe timeouts stay real time, bounded by
  * the clock's remaining budget.
@@ -545,13 +549,13 @@ export async function waitNativeComposeStartupOwned(opts: {
   // Storage proof exclusions can add fractional milliseconds. Docker probes
   // take whole milliseconds and must stay within the original start deadline.
   const deadline = Math.floor(opts.deadline);
-  let retriedTimeout = false;
+  let attempt: NativeComposeReadTimeout["attempt"] = 0;
   const readiness = (): ReadinessReadContext => ({
     deadline,
     clock,
-    attempt: retriedTimeout ? 1 : 0,
+    attempt,
   });
-  const acquire = () => {
+  const acquire = (reserveTimeoutRetry?: RetryReserve) => {
     const remaining = deadline - clock.now();
     if (remaining <= 0) {
       throw probeError("E_NATIVE_COMPOSE_PROBE_TIMEOUT", "timeout");
@@ -568,29 +572,35 @@ export async function waitNativeComposeStartupOwned(opts: {
       selected,
       {
         transientMembership: true,
-        reserveTimeoutRetry: !retriedTimeout,
+        reserveTimeoutRetry,
         readiness: readiness(),
       }
     );
   };
   const read = async () => {
-    try {
-      return await acquire();
-    } catch (error: unknown) {
-      if (
-        retriedTimeout ||
-        nativeComposeProbeFailure(error) !== "timeout" ||
-        signal?.aborted ||
-        clock.now() >= deadline
-      ) {
-        throw error;
+    // The retry budget belongs to the whole wait. Only a consecutive
+    // container inspect stall in the first retry can trigger a final scan.
+    let reserve: RetryReserve | undefined = attempt === 0 ? "all" : undefined;
+    for (;;) {
+      try {
+        return await acquire(reserve);
+      } catch (error: unknown) {
+        const timeout = nativeComposeReadTimeout(error);
+        const retry = nextReadRetry(reserve, timeout);
+        if (
+          !retry ||
+          nativeComposeProbeFailure(error) !== "timeout" ||
+          signal?.aborted ||
+          clock.now() >= deadline
+        ) {
+          throw error;
+        }
+        attempt = retry.attempt;
+        reserve = retry.reserve;
+        if (timeout) {
+          opts.onReadRetry?.(timeout);
+        }
       }
-      retriedTimeout = true;
-      const timeout = nativeComposeReadTimeout(error);
-      if (timeout) {
-        opts.onReadRetry?.(timeout);
-      }
-      return await acquire();
     }
   };
   let transient = false;
@@ -630,10 +640,28 @@ export async function waitNativeComposeStartupOwned(opts: {
   return null;
 }
 
+type RetryReserve = "all" | "container inspect";
+
+function nextReadRetry(
+  reserve: RetryReserve | undefined,
+  timeout: NativeComposeReadTimeout | undefined
+): { attempt: 1 | 2; reserve: RetryReserve | undefined } | undefined {
+  if (reserve === "all") {
+    return {
+      attempt: 1,
+      reserve: timeout?.read === "container inspect" ? timeout.read : undefined,
+    };
+  }
+  if (reserve === "container inspect" && timeout?.read === reserve) {
+    return { attempt: 2, reserve: undefined };
+  }
+  return undefined;
+}
+
 type ReadinessReadContext = {
   readonly deadline: number;
   readonly clock: NativeComposeWaitClock;
-  readonly attempt: 0 | 1;
+  readonly attempt: NativeComposeReadTimeout["attempt"];
 };
 
 async function queryNativeComposeOwned(
@@ -647,7 +675,7 @@ async function queryNativeComposeOwned(
   }: {
     /** Admit the `running` restart-race shapes; see {@link NativeComposeStartupMembership}. */
     readonly transientMembership: boolean;
-    readonly reserveTimeoutRetry?: boolean;
+    readonly reserveTimeoutRetry?: RetryReserve;
     readonly readiness?: ReadinessReadContext;
   } = { transientMembership: false }
 ): Promise<{
@@ -1584,7 +1612,7 @@ export function nativeComposePreSpawnOwnershipTimeoutMs(opts: {
 export function createNativeComposeProbe(
   opts: Pick<NativeComposeOwnershipOptions, "signal" | "timeoutMs"> & {
     /** Leave time to reacquire the proof if a readiness child stalls. */
-    readonly reserveTimeoutRetry?: boolean;
+    readonly reserveTimeoutRetry?: RetryReserve;
     readonly readiness?: ReadinessReadContext;
     /**
      * Private Compose interpolation values (the `HACK_ENV_*` references of a
@@ -1592,6 +1620,8 @@ export function createNativeComposeProbe(
      * logged, returned or serialized.
      */
     readonly privateInterpolationEnv?: Readonly<Record<string, string>>;
+    /** A Docker identity read needs only the caller's transport environment. */
+    readonly transport?: Readonly<Record<string, string>>;
   }
 ): (args: readonly string[]) => Promise<string> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -1616,14 +1646,29 @@ export function createNativeComposeProbe(
   if (!binary) {
     throw probeError("E_NATIVE_COMPOSE_PROBE", "operation");
   }
+  const cwd = nativeComposeDockerDirectory.getStore();
   const environment = { ...process.env, ...opts.privateInterpolationEnv };
-  // A single request can consume at most half the acquisition's remaining
-  // time (or the former probe cap) before the retry. Progressing requests
-  // can still use the whole acquisition.
-  const requestTimeoutMs = (remainingTime: number) =>
-    opts.reserveTimeoutRetry
-      ? Math.min(DEFAULT_TIMEOUT_MS, Math.ceil(remainingTime / 2))
-      : remainingTime;
+  // Preserve the first scan's read budget. After a container inspect stalls,
+  // reserve time for a final full scan only on another container inspect.
+  // Other reads and the final scan can use the entire remaining budget.
+  const requestTimeoutMs = (args: readonly string[], remainingTime: number) => {
+    if (opts.reserveTimeoutRetry === "all") {
+      return Math.min(DEFAULT_TIMEOUT_MS, Math.ceil(remainingTime / 2));
+    }
+    if (
+      opts.reserveTimeoutRetry === "container inspect" &&
+      args[0] === "container" &&
+      args[1] === "inspect"
+    ) {
+      // Most of the remaining window belongs to the retry. A read that
+      // would only finish inside the reserve needs a fresh proof instead.
+      return (
+        remainingTime -
+        Math.min(FINAL_SCAN_RESERVE_MS, Math.floor(remainingTime / 3))
+      );
+    }
+    return remainingTime;
+  };
   const timedOut = (
     args: readonly string[],
     started: number
@@ -1644,6 +1689,7 @@ export function createNativeComposeProbe(
     }
     return timeout;
   };
+  const env = childEnvironment(opts.transport ?? environment);
   const cli = async (args: readonly string[]): Promise<string> => {
     checkInterruption(opts.signal);
     const started = Date.now();
@@ -1651,16 +1697,17 @@ export function createNativeComposeProbe(
     if (remainingTime <= 0) {
       throw probeError("E_NATIVE_COMPOSE_PROBE_TIMEOUT", "timeout");
     }
-    const childTimeoutMs = requestTimeoutMs(remainingTime);
+    const childTimeoutMs = requestTimeoutMs(args, remainingTime);
     let child: Bun.Subprocess<"ignore", "pipe", "pipe">;
     const ownsProcessGroup = process.platform !== "win32";
     try {
       child = Bun.spawn([binary, ...args], {
+        cwd,
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
         detached: ownsProcessGroup,
-        env: childEnvironment(environment),
+        env,
       });
     } catch {
       throw probeError("E_NATIVE_COMPOSE_PROBE", "operation");
@@ -1740,7 +1787,7 @@ export function createNativeComposeProbe(
     }
     const io = new AbortController();
     const stop = () => io.abort();
-    const expires = started + requestTimeoutMs(remainingTime);
+    const expires = started + requestTimeoutMs(args, remainingTime);
     let timeout: NativeComposeOwnershipError | undefined;
     const timer = setTimeout(() => {
       timeout = timedOut(args, started);
@@ -1751,7 +1798,7 @@ export function createNativeComposeProbe(
       const text = await nativeComposeCommandEngineReads({
         plan,
         cli,
-        environment: childEnvironment(environment),
+        environment: env,
         signal: io.signal,
         timeoutMs: remainingTime,
       });

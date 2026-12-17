@@ -103,12 +103,16 @@ import { requireNativeSetup } from "../backends/native-runtime-setup.ts";
 import { CliUsageError } from "../cli/command.ts";
 import { selectedRegistration } from "../cli/selected-checkout.ts";
 import { display } from "../ui/display.ts";
-import { writeLifecycleStopped } from "../ui/lifecycle-closing.ts";
+import {
+  writeLifecycleKillTimeouts,
+  writeLifecycleStopped,
+} from "../ui/lifecycle-closing.ts";
 import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import { psServiceState, renderPs } from "../ui/ps-output.ts";
 import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
+import { readNativeAuthoredKillTimeouts } from "./down-kill-timeouts.ts";
 import { isRecord } from "./guards.ts";
 import {
   NATIVE_AUTHORED_DOWN_NOTES,
@@ -118,6 +122,7 @@ import {
 } from "./native-authored-down-result.ts";
 import { nativeAuthoredFormRefusalMessage } from "./native-authored-form-refusal.ts";
 import { nativeAuthoredImageRefusalDetail } from "./native-authored-image-references.ts";
+import { nativeAuthoredOpenTarget } from "./native-authored-open.ts";
 import {
   nativeAuthoredOpenHostname,
   nativeAuthoredRoute,
@@ -160,6 +165,13 @@ import {
 } from "./native-up-refusals.ts";
 import { scopedHackCommand } from "./printed-shell-command.ts";
 import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
+import {
+  formatRouteStatusLines,
+  inspectRoutesStatus,
+  type RouteCandidate,
+  type RouteServingState,
+  type RouteStatus,
+} from "./route-status.ts";
 import { activeRuntimeEngine } from "./runtime-engine.ts";
 import { runtimeHostMetadataComposeProject } from "./runtime-host-metadata.ts";
 
@@ -754,12 +766,17 @@ async function showStatus(options: {
   readonly json?: boolean;
   readonly psWide?: boolean;
   readonly statusMetadata?: NativeComposeCommandOptions["statusMetadata"];
+  readonly routes?: readonly RouteStatus[];
 }): Promise<void> {
   const { result } = options;
   if (options.json) {
     emitCliResult({
       result: okResult({
-        data: { ...result, ...(await options.statusMetadata?.()) },
+        data: {
+          ...result,
+          ...(await options.statusMetadata?.()),
+          ...(options.routes?.length ? { routes: options.routes } : {}),
+        },
       }),
     });
     return;
@@ -798,6 +815,9 @@ async function showStatus(options: {
     ]),
   });
   noteLostFrontend(result);
+  for (const line of formatRouteStatusLines(options.routes ?? [])) {
+    process.stdout.write(`${line}\n`);
+  }
   const policy = (await options.statusMetadata?.())?.autostart;
   if (policy?.enabled) {
     await display.kv({
@@ -1084,6 +1104,62 @@ async function statusAddressing(input: LifecycleInput): Promise<{
   };
 }
 
+async function inspectNativeAuthoredStatusRoutes(opts: {
+  readonly input: LifecycleInput;
+  readonly result: NativeAuthoredProjectStatus;
+}): Promise<readonly RouteStatus[]> {
+  const candidates: RouteCandidate[] = [];
+  const seen = new Set<string>();
+  if (opts.result.status === "observed") {
+    for (const item of opts.result.items) {
+      if (!item.address || seen.has(item.address)) {
+        continue;
+      }
+      seen.add(item.address);
+      candidates.push({
+        url: item.address,
+        service: item.service,
+        serving: item.state === "running",
+        devHost: URL.parse(item.address)?.hostname ?? undefined,
+      });
+    }
+  }
+  if (candidates.length === 0) {
+    const target = await nativeAuthoredOpenTarget({
+      projectRoot: opts.input.scope.projectRoot,
+      ...(opts.input.scope.branch ? { instance: opts.input.scope.branch } : {}),
+      env: opts.input.env,
+    }).catch(() => null);
+    if (target) {
+      let serving: RouteServingState = "unknown";
+      if (opts.result.status === "observed") {
+        serving = opts.result.items.some(
+          (item) => item.service === target.service && item.state === "running"
+        );
+      } else if (
+        opts.result.status === "not_started" ||
+        opts.result.status === "runtime_not_set_up" ||
+        opts.result.status === "runtime_not_running"
+      ) {
+        serving = false;
+      }
+      candidates.push({
+        url: target.url,
+        service: target.service,
+        serving,
+        devHost: target.devHost,
+      });
+    }
+  }
+  if (candidates.length === 0) {
+    return [];
+  }
+  return await inspectRoutesStatus({
+    routes: candidates,
+    backend: "native",
+  });
+}
+
 async function runStatus(input: LifecycleInput): Promise<number> {
   const observed = await (input.seams.observe ?? nativeAuthoredProjectPs)({
     runtime: input.runtime,
@@ -1103,12 +1179,16 @@ async function runStatus(input: LifecycleInput): Promise<number> {
     ))
       ? { ...observed, frontend: "lost" as const }
       : observed;
+  const routes = input.options.statusMetadata
+    ? await inspectNativeAuthoredStatusRoutes({ input, result })
+    : [];
   await showStatus({
     selection: input.options,
     result,
     json: input.options.json,
     psWide: input.options.psWide,
     statusMetadata: input.options.statusMetadata,
+    routes,
   });
   return 0;
 }
@@ -1213,28 +1293,35 @@ export const NATIVE_AUTHORED_TAKEOVER_NOTES = {
 export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT =
   "The foreground hack up of this project is gone; its graph owner is stopping the project with data retained. Waiting for it to exit.";
 
-/** What `down --json` reports besides the outcome; read before anything is stopped. */
+/** What `down` reports besides the outcome; read before anything is stopped. */
 type DownContext = {
   readonly startedAt: number;
   /** The services of the saved ready run; empty for a text `down`. */
   readonly running: readonly string[];
+  /** The saved run id (when available) so post-stop kill timeouts can be read. */
+  readonly run: string | null;
 };
 
 async function downContext(input: LifecycleInput): Promise<DownContext> {
   const startedAt = performance.now();
   if (!input.options.json) {
-    return { startedAt, running: [] };
+    const run = await nativeAuthoredSelectedRun(input.scope).catch(() => null);
+    return { startedAt, running: [], run };
   }
   // A saved run that cannot be read names no services; the stop or recovery
   // then reports that run itself.
   const saved = await (input.seams.savedRun ?? loadNativeAuthoredProjectRun)(
     input.scope
   ).catch(() => null);
+  const run =
+    saved?.record?.receipt?.review?.provenance?.run ??
+    (await nativeAuthoredSelectedRun(input.scope).catch(() => null));
   return {
     startedAt,
     running: saved
       ? nativeAuthoredRunningServices(saved.record.receipt.readiness)
       : [],
+    run,
   };
 }
 
@@ -1253,10 +1340,20 @@ async function reportDown(
   if (outcome !== "stopped") {
     logger.info({ message: NATIVE_AUTHORED_DOWN_NOTES[outcome] });
   }
+  const ended = outcome === "stopped" || outcome === "recovered";
+  const killTimeouts =
+    ended && context.run
+      ? await readNativeAuthoredKillTimeouts({
+          nativeHome: input.scope.nativeHome,
+          run: context.run,
+        })
+      : [];
   const durationMs = performance.now() - context.startedAt;
   if (!input.options.json) {
     if (outcome === "stopped") {
-      writeLifecycleStopped(durationMs, { retained: true });
+      writeLifecycleStopped(durationMs, { retained: true, killTimeouts });
+    } else if (killTimeouts.length > 0) {
+      writeLifecycleKillTimeouts(killTimeouts);
     }
     return 0;
   }
@@ -1269,6 +1366,7 @@ async function reportDown(
         branch: input.scope.branch,
         outcome,
         running: context.running,
+        killTimeouts,
         durationMs,
       }),
     }),

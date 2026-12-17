@@ -1,4 +1,5 @@
-import { ClosedCliError } from "../lib/cli-result.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
 import { reportNativeStartLeaseWait } from "../lib/native-detached-up.ts";
 import { inspectNativeProjectGraph } from "./native-project-inspect.ts";
@@ -88,6 +89,63 @@ export async function preflightNativeRetainedStartup(opts: {
     ],
   };
 }
+
+/**
+ * The owner can still hold its publication while cleaning up a startup failure.
+ * Only retry the read-only preflight. The failure does not grant permission to
+ * start, retire an owner, or switch to a replacement run (HACK-2774).
+ */
+export async function preflightAfterFailedStart(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly scope: NativeProjectRunScope;
+  readonly run: NativeProjectRun;
+  readonly invoke: typeof invokeNativeRuntime;
+  readonly load: typeof loadNativeProjectRun;
+  readonly signal?: AbortSignal;
+  readonly expiry: AbortSignal;
+}): ReturnType<typeof preflightNativeRetainedStartup> {
+  const { expiry } = opts;
+  const signal = opts.signal ? AbortSignal.any([opts.signal, expiry]) : expiry;
+  while (!signal.aborted) {
+    await verifyNativeRetainedMapping(opts);
+    const preflight = await preflightNativeRetainedStartup({
+      ...opts,
+      projectRoot: opts.scope.projectRoot,
+      signal,
+    }).catch((error: unknown) => {
+      // Expiry can race an actual refusal. Only absorb our canceled read
+      // or a plain owner-running reply. Keep more specific failures intact.
+      if (signal.aborted && error instanceof RetainedStartupCanceled) {
+        return;
+      }
+      if (
+        error instanceof NativeRuntimeRequestError &&
+        error.nativeCauseCode === undefined &&
+        error.stopSignal === undefined &&
+        (error.nativeCode === "graph_foreground_owner_running" ||
+          (signal.aborted && error.nativeCode === undefined))
+      ) {
+        return;
+      }
+      throw error;
+    });
+    if (preflight) {
+      await verifyNativeRetainedMapping(opts);
+      if (!signal.aborted) {
+        return preflight;
+      }
+      break;
+    }
+    await delay(250, undefined, { signal }).catch(() => undefined);
+  }
+  requireActive(opts.signal);
+  throw new HackCliError({
+    code: "E_STARTUP_INCOMPLETE",
+    message:
+      "The last start failed after up returned. Hack could not confirm that it finished stopping. Check hack ps and retry in a few seconds.",
+  });
+}
+
 /** The runtime's refusal of a retained start whose pool another start booted
  * or stopped after its preflight; the run and the pool's identity are
  * unchanged (HACK-2732). */
@@ -230,9 +288,11 @@ export async function confirmRunningRetainedGraph(opts: {
   }
 }
 
+class RetainedStartupCanceled extends ClosedCliError {}
+
 function requireActive(signal: AbortSignal | undefined): void {
   if (signal?.aborted) {
-    throw new ClosedCliError(
+    throw new RetainedStartupCanceled(
       "Native retained startup was canceled; no hooks or runtime start were requested."
     );
   }

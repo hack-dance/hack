@@ -3,7 +3,8 @@
 set -euo pipefail
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/hack-stable-check.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-tar -xzf "$1" -C "$work"
+# A restrictive extraction must still produce a bootable installed agent.
+(umask 077; tar -xzf "$1" -C "$work")
 archives=("$work"/hack-*-release)
 test "${#archives[@]}" = 1
 release=${archives[0]}
@@ -19,7 +20,7 @@ test -x "$release/assets/native/hack-relay-guest"
 test -x "$release/assets/native/hack-storage-root-witness"
 test -x "$release/assets/native/hack-vmm"
 test -x "$release/assets/native/hack-image-store"
-test -x "$release/assets/native/hack-vm-agent"
+test "$(stat -f %Lp "$release/assets/native/hack-vm-agent")" = 700
 test -s "$release/assets/native/native-storage-tool.json"
 test -s "$release/assets/native/provider-pins.json"
 test -s "$release/assets/native/libkrun.dylib"
@@ -44,12 +45,18 @@ mkdir -p "$HOME"
 # The slim installer skips host dependency setup and installs the same relative
 # runtime files as the standard archive installer. Verify the installed bytes.
 bash "$release/install-codex-slim.sh"
+test "$(stat -f %Lp "$HACK_INSTALL_ASSETS/native/hack-vm-agent")" = 755
 # Install a second time: a reinstall must replace the installed files, including
 # the witness that has no owner write permission, and keep bytes and modes.
 bash "$release/install-codex-slim.sh"
 for name in hack-native hack-relay-guest hack-storage-root-witness hack-vmm hack-image-store hack-vm-agent SHA256SUMS native-storage-tool.json provider-pins.json libkrun.dylib libkrunfw.5.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz; do
   cmp "$release/assets/native/$name" "$HACK_INSTALL_ASSETS/native/$name"
-  test "$(stat -f %Lp "$HACK_INSTALL_ASSETS/native/$name")" = "$(stat -f %Lp "$release/assets/native/$name")"
+  mode=$(stat -f %Lp "$release/assets/native/$name")
+  if [ "$name" = hack-vm-agent ]; then
+    test "$mode" = 700
+    mode=755
+  fi
+  test "$(stat -f %Lp "$HACK_INSTALL_ASSETS/native/$name")" = "$mode"
 done
 test "$(find "$HACK_INSTALL_ASSETS/native" -mindepth 1 | wc -l | tr -d ' ')" = 14
 (cd "$HACK_INSTALL_ASSETS/native" && shasum -a 256 hack-vm-agent | cmp - SHA256SUMS)

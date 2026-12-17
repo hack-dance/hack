@@ -42,7 +42,13 @@ export async function inspectNativeComposeContainers<
     const remaining = new Set(batch.map((resource) => resource.id));
     const rows = new Map<string, Record<string, unknown>>();
     for (const line of lines) {
-      const row: unknown = JSON.parse(line);
+      let row: unknown;
+      try {
+        row = JSON.parse(line);
+      } catch {
+        // A parser exception can include private fields from the response.
+        return refuseMembership();
+      }
       if (
         !isRecord(row) ||
         typeof row.id !== "string" ||

@@ -1,5 +1,6 @@
 import { HackCliError } from "./cli-result.ts";
 import { isRecord } from "./guards.ts";
+import type { NativeComposeEngine } from "./native-compose-engine-binding.ts";
 import type {
   NativeComposeIdentity,
   NativeComposeMutation,
@@ -159,12 +160,16 @@ export class NativeComposeDataRemovalError extends HackCliError {
       opts.removed.length === 0 && opts.uncertain.length === 0
         ? "Every data volume is kept."
         : `${count(opts.kept.length)} kept.`;
+    const known =
+      opts.removed.length === 0
+        ? `hack down --remove-data stopped the project but removed no data: ${why}. ${kept}${retry}`
+        : `hack down --remove-data stopped the project and removed ${count(opts.removed.length)}, then stopped: ${why}. ${kept}${retry}`;
     super({
       code: "E_COMPOSE_FAILED",
       message:
-        opts.removed.length === 0
-          ? `hack down --remove-data stopped the project but removed no data: ${why}. ${kept}${unknown}${retry}`
-          : `hack down --remove-data stopped the project and removed ${count(opts.removed.length)}, then stopped: ${why}. ${kept}${unknown}${retry}`,
+        opts.uncertain.length > 0
+          ? `hack down --remove-data stopped the project. Confirmed removal of ${count(opts.removed.length)}. ${kept}${unknown} Check the original Docker daemon before retrying.`
+          : known,
       detail: {
         removedVolumes: [...opts.removed],
         keptVolumes: [...opts.kept],
@@ -185,6 +190,7 @@ export type NativeComposeDataRemoval = {
  * naming what was removed and what is kept.
  */
 export async function removeNativeComposeStoppedData(opts: {
+  readonly assertEngine: NativeComposeEngine["assertCurrent"];
   readonly identity: NativeComposeIdentity;
   readonly mutation: NativeComposeMutation;
   readonly signal: AbortSignal;
@@ -194,8 +200,19 @@ export async function removeNativeComposeStoppedData(opts: {
   const removed: string[] = [];
   const uncertain: string[] = [];
   let targets: readonly NativeComposeRetainedVolume[] = [];
-  const check = (target: NativeComposeRetainedVolume, signal: AbortSignal) =>
-    engine.check({ identity: opts.identity, target, signal });
+  const check = async (
+    target: NativeComposeRetainedVolume,
+    signal: AbortSignal
+  ) => {
+    const result = await engine.check({
+      identity: opts.identity,
+      target,
+      signal,
+    });
+    // An empty replacement must not acknowledge an earlier uncertain removal.
+    await opts.assertEngine({ signal });
+    return result;
+  };
   try {
     await opts.mutation.removeRetainedData({
       verify: async (all) => {
@@ -213,16 +230,27 @@ export async function removeNativeComposeStoppedData(opts: {
         } catch (error) {
           // The engine may have removed it before the probe failed or was
           // cancelled. A fresh, bounded check decides; only "absent" counts.
-          const after = await check(
-            target,
-            AbortSignal.timeout(RECONCILE_TIMEOUT_MS)
-          ).catch(() => null);
+          const signal = AbortSignal.timeout(RECONCILE_TIMEOUT_MS);
+          const after = await opts
+            .assertEngine({ signal })
+            .then(() => check(target, signal))
+            .catch(() => null);
           if (after !== "absent") {
             if (after === null) {
               uncertain.push(target.name);
             }
             throw error;
           }
+          removed.push(target.name);
+          return;
+        }
+        // A successful reply followed by a changed identity is ambiguous.
+        // Do not reconcile that mismatch against another inventory.
+        try {
+          await opts.assertEngine();
+        } catch (error) {
+          uncertain.push(target.name);
+          throw error;
         }
         removed.push(target.name);
       },
@@ -248,12 +276,17 @@ export async function removeNativeComposeStoppedData(opts: {
  * `NativeComposeMutation.forgetAbsentRetainedData`). Returns their names.
  */
 export async function forgetNativeComposeAbsentData(opts: {
+  readonly assertEngine: NativeComposeEngine["assertCurrent"];
   readonly mutation: NativeComposeMutation;
   readonly signal: AbortSignal;
   readonly engine?: NativeComposeDataVolumeEngine;
 }): Promise<readonly string[]> {
   const engine = opts.engine ?? dockerNativeComposeDataVolumes;
   return await opts.mutation.forgetAbsentRetainedData({
-    absent: (targets) => engine.absent({ targets, signal: opts.signal }),
+    absent: async (targets) => {
+      const absent = await engine.absent({ targets, signal: opts.signal });
+      await opts.assertEngine();
+      return absent;
+    },
   });
 }

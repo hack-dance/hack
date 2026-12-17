@@ -5,8 +5,8 @@ use hack_vm_agent::{
     bootstrap::{BootstrapOps, atomic_write_file, format_rosetta_registration},
     container::{
         ContainerExecInput, ContainerExecOutcome, ContainerFreezeOutcome, ContainerOps,
-        ContainerRunInput, ContainerRunOutcome, ContainerStartInput, ContainerStartOutcome,
-        ContainerStopOutcome,
+        ContainerRunInput, ContainerRunOutcome, ContainerStartGenOutcome, ContainerStartInput,
+        ContainerStartOutcome, ContainerStopOutcome, ContainerWaitOutcome,
     },
     daemon::{DaemonOps, DaemonProcess, OsDaemonProcess},
     fs_notify::OsFsNotify,
@@ -16,11 +16,13 @@ use hack_vm_agent::{
     system::SystemOps,
 };
 use hack_vm_protocol::{
-    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_DAEMON,
-    CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerSummary, DaemonKind,
-    DaemonLifecycle, Error, Request, Response,
+    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST,
+    CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_DAEMON,
+    CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerStopSignal, ContainerSummary,
+    DaemonKind, DaemonLifecycle, Error, Request, Response,
     client::{
-        ContainerExecSpec, ContainerRunSpec, ContainerStartSpec, DaemonState, GuestClient, Session,
+        ContainerExecSpec, ContainerRunSpec, ContainerStartSpec,
+        ContainerWaitOutcome as ClientContainerWaitOutcome, DaemonState, GuestClient, Session,
         SocketReady,
     },
     read_frame, write_frame,
@@ -585,6 +587,39 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
                 id: "denied-web".into(),
                 grace_ms: 1_000,
             },
+            Request::ContainerStartGen {
+                id: "denied-web".into(),
+                erofs_devices: vec!["/dev/vda".into()],
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: "/".into(),
+                memory_max_mib: 64,
+            },
+            Request::ContainerWait {
+                id: "denied-web".into(),
+                generation: 1,
+                timeout_ms: 100,
+            },
+            Request::ContainerStopWithSignal {
+                id: "denied-web".into(),
+                grace_ms: 1_000,
+                signal: ContainerStopSignal::Int,
+            },
+            Request::ContainerStopKeepStateWithSignal {
+                id: "denied-web".into(),
+                grace_ms: 1_000,
+                signal: ContainerStopSignal::Int,
+            },
+            Request::ContainerWaitReady {
+                id: "denied-web".into(),
+                generation: 1,
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: "/".into(),
+                timeout_ms: 100,
+                interval_ms: 20,
+                probe_timeout_ms: 50,
+            },
             Request::TcpForwardStart {
                 vsock_port: 5100,
                 guest_port: 8080,
@@ -617,7 +652,10 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
             | CAP_POWER
             | CAP_FS_NOTIFY
             | CAP_CONTAINER
-            | CAP_CONTAINER_PERSIST,
+            | CAP_CONTAINER_PERSIST
+            | CAP_CONTAINER_WAIT
+            | CAP_CONTAINER_STOP_SIGNAL
+            | CAP_CONTAINER_WAIT_READY,
         ALL_CAPABILITIES
     );
 
@@ -741,6 +779,7 @@ fn persistent_containers_and_tcp_forward_end_to_end() {
     #[derive(Clone)]
     struct FakeSlot {
         pid: u32,
+        generation: u64,
         frozen: bool,
         memory_bytes: u64,
     }
@@ -748,6 +787,7 @@ fn persistent_containers_and_tcp_forward_end_to_end() {
     struct StatefulContainerRuntime {
         slots: Mutex<BTreeMap<String, FakeSlot>>,
         next_pid: AtomicUsize,
+        next_generation: AtomicUsize,
         stop_all_calls: AtomicUsize,
     }
 
@@ -756,6 +796,7 @@ fn persistent_containers_and_tcp_forward_end_to_end() {
             Arc::new(Self {
                 slots: Mutex::new(BTreeMap::new()),
                 next_pid: AtomicUsize::new(100),
+                next_generation: AtomicUsize::new(1),
                 stop_all_calls: AtomicUsize::new(0),
             })
         }
@@ -770,24 +811,60 @@ fn persistent_containers_and_tcp_forward_end_to_end() {
             &self,
             input: &ContainerStartInput,
         ) -> io::Result<ContainerStartOutcome> {
+            let started = self.start_container_gen(input)?;
+            Ok(ContainerStartOutcome {
+                pid: started.pid,
+                erofs_mount_us: started.erofs_mount_us,
+                overlay_mount_us: started.overlay_mount_us,
+                start_us: started.start_us,
+            })
+        }
+
+        fn start_container_gen(
+            &self,
+            input: &ContainerStartInput,
+        ) -> io::Result<ContainerStartGenOutcome> {
             let mut slots = self.slots.lock().unwrap();
             if slots.contains_key(&input.id) {
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists));
             }
             let pid = self.next_pid.fetch_add(1, Ordering::SeqCst) as u32;
+            let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) as u64;
             slots.insert(
                 input.id.clone(),
                 FakeSlot {
                     pid,
+                    generation,
                     frozen: false,
                     memory_bytes: 4 * 1024 * 1024,
                 },
             );
-            Ok(ContainerStartOutcome {
+            Ok(ContainerStartGenOutcome {
                 pid,
+                generation,
                 erofs_mount_us: 310,
                 overlay_mount_us: 140,
                 start_us: 1_050,
+            })
+        }
+
+        fn wait_container(
+            &self,
+            id: &str,
+            generation: u64,
+            _timeout_ms: u32,
+        ) -> io::Result<ContainerWaitOutcome> {
+            let slots = self.slots.lock().unwrap();
+            let Some(slot) = slots.get(id) else {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            };
+            if slot.generation != generation {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            Ok(ContainerWaitOutcome {
+                exited: true,
+                exit_code: 0,
+                wait_us: 45,
             })
         }
 
@@ -1070,6 +1147,42 @@ fn persistent_containers_and_tcp_forward_end_to_end() {
     assert!(session.tcp_forward_stop(5100).unwrap().stopped);
     assert!(!session.tcp_forward_stop(5100).unwrap().stopped);
 
+    // Start an init container with generation-bound ContainerStartGen + ContainerWait.
+    let init_job = session
+        .container_start_gen(ContainerStartSpec {
+            id: "migrate".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/true".into()],
+            env: vec![],
+            workdir: "/".into(),
+            memory_max_mib: 64,
+        })
+        .unwrap();
+    assert_eq!(init_job.id, "migrate");
+    assert!(init_job.generation >= 1);
+    assert_eq!(
+        session
+            .container_wait("migrate", init_job.generation, 1_000)
+            .unwrap(),
+        ClientContainerWaitOutcome::Exited {
+            id: "migrate".into(),
+            generation: init_job.generation,
+            exit_code: 0,
+            wait_us: 45,
+        }
+    );
+    assert_eq!(
+        session
+            .container_wait("migrate", init_job.generation + 1, 1_000)
+            .unwrap(),
+        ClientContainerWaitOutcome::Conflict
+    );
+    assert_eq!(
+        session.container_wait("missing", 1, 1_000).unwrap(),
+        ClientContainerWaitOutcome::Absent
+    );
+    let _ = session.container_stop("migrate", 500).unwrap();
+
     // Start another forwarder and leave both `web` and forwarder 5101 active across shutdown.
     assert!(session.tcp_forward_start(5101, 8081).unwrap().active);
     session.shutdown(false).unwrap();
@@ -1080,4 +1193,201 @@ fn persistent_containers_and_tcp_forward_end_to_end() {
     assert_eq!(runtime.stop_all_calls.load(Ordering::SeqCst), 1);
     assert!(runtime.slots.lock().unwrap().is_empty());
     assert_eq!(forwards.stops.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn serve_listener_eight_parked_waiters_cap_ninth_and_keep_ps_stop_shutdown_responsive() {
+    use std::sync::Condvar;
+
+    struct CappedWaitRuntime {
+        state: Mutex<(usize, bool, bool)>, // (active_waiters, stopped, closed)
+        cv: Condvar,
+    }
+    impl CappedWaitRuntime {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new((0, false, false)),
+                cv: Condvar::new(),
+            })
+        }
+        fn wait_until_parked(&self, target: usize, timeout: Duration) -> bool {
+            let deadline = std::time::Instant::now() + timeout;
+            let mut g = self.state.lock().unwrap();
+            while g.0 < target {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    return false;
+                }
+                let (next, _) = self.cv.wait_timeout(g, rem).unwrap();
+                g = next;
+            }
+            true
+        }
+    }
+    impl ContainerOps for CappedWaitRuntime {
+        fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn start_container_gen(
+            &self,
+            _input: &ContainerStartInput,
+        ) -> io::Result<ContainerStartGenOutcome> {
+            Ok(ContainerStartGenOutcome {
+                pid: 400,
+                generation: 1,
+                erofs_mount_us: 10,
+                overlay_mount_us: 10,
+                start_us: 20,
+            })
+        }
+        fn wait_container(
+            &self,
+            _id: &str,
+            generation: u64,
+            timeout_ms: u32,
+        ) -> io::Result<ContainerWaitOutcome> {
+            if generation != 1 {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            let mut g = self.state.lock().unwrap();
+            if g.2 {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            if g.1 {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            if g.0 >= 8 {
+                return Err(io::Error::from(io::ErrorKind::OutOfMemory));
+            }
+            g.0 += 1;
+            self.cv.notify_all();
+            let deadline = std::time::Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            let res = loop {
+                if g.2 {
+                    break Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+                if g.1 {
+                    break Err(io::Error::from(io::ErrorKind::NotFound));
+                }
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break Ok(ContainerWaitOutcome {
+                        exited: false,
+                        exit_code: 0,
+                        wait_us: 10,
+                    });
+                }
+                let (next, _) = self.cv.wait_timeout(g, rem).unwrap();
+                g = next;
+            };
+            g.0 = g.0.saturating_sub(1);
+            self.cv.notify_all();
+            res
+        }
+        fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+            let g = self.state.lock().unwrap();
+            if g.1 {
+                return Ok(Vec::new());
+            }
+            Ok(vec![ContainerSummary {
+                id: "init-job".into(),
+                pid: 400,
+                state: "running".into(),
+                exit_code: 0,
+                memory_current_bytes: 1024,
+            }])
+        }
+        fn stop_container(&self, _id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+            let mut g = self.state.lock().unwrap();
+            g.1 = true;
+            self.cv.notify_all();
+            Ok(ContainerStopOutcome {
+                exit_code: 0,
+                stop_us: 15,
+            })
+        }
+        fn close_admission(&self) {
+            let mut g = self.state.lock().unwrap();
+            g.2 = true;
+            self.cv.notify_all();
+        }
+        fn stop_all_containers(&self) -> bool {
+            self.close_admission();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut g = self.state.lock().unwrap();
+            while g.0 > 0 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    return false;
+                }
+                let (next, _) = self.cv.wait_timeout(g, rem).unwrap();
+                g = next;
+            }
+            true
+        }
+    }
+
+    let env = TestEnv::new("wcap");
+    let sock = PathBuf::from(format!("/tmp/hva-wcap-{}.sock", std::process::id()));
+    let _ = fs::remove_file(&sock);
+    let runtime = CappedWaitRuntime::new();
+    let agent = Arc::new(
+        Agent::from_proc(env.clone())
+            .unwrap()
+            .with_containers(runtime.clone()),
+    );
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = thread::spawn(move || serve_listener(listener, agent));
+
+    // Park 8 concurrent blocking ContainerWait sessions over real serve_listener connections.
+    let mut parked = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let sock_clone = sock.clone();
+        parked.push(thread::spawn(move || {
+            let stream = UnixStream::connect(&sock_clone).unwrap();
+            let mut sess = Session::ready(&stream, Duration::from_secs(5)).unwrap();
+            sess.container_wait("init-job", 1, 10_000).unwrap()
+        }));
+    }
+    assert!(
+        runtime.wait_until_parked(8, Duration::from_secs(3)),
+        "all 8 waiter sessions must park inside serve_listener"
+    );
+
+    // 9th ContainerWait on a fresh connection receives Full immediately.
+    {
+        let s9 = UnixStream::connect(&sock).unwrap();
+        let mut sess9 = Session::ready(&s9, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            sess9.container_wait("init-job", 1, 5_000).unwrap(),
+            ClientContainerWaitOutcome::Full
+        );
+    }
+
+    // Fresh control connections for `ps`, `stop`, and `shutdown` all remain responsive.
+    {
+        let s_ps = UnixStream::connect(&sock).unwrap();
+        let mut sess_ps = Session::ready(&s_ps, Duration::from_secs(2)).unwrap();
+        let ps = sess_ps.container_ps().unwrap();
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].id, "init-job");
+    }
+    {
+        let s_stop = UnixStream::connect(&sock).unwrap();
+        let mut sess_stop = Session::ready(&s_stop, Duration::from_secs(2)).unwrap();
+        let stopped = sess_stop.container_stop("init-job", 100).unwrap();
+        assert_eq!(stopped.id, "init-job");
+    }
+
+    for handle in parked {
+        assert_eq!(handle.join().unwrap(), ClientContainerWaitOutcome::Absent);
+    }
+
+    {
+        let s_shut = UnixStream::connect(&sock).unwrap();
+        let mut sess_shut = Session::ready(&s_shut, Duration::from_secs(2)).unwrap();
+        sess_shut.shutdown(false).unwrap();
+    }
+    server.join().unwrap().unwrap();
+    let _ = fs::remove_file(&sock);
 }

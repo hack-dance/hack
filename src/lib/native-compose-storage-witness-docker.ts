@@ -19,6 +19,7 @@ import {
   nativeComposeEffectRefusal,
   retainNativeComposeEffectRefusal,
 } from "./native-compose-effect-diagnostics.ts";
+import { nativeComposeDockerDirectory } from "./native-compose-engine-identity.ts";
 import {
   assertNativeComposeMaterialAuthority,
   type NativeComposeGenerationStore,
@@ -1375,6 +1376,7 @@ export async function runNativeComposeStorageDockerCommand(supplied: {
         ...opts.args,
       ],
       {
+        cwd: nativeComposeDockerDirectory.getStore(),
         privateIo: io.descriptors,
         timeoutMs: record ? boundaryDeadline - performance.now() : timeoutMs,
         signal,

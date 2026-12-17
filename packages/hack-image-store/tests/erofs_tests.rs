@@ -1,11 +1,11 @@
 use hack_image_store::{
     EROFS_BLKSZBITS_4K, EROFS_BLKSZBITS_16K, EROFS_BLOCK_SIZE, EROFS_BLOCK_SIZE_4K,
     EROFS_BLOCK_SIZE_16K, EROFS_FEATURE_COMPAT_SB_CHKSUM, EROFS_SUPER_MAGIC_V1, EROFS_SUPER_OFFSET,
-    ErofsBlockSize, ErofsBuildLimits, ErofsBuildOptions, ErofsReadLimits, ErofsTreeBuilder,
-    StoreError, WhiteoutMode, build_erofs_from_tar_reader, erofs_crc32c, list_erofs_dir,
-    list_erofs_dir_with_limits, read_erofs_file, read_erofs_file_with_limits, sanitize_tar_path,
-    verify_erofs_header, verify_erofs_header_with_block_size, verify_erofs_image,
-    verify_erofs_image_with_limits,
+    ErofsBlockSize, ErofsBuildLimits, ErofsBuildOptions, ErofsReadLimits, ErofsStreamWriter,
+    ErofsTreeBuilder, StoreError, WhiteoutMode, build_erofs_from_tar_reader, erofs_crc32c,
+    list_erofs_dir, list_erofs_dir_with_limits, read_erofs_file, read_erofs_file_with_limits,
+    sanitize_tar_path, verify_erofs_header, verify_erofs_header_with_block_size,
+    verify_erofs_image, verify_erofs_image_with_limits,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -1169,4 +1169,94 @@ fn erofs_readers_and_verifier_enforce_explicit_read_limits() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opaque_markers_discard_hidden_directory_metadata_in_either_order() {
+    let dir = temp_test_dir("squash-implicit-parents");
+    let lower = build_tar_bytes(|tar| {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o700);
+        header.set_uid(501);
+        header.set_gid(502);
+        header.set_size(0);
+        header.set_cksum();
+        tar.append_data(&mut header, "tree/branch", &[][..])
+            .unwrap();
+        append_regular_file(tar, "tree/branch/old", b"hidden", 0o644);
+    });
+    for block_size in [ErofsBlockSize::Kib4, ErofsBlockSize::Kib16] {
+        let build = |base: bool, marker: &str, first: bool| {
+            let upper = build_tar_bytes(|tar| {
+                if first {
+                    append_regular_file(tar, marker, b"", 0o644);
+                }
+                append_regular_file(tar, "tree/branch/new", b"keep", 0o644);
+                if !first && !marker.is_empty() {
+                    append_regular_file(tar, marker, b"", 0o644);
+                }
+            });
+            let path = dir.join("squashed.erofs");
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let opts = ErofsBuildOptions {
+                block_size,
+                ..Default::default()
+            };
+            let mut writer = ErofsStreamWriter::new(file, opts).unwrap();
+            if base {
+                writer.ingest_oci_layer_squashed(&lower[..]).unwrap();
+            }
+            writer.ingest_oci_layer_squashed(&upper[..]).unwrap();
+            writer.finish(b"same seed").unwrap();
+            verify_erofs_image(&path).unwrap();
+            assert_eq!(read_erofs_file(&path, "tree/branch/new").unwrap(), b"keep");
+            assert!(read_erofs_file(&path, "tree/branch/old").is_err());
+            fs::read(&path).unwrap()
+        };
+        // A missing directory entry in the upper tar creates an implicit directory.
+        // Its mode, uid and gid must match a clean build with no hidden lower tree.
+        let expected = build(false, "", false);
+        for marker in ["tree/.wh..wh..opq", "tree/.wh.branch", ".wh.tree"] {
+            for first in [true, false] {
+                let actual = build(true, marker, first);
+                assert!(
+                    actual == expected,
+                    "{block_size:?}, {marker}, first={first}"
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn regular_archives_allow_write_only_output_after_replacing_a_file() {
+    let dir = temp_test_dir("write-only-archive");
+    let raw = build_tar_bytes(|tar| {
+        append_regular_file(tar, "a", b"old", 0o644);
+        append_regular_file(tar, "b", b"live", 0o644);
+        append_regular_file(tar, "a", b"new", 0o644);
+    });
+    for block_size in [ErofsBlockSize::Kib4, ErofsBlockSize::Kib16] {
+        let path = dir.join("single.erofs");
+        let file = fs::File::create(&path).unwrap();
+        let opts = ErofsBuildOptions {
+            block_size,
+            ..Default::default()
+        };
+        let mut writer = ErofsStreamWriter::new(file, opts).unwrap();
+        writer.ingest_tar_archive(&raw[..]).unwrap();
+        writer.finish(b"one layer").unwrap();
+        verify_erofs_image(&path).unwrap();
+        assert_eq!(read_erofs_file(&path, "a").unwrap(), b"new");
+        assert_eq!(read_erofs_file(&path, "b").unwrap(), b"live");
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

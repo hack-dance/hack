@@ -7,7 +7,7 @@ export type NativeComposeReadTimeout = {
   readonly target_count?: number;
   readonly duration_ms: number;
   readonly remaining_ms: number;
-  readonly attempt: 0 | 1;
+  readonly attempt: 0 | 1 | 2;
 };
 
 const timeouts = new WeakMap<object, NativeComposeReadTimeout>();
@@ -19,7 +19,7 @@ export function recordNativeComposeReadTimeout(opts: {
   readonly args: readonly string[];
   readonly durationMs: number;
   readonly remainingMs: number;
-  readonly attempt: 0 | 1;
+  readonly attempt: NativeComposeReadTimeout["attempt"];
 }): void {
   const [kind, action] = opts.args;
   if (

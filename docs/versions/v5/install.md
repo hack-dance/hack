@@ -26,11 +26,20 @@ hack --version
 "$HOME/.hack-next/bin/hack-next" --version
 ```
 
+If an older build prints a blank help page, try `NO_COLOR=1 hack --help` or
+`NO_COLOR=1 "$HOME/.hack-next/bin/hack-next" --help` for the prerelease.
+This skips the external formatter. New builds print help directly.
+
 If a candidate install stops before the new version is selected, check
 `"$HOME/.hack-next/bin/hack-next" --manager status` and keep both versions.
 Follow the [candidate recovery steps](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md)
 for your manager version. Deleting an older version can also remove the
 data a newer version uses.
+
+New macOS installs with a v3 receipt tolerate a changed device number after
+a restart. If an older manager refuses the root, preserve it and follow
+[the macOS recovery steps](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#after-a-macos-restart).
+Do not edit the receipts.
 
 Newer Apple Silicon prereleases can choose an engine by project when both
 the manager and the bundle support it. They check explicit settings and
@@ -109,6 +118,11 @@ then the requested release's `hack-<version>-SHA256SUMS` file from GitHub.
 The first version argument takes precedence over `HACK_INSTALL_TAG` and
 `HACK_INSTALL_VERSION`. If you omit all three, it uses the release that
 supplied the installer. The same rules apply to `hack-codex-install.sh`.
+
+When a Mac release includes the native runtime, both installers and the v5
+`hack update` command set the guest agent to mode `0755` inside the private
+`0700` native directory. This lets Hack verify the agent at startup even if
+you unpacked the archive with `umask 077`.
 
 `HACK_RELEASE_BASE_URL` changes the archive URL only. For an offline mirror,
 set it along with `HACK_INSTALL_VERSION` and `HACK_INSTALL_SHA256`. Use the

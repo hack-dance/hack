@@ -268,6 +268,65 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "update-backups",
+    module: "UpdateBackups",
+    states: 152,
+    invariant: "KeepOnlyCopy",
+    fields: [
+      'live = "nested"',
+      'copy = "removed"',
+      'step = "done"',
+      'receipt = "expired"',
+    ],
+    additionalControls: [
+      {
+        name: "presence",
+        negative: true,
+        invariant: "KeepOnlyCopy",
+        fields: [
+          'live = "link"',
+          'copy = "removed"',
+          'step = "done"',
+          'receipt = "expired"',
+        ],
+      },
+      {
+        name: "identity",
+        negative: true,
+        invariant: "KeepReplacement",
+        fields: [
+          'live = "valid"',
+          'copy = "foreignRemoved"',
+          'step = "done"',
+          'receipt = "expired"',
+        ],
+      },
+      {
+        name: "expiry-reachable",
+        negative: true,
+        invariant: "NoExpiry",
+        fields: [
+          'live = "valid"',
+          'copy = "removed"',
+          'step = "done"',
+          'receipt = "expired"',
+        ],
+      },
+      {
+        name: "restore-reachable",
+        negative: true,
+        invariant: "NoRestoreRetry",
+        fields: [
+          'live = "valid"',
+          'copy = "restored"',
+          'step = "kept"',
+          'receipt = "displaced"',
+          "retried = TRUE",
+        ],
+      },
+    ],
+  },
+  {
     name: "native-upgrade-home",
     module: "UpgradeHome",
     states: 219,

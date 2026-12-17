@@ -102,6 +102,7 @@ const spec = defineCommand({
     "Refusals (installation left unchanged):",
     "- Refuses Homebrew installs (`brew upgrade hack-dance/tap/hack` or `brew reinstall hack-dance/tap/hack`), symlinks, local-dev wrappers, candidate launchers (`hack-next` / `hack-v5`), and non-writable binaries or directories.",
     "- Refuses downgrades via `--tag` (use `hack-install.sh` with `HACK_INSTALL_TAG`), missing platform assets, missing out-of-archive SHA-256 digests, checksum/version/companion handshake mismatches, and non-regular installation targets.",
+    "- Use a real assets directory containing only directories and regular files. Move symlinks and special files outside it. Its parent must be writable for backups.",
     "",
     "Backups & retention:",
     "- Backups are written to private 0700 `.hack-update-backup-*` directories beside the assets directory (default `~/.hack/`, or `dirname(HACK_ASSETS_DIR)`), each with a 0600 `manifest.json`.",

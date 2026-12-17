@@ -22,7 +22,7 @@ service, have their own codes.
 | Command | Supported on native | Refusal for unsupported forms | What a Compose project can use that native lacks |
 | --- | --- | --- | --- |
 | `hack up` | Whole project or selected services from a Compose file, in the foreground, with `--detach`, or with `--json` (detached) | `E_USAGE` for `--target`; authored native projects still refuse service selection | See the configuration gaps below. |
-| `hack restart` | Whole project in the foreground. Detached restart through `--json` on Compose-backed projects and, on macOS, on authored projects. | `E_USAGE` for service selection or `--target` on Compose-backed projects. Authored projects return `E_NATIVE_PROJECT_UNSUPPORTED` for those forms. The parser rejects `--detach` on either backend. | Restart selected services. |
+| `hack restart` | Whole project. A running instance keeps its foreground or background mode. `--json` requests a detached restart in either format. | `E_USAGE` for service selection or `--target` on Compose-backed projects. Authored projects return `E_NATIVE_PROJECT_UNSUPPORTED` for those forms. The parser rejects `--detach` on either backend. | Restart selected services. |
 | `hack down`, `hack down --recover` | Whole-project stop and explicit recovery for an interrupted native run, plain or with `--json`. For an authored project the JSON result adds `data.outcome` ([JSON forms](../reference/native-authored-commands.md)) | `E_NATIVE_PROJECT_UNSUPPORTED` for authored env/profile overrides | Native recovery applies to native owners. |
 | `hack ps` | Status and `--json` | `E_NATIVE_PROJECT_UNSUPPORTED` for an authored `ps --profile` | Select Compose profiles when listing services. |
 | `hack logs` | Finite snapshots and live follow under verification. Compose-backed projects accept a service name or all services. Authored projects require one service. | `E_USAGE` for `--loki`, `--services`, `--query`, `--until` and `--pretty`. Authored projects without a service return `E_NATIVE_PROJECT_UNSUPPORTED`. | Query Loki history, choose several services with `--services`, and use Compose log formatting and line-size controls. |
@@ -58,11 +58,11 @@ for other frontend operations.
 - Authored native startup uses `HACK_COMPOSE_STARTUP_TIMEOUT_MS` with a
   90,000 ms default and a 300,000 ms maximum. Out-of-range values give
   `E_USAGE`. This is separate from the detached launcher ceiling.
-- For a native-format project, `native.startTimeoutSeconds` sets the whole-start
-  deadline of `up` and `restart` when `HACK_COMPOSE_STARTUP_TIMEOUT_MS` is not
-  set (the variable wins, and `config validate` says so). The native engine
-  allows at most 300 seconds there: a larger value gives `E_CONFIG_INVALID`
-  naming the cap, and `config validate` warns. Stop and recovery keep the
+- For a native-format project, `native.startTimeoutSeconds` sets the deadline
+  for the entire start during `up` or `restart`. Use whole seconds from 60 to 300.
+  `HACK_COMPOSE_STARTUP_TIMEOUT_MS` overrides this setting for the invocation.
+  Without that override, a value above 300 seconds gives `E_CONFIG_INVALID`
+  and `config validate` warns. Stop and recovery keep the
   host budget. The Compose backend does not apply it and says so.
 - If a start is cut off before the virtual machine is ready (for example the
   terminal is closed or the process is killed), the next start stops the
@@ -100,8 +100,8 @@ for other frontend operations.
   [exec recovery](../guides/native-candidate.md#normal-native-exec).
 - Changing the env overlay, profiles or target of a project that is already
   running. Stop it and start it again.
-- Starting or restarting single services. Native starts and restarts the whole
-  project.
+- Restarting individual services. Both project formats restart as a whole.
+  Only a project with a Compose file can start selected services with `up`.
 - UDP ports. Only TCP ports with an explicit host port are published.
 - Automatic restart for services that publish a port.
 
@@ -123,10 +123,11 @@ Details and the exact checks:
 
 ## Other limits
 
-- **Shared machine.** Projects the pool was started with share its VM resources.
-  A pool accepts up to eight project shares. If a running pool does not share
-  a project root, `hack up` refuses it until the pool is stopped and the share
-  is added for the next boot.
+- **Shared machine.** Projects can run together in one VM with up to eight
+  shared project folders. With a Compose file, `up` can restart an idle pool
+  to add an approved folder. If other projects use the pool, run `down` in
+  each first. If the pool is starting or stopping, wait and retry. A
+  native-format start keeps the folders of an existing VM.
 - **Images that declare a volume.** Some images, such as the stock Redis and
   database images, declare a data folder with `VOLUME`. On native the service must
   mount a named volume at that path, for example `redis-data:/data`. Without one

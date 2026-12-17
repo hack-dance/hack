@@ -205,9 +205,12 @@ bundled `hack-cli` directly or create a private `HACK_HOME` to test Compose.
 | Native (Apple Silicon macOS) | `HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | The receipt-owned `cli-home` and `native-home` | Native routing, set up through [the native backend reference](native-candidate.md) |
 | Compose | `HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | Your own `HACK_HOME` (default `~/.hack`) and `HACK_GLOBAL_CONFIG_PATH` | Your existing global Caddy, CoreDNS and local CA |
 
-Projects and linked worktrees the native pool was started with can run together
-and share that pool's VM and HTTPS router. Add another project root while the
-pool is stopped. A start from an unshared root is refused while the pool runs; see [one pool, several project roots](native-candidate.md#explicit-writable-development-source).
+Projects and linked worktrees can share the native pool's VM and HTTPS router.
+For a project with a Compose file, `up` can restart an idle pool to add an
+approved project folder. If other projects use the pool, run
+`"$HOME/.hack-next/bin/hack-next" down` in each first. A native-format start
+keeps the folders of an existing VM.
+See [one pool, several project roots](native-candidate.md#explicit-writable-development-source).
 
 With `HACK_RUNTIME_BACKEND=compose`, `hack-next` verifies the selected bundle as
 usual and then runs its `hack-cli` on the Compose backend. It keeps your Hack home,

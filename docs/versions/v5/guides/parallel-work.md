@@ -3,9 +3,12 @@
 A project can have more than one running copy. Each copy is an **instance**. A
 second copy for another branch is a **branch instance**: it has its own
 containers, its own addresses and its own logs, and it runs beside the main one.
-`hack up` in a linked git worktree starts one, named after its branch.
+With a Compose file, `hack up` in a linked Git worktree uses the checked-out
+branch when `worktree.auto_branch` is enabled (the default). Use `--branch`
+to override it. For a native-format project on the native engine, pass
+`--branch <name>` to [select a branch instance](#native-backend).
 
-Start from a configured repository. Read
+This example uses a project with a Compose file. Read
 [Worktrees and watchers](../../guides/development-runtime-safety.md) before choosing
 shared or per-worktree files.
 
@@ -17,8 +20,8 @@ hack open
 hack ps
 ```
 
-A linked worktree selects a branch instance automatically, named after the branch,
-with its own hostnames such as `api.review-work.<project>.hack.local`. In a detached
+The branch instance has its own hostnames such as
+`api.review-work.<project>.hack.local`. In a detached
 linked worktree without `--branch`, `hack ps` (Compose and native) and native
 `hack status` list the base instance and every branch instance and mark which one
 this checkout maps to (Compose `hack status` lists registered projects and their
@@ -54,17 +57,20 @@ cleanup skips removal rather than guessing which files are unused.
 
 ## Native backend
 
-For Compose-backed projects on native, an attached linked worktree selects its
-branch automatically with `worktree.auto_branch` enabled. Use `--branch` to
-override selection. An exact writable source root must be available to the
-pool when the workload requires it. Projects the pool was started with can
-run together. A running pool refuses an unshared root until it is stopped. See [source sharing](../../guides/native-candidate.md#explicit-writable-development-source).
+Projects and worktrees can run together when the VM shares their required
+folders. With a Compose file, `up` restarts an idle pool to add a worktree
+folder you've approved. If other projects use the pool, run `down` in each
+first. If the pool is starting or stopping, wait for it to finish and retry.
+You can also [prepare several folders before the next boot](../native/setup.md#https-routes-and-source-sharing).
+
+For a native-format project, `up` keeps the folders of an existing VM.
 Authored native configuration uses its [explicit branch selector](https://github.com/hack-dance/hack/blob/next/docs/reference/native-authored-commands.md).
+Without `--branch`, the command selects the base instance and refuses a
+route that resolves to the worktree branch.
+
 A native-format project with its one route starts a branch instance with
 `hack up --branch <name>` on its own hosts: `https://<name>.<project>.<domain>`,
 and `https://<name>.<project>.hack.gy` with `oauth.enabled`. The base and the
 branch instance each hold their own HTTPS lease; `hack down --branch <name>`
 stops only the branch instance, and `hack open --branch <name>` gives its
-address. In a linked worktree, start it with `--branch`: the branch instance
-the worktree selects by itself is not served with a route yet. See
-[Native start](../native/start.md).
+address. See [Native start](../native/start.md).

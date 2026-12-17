@@ -56,10 +56,10 @@ Project file format (native-format `.hack/hack.config.json` with
 - **Not a sandbox.** It is a way to run a Compose file without a Docker app. It
   refuses some risky container settings (see below), but it is not a security
   boundary: do not rely on it to contain a project or a coding agent.
-- **Shared resources.** Projects the pool was started with share its VM resources.
-  A running pool's folders are fixed. When nothing uses the pool, `hack up` in
-  another project restarts it once to add that folder. When another
-  project is running, it refuses and names it: run `hack down` there first.
+- **Shared resources.** Several projects can use the same VM. For a project
+  with a Compose file, `up` can restart an idle pool to add an approved folder.
+  If other projects use the pool, stop them first. A native-format start keeps
+  the folders of an existing VM. See [project shares and limits](limits.md#other-limits).
 
 ## Control and traffic
 

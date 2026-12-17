@@ -1289,10 +1289,45 @@ fn gc_preserves_locked_active_staging_temp_files_and_sweeps_unlocked_orphans() {
     assert_eq!(report.removed_orphan_temps, 1);
 
     // Once the writer finishes and releases its lock, a subsequent GC can sweep it if abandoned.
+    active_file.unlock().expect("unlock active staging file");
     drop(active_file);
     let report2 = gc_store.gc_unreferenced().expect("second gc run");
     assert!(!active_staging.exists());
     assert_eq!(report2.removed_orphan_temps, 1);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gc_preserves_afsc_sibling_while_parent_staging_file_is_locked_across_handles() {
+    let root = temp_store_dir("gc-afsc-parent-lock");
+    let _writer_store = ErofsLayerStore::open(&root).expect("open writer store");
+    let gc_store = ErofsLayerStore::open(&root).expect("open independent gc store");
+    let tmp_dir = root.join("tmp");
+
+    // Writer handle holds an exclusive flock on the parent staging file while macOS APFS
+    // compression (`ditto`) writes an unlocked `<staging>.afsc` sibling file.
+    let parent_staging = tmp_dir.join("stage-4k-live.erofs.tmp");
+    let afsc_sibling = tmp_dir.join("stage-4k-live.erofs.tmp.afsc");
+    let parent_file = File::create(&parent_staging).expect("create parent staging");
+    parent_file.lock().expect("lock parent staging");
+    fs::write(&afsc_sibling, b"in-flight-apfs-compressed-stream").expect("write afsc sibling");
+
+    let live_gc = gc_store.gc_unreferenced().expect("gc while parent locked");
+    assert_eq!(
+        live_gc.removed_orphan_temps, 0,
+        "independent GC handle must not sweep live .afsc sibling while parent staging is locked"
+    );
+    assert!(parent_staging.exists());
+    assert!(afsc_sibling.exists());
+
+    // After a writer crash releases the parent lock, GC sweeps both the parent and orphaned .afsc.
+    parent_file.unlock().expect("unlock parent staging");
+    drop(parent_file);
+    let post_crash_gc = gc_store.gc_unreferenced().expect("gc after lock release");
+    assert_eq!(post_crash_gc.removed_orphan_temps, 2);
+    assert!(!parent_staging.exists());
+    assert!(!afsc_sibling.exists());
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -833,6 +833,54 @@ mod unix_helpers {
         }
     }
 
+    /// Outcome of waiting for a descriptor to signal readability up to a monotonic deadline.
+    #[derive(Debug)]
+    pub(super) enum FdPollOutcome {
+        /// Descriptor signaled readiness (`POLLIN`, `POLLHUP`, or `POLLERR`).
+        Ready,
+        /// Monotonic deadline elapsed without readiness.
+        TimedOut,
+        /// `poll(2)` failed with a non-`EINTR` OS error or reported `POLLNVAL`.
+        Error(#[cfg_attr(not(test), allow(dead_code))] io::Error),
+    }
+
+    /// Block in `poll(2)` until `fd` signals readability (`POLLIN`) or `deadline` elapses,
+    /// retrying `EINTR` against the remaining monotonic deadline.
+    pub(super) fn poll_fd_readable_until(fd: RawFd, deadline: Instant) -> FdPollOutcome {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return FdPollOutcome::TimedOut;
+            }
+            let timeout_ms =
+                remaining.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid single-element `pollfd` slice for `poll(2)`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 {
+                if (pfd.revents & libc::POLLNVAL) != 0 {
+                    return FdPollOutcome::Error(io::Error::from_raw_os_error(libc::EBADF));
+                }
+                return FdPollOutcome::Ready;
+            }
+            if rc == 0 {
+                if Instant::now() >= deadline {
+                    return FdPollOutcome::TimedOut;
+                }
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return FdPollOutcome::Error(err);
+        }
+    }
+
     /// Parse `PPid:` from Linux `/proc/<pid>/status`.
     pub(super) fn parse_proc_ppid(status: &str) -> Option<libc::pid_t> {
         for line in status.lines() {
@@ -921,9 +969,9 @@ impl ContainerOps for OsContainerRuntime {
 #[cfg(target_os = "linux")]
 mod linux_runtime {
     use super::unix_helpers::{
-        PipeReadOutcome, child_exited_without_reap, drain_fd_bounded, ensure_pinned_subdir,
-        open_dir_nofollow_cloexec, parse_proc_ppid, read_fd_until_eof_outcome,
-        write_self_to_cgroup_procs,
+        FdPollOutcome, PipeReadOutcome, child_exited_without_reap, drain_fd_bounded,
+        ensure_pinned_subdir, open_dir_nofollow_cloexec, parse_proc_ppid, poll_fd_readable_until,
+        read_fd_until_eof_outcome, write_self_to_cgroup_procs,
     };
     use super::*;
     use std::{
@@ -1018,6 +1066,7 @@ mod linux_runtime {
     #[derive(Debug)]
     pub(super) struct PersistentContainer {
         monitor_pid: libc::pid_t,
+        monitor_pidfd: Option<OwnedFd>,
         container_pid: libc::pid_t,
         container_pidfd: Option<OwnedFd>,
         proc_dir_fd: Option<OwnedFd>,
@@ -1032,6 +1081,35 @@ mod linux_runtime {
     }
 
     impl PersistentContainer {
+        #[cfg(test)]
+        pub(super) fn new_for_test(
+            monitor_pid: libc::pid_t,
+            monitor_pidfd: Option<OwnedFd>,
+            container_pid: libc::pid_t,
+            container_pidfd: Option<OwnedFd>,
+        ) -> Self {
+            Self {
+                monitor_pid,
+                monitor_pidfd,
+                container_pid,
+                container_pidfd,
+                proc_dir_fd: None,
+                merged_dir: PathBuf::new(),
+                base_dir: PathBuf::new(),
+                rw_dir: PathBuf::new(),
+                mounts: Vec::new(),
+                cgroup_dir: None,
+                frozen: false,
+                exit_code: None,
+                active_execs: 0,
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) const fn exit_code_for_test(&self) -> Option<i32> {
+            self.exit_code
+        }
+
         fn refresh_exit_status(&mut self) {
             if self.exit_code.is_some() {
                 return;
@@ -1475,7 +1553,7 @@ mod linux_runtime {
         }
     }
 
-    fn pidfd_open_cloexec(pid: libc::pid_t) -> io::Result<OwnedFd> {
+    pub(super) fn pidfd_open_cloexec(pid: libc::pid_t) -> io::Result<OwnedFd> {
         // SAFETY: `SYS_pidfd_open` opens a CLOEXEC process descriptor for `pid` on Linux >= 5.3.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
         if fd < 0 {
@@ -1535,7 +1613,19 @@ mod linux_runtime {
         Exited(i32),
     }
 
-    fn wait_for_exited_monitor(monitor_pid: libc::pid_t, timeout: Duration) -> Option<i32> {
+    fn wait_for_exited_monitor(
+        monitor_pid: libc::pid_t,
+        monitor_pidfd: Option<&OwnedFd>,
+        timeout: Duration,
+    ) -> Option<i32> {
+        let owned_pidfd;
+        let active_pidfd = match monitor_pidfd {
+            Some(fd) => Some(fd),
+            None => {
+                owned_pidfd = pidfd_open_cloexec(monitor_pid).ok();
+                owned_pidfd.as_ref()
+            }
+        };
         let deadline = Instant::now() + timeout;
         loop {
             let mut st: libc::c_int = 0;
@@ -1545,20 +1635,111 @@ mod linux_runtime {
                 return Some(decode_wait_status(st));
             }
             if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
                 return None;
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return None;
             }
-            thread::sleep(Duration::from_millis(5));
+            if let Some(pidfd) = active_pidfd {
+                match poll_fd_readable_until(pidfd.as_raw_fd(), deadline) {
+                    FdPollOutcome::Ready => {
+                        let mut st2: libc::c_int = 0;
+                        // SAFETY: `monitor_pid` is our unreaped child process.
+                        let rc2 = unsafe { libc::waitpid(monitor_pid, &mut st2, libc::WNOHANG) };
+                        if rc2 == monitor_pid {
+                            return Some(decode_wait_status(st2));
+                        }
+                        if rc2 < 0 {
+                            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            return None;
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return None;
+                        }
+                        thread::sleep(Duration::from_millis(1).min(rem));
+                    }
+                    FdPollOutcome::TimedOut => {
+                        let mut st2: libc::c_int = 0;
+                        // SAFETY: Final non-blocking reap check at deadline.
+                        let rc2 = unsafe { libc::waitpid(monitor_pid, &mut st2, libc::WNOHANG) };
+                        return (rc2 == monitor_pid).then(|| decode_wait_status(st2));
+                    }
+                    FdPollOutcome::Error(_) => {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return None;
+                        }
+                        thread::sleep(Duration::from_millis(2).min(rem));
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_millis(2).min(remaining));
+            }
         }
     }
 
     /// Capture a race-free process identity (`pidfd` + pinned `/proc/<pid>` directory fd) for
     /// container PID 1 while verifying it is still a live child of `monitor_pid`, or reap and
     /// return its exit code if a short-lived container exited before publication completed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn capture_verified_container_identity(
         monitor_pid: libc::pid_t,
+        container_pid: libc::pid_t,
+    ) -> io::Result<VerifiedContainerIdentity> {
+        capture_verified_container_identity_with_monitor_pidfd(monitor_pid, None, container_pid)
+    }
+
+    /// Close all file descriptors `>= min_fd` in a post-fork monitor process using strictly
+    /// async-signal-safe syscalls so long-lived monitor processes (which never `execve`) do not
+    /// retain inherited `pidfd`s, `/proc` directory handles, or vsock sockets across starts.
+    ///
+    /// # Safety
+    /// Must only be called in a single-threaded post-fork child process after closing or duping
+    /// any descriptors below `min_fd` that the child still needs.
+    pub(super) unsafe fn close_inherited_fds_from(min_fd: libc::c_uint) {
+        // SAFETY: `SYS_close_range` (Linux 5.9+) is a direct async-signal-safe syscall taking
+        // `(first: c_uint, last: c_uint, flags: c_uint)`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                min_fd,
+                libc::c_uint::MAX,
+                0 as libc::c_uint,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+        // Fallback for older kernels without `close_range`: scan up to a bounded `RLIMIT_NOFILE`.
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0
+            && rlim.rlim_cur > libc::rlim_t::from(min_fd)
+        {
+            rlim.rlim_cur.min(65_536) as libc::c_int
+        } else {
+            4096
+        };
+        let mut fd = min_fd as libc::c_int;
+        while fd < max_fd {
+            // SAFETY: Closing arbitrary fd integers is async-signal-safe (`EBADF` ignored).
+            let _ = unsafe { libc::close(fd) };
+            fd += 1;
+        }
+    }
+
+    pub(super) fn capture_verified_container_identity_with_monitor_pidfd(
+        monitor_pid: libc::pid_t,
+        monitor_pidfd: Option<&OwnedFd>,
         container_pid: libc::pid_t,
     ) -> io::Result<VerifiedContainerIdentity> {
         let try_live = || -> io::Result<(OwnedFd, OwnedFd)> {
@@ -1579,7 +1760,9 @@ mod linux_runtime {
         let (pidfd, proc_dir_fd) = match try_live() {
             Ok(pair) => pair,
             Err(err) => {
-                if let Some(code) = wait_for_exited_monitor(monitor_pid, Duration::from_secs(2)) {
+                if let Some(code) =
+                    wait_for_exited_monitor(monitor_pid, monitor_pidfd, Duration::from_secs(2))
+                {
                     return Ok(VerifiedContainerIdentity::Exited(code));
                 }
                 return Err(err);
@@ -2456,27 +2639,68 @@ mod linux_runtime {
         }
     }
 
-    fn signal_cgroup_member_verified(pid: libc::pid_t, cgroup_leaf_name: &str, sig: libc::c_int) {
-        let Ok(pidfd) = pidfd_open_cloexec(pid) else {
-            return;
-        };
-        let Ok(proc_dir) = open_dir_nofollow_cloexec(&PathBuf::from(format!("/proc/{pid}"))) else {
-            return;
-        };
-        let Ok(cg_text) = read_proc_file_at(proc_dir.as_raw_fd(), c"cgroup") else {
-            return;
-        };
-        if cg_text
-            .lines()
-            .any(|line| line.ends_with(&format!("/{cgroup_leaf_name}")))
-        {
-            let _ = pidfd_send_signal(&pidfd, sig);
+    /// Wait for `ctr.monitor_pid` to exit and be reaped before `deadline` using its pinned
+    /// `monitor_pidfd` via `poll(2)`, falling back to bounded sleep polling only if `pidfd_open`
+    /// was unavailable or `poll(2)` returns a non-`EINTR` error.
+    fn wait_for_monitor_reap_until(ctr: &mut PersistentContainer, deadline: Instant) {
+        let raw_fd = ctr.monitor_pidfd.as_ref().map(AsRawFd::as_raw_fd);
+        wait_for_monitor_reap_with_raw_pidfd(ctr, raw_fd, deadline);
+    }
+
+    pub(super) fn wait_for_monitor_reap_with_raw_pidfd(
+        ctr: &mut PersistentContainer,
+        monitor_pidfd_raw: Option<libc::c_int>,
+        deadline: Instant,
+    ) {
+        loop {
+            ctr.refresh_exit_status();
+            if ctr.exit_code.is_some() {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            if let Some(raw_fd) = monitor_pidfd_raw {
+                match poll_fd_readable_until(raw_fd, deadline) {
+                    FdPollOutcome::Ready => {
+                        ctr.refresh_exit_status();
+                        if ctr.exit_code.is_some() {
+                            return;
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(1).min(rem));
+                    }
+                    FdPollOutcome::TimedOut => {
+                        ctr.refresh_exit_status();
+                        return;
+                    }
+                    FdPollOutcome::Error(_) => {
+                        // Never escalate to SIGKILL early before `grace_ms` elapses.
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(2).min(rem));
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_millis(2).min(remaining));
+            }
         }
     }
 
-    /// Terminate and reap a persistent container's processes using its pinned `pidfd` and cgroup.
+    /// Terminate and reap a persistent container's processes using its pinned `pidfd`s and cgroup.
     /// Does not unmount filesystems yet so caller can wait for in-flight execs to settle first.
-    fn terminate_persistent_container(ctr: &mut PersistentContainer, grace_ms: u32) {
+    ///
+    /// During the graceful window, delivers `SIGTERM` strictly to container PID 1 so multi-process
+    /// supervisors (such as PostgreSQL postmaster or `init`) coordinate child shutdown cleanly
+    /// without sibling signal interference. If the grace deadline expires without exit, escalates
+    /// through `cgroup.kill` and `SIGKILL` before blocking `waitpid` reaps the monitor child.
+    pub(super) fn terminate_persistent_container(ctr: &mut PersistentContainer, grace_ms: u32) {
         ctr.refresh_exit_status();
 
         if ctr.exit_code.is_none() {
@@ -2490,32 +2714,15 @@ mod linux_runtime {
             }
 
             if grace_ms > 0 {
-                // Deliver SIGTERM to container PID 1 strictly via its pinned pidfd.
+                // Deliver SIGTERM strictly to container PID 1 via its pinned pidfd so PID 1
+                // coordinates graceful child teardown; stubborn descendants are escalated via
+                // `cgroup.kill` after `grace_ms`.
                 if let Some(ref pidfd) = ctr.container_pidfd {
                     let _ = pidfd_send_signal(pidfd, libc::SIGTERM);
                 }
-                if let Some(ref cg) = ctr.cgroup_dir
-                    && let Some(leaf_name) = cg.file_name().and_then(|s| s.to_str())
-                    && let Ok(procs) = fs::read_to_string(cg.join("cgroup.procs"))
-                {
-                    for line in procs.lines() {
-                        if let Ok(pid) = line.trim().parse::<libc::pid_t>()
-                            && pid > 0
-                            && pid != ctr.container_pid
-                        {
-                            signal_cgroup_member_verified(pid, leaf_name, libc::SIGTERM);
-                        }
-                    }
-                }
 
                 let deadline = Instant::now() + Duration::from_millis(u64::from(grace_ms));
-                while Instant::now() < deadline {
-                    ctr.refresh_exit_status();
-                    if ctr.exit_code.is_some() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
+                wait_for_monitor_reap_until(ctr, deadline);
             }
 
             if ctr.exit_code.is_none() {
@@ -2565,6 +2772,7 @@ mod linux_runtime {
             // Drop pinned /proc and pidfd handles before mount cleanup.
             drop(ctr.proc_dir_fd);
             drop(ctr.container_pidfd);
+            drop(ctr.monitor_pidfd);
 
             if had_stopping_slot {
                 let mut state = self
@@ -2901,6 +3109,7 @@ mod linux_runtime {
                     let _ = libc::close(out_w_fd);
                     let _ = libc::close(err_stream_w_fd);
                     let _ = libc::close(err_pipe_w_fd);
+                    close_inherited_fds_from(3);
 
                     let mut status: libc::c_int = 0;
                     loop {
@@ -3197,12 +3406,13 @@ mod linux_runtime {
                         report_err_and_exit(err_w_fd, STAGE_EXEC);
                     }
 
-                    // Child A: report grandchild B's host PID to parent, close CLOEXEC pipe ends,
-                    // then wait on grandchild B until it exits.
+                    // Child A: report grandchild B's host PID to parent, close CLOEXEC pipe ends
+                    // and any inherited descriptors from sibling containers, then wait on grandchild B.
                     let pid_bytes = (gpid as i32).to_be_bytes();
                     let _ = libc::write(pid_w_fd, pid_bytes.as_ptr().cast(), pid_bytes.len());
                     let _ = libc::close(pid_w_fd);
                     let _ = libc::close(err_w_fd);
+                    close_inherited_fds_from(3);
 
                     let mut status: libc::c_int = 0;
                     loop {
@@ -3229,6 +3439,9 @@ mod linux_runtime {
             // Declared after `reservation` and `guard`, so on any failure path the monitor process
             // tree is killed and reaped BEFORE mounts unmount and BEFORE the slot reservation clears.
             let mut monitor_guard = ChildReapGuard::new(monitor_pid, guard.cgroup_dir.clone());
+            // Pin a pidfd for our unreaped direct monitor child before any exit can be reaped,
+            // enabling event-driven `poll(2)` exit notification without PID-reuse races.
+            let monitor_pidfd = pidfd_open_cloexec(monitor_pid).ok();
 
             let pid_bytes =
                 match read_fd_until_eof_outcome(pid_r.as_raw_fd(), 4, Duration::from_secs(10)) {
@@ -3277,16 +3490,20 @@ mod linux_runtime {
                 return Err(io::Error::other("invalid container pid reported"));
             }
 
-            let (container_pidfd, proc_dir_fd, initial_exit_code) =
-                match capture_verified_container_identity(monitor_pid, container_pid)? {
+            let (monitor_pidfd, container_pidfd, proc_dir_fd, initial_exit_code) =
+                match capture_verified_container_identity_with_monitor_pidfd(
+                    monitor_pid,
+                    monitor_pidfd.as_ref(),
+                    container_pid,
+                )? {
                     VerifiedContainerIdentity::Live { pidfd, proc_dir_fd } => {
-                        (Some(pidfd), Some(proc_dir_fd), None)
+                        (monitor_pidfd, Some(pidfd), Some(proc_dir_fd), None)
                     }
                     VerifiedContainerIdentity::Exited(code) => {
                         // Monitor has already been reaped; disarm before checking `admission_closed`
                         // so shutdown cleanup cannot signal or double-reap `monitor_pid`.
                         monitor_guard.disarm();
-                        (None, None, Some(code))
+                        (None, None, None, Some(code))
                     }
                 };
 
@@ -3308,6 +3525,7 @@ mod linux_runtime {
                 let (mounts, disarmed_base, cgroup_dir) = guard.disarm();
                 let slot = PersistentContainer {
                     monitor_pid,
+                    monitor_pidfd,
                     container_pid,
                     container_pidfd,
                     proc_dir_fd,
@@ -3558,6 +3776,7 @@ mod linux_runtime {
                     let _ = libc::close(out_w_fd);
                     let _ = libc::close(err_stream_w_fd);
                     let _ = libc::close(err_pipe_w_fd);
+                    close_inherited_fds_from(3);
 
                     let mut status: libc::c_int = 0;
                     loop {
@@ -4988,5 +5207,413 @@ mod tests {
         assert!(runtime.state.lock().unwrap().quarantined_rw.is_empty());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_fd_readable_until_wakes_on_ready_fd_times_out_and_reports_invalid_fd() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::time::{Duration, Instant};
+
+        // 1. Ready wakeup via pipe write well before the 2-second deadline.
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(8));
+            let b = [1u8];
+            let _ = unsafe { libc::write(write_fd.as_raw_fd(), b.as_ptr().cast(), 1) };
+        });
+
+        let started = Instant::now();
+        let outcome = unix_helpers::poll_fd_readable_until(
+            read_fd.as_raw_fd(),
+            started + Duration::from_secs(2),
+        );
+        writer.join().unwrap();
+        assert!(
+            matches!(outcome, unix_helpers::FdPollOutcome::Ready),
+            "expected Ready on readable pipe, got {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "event-driven poll took too long: {:?}",
+            started.elapsed()
+        );
+
+        // Drain the written byte so the pipe is idle again, then verify timeout.
+        let mut sink = [0u8; 4];
+        let _ = unsafe { libc::read(read_fd.as_raw_fd(), sink.as_mut_ptr().cast(), sink.len()) };
+        // Keep a write end open via a fresh pipe to test genuine timeout (no EOF/POLLHUP).
+        let mut idle_fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(idle_fds.as_mut_ptr()) }, 0);
+        let idle_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(idle_fds[0]) };
+        let _idle_w = unsafe { std::os::fd::OwnedFd::from_raw_fd(idle_fds[1]) };
+        let timeout_outcome = unix_helpers::poll_fd_readable_until(
+            idle_r.as_raw_fd(),
+            Instant::now() + Duration::from_millis(15),
+        );
+        assert!(
+            matches!(timeout_outcome, unix_helpers::FdPollOutcome::TimedOut),
+            "expected TimedOut on idle pipe, got {timeout_outcome:?}"
+        );
+
+        // 3. Guaranteed-invalid descriptor reports Error(EBADF) via POLLNVAL without racing
+        // parallel test threads over recently closed fd numbers.
+        drop(read_fd);
+        let err_outcome = unix_helpers::poll_fd_readable_until(
+            1_048_576,
+            Instant::now() + Duration::from_millis(50),
+        );
+        match err_outcome {
+            unix_helpers::FdPollOutcome::Error(err) => {
+                assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+            }
+            other => panic!("expected EBADF on invalid fd, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn monitor_close_inherited_fds_drops_parent_pidfds() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        // Keep an open pidfd for our own process in the parent to verify the forked monitor
+        // closes inherited descriptors >= 3 before waiting.
+        let parent_pidfd =
+            linux_runtime::pidfd_open_cloexec(unsafe { libc::getpid() }).expect("pidfd_open self");
+        assert!(parent_pidfd.as_raw_fd() >= 3);
+
+        let mut done_fds = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(done_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let done_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(done_fds[0]) };
+        let done_w = unsafe { std::os::fd::OwnedFd::from_raw_fd(done_fds[1]) };
+
+        let monitor_pid = unsafe { libc::fork() };
+        assert!(monitor_pid >= 0, "fork failed");
+        if monitor_pid == 0 {
+            unsafe {
+                let _ = libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0,
+                    0,
+                    0,
+                );
+                // Move completion pipe to fd 0 so `close_inherited_fds_from(3)` closes every fd >= 3
+                // (including `parent_pidfd` and `done_r`) before signaling completion.
+                if libc::dup2(done_w.as_raw_fd(), 0) < 0 {
+                    libc::_exit(91);
+                }
+                linux_runtime::close_inherited_fds_from(3);
+                let ok = *b"k";
+                let _ = libc::write(0, ok.as_ptr().cast(), 1);
+                let _ = libc::close(0);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        drop(done_w);
+
+        let mut ack = [0u8; 1];
+        let n = unsafe { libc::read(done_r.as_raw_fd(), ack.as_mut_ptr().cast(), 1) };
+        assert_eq!(n, 1);
+        assert_eq!(ack[0], b'k');
+
+        let open_fds: Vec<i32> = fs::read_dir(format!("/proc/{monitor_pid}/fd"))
+            .expect("read /proc/<monitor>/fd")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
+            .collect();
+        assert!(
+            open_fds.iter().all(|&fd| fd < 3),
+            "monitor retained inherited descriptors >= 3: {open_fds:?} (parent_pidfd={})",
+            parent_pidfd.as_raw_fd()
+        );
+
+        unsafe {
+            let _ = libc::kill(monitor_pid, libc::SIGKILL);
+            let mut st: libc::c_int = 0;
+            let _ = libc::waitpid(monitor_pid, &mut st, 0);
+        }
+        drop(parent_pidfd);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminate_persistent_container_reaps_via_monitor_pidfd_and_escalates_after_grace() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::time::{Duration, Instant};
+
+        fn spawn_monitor_and_pid1(ignore_sigterm: bool) -> (libc::pid_t, libc::pid_t) {
+            let mut pid_fds = [0 as libc::c_int; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(pid_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            let pid_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(pid_fds[0]) };
+            let pid_w = unsafe { std::os::fd::OwnedFd::from_raw_fd(pid_fds[1]) };
+
+            let mut ready_fds = [0 as libc::c_int; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(ready_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            let ready_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(ready_fds[0]) };
+            let ready_w = unsafe { std::os::fd::OwnedFd::from_raw_fd(ready_fds[1]) };
+
+            let monitor_pid = unsafe { libc::fork() };
+            assert!(monitor_pid >= 0, "monitor fork failed");
+            if monitor_pid == 0 {
+                unsafe {
+                    let _ = libc::setpgid(0, 0);
+                    let _ = libc::close(pid_r.as_raw_fd());
+                    let _ = libc::close(ready_r.as_raw_fd());
+                    let child = libc::fork();
+                    if child < 0 {
+                        let _ = libc::close(pid_w.as_raw_fd());
+                        let _ = libc::close(ready_w.as_raw_fd());
+                        libc::_exit(126);
+                    }
+                    if child == 0 {
+                        let _ = libc::close(pid_w.as_raw_fd());
+                        let _ = libc::prctl(
+                            libc::PR_SET_PDEATHSIG,
+                            libc::SIGKILL as libc::c_ulong,
+                            0,
+                            0,
+                            0,
+                        );
+                        if ignore_sigterm {
+                            let _ = libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                        } else {
+                            let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                        }
+                        let ok = [1u8];
+                        let _ = libc::write(ready_w.as_raw_fd(), ok.as_ptr().cast(), 1);
+                        let _ = libc::close(ready_w.as_raw_fd());
+                        loop {
+                            libc::pause();
+                        }
+                    }
+                    let _ = libc::close(ready_w.as_raw_fd());
+                    let bytes = (child as i32).to_be_bytes();
+                    let _ = libc::write(pid_w.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
+                    let _ = libc::close(pid_w.as_raw_fd());
+                    linux_runtime::close_inherited_fds_from(3);
+                    let mut st: libc::c_int = 0;
+                    loop {
+                        let rc = libc::waitpid(child, &mut st, 0);
+                        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    let code = if libc::WIFEXITED(st) {
+                        libc::WEXITSTATUS(st)
+                    } else if libc::WIFSIGNALED(st) {
+                        128 + libc::WTERMSIG(st)
+                    } else {
+                        1
+                    };
+                    libc::_exit(code);
+                }
+            }
+            drop(pid_w);
+            drop(ready_w);
+            let mut buf = [0u8; 4];
+            let mut read_total = 0usize;
+            while read_total < 4 {
+                let n = unsafe {
+                    libc::read(
+                        pid_r.as_raw_fd(),
+                        buf[read_total..].as_mut_ptr().cast(),
+                        4 - read_total,
+                    )
+                };
+                assert!(n > 0, "expected 4-byte child pid");
+                read_total += n as usize;
+            }
+            let child_pid = i32::from_be_bytes(buf) as libc::pid_t;
+            // Synchronize strictly on the child's post-signal-disposition ready byte (no sleep).
+            let mut ready = [0u8; 1];
+            let ready_n = unsafe { libc::read(ready_r.as_raw_fd(), ready.as_mut_ptr().cast(), 1) };
+            assert_eq!(
+                ready_n, 1,
+                "child must signal ready after installing SIGTERM"
+            );
+            (monitor_pid, child_pid)
+        }
+
+        // Case 1: Graceful SIGTERM via mandatory monitor_pidfd wakes and reaps cleanly with exit 143.
+        let (mon1, child1) = spawn_monitor_and_pid1(false);
+        let mon1_pidfd =
+            linux_runtime::pidfd_open_cloexec(mon1).expect("Linux kernel must support pidfd_open");
+        let child1_pidfd = linux_runtime::pidfd_open_cloexec(child1)
+            .expect("Linux kernel must support pidfd_open for child");
+        let mut ctr1 = linux_runtime::PersistentContainer::new_for_test(
+            mon1,
+            Some(mon1_pidfd),
+            child1,
+            Some(child1_pidfd),
+        );
+        let started = Instant::now();
+        linux_runtime::terminate_persistent_container(&mut ctr1, 2_000);
+        assert_eq!(ctr1.exit_code_for_test(), Some(128 + libc::SIGTERM));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "graceful pidfd stop should not wait for grace timeout: {:?}",
+            started.elapsed()
+        );
+        let mut st: libc::c_int = 0;
+        let rc = unsafe { libc::waitpid(mon1, &mut st, libc::WNOHANG) };
+        assert_eq!(rc, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+
+        // Case 2: Child ignoring SIGTERM waits out full grace_ms then escalates to SIGKILL (137).
+        let (mon2, child2) = spawn_monitor_and_pid1(true);
+        let mon2_pidfd =
+            linux_runtime::pidfd_open_cloexec(mon2).expect("Linux kernel must support pidfd_open");
+        let child2_pidfd = linux_runtime::pidfd_open_cloexec(child2)
+            .expect("Linux kernel must support pidfd_open for child");
+        let mut ctr2 = linux_runtime::PersistentContainer::new_for_test(
+            mon2,
+            Some(mon2_pidfd),
+            child2,
+            Some(child2_pidfd),
+        );
+        let started2 = Instant::now();
+        linux_runtime::terminate_persistent_container(&mut ctr2, 35);
+        assert!(
+            started2.elapsed() >= Duration::from_millis(35),
+            "must honor full 35ms grace window before SIGKILL escalation: {:?}",
+            started2.elapsed()
+        );
+        assert_eq!(ctr2.exit_code_for_test(), Some(128 + libc::SIGKILL));
+
+        // Case 3: Graceful SIGTERM fallback when `monitor_pidfd` is unavailable (`None`).
+        let (mon3, child3) = spawn_monitor_and_pid1(false);
+        let child3_pidfd = linux_runtime::pidfd_open_cloexec(child3)
+            .expect("Linux kernel must support pidfd_open for child");
+        let mut ctr3 = linux_runtime::PersistentContainer::new_for_test(
+            mon3,
+            None,
+            child3,
+            Some(child3_pidfd),
+        );
+        let started3 = Instant::now();
+        linux_runtime::terminate_persistent_container(&mut ctr3, 2_000);
+        assert_eq!(ctr3.exit_code_for_test(), Some(128 + libc::SIGTERM));
+        assert!(
+            started3.elapsed() < Duration::from_millis(500),
+            "fallback graceful stop should not wait for grace timeout: {:?}",
+            started3.elapsed()
+        );
+
+        // Case 4: Poll error (EBADF on invalid fd) must fall back to bounded polling and still
+        // honor the full grace deadline without premature escalation.
+        let (mon4, child4) = spawn_monitor_and_pid1(true);
+        let child4_pidfd = linux_runtime::pidfd_open_cloexec(child4)
+            .expect("Linux kernel must support pidfd_open for child");
+        let mut ctr4 = linux_runtime::PersistentContainer::new_for_test(
+            mon4,
+            None,
+            child4,
+            Some(child4_pidfd),
+        );
+        let started4 = Instant::now();
+        linux_runtime::wait_for_monitor_reap_with_raw_pidfd(
+            &mut ctr4,
+            Some(1_048_576),
+            started4 + Duration::from_millis(35),
+        );
+        assert!(
+            started4.elapsed() >= Duration::from_millis(35),
+            "poll error fallback must not return before full grace deadline: {:?}",
+            started4.elapsed()
+        );
+        assert_eq!(ctr4.exit_code_for_test(), None);
+        linux_runtime::terminate_persistent_container(&mut ctr4, 0);
+        assert_eq!(ctr4.exit_code_for_test(), Some(128 + libc::SIGKILL));
+
+        // Case 5: Short-lived container exit with a supplied `monitor_pidfd` blocks in
+        // `wait_for_exited_monitor` via `poll(monitor_pidfd)` and reaps `Exited(42)` cleanly.
+        let mut fast_fds = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fast_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let fast_r = unsafe { std::os::fd::OwnedFd::from_raw_fd(fast_fds[0]) };
+        let fast_w = unsafe { std::os::fd::OwnedFd::from_raw_fd(fast_fds[1]) };
+        let fast_mon = unsafe { libc::fork() };
+        assert!(fast_mon >= 0);
+        if fast_mon == 0 {
+            unsafe {
+                let _ = libc::close(fast_r.as_raw_fd());
+                let gpid = libc::fork();
+                if gpid < 0 {
+                    libc::_exit(126);
+                }
+                if gpid == 0 {
+                    let _ = libc::close(fast_w.as_raw_fd());
+                    libc::_exit(42);
+                }
+                // Reap grandchild before reporting its PID so `try_live()` deterministically
+                // enters `wait_for_exited_monitor`, then exit shortly after so `poll(pidfd)`
+                // blocks and wakes on the real monitor exit.
+                let mut wst: libc::c_int = 0;
+                let _ = libc::waitpid(gpid, &mut wst, 0);
+                let bytes = (gpid as i32).to_be_bytes();
+                let _ = libc::write(fast_w.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
+                let _ = libc::close(fast_w.as_raw_fd());
+                linux_runtime::close_inherited_fds_from(3);
+                libc::usleep(5_000);
+                libc::_exit(if libc::WIFEXITED(wst) {
+                    libc::WEXITSTATUS(wst)
+                } else {
+                    1
+                });
+            }
+        }
+        drop(fast_w);
+        let fast_mon_pidfd =
+            linux_runtime::pidfd_open_cloexec(fast_mon).expect("pidfd_open fast monitor");
+        let mut fast_buf = [0u8; 4];
+        let fast_n = unsafe { libc::read(fast_r.as_raw_fd(), fast_buf.as_mut_ptr().cast(), 4) };
+        assert_eq!(fast_n, 4);
+        let fast_child = i32::from_be_bytes(fast_buf) as libc::pid_t;
+        let verified = linux_runtime::capture_verified_container_identity_with_monitor_pidfd(
+            fast_mon,
+            Some(&fast_mon_pidfd),
+            fast_child,
+        )
+        .expect("short-lived monitor with supplied pidfd must resolve cleanly");
+        assert!(
+            matches!(
+                verified,
+                linux_runtime::VerifiedContainerIdentity::Exited(42)
+            ),
+            "expected Exited(42), got {verified:?}"
+        );
+        // Also verify `fast_mon` has already been reaped (no double-reap / zombie left behind).
+        let mut fast_st: libc::c_int = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(fast_mon, &mut fast_st, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 }

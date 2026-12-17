@@ -1715,6 +1715,23 @@ fn signal_verified_process(pid: u32, expected_token: u64, signal: libc::c_int) -
     rc == 0
 }
 
+/// During exit the kernel can stop exposing a start token before the PID
+/// disappears. Keep polling through Unknown, but never use it to escalate.
+fn wait_after_signal(
+    timeout: Duration,
+    mut inspect: impl FnMut() -> VerifiedProcessState,
+) -> VerifiedProcessState {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let state = inspect();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if state == VerifiedProcessState::ExitedOrReplaced || remaining.is_zero() {
+            return state;
+        }
+        thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
+    }
+}
+
 /// Wait up to `grace` for a verified process to exit naturally, then escalate to
 /// `SIGTERM` (2s) and `SIGKILL` (1s), re-verifying identity before every signal.
 ///
@@ -1735,22 +1752,11 @@ pub(crate) fn wait_or_terminate_verified_process(
         return true;
     }
 
+    let inspect = || inspect_verified_process_state(pid, expected_token);
     let _ = signal_verified_process(pid, expected_token, libc::SIGTERM);
-    let term_deadline = Instant::now() + Duration::from_secs(2);
-    while verify_process_alive(pid, expected_token) {
-        if Instant::now() >= term_deadline {
-            break;
-        }
-        thread::sleep(DEFAULT_POLL_INTERVAL);
-    }
-    if !verify_process_alive(pid, expected_token) {
-        return false;
-    }
-
-    let _ = signal_verified_process(pid, expected_token, libc::SIGKILL);
-    let kill_deadline = Instant::now() + Duration::from_secs(1);
-    while verify_process_alive(pid, expected_token) && Instant::now() < kill_deadline {
-        thread::sleep(DEFAULT_POLL_INTERVAL);
+    if wait_after_signal(Duration::from_secs(2), inspect) == VerifiedProcessState::Alive {
+        let _ = signal_verified_process(pid, expected_token, libc::SIGKILL);
+        wait_after_signal(Duration::from_secs(1), inspect);
     }
     false
 }
@@ -4175,6 +4181,21 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn signal_wait_requires_confirmed_exit_and_preserves_unknown_at_timeout() {
+        use VerifiedProcessState::{Alive, ExitedOrReplaced, Unknown};
+
+        // The token can disappear while kill(pid, 0) still succeeds, even
+        // across consecutive probes. A later observation confirms exit.
+        let mut probes = [Alive, Unknown, Unknown, ExitedOrReplaced].into_iter();
+        assert_eq!(
+            wait_after_signal(Duration::from_secs(2), || probes.next().unwrap()),
+            ExitedOrReplaced
+        );
+        assert_eq!(wait_after_signal(Duration::ZERO, || Unknown), Unknown);
+        assert_eq!(wait_after_signal(Duration::ZERO, || Alive), Alive);
     }
 
     #[test]

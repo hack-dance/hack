@@ -1500,12 +1500,70 @@ fn try_reap_direct_child(pid: u32) {
 ///
 /// Never relies on raw `kill(pid, 0)` alone; returns `false` if the process has
 /// exited, is a zombie, or if the PID was recycled by an unrelated process.
-pub(crate) fn verify_process_alive(pid: u32, expected_token: u64) -> bool {
+/// Three-state outcome of verifying whether a recorded `(pid, start_token)` process is still
+/// running, confirmed absent/replaced, or indeterminate due to an identity-inspection failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifiedProcessState {
+    Alive,
+    ExitedOrReplaced,
+    Unknown,
+}
+
+pub(crate) fn inspect_verified_process_state_with(
+    pid: u32,
+    expected_token: u64,
+    probe_exists: impl FnOnce(u32) -> io::Result<bool>,
+    read_token: impl FnOnce(u32) -> Option<u64>,
+) -> VerifiedProcessState {
     if pid == 0 || expected_token == 0 {
-        return false;
+        return VerifiedProcessState::Unknown;
+    }
+    match read_token(pid) {
+        Some(tok) if tok == expected_token => VerifiedProcessState::Alive,
+        Some(_) => VerifiedProcessState::ExitedOrReplaced,
+        None => match probe_exists(pid) {
+            Ok(false) => VerifiedProcessState::ExitedOrReplaced,
+            Ok(true) | Err(_) => VerifiedProcessState::Unknown,
+        },
+    }
+}
+
+/// Inspect `(pid, expected_token)` distinguishing confirmed alive, confirmed exited/replaced,
+/// and unknown (e.g. process exists or `EPERM` while kernel start-token inspection failed).
+pub(crate) fn inspect_verified_process_state(
+    pid: u32,
+    expected_token: u64,
+) -> VerifiedProcessState {
+    if pid == 0 || expected_token == 0 {
+        return VerifiedProcessState::Unknown;
     }
     try_reap_direct_child(pid);
-    process_start_token(pid) == Some(expected_token)
+    inspect_verified_process_state_with(
+        pid,
+        expected_token,
+        |target_pid| {
+            let Ok(raw_pid) = libc::pid_t::try_from(target_pid) else {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            };
+            // SAFETY: `kill(pid, 0)` probes process existence without delivering a signal.
+            let rc = unsafe { libc::kill(raw_pid, 0) };
+            if rc == 0 {
+                Ok(true)
+            } else {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    Ok(false)
+                } else {
+                    Err(err)
+                }
+            }
+        },
+        process_start_token,
+    )
+}
+
+pub(crate) fn verify_process_alive(pid: u32, expected_token: u64) -> bool {
+    inspect_verified_process_state(pid, expected_token) == VerifiedProcessState::Alive
 }
 
 /// Non-blocking probe for whether a live worker currently holds the sibling
@@ -1864,6 +1922,29 @@ pub(crate) fn spawn_detached_worker(
     cmd: &mut Command,
     log_path: &Path,
 ) -> Result<DetachedStartupGuard, VmmError> {
+    spawn_detached_worker_with_inherited_fds(cmd, log_path, &[])
+}
+
+/// Spawn a detached background subprocess like [`spawn_detached_worker`], additionally clearing
+/// `FD_CLOEXEC` on up to 4 descriptors in `inherit_fds` inside the child's `pre_exec` hook so
+/// only this child inherits those descriptors across `execve`.
+pub(crate) fn spawn_detached_worker_with_inherited_fds(
+    cmd: &mut Command,
+    log_path: &Path,
+    inherit_fds: &[libc::c_int],
+) -> Result<DetachedStartupGuard, VmmError> {
+    if inherit_fds.len() > 4 {
+        return Err(VmmError::invalid_input(
+            "inherit_fds",
+            "at most 4 inherited descriptors are supported",
+        ));
+    }
+    let mut fd_buf = [-1 as libc::c_int; 4];
+    for (slot, &fd) in fd_buf.iter_mut().zip(inherit_fds.iter()) {
+        *slot = fd;
+    }
+    let fd_count = inherit_fds.len();
+
     let stdout_file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -1883,12 +1964,21 @@ pub(crate) fn spawn_detached_worker(
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
 
-    // SAFETY: `setsid(2)` is async-signal-safe, allocates nothing, takes no pointer
-    // arguments, and detaches the worker into a new session so it outlives the CLI.
+    // SAFETY: `setsid(2)` and `fcntl(F_GETFD/F_SETFD)` are async-signal-safe, allocate nothing,
+    // and operate strictly on fixed stack values copied into the closure before `fork(2)`.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
+            }
+            for &fd in &fd_buf[..fd_count] {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });

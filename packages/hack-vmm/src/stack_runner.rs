@@ -1107,6 +1107,8 @@ const PROXY_RELAY_BUF_SIZE: usize = 64 * 1024;
 const PROXY_MIN_READ: usize = 4 * 1024;
 const PROXY_PENDING_LIMIT: usize = MAX_PROXY_CONNS * 2 * 16 * 1024;
 const PROXY_SPARE_BYTES: usize = PROXY_PENDING_LIMIT - MAX_PROXY_CONNS * 2 * PROXY_MIN_READ;
+/// Once the response is complete, give a rejected upload at most this long to reach EOF.
+const PROXY_UPLOAD_DRAIN: Duration = Duration::from_secs(1);
 /// Bound accept attempts per listener per reactor iteration (including failed connects/configs)
 /// so a flood of connections to an unavailable backend cannot starve established relays or shutdown.
 const MAX_ACCEPTS_PER_LISTENER_TICK: usize = 16;
@@ -1274,6 +1276,19 @@ impl ProxyScratch {
         self.bytes.len().min(PROXY_MIN_READ + self.spare)
     }
 
+    fn recv(&mut self, src: RawFd) -> isize {
+        // SAFETY: the reactor owns src and the scratch buffer. The read
+        // limit never exceeds the buffer size.
+        unsafe {
+            libc::recv(
+                src,
+                self.bytes.as_mut_ptr().cast(),
+                self.read_limit(),
+                libc::MSG_DONTWAIT,
+            )
+        }
+    }
+
     fn account(&mut self, pending: usize) {
         self.spare -= pending.saturating_sub(PROXY_MIN_READ);
     }
@@ -1284,13 +1299,19 @@ impl ProxyScratch {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProxyEnd {
+    SourceClosed,
+    WriteFailed,
+}
+
 #[derive(Default)]
 struct ProxyHalf {
     // The reactor owns one scratch buffer. A slow writer owns only the unsent
     // part of one read. Do not read ahead again until this has drained.
     pending: Box<[u8]>,
     sent: usize,
-    shut: bool,
+    end: Option<ProxyEnd>,
 }
 
 impl ProxyHalf {
@@ -1298,10 +1319,14 @@ impl ProxyHalf {
         !self.pending.is_empty()
     }
 
-    fn close_direction(&mut self, dst: RawFd) {
+    fn wants_read(&self) -> bool {
+        self.end.is_none() && !self.has_data()
+    }
+
+    fn close_direction(&mut self, dst: RawFd, end: ProxyEnd) {
         self.pending = Box::default();
         self.sent = 0;
-        if !self.shut {
+        if self.end.is_none() {
             // SAFETY: `dst` remains owned by the reactor. Shutting down only `dst`'s write
             // half (never `SHUT_RD` on `src`, which can provoke a TCP RST) allows the reverse
             // direction to finish draining queued or in-flight data (for example an early
@@ -1309,19 +1334,19 @@ impl ProxyHalf {
             unsafe {
                 let _ = libc::shutdown(dst, libc::SHUT_WR);
             }
-            self.shut = true;
+            self.end = Some(end);
         }
     }
 
     /// Advance one relay direction. Returns `false` when this direction closed due to a
     /// fatal I/O error (leaving the reverse direction free to finish draining).
     fn step(&mut self, src: RawFd, dst: RawFd, scratch: &mut ProxyScratch) -> bool {
-        if self.shut {
+        if self.end.is_some() {
             return true;
         }
         if self.has_data() {
             let Some(n) = proxy_send_nonblocking(dst, &self.pending[self.sent..]) else {
-                self.close_direction(dst);
+                self.close_direction(dst, ProxyEnd::WriteFailed);
                 return false;
             };
             self.sent += n;
@@ -1332,34 +1357,17 @@ impl ProxyHalf {
             return true;
         }
 
-        // SAFETY: scratch is borrowed exclusively here, read_limit is bounded
-        // by its size, and src is a live socket owned by the reactor.
-        let n = unsafe {
-            libc::recv(
-                src,
-                scratch.bytes.as_mut_ptr().cast(),
-                scratch.read_limit(),
-                libc::MSG_DONTWAIT,
-            )
-        };
-        if n < 0 {
-            if !proxy_retryable() {
-                self.close_direction(dst);
-                return false;
+        let n = scratch.recv(src);
+        if n <= 0 {
+            if n < 0 && proxy_retryable() {
+                return true;
             }
-            return true;
-        }
-        if n == 0 {
-            // SAFETY: dst is still owned. Only this direction reached EOF.
-            unsafe {
-                let _ = libc::shutdown(dst, libc::SHUT_WR);
-            }
-            self.shut = true;
-            return true;
+            self.close_direction(dst, ProxyEnd::SourceClosed);
+            return n == 0;
         }
         let received = n as usize;
         let Some(sent) = proxy_send_nonblocking(dst, &scratch.bytes[..received]) else {
-            self.close_direction(dst);
+            self.close_direction(dst, ProxyEnd::WriteFailed);
             return false;
         };
         if sent < received {
@@ -1375,6 +1383,46 @@ struct ProxyConn {
     unix_connecting: bool,
     tcp_to_unix: ProxyHalf,
     unix_to_tcp: ProxyHalf,
+    drain_until: Option<Instant>,
+}
+
+impl ProxyConn {
+    /// Dropping a TCP socket with unread input can reset the client even after
+    /// SHUT_WR. Do not start the grace period until the response has drained.
+    fn keep_after_relay(&mut self) -> bool {
+        match (self.tcp_to_unix.end, self.unix_to_tcp.end) {
+            (None, _) | (_, None) => true,
+            (Some(ProxyEnd::WriteFailed), Some(ProxyEnd::SourceClosed)) => {
+                self.drain_until = Some(Instant::now() + PROXY_UPLOAD_DRAIN);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Discard at most one read per turn. Only the TCP client remains
+    /// interesting and the slot still counts against the connection cap.
+    fn drain_upload(
+        &self,
+        until: Instant,
+        revents: libc::c_short,
+        scratch: &mut ProxyScratch,
+    ) -> bool {
+        if Instant::now() >= until || revents & libc::POLLNVAL != 0 {
+            return false;
+        }
+        if revents == 0 {
+            return true;
+        }
+        match scratch.recv(self.tcp_fd.as_raw_fd()) {
+            n if n >= 0 => n > 0,
+            _ => match io::Error::last_os_error().kind() {
+                io::ErrorKind::Interrupted => true,
+                io::ErrorKind::WouldBlock => revents & (libc::POLLHUP | libc::POLLERR) == 0,
+                _ => false,
+            },
+        }
+    }
 }
 
 fn create_wakeup_pipe() -> Result<(OwnedFd, OwnedFd), VmmError> {
@@ -1652,6 +1700,7 @@ fn run_port_proxy_loop_inner(
         // Recount allocated tails while building the poll list. New tails
         // are charged immediately, freed space is reused on the next poll.
         scratch.spare = PROXY_SPARE_BYTES;
+        let mut poll_until = accept_backoff_until;
         for conn in &conns {
             scratch.account(conn.tcp_to_unix.pending.len());
             scratch.account(conn.unix_to_tcp.pending.len());
@@ -1667,7 +1716,10 @@ fn run_port_proxy_loop_inner(
                     revents: 0,
                 });
             } else {
-                let tcp_events = (if !conn.tcp_to_unix.shut && !conn.tcp_to_unix.has_data() {
+                if let Some(until) = conn.drain_until {
+                    poll_until = Some(poll_until.map_or(until, |previous| previous.min(until)));
+                }
+                let tcp_events = (if conn.drain_until.is_some() || conn.tcp_to_unix.wants_read() {
                     libc::POLLIN
                 } else {
                     0
@@ -1676,7 +1728,7 @@ fn run_port_proxy_loop_inner(
                 } else {
                     0
                 });
-                let unix_events = (if !conn.unix_to_tcp.shut && !conn.unix_to_tcp.has_data() {
+                let unix_events = (if conn.unix_to_tcp.wants_read() {
                     libc::POLLIN
                 } else {
                     0
@@ -1706,15 +1758,15 @@ fn run_port_proxy_loop_inner(
             }
         }
 
-        let effective_timeout_ms = if let Some(until) = accept_backoff_until {
-            let backoff_ms = until
+        let effective_timeout_ms = if let Some(until) = poll_until {
+            let remaining_ms = until
                 .saturating_duration_since(Instant::now())
                 .as_millis()
                 .clamp(1, i32::MAX as u128) as libc::c_int;
             if poll_timeout_ms < 0 {
-                backoff_ms
+                remaining_ms
             } else {
-                poll_timeout_ms.min(backoff_ms)
+                poll_timeout_ms.min(remaining_ms)
             }
         } else {
             poll_timeout_ms
@@ -1738,7 +1790,7 @@ fn run_port_proxy_loop_inner(
                 source: err,
             });
         }
-        if ready == 0 {
+        if ready == 0 && poll_until.is_none() {
             continue;
         }
         if (pfds[wake_index].revents & libc::POLLIN) != 0 {
@@ -1766,7 +1818,9 @@ fn run_port_proxy_loop_inner(
             let tcp_revents = pfds[pfd_base].revents;
             let unix_revents = pfds[pfd_base + 1].revents;
 
-            let keep = if tcp_revents == 0 && unix_revents == 0 {
+            let keep = if let Some(until) = conns[idx].drain_until {
+                conns[idx].drain_upload(until, tcp_revents, &mut scratch)
+            } else if tcp_revents == 0 && unix_revents == 0 {
                 true
             } else if ((tcp_revents | unix_revents) & libc::POLLNVAL) != 0 {
                 false
@@ -1783,13 +1837,11 @@ fn run_port_proxy_loop_inner(
                 }
             } else {
                 let conn = &mut conns[idx];
-                let t2u_ready = (!conn.tcp_to_unix.shut
-                    && !conn.tcp_to_unix.has_data()
+                let t2u_ready = (conn.tcp_to_unix.wants_read()
                     && (tcp_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
                     || (conn.tcp_to_unix.has_data()
                         && (unix_revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0);
-                let u2t_ready = (!conn.unix_to_tcp.shut
-                    && !conn.unix_to_tcp.has_data()
+                let u2t_ready = (conn.unix_to_tcp.wants_read()
                     && (unix_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
                     || (conn.unix_to_tcp.has_data()
                         && (tcp_revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0);
@@ -1808,7 +1860,7 @@ fn run_port_proxy_loop_inner(
                         &mut scratch,
                     );
                 }
-                !(conn.tcp_to_unix.shut && conn.unix_to_tcp.shut)
+                conn.keep_after_relay()
             };
 
             if !keep {
@@ -1856,6 +1908,7 @@ fn run_port_proxy_loop_inner(
                             unix_connecting,
                             tcp_to_unix: ProxyHalf::default(),
                             unix_to_tcp: ProxyHalf::default(),
+                            drain_until: None,
                         });
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -10323,13 +10376,13 @@ mod tests {
         assert_eq!(&*half.pending, payload);
         scratch.bytes.fill(0x55);
         assert!(step(&mut half, &mut scratch));
-        assert!(!half.shut);
+        assert!(half.end.is_none());
         reader.read_exact(&mut vec![0; queued]).unwrap();
         assert!(step(&mut half, &mut scratch));
         assert!(!half.has_data());
-        assert!(!half.shut);
+        assert!(half.end.is_none());
         assert!(step(&mut half, &mut scratch));
-        assert!(half.shut);
+        assert!(half.end == Some(ProxyEnd::SourceClosed));
         let mut reply = Vec::new();
         reader.read_to_end(&mut reply).unwrap();
         assert_eq!(reply, payload);
@@ -10619,7 +10672,57 @@ mod tests {
     }
 
     #[test]
+    fn port_proxy_limits_the_drain_to_rejected_uploads_after_reply_completion() {
+        let (mut client, tcp) = UnixStream::pair().unwrap();
+        let (unix, _backend) = UnixStream::pair().unwrap();
+        let mut conn = ProxyConn {
+            tcp_fd: tcp.into(),
+            unix_fd: unix.into(),
+            unix_connecting: false,
+            tcp_to_unix: ProxyHalf::default(),
+            unix_to_tcp: ProxyHalf::default(),
+            drain_until: None,
+        };
+        conn.tcp_to_unix.end = Some(ProxyEnd::WriteFailed);
+        assert!(conn.keep_after_relay());
+        assert!(conn.drain_until.is_none(), "reply still in flight");
+        conn.unix_to_tcp.end = Some(ProxyEnd::WriteFailed);
+        assert!(!conn.keep_after_relay(), "no response channel");
+        conn.unix_to_tcp.end = Some(ProxyEnd::SourceClosed);
+        conn.tcp_to_unix.end = Some(ProxyEnd::SourceClosed);
+        assert!(!conn.keep_after_relay(), "ordinary half-close");
+
+        conn.tcp_to_unix.end = Some(ProxyEnd::WriteFailed);
+        assert!(conn.keep_after_relay());
+        let deadline = conn.drain_until.unwrap();
+        let mut scratch = ProxyScratch::new();
+        assert!(conn.drain_upload(deadline, 0, &mut scratch));
+        client.write_all(b"x").unwrap();
+        assert!(conn.drain_upload(deadline, libc::POLLIN, &mut scratch));
+        assert_eq!(scratch.bytes[0], b'x');
+        assert_eq!(
+            conn.drain_until,
+            Some(deadline),
+            "input cannot renew the deadline"
+        );
+        let expired = Instant::now();
+        assert!(!conn.drain_upload(expired, 0, &mut scratch));
+        assert!(!conn.drain_upload(expired, libc::POLLIN, &mut scratch));
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(!conn.drain_upload(deadline, libc::POLLIN, &mut scratch));
+    }
+
+    #[test]
     fn port_proxy_preserves_early_backend_response_when_upload_hits_epipe() {
+        assert_early_backend_response(512 * 1024);
+    }
+
+    #[test]
+    fn port_proxy_drains_a_rejected_upload_larger_than_the_tcp_send_queue() {
+        assert_early_backend_response(4 * 1024 * 1024);
+    }
+
+    fn assert_early_backend_response(upload_bytes: usize) {
         let dir = short_temp_dir("hvm-px-413");
         let uds_path = dir.join("backend.sock");
         let ready_path = dir.join("proxy-ready.json");
@@ -10676,19 +10779,21 @@ mod tests {
             .unwrap();
         let mut writer = client.try_clone().unwrap();
         let uploader = thread::spawn(move || {
-            let payload = vec![b'U'; 512 * 1024];
-            let _ = writer.write_all(&payload);
+            let payload = vec![b'U'; upload_bytes];
+            let sent = writer.write_all(&payload);
             let _ = writer.shutdown(Shutdown::Write);
+            sent
         });
 
         let mut received = Vec::new();
         client.read_to_end(&mut received).unwrap();
-        uploader.join().unwrap();
+        let sent = uploader.join().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&received),
             expected_response,
             "EPIPE on upload forwarding must never discard the backend's queued reverse response"
         );
+        sent.expect("closing the proxy with unread upload bytes can reset the client");
 
         stop_flag.store(true, Ordering::SeqCst);
         proxy_thread.join().unwrap().expect("proxy exits cleanly");

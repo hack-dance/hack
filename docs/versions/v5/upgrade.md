@@ -166,15 +166,26 @@ Retry the same update or repair command after fixing the path.
   backup holding `assets/` while the live assets directory is absent. Legacy or
   skipped backups stay on disk for manual inspection.
 
-Restart the daemon on the new version if you use it:
+If you use the daemon, start it and check which version answers.
 
 ```sh
 hack daemon start --json
+hack daemon status --json
 ```
 
-`hack daemon start` replaces a daemon or login service from the old version
-when it runs the same executable. If it reports a service that points at
-another executable, run `hack daemon install` to repoint it.
+Check that `running` and `api_compatible` are both `true` and that `version`
+matches `cli_version`.
+
+If the old daemon is still running, `hack daemon start` tries to replace it.
+If you see `Keeping the running hackd` and an unsafe `PATH`, Hack left the
+old daemon in place. Check the ownership and permissions of the directory
+named in the error. The replacement uses the service's search path, so
+changing your shell's `PATH` alone won't fix it. After correcting the
+directory, run both commands again.
+
+If Hack reports that the login service points at another executable, confirm
+which installation you want to use. Run `hack daemon install` from that
+installation to repoint the service, then check its status again.
 
 For Compose projects, refresh the shared DNS and proxy setup once.
 Review the plan before changing the machine.

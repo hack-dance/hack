@@ -60,7 +60,7 @@ failed start on the other engine.
 
 | Change | What to do |
 | --- | --- |
-| **An old `hackd` keeps running after you upgrade the CLI in place.** `hack daemon status` reports it as incompatible. | Run `hack daemon start --json` after the upgrade; it restarts the daemon on the new version. See [Upgrade from v4](upgrade.md#2-upgrade-the-cli). |
+| **An old `hackd` may still be running after an in-place upgrade.** | Run `hack daemon start --json`, then check `hack daemon status --json`. If Hack keeps the old daemon running because the service `PATH` is unsafe, follow [Upgrade from v4](upgrade.md#2-upgrade-the-cli). |
 | **`hack session` needs tmux.** Zellij is removed. | Install tmux. Stop any project that has saved zellij state with the v4 CLI first. |
 | **Hack options go before your command.** In `hack exec`, `hack run`, `hack host exec` and `hack env exec`, everything from the command's first word on belongs to that command, including `--json` and `--help`. v4 read Hack flags anywhere, so a tool's own flag after the command could be refused. v5 passes everything after the command to it. | Move Hack options in front of the command in your scripts. |
 | **Native `hack up` and `hack restart` return once every container has started, not once every service is ready.** Health checks and routes keep warming after it returns, and `up.after` hooks run at that point, as with Compose `up -d`. `hack exec` and `hack run` wait for ready on their own. | A script or hook that calls a project URL right after `up` should run `hack up --wait` (the old behaviour). `--json` results say `readiness: "warming"` or `"ready"`. |

@@ -2854,17 +2854,23 @@ mod tests {
 
     #[test]
     fn console_registration_retains_duplicated_fds_until_context_freed() {
-        use std::os::fd::AsFd;
+        use std::{
+            io::Read,
+            os::{fd::AsFd, unix::net::UnixStream},
+        };
 
         let mock = MockKrunApi::new();
         let ctx = mock.krun_create_ctx().unwrap();
 
-        // Open caller-owned files, register console, then immediately drop caller files.
+        // A parallel test can reuse a descriptor number the moment it closes.
+        // Observe each original socket's lifetime through its own peer instead.
+        let (mut input_peer, mut output_peer);
         let caller_in_raw: i32;
         let caller_out_raw: i32;
         {
-            let in_file = std::fs::File::open("/dev/null").expect("open /dev/null");
-            let out_file = std::fs::File::open("/dev/null").expect("open /dev/null");
+            let (in_file, input) = UnixStream::pair().unwrap();
+            let (out_file, output) = UnixStream::pair().unwrap();
+            (input_peer, output_peer) = (input, output);
             caller_in_raw = in_file.as_raw_fd();
             caller_out_raw = out_file.as_raw_fd();
             mock.add_virtio_console_default(
@@ -2914,21 +2920,20 @@ mod tests {
         assert_eq!(mock.retained_console_fd_count(ctx), 2);
         mock.clear_error("krun_add_serial_console_default");
 
-        // Freeing the context closes all retained duplicated fds.
+        for peer in [&mut input_peer, &mut output_peer] {
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(
+                peer.read(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+        }
         mock.krun_free_ctx(ctx).unwrap();
         assert_eq!(mock.retained_console_fd_count(ctx), 0);
-        // SAFETY: `fcntl(F_GETFD)` safely returns -1/EBADF on a closed descriptor.
-        assert_eq!(unsafe { libc::fcntl(dup_in, libc::F_GETFD) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EBADF)
-        );
-        // SAFETY: `fcntl(F_GETFD)` safely returns -1/EBADF on a closed descriptor.
-        assert_eq!(unsafe { libc::fcntl(dup_out, libc::F_GETFD) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::EBADF)
-        );
+        assert_eq!(input_peer.read(&mut [0]).unwrap(), 0);
+        assert_eq!(output_peer.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]

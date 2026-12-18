@@ -18,13 +18,24 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use image_ingest::{ImageStoreCli, StackImagePlan};
+pub use image_ingest::{
+    ImageStoreCli, OciImageDefaults, PlannedErofsDisk, PlannedStackImage, StackImagePlan,
+};
 pub use stack_plan::{
     DirectVmmEligibility, DirectVmmServiceSpec, DirectVmmStackManifest, PortForwardMapping,
-    ServiceMountSpec, ShareMountSpec, classify_project_eligibility, compile_stack_manifest,
+    ServiceMountSpec, ShareMountSpec, classify_project_eligibility,
+    classify_project_eligibility_with_plan, compile_stack_manifest,
+    compile_stack_manifest_with_agent,
 };
 
 const STACK_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+const STACK_CMD_TIMEOUT_HEADROOM: Duration = Duration::from_secs(15);
+
+fn command_supervisor_timeout(timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms)
+        .saturating_add(STACK_CMD_TIMEOUT_HEADROOM)
+        .max(STACK_CMD_TIMEOUT)
+}
 
 /// State root for direct per-project `hack-vmm` EROFS stacks.
 pub fn stacks_root(candidate: &Candidate) -> PathBuf {
@@ -124,13 +135,10 @@ impl DirectVmmRuntime {
         manifest: &DirectVmmStackManifest,
         timeout_ms: u64,
     ) -> Result<serde_json::Value, CandidateError> {
+        let stacks_dir = stacks_root(candidate);
+        ensure_private_dir(&stacks_dir)?;
         let state_dir = project_stack_dir(candidate, project_id)?;
-        std::fs::create_dir_all(&state_dir).map_err(|e| {
-            CandidateError::new(
-                "direct_vmm_state_io",
-                format!("Failed creating stack state directory: {e}"),
-            )
-        })?;
+        ensure_private_dir(&state_dir)?;
         let manifest_path = state_dir.join("stack-request-manifest.json");
         let json_bytes = serde_json::to_vec_pretty(manifest).map_err(|e| {
             CandidateError::new(
@@ -157,7 +165,7 @@ impl DirectVmmRuntime {
             args.push("--libkrun".to_owned());
             args.push(libkrun.display().to_string());
         }
-        self.invoke_json(&args)
+        self.invoke_json(&args, command_supervisor_timeout(timeout_ms))
     }
 
     /// Query live services, memory telemetry, and host `phys_footprint` for a running direct stack.
@@ -167,13 +175,16 @@ impl DirectVmmRuntime {
         project_id: &str,
     ) -> Result<serde_json::Value, CandidateError> {
         let state_dir = project_stack_dir(candidate, project_id)?;
-        self.invoke_json(&[
-            "stack".to_owned(),
-            "ps".to_owned(),
-            "--state-dir".to_owned(),
-            state_dir.display().to_string(),
-            "--json".to_owned(),
-        ])
+        self.invoke_json(
+            &[
+                "stack".to_owned(),
+                "ps".to_owned(),
+                "--state-dir".to_owned(),
+                state_dir.display().to_string(),
+                "--json".to_owned(),
+            ],
+            STACK_CMD_TIMEOUT,
+        )
     }
 
     /// Execute a command inside a running direct-vmm service container via `AF_VSOCK` `setns`.
@@ -210,7 +221,7 @@ impl DirectVmmRuntime {
         }
         args.push("--".to_owned());
         args.extend(argv.iter().cloned());
-        self.invoke_json(&args)
+        self.invoke_json(&args, command_supervisor_timeout(timeout_ms))
     }
 
     /// Freeze (Sleep) all or one service in a running direct-vmm stack via cgroup v2.
@@ -232,7 +243,7 @@ impl DirectVmmRuntime {
             args.push("--service".to_owned());
             args.push(svc.to_owned());
         }
-        self.invoke_json(&args)
+        self.invoke_json(&args, STACK_CMD_TIMEOUT)
     }
 
     /// Thaw (Wake) all or one service in a frozen direct-vmm stack via cgroup v2.
@@ -254,7 +265,7 @@ impl DirectVmmRuntime {
             args.push("--service".to_owned());
             args.push(svc.to_owned());
         }
-        self.invoke_json(&args)
+        self.invoke_json(&args, STACK_CMD_TIMEOUT)
     }
 
     /// Restart one or all services in-place inside a running direct-vmm microVM without rebooting.
@@ -279,7 +290,7 @@ impl DirectVmmRuntime {
             args.push("--service".to_owned());
             args.push(svc.to_owned());
         }
-        self.invoke_json(&args)
+        self.invoke_json(&args, command_supervisor_timeout(timeout_ms))
     }
 
     /// Stop all services and shut down the per-project microVM cleanly (returning host RAM to 0 MiB).
@@ -290,18 +301,25 @@ impl DirectVmmRuntime {
         timeout_ms: u64,
     ) -> Result<serde_json::Value, CandidateError> {
         let state_dir = project_stack_dir(candidate, project_id)?;
-        self.invoke_json(&[
-            "stack".to_owned(),
-            "down".to_owned(),
-            "--state-dir".to_owned(),
-            state_dir.display().to_string(),
-            "--timeout-ms".to_owned(),
-            timeout_ms.to_string(),
-            "--json".to_owned(),
-        ])
+        self.invoke_json(
+            &[
+                "stack".to_owned(),
+                "down".to_owned(),
+                "--state-dir".to_owned(),
+                state_dir.display().to_string(),
+                "--timeout-ms".to_owned(),
+                timeout_ms.to_string(),
+                "--json".to_owned(),
+            ],
+            command_supervisor_timeout(timeout_ms),
+        )
     }
 
-    fn invoke_json(&self, args: &[String]) -> Result<serde_json::Value, CandidateError> {
+    fn invoke_json(
+        &self,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<serde_json::Value, CandidateError> {
         let mut cmd = process::clean_command(self.vmm.binary());
         if let Some(libkrun) = self.vmm.libkrun_path() {
             if let Some(parent) = libkrun.parent() {
@@ -312,7 +330,7 @@ impl DirectVmmRuntime {
             }
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let output = process::capture(cmd.args(&arg_refs), STACK_CMD_TIMEOUT)?;
+        let output = process::capture(cmd.args(&arg_refs), timeout)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(8192)]);
             return Err(CandidateError::new(
@@ -331,6 +349,38 @@ impl DirectVmmRuntime {
             )
         })
     }
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), CandidateError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(path).map_err(|e| {
+        CandidateError::new(
+            "direct_vmm_state_io",
+            format!("Failed creating private stack state directory: {e}"),
+        )
+    })?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        CandidateError::new(
+            "direct_vmm_state_io",
+            format!("Failed inspecting stack state directory: {e}"),
+        )
+    })?;
+    if !meta.file_type().is_dir() {
+        return Err(CandidateError::new(
+            "direct_vmm_state_io",
+            "Refusing non-directory or symlinked stack state directory.",
+        ));
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+        CandidateError::new(
+            "direct_vmm_state_io",
+            format!("Failed tightening stack state directory permissions: {e}"),
+        )
+    })?;
+    Ok(())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CandidateError> {
@@ -378,5 +428,37 @@ mod tests {
         assert!(validate_project_id("../escape").is_err());
         assert!(validate_project_id(".hidden").is_err());
         assert!(validate_project_id("a/b").is_err());
+    }
+
+    #[test]
+    fn ensure_private_dir_sets_0700_and_refuses_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base =
+            std::env::temp_dir().join(format!("hack-direct-vmm-priv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("state");
+        ensure_private_dir(&dir).expect("create private dir");
+        let mode = std::fs::symlink_metadata(&dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let link = base.join("symlink-state");
+        symlink(&dir, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn command_supervisor_timeout_preserves_floor_and_adds_headroom() {
+        assert_eq!(command_supervisor_timeout(5_000), Duration::from_secs(60));
+        assert_eq!(command_supervisor_timeout(60_000), Duration::from_secs(75));
+        assert_eq!(
+            command_supervisor_timeout(120_000),
+            Duration::from_secs(135)
+        );
     }
 }

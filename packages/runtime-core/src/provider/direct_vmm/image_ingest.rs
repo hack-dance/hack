@@ -7,6 +7,7 @@
 use crate::provider::process;
 use crate::{Candidate, CandidateError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,11 +32,40 @@ pub struct PlannedErofsDisk {
     pub erofs_bytes: u64,
 }
 
+/// Verified OCI container execution defaults emitted by `hack-image-store plan-stack`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OciImageDefaults {
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cmd: Vec<String>,
+    #[serde(default)]
+    pub entrypoint: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+    #[serde(default)]
+    pub exposed_ports: Vec<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
 /// Per-image EROFS device stack emitted by `hack-image-store plan-stack`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlannedStackImage {
     pub image_ref: String,
     pub erofs_devices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<OciImageDefaults>,
 }
 
 /// Deduplicated multi-image EROFS disk plan for a per-project microVM.
@@ -117,7 +147,30 @@ impl ImageStoreCli {
         image_ref: &str,
         platform: &str,
     ) -> Result<serde_json::Value, CandidateError> {
-        self.invoke_json(&[
+        self.ingest_oci_archive_with_options(store_dir, archive_path, image_ref, platform, false)
+    }
+
+    /// Ingest an OCI archive tarball squashed into a single deduplicated 4 KiB EROFS disk
+    /// (`--squash`), minimizing virtio-blk device slots per microVM.
+    pub fn ingest_oci_archive_squashed(
+        &self,
+        store_dir: &Path,
+        archive_path: &Path,
+        image_ref: &str,
+        platform: &str,
+    ) -> Result<serde_json::Value, CandidateError> {
+        self.ingest_oci_archive_with_options(store_dir, archive_path, image_ref, platform, true)
+    }
+
+    fn ingest_oci_archive_with_options(
+        &self,
+        store_dir: &Path,
+        archive_path: &Path,
+        image_ref: &str,
+        platform: &str,
+        squash: bool,
+    ) -> Result<serde_json::Value, CandidateError> {
+        let mut args = vec![
             "ingest-oci-archive".to_owned(),
             "--store".to_owned(),
             store_dir.display().to_string(),
@@ -129,8 +182,12 @@ impl ImageStoreCli {
             platform.to_owned(),
             "--block-size".to_owned(),
             "4k".to_owned(),
-            "--json".to_owned(),
-        ])
+        ];
+        if squash {
+            args.push("--squash".to_owned());
+        }
+        args.push("--json".to_owned());
+        self.invoke_json(&args)
     }
 
     /// Produce a deduplicated multi-image EROFS virtio-blk disk plan for all images in a project.

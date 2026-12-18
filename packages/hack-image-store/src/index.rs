@@ -101,6 +101,10 @@ pub struct OciImageRecord {
     /// Optional target platform string (e.g. `"linux/arm64"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// Verified OCI image execution defaults (`Env`, `Entrypoint`, `Cmd`, `WorkingDir`,
+    /// `User`, `StopSignal`, `ExposedPorts`, `Labels`) extracted during OCI ingestion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<crate::oci_manifest::OciImageDefaults>,
     /// Creation/update timestamp (Unix seconds).
     #[serde(default)]
     pub created_unix_s: u64,
@@ -197,17 +201,33 @@ impl LayerIndex {
         let tmp_path = parent.join(tmp_name);
 
         let write_result = (|| -> Result<(), StoreError> {
-            let mut file = File::options()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_path)
-                .map_err(|e| {
-                    StoreError::io(
-                        "failed to create temporary index file",
-                        Some(tmp_path.clone()),
-                        e,
-                    )
-                })?;
+            let mut open_opts = File::options();
+            open_opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // `create_new(true)` (`O_CREAT | O_EXCL`) already refuses symlinks atomically.
+                open_opts.mode(0o600);
+            }
+            let mut file = open_opts.open(&tmp_path).map_err(|e| {
+                StoreError::io(
+                    "failed to create temporary index file",
+                    Some(tmp_path.clone()),
+                    e,
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        StoreError::io(
+                            "failed to set private permissions on temporary index file",
+                            Some(tmp_path.clone()),
+                            e,
+                        )
+                    })?;
+            }
             file.write_all(&serialized).map_err(|e| {
                 StoreError::io(
                     "failed to write temporary index file",

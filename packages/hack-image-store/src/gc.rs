@@ -682,6 +682,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: None,
+                defaults: None,
                 created_unix_s: 100,
             })
             .unwrap();
@@ -693,6 +694,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: None,
+                defaults: None,
                 created_unix_s: 200,
             })
             .unwrap();
@@ -704,6 +706,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: None,
+                defaults: None,
                 created_unix_s: 300,
             })
             .unwrap();
@@ -810,6 +813,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: None,
+                defaults: None,
                 created_unix_s: 500,
             })
             .unwrap();
@@ -821,6 +825,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: None,
+                defaults: None,
                 created_unix_s: 500,
             })
             .unwrap();
@@ -832,6 +837,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: None,
+                defaults: None,
                 created_unix_s: 500,
             })
             .unwrap();
@@ -886,6 +892,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: None,
+                defaults: None,
                 created_unix_s: 600,
             })
             .unwrap();
@@ -928,6 +935,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: None,
+                defaults: None,
                 created_unix_s: 10,
             })
             .unwrap();

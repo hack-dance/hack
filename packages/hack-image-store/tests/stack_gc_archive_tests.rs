@@ -703,6 +703,7 @@ fn cli_gc_pinned_safe_budget_eviction_shared_layers_orphans_and_dry_run() {
             manifest_digest: None,
             config_digest: None,
             platform: Some("linux/arm64".to_owned()),
+            defaults: None,
             created_unix_s: 100,
         })
         .unwrap();
@@ -714,6 +715,7 @@ fn cli_gc_pinned_safe_budget_eviction_shared_layers_orphans_and_dry_run() {
             manifest_digest: None,
             config_digest: None,
             platform: Some("linux/arm64".to_owned()),
+            defaults: None,
             created_unix_s: 200,
         })
         .unwrap();
@@ -978,6 +980,348 @@ fn ingest_oci_archive_defaults_multi_arch_archive_to_host_linux_platform() {
     let erofs_path = PathBuf::from(parsed["erofs_layers"][0].as_str().unwrap());
     let arch_file = read_erofs_file(&erofs_path, "etc/arch").unwrap();
     assert_eq!(arch_file, format!("{host_arch}\n").as_bytes());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ingest_oci_archive_squash_docker_save_and_oci_layout_persists_defaults_including_stop_signal() {
+    let root = temp_dir("archive-squash-defaults");
+    let store_dir = root.join("store");
+
+    let layer0 = build_tar(&[
+        ("etc/base.txt", b"base-content\n"),
+        ("etc/replace.txt", b"old-value\n"),
+    ]);
+    let layer1 = build_tar(&[
+        ("etc/replace.txt", b"new-value\n"),
+        ("app/extra.txt", b"extra-content\n"),
+    ]);
+    let diff0 = sha256_digest(&layer0);
+    let diff1 = sha256_digest(&layer1);
+    let gz0 = gzip_bytes(&layer0);
+    let gz1 = gzip_bytes(&layer1);
+
+    // 1. Build a Docker Save archive with StopSignal, Entrypoint, Cmd, Env, WorkingDir, User.
+    let pg_config = serde_json::to_vec(&json!({
+        "architecture": "arm64",
+        "os": "linux",
+        "config": {
+            "Env": ["PATH=/usr/local/bin:/usr/bin:/bin", "PGDATA=/var/lib/postgresql/data"],
+            "Entrypoint": ["docker-entrypoint.sh"],
+            "Cmd": ["postgres"],
+            "WorkingDir": "/var/lib/postgresql",
+            "User": "70:70",
+            "StopSignal": "SIGINT",
+            "ExposedPorts": { "5432/tcp": {} }
+        },
+        "rootfs": {
+            "type": "layers",
+            "diff_ids": [diff0, diff1]
+        }
+    }))
+    .unwrap();
+    let cfg_name = format!("{}.json", sha256_hex(&pg_config));
+    let docker_manifest = serde_json::to_vec(&json!([{
+        "Config": cfg_name,
+        "Layers": ["layers/0.tar.gz", "layers/1.tar.gz"],
+        "RepoTags": ["postgres:17.6-alpine"]
+    }]))
+    .unwrap();
+    let docker_archive = build_tar(&[
+        (&cfg_name, &pg_config),
+        ("layers/0.tar.gz", &gz0),
+        ("layers/1.tar.gz", &gz1),
+        ("manifest.json", &docker_manifest),
+    ]);
+    let docker_archive_path = root.join("pg-docker-save.tar");
+    fs::write(&docker_archive_path, docker_archive).unwrap();
+
+    // Ingest with `--squash` via CLI.
+    let out = Command::new(cli_bin())
+        .args([
+            "ingest-oci-archive",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--archive",
+            docker_archive_path.to_str().unwrap(),
+            "--ref",
+            "postgres:17.6-alpine",
+            "--platform",
+            "linux/arm64",
+            "--block-size",
+            "4k",
+            "--squash",
+            "--json",
+        ])
+        .output()
+        .expect("run squashed ingest-oci-archive");
+    assert!(
+        out.status.success(),
+        "squashed ingest-oci-archive failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ing: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        ing["layer_count"], 1,
+        "2-layer image must squash into 1 EROFS layer"
+    );
+    assert_eq!(ing["defaults"]["stop_signal"], "SIGINT");
+    assert_eq!(ing["defaults"]["user"], "70:70");
+    assert_eq!(ing["defaults"]["working_dir"], "/var/lib/postgresql");
+    assert_eq!(
+        ing["defaults"]["entrypoint"],
+        json!(["docker-entrypoint.sh"])
+    );
+    assert_eq!(ing["defaults"]["cmd"], json!(["postgres"]));
+    let squashed_erofs = PathBuf::from(ing["erofs_layers"][0].as_str().unwrap());
+    assert_eq!(
+        read_erofs_file(&squashed_erofs, "etc/base.txt").unwrap(),
+        b"base-content\n"
+    );
+    assert_eq!(
+        read_erofs_file(&squashed_erofs, "etc/replace.txt").unwrap(),
+        b"new-value\n"
+    );
+    assert_eq!(
+        read_erofs_file(&squashed_erofs, "app/extra.txt").unwrap(),
+        b"extra-content\n"
+    );
+
+    // 2. Also ingest an OCI Layout archive with `--squash` and verify cache dedup + plan-stack defaults.
+    let oci_tar_gz = build_oci_layout_tar_gz(
+        "linux",
+        "arm64",
+        &[
+            (OCI_LAYER_TAR_GZIP_MEDIA_TYPE, gz0.clone(), diff0.clone()),
+            (OCI_LAYER_TAR_GZIP_MEDIA_TYPE, gz1.clone(), diff1.clone()),
+        ],
+        "app:oci-squashed",
+    );
+    let oci_archive_path = root.join("app-oci.tar.gz");
+    fs::write(&oci_archive_path, oci_tar_gz).unwrap();
+    let oci_out = Command::new(cli_bin())
+        .args([
+            "ingest-oci-archive",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--archive",
+            oci_archive_path.to_str().unwrap(),
+            "--ref",
+            "app:oci-squashed",
+            "--platform",
+            "linux/arm64",
+            "--block-size",
+            "4k",
+            "--squash",
+            "--json",
+        ])
+        .output()
+        .expect("run squashed OCI layout ingest-oci-archive");
+    assert!(
+        oci_out.status.success(),
+        "OCI layout squashed ingest failed: {}",
+        String::from_utf8_lossy(&oci_out.stderr)
+    );
+    let oci_ing: Value = serde_json::from_slice(&oci_out.stdout).unwrap();
+    assert_eq!(oci_ing["layer_count"], 1);
+    assert_eq!(
+        oci_ing["deduplicated_layers"], 1,
+        "Docker Save and OCI Layout squashed ingests must share identical cache key"
+    );
+
+    // 3. `plan-stack` must surface persisted defaults for both images and deduplicate into 1 shared disk.
+    let plan_out = Command::new(cli_bin())
+        .args([
+            "plan-stack",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--ref",
+            "postgres:17.6-alpine",
+            "--ref",
+            "app:oci-squashed",
+            "--block-size",
+            "4k",
+            "--json",
+        ])
+        .output()
+        .expect("run plan-stack");
+    assert!(
+        plan_out.status.success(),
+        "plan-stack failed: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    assert_eq!(plan["unique_layer_count"], 1);
+    assert_eq!(plan["images"][0]["image_ref"], "postgres:17.6-alpine");
+    assert_eq!(plan["images"][0]["defaults"]["stop_signal"], "SIGINT");
+    assert_eq!(plan["images"][0]["defaults"]["user"], "70:70");
+    assert_eq!(
+        plan["images"][0]["defaults"]["working_dir"],
+        "/var/lib/postgresql"
+    );
+    assert_eq!(
+        plan["images"][0]["defaults"]["env"]["PGDATA"],
+        "/var/lib/postgresql/data"
+    );
+    assert_eq!(plan["images"][1]["image_ref"], "app:oci-squashed");
+    assert_eq!(
+        plan["images"][1]["defaults"]["cmd"],
+        json!(["/usr/bin/app"])
+    );
+    assert_eq!(plan["images"][1]["defaults"]["working_dir"], "/srv");
+
+    // 4. Legacy index.json records without `defaults` must continue loading transparently,
+    // and published `index.json` must carry private `0o600` permissions (never world-readable).
+    let index_path = store_dir.join("index.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::symlink_metadata(&index_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "index.json must be written with private 0o600 permissions"
+        );
+    }
+    let mut index_json: Value = serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+    index_json["images"]["app:oci-squashed@4k"]
+        .as_object_mut()
+        .unwrap()
+        .remove("defaults");
+    fs::write(&index_path, serde_json::to_vec_pretty(&index_json).unwrap()).unwrap();
+    let store = ErofsLayerStore::open(&store_dir).unwrap();
+    let legacy_rec = store
+        .get_image("app:oci-squashed", ErofsBlockSize::Kib4)
+        .unwrap()
+        .unwrap();
+    assert!(legacy_rec.defaults.is_none());
+
+    // 5. Recompressing an identical layer must produce identical incoming manifest_digest across
+    // normal and squashed modes (independent of earlier cached compressed digest).
+    let recompressed_store = root.join("store-recomp");
+    let raw_layer = build_tar(&[(
+        "etc/same.txt",
+        b"identical payload for recompression test\n",
+    )]);
+    let same_diff = sha256_digest(&raw_layer);
+    let mut gz_fast_enc = GzEncoder::new(Vec::new(), Compression::fast());
+    gz_fast_enc.write_all(&raw_layer).unwrap();
+    let gz_fast = gz_fast_enc.finish().unwrap();
+    let mut gz_best_enc = GzEncoder::new(Vec::new(), Compression::best());
+    gz_best_enc.write_all(&raw_layer).unwrap();
+    let gz_best = gz_best_enc.finish().unwrap();
+    assert_ne!(
+        sha256_digest(&gz_fast),
+        sha256_digest(&gz_best),
+        "fast vs best gzip streams must have distinct compressed digests"
+    );
+    let archive_fast = root.join("recomp-fast.tar");
+    fs::write(
+        &archive_fast,
+        build_docker_save_tar(
+            "linux",
+            "arm64",
+            &[("layers/0.tar.gz", gz_fast, same_diff.clone())],
+            &["recomp:fast"],
+        ),
+    )
+    .unwrap();
+    let archive_best = root.join("recomp-best.tar");
+    fs::write(
+        &archive_best,
+        build_docker_save_tar(
+            "linux",
+            "arm64",
+            &[("layers/0.tar.gz", gz_best, same_diff)],
+            &["recomp:best"],
+        ),
+    )
+    .unwrap();
+
+    // Seed cache with `fast` non-squashed ingest.
+    let seed = Command::new(cli_bin())
+        .args([
+            "ingest-oci-archive",
+            "--store",
+            recompressed_store.to_str().unwrap(),
+            "--archive",
+            archive_fast.to_str().unwrap(),
+            "--ref",
+            "recomp:fast",
+            "--platform",
+            "linux/arm64",
+            "--block-size",
+            "4k",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(seed.status.success());
+
+    // Ingest `best` in BOTH normal and squashed modes and assert identical manifest_digest.
+    let best_normal = Command::new(cli_bin())
+        .args([
+            "ingest-oci-archive",
+            "--store",
+            recompressed_store.to_str().unwrap(),
+            "--archive",
+            archive_best.to_str().unwrap(),
+            "--ref",
+            "recomp:best-normal",
+            "--platform",
+            "linux/arm64",
+            "--block-size",
+            "4k",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(best_normal.status.success());
+    let best_normal_json: Value = serde_json::from_slice(&best_normal.stdout).unwrap();
+    let expected_manifest = best_normal_json["manifest_digest"].as_str().unwrap();
+
+    let best_squashed = Command::new(cli_bin())
+        .args([
+            "ingest-oci-archive",
+            "--store",
+            recompressed_store.to_str().unwrap(),
+            "--archive",
+            archive_best.to_str().unwrap(),
+            "--ref",
+            "recomp:best-squashed",
+            "--platform",
+            "linux/arm64",
+            "--block-size",
+            "4k",
+            "--manifest",
+            expected_manifest,
+            "--squash",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        best_squashed.status.success(),
+        "squashed ingest with pinned manifest_digest from normal mode must succeed: {}",
+        String::from_utf8_lossy(&best_squashed.stderr)
+    );
+    let best_squashed_json: Value = serde_json::from_slice(&best_squashed.stdout).unwrap();
+    assert_eq!(best_squashed_json["manifest_digest"], expected_manifest);
+
+    // 6. Invalid StopSignal containing whitespace/control characters must be rejected.
+    let bad_cfg = serde_json::to_vec(&json!({
+        "architecture": "arm64",
+        "os": "linux",
+        "config": { "StopSignal": "SIGINT; rm -rf /" },
+        "rootfs": { "type": "layers", "diff_ids": [diff0] }
+    }))
+    .unwrap();
+    let parsed_bad = hack_image_store::parse_oci_image_config(&bad_cfg).unwrap();
+    assert!(parsed_bad.extract_defaults().is_err());
 
     let _ = fs::remove_dir_all(&root);
 }

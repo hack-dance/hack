@@ -22,7 +22,7 @@
 use crate::erofs::{ErofsBlockSize, verify_erofs_header_with_block_size, verify_erofs_image};
 use crate::error::StoreError;
 use crate::index::{OciImageRecord, layer_index_key, validate_owner_ref, validate_sha256_digest};
-use crate::oci_manifest::IngestedOciImage;
+use crate::oci_manifest::{IngestedOciImage, OciImageDefaults};
 use crate::store::ErofsLayerStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,6 +115,9 @@ pub struct VmmRootfsPlan {
     pub erofs_devices: Vec<String>,
     /// Explicit topmost-first OverlayFS `lowerdir` precedence map corresponding 1:1 with `erofs_devices`.
     pub overlay_lowerdir_order: Vec<VmmOverlayLayerEntry>,
+    /// Verified OCI image execution defaults recorded for this image, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<OciImageDefaults>,
 }
 
 impl VmmRootfsPlan {
@@ -187,6 +190,7 @@ pub struct VmmRootfsPlanBuilder<'a> {
     diff_ids: Vec<String>,
     block_size: ErofsBlockSize,
     image_ref: Option<String>,
+    defaults: Option<OciImageDefaults>,
     start_device_index: usize,
     verify_full_erofs: bool,
 }
@@ -199,6 +203,7 @@ impl<'a> VmmRootfsPlanBuilder<'a> {
             diff_ids: record.layer_diff_ids.clone(),
             block_size: record.block_size,
             image_ref: Some(record.image_ref.clone()),
+            defaults: record.defaults.clone(),
             start_device_index: 0,
             verify_full_erofs: false,
         }
@@ -211,6 +216,7 @@ impl<'a> VmmRootfsPlanBuilder<'a> {
             diff_ids: image.layers.iter().map(|l| l.diff_id.clone()).collect(),
             block_size: image.block_size,
             image_ref: Some(image.prepared.image_ref.clone()),
+            defaults: Some(image.defaults.clone()),
             start_device_index: 0,
             verify_full_erofs: false,
         }
@@ -228,6 +234,7 @@ impl<'a> VmmRootfsPlanBuilder<'a> {
             diff_ids,
             block_size,
             image_ref: None,
+            defaults: None,
             start_device_index: 0,
             verify_full_erofs: false,
         }
@@ -394,6 +401,7 @@ impl<'a> VmmRootfsPlanBuilder<'a> {
             disks,
             erofs_devices,
             overlay_lowerdir_order,
+            defaults: self.defaults,
         })
     }
 }
@@ -451,6 +459,9 @@ pub struct VmmStackImagePlan {
     /// Optional target platform string recorded for this image (e.g. `"linux/arm64"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    /// Verified OCI image execution defaults recorded for this image, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<OciImageDefaults>,
 }
 
 /// Unified, deduplicated multi-image EROFS rootfs plan for a per-project `hack-vmm` microVM.
@@ -579,6 +590,7 @@ impl<'a> VmmStackPlanBuilder<'a> {
             manifest_digest: Option<String>,
             config_digest: Option<String>,
             platform: Option<String>,
+            defaults: Option<OciImageDefaults>,
         }
 
         let mut resolved_images = Vec::with_capacity(self.image_refs.len());
@@ -595,6 +607,7 @@ impl<'a> VmmStackPlanBuilder<'a> {
                     manifest_digest: record.manifest_digest,
                     config_digest: record.config_digest,
                     platform: record.platform,
+                    defaults: record.defaults,
                 });
                 continue;
             }
@@ -622,6 +635,7 @@ impl<'a> VmmStackPlanBuilder<'a> {
                         manifest_digest: None,
                         config_digest: None,
                         platform: None,
+                        defaults: None,
                     });
                 }
                 count => {
@@ -781,6 +795,7 @@ impl<'a> VmmStackPlanBuilder<'a> {
                 manifest_digest: resolved.manifest_digest,
                 config_digest: resolved.config_digest,
                 platform: resolved.platform,
+                defaults: resolved.defaults,
             });
         }
 
@@ -907,6 +922,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: Some("linux/arm64".to_owned()),
+                defaults: None,
                 created_unix_s: 0,
             })
             .expect("record image");
@@ -1136,6 +1152,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: Some("linux/arm64".to_owned()),
+                defaults: None,
                 created_unix_s: 100,
             })
             .unwrap();
@@ -1147,6 +1164,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: Some("linux/arm64".to_owned()),
+                defaults: None,
                 created_unix_s: 200,
             })
             .unwrap();
@@ -1158,6 +1176,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: Some("linux/arm64".to_owned()),
+                defaults: None,
                 created_unix_s: 300,
             })
             .unwrap();
@@ -1267,6 +1286,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: None,
+                defaults: None,
                 created_unix_s: 1,
             })
             .unwrap();
@@ -1278,6 +1298,7 @@ mod tests {
                 manifest_digest: None,
                 config_digest: None,
                 platform: None,
+                defaults: None,
                 created_unix_s: 2,
             })
             .unwrap();

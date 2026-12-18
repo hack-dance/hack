@@ -18,6 +18,8 @@
 //!   forwards, shut down the guest VM, terminate verified worker + proxy processes, and
 //!   clean owned sockets and state files.
 
+mod private_input;
+
 use crate::{
     VmmError,
     config::{
@@ -383,8 +385,8 @@ pub struct StackState {
     /// `stack_running`.
     #[serde(default)]
     pub provisional: bool,
-    /// SHA-256 hex digest of `stack-admitted-manifest.json` written by `stack up` under `.stack.lock`.
-    /// Verified by `stack restart` before stopping any container.
+    /// SHA-256 of the admission record, written under `.stack.lock`. The
+    /// `stdin-v1:` prefix denotes a stop-only record that cannot be replayed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admitted_manifest_sha256: Option<String>,
 }
@@ -4763,9 +4765,14 @@ fn load_admitted_manifest(
 /// TCP-to-vsock port-proxy when service ports are declared).
 pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
     let started_at = Instant::now();
-    let _ = validate_absolute_host_path("manifest", &options.manifest_path)?;
     let _ = validate_absolute_host_path("state_dir", &options.state_dir)?;
-    let manifest = StackManifest::load(&options.manifest_path, &options.state_dir)?;
+    let private = options.manifest_path == Path::new("-");
+    let manifest = if private {
+        private_input::read(std::io::stdin().lock(), &options.state_dir)?
+    } else {
+        let _ = validate_absolute_host_path("manifest", &options.manifest_path)?;
+        StackManifest::load(&options.manifest_path, &options.state_dir)?
+    };
 
     fs::create_dir_all(&options.state_dir).map_err(|source| VmmError::Io {
         context: "creating stack state directory",
@@ -4874,7 +4881,11 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
         // Persist the admitted manifest inside the rollback-covered closure under `.stack.lock`
         // and record its SHA-256 in stack-state.json so `stack restart` never loads an
         // unadmitted request manifest and any startup failure cleans it up.
-        let admitted_manifest_sha256 = write_admitted_manifest(&options.state_dir, &manifest)?;
+        let admitted_manifest_sha256 = if private {
+            private_input::persist(&options.state_dir, &manifest)?
+        } else {
+            write_admitted_manifest(&options.state_dir, &manifest)?
+        };
         // Persist recoverable worker ownership immediately after spawning so even an
         // untrappable crash (e.g. SIGKILL) during startup leaves `stack-state.json`
         // populated for subsequent `stack ps`/`stack down` cleanup.
@@ -5596,7 +5607,7 @@ fn resolve_down_stop_plan(
     // where `service_order` has not been published yet) from the digest-verified admitted
     // manifest first so even interrupted bootstrap or partial restart preserves OCI stop signals.
     if let Ok(manifest) =
-        load_admitted_manifest(state_dir, state.admitted_manifest_sha256.as_deref())
+        private_input::stop_plan(state_dir, state.admitted_manifest_sha256.as_deref())
     {
         if order.is_empty() {
             order = topological_service_order(&manifest.services)
@@ -5779,6 +5790,23 @@ fn restart_stack_session_until(
 /// Reuses the live VM worker, VirtioFS mounts, and `AF_VSOCK` TCP forwards without rebooting.
 /// `options.timeout` is enforced as a single aggregate deadline across all restarted waves.
 pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport, VmmError> {
+    restart_admitted(options, || Ok(None))
+}
+
+/// The frontend resupplies the private configuration. Never replay a stop
+/// record as a launch manifest, even when the service list looks identical.
+pub fn stack_restart_from_stdin(
+    options: &StackRestartOptions,
+) -> Result<StackRestartReport, VmmError> {
+    restart_admitted(options, || {
+        private_input::read(std::io::stdin().lock(), &options.state_dir).map(Some)
+    })
+}
+
+fn restart_admitted(
+    options: &StackRestartOptions,
+    read_input: impl FnOnce() -> Result<Option<StackManifest>, VmmError>,
+) -> Result<StackRestartReport, VmmError> {
     let started_at = Instant::now();
     let _ = validate_absolute_host_path("state_dir", &options.state_dir)?;
     if let Some(ref svc) = options.service {
@@ -5791,6 +5819,7 @@ pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport
         ));
     }
 
+    let input = read_input()?;
     let interrupt_guard = StartupInterruptGuard::install();
     if interrupt_guard.is_interrupted() {
         return Err(VmmError::supervisor(
@@ -5811,9 +5840,10 @@ pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport
         ));
     }
 
-    let manifest = load_admitted_manifest(
+    let manifest = private_input::restart_plan(
         &options.state_dir,
         state.admitted_manifest_sha256.as_deref(),
+        input,
     )?;
     if manifest.name != state.name {
         return Err(VmmError::supervisor(
@@ -6085,7 +6115,7 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
                 // service; strict chains stay on the primary session, and missing/unverified
                 // manifests fall back to sequential reverse-order stops.
                 let dag_down: Option<(StackManifest, Vec<usize>)> = if service_order.len() > 1 {
-                    load_admitted_manifest(state_dir, state.admitted_manifest_sha256.as_deref())
+                    private_input::stop_plan(state_dir, state.admitted_manifest_sha256.as_deref())
                         .ok()
                         .and_then(|manifest| {
                             let known: BTreeSet<&str> =
@@ -6323,6 +6353,84 @@ mod tests {
                     mounts: Vec::new(),
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn private_stack_admission_keeps_stop_order_without_replaying_inputs() {
+        let dir = short_temp_dir("hv-private");
+        let mut manifest = sample_manifest();
+        manifest.services[0].env = vec!["TEST=env-canary".into()];
+        manifest.services[0].argv.push("arg-canary".into());
+        manifest.services[0].health_http_path = Some("/ready?probe=http-canary".into());
+        manifest.services[1].health_exec_argv = Some(vec!["health-canary".into()]);
+        manifest.services[1].stop_signal = Some("SIGINT".into());
+        let wire = serde_json::to_vec(&manifest).unwrap();
+        let input = private_input::read(wire.as_slice(), &dir).unwrap();
+        let digest = private_input::persist(&dir, &input).unwrap();
+        let disk = fs::read_to_string(dir.join(ADMITTED_MANIFEST_FILE)).unwrap();
+        assert!(!disk.contains("canary"));
+        let stop = private_input::stop_plan(&dir, Some(&digest)).unwrap();
+        assert_eq!(stop.services[0].depends_on, ["db"]);
+        assert!(stop.services[0].health_http_path.is_none());
+        assert_eq!(stop.services[1].stop_signal.as_deref(), Some("SIGINT"));
+        assert!(private_input::restart_plan(&dir, Some(&digest), None).is_err());
+        let restart = |m| private_input::restart_plan(&dir, Some(&digest), Some(m));
+        let mut refreshed = input.clone();
+        refreshed.services[0].env = vec!["TEST=new-value".into()];
+        assert_eq!(restart(refreshed.clone()).unwrap(), refreshed);
+        let mut changed = input.clone();
+        changed.services[0].argv.push("changed".into());
+        assert!(restart(changed).is_err());
+        let mut changed = input.clone();
+        changed.services[0].health_http_path = Some("/changed".into());
+        assert!(restart(changed).is_err());
+        let mut changed = input.clone();
+        changed.disks.swap(0, 1);
+        assert!(restart(changed).is_err());
+        fs::write(dir.join(ADMITTED_MANIFEST_FILE), "{}").unwrap();
+        assert!(restart(input.clone()).is_err());
+        let legacy = write_admitted_manifest(&dir, &sample_manifest()).unwrap();
+        assert!(private_input::restart_plan(&dir, Some(&legacy), Some(input)).is_err());
+        assert_eq!(
+            private_input::restart_plan(&dir, Some(&legacy), None).unwrap(),
+            sample_manifest()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_restart_options_do_not_read_private_input() {
+        for (dir, service, timeout) in [
+            ("relative", None, Duration::from_secs(1)),
+            (
+                "/tmp/stack",
+                Some("invalid/name".to_owned()),
+                Duration::from_secs(1),
+            ),
+            ("/tmp/stack", None, Duration::ZERO),
+        ] {
+            let options = StackRestartOptions {
+                state_dir: dir.into(),
+                service,
+                timeout,
+            };
+            assert!(restart_admitted(&options, || panic!("read private input")).is_err());
+        }
+    }
+
+    #[test]
+    fn private_input_refusals_omit_values() {
+        let dir = Path::new("/tmp/hv-private");
+        let mut manifest = sample_manifest();
+        manifest.services[0].id = "invalid/id-canary".into();
+        for wire in [
+            b"canary".to_vec(),
+            serde_json::to_vec(&manifest).unwrap(),
+            vec![b'a'; MAX_PERSISTED_JSON_BYTES as usize + 1],
+        ] {
+            let error = private_input::read(wire.as_slice(), dir).unwrap_err();
+            assert!(!error.to_string().contains("canary"));
         }
     }
 
@@ -12913,36 +13021,43 @@ mod tests {
 
     #[test]
     fn dag_stop_down_uses_caller_total_timeout_beyond_single_rpc_cap_and_delivers_stop_signals() {
+        const RPC: Duration = Duration::from_secs(1);
+        const DELAY: Duration = Duration::from_millis(600);
         struct SlowStopMock {
             stops: Mutex<Vec<(String, Option<ContainerStopSignal>)>>,
+        }
+        impl SlowStopMock {
+            fn record(
+                &self,
+                id: &str,
+                grace_ms: u32,
+                signal: Option<ContainerStopSignal>,
+            ) -> io::Result<ContainerStopOutcome> {
+                // A caller that silently uses the whole operation budget for
+                // each RPC must also fail this test.
+                assert_eq!(u128::from(grace_ms), RPC.as_millis());
+                thread::sleep(DELAY);
+                self.stops.lock().unwrap().push((id.to_owned(), signal));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: DELAY.as_micros() as u64,
+                })
+            }
         }
         impl ContainerOps for SlowStopMock {
             fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
                 Err(io::Error::from(io::ErrorKind::Unsupported))
             }
-            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
-                thread::sleep(Duration::from_millis(120));
-                self.stops.lock().unwrap().push((id.to_owned(), None));
-                Ok(ContainerStopOutcome {
-                    exit_code: 0,
-                    stop_us: 120_000,
-                })
+            fn stop_container(&self, id: &str, grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                self.record(id, grace_ms, None)
             }
             fn stop_container_with_signal(
                 &self,
                 id: &str,
-                _grace_ms: u32,
+                grace_ms: u32,
                 signal: ContainerStopSignal,
             ) -> io::Result<ContainerStopOutcome> {
-                thread::sleep(Duration::from_millis(120));
-                self.stops
-                    .lock()
-                    .unwrap()
-                    .push((id.to_owned(), Some(signal)));
-                Ok(ContainerStopOutcome {
-                    exit_code: 0,
-                    stop_us: 120_000,
-                })
+                self.record(id, grace_ms, Some(signal))
             }
         }
 
@@ -12998,9 +13113,9 @@ mod tests {
         let mut stop_signals = BTreeMap::new();
         stop_signals.insert("db".to_owned(), ContainerStopSignal::Int);
 
-        // Two sequential stops (240ms) exceed `per_rpc_timeout` (200ms), while all three stops
-        // (360ms) fit comfortably inside `total_timeout` (2s). Every service including `db`
-        // must still receive its configured stop signal.
+        // Two stops still exceed one RPC budget. Leave 400 ms per call
+        // for the test runner to schedule both sides of the real socket.
+        let started = Instant::now();
         let mut stopped = Vec::new();
         let outcome = run_dag_stop_down(
             &mut session,
@@ -13008,10 +13123,11 @@ mod tests {
             &manifest,
             &[0, 1, 2],
             &stop_signals,
-            Duration::from_secs(2),
-            Duration::from_millis(200),
+            Duration::from_secs(5),
+            RPC,
             &mut stopped,
         );
+        assert!(started.elapsed() > RPC);
         assert!(!outcome.timed_out);
         assert_eq!(outcome.stopped_count, 3);
         assert_eq!(stopped, ["web", "api", "db"]);

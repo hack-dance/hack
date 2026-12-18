@@ -68,6 +68,14 @@ After each service starts, its TCP forwards are enabled and its optional
 startup before dependents start. Services without a probe require only startup.
 Readiness waiting keeps the agent control session alive across its idle deadline.
 
+For private service inputs, `hack-vmm stack up --manifest -` reads one
+bounded JSON document from stdin. Its admission record keeps the dependency
+order, stop signals, disk and mount bindings, and a digest of each public
+command and health check. It omits service environments entirely. An in-place
+restart requires `stack restart --manifest-stdin` with a fresh document.
+The runner checks the same bindings before stopping a service. A changed
+environment is allowed. File-based stacks keep their existing restart contract.
+
 The direct stack port proxy uses nonblocking I/O. If the backend stops reading
 a request, the proxy can still send its response to the client. After the
 response ends, the proxy reads and discards any remaining request data until

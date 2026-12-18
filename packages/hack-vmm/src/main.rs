@@ -156,11 +156,16 @@ enum MachineCommand {
 #[derive(Debug, PartialEq, Eq)]
 enum StackCommand {
     Up(StackUpOptions),
-    Ps { state_dir: PathBuf },
+    Ps {
+        state_dir: PathBuf,
+    },
     Exec(StackExecOptions),
     Freeze(StackServiceToggleOptions),
     Thaw(StackServiceToggleOptions),
-    Restart(StackRestartOptions),
+    Restart {
+        options: StackRestartOptions,
+        manifest_stdin: bool,
+    },
     Down(StackDownOptions),
 }
 
@@ -1588,9 +1593,11 @@ where
             let mut state_dir: Option<PathBuf> = None;
             let mut service: Option<String> = None;
             let mut timeout = DEFAULT_STACK_UP_TIMEOUT;
+            let mut private = false;
             let mut json = false;
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
+                    "--manifest-stdin" if !private => private = true,
                     "--state-dir" => {
                         let val = iter
                             .next()
@@ -1615,14 +1622,16 @@ where
             }
             let state_dir = state_dir
                 .ok_or_else(|| "required flag '--state-dir <dir>' was not provided".to_owned())?;
-            Ok(Command::Stack {
-                subcommand: StackCommand::Restart(StackRestartOptions {
-                    state_dir,
-                    service,
-                    timeout,
-                }),
-                json,
-            })
+            let options = StackRestartOptions {
+                state_dir,
+                service,
+                timeout,
+            };
+            let subcommand = StackCommand::Restart {
+                options,
+                manifest_stdin: private,
+            };
+            Ok(Command::Stack { subcommand, json })
         }
         "down" => {
             let mut state_dir: Option<PathBuf> = None;
@@ -2428,8 +2437,15 @@ fn run_stack_command(cmd: StackCommand, json: bool) -> Result<(String, ExitCode)
                 ExitCode::SUCCESS,
             ))
         }
-        StackCommand::Restart(opts) => {
-            let report = stack_restart(&opts)?;
+        StackCommand::Restart {
+            options: opts,
+            manifest_stdin,
+        } => {
+            let report = if manifest_stdin {
+                hack_vmm::stack_runner::stack_restart_from_stdin(&opts)?
+            } else {
+                stack_restart(&opts)?
+            };
             if json {
                 return Ok((
                     serialize_pretty_json(&report, "serializing stack restart report")?,
@@ -3504,13 +3520,42 @@ mod tests {
                 "--json".to_owned(),
             ]),
             Ok(Command::Stack {
-                subcommand: StackCommand::Restart(StackRestartOptions {
-                    state_dir: PathBuf::from("/tmp/st"),
-                    service: Some("api".to_owned()),
-                    timeout: Duration::from_millis(8_000),
-                }),
+                subcommand: StackCommand::Restart {
+                    options: StackRestartOptions {
+                        state_dir: PathBuf::from("/tmp/st"),
+                        service: Some("api".to_owned()),
+                        timeout: Duration::from_millis(8_000),
+                    },
+                    manifest_stdin: false
+                },
                 json: true,
             })
+        );
+        let private = [
+            "stack",
+            "restart",
+            "--state-dir",
+            "/tmp/st",
+            "--manifest-stdin",
+        ];
+        assert!(matches!(
+            parse_args(private.map(str::to_owned)),
+            Ok(Command::Stack {
+                subcommand: StackCommand::Restart {
+                    manifest_stdin: true,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(
+            parse_args(
+                private
+                    .into_iter()
+                    .chain(["--manifest-stdin"])
+                    .map(str::to_owned)
+            )
+            .is_err()
         );
 
         assert_eq!(

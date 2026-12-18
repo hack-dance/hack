@@ -14,7 +14,7 @@ pub mod system;
 use bootstrap::{BootstrapOps, OsBootstrap};
 use container::{
     ContainerExecInput, ContainerOps, ContainerRunInput, ContainerStartInput,
-    ContainerWaitReadyInput, OsContainerRuntime,
+    ContainerWaitReadyInput, OsContainerRuntime, RegisteredGuestMount,
 };
 use daemon::{DaemonManager, DaemonOps, OsDaemonOps};
 use fs_notify::{FsNotifyOps, OsFsNotify};
@@ -187,7 +187,9 @@ pub struct Agent {
     sockets: SocketManager,
     port_forwards: PortForwardManager,
     fs_notify: Arc<dyn FsNotifyOps>,
+    bootstrap_is_production: bool,
     mounts: Mutex<HashMap<String, PathBuf>>,
+    container_bind_mounts: Mutex<HashMap<String, RegisteredGuestMount>>,
 }
 
 impl Agent {
@@ -225,13 +227,16 @@ impl Agent {
             sockets: SocketManager::new(Arc::new(OsSocketOps)),
             port_forwards: PortForwardManager::new(Arc::new(OsPortForwardOps)),
             fs_notify: Arc::new(OsFsNotify::new(proc_root)),
+            bootstrap_is_production: true,
             mounts: Mutex::default(),
+            container_bind_mounts: Mutex::default(),
         }
     }
 
     /// Override the [`BootstrapOps`] boundary (for tests or custom guest layouts).
     pub fn with_bootstrap(mut self, bootstrap: Arc<dyn BootstrapOps>) -> Self {
         self.bootstrap = bootstrap;
+        self.bootstrap_is_production = false;
         self
     }
 
@@ -589,13 +594,60 @@ impl Agent {
                 guest_path,
                 readonly,
             } => {
-                return bootstrap::configure_mount(
+                let resp = bootstrap::configure_mount(
                     self.bootstrap.as_ref(),
                     &self.mounts,
                     tag,
                     guest_path,
                     *readonly,
                 );
+                if matches!(resp, Response::BootstrapOk { .. }) {
+                    match container::capture_registered_mount_dev_ino(guest_path) {
+                        Ok(dev_ino) => {
+                            if let Ok(mut reg) = self.container_bind_mounts.lock() {
+                                reg.insert(
+                                    tag.clone(),
+                                    RegisteredGuestMount {
+                                        guest_path: PathBuf::from(guest_path),
+                                        readonly: *readonly,
+                                        dev_ino: Some(dev_ino),
+                                    },
+                                );
+                            }
+                        }
+                        Err(err)
+                            if !self.bootstrap_is_production
+                                && err.kind() == io::ErrorKind::NotFound =>
+                        {
+                            if let Ok(mut reg) = self.container_bind_mounts.lock() {
+                                reg.insert(
+                                    tag.clone(),
+                                    RegisteredGuestMount {
+                                        guest_path: PathBuf::from(guest_path),
+                                        readonly: *readonly,
+                                        dev_ino: None,
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut reg) = self.container_bind_mounts.lock() {
+                                reg.remove(tag);
+                            }
+                            if let Ok(mut table) = self.mounts.lock() {
+                                table.remove(tag);
+                            }
+                            return if err.kind() == io::ErrorKind::InvalidInput
+                                || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+                            {
+                                Response::Invalid {}
+                            } else {
+                                Response::Unknown {}
+                            };
+                        }
+                    }
+                }
+                return resp;
             }
             MountDisk {
                 device,
@@ -603,7 +655,7 @@ impl Agent {
                 fstype,
                 readonly,
             } => {
-                return bootstrap::mount_disk(
+                let resp = bootstrap::mount_disk(
                     self.bootstrap.as_ref(),
                     &self.mounts,
                     device,
@@ -611,6 +663,55 @@ impl Agent {
                     fstype,
                     *readonly,
                 );
+                if matches!(resp, Response::BootstrapOk { .. }) {
+                    let effective_ro =
+                        *readonly || matches!(fstype.as_str(), "erofs" | "squashfs" | "iso9660");
+                    match container::capture_registered_mount_dev_ino(guest_path) {
+                        Ok(dev_ino) => {
+                            if let Ok(mut reg) = self.container_bind_mounts.lock() {
+                                reg.insert(
+                                    device.clone(),
+                                    RegisteredGuestMount {
+                                        guest_path: PathBuf::from(guest_path),
+                                        readonly: effective_ro,
+                                        dev_ino: Some(dev_ino),
+                                    },
+                                );
+                            }
+                        }
+                        Err(err)
+                            if !self.bootstrap_is_production
+                                && err.kind() == io::ErrorKind::NotFound =>
+                        {
+                            if let Ok(mut reg) = self.container_bind_mounts.lock() {
+                                reg.insert(
+                                    device.clone(),
+                                    RegisteredGuestMount {
+                                        guest_path: PathBuf::from(guest_path),
+                                        readonly: effective_ro,
+                                        dev_ino: None,
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut reg) = self.container_bind_mounts.lock() {
+                                reg.remove(device);
+                            }
+                            if let Ok(mut table) = self.mounts.lock() {
+                                table.remove(device);
+                            }
+                            return if err.kind() == io::ErrorKind::InvalidInput
+                                || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+                            {
+                                Response::Invalid {}
+                            } else {
+                                Response::Unknown {}
+                            };
+                        }
+                    }
+                }
+                return resp;
             }
             ConfigureNetwork {
                 mtu,
@@ -709,6 +810,7 @@ impl Agent {
                         workdir,
                         memory_max_mib,
                         init: false,
+                        mounts: Vec::new(),
                     },
                 );
             }
@@ -734,6 +836,7 @@ impl Agent {
                         workdir,
                         memory_max_mib,
                         init: false,
+                        mounts: Vec::new(),
                     },
                 );
             }
@@ -760,6 +863,45 @@ impl Agent {
                         workdir,
                         memory_max_mib,
                         init,
+                        mounts: Vec::new(),
+                    },
+                );
+            }
+            ContainerStartWithMounts { .. } => {
+                let Request::ContainerStartWithMounts {
+                    id,
+                    erofs_devices,
+                    argv,
+                    env,
+                    workdir,
+                    memory_max_mib,
+                    init,
+                    mounts,
+                } = req
+                else {
+                    unreachable!()
+                };
+                let resolved_mounts = {
+                    let registered = self
+                        .container_bind_mounts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match container::resolve_container_bind_mounts(mounts, &registered) {
+                        Ok(resolved) => resolved,
+                        Err(_) => return Response::Invalid {},
+                    }
+                };
+                return container::handle_container_start_gen(
+                    self.containers.as_ref(),
+                    ContainerStartInput {
+                        id,
+                        erofs_devices,
+                        argv,
+                        env,
+                        workdir,
+                        memory_max_mib,
+                        init,
+                        mounts: resolved_mounts,
                     },
                 );
             }

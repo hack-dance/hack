@@ -1138,6 +1138,52 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Start a persistent isolated container on EROFS + OverlayFS with optional built-in PID-1
+    /// init shim and per-container directory bind mounts, returning its monotonic boot-scoped
+    /// `generation` (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_MOUNTS`, plus
+    /// `CAP_CONTAINER_INIT` when `init` is `true`).
+    pub fn container_start_with_mounts(
+        &mut self,
+        spec: ContainerStartSpec,
+        init: bool,
+        mounts: Vec<crate::ContainerBindMount>,
+    ) -> Result<ContainerStartedGen, Error> {
+        let requested_id = spec.id.clone();
+        let req = Request::ContainerStartWithMounts {
+            id: spec.id,
+            erofs_devices: spec.erofs_devices,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            memory_max_mib: spec.memory_max_mib,
+            init,
+            mounts,
+        };
+        match self.execute(&req)? {
+            Response::ContainerStartedGen {
+                id,
+                pid,
+                generation,
+                erofs_mount_us,
+                overlay_mount_us,
+                start_us,
+            } => {
+                if id != requested_id || pid == 0 || generation == 0 {
+                    return Err(Error::Invalid);
+                }
+                Ok(ContainerStartedGen {
+                    id,
+                    pid,
+                    generation,
+                    erofs_mount_us,
+                    overlay_mount_us,
+                    start_us,
+                })
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// Block up to `timeout_ms` (`1..=30_000`) waiting for persistent container `(id, generation)`
     /// (`generation >= 1`) to exit (`CAP_CONTAINER | CAP_CONTAINER_WAIT`).
     pub fn container_wait(
@@ -1434,6 +1480,7 @@ impl GuestClient for Session<'_> {
             | Request::ContainerStopKeepState { .. }
             | Request::ContainerStartGen { .. }
             | Request::ContainerStartInit { .. }
+            | Request::ContainerStartWithMounts { .. }
             | Request::ContainerWait { .. }
             | Request::ContainerStopWithSignal { .. }
             | Request::ContainerStopKeepStateWithSignal { .. }

@@ -21,7 +21,7 @@ use std::time::Duration;
 pub use image_ingest::{ImageStoreCli, StackImagePlan};
 pub use stack_plan::{
     DirectVmmEligibility, DirectVmmServiceSpec, DirectVmmStackManifest, PortForwardMapping,
-    ShareMountSpec, classify_project_eligibility, compile_stack_manifest,
+    ServiceMountSpec, ShareMountSpec, classify_project_eligibility, compile_stack_manifest,
 };
 
 const STACK_CMD_TIMEOUT: Duration = Duration::from_secs(60);

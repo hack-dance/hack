@@ -16,7 +16,7 @@ use hack_vm_agent::{
     system::SystemOps,
 };
 use hack_vm_protocol::{
-    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST,
+    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_INIT, CAP_CONTAINER_PERSIST,
     CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_DAEMON,
     CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerStopSignal, ContainerSummary,
     DaemonKind, DaemonLifecycle, Error, Request, Response,
@@ -655,7 +655,8 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
             | CAP_CONTAINER_PERSIST
             | CAP_CONTAINER_WAIT
             | CAP_CONTAINER_STOP_SIGNAL
-            | CAP_CONTAINER_WAIT_READY,
+            | CAP_CONTAINER_WAIT_READY
+            | CAP_CONTAINER_INIT,
         ALL_CAPABILITIES
     );
 
@@ -1390,4 +1391,84 @@ fn serve_listener_eight_parked_waiters_cap_ninth_and_keep_ps_stop_shutdown_respo
     }
     server.join().unwrap().unwrap();
     let _ = fs::remove_file(&sock);
+}
+
+#[test]
+fn container_start_init_dispatches_init_flag_over_v2_session() {
+    struct CaptureInitRuntime {
+        seen: Mutex<Vec<(String, bool)>>,
+    }
+    impl ContainerOps for CaptureInitRuntime {
+        fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn start_container_gen(
+            &self,
+            input: &ContainerStartInput,
+        ) -> io::Result<ContainerStartGenOutcome> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((input.id.clone(), input.init));
+            Ok(ContainerStartGenOutcome {
+                pid: 77,
+                generation: seen.len() as u64,
+                erofs_mount_us: 10,
+                overlay_mount_us: 20,
+                start_us: 30,
+            })
+        }
+    }
+
+    let env = TestEnv::new("init-flag");
+    let runtime = Arc::new(CaptureInitRuntime {
+        seen: Mutex::new(Vec::new()),
+    });
+    let agent = Arc::new(
+        Agent::from_proc(env.clone())
+            .unwrap()
+            .with_containers(runtime.clone()),
+    );
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let server_agent = agent.clone();
+    let server_thread = thread::spawn(move || serve_connection(server_stream, &server_agent));
+
+    let mut session = Session::negotiate(&client_stream, Duration::from_secs(2)).unwrap();
+    assert!(session.has_capability(CAP_CONTAINER_INIT));
+
+    let gen1 = session
+        .container_start_init(
+            ContainerStartSpec {
+                id: "web".into(),
+                erofs_devices: vec!["/dev/vda".into()],
+                argv: vec!["/usr/local/bin/bun".into(), "server.ts".into()],
+                env: vec![],
+                workdir: "/".into(),
+                memory_max_mib: 256,
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(gen1.id, "web");
+    assert_eq!(gen1.pid, 77);
+    assert_eq!(gen1.generation, 1);
+
+    let gen2 = session
+        .container_start_gen(ContainerStartSpec {
+            id: "db".into(),
+            erofs_devices: vec!["/dev/vdb".into()],
+            argv: vec!["postgres".into()],
+            env: vec![],
+            workdir: "/".into(),
+            memory_max_mib: 256,
+        })
+        .unwrap();
+    assert_eq!(gen2.generation, 2);
+
+    drop(session);
+    drop(client_stream);
+    server_thread.join().unwrap();
+
+    assert_eq!(
+        *runtime.seen.lock().unwrap(),
+        vec![("web".to_owned(), true), ("db".to_owned(), false)]
+    );
 }

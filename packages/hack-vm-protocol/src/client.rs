@@ -1095,6 +1095,49 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Start a persistent isolated container on EROFS + OverlayFS with optional built-in PID-1
+    /// init signal forwarding and zombie reaping, returning its monotonic boot-scoped `generation`
+    /// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT`).
+    pub fn container_start_init(
+        &mut self,
+        spec: ContainerStartSpec,
+        init: bool,
+    ) -> Result<ContainerStartedGen, Error> {
+        let requested_id = spec.id.clone();
+        let req = Request::ContainerStartInit {
+            id: spec.id,
+            erofs_devices: spec.erofs_devices,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            memory_max_mib: spec.memory_max_mib,
+            init,
+        };
+        match self.execute(&req)? {
+            Response::ContainerStartedGen {
+                id,
+                pid,
+                generation,
+                erofs_mount_us,
+                overlay_mount_us,
+                start_us,
+            } => {
+                if id != requested_id || pid == 0 || generation == 0 {
+                    return Err(Error::Invalid);
+                }
+                Ok(ContainerStartedGen {
+                    id,
+                    pid,
+                    generation,
+                    erofs_mount_us,
+                    overlay_mount_us,
+                    start_us,
+                })
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// Block up to `timeout_ms` (`1..=30_000`) waiting for persistent container `(id, generation)`
     /// (`generation >= 1`) to exit (`CAP_CONTAINER | CAP_CONTAINER_WAIT`).
     pub fn container_wait(
@@ -1390,6 +1433,7 @@ impl GuestClient for Session<'_> {
             | Request::ContainerStop { .. }
             | Request::ContainerStopKeepState { .. }
             | Request::ContainerStartGen { .. }
+            | Request::ContainerStartInit { .. }
             | Request::ContainerWait { .. }
             | Request::ContainerStopWithSignal { .. }
             | Request::ContainerStopKeepStateWithSignal { .. }

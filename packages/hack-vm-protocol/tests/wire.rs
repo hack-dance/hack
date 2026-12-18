@@ -516,6 +516,7 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
     assert_eq!(CAP_CONTAINER_WAIT, 1 << 8);
     assert_eq!(CAP_CONTAINER_STOP_SIGNAL, 1 << 9);
     assert_eq!(CAP_CONTAINER_WAIT_READY, 1 << 10);
+    assert_eq!(CAP_CONTAINER_INIT, 1 << 11);
     assert_eq!(
         ALL_CAPABILITIES,
         CAP_BOOTSTRAP
@@ -529,6 +530,7 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
             | CAP_CONTAINER_WAIT
             | CAP_CONTAINER_STOP_SIGNAL
             | CAP_CONTAINER_WAIT_READY
+            | CAP_CONTAINER_INIT
     );
 
     let requests = [
@@ -1923,4 +1925,50 @@ fn container_wait_ready_wire_roundtrip_and_refusals() {
         ),
         Err(Error::Invalid)
     );
+}
+
+#[test]
+fn container_start_init_wire_roundtrip_and_refusals() {
+    for init in [false, true] {
+        let req = Request::ContainerStartInit {
+            id: "web".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/usr/local/bin/bun".into(), "server.ts".into()],
+            env: vec!["PORT=3000".into()],
+            workdir: "/app".into(),
+            memory_max_mib: 512,
+            init,
+        };
+        assert_eq!(
+            req.required_capability(),
+            CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT
+        );
+        assert_eq!(format!("{req:?}"), "ContainerStartInit");
+        check(req);
+    }
+
+    // Wire Flag byte must strictly be 0 or 1.
+    let mut base = Vec::new();
+    write_frame(
+        &mut base,
+        1,
+        true,
+        &Request::ContainerStartInit {
+            id: "web".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/sh".into()],
+            env: vec![],
+            workdir: "/".into(),
+            memory_max_mib: 0,
+            init: true,
+        },
+    )
+    .unwrap();
+    let last_idx = base.len() - 1;
+    assert_eq!(base[last_idx], 1);
+    for bad_flag in [2u8, 255] {
+        let mut bad = base.clone();
+        bad[last_idx] = bad_flag;
+        assert_eq!(read_frame::<Request>(&bad[..]), Err(Error::Invalid));
+    }
 }

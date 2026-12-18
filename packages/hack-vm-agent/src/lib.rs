@@ -708,6 +708,7 @@ impl Agent {
                         env,
                         workdir,
                         memory_max_mib,
+                        init: false,
                     },
                 );
             }
@@ -732,6 +733,33 @@ impl Agent {
                         env,
                         workdir,
                         memory_max_mib,
+                        init: false,
+                    },
+                );
+            }
+            ContainerStartInit { .. } => {
+                let Request::ContainerStartInit {
+                    id,
+                    erofs_devices,
+                    argv,
+                    env,
+                    workdir,
+                    memory_max_mib,
+                    init,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_start_gen(
+                    self.containers.as_ref(),
+                    ContainerStartInput {
+                        id,
+                        erofs_devices,
+                        argv,
+                        env,
+                        workdir,
+                        memory_max_mib,
+                        init,
                     },
                 );
             }

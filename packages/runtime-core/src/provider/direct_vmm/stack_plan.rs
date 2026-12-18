@@ -61,6 +61,10 @@ pub struct DirectVmmServiceSpec {
     pub health_exec_argv: Option<Vec<String>>,
     #[serde(default)]
     pub wait_for_exit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub init: bool,
 }
 
 fn default_workdir() -> String {
@@ -97,6 +101,10 @@ pub struct CompiledStackService {
     pub health_exec_argv: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wait_for_exit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub init: bool,
 }
 
 /// Complete per-project manifest consumed by `hack-vmm stack up --manifest <path>`.
@@ -213,6 +221,8 @@ pub fn compile_stack_manifest(
             health_http_path: svc.health_http_path.clone(),
             health_exec_argv: svc.health_exec_argv.clone(),
             wait_for_exit: svc.wait_for_exit,
+            stop_signal: svc.stop_signal.clone(),
+            init: svc.init,
         });
     }
 
@@ -362,6 +372,8 @@ mod tests {
                 health_http_path: Some("/health".to_owned()),
                 health_exec_argv: None,
                 wait_for_exit: false,
+                stop_signal: None,
+                init: true,
             },
             DirectVmmServiceSpec {
                 id: "redis".to_owned(),
@@ -377,6 +389,8 @@ mod tests {
                 health_http_path: None,
                 health_exec_argv: Some(vec!["redis-cli".to_owned(), "ping".to_owned()]),
                 wait_for_exit: false,
+                stop_signal: Some("SIGINT".to_owned()),
+                init: false,
             },
         ];
         let manifest = compile_stack_manifest(
@@ -407,7 +421,10 @@ mod tests {
             consumed.services[0].health_exec_argv.as_deref(),
             Some(&["redis-cli".to_owned(), "ping".to_owned()][..])
         );
+        assert_eq!(consumed.services[0].stop_signal.as_deref(), Some("SIGINT"));
+        assert!(!consumed.services[0].init);
         assert_eq!(consumed.services[1].id, "web");
+        assert!(consumed.services[1].init);
         assert_eq!(consumed.disks.len(), 2);
 
         let mut legacy = serde_json::to_value(&manifest).unwrap();
@@ -445,6 +462,8 @@ mod tests {
             health_http_path: None,
             health_exec_argv: None,
             wait_for_exit: false,
+            stop_signal: None,
+            init: false,
         }];
         assert!(matches!(
             classify_project_eligibility(&build_svc),
@@ -466,6 +485,8 @@ mod tests {
                 health_http_path: None,
                 health_exec_argv: None,
                 wait_for_exit: false,
+                stop_signal: None,
+                init: false,
             },
             DirectVmmServiceSpec {
                 id: "b".to_owned(),
@@ -481,6 +502,8 @@ mod tests {
                 health_http_path: None,
                 health_exec_argv: None,
                 wait_for_exit: false,
+                stop_signal: None,
+                init: false,
             },
         ];
         let err = compile_stack_manifest(

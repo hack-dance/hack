@@ -41,15 +41,27 @@ pub(super) fn read(reader: impl Read, dir: &Path) -> Result<StackManifest, VmmEr
 fn stop_record(manifest: &StackManifest) -> Result<StackManifest, VmmError> {
     let mut record = manifest.clone();
     for service in &mut record.services {
-        let commands = serde_json::to_vec(&(
-            &service.argv,
-            &service.health_exec_argv,
-            &service.health_http_path,
-        ))
+        // Preserve the exact pre-health-timing 3-element tuple hash when `health_timing` is
+        // absent so existing admitted private stacks can still restart seamlessly after upgrade.
+        let commands = if let Some(ref timing) = service.health_timing {
+            serde_json::to_vec(&(
+                &service.argv,
+                &service.health_exec_argv,
+                &service.health_http_path,
+                timing,
+            ))
+        } else {
+            serde_json::to_vec(&(
+                &service.argv,
+                &service.health_exec_argv,
+                &service.health_http_path,
+            ))
+        }
         .map_err(|_| invalid())?;
         service.argv = vec![crate::initramfs::sha256_hex(&commands)];
         service.health_exec_argv = None;
         service.health_http_path = None;
+        service.health_timing = None;
         service.env.clear();
     }
     Ok(record)

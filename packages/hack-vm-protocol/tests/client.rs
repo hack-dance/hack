@@ -2072,3 +2072,149 @@ fn container_start_v2_and_logs_session_gating_and_reply_validation() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn container_health_probe_session_gating_and_reply_validation() {
+    use hack_vm_protocol::{
+        CAP_CONTAINER, CAP_CONTAINER_HEALTH_TIMING, CAP_CONTAINER_WAIT,
+        client::{ContainerHealthProbeOutcome, ContainerHealthProbeSpec},
+    };
+
+    let sample_probe = || ContainerHealthProbeSpec {
+        id: "db".into(),
+        generation: 3,
+        argv: vec!["pg_isready".into()],
+        env: vec![],
+        workdir: "/".into(),
+        timeout_ms: 13_000,
+    };
+
+    // Missing CAP_CONTAINER_HEALTH_TIMING fails locally before sending.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, CAP_CONTAINER | CAP_CONTAINER_WAIT);
+            assert_eq!(read_frame::<Request>(&mut guest).err(), Some(Error::Closed));
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_health_probe(sample_probe()),
+            Err(Error::Invalid)
+        );
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+
+    // With capability negotiated, validate completed, timed_out, container_exited, Conflict/Absent,
+    // and reject mismatched generation or contradictory flags.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(
+                &mut guest,
+                2,
+                CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING,
+            );
+            let f1 = read_frame::<Request>(&mut guest).unwrap();
+            assert!(matches!(f1.message, Request::ContainerHealthProbe { .. }));
+            write_frame(
+                &mut guest,
+                f1.channel,
+                true,
+                &Response::ContainerHealthProbeResult {
+                    id: "db".into(),
+                    generation: 3,
+                    exit_code: 124,
+                    timed_out: false,
+                    container_exited: false,
+                    exec_us: 150,
+                },
+            )
+            .unwrap();
+            let f2 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(
+                &mut guest,
+                f2.channel,
+                true,
+                &Response::ContainerHealthProbeResult {
+                    id: "db".into(),
+                    generation: 3,
+                    exit_code: 124,
+                    timed_out: true,
+                    container_exited: false,
+                    exec_us: 13_000_000,
+                },
+            )
+            .unwrap();
+            let f3 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(
+                &mut guest,
+                f3.channel,
+                true,
+                &Response::ContainerHealthProbeResult {
+                    id: "db".into(),
+                    generation: 3,
+                    exit_code: 137,
+                    timed_out: false,
+                    container_exited: true,
+                    exec_us: 80,
+                },
+            )
+            .unwrap();
+            let f4 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(&mut guest, f4.channel, true, &Response::Conflict {}).unwrap();
+            // Contradictory timed_out + container_exited must be rejected as Invalid.
+            let f5 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(
+                &mut guest,
+                f5.channel,
+                true,
+                &Response::ContainerHealthProbeResult {
+                    id: "db".into(),
+                    generation: 3,
+                    exit_code: 124,
+                    timed_out: true,
+                    container_exited: true,
+                    exec_us: 10,
+                },
+            )
+            .unwrap();
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_health_probe(sample_probe()),
+            Ok(ContainerHealthProbeOutcome::Completed {
+                exit_code: 124,
+                timed_out: false,
+                exec_us: 150,
+            })
+        );
+        assert_eq!(
+            s.container_health_probe(sample_probe()),
+            Ok(ContainerHealthProbeOutcome::Completed {
+                exit_code: 124,
+                timed_out: true,
+                exec_us: 13_000_000,
+            })
+        );
+        assert_eq!(
+            s.container_health_probe(sample_probe()),
+            Ok(ContainerHealthProbeOutcome::ContainerExited {
+                exit_code: 137,
+                exec_us: 80,
+            })
+        );
+        assert_eq!(
+            s.container_health_probe(sample_probe()),
+            Ok(ContainerHealthProbeOutcome::Conflict)
+        );
+        assert_eq!(
+            s.container_health_probe(sample_probe()),
+            Err(Error::Invalid)
+        );
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+}

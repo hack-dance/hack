@@ -46,6 +46,40 @@ pub struct ServiceMountSpec {
     pub read_only: bool,
 }
 
+/// Optional Compose-compatible healthcheck timing applied to `health_exec_argv` or
+/// `health_http_path`.
+///
+/// When omitted (`None` on a service), `hack-vmm` retains legacy fast-polling defaults
+/// (`ContainerWaitReady` 20 ms interval / 2 s per-probe cap for exec; 50 ms / 500 ms for HTTP;
+/// bounded only by the outer `stack up`/`restart` timeout). When present (`Some`), omitted inner
+/// fields use Docker/Compose defaults (`timeout_ms = 30_000`, `interval_ms = 30_000`,
+/// `retries = 3`, `start_period_ms = 0`, and `start_interval_ms = 5_000` when
+/// `start_period_ms > 0`). The first probe waits one initial interval (`start_interval`
+/// inside `start_period`, else `interval_ms`). Exec probes with custom `health_timing`
+/// require guest `CAP_CONTAINER_HEALTH_TIMING`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceHealthTiming {
+    /// Per-probe execution timeout in milliseconds (`50..=600_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Delay before the first probe (when `start_period_ms == 0`) and between consecutive probes
+    /// in milliseconds (`10..=600_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<u64>,
+    /// Consecutive post-`start_period_ms` failures before marking unhealthy (`1..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    /// Initial grace window in milliseconds (`0..=600_000`) where failed probes do not consume
+    /// retries (a passing probe still marks healthy immediately).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_period_ms: Option<u64>,
+    /// Optional probe interval in milliseconds (`10..=600_000`) used while inside
+    /// `start_period_ms` (requires `start_period_ms > 0`; defaults to `5_000` ms when omitted
+    /// with a positive `start_period_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_interval_ms: Option<u64>,
+}
+
 /// High-level Compose service specification evaluated for direct `hack-vmm` execution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectVmmServiceSpec {
@@ -87,6 +121,10 @@ pub struct DirectVmmServiceSpec {
     pub health_http_path: Option<String>,
     #[serde(default)]
     pub health_exec_argv: Option<Vec<String>>,
+    /// Optional Compose healthcheck timing (`timeout_ms`, `interval_ms`, `retries`,
+    /// `start_period_ms`, `start_interval_ms`). Omit (`None`) for legacy fast-polling defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_timing: Option<ServiceHealthTiming>,
     #[serde(default)]
     pub wait_for_exit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +167,8 @@ pub struct CompiledStackService {
     pub health_http_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_exec_argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_timing: Option<ServiceHealthTiming>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wait_for_exit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,6 +491,77 @@ fn resolve_service_workdir(
     "/".to_owned()
 }
 
+fn validate_service_health_timing(svc: &DirectVmmServiceSpec) -> Result<(), String> {
+    const MIN_TIMEOUT_MS: u64 = 50;
+    const MIN_INTERVAL_MS: u64 = 10;
+    const MAX_DURATION_MS: u64 = 600_000;
+    const MIN_RETRIES: u32 = 1;
+    const MAX_RETRIES: u32 = 100;
+
+    let Some(timing) = svc.health_timing.as_ref() else {
+        return Ok(());
+    };
+    if svc.wait_for_exit {
+        return Err(format!(
+            "service '{}' cannot combine wait_for_exit with health_timing",
+            svc.id
+        ));
+    }
+    if svc.health_exec_argv.is_none() && svc.health_http_path.is_none() {
+        return Err(format!(
+            "service '{}' specifies health_timing without health_exec_argv or health_http_path",
+            svc.id
+        ));
+    }
+    if let Some(timeout_ms) = timing.timeout_ms {
+        if !(MIN_TIMEOUT_MS..=MAX_DURATION_MS).contains(&timeout_ms) {
+            return Err(format!(
+                "service '{}' health_timing.timeout_ms ({timeout_ms}) must be in {MIN_TIMEOUT_MS}..={MAX_DURATION_MS}",
+                svc.id
+            ));
+        }
+    }
+    if let Some(interval_ms) = timing.interval_ms {
+        if !(MIN_INTERVAL_MS..=MAX_DURATION_MS).contains(&interval_ms) {
+            return Err(format!(
+                "service '{}' health_timing.interval_ms ({interval_ms}) must be in {MIN_INTERVAL_MS}..={MAX_DURATION_MS}",
+                svc.id
+            ));
+        }
+    }
+    if let Some(retries) = timing.retries {
+        if !(MIN_RETRIES..=MAX_RETRIES).contains(&retries) {
+            return Err(format!(
+                "service '{}' health_timing.retries ({retries}) must be in {MIN_RETRIES}..={MAX_RETRIES}",
+                svc.id
+            ));
+        }
+    }
+    if let Some(start_period_ms) = timing.start_period_ms {
+        if start_period_ms > MAX_DURATION_MS {
+            return Err(format!(
+                "service '{}' health_timing.start_period_ms ({start_period_ms}) must be in 0..={MAX_DURATION_MS}",
+                svc.id
+            ));
+        }
+    }
+    if let Some(start_interval_ms) = timing.start_interval_ms {
+        if !(MIN_INTERVAL_MS..=MAX_DURATION_MS).contains(&start_interval_ms) {
+            return Err(format!(
+                "service '{}' health_timing.start_interval_ms ({start_interval_ms}) must be in {MIN_INTERVAL_MS}..={MAX_DURATION_MS}",
+                svc.id
+            ));
+        }
+        if timing.start_period_ms.unwrap_or(0) == 0 {
+            return Err(format!(
+                "service '{}' health_timing.start_interval_ms requires a positive start_period_ms",
+                svc.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_service_stop_signal(
     svc: &DirectVmmServiceSpec,
     defaults: Option<&OciImageDefaults>,
@@ -542,6 +653,9 @@ fn classify_project_eligibility_inner(
             reasons.push(format!("service '{}' has no resolved command argv", svc.id));
         }
         if let Err(reason) = resolve_service_stop_signal(svc, defaults) {
+            reasons.push(reason);
+        }
+        if let Err(reason) = validate_service_health_timing(svc) {
             reasons.push(reason);
         }
     }
@@ -678,6 +792,8 @@ fn compile_stack_manifest_inner(
             .map_err(|reason| CandidateError::new("direct_vmm_invalid_user", reason))?;
         let hosts = resolve_service_hosts(services, svc)
             .map_err(|reason| CandidateError::new("direct_vmm_invalid_hosts", reason))?;
+        validate_service_health_timing(svc)
+            .map_err(|reason| CandidateError::new("direct_vmm_invalid_health_timing", reason))?;
 
         compiled.push(CompiledStackService {
             id: svc.id.clone(),
@@ -690,6 +806,7 @@ fn compile_stack_manifest_inner(
             ports: svc.ports.clone(),
             health_http_path: svc.health_http_path.clone(),
             health_exec_argv: svc.health_exec_argv.clone(),
+            health_timing: svc.health_timing.clone(),
             wait_for_exit: svc.wait_for_exit,
             stop_signal,
             init: svc.init,
@@ -868,6 +985,7 @@ mod tests {
                 }],
                 health_http_path: Some("/health".to_owned()),
                 health_exec_argv: None,
+                health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
                 init: true,
@@ -894,6 +1012,13 @@ mod tests {
                 ports: Vec::new(),
                 health_http_path: None,
                 health_exec_argv: Some(vec!["redis-cli".to_owned(), "ping".to_owned()]),
+                health_timing: Some(ServiceHealthTiming {
+                    timeout_ms: Some(13_000),
+                    interval_ms: Some(1_000),
+                    retries: Some(1),
+                    start_period_ms: Some(2_000),
+                    start_interval_ms: Some(250),
+                }),
                 wait_for_exit: false,
                 stop_signal: Some("SIGINT".to_owned()),
                 init: false,
@@ -928,6 +1053,16 @@ mod tests {
         assert_eq!(
             consumed.services[0].health_exec_argv.as_deref(),
             Some(&["redis-cli".to_owned(), "ping".to_owned()][..])
+        );
+        assert_eq!(
+            consumed.services[0].health_timing,
+            Some(hack_vmm::stack_runner::StackHealthTiming {
+                timeout_ms: Some(13_000),
+                interval_ms: Some(1_000),
+                retries: Some(1),
+                start_period_ms: Some(2_000),
+                start_interval_ms: Some(250),
+            })
         );
         assert_eq!(consumed.services[0].stop_signal.as_deref(), Some("SIGINT"));
         assert!(!consumed.services[0].init);
@@ -981,6 +1116,7 @@ mod tests {
             ports: Vec::new(),
             health_http_path: None,
             health_exec_argv: None,
+            health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
             init: false,
@@ -1009,6 +1145,7 @@ mod tests {
                 ports: Vec::new(),
                 health_http_path: None,
                 health_exec_argv: None,
+                health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
                 init: false,
@@ -1031,6 +1168,7 @@ mod tests {
                 ports: Vec::new(),
                 health_http_path: None,
                 health_exec_argv: None,
+                health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
                 init: false,
@@ -1076,6 +1214,7 @@ mod tests {
             ports: Vec::new(),
             health_http_path: None,
             health_exec_argv: Some(vec!["redis-cli".to_owned(), "ping".to_owned()]),
+            health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
             init: false,
@@ -1254,6 +1393,77 @@ mod tests {
             )
             .is_err(),
             "/etc bind mount with explicit extra_hosts must be rejected"
+        );
+
+        // Invalid or unsupported health_timing settings must fail eligibility and compilation.
+        for bad_timing in [
+            ServiceHealthTiming {
+                timeout_ms: Some(10),
+                ..Default::default()
+            },
+            ServiceHealthTiming {
+                interval_ms: Some(0),
+                ..Default::default()
+            },
+            ServiceHealthTiming {
+                retries: Some(0),
+                ..Default::default()
+            },
+            ServiceHealthTiming {
+                start_period_ms: Some(600_001),
+                ..Default::default()
+            },
+            ServiceHealthTiming {
+                start_interval_ms: Some(200),
+                ..Default::default()
+            },
+        ] {
+            let mut bad_svc = entry_override.clone();
+            bad_svc[0].user = None;
+            bad_svc[0].health_timing = Some(bad_timing);
+            assert!(matches!(
+                classify_project_eligibility_with_plan(&bad_svc, &sample_plan()),
+                DirectVmmEligibility::FallbackToHackVmmPool { .. }
+            ));
+            assert!(
+                compile_stack_manifest_with_agent(
+                    "bad-health-timing",
+                    2,
+                    512,
+                    Path::new("/abs/hack-vm-agent"),
+                    &sample_plan(),
+                    Vec::new(),
+                    &bad_svc,
+                )
+                .is_err()
+            );
+        }
+        // Orphan health_timing without a health probe must also be rejected.
+        let mut orphan_timing = entry_override;
+        orphan_timing[0].user = None;
+        orphan_timing[0].health_exec_argv = None;
+        orphan_timing[0].health_http_path = None;
+        orphan_timing[0].health_timing = Some(ServiceHealthTiming {
+            timeout_ms: Some(13_000),
+            interval_ms: Some(1_000),
+            retries: Some(1),
+            ..Default::default()
+        });
+        assert!(matches!(
+            classify_project_eligibility_with_plan(&orphan_timing, &sample_plan()),
+            DirectVmmEligibility::FallbackToHackVmmPool { .. }
+        ));
+        assert!(
+            compile_stack_manifest_with_agent(
+                "orphan-health-timing",
+                2,
+                512,
+                Path::new("/abs/hack-vm-agent"),
+                &sample_plan(),
+                Vec::new(),
+                &orphan_timing,
+            )
+            .is_err()
         );
     }
 }

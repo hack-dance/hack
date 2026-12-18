@@ -16,11 +16,11 @@ use hack_vm_agent::{
     system::SystemOps,
 };
 use hack_vm_protocol::{
-    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_CONFIG, CAP_CONTAINER_INIT,
-    CAP_CONTAINER_LOGS, CAP_CONTAINER_MOUNTS, CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL,
-    CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER,
-    CAP_SOCKETS, ContainerBindMount, ContainerStopSignal, ContainerSummary, DaemonKind,
-    DaemonLifecycle, Error, Request, Response,
+    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_CONFIG,
+    CAP_CONTAINER_HEALTH_TIMING, CAP_CONTAINER_INIT, CAP_CONTAINER_LOGS, CAP_CONTAINER_MOUNTS,
+    CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY,
+    CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerBindMount,
+    ContainerStopSignal, ContainerSummary, DaemonKind, DaemonLifecycle, Error, Request, Response,
     client::{
         ContainerExecSpec, ContainerRunSpec, ContainerStartSpec,
         ContainerWaitOutcome as ClientContainerWaitOutcome, DaemonState, GuestClient, Session,
@@ -677,7 +677,8 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
             | CAP_CONTAINER_INIT
             | CAP_CONTAINER_MOUNTS
             | CAP_CONTAINER_LOGS
-            | CAP_CONTAINER_CONFIG,
+            | CAP_CONTAINER_CONFIG
+            | CAP_CONTAINER_HEALTH_TIMING,
         ALL_CAPABILITIES
     );
 
@@ -1808,4 +1809,164 @@ fn container_start_v2_and_logs_round_trip_over_protocol() {
     );
     assert!(starts[0].init);
     assert_eq!(starts[0].mounts.len(), 1);
+}
+
+#[test]
+fn container_health_probe_round_trip_and_peer_disconnect_cancellation() {
+    use hack_vm_agent::container::{ContainerHealthProbeInput, ContainerHealthProbeOutcome};
+    use hack_vm_protocol::client::{
+        ContainerHealthProbeOutcome as ClientProbeOutcome, ContainerHealthProbeSpec,
+    };
+    use std::net::Shutdown;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    struct ProbeTestRuntime {
+        probe_started: Arc<AtomicBool>,
+        peer_cancelled: Arc<AtomicBool>,
+    }
+    impl ContainerOps for ProbeTestRuntime {
+        fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn health_probe_container_cancellable(
+            &self,
+            input: &ContainerHealthProbeInput,
+            cancel_peer_fd: Option<libc::c_int>,
+        ) -> io::Result<ContainerHealthProbeOutcome> {
+            if input.generation != 2 {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            if input.argv.first().map(String::as_str) == Some("exit124") {
+                return Ok(ContainerHealthProbeOutcome {
+                    exit_code: 124,
+                    timed_out: false,
+                    container_exited: false,
+                    exec_us: 250,
+                });
+            }
+            if input.argv.first().map(String::as_str) == Some("block-until-disconnect") {
+                let peer_fd = cancel_peer_fd.expect("serve_fd must pass peer_fd");
+                self.probe_started.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    let mut pfd = libc::pollfd {
+                        fd: peer_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: live borrowed peer socket fd for the active request.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+                    if rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLIN)) != 0
+                    {
+                        self.peer_cancelled.store(true, Ordering::Release);
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "cancelled by peer disconnect",
+                        ));
+                    }
+                }
+                return Ok(ContainerHealthProbeOutcome {
+                    exit_code: 124,
+                    timed_out: true,
+                    container_exited: false,
+                    exec_us: 5_000_000,
+                });
+            }
+            Ok(ContainerHealthProbeOutcome {
+                exit_code: 0,
+                timed_out: false,
+                container_exited: false,
+                exec_us: 100,
+            })
+        }
+    }
+
+    let env = TestEnv::new("v2-health-probe");
+    let probe_started = Arc::new(AtomicBool::new(false));
+    let peer_cancelled = Arc::new(AtomicBool::new(false));
+    let runtime = Arc::new(ProbeTestRuntime {
+        probe_started: probe_started.clone(),
+        peer_cancelled: peer_cancelled.clone(),
+    });
+    let agent = Arc::new(
+        Agent::from_proc(env.clone())
+            .unwrap()
+            .with_containers(runtime),
+    );
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let server_agent = agent.clone();
+    let server_thread = thread::spawn(move || serve_connection(server_stream, &server_agent));
+
+    let mut session = Session::negotiate(&client_stream, Duration::from_secs(2)).unwrap();
+    assert!(session.has_capability(CAP_CONTAINER_HEALTH_TIMING));
+
+    // Wrong generation returns Conflict before running probe.
+    assert_eq!(
+        session
+            .container_health_probe(ContainerHealthProbeSpec {
+                id: "db".into(),
+                generation: 1,
+                argv: vec!["pg_isready".into()],
+                env: vec![],
+                workdir: "/".into(),
+                timeout_ms: 5_000,
+            })
+            .unwrap(),
+        ClientProbeOutcome::Conflict
+    );
+
+    // Explicit app exit 124 reports timed_out=false.
+    assert_eq!(
+        session
+            .container_health_probe(ContainerHealthProbeSpec {
+                id: "db".into(),
+                generation: 2,
+                argv: vec!["exit124".into()],
+                env: vec![],
+                workdir: String::new(),
+                timeout_ms: 5_000,
+            })
+            .unwrap(),
+        ClientProbeOutcome::Completed {
+            exit_code: 124,
+            timed_out: false,
+            exec_us: 250,
+        }
+    );
+
+    // Peer socket shutdown cancels an in-flight long probe promptly.
+    let cancel_stream = session.try_clone_stream().unwrap();
+    let started_ref = probe_started.clone();
+    let killer = thread::spawn(move || {
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !started_ref.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = cancel_stream.shutdown(Shutdown::Both);
+    });
+    let start = Instant::now();
+    let err = session
+        .container_health_probe(ContainerHealthProbeSpec {
+            id: "db".into(),
+            generation: 2,
+            argv: vec!["block-until-disconnect".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 600_000,
+        })
+        .expect_err("peer disconnect must unblock in-flight health probe");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "cancellation must unblock promptly, elapsed={:?}, err={err:?}",
+        start.elapsed()
+    );
+    killer.join().unwrap();
+    drop(session);
+    drop(client_stream);
+    server_thread.join().unwrap();
+    assert!(
+        peer_cancelled.load(Ordering::Acquire),
+        "agent handler must observe peer disconnect and cancel probe"
+    );
 }

@@ -47,13 +47,14 @@ use crate::{
     },
 };
 use hack_vm_protocol::{
-    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_CONFIG, CAP_CONTAINER_INIT, CAP_CONTAINER_LOGS,
-    CAP_CONTAINER_MOUNTS, CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT,
-    CAP_CONTAINER_WAIT_READY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerBindMount,
-    ContainerStopSignal, MAX_CONTAINER_HOSTS, MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_MOUNTS,
-    MAX_CONTAINER_OUTPUT_BYTES,
+    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_CONFIG, CAP_CONTAINER_HEALTH_TIMING,
+    CAP_CONTAINER_INIT, CAP_CONTAINER_LOGS, CAP_CONTAINER_MOUNTS, CAP_CONTAINER_PERSIST,
+    CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_MEMORY, CAP_POWER,
+    CAP_SOCKETS, ContainerBindMount, ContainerStopSignal, MAX_CONTAINER_HOSTS,
+    MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_MOUNTS, MAX_CONTAINER_OUTPUT_BYTES,
     client::{
-        ContainerExecSpec, ContainerStartSpec, ContainerWaitOutcome, ContainerWaitReadyOutcome,
+        ContainerExecSpec, ContainerHealthProbeOutcome, ContainerHealthProbeSpec,
+        ContainerStartSpec, ContainerWaitOutcome, ContainerWaitReadyOutcome,
         ContainerWaitReadySpec, GuestClient, Session,
     },
     is_valid_container_host, is_valid_container_mount_source, is_valid_container_mount_target,
@@ -64,7 +65,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     env, fs,
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{fs::PermissionsExt, net::UnixStream},
@@ -72,7 +73,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicI32, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -208,6 +209,129 @@ pub struct StackServiceMount {
     pub readonly: bool,
 }
 
+/// Default per-probe Compose healthcheck timeout when `health_timing` is present (`30 s`).
+pub const DEFAULT_HEALTH_TIMEOUT_MS: u64 = 30_000;
+/// Default Compose healthcheck interval when `health_timing` is present (`30 s`).
+pub const DEFAULT_HEALTH_INTERVAL_MS: u64 = 30_000;
+/// Default Compose healthcheck start-period probe interval when `start_period_ms > 0` and
+/// `start_interval_ms` is omitted (`5 s`, matching Docker Engine `defaultStartInterval`).
+pub const DEFAULT_HEALTH_START_INTERVAL_MS: u64 = 5_000;
+/// Default consecutive non-start-period failure count before marking unhealthy (`3`).
+pub const DEFAULT_HEALTH_RETRIES: u32 = 3;
+/// Minimum allowed per-probe healthcheck timeout (`50 ms`).
+pub const MIN_HEALTH_TIMEOUT_MS: u64 = 50;
+/// Minimum allowed healthcheck interval / start-interval (`10 ms`).
+pub const MIN_HEALTH_INTERVAL_MS: u64 = 10;
+/// Maximum allowed healthcheck duration (`600 s`, matching the stack timeout ceiling).
+pub const MAX_HEALTH_DURATION_MS: u64 = 600_000;
+/// Minimum allowed healthcheck retry threshold (`1`).
+pub const MIN_HEALTH_RETRIES: u32 = 1;
+/// Maximum allowed healthcheck retry threshold (`100`).
+pub const MAX_HEALTH_RETRIES: u32 = 100;
+
+/// Optional Compose-compatible healthcheck timing applied to `health_exec_argv` or
+/// `health_http_path`.
+///
+/// When omitted (`None` on [`StackServiceSpec`]), legacy fast-polling defaults apply
+/// (`ContainerWaitReady` 20 ms interval / 2 s per-probe cap for exec; 50 ms / 500 ms for HTTP;
+/// retries bounded only by the outer `stack up`/`restart` timeout). When present (`Some`),
+/// omitted inner fields default to Docker/Compose defaults (`timeout_ms = 30_000`,
+/// `interval_ms = 30_000`, `retries = 3`, `start_period_ms = 0`, and `start_interval_ms = 5_000`
+/// whenever `start_period_ms > 0`), and the first probe waits one initial interval (`start_interval`
+/// during `start_period_ms > 0`, otherwise `interval_ms`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackHealthTiming {
+    /// Per-probe execution timeout in milliseconds (`50..=600_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Delay before the first probe (when `start_period_ms == 0`) and between consecutive probes
+    /// in milliseconds (`10..=600_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<u64>,
+    /// Consecutive post-`start_period_ms` failures before marking unhealthy (`1..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
+    /// Initial grace period in milliseconds (`0..=600_000`) during which failed probes do not
+    /// count toward `retries` (a passing probe still marks healthy immediately).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_period_ms: Option<u64>,
+    /// Optional probe interval in milliseconds (`10..=600_000`) used while inside
+    /// `start_period_ms` (requires `start_period_ms > 0`; defaults to `5_000` ms when omitted
+    /// with a positive `start_period_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_interval_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedHealthTiming {
+    timeout_ms: u64,
+    interval_ms: u64,
+    retries: u32,
+    start_period_ms: u64,
+    start_interval_ms: Option<u64>,
+}
+
+impl ResolvedHealthTiming {
+    const fn effective_start_interval_ms(self) -> u64 {
+        match self.start_interval_ms {
+            Some(ms) => ms,
+            None => DEFAULT_HEALTH_START_INTERVAL_MS,
+        }
+    }
+
+    fn next_interval(self, container_started_at: Instant, now: Instant) -> Duration {
+        let start_period = Duration::from_millis(self.start_period_ms);
+        let ms = if now.saturating_duration_since(container_started_at) < start_period {
+            self.effective_start_interval_ms()
+        } else {
+            self.interval_ms
+        };
+        Duration::from_millis(ms)
+    }
+
+    const fn initial_wait_ms(self) -> u64 {
+        if self.start_period_ms > 0 {
+            self.effective_start_interval_ms()
+        } else {
+            self.interval_ms
+        }
+    }
+}
+
+/// Framing headroom reserved inside the outer stack deadline for each timed exec health probe RPC.
+const HEALTH_EXEC_RPC_HEADROOM: Duration = Duration::from_millis(50);
+
+/// Reject impossible stack timeout vs initial healthcheck interval configurations before any
+/// VM, container, or stop side effects occur (for example, an empty `health_timing` defaulting
+/// to a 30 s initial interval under the 15 s default stack timeout, or an exec probe whose
+/// initial interval plus mandatory 50 ms RPC headroom leaves no probe budget).
+fn validate_service_health_timing_budget(
+    svc: &StackServiceSpec,
+    timeout: Duration,
+) -> Result<(), VmmError> {
+    let Some(resolved) = svc.resolved_health_timing()? else {
+        return Ok(());
+    };
+    let initial_wait = Duration::from_millis(resolved.initial_wait_ms());
+    let min_required = if svc.health_exec_argv.is_some() {
+        initial_wait.saturating_add(HEALTH_EXEC_RPC_HEADROOM)
+    } else {
+        initial_wait
+    };
+    if min_required >= timeout {
+        return Err(VmmError::invalid_input(
+            "timeout",
+            format!(
+                "stack timeout ({}ms) must exceed service '{}' minimum initial healthcheck budget ({}ms); increase --timeout or shorten health_timing interval_ms/start_interval_ms",
+                timeout.as_millis(),
+                svc.id,
+                min_required.as_millis()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Specification of one isolated OCI service inside a [`StackManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackServiceSpec {
@@ -239,6 +363,10 @@ pub struct StackServiceSpec {
     /// executed via `CAP_CONTAINER` `ContainerExec` until exit code 0.
     #[serde(default)]
     pub health_exec_argv: Option<Vec<String>>,
+    /// Optional Compose healthcheck timing applied to `health_exec_argv` or `health_http_path`.
+    /// When `None`, legacy fast-polling defaults apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_timing: Option<StackHealthTiming>,
     /// When `true`, wait for this init/migration container to exit with code 0 before
     /// starting dependent waves (`depends_on: service_completed_successfully`).
     #[serde(default)]
@@ -282,6 +410,102 @@ impl StackServiceSpec {
                 ),
             )
         })
+    }
+
+    /// Validate and resolve optional Compose healthcheck timing before any runtime side effects.
+    fn resolved_health_timing(&self) -> Result<Option<ResolvedHealthTiming>, VmmError> {
+        let Some(ref timing) = self.health_timing else {
+            return Ok(None);
+        };
+        if self.wait_for_exit {
+            return Err(VmmError::invalid_input(
+                "services.health_timing",
+                format!(
+                    "service '{}' cannot combine wait_for_exit with health_timing",
+                    self.id
+                ),
+            ));
+        }
+        if self.health_exec_argv.is_none() && self.health_http_path.is_none() {
+            return Err(VmmError::invalid_input(
+                "services.health_timing",
+                format!(
+                    "service '{}' specifies health_timing without health_exec_argv or health_http_path",
+                    self.id
+                ),
+            ));
+        }
+        if let Some(timeout_ms) = timing.timeout_ms
+            && !(MIN_HEALTH_TIMEOUT_MS..=MAX_HEALTH_DURATION_MS).contains(&timeout_ms)
+        {
+            return Err(VmmError::invalid_input(
+                "services.health_timing.timeout_ms",
+                format!(
+                    "service '{}' health_timing.timeout_ms ({timeout_ms}) must be in {MIN_HEALTH_TIMEOUT_MS}..={MAX_HEALTH_DURATION_MS}",
+                    self.id
+                ),
+            ));
+        }
+        if let Some(interval_ms) = timing.interval_ms
+            && !(MIN_HEALTH_INTERVAL_MS..=MAX_HEALTH_DURATION_MS).contains(&interval_ms)
+        {
+            return Err(VmmError::invalid_input(
+                "services.health_timing.interval_ms",
+                format!(
+                    "service '{}' health_timing.interval_ms ({interval_ms}) must be in {MIN_HEALTH_INTERVAL_MS}..={MAX_HEALTH_DURATION_MS}",
+                    self.id
+                ),
+            ));
+        }
+        if let Some(retries) = timing.retries
+            && !(MIN_HEALTH_RETRIES..=MAX_HEALTH_RETRIES).contains(&retries)
+        {
+            return Err(VmmError::invalid_input(
+                "services.health_timing.retries",
+                format!(
+                    "service '{}' health_timing.retries ({retries}) must be in {MIN_HEALTH_RETRIES}..={MAX_HEALTH_RETRIES}",
+                    self.id
+                ),
+            ));
+        }
+        if let Some(start_period_ms) = timing.start_period_ms
+            && start_period_ms > MAX_HEALTH_DURATION_MS
+        {
+            return Err(VmmError::invalid_input(
+                "services.health_timing.start_period_ms",
+                format!(
+                    "service '{}' health_timing.start_period_ms ({start_period_ms}) must be in 0..={MAX_HEALTH_DURATION_MS}",
+                    self.id
+                ),
+            ));
+        }
+        if let Some(start_interval_ms) = timing.start_interval_ms {
+            if !(MIN_HEALTH_INTERVAL_MS..=MAX_HEALTH_DURATION_MS).contains(&start_interval_ms) {
+                return Err(VmmError::invalid_input(
+                    "services.health_timing.start_interval_ms",
+                    format!(
+                        "service '{}' health_timing.start_interval_ms ({start_interval_ms}) must be in {MIN_HEALTH_INTERVAL_MS}..={MAX_HEALTH_DURATION_MS}",
+                        self.id
+                    ),
+                ));
+            }
+            if timing.start_period_ms.unwrap_or(0) == 0 {
+                return Err(VmmError::invalid_input(
+                    "services.health_timing.start_interval_ms",
+                    format!(
+                        "service '{}' health_timing.start_interval_ms requires a positive start_period_ms",
+                        self.id
+                    ),
+                ));
+            }
+        }
+        Ok(Some(ResolvedHealthTiming {
+            timeout_ms: timing.timeout_ms.unwrap_or(DEFAULT_HEALTH_TIMEOUT_MS),
+            interval_ms: timing.interval_ms.unwrap_or(DEFAULT_HEALTH_INTERVAL_MS),
+            retries: timing.retries.unwrap_or(DEFAULT_HEALTH_RETRIES),
+            start_period_ms: timing.start_period_ms.unwrap_or(0),
+            start_interval_ms: timing.start_interval_ms,
+        }))
     }
 }
 
@@ -980,6 +1204,7 @@ impl StackManifest {
                 ));
             }
             let _ = svc.resolved_stop_signal()?;
+            let _ = svc.resolved_health_timing()?;
             validate_service_mounts(svc, &self.shares)?;
             validate_service_user_and_hosts(svc, self)?;
         }
@@ -2143,13 +2368,17 @@ pub fn wait_for_http_health(
     path: &str,
     timeout: Duration,
 ) -> Result<u16, VmmError> {
-    wait_for_http_health_while(host_port, path, timeout, None, || Ok(()))
+    wait_for_http_health_while(host_port, path, timeout, None, Instant::now(), None, || {
+        Ok(())
+    })
 }
 
 fn wait_for_http_health_while(
     host_port: u16,
     path: &str,
     timeout: Duration,
+    timing: Option<ResolvedHealthTiming>,
+    container_started_at: Instant,
     interrupted: Option<&AtomicBool>,
     mut on_poll: impl FnMut() -> Result<(), VmmError>,
 ) -> Result<u16, VmmError> {
@@ -2159,60 +2388,174 @@ fn wait_for_http_health_while(
     let request =
         format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{host_port}\r\nConnection: close\r\n\r\n");
     let mut last_err = String::from("no response received");
+    let mut consecutive_failures: u32 = 0;
 
     loop {
+        if let Some(resolved) = timing {
+            // Compose healthcheck semantics wait one interval (`start_interval` inside
+            // `start_period`, else `interval_ms`) before Probe 1 and between consecutive probes.
+            let interval = resolved.next_interval(container_started_at, Instant::now());
+            let sleep_until = Instant::now() + interval;
+            loop {
+                if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    return Err(VmmError::supervisor(
+                        "stack_health_probe",
+                        "interrupted while waiting for stack HTTP health readiness",
+                    ));
+                }
+                let Some(outer_rem) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Err(VmmError::supervisor(
+                        "stack_health_probe",
+                        format!(
+                            "HTTP health probe http://127.0.0.1:{host_port} timed out after {}ms: {last_err}",
+                            timeout.as_millis()
+                        ),
+                    ));
+                };
+                let Some(wait_rem) = sleep_until
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    break;
+                };
+                on_poll()?;
+                thread::sleep(wait_rem.min(outer_rem).min(Duration::from_millis(100)));
+            }
+        }
         if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             return Err(VmmError::supervisor(
                 "stack_health_probe",
                 "interrupted while waiting for stack HTTP health readiness",
             ));
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
             return Err(VmmError::supervisor(
                 "stack_health_probe",
                 format!(
-                    "HTTP health probe http://127.0.0.1:{host_port}{path} timed out after {}ms: {last_err}",
+                    "HTTP health probe http://127.0.0.1:{host_port} timed out after {}ms: {last_err}",
                     timeout.as_millis()
                 ),
             ));
         };
 
         on_poll()?;
-        let attempt_timeout = remaining.min(Duration::from_millis(500));
-        let attempt_deadline = Instant::now() + attempt_timeout;
+        let probe_started_at = Instant::now();
+        let configured_timeout = timing
+            .map(|t| Duration::from_millis(t.timeout_ms))
+            .unwrap_or_else(|| Duration::from_millis(500));
+        let attempt_timeout = remaining.min(configured_timeout);
+        let attempt_deadline = probe_started_at + attempt_timeout;
         match TcpStream::connect_timeout(&addr, attempt_timeout) {
             Ok(mut stream) => {
-                let Some(remaining) = attempt_deadline.checked_duration_since(Instant::now())
+                let Some(write_rem) = attempt_deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
                 else {
+                    last_err = "HTTP health probe timed out after connect".to_owned();
+                    let truncated_by_outer = attempt_timeout < configured_timeout;
+                    if timing.is_some() && truncated_by_outer {
+                        return Err(VmmError::supervisor(
+                            "stack_health_probe",
+                            format!(
+                                "HTTP health probe http://127.0.0.1:{host_port} timed out after {}ms: {last_err}",
+                                timeout.as_millis()
+                            ),
+                        ));
+                    }
+                    if let Some(resolved) = timing {
+                        let start_period = Duration::from_millis(resolved.start_period_ms);
+                        if probe_started_at.saturating_duration_since(container_started_at)
+                            >= start_period
+                        {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            if consecutive_failures >= resolved.retries {
+                                return Err(VmmError::supervisor(
+                                    "stack_health_probe",
+                                    format!(
+                                        "HTTP health probe http://127.0.0.1:{host_port} failed {consecutive_failures}/{} consecutive times: {last_err}",
+                                        resolved.retries
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     continue;
                 };
-                let _ = stream.set_write_timeout(Some(remaining));
+                let _ = stream.set_write_timeout(Some(write_rem));
                 if let Err(err) = stream.write_all(request.as_bytes()) {
                     last_err = format!("write failed: {err}");
                 } else {
                     let mut buf = Vec::new();
+                    let mut timed_out_reading = false;
                     // Read only the status line: a streaming body must not delay
                     // readiness or starve the bootstrap session's keepalive.
                     while buf.len() < MAX_HEALTH_RESPONSE_BYTES && !buf.ends_with(b"\n") {
-                        let Some(remaining) =
-                            attempt_deadline.checked_duration_since(Instant::now())
+                        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                            return Err(VmmError::supervisor(
+                                "stack_health_probe",
+                                "interrupted while waiting for stack HTTP health readiness",
+                            ));
+                        }
+                        on_poll()?;
+                        let Some(read_rem) = attempt_deadline
+                            .checked_duration_since(Instant::now())
+                            .filter(|d| !d.is_zero())
                         else {
+                            timed_out_reading = true;
                             break;
                         };
-                        let _ = stream.set_read_timeout(Some(remaining));
+                        let slice = read_rem.min(Duration::from_millis(500));
+                        let _ = stream.set_read_timeout(Some(slice));
                         let mut byte = [0];
-                        if stream.read_exact(&mut byte).is_err() {
-                            break;
+                        match stream.read_exact(&mut byte) {
+                            Ok(()) => buf.push(byte[0]),
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
                         }
-                        buf.push(byte[0]);
                     }
                     if buf.ends_with(b"\n")
                         && let Some(status) = parse_http_status_code(&buf)
                     {
                         if (200..400).contains(&status) {
-                            return Ok(status);
+                            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                                return Err(VmmError::supervisor(
+                                    "stack_health_probe",
+                                    "interrupted while waiting for stack HTTP health readiness",
+                                ));
+                            }
+                            let now = Instant::now();
+                            if deadline.checked_duration_since(now).is_none() {
+                                return Err(VmmError::supervisor(
+                                    "stack_health_probe",
+                                    format!(
+                                        "HTTP health probe http://127.0.0.1:{host_port} timed out after {}ms: {last_err}",
+                                        timeout.as_millis()
+                                    ),
+                                ));
+                            }
+                            if attempt_deadline.checked_duration_since(now).is_some() {
+                                return Ok(status);
+                            }
+                            last_err =
+                                "HTTP health probe exceeded configured attempt timeout".to_owned();
+                        } else {
+                            last_err = format!("unhealthy HTTP status {status}");
                         }
-                        last_err = format!("unhealthy HTTP status {status}");
+                    } else if timed_out_reading {
+                        last_err = "HTTP health probe timed out waiting for status line".to_owned();
                     } else {
                         last_err = "malformed or empty HTTP response".to_owned();
                     }
@@ -2228,7 +2571,35 @@ fn wait_for_http_health_while(
                 "interrupted while waiting for stack HTTP health readiness",
             ));
         }
-        thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
+        if let Some(resolved) = timing {
+            if deadline.checked_duration_since(Instant::now()).is_none() {
+                return Err(VmmError::supervisor(
+                    "stack_health_probe",
+                    format!(
+                        "HTTP health probe http://127.0.0.1:{host_port} timed out after {}ms: {last_err}",
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+            let start_period = Duration::from_millis(resolved.start_period_ms);
+            if probe_started_at.saturating_duration_since(container_started_at) >= start_period {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= resolved.retries {
+                    return Err(VmmError::supervisor(
+                        "stack_health_probe",
+                        format!(
+                            "HTTP health probe http://127.0.0.1:{host_port} failed {consecutive_failures}/{} consecutive times: {last_err}",
+                            resolved.retries
+                        ),
+                    ));
+                }
+            }
+        } else {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                continue;
+            };
+            thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
+        }
     }
 }
 
@@ -2246,14 +2617,182 @@ fn parse_http_status_code(response: &[u8]) -> Option<u16> {
     parts.next()?.parse::<u16>().ok()
 }
 
+/// Execute a single generation-bound `ContainerHealthProbe` RPC that unblocks promptly (within
+/// `<= 25 ms`) if `interrupted` is raised — without shortening the configured probe timeout when
+/// running uninterrupted. Shutting down the duplicated stream also triggers EOF on the guest
+/// agent's peer descriptor so the in-guest probe process group is killed and reaped immediately.
+fn run_cancellable_health_probe(
+    session: &mut Session<'_>,
+    service_id: &str,
+    spec: ContainerHealthProbeSpec,
+    interrupted: Option<&AtomicBool>,
+) -> Result<ContainerHealthProbeOutcome, VmmError> {
+    let Some(flag) = interrupted else {
+        return session
+            .container_health_probe(spec)
+            .map_err(|source| VmmError::Protocol {
+                context: "running stack service exec health probe",
+                source,
+            });
+    };
+    if flag.load(Ordering::SeqCst) {
+        return Err(VmmError::supervisor(
+            "stack_health_exec",
+            format!("interrupted while waiting for exec health of service '{service_id}'"),
+        ));
+    }
+    let cancel_stream = session.try_clone_stream().map_err(|source| VmmError::Io {
+        context: "cloning agent session socket for cancellable health probe",
+        source,
+    })?;
+    let state = (Mutex::new(false), Condvar::new());
+    let cancelled = AtomicBool::new(false);
+    let outcome = std::thread::scope(|scope| {
+        let watcher = thread::Builder::new()
+            .name("health-cancel".to_owned())
+            .spawn_scoped(scope, || {
+                let (lock, cvar) = &state;
+                let mut finished = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*finished {
+                    if flag.load(Ordering::SeqCst) {
+                        cancelled.store(true, Ordering::Release);
+                        let _ = cancel_stream.shutdown(Shutdown::Both);
+                        break;
+                    }
+                    let (next, _) = cvar
+                        .wait_timeout(finished, Duration::from_millis(25))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    finished = next;
+                }
+            })
+            .map_err(|source| VmmError::Io {
+                context: "spawning health probe cancellation watcher thread",
+                source,
+            })?;
+        let res = session.container_health_probe(spec);
+        {
+            let (lock, cvar) = &state;
+            let mut finished = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *finished = true;
+            cvar.notify_all();
+        }
+        let _ = watcher.join();
+        Ok::<_, VmmError>(res)
+    })?;
+    if cancelled.load(Ordering::Acquire) || flag.load(Ordering::SeqCst) {
+        return Err(VmmError::supervisor(
+            "stack_health_exec",
+            format!("interrupted while waiting for exec health of service '{service_id}'"),
+        ));
+    }
+    outcome.map_err(|source| VmmError::Protocol {
+        context: "running stack service exec health probe",
+        source,
+    })
+}
+
+/// Wait for `interval` before the first exec health probe or between consecutive probes while
+/// keeping the guest control session alive, checking `interrupted` promptly (`<= 250 ms`), and
+/// failing fast if the container exits or conflicts during the wait.
+fn wait_health_interval_while(
+    session: &mut Session<'_>,
+    service_id: &str,
+    generation: u64,
+    interval: Duration,
+    deadline: Instant,
+    interrupted: Option<&AtomicBool>,
+    last_detail: &str,
+) -> Result<(), VmmError> {
+    const FULL_BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
+    const WAIT_CHUNK: Duration = Duration::from_millis(250);
+    let sleep_until = Instant::now() + interval;
+    let mut full_attempt = 0usize;
+
+    loop {
+        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(VmmError::supervisor(
+                "stack_health_exec",
+                format!("interrupted while waiting for exec health of service '{service_id}'"),
+            ));
+        }
+        let Some(outer_rem) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Err(VmmError::supervisor(
+                "stack_health_exec",
+                format!("exec health probe for service '{service_id}' timed out: {last_detail}"),
+            ));
+        };
+        let Some(wait_rem) = sleep_until
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Ok(());
+        };
+        let chunk = wait_rem.min(outer_rem).min(WAIT_CHUNK);
+        let chunk_ms = u32::try_from(chunk.as_millis().clamp(1, 250)).unwrap_or(250);
+        session.set_timeout(outer_rem);
+        match session
+            .container_wait(service_id.to_owned(), generation, chunk_ms)
+            .map_err(|source| VmmError::Protocol {
+                context: "waiting between stack service exec health probes",
+                source,
+            })? {
+            ContainerWaitOutcome::TimedOut { .. } => {
+                full_attempt = 0;
+            }
+            ContainerWaitOutcome::Exited { exit_code, .. } => {
+                return Err(VmmError::supervisor(
+                    "stack_health_exec",
+                    format!(
+                        "service '{service_id}' exited with code {exit_code} before passing exec health probe"
+                    ),
+                ));
+            }
+            ContainerWaitOutcome::Absent => {
+                return Err(VmmError::supervisor(
+                    "stack_health_exec",
+                    format!("service '{service_id}' disappeared before passing exec health probe"),
+                ));
+            }
+            ContainerWaitOutcome::Conflict => {
+                return Err(VmmError::supervisor(
+                    "stack_health_exec",
+                    format!(
+                        "service '{service_id}' generation {generation} changed or conflicted before passing exec health probe"
+                    ),
+                ));
+            }
+            ContainerWaitOutcome::Unknown => {
+                return Err(VmmError::supervisor(
+                    "stack_health_exec",
+                    format!(
+                        "service '{service_id}' generation {generation} readiness state became unknown"
+                    ),
+                ));
+            }
+            ContainerWaitOutcome::Full => {
+                let sleep_ms = FULL_BACKOFF_MS[full_attempt.min(FULL_BACKOFF_MS.len() - 1)];
+                full_attempt = full_attempt.saturating_add(1);
+                thread::sleep(Duration::from_millis(sleep_ms).min(chunk));
+            }
+        }
+    }
+}
+
 /// Wait for `service_id`'s exec health probe to exit `0` before the shared deadline expires.
 ///
-/// When `CAP_CONTAINER_WAIT_READY` is negotiated and a monotonic `generation` was captured at
-/// start, delegates health polling to the guest via generation-bound `ContainerWaitReady` in
-/// bounded 2s slices (eliminating host↔guest `ContainerExec` and `ContainerPs` polling RPCs).
-/// Once a generation is captured, every subsequent observation retains that generation (including
-/// bounded retries on `Full`). Falls back to host-side `ContainerExec` + `ContainerPs` polling
-/// only for older guest agents that did not negotiate `CAP_CONTAINER_WAIT_READY`.
+/// When `timing` is `Some(resolved)`, honors Compose healthcheck semantics (`timeout_ms`,
+/// `interval_ms`, `retries`, `start_period_ms`, `start_interval_ms`, waiting one initial interval
+/// before Probe 1) via generation-bound, cancellable `ContainerHealthProbe`
+/// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`), which checks generation
+/// and PID-1 liveness before forking, distinguishes explicit probe timeouts from app exit code
+/// `124`, and omits stdout/stderr on the wire.
+///
+/// When `timing` is `None`, preserves legacy fast-polling behavior: delegates to guest-side
+/// generation-bound `ContainerWaitReady` in bounded 2 s slices when negotiated, or falls back to
+/// host-side `ContainerExec` + `ContainerPs` polling on older agents.
 #[allow(clippy::too_many_arguments)]
 fn wait_for_exec_health_while(
     session: &mut Session<'_>,
@@ -2262,9 +2801,217 @@ fn wait_for_exec_health_while(
     argv: &[String],
     env: &[String],
     workdir: &str,
+    timing: Option<ResolvedHealthTiming>,
+    container_started_at: Instant,
     deadline: Instant,
     interrupted: Option<&AtomicBool>,
 ) -> Result<(), VmmError> {
+    if let Some(resolved) = timing {
+        const FULL_BACKOFF_MS: &[u64] = &[10, 25, 50, 100];
+        let required_caps = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING;
+        if !session.has_capability(required_caps) {
+            return Err(VmmError::MissingCapability {
+                required: required_caps,
+                negotiated: session.capabilities,
+            });
+        }
+        let Some(generation) = generation else {
+            return Err(VmmError::supervisor(
+                "stack_health_exec",
+                format!(
+                    "service '{service_id}' missing container generation for timed exec health probe"
+                ),
+            ));
+        };
+        let start_period = Duration::from_millis(resolved.start_period_ms);
+        let configured_probe_timeout = Duration::from_millis(resolved.timeout_ms);
+        let mut consecutive_failures: u32 = 0;
+        let mut full_attempt: usize = 0;
+        let mut last_detail = String::from("health exec not yet attempted");
+
+        loop {
+            // Compose healthcheck semantics wait one interval (`start_interval` inside
+            // `start_period`, else `interval_ms`) before Probe 1 and between failed probes.
+            let interval = resolved.next_interval(container_started_at, Instant::now());
+            wait_health_interval_while(
+                session,
+                service_id,
+                generation,
+                interval,
+                deadline,
+                interrupted,
+                &last_detail,
+            )?;
+
+            loop {
+                if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    return Err(VmmError::supervisor(
+                        "stack_health_exec",
+                        format!(
+                            "interrupted while waiting for exec health of service '{service_id}'"
+                        ),
+                    ));
+                }
+                let Some(remaining) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Err(VmmError::supervisor(
+                        "stack_health_exec",
+                        format!(
+                            "exec health probe for service '{service_id}' timed out: {last_detail}"
+                        ),
+                    ));
+                };
+
+                let max_probe = remaining
+                    .saturating_sub(HEALTH_EXEC_RPC_HEADROOM)
+                    .min(configured_probe_timeout);
+                if max_probe.is_zero() {
+                    return Err(VmmError::supervisor(
+                        "stack_health_exec",
+                        format!(
+                            "exec health probe for service '{service_id}' timed out: {last_detail}"
+                        ),
+                    ));
+                }
+                let truncated_by_outer = max_probe < configured_probe_timeout;
+                let exec_timeout_ms =
+                    u32::try_from(max_probe.as_millis().clamp(1, 600_000)).unwrap_or(600_000);
+
+                let probe_started_at = Instant::now();
+                session.set_timeout(remaining);
+                match run_cancellable_health_probe(
+                    session,
+                    service_id,
+                    ContainerHealthProbeSpec {
+                        id: service_id.to_owned(),
+                        generation,
+                        argv: argv.to_vec(),
+                        env: env.to_vec(),
+                        workdir: workdir.to_owned(),
+                        timeout_ms: exec_timeout_ms,
+                    },
+                    interrupted,
+                )? {
+                    ContainerHealthProbeOutcome::Completed {
+                        exit_code: 0,
+                        timed_out: false,
+                        ..
+                    } => {
+                        if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                            return Err(VmmError::supervisor(
+                                "stack_health_exec",
+                                format!(
+                                    "interrupted while waiting for exec health of service '{service_id}'"
+                                ),
+                            ));
+                        }
+                        let Some(post_remaining) = deadline
+                            .checked_duration_since(Instant::now())
+                            .filter(|d| !d.is_zero())
+                        else {
+                            return Err(VmmError::supervisor(
+                                "stack_health_exec",
+                                format!(
+                                    "exec health probe for service '{service_id}' timed out: {last_detail}"
+                                ),
+                            ));
+                        };
+                        session.set_timeout(post_remaining);
+                        return Ok(());
+                    }
+                    ContainerHealthProbeOutcome::Completed {
+                        exit_code,
+                        timed_out,
+                        ..
+                    } => {
+                        full_attempt = 0;
+                        last_detail = if timed_out {
+                            format!("probe timed out after {exec_timeout_ms}ms")
+                        } else {
+                            format!("exit code {exit_code}")
+                        };
+                        if (timed_out && truncated_by_outer)
+                            || deadline.checked_duration_since(Instant::now()).is_none()
+                        {
+                            return Err(VmmError::supervisor(
+                                "stack_health_exec",
+                                format!(
+                                    "exec health probe for service '{service_id}' timed out: {last_detail}"
+                                ),
+                            ));
+                        }
+                        let in_start_period = probe_started_at
+                            .saturating_duration_since(container_started_at)
+                            < start_period;
+                        if !in_start_period {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            if consecutive_failures >= resolved.retries {
+                                return Err(VmmError::supervisor(
+                                    "stack_health_exec",
+                                    format!(
+                                        "service '{service_id}' failed exec health probe {consecutive_failures}/{} consecutive times: {last_detail}",
+                                        resolved.retries
+                                    ),
+                                ));
+                            }
+                        }
+                        break;
+                    }
+                    ContainerHealthProbeOutcome::ContainerExited { exit_code, .. } => {
+                        return Err(VmmError::supervisor(
+                            "stack_health_exec",
+                            format!(
+                                "service '{service_id}' exited with code {exit_code} before passing exec health probe"
+                            ),
+                        ));
+                    }
+                    ContainerHealthProbeOutcome::Absent => {
+                        return Err(VmmError::supervisor(
+                            "stack_health_exec",
+                            format!(
+                                "service '{service_id}' disappeared before passing exec health probe"
+                            ),
+                        ));
+                    }
+                    ContainerHealthProbeOutcome::Conflict => {
+                        return Err(VmmError::supervisor(
+                            "stack_health_exec",
+                            format!(
+                                "service '{service_id}' generation {generation} changed or conflicted before passing exec health probe"
+                            ),
+                        ));
+                    }
+                    ContainerHealthProbeOutcome::Unknown => {
+                        return Err(VmmError::supervisor(
+                            "stack_health_exec",
+                            format!(
+                                "service '{service_id}' generation {generation} readiness state became unknown"
+                            ),
+                        ));
+                    }
+                    ContainerHealthProbeOutcome::Full => {
+                        let Some(rem) = deadline
+                            .checked_duration_since(Instant::now())
+                            .filter(|d| !d.is_zero())
+                        else {
+                            return Err(VmmError::supervisor(
+                                "stack_health_exec",
+                                format!(
+                                    "exec health probe for service '{service_id}' timed out while guest probes were full"
+                                ),
+                            ));
+                        };
+                        let sleep_ms = FULL_BACKOFF_MS[full_attempt.min(FULL_BACKOFF_MS.len() - 1)];
+                        full_attempt = full_attempt.saturating_add(1);
+                        thread::sleep(Duration::from_millis(sleep_ms).min(rem));
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(generation) = generation
         && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY)
     {
@@ -2430,17 +3177,11 @@ fn wait_for_exec_health_while(
             env: env.to_vec(),
             workdir: workdir.to_owned(),
             timeout_ms: exec_timeout_ms,
-            max_output_bytes: 1024,
+            max_output_bytes: 0,
         }) {
             Ok(res) if res.exit_code == 0 => return Ok(()),
             Ok(res) => {
-                let stderr = String::from_utf8_lossy(&res.stderr);
-                let detail = stderr.trim();
-                last_detail = if detail.is_empty() {
-                    format!("exit code {}", res.exit_code)
-                } else {
-                    format!("exit code {}: {detail}", res.exit_code)
-                };
+                last_detail = format!("exit code {}", res.exit_code);
             }
             Err(hack_vm_protocol::Error::Invalid) => {
                 last_detail = "container unavailable for exec".to_owned();
@@ -3016,8 +3757,12 @@ fn start_stack_container(
     let needs_generation = (svc.wait_for_exit
         && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT))
         || (svc.health_exec_argv.is_some()
-            && session
-                .has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY));
+            && (session
+                .has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY)
+                || (svc.health_timing.is_some()
+                    && session.has_capability(
+                        CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING,
+                    ))));
     if needs_generation {
         let started = session
             .container_start_gen(spec)
@@ -3061,6 +3806,7 @@ fn verify_service_readiness(
     session: &mut Session<'_>,
     svc: &StackServiceSpec,
     generation: Option<u64>,
+    container_started_at: Instant,
     forwards: &[BoundForward],
     deadline: Instant,
     interrupted: Option<&AtomicBool>,
@@ -3070,6 +3816,7 @@ fn verify_service_readiness(
         wait_for_container_exit_while(session, &svc.id, generation, deadline, interrupted)?;
         return Ok(true);
     }
+    let resolved_timing = svc.resolved_health_timing()?;
     if let Some(ref exec_argv) = svc.health_exec_argv {
         wait_for_exec_health_while(
             session,
@@ -3078,6 +3825,8 @@ fn verify_service_readiness(
             exec_argv,
             &svc.env,
             &svc.workdir,
+            resolved_timing,
+            container_started_at,
             deadline,
             interrupted,
         )?;
@@ -3102,7 +3851,7 @@ fn verify_service_readiness(
                 VmmError::supervisor(
                     "stack_health_probe",
                     format!(
-                        "HTTP health probe http://127.0.0.1:{}{health_path} timed out before start",
+                        "HTTP health probe http://127.0.0.1:{} timed out before start",
                         bound.host_port
                     ),
                 )
@@ -3110,18 +3859,31 @@ fn verify_service_readiness(
         // The agent closes idle control connections after ten seconds. Keep
         // this session usable when a service's readiness takes longer.
         let mut last_keepalive = Instant::now();
-        wait_for_http_health_while(bound.host_port, health_path, remaining, interrupted, || {
-            if last_keepalive.elapsed() >= Duration::from_secs(1) {
-                session
-                    .execute(&hack_vm_protocol::Request::Facts {})
-                    .map_err(|source| VmmError::Protocol {
-                        context: "keeping stack bootstrap session alive",
-                        source,
-                    })?;
-                last_keepalive = Instant::now();
-            }
-            Ok(())
-        })?;
+        wait_for_http_health_while(
+            bound.host_port,
+            health_path,
+            remaining,
+            resolved_timing,
+            container_started_at,
+            interrupted,
+            || {
+                if last_keepalive.elapsed() >= Duration::from_secs(1)
+                    && let Some(ka_rem) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|&d| d >= MIN_KEEPALIVE_BUDGET)
+                {
+                    session.set_timeout(ka_rem.min(Duration::from_secs(2)));
+                    session
+                        .execute(&hack_vm_protocol::Request::Facts {})
+                        .map_err(|source| VmmError::Protocol {
+                            context: "keeping stack bootstrap session alive",
+                            source,
+                        })?;
+                    last_keepalive = Instant::now();
+                }
+                Ok(())
+            },
+        )?;
         checked = true;
     }
     Ok(checked)
@@ -3297,6 +4059,7 @@ fn start_and_verify_one_service(
     session.set_timeout(remaining);
     let (mut service_state, generation) =
         start_stack_container(session, manifest, svc, start_context)?;
+    let container_started_at = Instant::now();
 
     if start_forwards {
         for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
@@ -3336,8 +4099,15 @@ fn start_and_verify_one_service(
         }
     }
 
-    service_state.health_checked =
-        verify_service_readiness(session, svc, generation, forwards, deadline, cancel_flag)?;
+    service_state.health_checked = verify_service_readiness(
+        session,
+        svc,
+        generation,
+        container_started_at,
+        forwards,
+        deadline,
+        cancel_flag,
+    )?;
     service_state.completed_init = svc.wait_for_exit;
     Ok(service_state)
 }
@@ -3450,6 +4220,7 @@ fn run_dag_start(
                 session.set_timeout(remaining);
                 let (service_state, generation) =
                     start_stack_container(session, manifest, svc, start_context)?;
+                let container_started_at = Instant::now();
                 if start_forwards {
                     for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
                         let fwd_rem = remaining_budget(
@@ -3478,15 +4249,16 @@ fn run_dag_start(
                         }
                     }
                 }
-                started_wave.push((pos, service_state, generation));
+                started_wave.push((pos, service_state, generation, container_started_at));
             }
             let mut next_ready = Vec::new();
-            for (pos, mut st, generation) in started_wave {
+            for (pos, mut st, generation, container_started_at) in started_wave {
                 let svc = &manifest.services[target_indices[pos]];
                 st.health_checked = verify_service_readiness(
                     session,
                     svc,
                     generation,
+                    container_started_at,
                     forwards,
                     deadline,
                     interrupted,
@@ -4582,10 +5354,24 @@ fn bootstrap_stack_session_until(
             });
         }
     }
+    if manifest
+        .services
+        .iter()
+        .any(|svc| svc.health_exec_argv.is_some() && svc.health_timing.is_some())
+    {
+        let required_health = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING;
+        if !session.has_capability(required_health) {
+            return Err(VmmError::MissingCapability {
+                required: required_health,
+                negotiated: session.capabilities,
+            });
+        }
+    }
     let has_config_cap =
         session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG);
     for svc in &manifest.services {
         let _ = svc.resolved_stop_signal()?;
+        validate_service_health_timing_budget(svc, timeout)?;
         validate_service_mounts(svc, &manifest.shares)?;
         validate_service_user_and_hosts(svc, manifest)?;
         if has_config_cap {
@@ -5016,6 +5802,9 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
         let _ = validate_absolute_host_path("manifest", &options.manifest_path)?;
         StackManifest::load(&options.manifest_path, &options.state_dir)?
     };
+    for svc in &manifest.services {
+        validate_service_health_timing_budget(svc, options.timeout)?;
+    }
 
     fs::create_dir_all(&options.state_dir).map_err(|source| VmmError::Io {
         context: "creating stack state directory",
@@ -6062,11 +6851,13 @@ fn restart_stack_session_until(
     let mut needs_init = false;
     let mut needs_mounts = false;
     let mut needs_config = false;
+    let mut needs_health_timing = false;
     let has_config_cap =
         session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG);
     for &idx in &target_indices {
         let svc = &manifest.services[idx];
         let _ = svc.resolved_stop_signal()?;
+        validate_service_health_timing_budget(svc, timeout)?;
         validate_service_mounts(svc, &manifest.shares)?;
         validate_service_user_and_hosts(svc, manifest)?;
         if has_config_cap {
@@ -6080,6 +6871,9 @@ fn restart_stack_session_until(
         }
         if svc.user.is_some() || !svc.hosts.is_empty() {
             needs_config = true;
+        }
+        if svc.health_exec_argv.is_some() && svc.health_timing.is_some() {
+            needs_health_timing = true;
         }
     }
     if needs_init {
@@ -6105,6 +6899,15 @@ fn restart_stack_session_until(
         if !session.has_capability(required_cfg) {
             return Err(VmmError::MissingCapability {
                 required: required_cfg,
+                negotiated: session.capabilities,
+            });
+        }
+    }
+    if needs_health_timing {
+        let required_health = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING;
+        if !session.has_capability(required_health) {
+            return Err(VmmError::MissingCapability {
+                required: required_health,
                 negotiated: session.capabilities,
             });
         }
@@ -6688,6 +7491,7 @@ mod tests {
                     }],
                     health_http_path: Some("/healthz".to_owned()),
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -6710,6 +7514,7 @@ mod tests {
                     }],
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -6732,6 +7537,13 @@ mod tests {
         manifest.services[1].health_exec_argv = Some(vec!["health-canary".into()]);
         manifest.services[1].stop_signal = Some("SIGINT".into());
         manifest.services[1].user = Some("postgres".into());
+        manifest.services[1].health_timing = Some(StackHealthTiming {
+            timeout_ms: Some(13_000),
+            interval_ms: Some(1_000),
+            retries: Some(1),
+            start_period_ms: None,
+            start_interval_ms: None,
+        });
         let wire = serde_json::to_vec(&manifest).unwrap();
         let input = private_input::read(wire.as_slice(), &dir).unwrap();
         let digest = private_input::persist(&dir, &input).unwrap();
@@ -6740,6 +7552,7 @@ mod tests {
         let stop = private_input::stop_plan(&dir, Some(&digest)).unwrap();
         assert_eq!(stop.services[0].depends_on, ["db"]);
         assert!(stop.services[0].health_http_path.is_none());
+        assert!(stop.services[1].health_timing.is_none());
         assert_eq!(stop.services[1].stop_signal.as_deref(), Some("SIGINT"));
         assert!(private_input::restart_plan(&dir, Some(&digest), None).is_err());
         let restart = |m| private_input::restart_plan(&dir, Some(&digest), Some(m));
@@ -6751,6 +7564,9 @@ mod tests {
         assert!(restart(changed).is_err());
         let mut changed = input.clone();
         changed.services[0].health_http_path = Some("/changed".into());
+        assert!(restart(changed).is_err());
+        let mut changed = input.clone();
+        changed.services[1].health_timing.as_mut().unwrap().retries = Some(2);
         assert!(restart(changed).is_err());
         let mut changed = input.clone();
         changed.services[0].hosts.push("extra.internal".into());
@@ -6768,6 +7584,49 @@ mod tests {
         assert_eq!(
             private_input::restart_plan(&dir, Some(&legacy), None).unwrap(),
             sample_manifest()
+        );
+
+        // Existing private stacks without `health_timing` must keep the exact pre-timing
+        // 3-element admission digest so upgrading does not break private restarts.
+        let mut legacy_private = sample_manifest();
+        legacy_private.services[0].env = vec!["SECRET=old".into()];
+        legacy_private.services[0].health_http_path = Some("/ready".into());
+        legacy_private.services[1].health_exec_argv = Some(vec!["pg_isready".into()]);
+        assert!(
+            legacy_private
+                .services
+                .iter()
+                .all(|s| s.health_timing.is_none())
+        );
+        let legacy_private_digest = private_input::persist(&dir, &legacy_private).unwrap();
+        let legacy_stop = private_input::stop_plan(&dir, Some(&legacy_private_digest)).unwrap();
+        for (svc, stop_svc) in legacy_private.services.iter().zip(&legacy_stop.services) {
+            let expected_3_tuple =
+                serde_json::to_vec(&(&svc.argv, &svc.health_exec_argv, &svc.health_http_path))
+                    .unwrap();
+            assert_eq!(
+                stop_svc.argv,
+                vec![crate::initramfs::sha256_hex(&expected_3_tuple)],
+                "health_timing=None must preserve legacy 3-element private digest"
+            );
+        }
+        let mut refreshed_legacy = legacy_private.clone();
+        refreshed_legacy.services[0].env = vec!["SECRET=rotated".into()];
+        assert_eq!(
+            private_input::restart_plan(
+                &dir,
+                Some(&legacy_private_digest),
+                Some(refreshed_legacy.clone()),
+            )
+            .unwrap(),
+            refreshed_legacy
+        );
+        let mut added_timing = legacy_private;
+        added_timing.services[1].health_timing = Some(StackHealthTiming::default());
+        assert!(
+            private_input::restart_plan(&dir, Some(&legacy_private_digest), Some(added_timing))
+                .is_err(),
+            "adding health_timing to a previously untimed private stack must fail restart check"
         );
         fs::remove_dir_all(dir).unwrap();
     }
@@ -7893,6 +8752,7 @@ mod tests {
             ports: Vec::new(),
             health_http_path: None,
             health_exec_argv: None,
+            health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
             init: false,
@@ -8239,6 +9099,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: Some(vec!["pg_isready".to_owned()]),
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -8257,6 +9118,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -8275,6 +9137,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: true,
                     stop_signal: None,
                     init: false,
@@ -8293,6 +9156,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -8861,6 +9725,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -8879,6 +9744,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: true,
                     stop_signal: None,
                     init: false,
@@ -8897,6 +9763,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -9941,6 +10808,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: true,
                     stop_signal: None,
                     init: false,
@@ -9959,6 +10827,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -10154,6 +11023,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: true,
                     stop_signal: None,
                     init: false,
@@ -10172,6 +11042,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -10296,6 +11167,7 @@ mod tests {
                 ports: Vec::new(),
                 health_http_path: None,
                 health_exec_argv: None,
+                health_timing: None,
                 wait_for_exit: true,
                 stop_signal: None,
                 init: false,
@@ -10507,6 +11379,7 @@ mod tests {
                     ports: vec![],
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: pg_sig.map(str::to_owned),
                     init: false,
@@ -10525,6 +11398,7 @@ mod tests {
                     ports: vec![],
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -11031,6 +11905,7 @@ mod tests {
                     ports: vec![],
                     health_http_path: None,
                     health_exec_argv: Some(vec!["pg_isready".into()]),
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -11049,6 +11924,7 @@ mod tests {
                     ports: vec![],
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -12141,6 +13017,7 @@ mod tests {
                 ports: Vec::new(),
                 health_http_path: None,
                 health_exec_argv: Some(vec!["/bin/true".to_owned()]),
+                health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
                 init: false,
@@ -12159,6 +13036,7 @@ mod tests {
                 ports: Vec::new(),
                 health_http_path: None,
                 health_exec_argv: Some(vec!["/bin/true".to_owned()]),
+                health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
                 init: false,
@@ -12177,6 +13055,7 @@ mod tests {
                 ports: Vec::new(),
                 health_http_path: None,
                 health_exec_argv: None,
+                health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
                 init: false,
@@ -12519,6 +13398,7 @@ mod tests {
             ports: Vec::new(),
             health_http_path: None,
             health_exec_argv: None,
+            health_timing: None,
             wait_for_exit: false,
             stop_signal: stop_signal.map(ToOwned::to_owned),
         };
@@ -12723,6 +13603,7 @@ mod tests {
                 ports: Vec::new(),
                 health_http_path: None,
                 health_exec_argv: None,
+                health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
                 init: false,
@@ -12741,6 +13622,7 @@ mod tests {
                 ports: Vec::new(),
                 health_http_path: None,
                 health_exec_argv: None,
+                health_timing: None,
                 wait_for_exit: true,
                 stop_signal: None,
                 init: false,
@@ -12759,6 +13641,7 @@ mod tests {
                 ports: Vec::new(),
                 health_http_path: None,
                 health_exec_argv: None,
+                health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
                 init: false,
@@ -12881,6 +13764,7 @@ mod tests {
                 ports: Vec::new(),
                 health_http_path: None,
                 health_exec_argv: None,
+                health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
                 init: false,
@@ -13000,6 +13884,7 @@ mod tests {
             ports: Vec::new(),
             health_http_path: None,
             health_exec_argv: None,
+            health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
             init: false,
@@ -13135,6 +14020,7 @@ mod tests {
             ports: Vec::new(),
             health_http_path: None,
             health_exec_argv: None,
+            health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
             init: false,
@@ -13442,6 +14328,7 @@ mod tests {
             ports: Vec::new(),
             health_http_path: None,
             health_exec_argv: None,
+            health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
             init: false,
@@ -13654,6 +14541,7 @@ mod tests {
             ports: Vec::new(),
             health_http_path: None,
             health_exec_argv: None,
+            health_timing: None,
             wait_for_exit: false,
             stop_signal: sig.map(ToOwned::to_owned),
             init: false,
@@ -13875,6 +14763,7 @@ mod tests {
             ports: Vec::new(),
             health_http_path: None,
             health_exec_argv: None,
+            health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
             init: false,
@@ -14184,6 +15073,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -14202,6 +15092,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: true,
@@ -14449,6 +15340,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -14467,6 +15359,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: true,
@@ -14803,6 +15696,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: Some("SIGINT".to_owned()),
                     init: false,
@@ -14821,6 +15715,7 @@ mod tests {
                     ports: Vec::new(),
                     health_http_path: None,
                     health_exec_argv: None,
+                    health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
                     init: false,
@@ -15146,6 +16041,1101 @@ mod tests {
         drop(legacy_session);
         drop(legacy_stream);
         l_server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_health_timing_honors_7_5s_probe_with_13s_timeout_1s_interval_and_1_retry() {
+        use hack_vm_agent::{
+            Agent,
+            container::{
+                ContainerExecInput, ContainerExecOutcome, ContainerHealthProbeInput,
+                ContainerHealthProbeOutcome as AgentProbeOutcome, ContainerOps, ContainerRunInput,
+                ContainerRunOutcome, ContainerStartGenOutcome, ContainerStartInput,
+                ContainerStartOutcome, ContainerStopOutcome,
+                ContainerWaitOutcome as AgentWaitOutcome, ContainerWaitReadyInput,
+                ContainerWaitReadyOutcome as AgentWaitReadyOutcome,
+            },
+            serve_listener,
+        };
+        use hack_vm_protocol::ContainerSummary;
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        #[derive(Default)]
+        struct SlowProbeMock {
+            probe_calls: Mutex<Vec<(u64, u32)>>,
+            exec_calls: Mutex<usize>,
+            wait_ready_calls: Mutex<usize>,
+            started_at: Mutex<Option<Instant>>,
+            first_probe_delay: Mutex<Option<Duration>>,
+        }
+
+        impl ContainerOps for SlowProbeMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                Ok(ContainerStartOutcome {
+                    pid: 801,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 10,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                _input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                *self.started_at.lock().unwrap() = Some(Instant::now());
+                Ok(ContainerStartGenOutcome {
+                    pid: 801,
+                    generation: 1,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 10,
+                })
+            }
+            fn exec_container(
+                &self,
+                _input: &ContainerExecInput,
+            ) -> io::Result<ContainerExecOutcome> {
+                *self.exec_calls.lock().unwrap() += 1;
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "timed probes must use generation-bound ContainerHealthProbe, not ContainerExec",
+                ))
+            }
+            fn health_probe_container(
+                &self,
+                input: &ContainerHealthProbeInput,
+            ) -> io::Result<AgentProbeOutcome> {
+                if let Some(started) = *self.started_at.lock().unwrap() {
+                    let mut first = self.first_probe_delay.lock().unwrap();
+                    if first.is_none() {
+                        *first = Some(started.elapsed());
+                    }
+                }
+                self.probe_calls
+                    .lock()
+                    .unwrap()
+                    .push((input.generation, input.timeout_ms));
+                assert_eq!(input.generation, 1);
+                assert_eq!(input.timeout_ms, 13_000);
+                // Real 7.5 s probe must complete inside the 13 s timeout without being cut off
+                // at the legacy 2 s probe cap.
+                thread::sleep(Duration::from_millis(7_500));
+                Ok(AgentProbeOutcome {
+                    exit_code: 0,
+                    timed_out: false,
+                    container_exited: false,
+                    exec_us: 7_500_000,
+                })
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                generation: u64,
+                timeout_ms: u32,
+            ) -> io::Result<AgentWaitOutcome> {
+                assert_eq!(generation, 1);
+                thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+                Ok(AgentWaitOutcome {
+                    exited: false,
+                    exit_code: 0,
+                    wait_us: u64::from(timeout_ms) * 1000,
+                })
+            }
+            fn wait_container_ready(
+                &self,
+                _input: &ContainerWaitReadyInput,
+            ) -> io::Result<AgentWaitReadyOutcome> {
+                *self.wait_ready_calls.lock().unwrap() += 1;
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "custom health_timing must not truncate probe to 2s ContainerWaitReady",
+                ))
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                Ok(vec![ContainerSummary {
+                    id: "slow-svc".to_owned(),
+                    pid: 801,
+                    state: "running".to_owned(),
+                    exit_code: 0,
+                    memory_current_bytes: 0,
+                }])
+            }
+            fn stop_container(
+                &self,
+                _id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+        }
+
+        let dir = short_temp_dir("hv-ht75");
+        let sock = dir.join("agent.sock");
+        let mock = Arc::new(SlowProbeMock::default());
+        let agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000008401".to_owned(),
+                "00000000-0000-4000-8000-000000008402".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(mock.clone()),
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server_agent = Arc::clone(&agent);
+        let server = thread::spawn(move || {
+            let _ = serve_listener(listener, server_agent);
+        });
+        let stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
+
+        let manifest = StackManifest {
+            name: "slow-health".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: Some(dir.clone()),
+            agent: None,
+            owner_token: None,
+            disks: Vec::new(),
+            shares: Vec::new(),
+            services: vec![StackServiceSpec {
+                id: "slow-svc".to_owned(),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                argv: vec!["/bin/svc".to_owned()],
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                memory_max_mib: None,
+                depends_on: Vec::new(),
+                ports: Vec::new(),
+                health_http_path: None,
+                health_exec_argv: Some(vec!["/bin/slow-probe".to_owned()]),
+                health_timing: Some(StackHealthTiming {
+                    timeout_ms: Some(13_000),
+                    interval_ms: Some(1_000),
+                    retries: Some(1),
+                    start_period_ms: None,
+                    start_interval_ms: None,
+                }),
+                wait_for_exit: false,
+                stop_signal: None,
+                init: false,
+                mounts: Vec::new(),
+                user: None,
+                hosts: Vec::new(),
+            }],
+        };
+        manifest
+            .validate(&dir)
+            .expect("13s timeout / 1s interval / 1 retry manifest must validate");
+
+        let started = Instant::now();
+        let boot = bootstrap_stack_session(&mut session, &manifest, &[], Duration::from_secs(20))
+            .expect("7.5s probe must succeed under 13s timeout / 1s interval / 1 retry");
+        let elapsed = started.elapsed();
+        let first_delay = mock
+            .first_probe_delay
+            .lock()
+            .unwrap()
+            .expect("probe must have executed");
+        assert!(
+            first_delay >= Duration::from_millis(900),
+            "Compose healthcheck must wait initial 1s interval before Probe 1, got {first_delay:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(8_400),
+            "expected >= 8.4s elapsed (1s initial interval + 7.5s probe), got {elapsed:?}"
+        );
+        assert_eq!(boot.services.len(), 1);
+        assert!(boot.services[0].health_checked);
+        assert_eq!(*mock.probe_calls.lock().unwrap(), vec![(1, 13_000)]);
+        assert_eq!(*mock.exec_calls.lock().unwrap(), 0);
+        assert_eq!(*mock.wait_ready_calls.lock().unwrap(), 0);
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_health_timing_enforces_retries_interval_start_period_liveness_http_legacy_and_validation()
+     {
+        use hack_vm_agent::{
+            Agent,
+            container::{
+                ContainerExecInput, ContainerExecOutcome, ContainerHealthProbeInput,
+                ContainerHealthProbeOutcome as AgentProbeOutcome, ContainerOps, ContainerRunInput,
+                ContainerRunOutcome, ContainerStartGenOutcome, ContainerStartInput,
+                ContainerStartOutcome, ContainerStopOutcome,
+                ContainerWaitOutcome as AgentWaitOutcome, ContainerWaitReadyInput,
+                ContainerWaitReadyOutcome as AgentWaitReadyOutcome,
+            },
+            serve_listener,
+        };
+        use hack_vm_protocol::ContainerSummary;
+        use std::net::TcpListener;
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        #[derive(Clone, Copy)]
+        enum ProbeStep {
+            Completed { exit_code: i32, timed_out: bool },
+            ContainerExited { exit_code: i32 },
+            Conflict,
+            BlockUntilDisconnect,
+        }
+
+        #[derive(Clone, Copy)]
+        enum WaitBehavior {
+            Alive,
+            ExitOnSecondWait,
+        }
+
+        struct TimingMock {
+            started: Mutex<Vec<String>>,
+            stopped: Mutex<Vec<String>>,
+            probe_steps: Mutex<Vec<ProbeStep>>,
+            probe_calls: Mutex<Vec<(String, u64, u32)>>,
+            exec_calls: Mutex<usize>,
+            wait_ready_probe_timeouts: Mutex<Vec<u32>>,
+            wait_behavior: Mutex<WaitBehavior>,
+            wait_calls: Mutex<usize>,
+            probe_started: Arc<AtomicBool>,
+            peer_cancelled: Arc<AtomicBool>,
+        }
+
+        impl Default for TimingMock {
+            fn default() -> Self {
+                Self {
+                    started: Mutex::new(Vec::new()),
+                    stopped: Mutex::new(Vec::new()),
+                    probe_steps: Mutex::new(Vec::new()),
+                    probe_calls: Mutex::new(Vec::new()),
+                    exec_calls: Mutex::new(0),
+                    wait_ready_probe_timeouts: Mutex::new(Vec::new()),
+                    wait_behavior: Mutex::new(WaitBehavior::Alive),
+                    wait_calls: Mutex::new(0),
+                    probe_started: Arc::new(AtomicBool::new(false)),
+                    peer_cancelled: Arc::new(AtomicBool::new(false)),
+                }
+            }
+        }
+
+        impl TimingMock {
+            fn reset(&self, steps: Vec<ProbeStep>, behavior: WaitBehavior) {
+                self.started.lock().unwrap().clear();
+                self.stopped.lock().unwrap().clear();
+                *self.probe_steps.lock().unwrap() = steps;
+                self.probe_calls.lock().unwrap().clear();
+                *self.exec_calls.lock().unwrap() = 0;
+                self.wait_ready_probe_timeouts.lock().unwrap().clear();
+                *self.wait_behavior.lock().unwrap() = behavior;
+                *self.wait_calls.lock().unwrap() = 0;
+                self.probe_started.store(false, Ordering::SeqCst);
+                self.peer_cancelled.store(false, Ordering::SeqCst);
+            }
+        }
+
+        impl ContainerOps for TimingMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.started.lock().unwrap().push(input.id.clone());
+                Ok(ContainerStartOutcome {
+                    pid: 901,
+                    erofs_mount_us: 5,
+                    overlay_mount_us: 5,
+                    start_us: 5,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                self.started.lock().unwrap().push(input.id.clone());
+                Ok(ContainerStartGenOutcome {
+                    pid: 901,
+                    generation: 7,
+                    erofs_mount_us: 5,
+                    overlay_mount_us: 5,
+                    start_us: 5,
+                })
+            }
+            fn exec_container(
+                &self,
+                _input: &ContainerExecInput,
+            ) -> io::Result<ContainerExecOutcome> {
+                *self.exec_calls.lock().unwrap() += 1;
+                Ok(ContainerExecOutcome {
+                    exit_code: 1,
+                    stdout: Vec::new(),
+                    stderr: b"SECRET_ENV_LEAK_CANARY".to_vec(),
+                    exec_us: 500,
+                })
+            }
+            fn health_probe_container_cancellable(
+                &self,
+                input: &ContainerHealthProbeInput,
+                cancel_peer_fd: Option<libc::c_int>,
+            ) -> io::Result<AgentProbeOutcome> {
+                let mut q = self.probe_steps.lock().unwrap();
+                let step = if q.is_empty() {
+                    ProbeStep::Completed {
+                        exit_code: 1,
+                        timed_out: false,
+                    }
+                } else {
+                    q.remove(0)
+                };
+                drop(q);
+                match step {
+                    ProbeStep::Conflict => {
+                        // Generation mismatch rejected before executing any probe!
+                        Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "generation changed",
+                        ))
+                    }
+                    ProbeStep::Completed {
+                        exit_code,
+                        timed_out,
+                    } => {
+                        self.probe_calls.lock().unwrap().push((
+                            input.id.clone(),
+                            input.generation,
+                            input.timeout_ms,
+                        ));
+                        Ok(AgentProbeOutcome {
+                            exit_code,
+                            timed_out,
+                            container_exited: false,
+                            exec_us: 500,
+                        })
+                    }
+                    ProbeStep::ContainerExited { exit_code } => {
+                        self.probe_calls.lock().unwrap().push((
+                            input.id.clone(),
+                            input.generation,
+                            input.timeout_ms,
+                        ));
+                        Ok(AgentProbeOutcome {
+                            exit_code,
+                            timed_out: false,
+                            container_exited: true,
+                            exec_us: 500,
+                        })
+                    }
+                    ProbeStep::BlockUntilDisconnect => {
+                        self.probe_calls.lock().unwrap().push((
+                            input.id.clone(),
+                            input.generation,
+                            input.timeout_ms,
+                        ));
+                        let peer_fd = cancel_peer_fd.expect("serve_fd must pass peer_fd");
+                        self.probe_started.store(true, Ordering::Release);
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while Instant::now() < deadline {
+                            let mut pfd = libc::pollfd {
+                                fd: peer_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            // SAFETY: borrowed live peer socket fd for active request.
+                            let rc = unsafe { libc::poll(&mut pfd, 1, 20) };
+                            if rc > 0
+                                && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLIN))
+                                    != 0
+                            {
+                                self.peer_cancelled.store(true, Ordering::Release);
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionAborted,
+                                    "cancelled by peer disconnect",
+                                ));
+                            }
+                        }
+                        Ok(AgentProbeOutcome {
+                            exit_code: 124,
+                            timed_out: true,
+                            container_exited: false,
+                            exec_us: 10_000_000,
+                        })
+                    }
+                }
+            }
+            fn wait_container(
+                &self,
+                _id: &str,
+                _generation: u64,
+                timeout_ms: u32,
+            ) -> io::Result<AgentWaitOutcome> {
+                let mut calls = self.wait_calls.lock().unwrap();
+                *calls += 1;
+                let n = *calls;
+                drop(calls);
+                let behavior = *self.wait_behavior.lock().unwrap();
+                match behavior {
+                    WaitBehavior::Alive => {
+                        thread::sleep(Duration::from_millis(u64::from(timeout_ms)));
+                        Ok(AgentWaitOutcome {
+                            exited: false,
+                            exit_code: 0,
+                            wait_us: u64::from(timeout_ms) * 1000,
+                        })
+                    }
+                    WaitBehavior::ExitOnSecondWait => {
+                        if n == 1 {
+                            thread::sleep(Duration::from_millis(u64::from(timeout_ms).min(20)));
+                            Ok(AgentWaitOutcome {
+                                exited: false,
+                                exit_code: 0,
+                                wait_us: 1000,
+                            })
+                        } else {
+                            Ok(AgentWaitOutcome {
+                                exited: true,
+                                exit_code: 42,
+                                wait_us: 1000,
+                            })
+                        }
+                    }
+                }
+            }
+            fn wait_container_ready(
+                &self,
+                input: &ContainerWaitReadyInput,
+            ) -> io::Result<AgentWaitReadyOutcome> {
+                self.wait_ready_probe_timeouts
+                    .lock()
+                    .unwrap()
+                    .push(input.probe_timeout_ms);
+                Ok(AgentWaitReadyOutcome {
+                    ready: true,
+                    container_exited: false,
+                    exit_code: 0,
+                    attempts: 1,
+                    wait_us: 100,
+                })
+            }
+            fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+                Ok(vec![ContainerSummary {
+                    id: "svc".to_owned(),
+                    pid: 901,
+                    state: "running".to_owned(),
+                    exit_code: 0,
+                    memory_current_bytes: 0,
+                }])
+            }
+            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                self.stopped.lock().unwrap().push(id.to_owned());
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 5,
+                })
+            }
+        }
+
+        // Verify Compose default start_interval (5s) when start_period_ms > 0 and start_interval_ms is omitted.
+        let omitted_start_interval = ResolvedHealthTiming {
+            timeout_ms: 30_000,
+            interval_ms: 30_000,
+            retries: 3,
+            start_period_ms: 20_000,
+            start_interval_ms: None,
+        };
+        assert_eq!(
+            omitted_start_interval.effective_start_interval_ms(),
+            DEFAULT_HEALTH_START_INTERVAL_MS
+        );
+        let now = Instant::now();
+        assert_eq!(
+            omitted_start_interval.next_interval(now, now),
+            Duration::from_millis(5_000)
+        );
+        let explicit_start_interval = ResolvedHealthTiming {
+            start_interval_ms: Some(250),
+            ..omitted_start_interval
+        };
+        assert_eq!(
+            explicit_start_interval.next_interval(now, now),
+            Duration::from_millis(250)
+        );
+
+        let dir = short_temp_dir("hv-ht");
+        let make_manifest = |health_exec: Option<Vec<String>>,
+                             timing: Option<StackHealthTiming>,
+                             wait_for_exit: bool| StackManifest {
+            name: "timing-test".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: Some(dir.clone()),
+            agent: None,
+            owner_token: None,
+            disks: Vec::new(),
+            shares: Vec::new(),
+            services: vec![StackServiceSpec {
+                id: "svc".to_owned(),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                argv: vec!["/bin/svc".to_owned()],
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                memory_max_mib: None,
+                depends_on: Vec::new(),
+                ports: Vec::new(),
+                health_http_path: None,
+                health_exec_argv: health_exec,
+                health_timing: timing,
+                wait_for_exit,
+                stop_signal: None,
+                init: false,
+                mounts: Vec::new(),
+                user: None,
+                hosts: Vec::new(),
+            }],
+        };
+
+        let sock = dir.join("agent.sock");
+        let mock = Arc::new(TimingMock::default());
+        let agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000008411".to_owned(),
+                "00000000-0000-4000-8000-000000008412".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(mock.clone()),
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server_agent = Arc::clone(&agent);
+        let server = thread::spawn(move || {
+            let _ = serve_listener(listener, server_agent);
+        });
+        let stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
+
+        // 1. Pre-effect validation rejects unsupported/invalid health_timing in validate,
+        //    bootstrap (zero starts), and restart (zero stops).
+        let bad_manifests = [
+            make_manifest(
+                None,
+                Some(StackHealthTiming {
+                    timeout_ms: Some(13_000),
+                    ..Default::default()
+                }),
+                false,
+            ),
+            make_manifest(
+                None,
+                Some(StackHealthTiming {
+                    timeout_ms: Some(1_000),
+                    ..Default::default()
+                }),
+                true,
+            ),
+            make_manifest(
+                Some(vec!["/bin/probe".into()]),
+                Some(StackHealthTiming {
+                    timeout_ms: Some(49),
+                    ..Default::default()
+                }),
+                false,
+            ),
+            make_manifest(
+                Some(vec!["/bin/probe".into()]),
+                Some(StackHealthTiming {
+                    timeout_ms: Some(600_001),
+                    ..Default::default()
+                }),
+                false,
+            ),
+            make_manifest(
+                Some(vec!["/bin/probe".into()]),
+                Some(StackHealthTiming {
+                    interval_ms: Some(9),
+                    ..Default::default()
+                }),
+                false,
+            ),
+            make_manifest(
+                Some(vec!["/bin/probe".into()]),
+                Some(StackHealthTiming {
+                    retries: Some(0),
+                    ..Default::default()
+                }),
+                false,
+            ),
+            make_manifest(
+                Some(vec!["/bin/probe".into()]),
+                Some(StackHealthTiming {
+                    retries: Some(101),
+                    ..Default::default()
+                }),
+                false,
+            ),
+            make_manifest(
+                Some(vec!["/bin/probe".into()]),
+                Some(StackHealthTiming {
+                    start_period_ms: Some(600_001),
+                    ..Default::default()
+                }),
+                false,
+            ),
+            make_manifest(
+                Some(vec!["/bin/probe".into()]),
+                Some(StackHealthTiming {
+                    start_interval_ms: Some(100),
+                    ..Default::default()
+                }),
+                false,
+            ),
+        ];
+        for bad in &bad_manifests {
+            assert!(bad.validate(&dir).is_err());
+            mock.reset(Vec::new(), WaitBehavior::Alive);
+            assert!(matches!(
+                bootstrap_stack_session(&mut session, bad, &[], Duration::from_secs(5)),
+                Err(VmmError::InvalidInput { .. })
+            ));
+            assert!(mock.started.lock().unwrap().is_empty());
+            let mut restarted = Vec::new();
+            assert!(matches!(
+                restart_stack_session_until(
+                    &mut session,
+                    None,
+                    bad,
+                    &[],
+                    None,
+                    Duration::from_secs(5),
+                    None,
+                    &mut |_| Ok(()),
+                    &mut restarted,
+                ),
+                Err(VmmError::InvalidInput { .. })
+            ));
+            assert!(mock.stopped.lock().unwrap().is_empty());
+        }
+
+        // 1b. Impossible stack timeout <= initial healthcheck interval (+ 50ms exec RPC headroom)
+        //     fails pre-effects with zero starts and zero stops.
+        let headroom_short = make_manifest(
+            Some(vec!["/bin/probe".into()]),
+            Some(StackHealthTiming {
+                interval_ms: Some(14_980),
+                ..Default::default()
+            }),
+            false,
+        );
+        for too_tight in [
+            make_manifest(
+                Some(vec!["/bin/probe".into()]),
+                Some(StackHealthTiming::default()),
+                false,
+            ),
+            headroom_short,
+        ] {
+            assert!(too_tight.validate(&dir).is_ok());
+            mock.reset(Vec::new(), WaitBehavior::Alive);
+            assert!(matches!(
+                bootstrap_stack_session(&mut session, &too_tight, &[], DEFAULT_BOOT_TIMEOUT),
+                Err(VmmError::InvalidInput { .. })
+            ));
+            assert!(mock.started.lock().unwrap().is_empty());
+            let mut restarted_budget = Vec::new();
+            assert!(matches!(
+                restart_stack_session_until(
+                    &mut session,
+                    None,
+                    &too_tight,
+                    &[],
+                    None,
+                    DEFAULT_BOOT_TIMEOUT,
+                    None,
+                    &mut |_| Ok(()),
+                    &mut restarted_budget,
+                ),
+                Err(VmmError::InvalidInput { .. })
+            ));
+            assert!(mock.stopped.lock().unwrap().is_empty());
+        }
+
+        // 2. retries: 1 waits the initial interval, then fails fast on first timed-out probe.
+        let retry1 = make_manifest(
+            Some(vec!["/bin/probe".into()]),
+            Some(StackHealthTiming {
+                timeout_ms: Some(13_000),
+                interval_ms: Some(80),
+                retries: Some(1),
+                ..Default::default()
+            }),
+            false,
+        );
+        mock.reset(
+            vec![ProbeStep::Completed {
+                exit_code: 124,
+                timed_out: true,
+            }],
+            WaitBehavior::Alive,
+        );
+        let t0 = Instant::now();
+        let err = bootstrap_stack_session(&mut session, &retry1, &[], Duration::from_secs(20))
+            .expect_err("retries=1 must fail fast after 1 timed-out probe");
+        assert!(err.to_string().contains("1/1 consecutive times"));
+        assert!(t0.elapsed() >= Duration::from_millis(60));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            *mock.probe_calls.lock().unwrap(),
+            vec![("svc".to_owned(), 7, 13_000)]
+        );
+
+        // 3. retries: 2 + interval_ms: 100 waits initial interval, retries after second interval, succeeds.
+        let retry2 = make_manifest(
+            Some(vec!["/bin/probe".into()]),
+            Some(StackHealthTiming {
+                timeout_ms: Some(6_000),
+                interval_ms: Some(100),
+                retries: Some(2),
+                ..Default::default()
+            }),
+            false,
+        );
+        mock.reset(
+            vec![
+                ProbeStep::Completed {
+                    exit_code: 1,
+                    timed_out: false,
+                },
+                ProbeStep::Completed {
+                    exit_code: 0,
+                    timed_out: false,
+                },
+            ],
+            WaitBehavior::Alive,
+        );
+        let t0 = Instant::now();
+        bootstrap_stack_session(&mut session, &retry2, &[], Duration::from_secs(10))
+            .expect("second probe succeeds under retries=2");
+        assert!(t0.elapsed() >= Duration::from_millis(160));
+        assert_eq!(
+            *mock.probe_calls.lock().unwrap(),
+            vec![("svc".to_owned(), 7, 6_000), ("svc".to_owned(), 7, 6_000),]
+        );
+
+        // 4. App exit code 124 (`timed_out: false`) must NOT bypass retries or start_period even
+        //    when outer deadline truncates the per-probe timeout (`truncated_by_outer == true`).
+        let exit124_start_period = make_manifest(
+            Some(vec!["/bin/probe".into()]),
+            Some(StackHealthTiming {
+                timeout_ms: Some(30_000),
+                interval_ms: Some(400),
+                retries: Some(1),
+                start_period_ms: Some(400),
+                start_interval_ms: Some(40),
+            }),
+            false,
+        );
+        mock.reset(
+            vec![
+                ProbeStep::Completed {
+                    exit_code: 124,
+                    timed_out: false,
+                },
+                ProbeStep::Completed {
+                    exit_code: 0,
+                    timed_out: false,
+                },
+            ],
+            WaitBehavior::Alive,
+        );
+        // Outer timeout (5s) < configured probe timeout (30s) => truncated_by_outer = true!
+        bootstrap_stack_session(
+            &mut session,
+            &exit124_start_period,
+            &[],
+            Duration::from_secs(5),
+        )
+        .expect("app exit 124 (timed_out=false) inside start_period must retry and succeed");
+        assert_eq!(mock.probe_calls.lock().unwrap().len(), 2);
+
+        // 5. Container exit during a long 10s interval sleep wakes up immediately (< 1s).
+        let long_interval = make_manifest(
+            Some(vec!["/bin/probe".into()]),
+            Some(StackHealthTiming {
+                timeout_ms: Some(4_000),
+                interval_ms: Some(10_000),
+                retries: Some(3),
+                ..Default::default()
+            }),
+            false,
+        );
+        mock.reset(Vec::new(), WaitBehavior::ExitOnSecondWait);
+        let t0 = Instant::now();
+        let err =
+            bootstrap_stack_session(&mut session, &long_interval, &[], Duration::from_secs(15))
+                .expect_err("container exit during initial interval must fail immediately");
+        assert!(err.to_string().contains("exited with code 42"));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(mock.probe_calls.lock().unwrap().is_empty());
+
+        // 6. Generation conflict rejects BEFORE executing any probe (zero probes run), and
+        //    mid-probe container exit fails fast with the container's exit code.
+        mock.reset(vec![ProbeStep::Conflict], WaitBehavior::Alive);
+        let err = bootstrap_stack_session(&mut session, &retry1, &[], Duration::from_secs(10))
+            .expect_err("generation conflict must fail closed before executing probe");
+        assert!(
+            err.to_string()
+                .contains("generation 7 changed or conflicted")
+        );
+        assert!(
+            mock.probe_calls.lock().unwrap().is_empty(),
+            "conflicting generation must never execute a probe"
+        );
+        mock.reset(
+            vec![ProbeStep::ContainerExited { exit_code: 137 }],
+            WaitBehavior::Alive,
+        );
+        let err = bootstrap_stack_session(&mut session, &retry1, &[], Duration::from_secs(10))
+            .expect_err("mid-probe container exit must fail fast");
+        assert!(err.to_string().contains("exited with code 137"));
+
+        // 7. Legacy caller (health_timing: None) retains fast ContainerWaitReady path (2s cap).
+        let legacy = make_manifest(Some(vec!["/bin/probe".into()]), None, false);
+        mock.reset(Vec::new(), WaitBehavior::Alive);
+        bootstrap_stack_session(&mut session, &legacy, &[], Duration::from_secs(10))
+            .expect("legacy manifest without health_timing succeeds via ContainerWaitReady");
+        assert!(mock.probe_calls.lock().unwrap().is_empty());
+        assert_eq!(*mock.wait_ready_probe_timeouts.lock().unwrap(), vec![2_000]);
+
+        // 8. Legacy agent without CAP_CONTAINER_HEALTH_TIMING fails closed with MissingCapability
+        //    and ZERO starts/stops on custom health_timing, while untimed manifests still succeed,
+        //    and legacy ContainerExec fallback never leaks raw stderr.
+        {
+            let legacy_caps = hack_vm_protocol::ALL_CAPABILITIES
+                & !(CAP_CONTAINER_HEALTH_TIMING | CAP_CONTAINER_WAIT_READY);
+            let legacy_stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+            let mut legacy_session = Session::offer(
+                &legacy_stream,
+                Duration::from_secs(2),
+                (1, hack_vm_protocol::VERSION),
+                legacy_caps,
+            )
+            .unwrap();
+            assert!(!legacy_session.has_capability(CAP_CONTAINER_HEALTH_TIMING));
+            mock.reset(Vec::new(), WaitBehavior::Alive);
+            assert!(matches!(
+                bootstrap_stack_session(&mut legacy_session, &retry1, &[], Duration::from_secs(5)),
+                Err(VmmError::MissingCapability { .. })
+            ));
+            assert!(mock.started.lock().unwrap().is_empty());
+            let mut restarted = Vec::new();
+            assert!(matches!(
+                restart_stack_session_until(
+                    &mut legacy_session,
+                    None,
+                    &retry1,
+                    &[],
+                    None,
+                    Duration::from_secs(5),
+                    None,
+                    &mut |_| Ok(()),
+                    &mut restarted,
+                ),
+                Err(VmmError::MissingCapability { .. })
+            ));
+            assert!(mock.stopped.lock().unwrap().is_empty());
+            // Legacy ContainerExec fallback error must not leak raw stderr canary.
+            let err = bootstrap_stack_session(
+                &mut legacy_session,
+                &legacy,
+                &[],
+                Duration::from_millis(80),
+            )
+            .expect_err("failing legacy exec probe times out");
+            assert!(
+                !err.to_string().contains("SECRET_ENV_LEAK_CANARY"),
+                "legacy exec health error must never expose raw stderr: {err}"
+            );
+            drop(legacy_session);
+            drop(legacy_stream);
+        }
+
+        // 9. Mid-probe cancellation unblocks a 600s health probe promptly without shortening its
+        //    configured timeout and notifies the guest agent via peer disconnect.
+        {
+            let cancel_stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+            let mut cancel_session =
+                Session::ready(&cancel_stream, Duration::from_secs(2)).unwrap();
+            let long_probe = make_manifest(
+                Some(vec!["/bin/long-probe".into()]),
+                Some(StackHealthTiming {
+                    timeout_ms: Some(600_000),
+                    interval_ms: Some(20),
+                    retries: Some(1),
+                    ..Default::default()
+                }),
+                false,
+            );
+            mock.reset(vec![ProbeStep::BlockUntilDisconnect], WaitBehavior::Alive);
+            let interrupted = Arc::new(AtomicBool::new(false));
+            let interrupted_ref = Arc::clone(&interrupted);
+            let started_ref = Arc::clone(&mock.probe_started);
+            let canceller = thread::spawn(move || {
+                let wait_until = Instant::now() + Duration::from_secs(2);
+                while !started_ref.load(Ordering::Acquire) && Instant::now() < wait_until {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                interrupted_ref.store(true, Ordering::SeqCst);
+            });
+            let t0 = Instant::now();
+            let err = bootstrap_stack_session_until(
+                &mut cancel_session,
+                None,
+                &long_probe,
+                &[],
+                Duration::from_secs(600),
+                Some(interrupted.as_ref()),
+            )
+            .expect_err("interrupted long health probe must fail promptly");
+            assert!(err.to_string().contains("interrupted"));
+            assert!(
+                t0.elapsed() < Duration::from_secs(1),
+                "cancelled 600s probe must return in < 1s, got {:?}",
+                t0.elapsed()
+            );
+            canceller.join().unwrap();
+            // Confirm configured probe timeout was NOT shortened (< 600s minus headroom only).
+            let calls = mock.probe_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(
+                calls[0].2 >= 590_000,
+                "cancellable probe must preserve full configured timeout, got {}ms",
+                calls[0].2
+            );
+            drop(calls);
+            let wait_cancel = Instant::now() + Duration::from_secs(1);
+            while !mock.peer_cancelled.load(Ordering::Acquire) && Instant::now() < wait_cancel {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                mock.peer_cancelled.load(Ordering::Acquire),
+                "agent must observe peer disconnect when host cancels long probe"
+            );
+            drop(cancel_session);
+            drop(cancel_stream);
+        }
+
+        // 10. HTTP health probe waits initial interval before Probe 1, honors timeout > 500ms,
+        //     and triggers retries fast-failure.
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_srv = thread::spawn(move || {
+            // Request 1: slow 700ms 200 OK (exceeds legacy 500ms cap, passes under 1,500ms timing).
+            if let Ok((mut s, _)) = http_listener.accept() {
+                thread::sleep(Duration::from_millis(700));
+                let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+            // Requests 2 & 3: 503 Service Unavailable (triggers retries=2 fast failure).
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = http_listener.accept() {
+                    let _ = s.write_all(
+                        b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                    );
+                }
+            }
+            // Request 4: immediate 200 OK paired with a delayed on_poll exceeding attempt timeout.
+            if let Ok((mut s, _)) = http_listener.accept() {
+                let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        let http_timing = ResolvedHealthTiming {
+            timeout_ms: 1_500,
+            interval_ms: 100,
+            retries: 2,
+            start_period_ms: 0,
+            start_interval_ms: None,
+        };
+        let t_http = Instant::now();
+        let status = wait_for_http_health_while(
+            http_port,
+            "/healthz",
+            Duration::from_secs(5),
+            Some(http_timing),
+            t_http,
+            None,
+            || Ok(()),
+        )
+        .expect("700ms HTTP probe must succeed under 1,500ms health_timing");
+        assert_eq!(status, 200);
+        assert!(
+            t_http.elapsed() >= Duration::from_millis(780),
+            "HTTP timed healthcheck must wait initial 100ms interval before 700ms probe, got {:?}",
+            t_http.elapsed()
+        );
+        let http_err = wait_for_http_health_while(
+            http_port,
+            "/healthz?token=SECRET_HTTP_QUERY_CANARY",
+            Duration::from_secs(5),
+            Some(http_timing),
+            Instant::now(),
+            None,
+            || Ok(()),
+        )
+        .expect_err("two 503 responses must fail fast under retries=2");
+        assert!(http_err.to_string().contains("2/2 consecutive times"));
+        assert!(
+            !http_err.to_string().contains("SECRET_HTTP_QUERY_CANARY")
+                && !http_err.to_string().contains("/healthz"),
+            "HTTP health error must omit private path/query parameters: {http_err}"
+        );
+        // A delayed on_poll callback past the configured per-attempt timeout must prevent a late
+        // 200 OK status line from passing.
+        let mut poll_count = 0usize;
+        let late_http_err = wait_for_http_health_while(
+            http_port,
+            "/healthz",
+            Duration::from_secs(5),
+            Some(ResolvedHealthTiming {
+                timeout_ms: 80,
+                interval_ms: 20,
+                retries: 1,
+                start_period_ms: 0,
+                start_interval_ms: None,
+            }),
+            Instant::now(),
+            None,
+            || {
+                poll_count += 1;
+                // Delay during the read loop (after the initial interval wait and connect poll).
+                if poll_count >= 3 {
+                    thread::sleep(Duration::from_millis(120));
+                }
+                Ok(())
+            },
+        )
+        .expect_err("HTTP probe exceeding configured attempt timeout during on_poll must fail");
+        assert!(late_http_err.to_string().contains("1/1 consecutive times"));
+        http_srv.join().unwrap();
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

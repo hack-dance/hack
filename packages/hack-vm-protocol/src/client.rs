@@ -346,6 +346,47 @@ pub enum ContainerWaitReadyOutcome {
     Unknown,
 }
 
+/// Parameters for one generation-bound single-shot container health probe
+/// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerHealthProbeSpec {
+    /// Target persistent container identifier.
+    pub id: String,
+    /// Monotonic boot-scoped container generation captured at start (`>= 1`).
+    pub generation: u64,
+    /// Health probe command and arguments (`argv[0]` required).
+    pub argv: Vec<String>,
+    /// Additional environment variables in `KEY=VALUE` format.
+    pub env: Vec<String>,
+    /// Absolute working directory inside the container rootfs, or empty to inherit container workdir.
+    pub workdir: String,
+    /// Single-probe execution timeout in milliseconds (`1..=600_000`).
+    pub timeout_ms: u32,
+}
+
+/// Outcome returned by `Session::container_health_probe`
+/// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContainerHealthProbeOutcome {
+    /// Probe finished while `(id, generation)` remained live. `timed_out` explicitly distinguishes
+    /// a guest-enforced probe timeout from an application process exiting with code `124`.
+    Completed {
+        exit_code: i32,
+        timed_out: bool,
+        exec_us: u64,
+    },
+    /// Container `(id, generation)` exited before or during the health probe.
+    ContainerExited { exit_code: i32, exec_us: u64 },
+    /// No container with this ID exists.
+    Absent,
+    /// Generation mismatch, container replaced/stopping/frozen, or agent shutting down.
+    Conflict,
+    /// Guest admission capacity reached; retry with the same generation.
+    Full,
+    /// Monitor reaper ownership was lost (`Unknown`); readiness cannot be proven.
+    Unknown,
+}
+
 /// Parameters for executing a command inside a running persistent container via `setns` (`CAP_CONTAINER`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerExecSpec {
@@ -629,6 +670,12 @@ impl<'a> Session<'a> {
         };
         // SAFETY: the session keeps the descriptor live for this zero-time poll.
         unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+    }
+
+    /// Duplicate the underlying Unix stream descriptor so a scoped cancellation watcher can
+    /// unblock an in-flight synchronous RPC via `Shutdown::Both` if the caller is interrupted.
+    pub fn try_clone_stream(&self) -> io::Result<UnixStream> {
+        self.socket.stream().try_clone()
     }
 
     /// Returns true if the negotiated session supports v2 and every bit in `cap`.
@@ -1400,6 +1447,52 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Execute one generation-bound single-shot container health probe without stdout/stderr
+    /// exposure (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
+    pub fn container_health_probe(
+        &mut self,
+        spec: ContainerHealthProbeSpec,
+    ) -> Result<ContainerHealthProbeOutcome, Error> {
+        let req_id = spec.id;
+        let req_generation = spec.generation;
+        match self.execute(&Request::ContainerHealthProbe {
+            id: req_id.clone(),
+            generation: req_generation,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            timeout_ms: spec.timeout_ms,
+        })? {
+            Response::ContainerHealthProbeResult {
+                id,
+                generation,
+                exit_code,
+                timed_out,
+                container_exited,
+                exec_us,
+            } if id == req_id
+                && generation == req_generation
+                && !(timed_out && container_exited)
+                && !(timed_out && exit_code == 0) =>
+            {
+                if container_exited {
+                    Ok(ContainerHealthProbeOutcome::ContainerExited { exit_code, exec_us })
+                } else {
+                    Ok(ContainerHealthProbeOutcome::Completed {
+                        exit_code,
+                        timed_out,
+                        exec_us,
+                    })
+                }
+            }
+            Response::Absent {} => Ok(ContainerHealthProbeOutcome::Absent),
+            Response::Conflict {} => Ok(ContainerHealthProbeOutcome::Conflict),
+            Response::Full {} => Ok(ContainerHealthProbeOutcome::Full),
+            Response::Unknown {} => Ok(ContainerHealthProbeOutcome::Unknown),
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// Gracefully stop and clean up a persistent container (`CAP_CONTAINER`).
     /// `grace_ms` must be in `0..=60_000`.
     pub fn container_stop(
@@ -1599,7 +1692,8 @@ impl GuestClient for Session<'_> {
             | Request::ContainerWait { .. }
             | Request::ContainerStopWithSignal { .. }
             | Request::ContainerStopKeepStateWithSignal { .. }
-            | Request::ContainerWaitReady { .. } => None,
+            | Request::ContainerWaitReady { .. }
+            | Request::ContainerHealthProbe { .. } => None,
         };
         if handle.is_some_and(|h| h.boot != self.boot || h.incarnation != self.incarnation) {
             return Err(Error::StaleHandle);

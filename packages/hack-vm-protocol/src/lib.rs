@@ -45,8 +45,21 @@ pub const CAP_CONTAINER_INIT: u64 = 1 << 11;
 /// Per-container directory bind mounts from mounted guest shares/volumes into the container
 /// rootfs (`ContainerStartWithMounts`).
 pub const CAP_CONTAINER_MOUNTS: u64 = 1 << 12;
+/// Bounded per-container stdout/stderr ring buffer capture and `ContainerLogs` query.
+pub const CAP_CONTAINER_LOGS: u64 = 1 << 13;
+/// Extended persistent container start (`ContainerStartV2`) carrying optional non-root `user`
+/// credentials and loopback `/etc/hosts` service aliases (`hosts`).
+pub const CAP_CONTAINER_CONFIG: u64 = 1 << 14;
 /// Maximum number of per-container directory bind mounts per container start request.
 pub const MAX_CONTAINER_MOUNTS: usize = 32;
+/// Maximum number of container `/etc/hosts` loopback aliases per container start request.
+pub const MAX_CONTAINER_HOSTS: usize = 64;
+/// Maximum byte length of a container `/etc/hosts` alias name.
+pub const MAX_CONTAINER_HOST_LEN: usize = 253;
+/// Maximum byte length of a container `user` specification (`"<user>[:<group>]"`).
+pub const MAX_CONTAINER_USER_LEN: usize = 128;
+/// Maximum `tail_lines` count accepted by `ContainerLogs` (`0` means unbounded by line count).
+pub const MAX_CONTAINER_LOG_TAIL_LINES: u32 = 10_000;
 /// Bitmask of all implemented v2 capabilities.
 pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_DAEMON
@@ -60,7 +73,9 @@ pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_CONTAINER_STOP_SIGNAL
     | CAP_CONTAINER_WAIT_READY
     | CAP_CONTAINER_INIT
-    | CAP_CONTAINER_MOUNTS;
+    | CAP_CONTAINER_MOUNTS
+    | CAP_CONTAINER_LOGS
+    | CAP_CONTAINER_CONFIG;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -302,6 +317,68 @@ pub fn is_valid_container_mount_target(path: &str) -> bool {
         && !path.starts_with("/proc/")
         && !path.starts_with("/dev/")
         && !path.starts_with("/sys/")
+}
+
+/// Validate a container `/etc/hosts` loopback hostname / service alias (`CAP_CONTAINER_CONFIG`).
+///
+/// Accepts RFC 1123 hostname labels plus underscores (`[a-zA-Z0-9._-]`, 1..=253 bytes),
+/// rejecting leading/trailing dots or hyphens, empty labels (`..`), whitespace, NUL, and
+/// control characters.
+pub fn is_valid_container_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > MAX_CONTAINER_HOST_LEN {
+        return false;
+    }
+    if host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+fn is_valid_nonroot_user_token(tok: &str) -> bool {
+    if tok.is_empty() || tok.len() > 63 {
+        return false;
+    }
+    if tok.eq_ignore_ascii_case("root") {
+        return false;
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+        // Reject both 0 (root) and u32::MAX (Linux setresuid/setresgid unchanged-credential sentinel -1).
+        return tok.parse::<u32>().is_ok_and(|id| id > 0 && id < u32::MAX);
+    }
+    let first = tok.as_bytes()[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    tok.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Validate an optional non-root container user specification (`""`, `"<user>"`, or
+/// `"<user>:<group>"`) for `CAP_CONTAINER_CONFIG`.
+///
+/// Empty string selects the default hardened unprivileged credential (`65534:65534`).
+/// Non-empty strings strictly refuse UID 0, GID 0, `"root"`, malformed colons, and control chars.
+pub fn is_valid_container_user(user: &str) -> bool {
+    if user.is_empty() {
+        return true;
+    }
+    if user.len() > MAX_CONTAINER_USER_LEN {
+        return false;
+    }
+    match user.split_once(':') {
+        Some((u, g)) => {
+            !g.contains(':') && is_valid_nonroot_user_token(u) && is_valid_nonroot_user_token(g)
+        }
+        None => is_valid_nonroot_user_token(user),
+    }
 }
 
 /// Wire implementations are sealed; field limits apply before allocation.
@@ -624,6 +701,30 @@ macro_rules! field_doc {
     (mounts) => {
         "Bounded list of per-container directory bind mounts from mounted guest shares/volumes into the container rootfs (max 32, unique targets)."
     };
+    (user) => {
+        "Optional non-root container user specification (\"\", \"<uid|name>\", or \"<uid|name>:<gid|group>\"); empty uses hardened default 65534:65534."
+    };
+    (hosts) => {
+        "Bounded list of loopback /etc/hosts service aliases injected into the container rootfs (max 64, unique)."
+    };
+    (tail_lines) => {
+        "Maximum trailing newline-delimited lines to return per stream (0..=10000; 0 means bounded only by max_bytes)."
+    };
+    (max_bytes) => {
+        "Maximum combined stdout + stderr bytes to return in one ContainerLogsResult frame."
+    };
+    (stdout_truncated) => {
+        "True when older stdout bytes were evicted from the bounded ring buffer or trimmed by tail/byte limits."
+    };
+    (stderr_truncated) => {
+        "True when older stderr bytes were evicted from the bounded ring buffer or trimmed by tail/byte limits."
+    };
+    (stdout_dropped_bytes) => {
+        "Total stdout bytes evicted from the container's bounded in-guest log ring buffer."
+    };
+    (stderr_dropped_bytes) => {
+        "Total stderr bytes evicted from the container's bounded in-guest log ring buffer."
+    };
 }
 macro_rules! messages {
     ($name:ident, $family:literal; $( $(#[$doc:meta])* $tag:literal => $variant:ident { $( $field:ident : $codec:ty ),* } ),+ $(,)?) => {
@@ -706,8 +807,9 @@ messages!(Request,1;
     26=>MemoryTrim{drop_caches:Flag,compact_memory:Flag},
     /// Start a persistent isolated container on EROFS + OverlayFS (v2, requires `CAP_CONTAINER`).
     27=>ContainerStart{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32},
-    /// Execute a command inside a running persistent container via `setns` (v2, requires `CAP_CONTAINER`).
-    28=>ContainerExec{id:ContainerId,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,timeout_ms:ContainerTimeoutMs,max_output_bytes:MaxOutputBytes},
+    /// Execute a command inside a running persistent container via `setns` (v2, requires `CAP_CONTAINER`;
+    /// empty `workdir` inherits the container's configured working directory and requires `CAP_CONTAINER_CONFIG`).
+    28=>ContainerExec{id:ContainerId,argv:Arguments,env:ContainerEnv,workdir:ContainerExecWorkdir,timeout_ms:ContainerTimeoutMs,max_output_bytes:MaxOutputBytes},
     /// List persistent managed containers and their live status/memory usage (v2, requires `CAP_CONTAINER`).
     29=>ContainerPs{},
     /// Freeze a running persistent container via cgroup v2 `cgroup.freeze` (v2, requires `CAP_CONTAINER`).
@@ -746,7 +848,16 @@ messages!(Request,1;
     /// the container rootfs, returning its monotonic boot-scoped generation (v2, requires
     /// `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_MOUNTS`, plus `CAP_CONTAINER_INIT`
     /// when `init` is `true`).
-    42=>ContainerStartWithMounts{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32,init:Flag,mounts:ContainerBindMountList}
+    42=>ContainerStartWithMounts{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32,init:Flag,mounts:ContainerBindMountList},
+    /// Start a persistent isolated container on EROFS + OverlayFS with optional PID-1 init shim,
+    /// per-container directory bind mounts, optional non-root `user`, and loopback `/etc/hosts`
+    /// service aliases (`hosts`), returning its monotonic boot-scoped generation (v2, requires
+    /// `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG`, plus `CAP_CONTAINER_INIT`
+    /// when `init` is `true` and `CAP_CONTAINER_MOUNTS` when `mounts` is non-empty).
+    43=>ContainerStartV2{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32,init:Flag,mounts:ContainerBindMountList,user:ContainerUser,hosts:ContainerHostList},
+    /// Query bounded recent stdout and stderr logs for a managed persistent container (running or
+    /// exited, v2, requires `CAP_CONTAINER | CAP_CONTAINER_LOGS`).
+    44=>ContainerLogs{id:ContainerId,tail_lines:ContainerLogTailLines,max_bytes:ContainerLogMaxBytes}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -820,7 +931,9 @@ messages!(Response,2;
     /// Outcome of a bounded generation-bound container exit wait (v2, `CAP_CONTAINER | CAP_CONTAINER_WAIT`).
     35=>ContainerWaitResult{id:ContainerId,generation:ContainerGeneration,exited:Flag,exit_code:ContainerExitCode,wait_us:U64},
     /// Outcome of a bounded generation-bound in-guest container readiness wait (v2, `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
-    36=>ContainerWaitReadyResult{id:ContainerId,generation:ContainerGeneration,ready:Flag,container_exited:Flag,exit_code:ContainerExitCode,attempts:U32,wait_us:U64}
+    36=>ContainerWaitReadyResult{id:ContainerId,generation:ContainerGeneration,ready:Flag,container_exited:Flag,exit_code:ContainerExitCode,attempts:U32,wait_us:U64},
+    /// Bounded recent stdout and stderr log snapshot for a managed persistent container (v2, `CAP_CONTAINER | CAP_CONTAINER_LOGS`).
+    37=>ContainerLogsResult{id:ContainerId,stdout:ContainerOutputBytes,stderr:ContainerOutputBytes,stdout_truncated:Flag,stderr_truncated:Flag,stdout_dropped_bytes:U64,stderr_dropped_bytes:U64}
 );
 
 impl Request {
@@ -855,11 +968,17 @@ impl Request {
             Self::InvalidatePaths { .. } => CAP_FS_NOTIFY,
             Self::ContainerRun { .. }
             | Self::ContainerStart { .. }
-            | Self::ContainerExec { .. }
             | Self::ContainerPs {}
             | Self::ContainerFreeze { .. }
             | Self::ContainerThaw { .. }
             | Self::ContainerStop { .. } => CAP_CONTAINER,
+            Self::ContainerExec { workdir, .. } => {
+                if workdir.is_empty() {
+                    CAP_CONTAINER | CAP_CONTAINER_CONFIG
+                } else {
+                    CAP_CONTAINER
+                }
+            }
             Self::ContainerStopKeepState { .. } => CAP_CONTAINER | CAP_CONTAINER_PERSIST,
             Self::ContainerStartGen { .. } | Self::ContainerWait { .. } => {
                 CAP_CONTAINER | CAP_CONTAINER_WAIT
@@ -881,6 +1000,17 @@ impl Request {
                 }
                 caps
             }
+            Self::ContainerStartV2 { init, mounts, .. } => {
+                let mut caps = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG;
+                if *init {
+                    caps |= CAP_CONTAINER_INIT;
+                }
+                if !mounts.is_empty() {
+                    caps |= CAP_CONTAINER_MOUNTS;
+                }
+                caps
+            }
+            Self::ContainerLogs { .. } => CAP_CONTAINER | CAP_CONTAINER_LOGS,
         }
     }
 }

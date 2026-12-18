@@ -811,6 +811,8 @@ impl Agent {
                         memory_max_mib,
                         init: false,
                         mounts: Vec::new(),
+                        user: None,
+                        hosts: Vec::new(),
                     },
                 );
             }
@@ -837,6 +839,8 @@ impl Agent {
                         memory_max_mib,
                         init: false,
                         mounts: Vec::new(),
+                        user: None,
+                        hosts: Vec::new(),
                     },
                 );
             }
@@ -864,6 +868,8 @@ impl Agent {
                         memory_max_mib,
                         init,
                         mounts: Vec::new(),
+                        user: None,
+                        hosts: Vec::new(),
                     },
                 );
             }
@@ -902,7 +908,64 @@ impl Agent {
                         memory_max_mib,
                         init,
                         mounts: resolved_mounts,
+                        user: None,
+                        hosts: Vec::new(),
                     },
+                );
+            }
+            ContainerStartV2 { .. } => {
+                let Request::ContainerStartV2 {
+                    id,
+                    erofs_devices,
+                    argv,
+                    env,
+                    workdir,
+                    memory_max_mib,
+                    init,
+                    mounts,
+                    user,
+                    hosts,
+                } = req
+                else {
+                    unreachable!()
+                };
+                let resolved_mounts = {
+                    let registered = self
+                        .container_bind_mounts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match container::resolve_container_bind_mounts(mounts, &registered) {
+                        Ok(resolved) => resolved,
+                        Err(_) => return Response::Invalid {},
+                    }
+                };
+                let user = if user.is_empty() { None } else { Some(user) };
+                return container::handle_container_start_gen(
+                    self.containers.as_ref(),
+                    ContainerStartInput {
+                        id,
+                        erofs_devices,
+                        argv,
+                        env,
+                        workdir,
+                        memory_max_mib,
+                        init,
+                        mounts: resolved_mounts,
+                        user,
+                        hosts,
+                    },
+                );
+            }
+            ContainerLogs {
+                id,
+                tail_lines,
+                max_bytes,
+            } => {
+                return container::handle_container_logs(
+                    self.containers.as_ref(),
+                    id.clone(),
+                    *tail_lines,
+                    *max_bytes,
                 );
             }
             ContainerWait {

@@ -14,12 +14,13 @@
 //!    `ContainerThaw`, `ContainerStop`).
 
 use hack_vm_protocol::{
-    ContainerBindMount, ContainerStopSignal, ContainerSummary, MAX_CONTAINER_MOUNTS,
-    MAX_CONTAINER_OUTPUT_BYTES, Response, is_valid_container_mount_source,
-    is_valid_container_mount_target,
+    ContainerBindMount, ContainerStopSignal, ContainerSummary, MAX_CONTAINER_HOSTS,
+    MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_MOUNTS, MAX_CONTAINER_OUTPUT_BYTES, Response,
+    is_valid_container_host, is_valid_container_mount_source, is_valid_container_mount_target,
+    is_valid_container_user,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
 };
@@ -52,6 +53,12 @@ pub const MAX_CONCURRENT_CONTAINER_WAITERS: usize = 8;
 pub const DEFAULT_WORKLOAD_UID: u32 = 65_534;
 /// Default unprivileged workload GID (`nogroup`) applied before container `execve`.
 pub const DEFAULT_WORKLOAD_GID: u32 = 65_534;
+/// Default retained ring buffer size per stream (`stdout` and `stderr`) for each persistent
+/// container (`128 KiB` per stream = `256 KiB` per container, `<= 8 MiB` across 32 containers).
+pub const DEFAULT_CONTAINER_LOG_RING_BYTES: usize = 128 * 1024;
+/// Maximum bytes read from a container's `/etc/passwd` or `/etc/group` when resolving non-root users.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MAX_ROOTFS_IDENTITY_FILE_BYTES: usize = 256 * 1024;
 /// Maximum bytes drained from one pipe descriptor per poll pass so continuously readable pipes
 /// cannot starve deadline enforcement.
 pub const MAX_DRAIN_BYTES_PER_PASS: usize = 64 * 1024;
@@ -89,11 +96,14 @@ impl WorkloadPrivilegePolicy {
         }
     }
 
-    /// Returns `true` if this policy drops guest-root credentials, clears all capabilities and
-    /// supplementary groups, and blocks privilege regain.
+    /// Returns `true` if this policy drops guest-root credentials (refusing both `0` and Linux's
+    /// `u32::MAX` / `(uid_t)-1` no-op sentinel), clears all capabilities and supplementary groups,
+    /// and blocks privilege regain.
     pub const fn is_fully_unprivileged(self) -> bool {
         self.uid != 0
+            && self.uid != u32::MAX
             && self.gid != 0
+            && self.gid != u32::MAX
             && self.drop_all_capabilities
             && self.no_new_privs
             && self.clear_supplementary_groups
@@ -194,6 +204,12 @@ pub struct ContainerStartInput {
     /// Per-container directory bind mounts from registered guest shares/volumes into the
     /// container rootfs (`CAP_CONTAINER_MOUNTS`).
     pub mounts: Vec<ContainerBindMountInput>,
+    /// Optional non-root user specification (`uid`, `uid:gid`, `name`, or `name:group`) resolved
+    /// inside the container rootfs (`/etc/passwd`, `/etc/group`). Root (`0`) is always rejected.
+    pub user: Option<String>,
+    /// Loopback `/etc/hosts` service aliases (`127.0.0.1 <host>`) synthesized into the container's
+    /// OverlayFS upperdir (`CAP_CONTAINER_CONFIG`).
+    pub hosts: Vec<String>,
 }
 
 /// Outcome returned by [`ContainerOps::start_container`].
@@ -321,6 +337,23 @@ pub struct ContainerStopOutcome {
     pub stop_us: u64,
 }
 
+/// Outcome returned by [`ContainerOps::logs_container`] (`CAP_CONTAINER | CAP_CONTAINER_LOGS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerLogsOutcome {
+    /// Bounded recent standard output bytes.
+    pub stdout: Vec<u8>,
+    /// Bounded recent standard error bytes.
+    pub stderr: Vec<u8>,
+    /// `true` if earlier stdout history was dropped or omitted by tail/byte limits.
+    pub stdout_truncated: bool,
+    /// `true` if earlier stderr history was dropped or omitted by tail/byte limits.
+    pub stderr_truncated: bool,
+    /// Total stdout bytes evicted from the ring buffer prior to this snapshot.
+    pub stdout_dropped_bytes: u64,
+    /// Total stderr bytes evicted from the ring buffer prior to this snapshot.
+    pub stderr_dropped_bytes: u64,
+}
+
 /// Operating-system boundary for direct guest container execution (`CAP_CONTAINER`).
 ///
 /// Production uses [`OsContainerRuntime`] backed by Linux mount/namespace/cgroup syscalls;
@@ -371,6 +404,17 @@ pub trait ContainerOps: Send + Sync {
 
     /// List persistent managed containers and their live status/memory usage.
     fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// Snapshot bounded recent stdout and stderr logs for a managed persistent container
+    /// (running or exited, `CAP_CONTAINER | CAP_CONTAINER_LOGS`).
+    fn logs_container(
+        &self,
+        _id: &str,
+        _tail_lines: u32,
+        _max_bytes: u32,
+    ) -> io::Result<ContainerLogsOutcome> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
@@ -683,15 +727,49 @@ pub fn validate_container_start_input(input: &ContainerStartInput) -> Result<(),
             return Err("duplicate container bind mount target");
         }
     }
+    if let Some(ref user) = input.user
+        && !is_valid_container_user(user)
+    {
+        return Err("invalid container user specification");
+    }
+    if input.hosts.len() > MAX_CONTAINER_HOSTS {
+        return Err("container hosts exceed maximum");
+    }
+    for (idx, host) in input.hosts.iter().enumerate() {
+        if !is_valid_container_host(host) {
+            return Err("invalid container host alias");
+        }
+        if input.hosts[..idx]
+            .iter()
+            .any(|prev| prev.eq_ignore_ascii_case(host))
+        {
+            return Err("duplicate container host alias");
+        }
+    }
+    if !input.hosts.is_empty()
+        && input
+            .mounts
+            .iter()
+            .any(|m| m.target == "/etc" || m.target == "/etc/hosts")
+    {
+        return Err("container bind mount targeting /etc conflicts with configured /etc/hosts");
+    }
     validate_argv_env_workdir(&input.argv, &input.env, &input.workdir)
 }
 
 /// Validate all fields of a [`ContainerExecInput`] before performing any OS side effects.
+///
+/// An empty `workdir` inherits the target container's configured startup working directory.
 pub fn validate_container_exec_input(input: &ContainerExecInput) -> Result<(), &'static str> {
     if !is_valid_container_id(&input.id) {
         return Err("invalid container id");
     }
-    validate_argv_env_workdir(&input.argv, &input.env, &input.workdir)?;
+    let workdir_for_check = if input.workdir.is_empty() {
+        "/"
+    } else {
+        input.workdir.as_str()
+    };
+    validate_argv_env_workdir(&input.argv, &input.env, workdir_for_check)?;
     if input.timeout_ms == 0 || input.timeout_ms > 600_000 {
         return Err("timeout_ms must be in 1..=600000");
     }
@@ -857,6 +935,44 @@ pub fn build_container_env(env: &[String]) -> Vec<String> {
         out.push(format!("PATH={DEFAULT_CONTAINER_PATH}"));
     }
     out
+}
+
+/// Merge a running container's startup/OCI environment (`base_env`) with explicit per-exec
+/// overrides (`override_env`), preserving base ordering while letting `override_env` replace
+/// matching keys (last value wins) and guaranteeing `PATH` is populated.
+pub fn merge_container_exec_env(base_env: &[String], override_env: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(base_env.len() + override_env.len() + 1);
+    let mut upsert = |entry: &str| {
+        if let Some((key, _)) = entry.split_once('=')
+            && let Some(existing) = out
+                .iter_mut()
+                .find(|prev| prev.split_once('=').is_some_and(|(k, _)| k == key))
+        {
+            *existing = entry.to_owned();
+            return;
+        }
+        out.push(entry.to_owned());
+    };
+    for entry in base_env {
+        upsert(entry);
+    }
+    for entry in override_env {
+        upsert(entry);
+    }
+    build_container_env(&out)
+}
+
+/// Select the effective `ContainerExec` working directory: inherit `container_workdir` when
+/// `exec_workdir` is empty, otherwise use `exec_workdir`.
+pub fn resolve_container_exec_workdir<'a>(
+    container_workdir: &'a str,
+    exec_workdir: &'a str,
+) -> &'a str {
+    if exec_workdir.is_empty() {
+        container_workdir
+    } else {
+        exec_workdir
+    }
 }
 
 fn map_container_error(err: io::Error) -> Response {
@@ -1134,6 +1250,422 @@ pub fn handle_container_stop_keep_state_with_signal(
         },
         Err(err) => map_container_error(err),
     }
+}
+
+/// Bound raw `stdout` and `stderr` log slices so their **combined** length fits strictly within
+/// `min(requested_max_bytes, MAX_COMBINED_OUTPUT_BYTES)` while preserving the most recent (tail)
+/// bytes of each stream.
+pub fn bound_container_log_tail_bytes(
+    raw_stdout: &[u8],
+    raw_stderr: &[u8],
+    requested_max_bytes: u32,
+) -> (Vec<u8>, bool, Vec<u8>, bool) {
+    let total_budget = (requested_max_bytes as usize).min(MAX_COMBINED_OUTPUT_BYTES);
+    let half_budget = total_budget / 2;
+
+    let mut out_trimmed = raw_stdout.len() > total_budget;
+    let mut err_trimmed = raw_stderr.len() > total_budget;
+    let mut stdout = if out_trimmed {
+        raw_stdout[raw_stdout.len() - total_budget..].to_vec()
+    } else {
+        raw_stdout.to_vec()
+    };
+    let mut stderr = if err_trimmed {
+        raw_stderr[raw_stderr.len() - total_budget..].to_vec()
+    } else {
+        raw_stderr.to_vec()
+    };
+
+    if stdout.len() + stderr.len() > total_budget {
+        let stdout_budget = if stderr.len() < half_budget {
+            total_budget.saturating_sub(stderr.len())
+        } else if stdout.len() < total_budget.saturating_sub(half_budget) {
+            stdout.len()
+        } else {
+            total_budget.saturating_sub(half_budget)
+        };
+        let stderr_budget = total_budget.saturating_sub(stdout_budget.min(stdout.len()));
+        if stdout.len() > stdout_budget {
+            let start = stdout.len() - stdout_budget;
+            stdout.drain(..start);
+            out_trimmed = true;
+        }
+        if stderr.len() > stderr_budget {
+            let start = stderr.len() - stderr_budget;
+            stderr.drain(..start);
+            err_trimmed = true;
+        }
+    }
+
+    (stdout, out_trimmed, stderr, err_trimmed)
+}
+
+/// Handle `Request::ContainerLogs` via an injectable [`ContainerOps`] runtime boundary.
+pub fn handle_container_logs(
+    ops: &dyn ContainerOps,
+    id: String,
+    tail_lines: u32,
+    max_bytes: u32,
+) -> Response {
+    if !is_valid_container_id(&id)
+        || tail_lines > MAX_CONTAINER_LOG_TAIL_LINES
+        || !(1..=MAX_CONTAINER_OUTPUT_BYTES as u32).contains(&max_bytes)
+    {
+        return Response::Invalid {};
+    }
+    match ops.logs_container(&id, tail_lines, max_bytes) {
+        Ok(outcome) => {
+            let (stdout, out_trimmed, stderr, err_trimmed) =
+                bound_container_log_tail_bytes(&outcome.stdout, &outcome.stderr, max_bytes);
+            Response::ContainerLogsResult {
+                id,
+                stdout,
+                stderr,
+                stdout_truncated: outcome.stdout_truncated || out_trimmed,
+                stderr_truncated: outcome.stderr_truncated || err_trimmed,
+                stdout_dropped_bytes: outcome.stdout_dropped_bytes,
+                stderr_dropped_bytes: outcome.stderr_dropped_bytes,
+            }
+        }
+        Err(err) => map_container_error(err),
+    }
+}
+
+/// Fixed-capacity byte ring buffer storing the most recent output of one container stdio stream.
+#[derive(Debug)]
+pub struct BoundedLogRing {
+    buf: VecDeque<u8>,
+    capacity: usize,
+    dropped_bytes: u64,
+}
+
+impl BoundedLogRing {
+    /// Create an empty ring retaining at most `capacity` most recent bytes.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            buf: VecDeque::new(),
+            capacity,
+            dropped_bytes: 0,
+        }
+    }
+
+    /// Append `data`, evicting oldest bytes when capacity would be exceeded.
+    pub fn push(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.capacity == 0 {
+            self.dropped_bytes = self.dropped_bytes.saturating_add(data.len() as u64);
+            return;
+        }
+        if data.len() >= self.capacity {
+            let evicted =
+                (self.buf.len() as u64).saturating_add((data.len() - self.capacity) as u64);
+            self.dropped_bytes = self.dropped_bytes.saturating_add(evicted);
+            self.buf.clear();
+            self.buf.extend(&data[data.len() - self.capacity..]);
+            return;
+        }
+        let overflow = (self.buf.len() + data.len()).saturating_sub(self.capacity);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+            self.dropped_bytes = self.dropped_bytes.saturating_add(overflow as u64);
+        }
+        self.buf.extend(data);
+    }
+
+    /// Total bytes evicted prior to the current retained window.
+    pub const fn dropped_bytes(&self) -> u64 {
+        self.dropped_bytes
+    }
+
+    /// Snapshot the retained tail bounded by `tail_lines` (`0` = all retained lines) and
+    /// `max_bytes`, returning `(bytes, truncated, dropped_bytes)`.
+    pub fn snapshot(&self, tail_lines: u32, max_bytes: usize) -> (Vec<u8>, bool, u64) {
+        let mut raw = Vec::with_capacity(self.buf.len());
+        let (a, b) = self.buf.as_slices();
+        raw.extend_from_slice(a);
+        raw.extend_from_slice(b);
+
+        let mut truncated = self.dropped_bytes > 0;
+        let mut start = 0usize;
+
+        if tail_lines > 0 && !raw.is_empty() {
+            // Treat a final trailing '\n' as terminating the last line rather than starting an
+            // empty extra line so `tail_lines = 1` on `b"a\nb\n"` returns `b"b\n"`.
+            let search_end = if raw.last() == Some(&b'\n') {
+                raw.len() - 1
+            } else {
+                raw.len()
+            };
+            let mut newlines_seen = 0u32;
+            for idx in (0..search_end).rev() {
+                if raw[idx] == b'\n' {
+                    newlines_seen += 1;
+                    if newlines_seen == tail_lines {
+                        start = idx + 1;
+                        break;
+                    }
+                }
+            }
+            if start > 0 {
+                truncated = true;
+            }
+        }
+
+        let sliced = &raw[start..];
+        let out = if max_bytes == 0 {
+            if !sliced.is_empty() {
+                truncated = true;
+            }
+            Vec::new()
+        } else if sliced.len() > max_bytes {
+            truncated = true;
+            sliced[sliced.len() - max_bytes..].to_vec()
+        } else {
+            sliced.to_vec()
+        };
+        (out, truncated, self.dropped_bytes)
+    }
+}
+
+/// Pair of bounded stdout/stderr ring buffers owned by one persistent container.
+#[derive(Debug)]
+pub struct ContainerLogBuffers {
+    pub stdout: BoundedLogRing,
+    pub stderr: BoundedLogRing,
+}
+
+impl ContainerLogBuffers {
+    /// Allocate empty stdout and stderr rings each bounded to `per_stream_bytes`.
+    pub fn new(per_stream_bytes: usize) -> Self {
+        Self {
+            stdout: BoundedLogRing::new(per_stream_bytes),
+            stderr: BoundedLogRing::new(per_stream_bytes),
+        }
+    }
+
+    /// Snapshot both streams into a [`ContainerLogsOutcome`].
+    pub fn snapshot(&self, tail_lines: u32, max_bytes: usize) -> ContainerLogsOutcome {
+        let (stdout, stdout_truncated, stdout_dropped_bytes) =
+            self.stdout.snapshot(tail_lines, max_bytes);
+        let (stderr, stderr_truncated, stderr_dropped_bytes) =
+            self.stderr.snapshot(tail_lines, max_bytes);
+        ContainerLogsOutcome {
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            stdout_dropped_bytes,
+            stderr_dropped_bytes,
+        }
+    }
+}
+
+fn lookup_passwd_by_name(passwd: &str, username: &str) -> Option<(u32, u32)> {
+    for raw_line in passwd.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        if name != username {
+            continue;
+        }
+        let _pw = fields.next()?;
+        let uid = fields.next()?.parse::<u32>().ok()?;
+        let gid = fields.next()?.parse::<u32>().ok()?;
+        return Some((uid, gid));
+    }
+    None
+}
+
+fn lookup_passwd_by_uid(passwd: &str, target_uid: u32) -> Option<u32> {
+    for raw_line in passwd.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let _name = fields.next()?;
+        let _pw = fields.next()?;
+        let Ok(uid) = fields.next()?.parse::<u32>() else {
+            continue;
+        };
+        if uid != target_uid {
+            continue;
+        }
+        let gid = fields.next()?.parse::<u32>().ok()?;
+        return Some(gid);
+    }
+    None
+}
+
+fn lookup_group_by_name(group: &str, groupname: &str) -> Option<u32> {
+    for raw_line in group.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        if name != groupname {
+            continue;
+        }
+        let _pw = fields.next()?;
+        let gid = fields.next()?.parse::<u32>().ok()?;
+        return Some(gid);
+    }
+    None
+}
+
+/// Resolve an optional non-root container user specification (`uid`, `uid:gid`, `name`, or
+/// `name:group`) against optional container `/etc/passwd` and `/etc/group` contents.
+///
+/// Always fails closed with `InvalidInput` if the resolved UID or GID is `0` (`root`), if a named
+/// account/group cannot be found, or if the specification is malformed.
+pub fn resolve_user_spec_from_files(
+    user_spec: Option<&str>,
+    passwd_content: Option<&str>,
+    group_content: Option<&str>,
+) -> io::Result<WorkloadPrivilegePolicy> {
+    let Some(spec) = user_spec.filter(|s| !s.is_empty()) else {
+        return Ok(WorkloadPrivilegePolicy::default_unprivileged());
+    };
+    if !is_valid_container_user(spec) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid container user specification",
+        ));
+    }
+    let (user_part, group_part) = match spec.split_once(':') {
+        Some((u, g)) => (u, Some(g)),
+        None => (spec, None),
+    };
+
+    let (uid, primary_gid) = if user_part.bytes().all(|b| b.is_ascii_digit()) {
+        let uid = user_part.parse::<u32>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "container uid out of range")
+        })?;
+        if uid == 0 || uid == u32::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uid 0 and u32::MAX sentinel are forbidden for direct containers",
+            ));
+        }
+        let gid = if group_part.is_none() {
+            match passwd_content.and_then(|p| lookup_passwd_by_uid(p, uid)) {
+                Some(0) | Some(u32::MAX) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "container user primary gid 0 or u32::MAX sentinel is forbidden",
+                    ));
+                }
+                Some(g) => g,
+                None => uid,
+            }
+        } else {
+            0
+        };
+        (uid, gid)
+    } else {
+        let Some(passwd) = passwd_content else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container /etc/passwd missing for named user",
+            ));
+        };
+        let Some((uid, gid)) = lookup_passwd_by_name(passwd, user_part) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container user not found in /etc/passwd",
+            ));
+        };
+        if uid == 0 || uid == u32::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uid 0 and u32::MAX sentinel are forbidden for direct containers",
+            ));
+        }
+        (uid, gid)
+    };
+
+    let gid = match group_part {
+        Some(gp) if gp.bytes().all(|b| b.is_ascii_digit()) => gp.parse::<u32>().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "container gid out of range")
+        })?,
+        Some(gp) => {
+            let Some(group) = group_content else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "container /etc/group missing for named group",
+                ));
+            };
+            lookup_group_by_name(group, gp).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "container group not found in /etc/group",
+                )
+            })?
+        }
+        None => primary_gid,
+    };
+
+    if gid == 0 || gid == u32::MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "gid 0 and u32::MAX sentinel are forbidden for direct containers",
+        ));
+    }
+
+    let policy = WorkloadPrivilegePolicy {
+        uid,
+        gid,
+        drop_all_capabilities: true,
+        no_new_privs: true,
+        clear_supplementary_groups: true,
+    };
+    if !policy.is_fully_unprivileged() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "container privilege policy must be fully unprivileged",
+        ));
+    }
+    Ok(policy)
+}
+
+/// Render a loopback `/etc/hosts` file mapping `localhost`, the container `id`, and each
+/// validated service alias in `hosts` to `127.0.0.1` (one alias per line to stay strictly
+/// within small musl/glibc line buffers).
+pub fn render_container_etc_hosts(id: &str, hosts: &[String]) -> io::Result<String> {
+    let mut out = String::from("127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n");
+    let mut seen: Vec<String> = vec!["localhost".to_owned()];
+
+    let mut push_alias = |alias: &str| -> io::Result<()> {
+        if !is_valid_container_host(alias) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid container host alias",
+            ));
+        }
+        if seen.iter().any(|prev| prev.eq_ignore_ascii_case(alias)) {
+            return Ok(());
+        }
+        seen.push(alias.to_owned());
+        out.push_str("127.0.0.1 ");
+        out.push_str(alias);
+        out.push('\n');
+        Ok(())
+    };
+
+    if is_valid_container_host(id) {
+        push_alias(id)?;
+    }
+    for host in hosts {
+        push_alias(host)?;
+    }
+    Ok(out)
 }
 
 /// Prepare the OverlayFS `upper/` and `work/` directories inside a writable tmpfs directory.
@@ -1435,6 +1967,720 @@ mod unix_helpers {
                 .unwrap_or(libc::EIO));
         }
         Ok(())
+    }
+
+    fn set_fd_nonblock(fd: RawFd) -> io::Result<()> {
+        // SAFETY: `fd` is a valid open file descriptor.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: Preserving existing flags while adding `O_NONBLOCK`.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Read a small regular file directly under `<merged_fd>/etc/<name>` without following any
+    /// symlink at `etc` or `<name>`. Returns `Ok(None)` if `etc` or `<name>` does not exist, and
+    /// fails closed with `InvalidInput` on symlinks, non-regular files, oversized files, or NULs.
+    pub(super) fn read_rootfs_etc_file(
+        merged_fd: RawFd,
+        name: &CStr,
+    ) -> io::Result<Option<String>> {
+        use std::io::Read as _;
+
+        let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `merged_fd` is a live pinned directory fd and `c"etc"` is NUL-terminated.
+        let etc_raw = unsafe { libc::openat(merged_fd, c"etc".as_ptr(), dir_flags) };
+        if etc_raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "container /etc must be a real directory",
+                ));
+            }
+            return Err(err);
+        }
+        // SAFETY: `etc_raw` is newly opened and exclusively owned here.
+        let etc_fd = unsafe { OwnedFd::from_raw_fd(etc_raw) };
+
+        let file_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        // SAFETY: `etc_fd` is a live directory fd and `name` is a single NUL-terminated filename.
+        let file_raw = unsafe { libc::openat(etc_fd.as_raw_fd(), name.as_ptr(), file_flags) };
+        if file_raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "container /etc identity file must not be a symlink",
+                ));
+            }
+            return Err(err);
+        }
+        // SAFETY: `file_raw` is newly opened and exclusively owned here.
+        let file_fd = unsafe { OwnedFd::from_raw_fd(file_raw) };
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `file_fd` is live and `st` is writable.
+        if unsafe { libc::fstat(file_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container /etc identity file must be a regular file",
+            ));
+        }
+        if st.st_size < 0 || (st.st_size as u64) > MAX_ROOTFS_IDENTITY_FILE_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container /etc identity file exceeds size limit",
+            ));
+        }
+
+        let file = std::fs::File::from(file_fd);
+        let mut buf = Vec::with_capacity((st.st_size as usize).min(MAX_ROOTFS_IDENTITY_FILE_BYTES));
+        file.take((MAX_ROOTFS_IDENTITY_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_ROOTFS_IDENTITY_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container /etc identity file exceeds size limit",
+            ));
+        }
+        if buf.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container /etc identity file contains NUL byte",
+            ));
+        }
+        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    }
+
+    /// Resolve `user_spec` strictly inside the container's mounted rootfs (`merged_fd`), refusing
+    /// symlinks, root (`uid == 0` or `gid == 0`), and unknown names.
+    pub(super) fn resolve_container_user_in_rootfs(
+        merged_fd: RawFd,
+        user_spec: Option<&str>,
+    ) -> io::Result<WorkloadPrivilegePolicy> {
+        let Some(spec) = user_spec.filter(|s| !s.is_empty()) else {
+            return Ok(WorkloadPrivilegePolicy::default_unprivileged());
+        };
+        if !is_valid_container_user(spec) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid container user specification",
+            ));
+        }
+        let (user_part, group_part) = match spec.split_once(':') {
+            Some((u, g)) => (u, Some(g)),
+            None => (spec, None),
+        };
+        let need_passwd = !user_part.bytes().all(|b| b.is_ascii_digit()) || group_part.is_none();
+        let need_group = group_part.is_some_and(|g| !g.bytes().all(|b| b.is_ascii_digit()));
+
+        let passwd = if need_passwd {
+            read_rootfs_etc_file(merged_fd, c"passwd")?
+        } else {
+            None
+        };
+        let group = if need_group {
+            read_rootfs_etc_file(merged_fd, c"group")?
+        } else {
+            None
+        };
+        resolve_user_spec_from_files(Some(spec), passwd.as_deref(), group.as_deref())
+    }
+
+    /// Atomically write loopback service-name aliases to `<merged_fd>/etc/hosts` with mode `0o644`
+    /// while strictly rejecting symlinked `/etc` or symlinked/directory `/etc/hosts`.
+    pub(super) fn write_container_etc_hosts(
+        merged_fd: RawFd,
+        id: &str,
+        hosts: &[String],
+        seq: u64,
+    ) -> io::Result<()> {
+        let content = render_container_etc_hosts(id, hosts)?;
+        let etc_fd = ensure_pinned_subdir(merged_fd, c"etc").map_err(|err| {
+            if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "container /etc must be a real directory",
+                )
+            } else {
+                err
+            }
+        })?;
+
+        let mut existing: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `etc_fd` is a live pinned directory fd and `c"hosts"` is NUL-terminated.
+        let stat_rc = unsafe {
+            libc::fstatat(
+                etc_fd.as_raw_fd(),
+                c"hosts".as_ptr(),
+                &mut existing,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 {
+            if (existing.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "container /etc/hosts must not be a symlink or directory",
+                ));
+            }
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(err);
+            }
+        }
+
+        let tmp_name = CString::new(format!(".hack-hosts.{seq}.tmp"))
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: Creating a fresh unique temp file directly inside pinned `etc_fd`.
+        let tmp_raw = unsafe { libc::openat(etc_fd.as_raw_fd(), tmp_name.as_ptr(), flags, 0o644) };
+        if tmp_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `tmp_raw` is newly opened and exclusively owned here.
+        let tmp_fd = unsafe { OwnedFd::from_raw_fd(tmp_raw) };
+
+        let write_result = (|| -> io::Result<()> {
+            // Ensure world-readable mode regardless of process umask so non-root UIDs can read it.
+            // SAFETY: `tmp_fd` is a live regular file descriptor.
+            if unsafe { libc::fchmod(tmp_fd.as_raw_fd(), 0o644) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let bytes = content.as_bytes();
+            let mut written = 0usize;
+            while written < bytes.len() {
+                // SAFETY: `tmp_fd` is writable and `bytes[written..]` is valid readable memory.
+                let n = unsafe {
+                    libc::write(
+                        tmp_fd.as_raw_fd(),
+                        bytes[written..].as_ptr().cast(),
+                        bytes.len() - written,
+                    )
+                };
+                if n > 0 {
+                    written += n as usize;
+                } else if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short write to container /etc/hosts",
+                    ));
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+            Ok(())
+        })();
+        drop(tmp_fd);
+
+        if let Err(err) = write_result {
+            // SAFETY: Removing our failed temp file under pinned `etc_fd`.
+            unsafe {
+                let _ = libc::unlinkat(etc_fd.as_raw_fd(), tmp_name.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+
+        // SAFETY: Atomically publishing our temp file to `hosts` inside pinned `etc_fd`.
+        if unsafe {
+            libc::renameat(
+                etc_fd.as_raw_fd(),
+                tmp_name.as_ptr(),
+                etc_fd.as_raw_fd(),
+                c"hosts".as_ptr(),
+            )
+        } != 0
+        {
+            let err = io::Error::last_os_error();
+            unsafe {
+                let _ = libc::unlinkat(etc_fd.as_raw_fd(), tmp_name.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LogStreamKind {
+        Stdout,
+        Stderr,
+    }
+
+    struct LogPipeEntry {
+        reg_id: u64,
+        stream: LogStreamKind,
+        fd: OwnedFd,
+        buffers: std::sync::Arc<std::sync::Mutex<ContainerLogBuffers>>,
+    }
+
+    struct LogWakePipe {
+        read: OwnedFd,
+        write: OwnedFd,
+    }
+
+    impl LogWakePipe {
+        fn new() -> io::Result<Self> {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: `fds` is a valid 2-element writable array for `pipe(2)`.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: Both descriptors are fresh valid pipe fds exclusively owned here.
+            let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+                // SAFETY: Setting CLOEXEC and NONBLOCK on our freshly created pipe fds.
+                unsafe {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                set_fd_nonblock(fd)?;
+            }
+            Ok(Self { read, write })
+        }
+
+        fn read_fd(&self) -> RawFd {
+            self.read.as_raw_fd()
+        }
+
+        fn signal(&self) {
+            let b = [1u8];
+            loop {
+                // SAFETY: `self.write` is a live nonblocking pipe descriptor.
+                let rc = unsafe { libc::write(self.write.as_raw_fd(), b.as_ptr().cast(), 1) };
+                if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+
+        fn drain(&self) {
+            let mut buf = [0u8; 64];
+            loop {
+                // SAFETY: `self.read` is a live nonblocking pipe descriptor.
+                let rc = unsafe {
+                    libc::read(self.read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                };
+                if rc > 0 {
+                    continue;
+                }
+                if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct LogDrainerControl {
+        next_reg_id: u64,
+        pending_add: Vec<LogPipeEntry>,
+        pending_remove: Vec<u64>,
+        flush_requested_seq: u64,
+        flush_completed_seq: u64,
+        stop: bool,
+        stopped: bool,
+    }
+
+    struct LogDrainerShared {
+        wake: Option<LogWakePipe>,
+        control: std::sync::Mutex<LogDrainerControl>,
+        cv: std::sync::Condvar,
+    }
+
+    /// Single shared `poll(2)` background thread draining persistent container stdout/stderr pipes
+    /// into bounded per-container ring buffers without spawning a thread per container.
+    pub(super) struct ContainerLogDrainer {
+        shared: std::sync::Arc<LogDrainerShared>,
+        thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    impl std::fmt::Debug for ContainerLogDrainer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ContainerLogDrainer")
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl Default for ContainerLogDrainer {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl ContainerLogDrainer {
+        pub(super) fn new() -> Self {
+            Self {
+                shared: std::sync::Arc::new(LogDrainerShared {
+                    wake: LogWakePipe::new().ok(),
+                    control: std::sync::Mutex::default(),
+                    cv: std::sync::Condvar::new(),
+                }),
+                thread: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn ensure_thread_started(&self) -> io::Result<()> {
+            let mut slot = self
+                .thread
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_some() {
+                return Ok(());
+            }
+            if self.shared.wake.is_none() {
+                return Err(io::Error::other(
+                    "container log drainer wake pipe unavailable",
+                ));
+            }
+            {
+                let ctl = self
+                    .shared
+                    .control
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if ctl.stop || ctl.stopped {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "container log drainer stopped",
+                    ));
+                }
+            }
+            let shared = std::sync::Arc::clone(&self.shared);
+            let handle = std::thread::Builder::new()
+                .name("hack-ctr-logs".to_owned())
+                .spawn(move || run_log_drainer_loop(shared))?;
+            *slot = Some(handle);
+            Ok(())
+        }
+
+        pub(super) fn register(
+            &self,
+            stdout_r: OwnedFd,
+            stderr_r: OwnedFd,
+            buffers: std::sync::Arc<std::sync::Mutex<ContainerLogBuffers>>,
+        ) -> io::Result<u64> {
+            set_fd_nonblock(stdout_r.as_raw_fd())?;
+            set_fd_nonblock(stderr_r.as_raw_fd())?;
+            self.ensure_thread_started()?;
+
+            let reg_id = {
+                let mut ctl = self
+                    .shared
+                    .control
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if ctl.stop || ctl.stopped {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "container log drainer stopped",
+                    ));
+                }
+                ctl.next_reg_id = ctl.next_reg_id.wrapping_add(1).max(1);
+                let id = ctl.next_reg_id;
+                ctl.pending_add.push(LogPipeEntry {
+                    reg_id: id,
+                    stream: LogStreamKind::Stdout,
+                    fd: stdout_r,
+                    buffers: std::sync::Arc::clone(&buffers),
+                });
+                ctl.pending_add.push(LogPipeEntry {
+                    reg_id: id,
+                    stream: LogStreamKind::Stderr,
+                    fd: stderr_r,
+                    buffers,
+                });
+                id
+            };
+            if let Some(ref wake) = self.shared.wake {
+                wake.signal();
+            }
+            Ok(reg_id)
+        }
+
+        pub(super) fn unregister(&self, reg_id: u64) {
+            {
+                let mut ctl = self
+                    .shared
+                    .control
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                ctl.pending_remove.push(reg_id);
+            }
+            if let Some(ref wake) = self.shared.wake {
+                wake.signal();
+            }
+        }
+
+        /// Wait for the drainer thread to complete one bounded non-blocking pass across all
+        /// registered pipes so recently-written bytes (including final lines from an exited
+        /// container) are visible before snapshotting.
+        pub(super) fn flush(&self, timeout: Duration) {
+            {
+                let slot = self
+                    .thread
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if slot.is_none() {
+                    return;
+                }
+            }
+            let deadline = Instant::now() + timeout;
+            let mut ctl = self
+                .shared
+                .control
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if ctl.stopped {
+                return;
+            }
+            ctl.flush_requested_seq = ctl.flush_requested_seq.saturating_add(1);
+            let target = ctl.flush_requested_seq;
+            if let Some(ref wake) = self.shared.wake {
+                wake.signal();
+            }
+            while ctl.flush_completed_seq < target && !ctl.stopped {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = self
+                    .shared
+                    .cv
+                    .wait_timeout(ctl, rem)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                ctl = next;
+            }
+        }
+
+        pub(super) fn shutdown(&self) {
+            {
+                let mut ctl = self
+                    .shared
+                    .control
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                ctl.stop = true;
+                self.shared.cv.notify_all();
+            }
+            if let Some(ref wake) = self.shared.wake {
+                wake.signal();
+            }
+            let handle = self
+                .thread
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for ContainerLogDrainer {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    /// RAII guard unregistering a container's log pipes if startup fails before slot publication.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) struct LogRegistrationGuard<'a> {
+        drainer: &'a ContainerLogDrainer,
+        reg_id: Option<u64>,
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    impl<'a> LogRegistrationGuard<'a> {
+        pub(super) fn new(drainer: &'a ContainerLogDrainer, reg_id: u64) -> Self {
+            Self {
+                drainer,
+                reg_id: Some(reg_id),
+            }
+        }
+
+        pub(super) fn disarm(&mut self) -> Option<u64> {
+            self.reg_id.take()
+        }
+    }
+
+    impl Drop for LogRegistrationGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(id) = self.reg_id.take() {
+                self.drainer.unregister(id);
+            }
+        }
+    }
+
+    fn drain_entry_nonblock(entry: &LogPipeEntry, pass_budget: usize) -> bool {
+        let mut buf = [0u8; 4096];
+        let mut drained = 0usize;
+        let mut eof = false;
+        while drained < pass_budget {
+            let want = buf.len().min(pass_budget - drained);
+            // SAFETY: `entry.fd` is a valid non-blocking pipe read fd and `buf[..want]` is writable.
+            let n = unsafe { libc::read(entry.fd.as_raw_fd(), buf.as_mut_ptr().cast(), want) };
+            if n > 0 {
+                let n = n as usize;
+                drained += n;
+                let mut locked = entry
+                    .buffers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match entry.stream {
+                    LogStreamKind::Stdout => locked.stdout.push(&buf[..n]),
+                    LogStreamKind::Stderr => locked.stderr.push(&buf[..n]),
+                }
+            } else if n == 0 {
+                eof = true;
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                eof = true;
+                break;
+            }
+        }
+        eof
+    }
+
+    fn run_log_drainer_loop(shared: std::sync::Arc<LogDrainerShared>) {
+        // Bound per-fd flush pass to 256 KiB (>= Linux default 64 KiB pipe buffer) so exited
+        // containers drain to EOF in one pass while noisy live writers cannot starve flushes.
+        const FLUSH_PASS_BUDGET: usize = 256 * 1024;
+        let Some(ref wake) = shared.wake else {
+            let mut ctl = shared
+                .control
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ctl.stopped = true;
+            shared.cv.notify_all();
+            return;
+        };
+
+        let mut active: Vec<LogPipeEntry> = Vec::new();
+        let mut pfds: Vec<libc::pollfd> = Vec::new();
+
+        loop {
+            let (stop, flush_target) = {
+                let mut ctl = shared
+                    .control
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !ctl.pending_add.is_empty() {
+                    active.append(&mut ctl.pending_add);
+                }
+                if !ctl.pending_remove.is_empty() {
+                    let removed = std::mem::take(&mut ctl.pending_remove);
+                    active.retain(|entry| !removed.contains(&entry.reg_id));
+                }
+                let target = if ctl.flush_requested_seq > ctl.flush_completed_seq {
+                    Some(ctl.flush_requested_seq)
+                } else {
+                    None
+                };
+                (ctl.stop, target)
+            };
+
+            if stop {
+                break;
+            }
+
+            if let Some(target) = flush_target {
+                let mut idx = 0usize;
+                while idx < active.len() {
+                    if drain_entry_nonblock(&active[idx], FLUSH_PASS_BUDGET) {
+                        active.swap_remove(idx);
+                    } else {
+                        idx += 1;
+                    }
+                }
+                let mut ctl = shared
+                    .control
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if ctl.flush_completed_seq < target {
+                    ctl.flush_completed_seq = target;
+                }
+                shared.cv.notify_all();
+                continue;
+            }
+
+            pfds.clear();
+            pfds.push(libc::pollfd {
+                fd: wake.read_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for entry in &active {
+                pfds.push(libc::pollfd {
+                    fd: entry.fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+
+            // SAFETY: `pfds` holds live owned descriptors for the duration of `poll(2)`.
+            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if (pfds[0].revents & libc::POLLIN) != 0 {
+                wake.drain();
+            }
+
+            for idx in (0..active.len()).rev() {
+                let revents = pfds[idx + 1].revents;
+                if (revents & libc::POLLNVAL) != 0 {
+                    active.swap_remove(idx);
+                    continue;
+                }
+                if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+                    && drain_entry_nonblock(&active[idx], MAX_DRAIN_BYTES_PER_PASS)
+                {
+                    active.swap_remove(idx);
+                }
+            }
+        }
+
+        drop(active);
+        let mut ctl = shared
+            .control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ctl.pending_add.clear();
+        ctl.stopped = true;
+        shared.cv.notify_all();
     }
 }
 
@@ -1759,6 +3005,10 @@ pub struct OsContainerRuntime {
     /// Never acquired while holding `state` (and vice versa).
     #[cfg(target_os = "linux")]
     ns_mount_lock: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>>,
+    /// Single shared `poll(2)` drainer thread capturing bounded persistent container stdout/stderr
+    /// logs (`CAP_CONTAINER_LOGS`). Never acquires `state` or `ns_mount_lock`.
+    #[cfg(target_os = "linux")]
+    log_drainer: unix_helpers::ContainerLogDrainer,
 }
 
 #[cfg(target_os = "linux")]
@@ -1774,6 +3024,7 @@ impl Default for OsContainerRuntime {
             ),
             shutdown_wake: linux_runtime::ContainerWakePipe::new(),
             ns_mount_lock: std::sync::Mutex::default(),
+            log_drainer: unix_helpers::ContainerLogDrainer::new(),
         }
     }
 }
@@ -1788,9 +3039,10 @@ impl ContainerOps for OsContainerRuntime {
 #[cfg(target_os = "linux")]
 mod linux_runtime {
     use super::unix_helpers::{
-        FdPollOutcome, PipeReadOutcome, child_exited_without_reap, drain_fd_bounded,
-        ensure_pinned_subdir, open_dir_nofollow_cloexec, parse_proc_ppid, poll_fd_readable_until,
-        read_fd_until_eof_outcome, write_self_to_cgroup_procs,
+        FdPollOutcome, LogRegistrationGuard, PipeReadOutcome, child_exited_without_reap,
+        drain_fd_bounded, ensure_pinned_subdir, open_dir_nofollow_cloexec, parse_proc_ppid,
+        poll_fd_readable_until, read_fd_until_eof_outcome, resolve_container_user_in_rootfs,
+        write_container_etc_hosts, write_self_to_cgroup_procs,
     };
     use super::*;
     use std::{
@@ -1804,7 +3056,7 @@ mod linux_runtime {
         },
         path::PathBuf,
         sync::{
-            Condvar, Mutex,
+            Arc, Condvar, Mutex,
             atomic::{AtomicBool, AtomicU64, Ordering},
         },
         thread,
@@ -2324,7 +3576,7 @@ mod linux_runtime {
     #[derive(Debug)]
     pub(super) enum ContainerSlot {
         Starting,
-        Active(PersistentContainer),
+        Active(Box<PersistentContainer>),
         Stopping { active_execs: usize },
     }
 
@@ -2368,6 +3620,11 @@ mod linux_runtime {
         rw_dir: PathBuf,
         mounts: Vec<CString>,
         cgroup_dir: Option<PathBuf>,
+        privilege_policy: WorkloadPrivilegePolicy,
+        env: Vec<String>,
+        workdir: String,
+        log_buffers: Arc<Mutex<ContainerLogBuffers>>,
+        log_reg_id: Option<u64>,
         frozen: bool,
         exit_state: MonitorExitState,
         active_execs: usize,
@@ -2394,6 +3651,13 @@ mod linux_runtime {
                 rw_dir: PathBuf::new(),
                 mounts: Vec::new(),
                 cgroup_dir: None,
+                privilege_policy: WorkloadPrivilegePolicy::default_unprivileged(),
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                log_buffers: Arc::new(Mutex::new(ContainerLogBuffers::new(
+                    DEFAULT_CONTAINER_LOG_RING_BYTES,
+                ))),
+                log_reg_id: None,
                 frozen: false,
                 exit_state: MonitorExitState::Running,
                 active_execs: 0,
@@ -2422,6 +3686,13 @@ mod linux_runtime {
                 rw_dir: PathBuf::new(),
                 mounts: Vec::new(),
                 cgroup_dir: None,
+                privilege_policy: WorkloadPrivilegePolicy::default_unprivileged(),
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                log_buffers: Arc::new(Mutex::new(ContainerLogBuffers::new(
+                    DEFAULT_CONTAINER_LOG_RING_BYTES,
+                ))),
+                log_reg_id: None,
                 frozen: false,
                 exit_state: match exit_code {
                     Some(code) => MonitorExitState::Exited(code),
@@ -2480,6 +3751,13 @@ mod linux_runtime {
                 rw_dir: PathBuf::new(),
                 mounts: Vec::new(),
                 cgroup_dir: None,
+                privilege_policy: WorkloadPrivilegePolicy::default_unprivileged(),
+                env: Vec::new(),
+                workdir: "/".to_owned(),
+                log_buffers: Arc::new(Mutex::new(ContainerLogBuffers::new(
+                    DEFAULT_CONTAINER_LOG_RING_BYTES,
+                ))),
+                log_reg_id: None,
                 frozen: false,
                 exit_state: MonitorExitState::Running,
                 active_execs: 0,
@@ -3372,6 +4650,12 @@ mod linux_runtime {
         _proc_fd: OwnedFd,
     }
 
+    impl PinnedMergedRoot {
+        fn merged_fd(&self) -> RawFd {
+            self._merged_fd.as_raw_fd()
+        }
+    }
+
     enum OverlayRwMode {
         /// Ephemeral one-shot container: mount a fresh tmpfs under `base_dir/rw`.
         EphemeralInsideBase,
@@ -4022,6 +5306,32 @@ mod linux_runtime {
             }
             if libc::setresuid(policy.uid, policy.uid, policy.uid) != 0 {
                 report_err_and_exit(err_w, STAGE_PRIVILEGES);
+            }
+            // Verify real, effective, and saved UID/GID actually transitioned to the requested
+            // non-root, non-sentinel credentials.
+            let (mut rgid, mut egid, mut sgid) =
+                (0 as libc::gid_t, 0 as libc::gid_t, 0 as libc::gid_t);
+            let (mut ruid, mut euid, mut suid) =
+                (0 as libc::uid_t, 0 as libc::uid_t, 0 as libc::uid_t);
+            if libc::getresgid(&mut rgid, &mut egid, &mut sgid) != 0
+                || libc::getresuid(&mut ruid, &mut euid, &mut suid) != 0
+            {
+                report_err_and_exit(err_w, STAGE_PRIVILEGES);
+            }
+            if rgid != policy.gid
+                || egid != policy.gid
+                || sgid != policy.gid
+                || ruid != policy.uid
+                || euid != policy.uid
+                || suid != policy.uid
+                || ruid == 0
+                || euid == 0
+                || suid == 0
+                || rgid == 0
+                || egid == 0
+                || sgid == 0
+            {
+                report_raw_errno_and_exit(err_w, STAGE_PRIVILEGES, libc::EPERM);
             }
 
             // 4. Clear ambient, effective, permitted, and inheritable capabilities explicitly.
@@ -4798,6 +6108,9 @@ mod linux_runtime {
             drop(ctr.proc_dir_fd);
             drop(ctr.container_pidfd);
             drop(ctr.monitor_pidfd);
+            if let Some(reg_id) = ctr.log_reg_id.take() {
+                self.log_drainer.unregister(reg_id);
+            }
 
             if had_stopping_slot {
                 let mut state = self
@@ -5381,7 +6694,17 @@ mod linux_runtime {
             input: &ContainerExecInput,
             expected_generation: Option<u64>,
         ) -> io::Result<ContainerExecOutcome> {
-            let (ipc_fd, uts_fd, pid_fd, mnt_fd, root_fd, container_cgroup) = {
+            let (
+                ipc_fd,
+                uts_fd,
+                pid_fd,
+                mnt_fd,
+                root_fd,
+                container_cgroup,
+                privilege_policy,
+                ctr_env,
+                ctr_workdir,
+            ) = {
                 let mut state = self
                     .state
                     .lock()
@@ -5461,6 +6784,9 @@ mod linux_runtime {
                     mnt_fd,
                     root_fd,
                     ctr.cgroup_dir.clone(),
+                    ctr.privilege_policy,
+                    ctr.env.clone(),
+                    ctr.workdir.clone(),
                 )
             };
             let _exec_guard = ExecAdmissionGuard {
@@ -5478,7 +6804,8 @@ mod linux_runtime {
                 None => (ExecCgroupGuard::new(None), None),
             };
 
-            let exec_candidates = prepare_exec_candidates(&input.argv[0], &input.env)?;
+            let effective_env = merge_container_exec_env(&ctr_env, &input.env);
+            let exec_candidates = prepare_exec_candidates(&input.argv[0], &effective_env)?;
             let argv_cstrings: Vec<CString> = input
                 .argv
                 .iter()
@@ -5489,7 +6816,6 @@ mod linux_runtime {
                 argv_cstrings.iter().map(|s| s.as_ptr()).collect();
             argv_ptrs.push(std::ptr::null());
 
-            let effective_env = build_container_env(&input.env);
             let env_cstrings: Vec<CString> = effective_env
                 .iter()
                 .map(|e| CString::new(e.as_str()))
@@ -5499,9 +6825,9 @@ mod linux_runtime {
                 env_cstrings.iter().map(|s| s.as_ptr()).collect();
             env_ptrs.push(std::ptr::null());
 
-            let workdir_cstr = CString::new(input.workdir.as_str())
+            let effective_workdir = resolve_container_exec_workdir(&ctr_workdir, &input.workdir);
+            let workdir_cstr = CString::new(effective_workdir)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let privilege_policy = WorkloadPrivilegePolicy::default_unprivileged();
 
             let (stdout_r, stdout_w) = create_cloexec_pipe()?;
             let (stderr_r, stderr_w) = create_cloexec_pipe()?;
@@ -6029,10 +7355,11 @@ mod linux_runtime {
             let workdir_cstr = CString::new(input.workdir.as_str())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
             let prepared_mounts = prepare_bind_mounts(&input.mounts)?;
-            let privilege_policy = WorkloadPrivilegePolicy::default_unprivileged();
 
             let (pid_r, pid_w) = create_cloexec_pipe()?;
             let (err_r, err_w) = create_cloexec_pipe()?;
+            let (stdout_r, stdout_w) = create_cloexec_pipe()?;
+            let (stderr_r, stderr_w) = create_cloexec_pipe()?;
 
             let (rw_dir, rw_mode) = match reused_rw_dir {
                 Some(existing) => (existing.clone(), OverlayRwMode::ReuseStandalone(existing)),
@@ -6060,6 +7387,23 @@ mod linux_runtime {
                     }
                 };
             register_live_mounts(&mut live_mounts, &guard.mounts, Some(&rw_dir));
+            let privilege_policy = match resolve_container_user_in_rootfs(
+                pinned_root.merged_fd(),
+                input.user.as_deref(),
+            ) {
+                Ok(policy) => policy,
+                Err(err) => {
+                    guard.cleanup_with_locked_mounts(&mut live_mounts);
+                    return Err(err);
+                }
+            };
+            if !input.hosts.is_empty()
+                && let Err(err) =
+                    write_container_etc_hosts(pinned_root.merged_fd(), &input.id, &input.hosts, seq)
+            {
+                guard.cleanup_with_locked_mounts(&mut live_mounts);
+                return Err(err);
+            }
             let exec_candidates = match prepare_exec_candidates(&input.argv[0], &input.env) {
                 Ok(c) => c,
                 Err(_) => {
@@ -6080,12 +7424,16 @@ mod linux_runtime {
             if monitor_pid == 0 {
                 let pid_w_fd = pid_w.as_raw_fd();
                 let err_w_fd = err_w.as_raw_fd();
+                let mut out_w_fd = stdout_w.as_raw_fd();
+                let mut err_stream_w_fd = stderr_w.as_raw_fd();
 
                 // SAFETY: Child A is single-threaded and only invokes raw POSIX/Linux syscalls.
                 unsafe {
                     let _ = libc::setpgid(0, 0);
                     let _ = libc::close(pid_r.as_raw_fd());
                     let _ = libc::close(err_r.as_raw_fd());
+                    let _ = libc::close(stdout_r.as_raw_fd());
+                    let _ = libc::close(stderr_r.as_raw_fd());
 
                     // Unshare PID/MNT/UTS/IPC (intentionally sharing guest NET for 127.0.0.1).
                     if libc::unshare(
@@ -6162,14 +7510,36 @@ mod linux_runtime {
                             report_err_and_exit(err_w_fd, STAGE_WORKDIR);
                         }
 
-                        let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
-                        if devnull_fd >= 0 {
-                            let _ = libc::dup2(devnull_fd, 0);
-                            let _ = libc::dup2(devnull_fd, 1);
-                            let _ = libc::dup2(devnull_fd, 2);
-                            if devnull_fd > 2 {
-                                let _ = libc::close(devnull_fd);
+                        if out_w_fd <= 2 {
+                            let moved = libc::fcntl(out_w_fd, libc::F_DUPFD_CLOEXEC, 3);
+                            if moved >= 0 {
+                                let _ = libc::close(out_w_fd);
+                                out_w_fd = moved;
                             }
+                        }
+                        if err_stream_w_fd <= 2 {
+                            let moved = libc::fcntl(err_stream_w_fd, libc::F_DUPFD_CLOEXEC, 3);
+                            if moved >= 0 {
+                                let _ = libc::close(err_stream_w_fd);
+                                err_stream_w_fd = moved;
+                            }
+                        }
+                        let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                        if devnull_fd > 0 {
+                            let _ = libc::dup2(devnull_fd, 0);
+                            let _ = libc::close(devnull_fd);
+                        }
+                        if out_w_fd != 1 {
+                            let _ = libc::dup2(out_w_fd, 1);
+                            let _ = libc::close(out_w_fd);
+                        } else {
+                            clear_cloexec(1);
+                        }
+                        if err_stream_w_fd != 2 {
+                            let _ = libc::dup2(err_stream_w_fd, 2);
+                            let _ = libc::close(err_stream_w_fd);
+                        } else {
+                            clear_cloexec(2);
                         }
 
                         let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -6205,6 +7575,8 @@ mod linux_runtime {
                     // Child A: report grandchild B's host PID to parent, close CLOEXEC pipe ends
                     // and any inherited descriptors from sibling containers, then wait on grandchild B.
                     let _ = libc::close(monitor_self_pidfd);
+                    let _ = libc::close(out_w_fd);
+                    let _ = libc::close(err_stream_w_fd);
                     let pid_bytes = (gpid as i32).to_be_bytes();
                     let _ = libc::write(pid_w_fd, pid_bytes.as_ptr().cast(), pid_bytes.len());
                     let _ = libc::close(pid_w_fd);
@@ -6220,10 +7592,21 @@ mod linux_runtime {
             drop(pinned_root);
             drop(pid_w);
             drop(err_w);
+            drop(stdout_w);
+            drop(stderr_w);
 
             // Declared after `reservation` and `guard`, so on any failure path the monitor process
             // tree is killed and reaped BEFORE mounts unmount and BEFORE the slot reservation clears.
             let mut monitor_guard = ChildReapGuard::new(monitor_pid, guard.cgroup_dir.clone());
+            // Start draining stdout/stderr immediately so chatty startup/init containers cannot
+            // fill the kernel pipe buffer before `start_container_gen` finishes handshaking.
+            let log_buffers = Arc::new(Mutex::new(ContainerLogBuffers::new(
+                DEFAULT_CONTAINER_LOG_RING_BYTES,
+            )));
+            let log_reg_id =
+                self.log_drainer
+                    .register(stdout_r, stderr_r, Arc::clone(&log_buffers))?;
+            let mut log_reg_guard = LogRegistrationGuard::new(&self.log_drainer, log_reg_id);
             // Pin a pidfd for our unreaped direct monitor child before any exit can be reaped,
             // enabling event-driven `poll(2)` exit notification without PID-reuse races.
             let monitor_pidfd = pidfd_open_cloexec(monitor_pid).ok();
@@ -6308,6 +7691,7 @@ mod linux_runtime {
                 }
                 let generation = state.allocate_generation()?;
                 monitor_guard.disarm();
+                let log_reg_id = log_reg_guard.disarm();
                 let (mounts, disarmed_base, cgroup_dir) = guard.disarm();
                 let slot = PersistentContainer {
                     generation,
@@ -6321,6 +7705,11 @@ mod linux_runtime {
                     rw_dir,
                     mounts,
                     cgroup_dir,
+                    privilege_policy,
+                    env: effective_env,
+                    workdir: input.workdir.clone(),
+                    log_buffers,
+                    log_reg_id,
                     frozen: false,
                     exit_state: match initial_exit_code {
                         Some(code) => MonitorExitState::Exited(code),
@@ -6330,7 +7719,7 @@ mod linux_runtime {
                 };
                 state
                     .slots
-                    .insert(input.id.clone(), ContainerSlot::Active(slot));
+                    .insert(input.id.clone(), ContainerSlot::Active(Box::new(slot)));
                 reservation.disarm();
                 generation
             };
@@ -6597,6 +7986,44 @@ mod linux_runtime {
             self.exec_container_inner(input, None)
         }
 
+        fn logs_container(
+            &self,
+            id: &str,
+            tail_lines: u32,
+            max_bytes: u32,
+        ) -> io::Result<ContainerLogsOutcome> {
+            if !is_valid_container_id(id)
+                || tail_lines > MAX_CONTAINER_LOG_TAIL_LINES
+                || !(1..=MAX_CONTAINER_OUTPUT_BYTES as u32).contains(&max_bytes)
+            {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            let buffers = {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.admission_closed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "agent shutting down",
+                    ));
+                }
+                match state.slots.get(id) {
+                    None => return Err(io::Error::from(io::ErrorKind::NotFound)),
+                    Some(ContainerSlot::Starting | ContainerSlot::Stopping { .. }) => {
+                        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                    }
+                    Some(ContainerSlot::Active(ctr)) => Arc::clone(&ctr.log_buffers),
+                }
+            };
+            self.log_drainer.flush(Duration::from_millis(200));
+            let locked = buffers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Ok(locked.snapshot(tail_lines, max_bytes as usize))
+        }
+
         fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
             let mut state = self
                 .state
@@ -6682,7 +8109,7 @@ mod linux_runtime {
                         } else {
                             false
                         };
-                        (Some(ctr), had_stopping, stale, quarantined)
+                        (Some(*ctr), had_stopping, stale, quarantined)
                     }
                 }
             };
@@ -6758,7 +8185,7 @@ mod linux_runtime {
                                 active_execs: ctr.active_execs,
                             },
                         );
-                        ctr
+                        *ctr
                     }
                 }
             };
@@ -6810,7 +8237,7 @@ mod linux_runtime {
                             } else {
                                 false
                             };
-                            out.push((key, ctr, had_stopping));
+                            out.push((key, *ctr, had_stopping));
                         }
                     }
                     let mut retained_rw: Vec<PathBuf> = std::mem::take(&mut state.preserved_rw)
@@ -7239,6 +8666,8 @@ mod tests {
             memory_max_mib: 64,
             init: false,
             mounts: Vec::new(),
+            user: None,
+            hosts: Vec::new(),
         };
         assert_eq!(
             handle_container_start(&rt, start_in("web")),
@@ -7983,6 +9412,8 @@ mod tests {
                     memory_max_mib: 0,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
             ),
             Response::Conflict {}
@@ -9076,6 +10507,8 @@ mod tests {
             memory_max_mib: 0,
             init: false,
             mounts: Vec::new(),
+            user: None,
+            hosts: Vec::new(),
         };
 
         // Zero generation from backend fails closed to Unknown.
@@ -9230,14 +10663,14 @@ mod tests {
         let mut state = runtime.state.lock().unwrap();
         state.slots.insert(
             id.to_owned(),
-            linux_runtime::ContainerSlot::Active(
+            linux_runtime::ContainerSlot::Active(Box::new(
                 linux_runtime::PersistentContainer::new_for_wait_test(
                     generation,
                     monitor_pid,
                     monitor_pidfd,
                     exit_code,
                 ),
-            ),
+            )),
         );
     }
 
@@ -9986,7 +11419,7 @@ mod tests {
             let mut state = runtime.state.lock().unwrap();
             state.slots.insert(
                 id.to_owned(),
-                linux_runtime::ContainerSlot::Active(
+                linux_runtime::ContainerSlot::Active(Box::new(
                     linux_runtime::PersistentContainer::new_for_wait_ready_test(
                         generation,
                         monitor_pid,
@@ -9994,7 +11427,7 @@ mod tests {
                         container_pid,
                         Some(ctr_pidfd),
                     ),
-                ),
+                )),
             );
         }
 
@@ -11629,5 +13062,595 @@ mod tests {
 
         // 9. Mount namespace isolation: base directory removes cleanly with zero EBUSY!
         std::fs::remove_dir_all(&base).expect("source and merged dirs must not be busy");
+    }
+
+    #[test]
+    fn bounded_log_ring_evicts_oldest_and_slices_tail_lines_and_max_bytes() {
+        let mut ring = BoundedLogRing::new(16);
+        ring.push(b"line1\nline2\n");
+        assert_eq!(ring.dropped_bytes(), 0);
+        assert_eq!(ring.snapshot(0, 64), (b"line1\nline2\n".to_vec(), false, 0));
+        assert_eq!(ring.snapshot(1, 64), (b"line2\n".to_vec(), true, 0));
+        assert_eq!(ring.snapshot(2, 64), (b"line1\nline2\n".to_vec(), false, 0));
+
+        // Overflow evicts oldest bytes and records exact dropped_bytes.
+        ring.push(b"line3\nline4\n");
+        // Total pushed = 24 bytes, capacity = 16 -> 8 dropped, retained = "ne2\nline3\nline4\n"
+        assert_eq!(ring.dropped_bytes(), 8);
+        assert_eq!(
+            ring.snapshot(0, 64),
+            (b"ne2\nline3\nline4\n".to_vec(), true, 8)
+        );
+        assert_eq!(ring.snapshot(2, 64), (b"line3\nline4\n".to_vec(), true, 8));
+        assert_eq!(ring.snapshot(0, 6), (b"line4\n".to_vec(), true, 8));
+
+        // Single push larger than capacity keeps only the trailing `capacity` bytes.
+        let mut big_ring = BoundedLogRing::new(8);
+        big_ring.push(b"abc");
+        big_ring.push(b"0123456789ABCDEF");
+        assert_eq!(big_ring.dropped_bytes(), 3 + 8);
+        assert_eq!(big_ring.snapshot(0, 64), (b"89ABCDEF".to_vec(), true, 11));
+
+        // Tail lines without trailing newline still selects the final line cleanly.
+        let mut no_nl = BoundedLogRing::new(64);
+        no_nl.push(b"first\nsecond\nthird");
+        assert_eq!(no_nl.snapshot(1, 64), (b"third".to_vec(), true, 0));
+        assert_eq!(no_nl.snapshot(2, 64), (b"second\nthird".to_vec(), true, 0));
+    }
+
+    #[test]
+    fn bound_container_log_tail_bytes_keeps_newest_within_frame_headroom() {
+        let mut big_out = vec![b'a'; 50_000];
+        big_out.extend_from_slice(b"OUT_END");
+        let mut big_err = vec![b'b'; 50_000];
+        big_err.extend_from_slice(b"ERR_END");
+        let (out, out_trimmed, err, err_trimmed) =
+            bound_container_log_tail_bytes(&big_out, &big_err, MAX_CONTAINER_OUTPUT_BYTES as u32);
+        assert!(out.len() + err.len() <= MAX_COMBINED_OUTPUT_BYTES);
+        assert!(out_trimmed);
+        assert!(err_trimmed);
+        assert!(out.ends_with(b"OUT_END"));
+        assert!(err.ends_with(b"ERR_END"));
+
+        // Combined budget must strictly hold for small caller-supplied `max_bytes` too.
+        let (s_out, s_ot, s_err, s_et) = bound_container_log_tail_bytes(&big_out, &big_err, 1024);
+        assert_eq!(s_out.len() + s_err.len(), 1024);
+        assert!(s_ot && s_et);
+        assert!(s_out.ends_with(b"OUT_END"));
+        assert!(s_err.ends_with(b"ERR_END"));
+
+        // Asymmetric streams: short stderr keeps all bytes and stdout gets the remaining budget.
+        let (a_out, a_ot, a_err, a_et) = bound_container_log_tail_bytes(b"0123456789AB", b"xy", 10);
+        assert_eq!(a_out, b"456789AB");
+        assert_eq!(a_err, b"xy");
+        assert!(a_ot);
+        assert!(!a_et);
+        assert_eq!(a_out.len() + a_err.len(), 10);
+
+        // Minimum 1-byte combined budget still never exceeds 1 byte.
+        let (m_out, m_ot, m_err, m_et) = bound_container_log_tail_bytes(b"abc", b"xyz", 1);
+        assert_eq!(m_out.len() + m_err.len(), 1);
+        assert!(m_ot && m_et);
+    }
+
+    #[test]
+    fn handle_container_logs_validates_and_dispatches() {
+        struct LogsMock;
+        impl ContainerOps for LogsMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn logs_container(
+                &self,
+                id: &str,
+                _tail_lines: u32,
+                _max_bytes: u32,
+            ) -> io::Result<ContainerLogsOutcome> {
+                if id == "missing" {
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                }
+                Ok(ContainerLogsOutcome {
+                    stdout: b"hello-stdout\n".to_vec(),
+                    stderr: b"hello-stderr\n".to_vec(),
+                    stdout_truncated: false,
+                    stderr_truncated: true,
+                    stdout_dropped_bytes: 0,
+                    stderr_dropped_bytes: 42,
+                })
+            }
+        }
+
+        let rt = LogsMock;
+        assert_eq!(
+            handle_container_logs(&rt, "bad.id".into(), 10, 1024),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            handle_container_logs(&rt, "db".into(), MAX_CONTAINER_LOG_TAIL_LINES + 1, 1024),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            handle_container_logs(&rt, "db".into(), 10, 0),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            handle_container_logs(&rt, "db".into(), 10, MAX_CONTAINER_OUTPUT_BYTES as u32 + 1),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            handle_container_logs(&rt, "missing".into(), 10, 1024),
+            Response::Absent {}
+        );
+        assert_eq!(
+            handle_container_logs(&rt, "db".into(), 10, 12),
+            Response::ContainerLogsResult {
+                id: "db".into(),
+                stdout: b"tdout\n".to_vec(),
+                stderr: b"tderr\n".to_vec(),
+                stdout_truncated: true,
+                stderr_truncated: true,
+                stdout_dropped_bytes: 0,
+                stderr_dropped_bytes: 42,
+            }
+        );
+    }
+
+    #[test]
+    fn resolves_non_root_container_users_and_rejects_root_or_unknown() {
+        let passwd = "\
+root:x:0:0:root:/root:/bin/sh
+postgres:x:70:70:PostgreSQL:/var/lib/postgresql:/bin/sh
+redis:x:999:1000:Redis:/data:/sbin/nologin
+root-gid:x:500:0:Bad:/tmp:/bin/sh
+root-alias:x:0:70:BadRoot:/root:/bin/sh
+sentinel-uid:x:4294967295:70:SentinelUid:/tmp:/bin/sh
+sentinel-gid:x:501:4294967295:SentinelGid:/tmp:/bin/sh
+";
+        let group = "\
+root:x:0:
+postgres:x:70:
+redis:x:1000:
+sentinel-grp:x:4294967295:
+";
+
+        assert_eq!(
+            resolve_user_spec_from_files(None, None, None).unwrap(),
+            WorkloadPrivilegePolicy::default_unprivileged()
+        );
+        assert_eq!(
+            resolve_user_spec_from_files(Some(""), None, None).unwrap(),
+            WorkloadPrivilegePolicy::default_unprivileged()
+        );
+
+        let pg = resolve_user_spec_from_files(Some("postgres"), Some(passwd), None).unwrap();
+        assert_eq!((pg.uid, pg.gid), (70, 70));
+        assert!(pg.is_fully_unprivileged());
+
+        let redis = resolve_user_spec_from_files(Some("redis"), Some(passwd), None).unwrap();
+        assert_eq!((redis.uid, redis.gid), (999, 1000));
+
+        let mixed = resolve_user_spec_from_files(Some("postgres:redis"), Some(passwd), Some(group))
+            .unwrap();
+        assert_eq!((mixed.uid, mixed.gid), (70, 1000));
+
+        let num_pair = resolve_user_spec_from_files(Some("70:70"), None, None).unwrap();
+        assert_eq!((num_pair.uid, num_pair.gid), (70, 70));
+
+        let num_lookup = resolve_user_spec_from_files(Some("999"), Some(passwd), None).unwrap();
+        assert_eq!((num_lookup.uid, num_lookup.gid), (999, 1000));
+
+        let num_distroless = resolve_user_spec_from_files(Some("1001"), None, None).unwrap();
+        assert_eq!((num_distroless.uid, num_distroless.gid), (1001, 1001));
+
+        for forbidden in [
+            "0",
+            "0:70",
+            "70:0",
+            "4294967295",
+            "4294967295:70",
+            "70:4294967295",
+            "root",
+            "root:postgres",
+            "postgres:root",
+            "root-gid",
+            "500",
+            "root-alias",
+            "sentinel-uid",
+            "sentinel-gid",
+            "501",
+            "postgres:sentinel-grp",
+            "nonexistent",
+            "postgres:nonexistent",
+        ] {
+            let err = resolve_user_spec_from_files(Some(forbidden), Some(passwd), Some(group))
+                .expect_err(&format!("user spec '{forbidden}' must be rejected"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        // WorkloadPrivilegePolicy itself must reject the Linux -1 credential sentinel too.
+        let mut sentinel_policy = WorkloadPrivilegePolicy::default_unprivileged();
+        sentinel_policy.uid = u32::MAX;
+        assert!(!sentinel_policy.is_fully_unprivileged());
+        sentinel_policy.uid = 70;
+        sentinel_policy.gid = u32::MAX;
+        assert!(!sentinel_policy.is_fully_unprivileged());
+
+        // Bind mount targeting /etc must fail validation when hosts are configured.
+        let mut etc_conflict = ContainerStartInput {
+            id: "web".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/sh".into()],
+            env: Vec::new(),
+            workdir: "/".into(),
+            memory_max_mib: 0,
+            init: false,
+            mounts: vec![ContainerBindMountInput {
+                allowed_root: PathBuf::from("/mnt/share"),
+                expected_root_dev_ino: None,
+                source: "/mnt/share".into(),
+                target: "/etc".into(),
+                readonly: true,
+            }],
+            user: None,
+            hosts: vec!["db".into()],
+        };
+        assert!(validate_container_start_input(&etc_conflict).is_err());
+        etc_conflict.mounts[0].target = "/etc/hosts".into();
+        assert!(validate_container_start_input(&etc_conflict).is_err());
+        etc_conflict.hosts.clear();
+        assert!(validate_container_start_input(&etc_conflict).is_ok());
+
+        // ContainerExec inherits running service env (overlaid by input.env) and configured workdir.
+        let merged = merge_container_exec_env(
+            &[
+                "PGDATA=/var/lib/postgresql/data".into(),
+                "APP_ENV=dev".into(),
+                "PATH=/usr/local/bin:/usr/bin:/bin".into(),
+            ],
+            &["APP_ENV=test".into(), "EXTRA=1".into()],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                "PGDATA=/var/lib/postgresql/data".to_owned(),
+                "APP_ENV=test".to_owned(),
+                "PATH=/usr/local/bin:/usr/bin:/bin".to_owned(),
+                "EXTRA=1".to_owned(),
+            ]
+        );
+        assert_eq!(resolve_container_exec_workdir("/app", ""), "/app");
+        assert_eq!(resolve_container_exec_workdir("/app", "/"), "/");
+        assert!(
+            validate_container_exec_input(&ContainerExecInput {
+                id: "web".into(),
+                argv: vec!["pwd".into()],
+                env: Vec::new(),
+                workdir: String::new(),
+                timeout_ms: 5_000,
+                max_output_bytes: 4096,
+            })
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rootfs_user_resolution_and_etc_hosts_reject_symlinks_and_set_readable_mode() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+
+        let base = std::env::temp_dir().join(format!(
+            "hack-vm-agent-rootfs-cfg-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("etc")).unwrap();
+        fs::write(
+            base.join("etc/passwd"),
+            "postgres:x:70:70:PostgreSQL:/var/lib/postgresql:/bin/sh\n",
+        )
+        .unwrap();
+        fs::write(base.join("etc/group"), "postgres:x:70:\napp:x:1001:\n").unwrap();
+
+        let root_fd = unix_helpers::open_dir_nofollow_cloexec(&base).unwrap();
+        let pg =
+            unix_helpers::resolve_container_user_in_rootfs(root_fd.as_raw_fd(), Some("postgres"))
+                .unwrap();
+        assert_eq!((pg.uid, pg.gid), (70, 70));
+        let pg_app = unix_helpers::resolve_container_user_in_rootfs(
+            root_fd.as_raw_fd(),
+            Some("postgres:app"),
+        )
+        .unwrap();
+        assert_eq!((pg_app.uid, pg_app.gid), (70, 1001));
+
+        // Write /etc/hosts with service aliases and verify mode 0644 and content.
+        unix_helpers::write_container_etc_hosts(
+            root_fd.as_raw_fd(),
+            "web",
+            &["db".into(), "cache".into(), "WEB".into()],
+            1,
+        )
+        .unwrap();
+        let hosts_meta = fs::symlink_metadata(base.join("etc/hosts")).unwrap();
+        assert_eq!(hosts_meta.mode() & 0o777, 0o644);
+        let hosts_text = fs::read_to_string(base.join("etc/hosts")).unwrap();
+        assert_eq!(
+            hosts_text,
+            "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.0.1 web\n127.0.0.1 db\n127.0.0.1 cache\n"
+        );
+
+        // Symlinked /etc/hosts must be rejected.
+        fs::remove_file(base.join("etc/hosts")).unwrap();
+        symlink("/etc/hosts", base.join("etc/hosts")).unwrap();
+        let err =
+            unix_helpers::write_container_etc_hosts(root_fd.as_raw_fd(), "web", &["db".into()], 2)
+                .expect_err("symlinked /etc/hosts must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Symlinked /etc/passwd must be rejected.
+        fs::remove_file(base.join("etc/passwd")).unwrap();
+        symlink("/etc/passwd", base.join("etc/passwd")).unwrap();
+        let err =
+            unix_helpers::resolve_container_user_in_rootfs(root_fd.as_raw_fd(), Some("postgres"))
+                .expect_err("symlinked /etc/passwd must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Symlinked /etc directory must be rejected by both helpers.
+        let sym_root = base.join("sym-root");
+        fs::create_dir_all(&sym_root).unwrap();
+        symlink(base.join("etc"), sym_root.join("etc")).unwrap();
+        let sym_fd = unix_helpers::open_dir_nofollow_cloexec(&sym_root).unwrap();
+        assert_eq!(
+            unix_helpers::resolve_container_user_in_rootfs(sym_fd.as_raw_fd(), Some("postgres"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            unix_helpers::write_container_etc_hosts(sym_fd.as_raw_fd(), "web", &["db".into()], 3)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        drop(sym_fd);
+        drop(root_fd);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_log_drainer_captures_live_exited_and_overflowing_pipes() {
+        use std::io::Write as _;
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        use std::sync::Arc;
+
+        fn pipe_pair() -> (OwnedFd, fs::File) {
+            let mut fds = [0 as libc::c_int; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            unsafe {
+                let _ = libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+                let _ = libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+                (OwnedFd::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1]))
+            }
+        }
+
+        let drainer = unix_helpers::ContainerLogDrainer::new();
+
+        // Container 1: exited short-lived container (simulating wait_for_exit migration).
+        let (out1_r, mut out1_w) = pipe_pair();
+        let (err1_r, mut err1_w) = pipe_pair();
+        let buf1 = Arc::new(Mutex::new(ContainerLogBuffers::new(1024)));
+        let _reg1 = drainer.register(out1_r, err1_r, Arc::clone(&buf1)).unwrap();
+        out1_w.write_all(b"migrate-1\nmigrate-2\n").unwrap();
+        err1_w.write_all(b"warn-1\n").unwrap();
+        drop(out1_w);
+        drop(err1_w);
+
+        // Container 2: live overflowing container pushing more than its 64-byte ring capacity.
+        let (out2_r, mut out2_w) = pipe_pair();
+        let (err2_r, err2_w) = pipe_pair();
+        let buf2 = Arc::new(Mutex::new(ContainerLogBuffers::new(64)));
+        let reg2 = drainer.register(out2_r, err2_r, Arc::clone(&buf2)).unwrap();
+        let mut payload = vec![b'x'; 200];
+        payload.extend_from_slice(b"\nTAIL_MARKER\n");
+        out2_w.write_all(&payload).unwrap();
+
+        drainer.flush(std::time::Duration::from_secs(2));
+
+        let snap1 = buf1.lock().unwrap().snapshot(0, 4096);
+        assert_eq!(snap1.stdout, b"migrate-1\nmigrate-2\n");
+        assert_eq!(snap1.stderr, b"warn-1\n");
+        assert!(!snap1.stdout_truncated);
+        assert_eq!(snap1.stdout_dropped_bytes, 0);
+
+        let snap2 = buf2.lock().unwrap().snapshot(1, 4096);
+        assert_eq!(snap2.stdout, b"TAIL_MARKER\n");
+        assert!(snap2.stdout_truncated);
+        assert_eq!(snap2.stdout_dropped_bytes, (payload.len() - 64) as u64);
+
+        drainer.unregister(reg2);
+        drop(out2_w);
+        drop(err2_w);
+        drainer.shutdown();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pid1_init_closes_log_pipes_and_drops_to_custom_non_root_user() {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        // Probe `unshare(CLONE_NEWPID)` in a disposable child so restricted-root environments skip cleanly.
+        let (probe_r, probe_w) = linux_runtime::create_cloexec_pipe().unwrap();
+        let probe = unsafe { libc::fork() };
+        assert!(probe >= 0);
+        if probe == 0 {
+            unsafe {
+                let _ = libc::close(probe_r.as_raw_fd());
+                let errno = if libc::unshare(libc::CLONE_NEWPID) == 0 {
+                    0i32
+                } else {
+                    io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EPERM)
+                };
+                let bytes = errno.to_be_bytes();
+                let _ = libc::write(probe_w.as_raw_fd(), bytes.as_ptr().cast(), 4);
+                let _ = libc::close(probe_w.as_raw_fd());
+                libc::_exit(0);
+            }
+        }
+        drop(probe_w);
+        let probe_bytes = match unix_helpers::read_fd_until_eof_outcome(
+            probe_r.as_raw_fd(),
+            4,
+            Duration::from_secs(5),
+        ) {
+            unix_helpers::PipeReadOutcome::Eof(b) if b.len() == 4 => b,
+            other => panic!("CLONE_NEWPID capability probe failed unexpectedly: {other:?}"),
+        };
+        let mut probe_st = 0;
+        assert_eq!(unsafe { libc::waitpid(probe, &mut probe_st, 0) }, probe);
+        let probe_errno = i32::from_be_bytes([
+            probe_bytes[0],
+            probe_bytes[1],
+            probe_bytes[2],
+            probe_bytes[3],
+        ]);
+        if matches!(probe_errno, libc::EPERM | libc::EACCES | libc::ENOSYS) {
+            return;
+        }
+        assert_eq!(probe_errno, 0);
+
+        let base = std::env::temp_dir().join(format!(
+            "hack-vm-agent-linux-cfg-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("etc")).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(base.join("etc"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            base.join("etc/passwd"),
+            "appuser:x:7070:7070:App:/tmp:/bin/sh\n",
+        )
+        .unwrap();
+
+        let root_fd = unix_helpers::open_dir_nofollow_cloexec(&base).unwrap();
+        let policy =
+            unix_helpers::resolve_container_user_in_rootfs(root_fd.as_raw_fd(), Some("appuser"))
+                .unwrap();
+        assert_eq!((policy.uid, policy.gid), (7070, 7070));
+        unix_helpers::write_container_etc_hosts(
+            root_fd.as_raw_fd(),
+            "web",
+            &["db".into(), "cache".into()],
+            99,
+        )
+        .unwrap();
+        drop(root_fd);
+
+        let (stdout_r, stdout_w) = linux_runtime::create_cloexec_pipe().unwrap();
+        let (stderr_r, stderr_w) = linux_runtime::create_cloexec_pipe().unwrap();
+        let (err_r, err_w) = linux_runtime::create_cloexec_pipe().unwrap();
+        let drainer = unix_helpers::ContainerLogDrainer::new();
+        let buffers = Arc::new(Mutex::new(ContainerLogBuffers::new(4096)));
+        let _reg = drainer
+            .register(stdout_r, stderr_r, Arc::clone(&buffers))
+            .unwrap();
+
+        let sh_c = CString::new("/bin/sh").unwrap();
+        let dash_c = CString::new("-c").unwrap();
+        let script = CString::new(format!(
+            "printf 'uid=%s:%s\\n' \"$(id -u)\" \"$(id -g)\"; grep -E '127\\.0\\.0\\.1 (db|cache)' '{}/etc/hosts'; echo 'err-line' >&2",
+            base.display()
+        ))
+        .unwrap();
+        let exec_cands = vec![sh_c.clone()];
+        let argv_ptrs = [
+            sh_c.as_ptr(),
+            dash_c.as_ptr(),
+            script.as_ptr(),
+            std::ptr::null(),
+        ];
+        let path_env =
+            CString::new("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                .unwrap();
+        let env_ptrs = [path_env.as_ptr(), std::ptr::null()];
+
+        let monitor = unsafe { libc::fork() };
+        assert!(monitor >= 0);
+        if monitor == 0 {
+            unsafe {
+                let _ = libc::close(err_r.as_raw_fd());
+                if libc::unshare(libc::CLONE_NEWPID) != 0 {
+                    libc::_exit(98);
+                }
+                let pfd = linux_runtime::open_self_pidfd_for_child(err_w.as_raw_fd());
+                let pid1 = libc::fork();
+                if pid1 < 0 {
+                    libc::_exit(97);
+                }
+                if pid1 == 0 {
+                    let _ = libc::dup2(stdout_w.as_raw_fd(), 1);
+                    let _ = libc::dup2(stderr_w.as_raw_fd(), 2);
+                    let _ = libc::close(stdout_w.as_raw_fd());
+                    let _ = libc::close(stderr_w.as_raw_fd());
+                    linux_runtime::apply_workload_privileges(policy, Some(pfd), err_w.as_raw_fd());
+                    linux_runtime::run_container_pid1_init(
+                        err_w.as_raw_fd(),
+                        Some(pfd),
+                        &exec_cands,
+                        &argv_ptrs,
+                        &env_ptrs,
+                    );
+                }
+                let _ = libc::close(pfd);
+                let _ = libc::close(stdout_w.as_raw_fd());
+                let _ = libc::close(stderr_w.as_raw_fd());
+                let _ = libc::close(err_w.as_raw_fd());
+                linux_runtime::wait_for_workload(pid1);
+            }
+        }
+        drop(stdout_w);
+        drop(stderr_w);
+        drop(err_w);
+
+        assert!(matches!(
+            unix_helpers::read_fd_until_eof_outcome(err_r.as_raw_fd(), 8, Duration::from_secs(5)),
+            unix_helpers::PipeReadOutcome::Eof(ref b) if b.is_empty()
+        ));
+        let mut status = 0;
+        loop {
+            let rc = unsafe { libc::waitpid(monitor, &mut status, 0) };
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            assert_eq!(rc, monitor);
+            break;
+        }
+        assert_eq!(linux_runtime::decode_wait_status(status), 0);
+
+        drainer.flush(Duration::from_secs(2));
+        let snap = buffers.lock().unwrap().snapshot(0, 4096);
+        let stdout_s = String::from_utf8_lossy(&snap.stdout);
+        let stderr_s = String::from_utf8_lossy(&snap.stderr);
+        assert!(stdout_s.contains("uid=7070:7070"), "stdout={stdout_s:?}");
+        assert!(stdout_s.contains("127.0.0.1 db"), "stdout={stdout_s:?}");
+        assert!(stdout_s.contains("127.0.0.1 cache"), "stdout={stdout_s:?}");
+        assert!(stderr_s.contains("err-line"), "stderr={stderr_s:?}");
+
+        drainer.shutdown();
+        let _ = fs::remove_dir_all(&base);
     }
 }

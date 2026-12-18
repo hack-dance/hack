@@ -47,14 +47,17 @@ use crate::{
     },
 };
 use hack_vm_protocol::{
-    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_INIT, CAP_CONTAINER_MOUNTS, CAP_CONTAINER_PERSIST,
-    CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_MEMORY, CAP_POWER,
-    CAP_SOCKETS, ContainerBindMount, ContainerStopSignal, MAX_CONTAINER_MOUNTS,
+    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_CONFIG, CAP_CONTAINER_INIT, CAP_CONTAINER_LOGS,
+    CAP_CONTAINER_MOUNTS, CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT,
+    CAP_CONTAINER_WAIT_READY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerBindMount,
+    ContainerStopSignal, MAX_CONTAINER_HOSTS, MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_MOUNTS,
+    MAX_CONTAINER_OUTPUT_BYTES,
     client::{
         ContainerExecSpec, ContainerStartSpec, ContainerWaitOutcome, ContainerWaitReadyOutcome,
         ContainerWaitReadySpec, GuestClient, Session,
     },
-    is_valid_container_mount_source, is_valid_container_mount_target,
+    is_valid_container_host, is_valid_container_mount_source, is_valid_container_mount_target,
+    is_valid_container_user,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -99,6 +102,12 @@ pub const DEFAULT_STACK_DOWN_TIMEOUT: Duration = DEFAULT_SHUTDOWN_TIMEOUT;
 pub const DEFAULT_CONTAINER_STOP_GRACE_MS: u32 = 3_000;
 /// Default `stack exec` timeout in milliseconds.
 pub const DEFAULT_STACK_EXEC_TIMEOUT_MS: u32 = 30_000;
+/// Default trailing line count queried by `stack logs`.
+pub const DEFAULT_STACK_LOGS_TAIL_LINES: u32 = 200;
+/// Default per-stream byte cap queried by `stack logs`.
+pub const DEFAULT_STACK_LOGS_MAX_BYTES: u32 = DEFAULT_CONTAINER_MAX_OUTPUT_BYTES;
+/// Default `stack logs` timeout in milliseconds.
+pub const DEFAULT_STACK_LOGS_TIMEOUT_MS: u32 = 10_000;
 /// Upper bound on HTTP readiness probe response header bytes.
 const MAX_HEALTH_RESPONSE_BYTES: usize = 4096;
 /// Dedicated state-dir filename for the admitted manifest written by `stack up` under `.stack.lock`.
@@ -248,6 +257,14 @@ pub struct StackServiceSpec {
     /// rootfs (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_MOUNTS`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<StackServiceMount>,
+    /// Optional non-root user specification (`uid`, `uid:gid`, `name`, or `name:group`) resolved
+    /// inside the container rootfs (`CAP_CONTAINER_CONFIG`). Root (`0`) is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Optional extra loopback `/etc/hosts` aliases (`127.0.0.1 <host>`) synthesized alongside
+    /// automatic sibling service names (`CAP_CONTAINER_CONFIG`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 impl StackServiceSpec {
@@ -440,6 +457,20 @@ pub struct StackDownOptions {
     pub timeout: Duration,
 }
 
+/// Options for [`stack_logs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackLogsOptions {
+    pub state_dir: PathBuf,
+    /// Optional single service ID; when `None`, queries all stack services in topological order.
+    pub service: Option<String>,
+    /// Trailing lines per stream (`0` = all retained lines, max `10_000`).
+    pub tail_lines: u32,
+    /// Maximum combined `stdout + stderr` bytes returned (`1..=65_536`).
+    pub max_bytes: u32,
+    /// RPC timeout in milliseconds (`1..=600_000`).
+    pub timeout_ms: u32,
+}
+
 /// Structured output returned by `hack-vmm stack up --json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StackUpReport {
@@ -520,6 +551,26 @@ pub struct StackDownReport {
     pub forwards_stopped: Vec<u32>,
     pub worker_pid: Option<u32>,
     pub proxy_pid: Option<u32>,
+}
+
+/// Bounded log snapshot for one service in [`StackLogsReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackServiceLogs {
+    pub service: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub stdout_dropped_bytes: u64,
+    pub stderr_dropped_bytes: u64,
+}
+
+/// Structured output returned by `hack-vmm stack logs --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackLogsReport {
+    pub name: String,
+    pub state_dir: PathBuf,
+    pub services: Vec<StackServiceLogs>,
 }
 
 // ============================================================================
@@ -930,6 +981,7 @@ impl StackManifest {
             }
             let _ = svc.resolved_stop_signal()?;
             validate_service_mounts(svc, &self.shares)?;
+            validate_service_user_and_hosts(svc, self)?;
         }
 
         // Validate dependency graph acyclicity & existence.
@@ -2710,8 +2762,132 @@ fn validate_service_mounts(
     Ok(())
 }
 
+fn is_explicit_root_user_spec(spec: &str) -> bool {
+    let is_root_part = |part: &str| {
+        part.eq_ignore_ascii_case("root")
+            || (part.bytes().all(|b| b.is_ascii_digit()) && part.parse::<u32>() == Ok(0))
+    };
+    match spec.split_once(':') {
+        Some((u, g)) => is_root_part(u) || is_root_part(g),
+        None => is_root_part(spec),
+    }
+}
+
+/// Compute the deduplicated list of loopback `/etc/hosts` aliases for `svc`: all stack sibling
+/// service IDs (when valid hostnames) followed by explicit `svc.hosts`.
+pub(crate) fn effective_service_hosts(
+    manifest: &StackManifest,
+    svc: &StackServiceSpec,
+) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut push_unique = |candidate: &str| {
+        if is_valid_container_host(candidate)
+            && !hosts
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(candidate))
+        {
+            hosts.push(candidate.to_owned());
+        }
+    };
+    for sibling in &manifest.services {
+        push_unique(&sibling.id);
+    }
+    for extra in &svc.hosts {
+        push_unique(extra);
+    }
+    hosts
+}
+
+fn service_has_etc_hosts_mount_conflict(svc: &StackServiceSpec) -> bool {
+    svc.mounts
+        .iter()
+        .any(|m| m.target == "/etc" || m.target == "/etc/hosts")
+}
+
+fn validate_service_hosts_mount_conflict(
+    svc: &StackServiceSpec,
+    hosts: &[String],
+) -> Result<(), VmmError> {
+    if !hosts.is_empty() && service_has_etc_hosts_mount_conflict(svc) {
+        return Err(VmmError::invalid_input(
+            "services.mounts.target",
+            format!(
+                "service '{}' bind mount targeting '/etc' conflicts with synthesized /etc/hosts aliases",
+                svc.id
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_service_user_and_hosts(
+    svc: &StackServiceSpec,
+    manifest: &StackManifest,
+) -> Result<(), VmmError> {
+    if let Some(ref user) = svc.user {
+        if user.is_empty() || !is_valid_container_user(user) {
+            return Err(VmmError::invalid_input(
+                "services.user",
+                format!(
+                    "service '{}' specifies invalid user '{}' (expected non-root uid[:gid] or name[:group])",
+                    svc.id, user
+                ),
+            ));
+        }
+        if is_explicit_root_user_spec(user) {
+            return Err(VmmError::invalid_input(
+                "services.user",
+                format!(
+                    "service '{}' specifies root user '{}' which is forbidden for direct containers",
+                    svc.id, user
+                ),
+            ));
+        }
+    }
+    for (idx, host) in svc.hosts.iter().enumerate() {
+        if !is_valid_container_host(host) {
+            return Err(VmmError::invalid_input(
+                "services.hosts",
+                format!(
+                    "service '{}' specifies invalid host alias '{}'",
+                    svc.id, host
+                ),
+            ));
+        }
+        if svc.hosts[..idx]
+            .iter()
+            .any(|prev| prev.eq_ignore_ascii_case(host))
+        {
+            return Err(VmmError::invalid_input(
+                "services.hosts",
+                format!(
+                    "service '{}' specifies duplicate host alias '{}'",
+                    svc.id, host
+                ),
+            ));
+        }
+    }
+    let effective = effective_service_hosts(manifest, svc);
+    if effective.len() > MAX_CONTAINER_HOSTS {
+        return Err(VmmError::invalid_input(
+            "services.hosts",
+            format!(
+                "service '{}' effective host aliases ({}) exceed maximum of {MAX_CONTAINER_HOSTS}",
+                svc.id,
+                effective.len()
+            ),
+        ));
+    }
+    // Reject explicit `/etc` or `/etc/hosts` mount conflicts up front; automatic sibling-host
+    // conflicts are checked after negotiating `CAP_CONTAINER_CONFIG` so manifests without
+    // explicit aliases stay compatible with legacy agents that never synthesize `/etc/hosts`.
+    validate_service_hosts_mount_conflict(svc, &svc.hosts)?;
+    Ok(())
+}
+
 fn start_stack_container(
     session: &mut Session<'_>,
+    manifest: &StackManifest,
     svc: &StackServiceSpec,
     context: &'static str,
 ) -> Result<(StackServiceState, Option<u64>), VmmError> {
@@ -2731,6 +2907,50 @@ fn start_stack_container(
                 .map(|sig| sig.as_oci_name().to_owned())
         })
         .transpose()?;
+    let has_explicit_config = svc.user.is_some() || !svc.hosts.is_empty();
+    let config_caps = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG;
+    if has_explicit_config || session.has_capability(config_caps) {
+        let mut required = config_caps;
+        if svc.init {
+            required |= CAP_CONTAINER_INIT;
+        }
+        if !svc.mounts.is_empty() {
+            required |= CAP_CONTAINER_MOUNTS;
+        }
+        if !session.has_capability(required) {
+            return Err(VmmError::MissingCapability {
+                required,
+                negotiated: session.capabilities,
+            });
+        }
+        let wire_mounts: Vec<ContainerBindMount> = svc
+            .mounts
+            .iter()
+            .map(|m| ContainerBindMount {
+                source: m.source.clone(),
+                target: m.target.clone(),
+                readonly: m.readonly,
+            })
+            .collect();
+        let hosts = effective_service_hosts(manifest, svc);
+        validate_service_hosts_mount_conflict(svc, &hosts)?;
+        let started = session
+            .container_start_v2(spec, svc.init, wire_mounts, svc.user.clone(), hosts)
+            .map_err(|source| VmmError::Protocol { context, source })?;
+        return Ok((
+            StackServiceState {
+                id: started.id,
+                pid: started.pid,
+                erofs_mount_us: started.erofs_mount_us,
+                overlay_mount_us: started.overlay_mount_us,
+                start_us: started.start_us,
+                health_checked: false,
+                completed_init: false,
+                stop_signal: persisted_stop_signal,
+            },
+            Some(started.generation),
+        ));
+    }
     if !svc.mounts.is_empty() {
         let mut required = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_MOUNTS;
         if svc.init {
@@ -3054,6 +3274,7 @@ struct DagDownOutcome {
 #[allow(clippy::too_many_arguments)]
 fn start_and_verify_one_service(
     session: &mut Session<'_>,
+    manifest: &StackManifest,
     svc: &StackServiceSpec,
     forwards: &[BoundForward],
     start_forwards: bool,
@@ -3074,7 +3295,8 @@ fn start_and_verify_one_service(
         &format!("{stage} timed out before starting service '{}'", svc.id),
     )?;
     session.set_timeout(remaining);
-    let (mut service_state, generation) = start_stack_container(session, svc, start_context)?;
+    let (mut service_state, generation) =
+        start_stack_container(session, manifest, svc, start_context)?;
 
     if start_forwards {
         for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
@@ -3227,7 +3449,7 @@ fn run_dag_start(
                 )?;
                 session.set_timeout(remaining);
                 let (service_state, generation) =
-                    start_stack_container(session, svc, start_context)?;
+                    start_stack_container(session, manifest, svc, start_context)?;
                 if start_forwards {
                     for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
                         let fwd_rem = remaining_budget(
@@ -3290,6 +3512,7 @@ fn run_dag_start(
         for &idx in target_indices {
             out.push(start_and_verify_one_service(
                 session,
+                manifest,
                 &manifest.services[idx],
                 forwards,
                 start_forwards,
@@ -3420,6 +3643,7 @@ fn run_dag_start(
                         )?;
                         let state = start_and_verify_one_service(
                             &mut peer_session,
+                            manifest,
                             svc,
                             forwards,
                             start_forwards,
@@ -4345,9 +4569,28 @@ fn bootstrap_stack_session_until(
             });
         }
     }
+    if manifest
+        .services
+        .iter()
+        .any(|svc| svc.user.is_some() || !svc.hosts.is_empty())
+    {
+        let required_cfg = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG;
+        if !session.has_capability(required_cfg) {
+            return Err(VmmError::MissingCapability {
+                required: required_cfg,
+                negotiated: session.capabilities,
+            });
+        }
+    }
+    let has_config_cap =
+        session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG);
     for svc in &manifest.services {
         let _ = svc.resolved_stop_signal()?;
         validate_service_mounts(svc, &manifest.shares)?;
+        validate_service_user_and_hosts(svc, manifest)?;
+        if has_config_cap {
+            validate_service_hosts_mount_conflict(svc, &effective_service_hosts(manifest, svc))?;
+        }
     }
 
     let deadline = Instant::now() + timeout;
@@ -5370,7 +5613,9 @@ pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmErro
     for entry in &options.env {
         validate_env_entry(entry)?;
     }
-    validate_absolute_guest_path("workdir", &options.workdir, true)?;
+    if !options.workdir.is_empty() {
+        validate_absolute_guest_path("workdir", &options.workdir, true)?;
+    }
     if options.timeout_ms == 0 || options.timeout_ms > 600_000 {
         return Err(VmmError::invalid_input(
             "timeout_ms",
@@ -5393,12 +5638,19 @@ pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmErro
         });
     }
 
+    let wire_workdir = if !options.workdir.is_empty() {
+        options.workdir.clone()
+    } else if session.has_capability(CAP_CONTAINER_CONFIG) {
+        String::new()
+    } else {
+        DEFAULT_CONTAINER_WORKDIR.to_owned()
+    };
     let res = session
         .container_exec(ContainerExecSpec {
             id: options.service.clone(),
             argv: options.argv.clone(),
             env: options.env.clone(),
-            workdir: options.workdir.clone(),
+            workdir: wire_workdir,
             timeout_ms: options.timeout_ms,
             max_output_bytes: options.max_output_bytes,
         })
@@ -5413,6 +5665,96 @@ pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmErro
         stdout: String::from_utf8_lossy(&res.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&res.stderr).into_owned(),
         exec_us: res.exec_us,
+    })
+}
+
+/// Query bounded recent stdout/stderr logs for one service or all services in a running stack
+/// (`CAP_CONTAINER | CAP_CONTAINER_LOGS`), including completed `wait_for_exit` init containers.
+pub fn stack_logs(options: &StackLogsOptions) -> Result<StackLogsReport, VmmError> {
+    let _ = validate_absolute_host_path("state_dir", &options.state_dir)?;
+    if let Some(ref svc) = options.service {
+        validate_service_id(svc)?;
+    }
+    if options.tail_lines > MAX_CONTAINER_LOG_TAIL_LINES {
+        return Err(VmmError::invalid_input(
+            "tail_lines",
+            format!("tail_lines must be in 0..={MAX_CONTAINER_LOG_TAIL_LINES}"),
+        ));
+    }
+    if !(1..=MAX_CONTAINER_OUTPUT_BYTES as u32).contains(&options.max_bytes) {
+        return Err(VmmError::invalid_input(
+            "max_bytes",
+            format!("max_bytes must be in 1..={MAX_CONTAINER_OUTPUT_BYTES}"),
+        ));
+    }
+    if options.timeout_ms == 0 || options.timeout_ms > 600_000 {
+        return Err(VmmError::invalid_input(
+            "timeout_ms",
+            "timeout_ms must be in 1..=600000",
+        ));
+    }
+
+    let state = require_live_stack_state(&options.state_dir)?;
+    let rpc_timeout = Duration::from_millis(u64::from(options.timeout_ms));
+    let stream = connect_ready_agent(&state.agent_sock, rpc_timeout)?;
+    let mut session =
+        Session::ready(&stream, rpc_timeout).map_err(|source| VmmError::Protocol {
+            context: "connecting to stack agent for logs",
+            source,
+        })?;
+    let required = CAP_CONTAINER | CAP_CONTAINER_LOGS;
+    if !session.has_capability(required) {
+        return Err(VmmError::MissingCapability {
+            required,
+            negotiated: session.capabilities,
+        });
+    }
+
+    let targets: Vec<String> = match &options.service {
+        Some(svc) => vec![svc.clone()],
+        None => {
+            if !state.service_order.is_empty() {
+                state.service_order.clone()
+            } else {
+                state.services.iter().map(|s| s.id.clone()).collect()
+            }
+        }
+    };
+
+    let mut services = Vec::with_capacity(targets.len());
+    for id in targets {
+        let maybe_logs = session
+            .container_logs(&id, options.tail_lines, options.max_bytes)
+            .map_err(|source| VmmError::Protocol {
+                context: "fetching stack service container logs",
+                source,
+            })?;
+        match maybe_logs {
+            Some(logs) => {
+                services.push(StackServiceLogs {
+                    service: logs.id,
+                    stdout: String::from_utf8_lossy(&logs.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&logs.stderr).into_owned(),
+                    stdout_truncated: logs.stdout_truncated,
+                    stderr_truncated: logs.stderr_truncated,
+                    stdout_dropped_bytes: logs.stdout_dropped_bytes,
+                    stderr_dropped_bytes: logs.stderr_dropped_bytes,
+                });
+            }
+            None if options.service.is_some() => {
+                return Err(VmmError::supervisor(
+                    "stack_logs",
+                    format!("service '{id}' is not present in guest container runtime"),
+                ));
+            }
+            None => {}
+        }
+    }
+
+    Ok(StackLogsReport {
+        name: state.name,
+        state_dir: options.state_dir.clone(),
+        services,
     })
 }
 
@@ -5719,15 +6061,25 @@ fn restart_stack_session_until(
     // before stopping any container.
     let mut needs_init = false;
     let mut needs_mounts = false;
+    let mut needs_config = false;
+    let has_config_cap =
+        session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG);
     for &idx in &target_indices {
         let svc = &manifest.services[idx];
         let _ = svc.resolved_stop_signal()?;
         validate_service_mounts(svc, &manifest.shares)?;
+        validate_service_user_and_hosts(svc, manifest)?;
+        if has_config_cap {
+            validate_service_hosts_mount_conflict(svc, &effective_service_hosts(manifest, svc))?;
+        }
         if svc.init {
             needs_init = true;
         }
         if !svc.mounts.is_empty() {
             needs_mounts = true;
+        }
+        if svc.user.is_some() || !svc.hosts.is_empty() {
+            needs_config = true;
         }
     }
     if needs_init {
@@ -5744,6 +6096,15 @@ fn restart_stack_session_until(
         if !session.has_capability(required_mounts) {
             return Err(VmmError::MissingCapability {
                 required: required_mounts,
+                negotiated: session.capabilities,
+            });
+        }
+    }
+    if needs_config {
+        let required_cfg = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG;
+        if !session.has_capability(required_cfg) {
+            return Err(VmmError::MissingCapability {
+                required: required_cfg,
                 negotiated: session.capabilities,
             });
         }
@@ -6331,6 +6692,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "db".to_owned(),
@@ -6351,6 +6714,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
             ],
         }
@@ -6363,8 +6728,10 @@ mod tests {
         manifest.services[0].env = vec!["TEST=env-canary".into()];
         manifest.services[0].argv.push("arg-canary".into());
         manifest.services[0].health_http_path = Some("/ready?probe=http-canary".into());
+        manifest.services[0].hosts = vec!["db.internal".into()];
         manifest.services[1].health_exec_argv = Some(vec!["health-canary".into()]);
         manifest.services[1].stop_signal = Some("SIGINT".into());
+        manifest.services[1].user = Some("postgres".into());
         let wire = serde_json::to_vec(&manifest).unwrap();
         let input = private_input::read(wire.as_slice(), &dir).unwrap();
         let digest = private_input::persist(&dir, &input).unwrap();
@@ -6384,6 +6751,12 @@ mod tests {
         assert!(restart(changed).is_err());
         let mut changed = input.clone();
         changed.services[0].health_http_path = Some("/changed".into());
+        assert!(restart(changed).is_err());
+        let mut changed = input.clone();
+        changed.services[0].hosts.push("extra.internal".into());
+        assert!(restart(changed).is_err());
+        let mut changed = input.clone();
+        changed.services[1].user = Some("nobody".into());
         assert!(restart(changed).is_err());
         let mut changed = input.clone();
         changed.disks.swap(0, 1);
@@ -6840,6 +7213,19 @@ mod tests {
                 erofs_mount_us: 120,
                 overlay_mount_us: 80,
                 start_us: 350,
+            })
+        }
+        fn start_container_gen(
+            &self,
+            input: &ContainerStartInput,
+        ) -> io::Result<ContainerStartGenOutcome> {
+            let out = self.start_container(input)?;
+            Ok(ContainerStartGenOutcome {
+                pid: out.pid,
+                generation: u64::from(out.pid),
+                erofs_mount_us: out.erofs_mount_us,
+                overlay_mount_us: out.overlay_mount_us,
+                start_us: out.start_us,
             })
         }
         fn exec_container(&self, input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
@@ -7511,6 +7897,8 @@ mod tests {
             stop_signal: None,
             init: false,
             mounts: Vec::new(),
+            user: None,
+            hosts: Vec::new(),
         };
         let services = vec![
             make_svc("web", &["migrate", "cache"]),
@@ -7855,6 +8243,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "cache".to_owned(),
@@ -7871,6 +8261,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "migrate".to_owned(),
@@ -7887,6 +8279,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -7903,6 +8297,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
             ],
         };
@@ -8086,6 +8482,19 @@ mod tests {
                     erofs_mount_us: 10,
                     overlay_mount_us: 10,
                     start_us: 20,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let out = self.start_container(input)?;
+                Ok(ContainerStartGenOutcome {
+                    pid: out.pid,
+                    generation: u64::from(out.pid),
+                    erofs_mount_us: out.erofs_mount_us,
+                    overlay_mount_us: out.overlay_mount_us,
+                    start_us: out.start_us,
                 })
             }
             fn exec_container(
@@ -8456,6 +8865,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "migrate".to_owned(),
@@ -8472,6 +8883,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -8488,6 +8901,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
             ],
         };
@@ -8602,6 +9017,19 @@ mod tests {
                     erofs_mount_us: 5,
                     overlay_mount_us: 5,
                     start_us: 10,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let out = self.start_container(input)?;
+                Ok(ContainerStartGenOutcome {
+                    pid: out.pid,
+                    generation: u64::from(out.pid),
+                    erofs_mount_us: out.erofs_mount_us,
+                    overlay_mount_us: out.overlay_mount_us,
+                    start_us: out.start_us,
                 })
             }
             fn exec_container(
@@ -8800,6 +9228,19 @@ mod tests {
                     start_us: 20,
                 })
             }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let out = self.start_container(input)?;
+                Ok(ContainerStartGenOutcome {
+                    pid: out.pid,
+                    generation: 1,
+                    erofs_mount_us: out.erofs_mount_us,
+                    overlay_mount_us: out.overlay_mount_us,
+                    start_us: out.start_us,
+                })
+            }
             fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
                 // Simulates the registry slot already having been removed after a busy unmount
                 // discarded the writable layer.
@@ -8885,6 +9326,19 @@ mod tests {
                     erofs_mount_us: 10,
                     overlay_mount_us: 10,
                     start_us: 80_000,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let out = self.start_container(input)?;
+                Ok(ContainerStartGenOutcome {
+                    pid: out.pid,
+                    generation: 1,
+                    erofs_mount_us: out.erofs_mount_us,
+                    overlay_mount_us: out.overlay_mount_us,
+                    start_us: out.start_us,
                 })
             }
         }
@@ -9491,6 +9945,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -9507,6 +9963,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
             ],
         };
@@ -9535,11 +9993,11 @@ mod tests {
         let boot1 = bootstrap_stack_session(&mut sess1, &manifest, &[], Duration::from_secs(5))
             .expect("CAP_CONTAINER_WAIT bootstrap succeeds");
         assert_eq!(boot1.service_order, vec!["migrate", "web"]);
-        assert_eq!(c1.start_gen_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c1.start_gen_calls.load(Ordering::SeqCst), 2);
         assert_eq!(c1.wait_calls.load(Ordering::SeqCst), 1);
         assert_eq!(c1.ps_calls.load(Ordering::SeqCst), 0);
-        // Long-lived wave-2 service `web` uses regular ContainerStart.
-        assert_eq!(c1.start_calls.load(Ordering::SeqCst), 1);
+        // Both services use ContainerStartV2 (generation-returning) when CAP_CONTAINER_CONFIG is negotiated.
+        assert_eq!(c1.start_calls.load(Ordering::SeqCst), 0);
 
         // Case 2: Transient `Full` retries generation-bound ContainerWait (zero ContainerPs) and succeeds.
         c1.full_responses_left.store(2, Ordering::SeqCst);
@@ -9700,6 +10158,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -9716,6 +10176,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
             ],
         };
@@ -9838,6 +10300,8 @@ mod tests {
                 stop_signal: None,
                 init: false,
                 mounts: Vec::new(),
+                user: None,
+                hosts: Vec::new(),
             }],
         };
 
@@ -9955,6 +10419,19 @@ mod tests {
                     start_us: 20,
                 })
             }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let out = self.start_container(input)?;
+                Ok(ContainerStartGenOutcome {
+                    pid: out.pid,
+                    generation: 1,
+                    erofs_mount_us: out.erofs_mount_us,
+                    overlay_mount_us: out.overlay_mount_us,
+                    start_us: out.start_us,
+                })
+            }
             fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
                 self.stops
                     .lock()
@@ -10034,6 +10511,8 @@ mod tests {
                     stop_signal: pg_sig.map(str::to_owned),
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "web".into(),
@@ -10050,6 +10529,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
             ],
         };
@@ -10554,6 +11035,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "web".into(),
@@ -10570,6 +11053,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
             ],
         };
@@ -10595,7 +11080,7 @@ mod tests {
         let mut sess = Session::ready(&st, Duration::from_secs(2)).unwrap();
         bootstrap_stack_session(&mut sess, &manifest, &[], Duration::from_secs(5))
             .expect("ContainerWaitReady bootstrap succeeds");
-        assert_eq!(c.start_gen_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c.start_gen_calls.load(Ordering::SeqCst), 2);
         assert_eq!(c.wait_ready_calls.load(Ordering::SeqCst), 1);
         assert_eq!(c.exec_calls.load(Ordering::SeqCst), 0);
         assert_eq!(c.ps_calls.load(Ordering::SeqCst), 0);
@@ -11660,6 +12145,8 @@ mod tests {
                 stop_signal: None,
                 init: false,
                 mounts: Vec::new(),
+                user: None,
+                hosts: Vec::new(),
             },
             StackServiceSpec {
                 id: "cache".to_owned(),
@@ -11676,6 +12163,8 @@ mod tests {
                 stop_signal: None,
                 init: false,
                 mounts: Vec::new(),
+                user: None,
+                hosts: Vec::new(),
             },
             StackServiceSpec {
                 id: "api".to_owned(),
@@ -11692,6 +12181,8 @@ mod tests {
                 stop_signal: None,
                 init: false,
                 mounts: Vec::new(),
+                user: None,
+                hosts: Vec::new(),
             },
         ];
 
@@ -11896,6 +12387,19 @@ mod tests {
                     start_us: 100,
                 })
             }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let out = self.start_container(input)?;
+                Ok(ContainerStartGenOutcome {
+                    pid: out.pid,
+                    generation: 1,
+                    erofs_mount_us: out.erofs_mount_us,
+                    overlay_mount_us: out.overlay_mount_us,
+                    start_us: out.start_us,
+                })
+            }
             fn stop_container_keep_state(
                 &self,
                 id: &str,
@@ -12003,6 +12507,8 @@ mod tests {
         let mk_svc = |id: &str, deps: &[&str], stop_signal: Option<&str>| StackServiceSpec {
             init: false,
             mounts: Vec::new(),
+            user: None,
+            hosts: Vec::new(),
             id: id.to_owned(),
             erofs_devices: vec!["/dev/vda".to_owned()],
             argv: vec!["/bin/true".to_owned()],
@@ -12221,6 +12727,8 @@ mod tests {
                 stop_signal: None,
                 init: false,
                 mounts: Vec::new(),
+                user: None,
+                hosts: Vec::new(),
             },
             StackServiceSpec {
                 id: "slow-init".to_owned(),
@@ -12237,6 +12745,8 @@ mod tests {
                 stop_signal: None,
                 init: false,
                 mounts: Vec::new(),
+                user: None,
+                hosts: Vec::new(),
             },
             StackServiceSpec {
                 id: "web".to_owned(),
@@ -12253,6 +12763,8 @@ mod tests {
                 stop_signal: None,
                 init: false,
                 mounts: Vec::new(),
+                user: None,
+                hosts: Vec::new(),
             },
         ];
 
@@ -12316,6 +12828,19 @@ mod tests {
                     start_us: 35_000,
                 })
             }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let out = self.start_container(input)?;
+                Ok(ContainerStartGenOutcome {
+                    pid: out.pid,
+                    generation: 1,
+                    erofs_mount_us: out.erofs_mount_us,
+                    overlay_mount_us: out.overlay_mount_us,
+                    start_us: out.start_us,
+                })
+            }
         }
 
         let dir = short_temp_dir("hvm-dag-cap");
@@ -12360,6 +12885,8 @@ mod tests {
                 stop_signal: None,
                 init: false,
                 mounts: Vec::new(),
+                user: None,
+                hosts: Vec::new(),
             })
             .collect();
 
@@ -12424,6 +12951,19 @@ mod tests {
                     start_us: 25_000,
                 })
             }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let out = self.start_container(input)?;
+                Ok(ContainerStartGenOutcome {
+                    pid: out.pid,
+                    generation: 1,
+                    erofs_mount_us: out.erofs_mount_us,
+                    overlay_mount_us: out.overlay_mount_us,
+                    start_us: out.start_us,
+                })
+            }
         }
 
         let dir = short_temp_dir("hvm-dag-spst");
@@ -12464,6 +13004,8 @@ mod tests {
             stop_signal: None,
             init: false,
             mounts: Vec::new(),
+            user: None,
+            hosts: Vec::new(),
         };
         let mut manifest = sample_manifest();
         manifest.shares.clear();
@@ -12597,6 +13139,8 @@ mod tests {
             stop_signal: None,
             init: false,
             mounts: Vec::new(),
+            user: None,
+            hosts: Vec::new(),
         };
         let mut manifest = sample_manifest();
         manifest.shares.clear();
@@ -12810,6 +13354,19 @@ mod tests {
                     start_us: 1,
                 })
             }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let out = self.start_container(input)?;
+                Ok(ContainerStartGenOutcome {
+                    pid: out.pid,
+                    generation: 1,
+                    erofs_mount_us: out.erofs_mount_us,
+                    overlay_mount_us: out.overlay_mount_us,
+                    start_us: out.start_us,
+                })
+            }
             fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
                 self.stops.lock().unwrap().push(id.to_owned());
                 Ok(ContainerStopOutcome {
@@ -12889,6 +13446,8 @@ mod tests {
             stop_signal: None,
             init: false,
             mounts: Vec::new(),
+            user: None,
+            hosts: Vec::new(),
         };
         let mut manifest = sample_manifest();
         manifest.shares.clear();
@@ -13099,6 +13658,8 @@ mod tests {
             stop_signal: sig.map(ToOwned::to_owned),
             init: false,
             mounts: Vec::new(),
+            user: None,
+            hosts: Vec::new(),
         };
         let mut manifest = sample_manifest();
         manifest.shares.clear();
@@ -13318,6 +13879,8 @@ mod tests {
             stop_signal: None,
             init: false,
             mounts: Vec::new(),
+            user: None,
+            hosts: Vec::new(),
         };
         let mut manifest = sample_manifest();
         manifest.shares.clear();
@@ -13625,6 +14188,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -13641,6 +14206,8 @@ mod tests {
                     stop_signal: None,
                     init: true,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
             ],
         };
@@ -13886,6 +14453,8 @@ mod tests {
                     stop_signal: None,
                     init: false,
                     mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -13902,6 +14471,8 @@ mod tests {
                     stop_signal: None,
                     init: true,
                     mounts,
+                    user: None,
+                    hosts: Vec::new(),
                 },
             ],
         };
@@ -14094,6 +14665,483 @@ mod tests {
             vec!["cache".to_owned()]
         );
 
+        let _ = legacy_session.shutdown(false);
+        drop(legacy_session);
+        drop(legacy_stream);
+        l_server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_service_user_hosts_and_logs_validate_dispatch_and_fail_closed() {
+        use hack_vm_agent::container::ContainerLogsOutcome;
+        use std::os::unix::net::UnixListener;
+
+        type RecordedStart = (String, Option<String>, Vec<String>);
+
+        #[derive(Default)]
+        struct ConfigAndLogsMock {
+            started: Mutex<Vec<RecordedStart>>,
+            stopped: Mutex<Vec<String>>,
+            exec_workdirs: Mutex<Vec<String>>,
+        }
+        impl ContainerOps for ConfigAndLogsMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn exec_container(
+                &self,
+                input: &ContainerExecInput,
+            ) -> io::Result<ContainerExecOutcome> {
+                self.exec_workdirs
+                    .lock()
+                    .unwrap()
+                    .push(input.workdir.clone());
+                Ok(ContainerExecOutcome {
+                    exit_code: 0,
+                    stdout: input.workdir.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                    exec_us: 10,
+                })
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                self.started.lock().unwrap().push((
+                    input.id.clone(),
+                    input.user.clone(),
+                    input.hosts.clone(),
+                ));
+                Ok(ContainerStartOutcome {
+                    pid: 901,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let mut started = self.started.lock().unwrap();
+                started.push((input.id.clone(), input.user.clone(), input.hosts.clone()));
+                Ok(ContainerStartGenOutcome {
+                    pid: 901 + started.len() as u32,
+                    generation: started.len() as u64,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn stop_container_keep_state(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stopped.lock().unwrap().push(id.to_owned());
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 5,
+                })
+            }
+            fn logs_container(
+                &self,
+                id: &str,
+                _tail_lines: u32,
+                _max_bytes: u32,
+            ) -> io::Result<ContainerLogsOutcome> {
+                match id {
+                    "db" => Ok(ContainerLogsOutcome {
+                        stdout: b"database system is ready\n".to_vec(),
+                        stderr: Vec::new(),
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        stdout_dropped_bytes: 0,
+                        stderr_dropped_bytes: 0,
+                    }),
+                    "migrate" => Ok(ContainerLogsOutcome {
+                        stdout: b"applied 2 migrations\n".to_vec(),
+                        stderr: b"warn: slow query\n".to_vec(),
+                        stdout_truncated: true,
+                        stderr_truncated: false,
+                        stdout_dropped_bytes: 128,
+                        stderr_dropped_bytes: 0,
+                    }),
+                    _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+                }
+            }
+        }
+
+        let dir = short_temp_dir("hvm-cfg-logs");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let make_manifest = |user: Option<&str>, hosts: Vec<String>| StackManifest {
+            name: "cfg-stack".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: Some(dir.clone()),
+            agent: None,
+            owner_token: None,
+            disks: vec![StackDiskSpec {
+                id: "disk0".to_owned(),
+                path: dir.join("img.erofs"),
+                format: DiskFormat::Raw,
+                read_only: true,
+            }],
+            shares: Vec::new(),
+            services: vec![
+                StackServiceSpec {
+                    id: "db".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["postgres".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: Vec::new(),
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: Some("SIGINT".to_owned()),
+                    init: false,
+                    mounts: Vec::new(),
+                    user: user.map(ToOwned::to_owned),
+                    hosts,
+                },
+                StackServiceSpec {
+                    id: "migrate".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/bin/true".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: vec!["db".to_owned()],
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: None,
+                    init: false,
+                    mounts: Vec::new(),
+                    user: None,
+                    hosts: Vec::new(),
+                },
+            ],
+        };
+
+        // 1. Validation rejects root users, u32::MAX sentinel, invalid user specs, invalid/duplicate hosts,
+        //    and /etc bind mounts that would shadow synthesized /etc/hosts.
+        for bad_user in [
+            "",
+            "0",
+            "0:70",
+            "70:0",
+            "4294967295",
+            "4294967295:70",
+            "70:4294967295",
+            "root",
+            "postgres:root",
+            "bad user",
+        ] {
+            assert!(
+                make_manifest(Some(bad_user), Vec::new())
+                    .validate(&state_dir)
+                    .is_err(),
+                "user '{bad_user}' must be rejected"
+            );
+        }
+        // Explicit host aliases conflicting with `/etc` bind mounts are rejected during manifest
+        // validation, while manifests without explicit aliases validate cleanly so legacy agents
+        // without `CAP_CONTAINER_CONFIG` remain compatible.
+        let mut etc_explicit_shadow = make_manifest(None, vec!["db.internal".to_owned()]);
+        etc_explicit_shadow.shares.push(StackShareSpec {
+            tag: "etcshare".to_owned(),
+            host_path: dir.clone(),
+            guest_path: "/mnt/shares/etc".to_owned(),
+            readonly: true,
+        });
+        etc_explicit_shadow.services[0]
+            .mounts
+            .push(StackServiceMount {
+                source: "/mnt/shares/etc".to_owned(),
+                target: "/etc".to_owned(),
+                readonly: true,
+            });
+        assert!(
+            etc_explicit_shadow.validate(&state_dir).is_err(),
+            "/etc bind mount shadowing explicit /etc/hosts aliases must be rejected in validate"
+        );
+
+        let mut etc_auto_shadow = make_manifest(None, Vec::new());
+        etc_auto_shadow.shares.push(StackShareSpec {
+            tag: "etcshare".to_owned(),
+            host_path: dir.clone(),
+            guest_path: "/mnt/shares/etc".to_owned(),
+            readonly: true,
+        });
+        etc_auto_shadow.services[0].mounts.push(StackServiceMount {
+            source: "/mnt/shares/etc".to_owned(),
+            target: "/etc".to_owned(),
+            readonly: true,
+        });
+        etc_auto_shadow
+            .validate(&state_dir)
+            .expect("/etc bind mount without explicit aliases must validate for legacy agents");
+        assert!(
+            make_manifest(Some("postgres"), vec!["bad host".into()])
+                .validate(&state_dir)
+                .is_err()
+        );
+        assert!(
+            make_manifest(Some("postgres"), vec!["Alias".into(), "alias".into()])
+                .validate(&state_dir)
+                .is_err()
+        );
+
+        let valid_manifest = make_manifest(Some("postgres"), vec!["database.internal".into()]);
+        valid_manifest
+            .validate(&state_dir)
+            .expect("non-root user + extra host must validate");
+
+        // 2. Full capability agent receives automatic sibling hosts + explicit user & hosts.
+        let mock = Arc::new(ConfigAndLogsMock::default());
+        let sock = state_dir.join("agent.sock");
+        let agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000008301".to_owned(),
+                "00000000-0000-4000-8000-000000008302".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_bootstrap(Arc::new(MockBootstrap::default()))
+            .with_containers(mock.clone()),
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let agent_srv = Arc::clone(&agent);
+        let server = thread::spawn(move || {
+            let _ = serve_listener(listener, agent_srv);
+        });
+        let stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
+        let boot =
+            bootstrap_stack_session(&mut session, &valid_manifest, &[], Duration::from_secs(5))
+                .expect("bootstrap with user+hosts succeeds");
+        assert_eq!(boot.service_order, vec!["db", "migrate"]);
+        {
+            let seen = mock.started.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].0, "db");
+            assert_eq!(seen[0].1.as_deref(), Some("postgres"));
+            assert_eq!(
+                seen[0].2,
+                vec![
+                    "db".to_owned(),
+                    "migrate".to_owned(),
+                    "database.internal".to_owned()
+                ]
+            );
+            assert_eq!(seen[1].0, "migrate");
+            assert_eq!(seen[1].1, None);
+            assert_eq!(seen[1].2, vec!["db".to_owned(), "migrate".to_owned()]);
+        }
+
+        // 3. `stack_logs` fetches both running `db` and exited `migrate` services cleanly.
+        let live_state = StackState {
+            schema_version: 1,
+            name: valid_manifest.name.clone(),
+            worker_pid: std::process::id(),
+            worker_start_token: process_start_token(std::process::id()).unwrap_or(0),
+            proxy_pid: None,
+            proxy_start_token: None,
+            boot_uuid: session.boot.clone(),
+            incarnation_uuid: session.incarnation.clone(),
+            started_unix_ms: now_unix_ms(),
+            agent_sock: sock.clone(),
+            control_sock: state_dir.join("control.sock"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            admitted_manifest_sha256: None,
+            provisional: false,
+            service_order: vec!["db".to_owned(), "migrate".to_owned()],
+            services: boot.services,
+            forwards: Vec::new(),
+        };
+        write_atomic_json_file(&state_dir.join("stack-state.json"), &live_state, 0o600).unwrap();
+
+        let all_logs = stack_logs(&StackLogsOptions {
+            state_dir: state_dir.clone(),
+            service: None,
+            tail_lines: 50,
+            max_bytes: 4096,
+            timeout_ms: 5_000,
+        })
+        .expect("stack_logs all services succeeds");
+        assert_eq!(all_logs.name, "cfg-stack");
+        assert_eq!(all_logs.services.len(), 2);
+        assert_eq!(all_logs.services[0].service, "db");
+        assert_eq!(all_logs.services[0].stdout, "database system is ready\n");
+        assert_eq!(all_logs.services[1].service, "migrate");
+        assert_eq!(all_logs.services[1].stdout, "applied 2 migrations\n");
+        assert_eq!(all_logs.services[1].stderr, "warn: slow query\n");
+        assert!(all_logs.services[1].stdout_truncated);
+        assert_eq!(all_logs.services[1].stdout_dropped_bytes, 128);
+
+        let missing_err = stack_logs(&StackLogsOptions {
+            state_dir: state_dir.clone(),
+            service: Some("unknown".to_owned()),
+            tail_lines: 10,
+            max_bytes: 1024,
+            timeout_ms: 5_000,
+        })
+        .expect_err("explicit missing service must return an error");
+        assert!(missing_err.to_string().contains("not present"));
+
+        // `stack_exec` with empty workdir sends "" to inherit the container's configured workdir
+        // on CAP_CONTAINER_CONFIG agents, while explicit "/" still overrides.
+        let exec_inherit = stack_exec(&StackExecOptions {
+            state_dir: state_dir.clone(),
+            service: "db".to_owned(),
+            argv: vec!["pwd".to_owned()],
+            env: Vec::new(),
+            workdir: String::new(),
+            timeout_ms: 5_000,
+            max_output_bytes: 4096,
+        })
+        .expect("stack_exec with inherited workdir succeeds");
+        assert_eq!(exec_inherit.stdout, "");
+        let exec_explicit = stack_exec(&StackExecOptions {
+            state_dir: state_dir.clone(),
+            service: "db".to_owned(),
+            argv: vec!["pwd".to_owned()],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+            timeout_ms: 5_000,
+            max_output_bytes: 4096,
+        })
+        .expect("stack_exec with explicit workdir succeeds");
+        assert_eq!(exec_explicit.stdout, "/");
+        assert_eq!(
+            *mock.exec_workdirs.lock().unwrap(),
+            vec![String::new(), "/".to_owned()]
+        );
+
+        // 4. Legacy agent without CAP_CONTAINER_CONFIG fails closed with ZERO RPCs on bootstrap
+        //    and full restart, while restarting config-free sibling `migrate` still succeeds.
+        let legacy_caps = hack_vm_protocol::ALL_CAPABILITIES & !CAP_CONTAINER_CONFIG;
+        let legacy_mock = Arc::new(ConfigAndLogsMock::default());
+        let legacy_sock = dir.join("legacy.sock");
+        let legacy_agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000008303".to_owned(),
+                "00000000-0000-4000-8000-000000008304".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_bootstrap(Arc::new(MockBootstrap::default()))
+            .with_containers(legacy_mock.clone()),
+        );
+        let legacy_listener = UnixListener::bind(&legacy_sock).unwrap();
+        let l_agent_srv = Arc::clone(&legacy_agent);
+        let l_server = thread::spawn(move || {
+            let _ = serve_listener(legacy_listener, l_agent_srv);
+        });
+        let legacy_stream = connect_ready_agent(&legacy_sock, Duration::from_secs(2)).unwrap();
+        let mut legacy_session = Session::offer(
+            &legacy_stream,
+            Duration::from_secs(2),
+            (1, hack_vm_protocol::VERSION),
+            legacy_caps,
+        )
+        .unwrap();
+        assert!(!legacy_session.has_capability(CAP_CONTAINER_CONFIG));
+
+        let err = bootstrap_stack_session(
+            &mut legacy_session,
+            &valid_manifest,
+            &[],
+            Duration::from_secs(5),
+        )
+        .expect_err("bootstrap must fail closed without CAP_CONTAINER_CONFIG");
+        assert!(matches!(err, VmmError::MissingCapability { .. }));
+        assert!(legacy_mock.started.lock().unwrap().is_empty());
+
+        let mut restarted = Vec::new();
+        let err = restart_stack_session_until(
+            &mut legacy_session,
+            None,
+            &valid_manifest,
+            &[],
+            None,
+            Duration::from_secs(5),
+            None,
+            &mut |_| Ok(()),
+            &mut restarted,
+        )
+        .expect_err("restart must fail closed before stopping containers");
+        assert!(matches!(err, VmmError::MissingCapability { .. }));
+        assert!(legacy_mock.stopped.lock().unwrap().is_empty());
+
+        restart_stack_session_until(
+            &mut legacy_session,
+            None,
+            &valid_manifest,
+            &[],
+            Some("migrate"),
+            Duration::from_secs(5),
+            None,
+            &mut |_| Ok(()),
+            &mut restarted,
+        )
+        .expect("restarting config-free service on legacy agent succeeds");
+        assert_eq!(
+            *legacy_mock.stopped.lock().unwrap(),
+            vec!["migrate".to_owned()]
+        );
+
+        // 5. `/etc` bind mounts without explicit aliases succeed on legacy agents (no `/etc/hosts`
+        //    synthesis), while failing closed after negotiating `CAP_CONTAINER_CONFIG` before
+        //    starting or stopping any container.
+        let before_config_starts = mock.started.lock().unwrap().len();
+        let before_config_stops = mock.stopped.lock().unwrap().len();
+        let err =
+            bootstrap_stack_session(&mut session, &etc_auto_shadow, &[], Duration::from_secs(5))
+                .expect_err(
+                    "CAP_CONTAINER_CONFIG bootstrap must reject /etc mount with automatic hosts",
+                );
+        assert!(matches!(err, VmmError::InvalidInput { .. }));
+        assert_eq!(mock.started.lock().unwrap().len(), before_config_starts);
+
+        let mut restarted_etc = Vec::new();
+        let err = restart_stack_session_until(
+            &mut session,
+            None,
+            &etc_auto_shadow,
+            &[],
+            Some("db"),
+            Duration::from_secs(5),
+            None,
+            &mut |_| Ok(()),
+            &mut restarted_etc,
+        )
+        .expect_err("CAP_CONTAINER_CONFIG restart must reject /etc mount before stopping");
+        assert!(matches!(err, VmmError::InvalidInput { .. }));
+        assert_eq!(mock.stopped.lock().unwrap().len(), before_config_stops);
+
+        let legacy_etc_boot = bootstrap_stack_session(
+            &mut legacy_session,
+            &etc_auto_shadow,
+            &[],
+            Duration::from_secs(5),
+        )
+        .expect("legacy agent without CAP_CONTAINER_CONFIG must still allow /etc bind mounts");
+        assert_eq!(legacy_etc_boot.service_order, vec!["db", "migrate"]);
+        assert_eq!(legacy_mock.started.lock().unwrap().len(), 3);
+
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
         let _ = legacy_session.shutdown(false);
         drop(legacy_session);
         drop(legacy_stream);

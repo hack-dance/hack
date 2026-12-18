@@ -16,10 +16,11 @@ use hack_vm_agent::{
     system::SystemOps,
 };
 use hack_vm_protocol::{
-    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_INIT, CAP_CONTAINER_MOUNTS,
-    CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY,
-    CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerBindMount,
-    ContainerStopSignal, ContainerSummary, DaemonKind, DaemonLifecycle, Error, Request, Response,
+    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_CONFIG, CAP_CONTAINER_INIT,
+    CAP_CONTAINER_LOGS, CAP_CONTAINER_MOUNTS, CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL,
+    CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER,
+    CAP_SOCKETS, ContainerBindMount, ContainerStopSignal, ContainerSummary, DaemonKind,
+    DaemonLifecycle, Error, Request, Response,
     client::{
         ContainerExecSpec, ContainerRunSpec, ContainerStartSpec,
         ContainerWaitOutcome as ClientContainerWaitOutcome, DaemonState, GuestClient, Session,
@@ -620,6 +621,23 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
                 interval_ms: 20,
                 probe_timeout_ms: 50,
             },
+            Request::ContainerStartV2 {
+                id: "denied-web".into(),
+                erofs_devices: vec!["/dev/vda".into()],
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: "/".into(),
+                memory_max_mib: 64,
+                init: false,
+                mounts: vec![],
+                user: "postgres".into(),
+                hosts: vec!["db".into()],
+            },
+            Request::ContainerLogs {
+                id: "denied-web".into(),
+                tail_lines: 10,
+                max_bytes: 1024,
+            },
             Request::TcpForwardStart {
                 vsock_port: 5100,
                 guest_port: 8080,
@@ -657,7 +675,9 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
             | CAP_CONTAINER_STOP_SIGNAL
             | CAP_CONTAINER_WAIT_READY
             | CAP_CONTAINER_INIT
-            | CAP_CONTAINER_MOUNTS,
+            | CAP_CONTAINER_MOUNTS
+            | CAP_CONTAINER_LOGS
+            | CAP_CONTAINER_CONFIG,
         ALL_CAPABILITIES
     );
 
@@ -1669,4 +1689,123 @@ fn container_start_with_mounts_authorizes_registered_shares_and_enforces_readonl
     assert_eq!(seen[0].2[1].target, "/var/lib/postgresql/data");
     assert!(!seen[0].2[1].readonly);
     assert!(seen[0].2[1].expected_root_dev_ino.is_some());
+}
+
+#[test]
+fn container_start_v2_and_logs_round_trip_over_protocol() {
+    use hack_vm_agent::container::ContainerLogsOutcome;
+    use hack_vm_protocol::{CAP_CONTAINER_CONFIG, CAP_CONTAINER_LOGS};
+
+    struct CaptureV2Runtime {
+        starts: Mutex<Vec<ContainerStartInput>>,
+    }
+    impl ContainerOps for CaptureV2Runtime {
+        fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn start_container_gen(
+            &self,
+            input: &ContainerStartInput,
+        ) -> io::Result<ContainerStartGenOutcome> {
+            let mut starts = self.starts.lock().unwrap();
+            starts.push(input.clone());
+            Ok(ContainerStartGenOutcome {
+                pid: 99,
+                generation: starts.len() as u64,
+                erofs_mount_us: 10,
+                overlay_mount_us: 20,
+                start_us: 30,
+            })
+        }
+        fn logs_container(
+            &self,
+            id: &str,
+            _tail_lines: u32,
+            _max_bytes: u32,
+        ) -> io::Result<ContainerLogsOutcome> {
+            if id == "absent" {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            Ok(ContainerLogsOutcome {
+                stdout: b"ready on :5432\n".to_vec(),
+                stderr: b"notice: init\n".to_vec(),
+                stdout_truncated: false,
+                stderr_truncated: true,
+                stdout_dropped_bytes: 0,
+                stderr_dropped_bytes: 128,
+            })
+        }
+    }
+
+    let env = TestEnv::new("v2-config-logs");
+    let runtime = Arc::new(CaptureV2Runtime {
+        starts: Mutex::new(Vec::new()),
+    });
+    let agent = Arc::new(
+        Agent::from_proc(env.clone())
+            .unwrap()
+            .with_bootstrap(env.clone())
+            .with_containers(runtime.clone()),
+    );
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let server_agent = agent.clone();
+    let server_thread = thread::spawn(move || serve_connection(server_stream, &server_agent));
+
+    let mut session = Session::negotiate(&client_stream, Duration::from_secs(2)).unwrap();
+    assert!(session.has_capability(CAP_CONTAINER_CONFIG));
+    assert!(session.has_capability(CAP_CONTAINER_LOGS));
+
+    let data_mount = env.root.join("shares/data");
+    let data_mount_str = data_mount.to_str().unwrap().to_owned();
+    session
+        .configure_mount("data", &data_mount_str, false)
+        .unwrap();
+
+    let started = session
+        .container_start_v2(
+            ContainerStartSpec {
+                id: "db".into(),
+                erofs_devices: vec!["/dev/vda".into()],
+                argv: vec!["postgres".into()],
+                env: vec!["POSTGRES_PASSWORD=secret".into()],
+                workdir: "/".into(),
+                memory_max_mib: 256,
+            },
+            true,
+            vec![ContainerBindMount {
+                source: data_mount_str.clone(),
+                target: "/var/lib/postgresql/data".into(),
+                readonly: false,
+            }],
+            Some("postgres".into()),
+            vec!["db".into(), "cache".into(), "web".into()],
+        )
+        .unwrap();
+    assert_eq!(started.id, "db");
+    assert_eq!(started.generation, 1);
+
+    let logs = session.container_logs("db", 50, 4096).unwrap().unwrap();
+    assert_eq!(logs.id, "db");
+    assert_eq!(logs.stdout, b"ready on :5432\n");
+    assert_eq!(logs.stderr, b"notice: init\n");
+    assert!(!logs.stdout_truncated);
+    assert!(logs.stderr_truncated);
+    assert_eq!(logs.stdout_dropped_bytes, 0);
+    assert_eq!(logs.stderr_dropped_bytes, 128);
+
+    assert_eq!(session.container_logs("absent", 50, 4096).unwrap(), None);
+
+    drop(session);
+    drop(client_stream);
+    server_thread.join().unwrap();
+
+    let starts = runtime.starts.lock().unwrap();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].user.as_deref(), Some("postgres"));
+    assert_eq!(
+        starts[0].hosts,
+        vec!["db".to_owned(), "cache".to_owned(), "web".to_owned()]
+    );
+    assert!(starts[0].init);
+    assert_eq!(starts[0].mounts.len(), 1);
 }

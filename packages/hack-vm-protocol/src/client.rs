@@ -398,6 +398,26 @@ pub struct ContainerThawResult {
     pub elapsed_us: u64,
 }
 
+/// Bounded recent stdout/stderr log snapshot returned by `Session::container_logs`
+/// (`CAP_CONTAINER | CAP_CONTAINER_LOGS`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerLogs {
+    /// Target container identifier.
+    pub id: String,
+    /// Trailing stdout bytes captured from the container's bounded ring buffer.
+    pub stdout: Vec<u8>,
+    /// Trailing stderr bytes captured from the container's bounded ring buffer.
+    pub stderr: Vec<u8>,
+    /// True when older stdout bytes were evicted or trimmed by tail/byte limits.
+    pub stdout_truncated: bool,
+    /// True when older stderr bytes were evicted or trimmed by tail/byte limits.
+    pub stderr_truncated: bool,
+    /// Total stdout bytes evicted from the container's ring buffer since start.
+    pub stdout_dropped_bytes: u64,
+    /// Total stderr bytes evicted from the container's ring buffer since start.
+    pub stderr_dropped_bytes: u64,
+}
+
 /// Outcome returned by `Session::container_stop` (`CAP_CONTAINER`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerStopped {
@@ -1184,6 +1204,99 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Start a persistent isolated container on EROFS + OverlayFS with optional PID-1 init shim,
+    /// per-container directory bind mounts, optional non-root `user`, and loopback `/etc/hosts`
+    /// service aliases (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG`, plus
+    /// `CAP_CONTAINER_INIT` when `init` is `true` and `CAP_CONTAINER_MOUNTS` when `mounts` is
+    /// non-empty).
+    pub fn container_start_v2(
+        &mut self,
+        spec: ContainerStartSpec,
+        init: bool,
+        mounts: Vec<crate::ContainerBindMount>,
+        user: Option<String>,
+        hosts: Vec<String>,
+    ) -> Result<ContainerStartedGen, Error> {
+        let requested_id = spec.id.clone();
+        let req = Request::ContainerStartV2 {
+            id: spec.id,
+            erofs_devices: spec.erofs_devices,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            memory_max_mib: spec.memory_max_mib,
+            init,
+            mounts,
+            user: user.unwrap_or_default(),
+            hosts,
+        };
+        match self.execute(&req)? {
+            Response::ContainerStartedGen {
+                id,
+                pid,
+                generation,
+                erofs_mount_us,
+                overlay_mount_us,
+                start_us,
+            } => {
+                if id != requested_id || pid == 0 || generation == 0 {
+                    return Err(Error::Invalid);
+                }
+                Ok(ContainerStartedGen {
+                    id,
+                    pid,
+                    generation,
+                    erofs_mount_us,
+                    overlay_mount_us,
+                    start_us,
+                })
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Query bounded recent stdout/stderr logs for a managed persistent container (running or
+    /// exited, `CAP_CONTAINER | CAP_CONTAINER_LOGS`). Returns `Ok(None)` when the container is
+    /// absent.
+    pub fn container_logs(
+        &mut self,
+        id: impl Into<String>,
+        tail_lines: u32,
+        max_bytes: u32,
+    ) -> Result<Option<ContainerLogs>, Error> {
+        let requested_id = id.into();
+        match self.execute(&Request::ContainerLogs {
+            id: requested_id.clone(),
+            tail_lines,
+            max_bytes,
+        })? {
+            Response::ContainerLogsResult {
+                id,
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+                stdout_dropped_bytes,
+                stderr_dropped_bytes,
+            } => {
+                if id != requested_id {
+                    return Err(Error::Invalid);
+                }
+                Ok(Some(ContainerLogs {
+                    id,
+                    stdout,
+                    stderr,
+                    stdout_truncated,
+                    stderr_truncated,
+                    stdout_dropped_bytes,
+                    stderr_dropped_bytes,
+                }))
+            }
+            Response::Absent {} => Ok(None),
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// Block up to `timeout_ms` (`1..=30_000`) waiting for persistent container `(id, generation)`
     /// (`generation >= 1`) to exit (`CAP_CONTAINER | CAP_CONTAINER_WAIT`).
     pub fn container_wait(
@@ -1481,6 +1594,8 @@ impl GuestClient for Session<'_> {
             | Request::ContainerStartGen { .. }
             | Request::ContainerStartInit { .. }
             | Request::ContainerStartWithMounts { .. }
+            | Request::ContainerStartV2 { .. }
+            | Request::ContainerLogs { .. }
             | Request::ContainerWait { .. }
             | Request::ContainerStopWithSignal { .. }
             | Request::ContainerStopKeepStateWithSignal { .. }

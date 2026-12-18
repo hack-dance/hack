@@ -25,10 +25,11 @@ use hack_vmm::{
     preflight::discover_libkrun,
     stack_runner::{
         DEFAULT_STACK_DOWN_TIMEOUT, DEFAULT_STACK_EXEC_MAX_OUTPUT_BYTES,
-        DEFAULT_STACK_EXEC_TIMEOUT_MS, DEFAULT_STACK_UP_TIMEOUT, StackDownOptions,
-        StackExecOptions, StackRestartOptions, StackServiceToggleOptions, StackUpOptions,
-        run_port_proxy, run_port_proxy_with_ready_fd, run_stack_worker, stack_down, stack_exec,
-        stack_freeze, stack_ps, stack_restart, stack_thaw, stack_up,
+        DEFAULT_STACK_EXEC_TIMEOUT_MS, DEFAULT_STACK_LOGS_MAX_BYTES, DEFAULT_STACK_LOGS_TAIL_LINES,
+        DEFAULT_STACK_LOGS_TIMEOUT_MS, DEFAULT_STACK_UP_TIMEOUT, StackDownOptions,
+        StackExecOptions, StackLogsOptions, StackRestartOptions, StackServiceToggleOptions,
+        StackUpOptions, run_port_proxy, run_port_proxy_with_ready_fd, run_stack_worker, stack_down,
+        stack_exec, stack_freeze, stack_logs, stack_ps, stack_restart, stack_thaw, stack_up,
     },
 };
 use serde::Serialize;
@@ -160,6 +161,7 @@ enum StackCommand {
         state_dir: PathBuf,
     },
     Exec(StackExecOptions),
+    Logs(StackLogsOptions),
     Freeze(StackServiceToggleOptions),
     Thaw(StackServiceToggleOptions),
     Restart {
@@ -1469,7 +1471,9 @@ where
         "exec" => {
             let mut state_dir: Option<PathBuf> = None;
             let mut service: Option<String> = None;
-            let mut workdir = DEFAULT_CONTAINER_WORKDIR.to_owned();
+            // Empty workdir inherits the running container's configured working directory on
+            // CAP_CONTAINER_CONFIG agents (falling back to "/" on legacy agents).
+            let mut workdir = String::new();
             let mut env: Vec<String> = Vec::new();
             let mut timeout_ms = DEFAULT_STACK_EXEC_TIMEOUT_MS;
             let mut max_output_bytes = DEFAULT_STACK_EXEC_MAX_OUTPUT_BYTES;
@@ -1553,6 +1557,75 @@ where
                     workdir,
                     timeout_ms,
                     max_output_bytes,
+                }),
+                json,
+            })
+        }
+        "logs" => {
+            let mut state_dir: Option<PathBuf> = None;
+            let mut service: Option<String> = None;
+            let mut tail_lines = DEFAULT_STACK_LOGS_TAIL_LINES;
+            let mut max_bytes = DEFAULT_STACK_LOGS_MAX_BYTES;
+            let mut timeout_ms = DEFAULT_STACK_LOGS_TIMEOUT_MS;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--state-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--state-dir'".to_owned())?;
+                        state_dir = Some(PathBuf::from(val));
+                    }
+                    "--service" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing service id after '--service'".to_owned())?;
+                        service = Some(val);
+                    }
+                    "--tail" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing line count after '--tail'".to_owned())?;
+                        tail_lines = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid '--tail' value: '{val}'"))?;
+                    }
+                    "--max-bytes" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing byte count after '--max-bytes'".to_owned())?;
+                        max_bytes = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid '--max-bytes' value: '{val}'"))?;
+                        if max_bytes == 0 {
+                            return Err("'--max-bytes' must be greater than zero".to_owned());
+                        }
+                    }
+                    "--timeout-ms" => {
+                        let val = iter.next().ok_or_else(|| {
+                            "missing milliseconds after '--timeout-ms'".to_owned()
+                        })?;
+                        let parsed = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid '--timeout-ms' value: '{val}'"))?;
+                        if parsed == 0 {
+                            return Err("'--timeout-ms' must be greater than zero".to_owned());
+                        }
+                        timeout_ms = parsed;
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'stack logs': {other}")),
+                }
+            }
+            let state_dir = state_dir
+                .ok_or_else(|| "required flag '--state-dir <dir>' was not provided".to_owned())?;
+            Ok(Command::Stack {
+                subcommand: StackCommand::Logs(StackLogsOptions {
+                    state_dir,
+                    service,
+                    tail_lines,
+                    max_bytes,
+                    timeout_ms,
                 }),
                 json,
             })
@@ -1663,7 +1736,7 @@ where
             })
         }
         other => Err(format!(
-            "unknown stack subcommand '{other}'; expected up, ps, exec, freeze, thaw, restart, or down"
+            "unknown stack subcommand '{other}'; expected up, ps, exec, logs, freeze, thaw, restart, or down"
         )),
     }
 }
@@ -2410,6 +2483,35 @@ fn run_stack_command(cmd: StackCommand, json: bool) -> Result<(String, ExitCode)
             }
             let code = u8::try_from(report.exit_code).map_or(ExitCode::FAILURE, ExitCode::from);
             Ok((out, code))
+        }
+        StackCommand::Logs(opts) => {
+            let report = stack_logs(&opts)?;
+            if json {
+                return Ok((
+                    serialize_pretty_json(&report, "serializing stack logs report")?,
+                    ExitCode::SUCCESS,
+                ));
+            }
+            let mut out = String::new();
+            let multi = report.services.len() > 1;
+            for entry in &report.services {
+                if multi {
+                    out.push_str(&format!("==> {} <==\n", entry.service));
+                }
+                if !entry.stdout.is_empty() {
+                    out.push_str(&entry.stdout);
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                if !entry.stderr.is_empty() {
+                    out.push_str(&entry.stderr);
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
+            Ok((out, ExitCode::SUCCESS))
         }
         StackCommand::Freeze(opts) => {
             let report = stack_freeze(&opts)?;
@@ -3434,6 +3536,34 @@ mod tests {
                 subcommand: StackCommand::Ps {
                     state_dir: PathBuf::from("/tmp/st"),
                 },
+                json: true,
+            })
+        );
+
+        assert_eq!(
+            parse_args([
+                "stack".to_owned(),
+                "logs".to_owned(),
+                "--state-dir".to_owned(),
+                "/tmp/st".to_owned(),
+                "--service".to_owned(),
+                "db".to_owned(),
+                "--tail".to_owned(),
+                "50".to_owned(),
+                "--max-bytes".to_owned(),
+                "8192".to_owned(),
+                "--timeout-ms".to_owned(),
+                "4000".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::Stack {
+                subcommand: StackCommand::Logs(StackLogsOptions {
+                    state_dir: PathBuf::from("/tmp/st"),
+                    service: Some("db".to_owned()),
+                    tail_lines: 50,
+                    max_bytes: 8192,
+                    timeout_ms: 4000,
+                }),
                 json: true,
             })
         );

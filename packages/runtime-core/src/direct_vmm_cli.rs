@@ -140,6 +140,71 @@ pub fn dispatch(
                 candidate, project, service, &argv, workdir, &env, timeout_ms,
             )
         }
+        ["logs", rest @ ..] => {
+            let mut project = None;
+            let mut service = None;
+            let mut tail_lines: Option<u32> = None;
+            let mut max_bytes: Option<u32> = None;
+            let mut timeout_ms: u64 = 10_000;
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx] {
+                    "--project" => {
+                        project = Some(next_arg(rest, &mut idx, "--project")?);
+                    }
+                    "--service" => {
+                        service = Some(next_arg(rest, &mut idx, "--service")?);
+                    }
+                    "--tail" => {
+                        tail_lines =
+                            Some(next_arg(rest, &mut idx, "--tail")?.parse::<u32>().map_err(
+                                |_| {
+                                    CandidateError::new("invalid_argument", "Invalid --tail value.")
+                                },
+                            )?);
+                    }
+                    "--max-bytes" => {
+                        max_bytes = Some(
+                            next_arg(rest, &mut idx, "--max-bytes")?
+                                .parse::<u32>()
+                                .map_err(|_| {
+                                    CandidateError::new(
+                                        "invalid_argument",
+                                        "Invalid --max-bytes value.",
+                                    )
+                                })?,
+                        );
+                    }
+                    "--timeout-ms" => {
+                        timeout_ms = next_arg(rest, &mut idx, "--timeout-ms")?
+                            .parse::<u64>()
+                            .map_err(|_| {
+                                CandidateError::new(
+                                    "invalid_argument",
+                                    "Invalid --timeout-ms value.",
+                                )
+                            })?;
+                    }
+                    "--json" => {}
+                    other => {
+                        return Err(CandidateError::new(
+                            "invalid_argument",
+                            format!("Unknown direct-vmm logs option '{other}'."),
+                        ));
+                    }
+                }
+                idx += 1;
+            }
+            let project = project.ok_or_else(|| {
+                CandidateError::new(
+                    "invalid_argument",
+                    "direct-vmm logs requires --project <id>.",
+                )
+            })?;
+            runtime.logs(
+                candidate, project, service, tail_lines, max_bytes, timeout_ms,
+            )
+        }
         ["restart", rest @ ..] => {
             let mut project = None;
             let mut service = None;
@@ -228,7 +293,7 @@ pub fn dispatch(
         }
         _ => Err(CandidateError::new(
             "invalid_argument",
-            "Usage: direct-vmm up|ps|exec|restart|freeze|thaw|down --project <id> ...",
+            "Usage: direct-vmm up|ps|exec|logs|restart|freeze|thaw|down --project <id> ...",
         )),
     }
 }

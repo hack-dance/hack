@@ -95,6 +95,10 @@ pub struct DirectVmmServiceSpec {
     pub init: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<ServiceMountSpec>,
+    /// Optional additional loopback `/etc/hosts` aliases (`127.0.0.1 <alias>`) added alongside
+    /// automatic stack sibling service names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_hosts: Vec<String>,
 }
 
 fn default_service_memory_mib() -> u32 {
@@ -133,6 +137,16 @@ pub struct CompiledStackService {
     pub init: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<ServiceMountSpec>,
+    /// Optional non-root user specification (`uid`, `uid:gid`, `name`, or `name:group`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Optional explicit extra loopback `/etc/hosts` aliases (`extra_hosts`).
+    ///
+    /// Automatic sibling service names are added by `hack-vmm` after negotiating
+    /// `CAP_CONTAINER_CONFIG`, keeping compiled manifests without explicit `extra_hosts` or `user`
+    /// compatible with legacy guest agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 /// Complete per-project manifest consumed by `hack-vmm stack up --manifest <path>`.
@@ -192,8 +206,155 @@ pub(crate) fn user_spec_requests_root(raw: &str) -> bool {
         Some((u, g)) => (u.trim(), Some(g.trim())),
         None => (trimmed, None),
     };
-    let is_root_token = |tok: &str| tok == "0" || tok.eq_ignore_ascii_case("root");
+    let is_root_token = |tok: &str| {
+        tok.eq_ignore_ascii_case("root")
+            || (tok.bytes().all(|b| b.is_ascii_digit()) && tok.parse::<u32>() == Ok(0))
+    };
     is_root_token(user_part) || group_part.is_some_and(is_root_token)
+}
+
+fn is_valid_nonroot_user_token(tok: &str) -> bool {
+    if tok.is_empty() || tok.len() > 63 || tok.eq_ignore_ascii_case("root") {
+        return false;
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+        // Reject both 0 (root) and u32::MAX (Linux setresuid/setresgid unchanged-credential sentinel -1).
+        return tok.parse::<u32>().is_ok_and(|id| id > 0 && id < u32::MAX);
+    }
+    let first = tok.as_bytes()[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    tok.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn is_valid_nonroot_user_spec(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 128 {
+        return false;
+    }
+    match raw.split_once(':') {
+        Some((u, g)) => {
+            !g.contains(':') && is_valid_nonroot_user_token(u) && is_valid_nonroot_user_token(g)
+        }
+        None => is_valid_nonroot_user_token(raw),
+    }
+}
+
+fn is_valid_host_alias(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+fn resolve_service_user(
+    svc: &DirectVmmServiceSpec,
+    defaults: Option<&OciImageDefaults>,
+) -> Result<Option<String>, String> {
+    if let Some(raw) = svc.user.as_deref() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if user_spec_requests_root(trimmed) {
+            return Err(format!(
+                "service '{}' explicitly requests root user '{trimmed}' (direct containers run unprivileged)",
+                svc.id
+            ));
+        }
+        if !is_valid_nonroot_user_spec(trimmed) {
+            return Err(format!(
+                "service '{}' specifies invalid user '{trimmed}'",
+                svc.id
+            ));
+        }
+        return Ok(Some(trimmed.to_owned()));
+    }
+    if let Some(raw) = defaults.and_then(|d| d.user.as_deref()) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || user_spec_requests_root(trimmed) {
+            // Stock images with empty or root OCI User default to hardened unprivileged 65534:65534.
+            return Ok(None);
+        }
+        if !is_valid_nonroot_user_spec(trimmed) {
+            return Err(format!(
+                "service '{}' image declares invalid OCI User '{trimmed}'",
+                svc.id
+            ));
+        }
+        return Ok(Some(trimmed.to_owned()));
+    }
+    Ok(None)
+}
+
+fn resolve_service_hosts(
+    services: &[DirectVmmServiceSpec],
+    svc: &DirectVmmServiceSpec,
+) -> Result<Vec<String>, String> {
+    let mut effective_hosts: Vec<String> = Vec::new();
+    let mut push_effective = |candidate: &str| {
+        if is_valid_host_alias(candidate)
+            && !effective_hosts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(candidate))
+        {
+            effective_hosts.push(candidate.to_owned());
+        }
+    };
+    for sibling in services {
+        push_effective(&sibling.id);
+    }
+    let mut explicit_hosts: Vec<String> = Vec::with_capacity(svc.extra_hosts.len());
+    for (idx, extra) in svc.extra_hosts.iter().enumerate() {
+        if !is_valid_host_alias(extra) {
+            return Err(format!(
+                "service '{}' specifies invalid extra_hosts alias '{extra}'",
+                svc.id
+            ));
+        }
+        if svc.extra_hosts[..idx]
+            .iter()
+            .any(|prev| prev.eq_ignore_ascii_case(extra))
+        {
+            return Err(format!(
+                "service '{}' specifies duplicate extra_hosts alias '{extra}'",
+                svc.id
+            ));
+        }
+        push_effective(extra);
+        explicit_hosts.push(extra.clone());
+    }
+    if effective_hosts.len() > 64 {
+        return Err(format!(
+            "service '{}' effective host aliases ({}) exceed maximum of 64",
+            svc.id,
+            effective_hosts.len()
+        ));
+    }
+    if !explicit_hosts.is_empty()
+        && svc
+            .mounts
+            .iter()
+            .any(|m| m.target == "/etc" || m.target == "/etc/hosts")
+    {
+        return Err(format!(
+            "service '{}' bind mount targeting '/etc' conflicts with explicit extra_hosts aliases",
+            svc.id
+        ));
+    }
+    // Emit only explicit `extra_hosts` so manifests without explicit host overrides remain
+    // compatible with legacy guest agents lacking `CAP_CONTAINER_CONFIG`; `hack-vmm` adds
+    // automatic sibling service names once `CAP_CONTAINER_CONFIG` is negotiated.
+    Ok(explicit_hosts)
 }
 
 /// Canonicalize an OCI or Compose stop signal name/number into the exact signal names accepted by
@@ -369,15 +530,13 @@ fn classify_project_eligibility_inner(
         if svc.image_ref.trim().is_empty() {
             reasons.push(format!("service '{}' has no OCI image reference", svc.id));
         }
-        if let Some(raw_user) = svc.user.as_deref() {
-            if user_spec_requests_root(raw_user) {
-                reasons.push(format!(
-                    "service '{}' explicitly requests root user '{raw_user}' (direct containers run unprivileged)",
-                    svc.id
-                ));
-            }
-        }
         let defaults = plan_defaults.get(svc.image_ref.as_str()).copied().flatten();
+        if let Err(reason) = resolve_service_user(svc, defaults) {
+            reasons.push(reason);
+        }
+        if let Err(reason) = resolve_service_hosts(services, svc) {
+            reasons.push(reason);
+        }
         let resolved_argv = resolve_service_argv(svc, defaults);
         if resolved_argv.is_empty() {
             reasons.push(format!("service '{}' has no resolved command argv", svc.id));
@@ -515,6 +674,10 @@ fn compile_stack_manifest_inner(
         let workdir = resolve_service_workdir(svc, *defaults);
         let stop_signal = resolve_service_stop_signal(svc, *defaults)
             .map_err(|reason| CandidateError::new("direct_vmm_invalid_stop_signal", reason))?;
+        let user = resolve_service_user(svc, *defaults)
+            .map_err(|reason| CandidateError::new("direct_vmm_invalid_user", reason))?;
+        let hosts = resolve_service_hosts(services, svc)
+            .map_err(|reason| CandidateError::new("direct_vmm_invalid_hosts", reason))?;
 
         compiled.push(CompiledStackService {
             id: svc.id.clone(),
@@ -531,6 +694,8 @@ fn compile_stack_manifest_inner(
             stop_signal,
             init: svc.init,
             mounts: svc.mounts.clone(),
+            user,
+            hosts,
         });
     }
 
@@ -711,6 +876,7 @@ mod tests {
                     target: "/app".to_owned(),
                     read_only: true,
                 }],
+                extra_hosts: vec!["app.internal".to_owned()],
             },
             DirectVmmServiceSpec {
                 id: "redis".to_owned(),
@@ -732,6 +898,7 @@ mod tests {
                 stop_signal: Some("SIGINT".to_owned()),
                 init: false,
                 mounts: Vec::new(),
+                extra_hosts: Vec::new(),
             },
         ];
         let manifest = compile_stack_manifest(
@@ -764,8 +931,13 @@ mod tests {
         );
         assert_eq!(consumed.services[0].stop_signal.as_deref(), Some("SIGINT"));
         assert!(!consumed.services[0].init);
+        assert_eq!(consumed.services[0].user, None);
+        // Only explicit `extra_hosts` are serialized so manifests without overrides stay legacy-compatible;
+        // `hack-vmm` automatically injects sibling service names after negotiating `CAP_CONTAINER_CONFIG`.
+        assert!(consumed.services[0].hosts.is_empty());
         assert_eq!(consumed.services[1].id, "web");
         assert!(consumed.services[1].init);
+        assert_eq!(consumed.services[1].hosts, vec!["app.internal"]);
         assert_eq!(consumed.services[1].mounts.len(), 1);
         assert_eq!(consumed.services[1].mounts[0].source, "/src");
         assert_eq!(consumed.services[1].mounts[0].target, "/app");
@@ -813,6 +985,7 @@ mod tests {
             stop_signal: None,
             init: false,
             mounts: Vec::new(),
+            extra_hosts: Vec::new(),
         }];
         assert!(matches!(
             classify_project_eligibility(&build_svc),
@@ -840,6 +1013,7 @@ mod tests {
                 stop_signal: None,
                 init: false,
                 mounts: Vec::new(),
+                extra_hosts: Vec::new(),
             },
             DirectVmmServiceSpec {
                 id: "b".to_owned(),
@@ -861,6 +1035,7 @@ mod tests {
                 stop_signal: None,
                 init: false,
                 mounts: Vec::new(),
+                extra_hosts: Vec::new(),
             },
         ];
         let err = compile_stack_manifest(
@@ -905,6 +1080,7 @@ mod tests {
             stop_signal: None,
             init: false,
             mounts: Vec::new(),
+            extra_hosts: Vec::new(),
         }];
 
         let manifest = compile_stack_manifest_with_agent(
@@ -931,6 +1107,8 @@ mod tests {
         );
         assert_eq!(manifest.services[0].workdir, "/data");
         assert_eq!(manifest.services[0].stop_signal.as_deref(), Some("SIGINT"));
+        assert_eq!(manifest.services[0].user.as_deref(), Some("999:999"));
+        assert!(manifest.services[0].hosts.is_empty());
         assert!(
             manifest.services[0]
                 .env
@@ -977,8 +1155,18 @@ mod tests {
         assert!(m2.rootfs_dir.is_none());
         assert_eq!(m2.services[0].argv, vec!["/bin/custom"]);
 
-        // Explicit root user requests must be rejected as ineligible.
-        for bad_user in ["0", "0:0", "root", "root:root", "1000:0", "postgres:root"] {
+        // Explicit root user and Linux u32::MAX (-1) sentinel requests must be rejected as ineligible.
+        for bad_user in [
+            "0",
+            "0:0",
+            "4294967295",
+            "4294967295:70",
+            "70:4294967295",
+            "root",
+            "root:root",
+            "1000:0",
+            "postgres:root",
+        ] {
             let mut root_svc = entry_override.clone();
             root_svc[0].user = Some(bad_user.to_owned());
             assert!(
@@ -989,5 +1177,83 @@ mod tests {
                 "expected user '{bad_user}' to be ineligible"
             );
         }
+
+        // OCI image default `User: "root"` maps to `None` (hardened unprivileged default), while
+        // non-root OCI image default `User: "postgres"` is inherited when Compose omits `user`.
+        let mut plan_with_users = sample_plan();
+        plan_with_users.images[0].defaults.as_mut().unwrap().user = Some("root".to_owned());
+        let mut no_compose_user = entry_override.clone();
+        no_compose_user[0].user = None;
+        let m_root_oci = compile_stack_manifest_with_agent(
+            "root-oci-user",
+            2,
+            512,
+            Path::new("/abs/hack-vm-agent"),
+            &plan_with_users,
+            Vec::new(),
+            &no_compose_user,
+        )
+        .unwrap();
+        assert_eq!(m_root_oci.services[0].user, None);
+
+        plan_with_users.images[0].defaults.as_mut().unwrap().user = Some("postgres".to_owned());
+        let m_nonroot_oci = compile_stack_manifest_with_agent(
+            "nonroot-oci-user",
+            2,
+            512,
+            Path::new("/abs/hack-vm-agent"),
+            &plan_with_users,
+            Vec::new(),
+            &no_compose_user,
+        )
+        .unwrap();
+        assert_eq!(m_nonroot_oci.services[0].user.as_deref(), Some("postgres"));
+
+        // `/etc` bind mounts without explicit `extra_hosts` remain eligible and compile cleanly
+        // so legacy agents lacking `CAP_CONTAINER_CONFIG` stay compatible; explicit `extra_hosts`
+        // conflicting with `/etc` or `/etc/hosts` bind mounts are rejected immediately.
+        let mut etc_legacy = entry_override.clone();
+        etc_legacy[0].user = None;
+        etc_legacy[0].extra_hosts.clear();
+        etc_legacy[0].mounts.push(ServiceMountSpec {
+            source: "/mnt/etc".to_owned(),
+            target: "/etc".to_owned(),
+            read_only: true,
+        });
+        assert_eq!(
+            classify_project_eligibility_with_plan(&etc_legacy, &sample_plan()),
+            DirectVmmEligibility::Eligible
+        );
+        let compiled_etc_legacy = compile_stack_manifest_with_agent(
+            "etc-legacy",
+            2,
+            512,
+            Path::new("/abs/hack-vm-agent"),
+            &sample_plan(),
+            Vec::new(),
+            &etc_legacy,
+        )
+        .expect("/etc bind mount without explicit extra_hosts must compile");
+        assert!(compiled_etc_legacy.services[0].hosts.is_empty());
+
+        let mut etc_explicit = etc_legacy;
+        etc_explicit[0].extra_hosts = vec!["db.internal".to_owned()];
+        assert!(matches!(
+            classify_project_eligibility_with_plan(&etc_explicit, &sample_plan()),
+            DirectVmmEligibility::FallbackToHackVmmPool { .. }
+        ));
+        assert!(
+            compile_stack_manifest_with_agent(
+                "etc-explicit",
+                2,
+                512,
+                Path::new("/abs/hack-vm-agent"),
+                &sample_plan(),
+                Vec::new(),
+                &etc_explicit,
+            )
+            .is_err(),
+            "/etc bind mount with explicit extra_hosts must be rejected"
+        );
     }
 }

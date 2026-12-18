@@ -47,9 +47,10 @@ struct TempDir {
 impl TempDir {
     fn new(prefix: &str) -> Self {
         let base = if Path::new("/tmp").is_dir() {
-            PathBuf::from("/tmp")
+            fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
         } else {
-            std::env::temp_dir()
+            let dir = std::env::temp_dir();
+            fs::canonicalize(&dir).unwrap_or(dir)
         };
         let seq = NEXT_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("{prefix}-{}-{seq}", std::process::id()));

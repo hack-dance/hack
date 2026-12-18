@@ -23,7 +23,7 @@ pub use image_ingest::{
 };
 pub use stack_plan::{
     DirectVmmEligibility, DirectVmmServiceSpec, DirectVmmStackManifest, PortForwardMapping,
-    ServiceMountSpec, ShareMountSpec, classify_project_eligibility,
+    ServiceHealthTiming, ServiceMountSpec, ShareMountSpec, classify_project_eligibility,
     classify_project_eligibility_with_plan, compile_stack_manifest,
     compile_stack_manifest_with_agent,
 };

@@ -1711,3 +1711,128 @@ fn container_wait_ready_session_gating_and_reply_validation() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn container_start_init_session_gating_and_reply_validation() {
+    use hack_vm_protocol::{
+        CAP_CONTAINER, CAP_CONTAINER_INIT, CAP_CONTAINER_WAIT,
+        client::{ContainerStartSpec, ContainerStartedGen},
+    };
+
+    let sample_spec = || ContainerStartSpec {
+        id: "web".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["/usr/local/bin/bun".into(), "server.ts".into()],
+        env: vec![],
+        workdir: "/".into(),
+        memory_max_mib: 256,
+    };
+
+    // 1. Missing any of CAP_CONTAINER, CAP_CONTAINER_WAIT, CAP_CONTAINER_INIT fails locally.
+    for caps in [
+        CAP_CONTAINER | CAP_CONTAINER_WAIT,
+        CAP_CONTAINER | CAP_CONTAINER_INIT,
+    ] {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, caps);
+            assert_eq!(read_frame::<Request>(&mut guest).err(), Some(Error::Closed));
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_start_init(sample_spec(), true),
+            Err(Error::Invalid)
+        );
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+
+    // 2. With all 3 bits, ContainerStartInit roundtrips and validates echoed id/pid/generation.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(
+                &mut guest,
+                2,
+                CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT,
+            );
+            let f1 = read_frame::<Request>(&mut guest).unwrap();
+            assert!(matches!(
+                f1.message,
+                Request::ContainerStartInit { init: true, .. }
+            ));
+            write_frame(
+                &mut guest,
+                f1.channel,
+                true,
+                &Response::ContainerStartedGen {
+                    id: "web".into(),
+                    pid: 42,
+                    generation: 7,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 20,
+                    start_us: 30,
+                },
+            )
+            .unwrap();
+
+            // Mismatched id -> Error::Invalid
+            let f2 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(
+                &mut guest,
+                f2.channel,
+                true,
+                &Response::ContainerStartedGen {
+                    id: "other".into(),
+                    pid: 42,
+                    generation: 7,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 20,
+                    start_us: 30,
+                },
+            )
+            .unwrap();
+
+            // Zero pid -> Error::Invalid
+            let f3 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(
+                &mut guest,
+                f3.channel,
+                true,
+                &Response::ContainerStartedGen {
+                    id: "web".into(),
+                    pid: 0,
+                    generation: 7,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 20,
+                    start_us: 30,
+                },
+            )
+            .unwrap();
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_start_init(sample_spec(), true),
+            Ok(ContainerStartedGen {
+                id: "web".into(),
+                pid: 42,
+                generation: 7,
+                erofs_mount_us: 10,
+                overlay_mount_us: 20,
+                start_us: 30,
+            })
+        );
+        assert_eq!(
+            s.container_start_init(sample_spec(), false),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            s.container_start_init(sample_spec(), true),
+            Err(Error::Invalid)
+        );
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+}

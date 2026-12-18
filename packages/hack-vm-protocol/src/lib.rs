@@ -39,6 +39,9 @@ pub const CAP_CONTAINER_WAIT: u64 = 1 << 8;
 pub const CAP_CONTAINER_STOP_SIGNAL: u64 = 1 << 9;
 /// Generation-bound in-guest container health orchestration (`ContainerWaitReady`).
 pub const CAP_CONTAINER_WAIT_READY: u64 = 1 << 10;
+/// Built-in PID-1 init signal forwarding and zombie reaping for persistent containers
+/// (`ContainerStartInit`).
+pub const CAP_CONTAINER_INIT: u64 = 1 << 11;
 /// Bitmask of all implemented v2 capabilities.
 pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_DAEMON
@@ -50,7 +53,8 @@ pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_CONTAINER_PERSIST
     | CAP_CONTAINER_WAIT
     | CAP_CONTAINER_STOP_SIGNAL
-    | CAP_CONTAINER_WAIT_READY;
+    | CAP_CONTAINER_WAIT_READY
+    | CAP_CONTAINER_INIT;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -561,6 +565,9 @@ macro_rules! field_doc {
     (attempts) => {
         "Number of in-guest health probe invocations executed during this wait slice."
     };
+    (init) => {
+        "When true, run a minimal PID-1 init inside the container PID namespace that forwards termination signals to the workload child and reaps orphaned zombies."
+    };
 }
 macro_rules! messages {
     ($name:ident, $family:literal; $( $(#[$doc:meta])* $tag:literal => $variant:ident { $( $field:ident : $codec:ty ),* } ),+ $(,)?) => {
@@ -673,7 +680,11 @@ messages!(Request,1;
     39=>ContainerStopKeepStateWithSignal{id:ContainerId,grace_ms:ContainerGraceMs,signal:ContainerStopSignalCode},
     /// Poll a container health probe in-guest for `(id, generation)` up to `timeout_ms`, waking
     /// immediately on container exit or shutdown (v2, requires `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
-    40=>ContainerWaitReady{id:ContainerId,generation:ContainerGeneration,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,timeout_ms:ContainerWaitTimeoutMs,interval_ms:ContainerHealthIntervalMs,probe_timeout_ms:ContainerHealthProbeTimeoutMs}
+    40=>ContainerWaitReady{id:ContainerId,generation:ContainerGeneration,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,timeout_ms:ContainerWaitTimeoutMs,interval_ms:ContainerHealthIntervalMs,probe_timeout_ms:ContainerHealthProbeTimeoutMs},
+    /// Start a persistent isolated container on EROFS + OverlayFS with optional built-in PID-1
+    /// init signal forwarding and zombie reaping, returning its monotonic boot-scoped generation
+    /// (v2, requires `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT`).
+    41=>ContainerStartInit{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32,init:Flag}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -797,6 +808,9 @@ impl Request {
             }
             Self::ContainerWaitReady { .. } => {
                 CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY
+            }
+            Self::ContainerStartInit { .. } => {
+                CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT
             }
         }
     }

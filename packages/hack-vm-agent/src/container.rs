@@ -151,6 +151,10 @@ pub struct ContainerStartInput {
     pub workdir: String,
     /// Optional cgroup v2 `memory.max` limit in MiB (`0` means unlimited).
     pub memory_max_mib: u32,
+    /// When `true`, run a minimal built-in PID 1 init shim inside the container PID namespace
+    /// that forwards graceful stop signals to the workload (PID 2) and reaps orphan zombies
+    /// (`CAP_CONTAINER_INIT`).
+    pub init: bool,
 }
 
 /// Outcome returned by [`ContainerOps::start_container`].
@@ -1590,10 +1594,31 @@ mod linux_runtime {
     const STAGE_CHROOT: u8 = 6;
     const STAGE_MOUNT_PROC: u8 = 7;
     const STAGE_WORKDIR: u8 = 8;
-    const STAGE_EXEC: u8 = 9;
+    pub(super) const STAGE_EXEC: u8 = 9;
     const STAGE_SETNS: u8 = 10;
     const STAGE_PRIVILEGES: u8 = 11;
     const STAGE_CGROUP: u8 = 12;
+    const STAGE_INIT_SETUP: u8 = 13;
+
+    /// Signals forwarded from the built-in container PID 1 init shim to the workload child (PID 2).
+    const PID1_FORWARDED_SIGNALS: [libc::c_int; 7] = [
+        libc::SIGTERM,
+        libc::SIGINT,
+        libc::SIGQUIT,
+        libc::SIGHUP,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+        libc::SIGALRM,
+    ];
+
+    /// Non-`SIG_DFL` no-op handler installed on container PID 1 before blocking signals for
+    /// `signalfd(2)`.
+    ///
+    /// Linux marks PID 1 of a child PID namespace `SIGNAL_UNKILLABLE` and silently drops any
+    /// non-`SIGKILL`/`SIGSTOP` signal whose disposition is `SIG_DFL`, even when blocked in
+    /// `sigprocmask(2)`. Installing an explicit caught handler ensures the kernel queues these
+    /// signals so `signalfd(2)` receives them synchronously without invoking this function.
+    extern "C" fn pid1_noop_signal_handler(_sig: libc::c_int) {}
 
     const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
@@ -1885,7 +1910,7 @@ mod linux_runtime {
         }
     }
 
-    fn decode_wait_status(st: libc::c_int) -> i32 {
+    pub(super) fn decode_wait_status(st: libc::c_int) -> i32 {
         if libc::WIFEXITED(st) {
             libc::WEXITSTATUS(st)
         } else if libc::WIFSIGNALED(st) {
@@ -1900,7 +1925,7 @@ mod linux_runtime {
     /// # Safety
     /// The caller must be the single-threaded monitor with a private descriptor
     /// table. All reports are sent and only waiting for its own child remains.
-    unsafe fn wait_for_workload(child: libc::pid_t) -> ! {
+    pub(super) unsafe fn wait_for_workload(child: libc::pid_t) -> ! {
         // SAFETY: The monitor never execs. Drop even unrelated CLOEXEC writers
         // inherited from concurrent starts before waiting, or a sibling can
         // wait for pipe EOF for the entire lifetime of this workload. The
@@ -2648,7 +2673,7 @@ mod linux_runtime {
         Ok(VerifiedContainerIdentity::Live { pidfd, proc_dir_fd })
     }
 
-    fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    pub(super) fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: `fds` is a valid two-element writable array for `pipe2(2)`.
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -3283,19 +3308,91 @@ mod linux_runtime {
         }
     }
 
+    /// Open an `O_CLOEXEC` pidfd referencing the current (monitor) process before forking a
+    /// `CLONE_NEWPID` child. Inside the child PID namespace `getppid()` returns `0`, so polling
+    /// this inherited pidfd is the race-free way to detect monitor exit across the credential-drop
+    /// window where Linux clears `PR_SET_PDEATHSIG`. Fails closed on any `pidfd_open(2)` error
+    /// (including `ENOSYS`) so container execution never proceeds without verifiable parent liveness.
+    pub(super) unsafe fn open_self_pidfd_for_child(err_w: libc::c_int) -> libc::c_int {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) } as libc::c_int;
+        if fd >= 0 {
+            return fd;
+        }
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::ENOSYS);
+        unsafe { report_raw_errno_and_exit(err_w, STAGE_FORK2, errno) }
+    }
+
+    /// Re-arm `PR_SET_PDEATHSIG = SIGKILL` and verify the parent monitor is still alive.
+    ///
+    /// Inside `CLONE_NEWPID`, `getppid()` is `0` because the monitor lives in the parent PID
+    /// namespace; polling the inherited `monitor_pidfd` (`POLLIN` becomes set immediately upon
+    /// monitor exit, even before reaping) closes the window after credential changes clear
+    /// `pdeath_signal`. Fails closed if `monitor_pidfd` is absent while `orig_ppid == 0`.
+    pub(super) unsafe fn rearm_pdeathsig_and_verify_parent(
+        monitor_pidfd: Option<libc::c_int>,
+        orig_ppid: libc::pid_t,
+        err_w: libc::c_int,
+        stage: u8,
+    ) {
+        unsafe {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0,
+                0,
+                0,
+            ) != 0
+            {
+                report_err_and_exit(err_w, stage);
+            }
+            if let Some(pfd) = monitor_pidfd {
+                loop {
+                    let mut pollfd = libc::pollfd {
+                        fd: pfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = libc::poll(&mut pollfd, 1, 0);
+                    if rc == 0 {
+                        break;
+                    }
+                    if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    // `rc > 0` means the monitor pidfd is readable (monitor already exited);
+                    // any non-EINTR poll error means monitor liveness cannot be proven.
+                    libc::_exit(137);
+                }
+            } else if orig_ppid == 0 {
+                // Inside a child PID namespace (`getppid() == 0`) without a monitor pidfd,
+                // parent liveness cannot be verified across credential drops: fail closed.
+                report_raw_errno_and_exit(err_w, stage, libc::ENOSYS);
+            } else if libc::getppid() != orig_ppid {
+                libc::_exit(137);
+            }
+        }
+    }
+
     /// Enforce [`WorkloadPrivilegePolicy`] immediately before `execve`: drop all bounding,
     /// ambient, effective, permitted, and inheritable capabilities, clear supplementary groups,
     /// transition real/effective/saved GID+UID to unprivileged IDs, and set `PR_SET_NO_NEW_PRIVS`.
     ///
     /// # Safety
     /// Must be called only in a single-threaded post-fork child immediately before `execve`.
-    unsafe fn apply_workload_privileges(policy: WorkloadPrivilegePolicy, err_w: libc::c_int) {
+    pub(super) unsafe fn apply_workload_privileges(
+        policy: WorkloadPrivilegePolicy,
+        monitor_pidfd: Option<libc::c_int>,
+        err_w: libc::c_int,
+    ) {
         if !policy.is_fully_unprivileged() {
             // SAFETY: Valid error pipe fd in post-fork child.
             unsafe { report_raw_errno_and_exit(err_w, STAGE_PRIVILEGES, libc::EINVAL) };
         }
         // SAFETY: Async-signal-safe Linux syscalls only in post-fork child.
         unsafe {
+            let orig_ppid = libc::getppid();
             // 1. Drop every bounding capability while we still hold CAP_SETPCAP.
             for cap in 0..=63 as libc::c_ulong {
                 if libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) != 0 {
@@ -3365,6 +3462,11 @@ mod linux_runtime {
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 report_err_and_exit(err_w, STAGE_PRIVILEGES);
             }
+
+            // 6. Re-arm parent-death termination after credential changes (`setresgid`/`setresuid`
+            //    cause Linux to clear `pdeath_signal` when effective credentials transition) and
+            //    verify the monitor did not exit during the transition window.
+            rearm_pdeathsig_and_verify_parent(monitor_pidfd, orig_ppid, err_w, STAGE_PRIVILEGES);
         }
     }
 
@@ -3408,7 +3510,187 @@ mod linux_runtime {
             STAGE_SETNS => "setns",
             STAGE_PRIVILEGES => "privileges",
             STAGE_CGROUP => "cgroup",
+            STAGE_INIT_SETUP => "init(pid1)",
             _ => "setup",
+        }
+    }
+
+    /// Execute the workload as container PID 2 while container PID 1 acts as a minimal signal
+    /// forwarder and orphan zombie reaper (`CAP_CONTAINER_INIT`).
+    ///
+    /// # Safety
+    /// Must be called only in the single-threaded post-fork container PID 1 process immediately
+    /// after namespace/chroot/workdir/stdio/privilege setup, with `err_w_fd` open (`O_CLOEXEC`)
+    /// and all pre-allocated C pointers valid until `execve`/`_exit`.
+    pub(super) unsafe fn run_container_pid1_init(
+        err_w_fd: libc::c_int,
+        monitor_pidfd: Option<libc::c_int>,
+        exec_cstr: &CString,
+        argv_ptrs: &[*const libc::c_char],
+        env_ptrs: &[*const libc::c_char],
+    ) -> ! {
+        unsafe {
+            // Ensure PID 1 dies immediately if its monitor parent dies, closing any window across
+            // credential transitions (including inside `CLONE_NEWPID` where `getppid()` is 0).
+            let orig_ppid = libc::getppid();
+            rearm_pdeathsig_and_verify_parent(monitor_pidfd, orig_ppid, err_w_fd, STAGE_INIT_SETUP);
+            if let Some(pfd) = monitor_pidfd {
+                let _ = libc::close(pfd);
+            }
+
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            if libc::sigemptyset(&mut mask) != 0 {
+                report_err_and_exit(err_w_fd, STAGE_INIT_SETUP);
+            }
+            if libc::sigaddset(&mut mask, libc::SIGCHLD) != 0 {
+                report_err_and_exit(err_w_fd, STAGE_INIT_SETUP);
+            }
+            for &sig in &PID1_FORWARDED_SIGNALS {
+                if libc::sigaddset(&mut mask, sig) != 0 {
+                    report_err_and_exit(err_w_fd, STAGE_INIT_SETUP);
+                }
+            }
+
+            // Block first so no signal can invoke `pid1_noop_signal_handler` asynchronously, then
+            // install the non-`SIG_DFL` disposition so `SIGNAL_UNKILLABLE` PID 1 accepts delivery
+            // into `signalfd(2)`.
+            let mut old_mask: libc::sigset_t = std::mem::zeroed();
+            if libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut old_mask) != 0 {
+                report_err_and_exit(err_w_fd, STAGE_INIT_SETUP);
+            }
+
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = pid1_noop_signal_handler as *const () as libc::sighandler_t;
+            let _ = libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            if libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut()) != 0 {
+                report_err_and_exit(err_w_fd, STAGE_INIT_SETUP);
+            }
+            for &sig in &PID1_FORWARDED_SIGNALS {
+                if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+                    report_err_and_exit(err_w_fd, STAGE_INIT_SETUP);
+                }
+            }
+
+            let mut sfd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC);
+            if sfd < 0 {
+                report_err_and_exit(err_w_fd, STAGE_INIT_SETUP);
+            }
+
+            let init_pid = libc::getpid();
+            let wpid = libc::fork();
+            if wpid < 0 {
+                let saved_errno = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                let _ = libc::close(sfd);
+                report_raw_errno_and_exit(err_w_fd, STAGE_INIT_SETUP, saved_errno);
+            }
+
+            if wpid == 0 {
+                // Workload child (container PID 2): restore default signal handlers and original
+                // signal mask before `execve`, keeping `err_w_fd` (`O_CLOEXEC`) so parent sees EOF
+                // strictly when `execve` succeeds or receives `STAGE_EXEC` on failure.
+                let _ = libc::close(sfd);
+                let _ = libc::setpgid(0, 0);
+                let _ = libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0,
+                    0,
+                    0,
+                );
+                if libc::getppid() != init_pid {
+                    libc::_exit(137);
+                }
+                let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+                for &sig in &PID1_FORWARDED_SIGNALS {
+                    let _ = libc::signal(sig, libc::SIG_DFL);
+                }
+                if libc::sigprocmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut()) != 0 {
+                    report_err_and_exit(err_w_fd, STAGE_INIT_SETUP);
+                }
+                libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                report_err_and_exit(err_w_fd, STAGE_EXEC);
+            }
+
+            // Container PID 1: close `err_w_fd` immediately so parent observes EOF once PID 2
+            // completes `execve`, then close all unrelated inherited descriptors so PID 1 never
+            // pins sibling startup pipes or mount descriptors.
+            let _ = libc::close(err_w_fd);
+            if sfd != 0 && libc::dup2(sfd, 0) == 0 {
+                let _ = libc::close(sfd);
+                sfd = 0;
+            }
+            if sfd == 0 {
+                close_fork_fds_from(1);
+            } else {
+                for fd in 0..sfd {
+                    let _ = libc::close(fd);
+                }
+                close_fork_fds_from(sfd + 1);
+            }
+
+            loop {
+                loop {
+                    let mut status: libc::c_int = 0;
+                    let reaped = libc::waitpid(-1, &mut status, libc::WNOHANG);
+                    if reaped == wpid {
+                        let _ = libc::close(sfd);
+                        libc::_exit(decode_wait_status(status));
+                    }
+                    if reaped > 0 {
+                        continue;
+                    }
+                    if reaped == 0 {
+                        break;
+                    }
+                    let errno = io::Error::last_os_error().raw_os_error();
+                    if errno == Some(libc::EINTR) {
+                        continue;
+                    }
+                    if errno == Some(libc::ECHILD) {
+                        let _ = libc::close(sfd);
+                        libc::_exit(1);
+                    }
+                    break;
+                }
+
+                let mut info: libc::signalfd_siginfo = std::mem::zeroed();
+                let n = libc::read(
+                    sfd,
+                    (&mut info as *mut libc::signalfd_siginfo).cast(),
+                    std::mem::size_of::<libc::signalfd_siginfo>(),
+                );
+                if n == std::mem::size_of::<libc::signalfd_siginfo>() as isize {
+                    let sig = info.ssi_signo as libc::c_int;
+                    if sig != libc::SIGCHLD && sig > 0 {
+                        let _ = libc::kill(wpid, sig);
+                    }
+                    continue;
+                }
+                if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+
+                // Unrecoverable `signalfd` read failure: fall back to blocking `waitpid` until
+                // the workload child exits.
+                let _ = libc::close(sfd);
+                loop {
+                    let mut status: libc::c_int = 0;
+                    let reaped = libc::waitpid(-1, &mut status, 0);
+                    if reaped == wpid {
+                        libc::_exit(decode_wait_status(status));
+                    }
+                    if reaped < 0 {
+                        let errno = io::Error::last_os_error().raw_os_error();
+                        if errno == Some(libc::EINTR) {
+                            continue;
+                        }
+                        libc::_exit(1);
+                    }
+                }
+            }
         }
     }
 
@@ -4670,17 +4952,17 @@ mod linux_runtime {
                     }
 
                     // Fork again so grandchild B joins the target PID namespace.
+                    let monitor_self_pidfd = open_self_pidfd_for_child(err_pipe_w_fd);
                     let gpid = libc::fork();
                     if gpid < 0 {
                         report_err_and_exit(err_pipe_w_fd, STAGE_FORK2);
                     }
                     if gpid == 0 {
-                        let _ = libc::prctl(
-                            libc::PR_SET_PDEATHSIG,
-                            libc::SIGKILL as libc::c_ulong,
-                            0,
-                            0,
-                            0,
+                        rearm_pdeathsig_and_verify_parent(
+                            Some(monitor_self_pidfd),
+                            libc::getppid(),
+                            err_pipe_w_fd,
+                            STAGE_FORK2,
                         );
 
                         if libc::chdir(workdir_cstr.as_ptr()) != 0 {
@@ -4710,12 +4992,18 @@ mod linux_runtime {
                         let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
                         let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
 
-                        apply_workload_privileges(privilege_policy, err_pipe_w_fd);
+                        apply_workload_privileges(
+                            privilege_policy,
+                            Some(monitor_self_pidfd),
+                            err_pipe_w_fd,
+                        );
+                        let _ = libc::close(monitor_self_pidfd);
 
                         libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
                         report_err_and_exit(err_pipe_w_fd, STAGE_EXEC);
                     }
 
+                    let _ = libc::close(monitor_self_pidfd);
                     let _ = libc::close(out_w_fd);
                     let _ = libc::close(err_stream_w_fd);
                     let _ = libc::close(err_pipe_w_fd);
@@ -4921,17 +5209,17 @@ mod linux_runtime {
                     );
                     mount_and_populate_pinned_dev(child_merged_fd, err_pipe_w_fd);
 
+                    let monitor_self_pidfd = open_self_pidfd_for_child(err_pipe_w_fd);
                     let gpid = libc::fork();
                     if gpid < 0 {
                         report_err_and_exit(err_pipe_w_fd, STAGE_FORK2);
                     }
                     if gpid == 0 {
-                        let _ = libc::prctl(
-                            libc::PR_SET_PDEATHSIG,
-                            libc::SIGKILL as libc::c_ulong,
-                            0,
-                            0,
-                            0,
+                        rearm_pdeathsig_and_verify_parent(
+                            Some(monitor_self_pidfd),
+                            libc::getppid(),
+                            err_pipe_w_fd,
+                            STAGE_FORK2,
                         );
 
                         if libc::fchdir(child_merged_fd) != 0 {
@@ -4973,12 +5261,18 @@ mod linux_runtime {
                         let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
                         let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
 
-                        apply_workload_privileges(privilege_policy, err_pipe_w_fd);
+                        apply_workload_privileges(
+                            privilege_policy,
+                            Some(monitor_self_pidfd),
+                            err_pipe_w_fd,
+                        );
+                        let _ = libc::close(monitor_self_pidfd);
 
                         libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
                         report_err_and_exit(err_pipe_w_fd, STAGE_EXEC);
                     }
 
+                    let _ = libc::close(monitor_self_pidfd);
                     let _ = libc::close(out_w_fd);
                     let _ = libc::close(err_stream_w_fd);
                     let _ = libc::close(err_pipe_w_fd);
@@ -5224,18 +5518,18 @@ mod linux_runtime {
                     );
                     mount_and_populate_pinned_dev(child_merged_fd, err_w_fd);
 
+                    let monitor_self_pidfd = open_self_pidfd_for_child(err_w_fd);
                     let gpid = libc::fork();
                     if gpid < 0 {
                         report_err_and_exit(err_w_fd, STAGE_FORK2);
                     }
                     if gpid == 0 {
                         let _ = libc::close(pid_w_fd);
-                        let _ = libc::prctl(
-                            libc::PR_SET_PDEATHSIG,
-                            libc::SIGKILL as libc::c_ulong,
-                            0,
-                            0,
-                            0,
+                        rearm_pdeathsig_and_verify_parent(
+                            Some(monitor_self_pidfd),
+                            libc::getppid(),
+                            err_w_fd,
+                            STAGE_FORK2,
                         );
 
                         // Attach ONLY grandchild B (container PID 1) to the container cgroup so
@@ -5254,6 +5548,7 @@ mod linux_runtime {
                         if libc::chdir(c"/".as_ptr()) != 0 {
                             report_err_and_exit(err_w_fd, STAGE_CHDIR_ROOT);
                         }
+                        let _ = libc::close(child_merged_fd);
 
                         mount_pinned_proc_in_chroot(err_w_fd);
 
@@ -5276,7 +5571,22 @@ mod linux_runtime {
                         let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
                         let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
 
-                        apply_workload_privileges(privilege_policy, err_w_fd);
+                        apply_workload_privileges(
+                            privilege_policy,
+                            Some(monitor_self_pidfd),
+                            err_w_fd,
+                        );
+
+                        if input.init {
+                            run_container_pid1_init(
+                                err_w_fd,
+                                Some(monitor_self_pidfd),
+                                &exec_cstr,
+                                &argv_ptrs,
+                                &env_ptrs,
+                            );
+                        }
+                        let _ = libc::close(monitor_self_pidfd);
 
                         libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
                         report_err_and_exit(err_w_fd, STAGE_EXEC);
@@ -5284,6 +5594,7 @@ mod linux_runtime {
 
                     // Child A: report grandchild B's host PID to parent, close CLOEXEC pipe ends
                     // and any inherited descriptors from sibling containers, then wait on grandchild B.
+                    let _ = libc::close(monitor_self_pidfd);
                     let pid_bytes = (gpid as i32).to_be_bytes();
                     let _ = libc::write(pid_w_fd, pid_bytes.as_ptr().cast(), pid_bytes.len());
                     let _ = libc::close(pid_w_fd);
@@ -6316,6 +6627,7 @@ mod tests {
             env: vec![],
             workdir: "/".into(),
             memory_max_mib: 64,
+            init: false,
         };
         assert_eq!(
             handle_container_start(&rt, start_in("web")),
@@ -7058,6 +7370,7 @@ mod tests {
                     env: Vec::new(),
                     workdir: "/".to_owned(),
                     memory_max_mib: 0,
+                    init: false,
                 },
             ),
             Response::Conflict {}
@@ -8149,6 +8462,7 @@ mod tests {
             env: Vec::new(),
             workdir: "/".to_owned(),
             memory_max_mib: 0,
+            init: false,
         };
 
         // Zero generation from backend fails closed to Unknown.
@@ -9354,5 +9668,721 @@ mod tests {
         }
         assert!(shutdown_start.elapsed() < Duration::from_secs(2));
         assert_eq!(runtime.state.lock().unwrap().active_waiters, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_pid1_init_test_child(
+        exec: &str,
+        argv: &[&str],
+        sibling_pipe_w: Option<libc::c_int>,
+    ) -> (libc::pid_t, std::os::fd::OwnedFd) {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+
+        let exec_c = CString::new(exec).unwrap();
+        let argv_cs: Vec<CString> = argv.iter().map(|s| CString::new(*s).unwrap()).collect();
+        let mut argv_ptrs: Vec<*const libc::c_char> = argv_cs.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+        let env_cs =
+            [
+                CString::new("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+                    .unwrap(),
+            ];
+        let env_ptrs = [env_cs[0].as_ptr(), std::ptr::null()];
+
+        let (err_r, err_w) = linux_runtime::create_cloexec_pipe().unwrap();
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            unsafe {
+                let _ = libc::close(err_r.as_raw_fd());
+                let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+                // Keep sibling_pipe_w open across fork() so PID 1 must close it.
+                let _ = sibling_pipe_w;
+                linux_runtime::run_container_pid1_init(
+                    err_w.as_raw_fd(),
+                    None,
+                    &exec_c,
+                    &argv_ptrs,
+                    &env_ptrs,
+                );
+            }
+        }
+        drop(err_w);
+        (child, err_r)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pid1_init_forwards_signals_reaps_orphans_preserves_exit_codes_and_closes_sibling_fds() {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+
+        // 1. Exit code preservation (`exit 42`).
+        let (pid, err_r) = spawn_pid1_init_test_child("/bin/sh", &["sh", "-c", "exit 42"], None);
+        assert!(matches!(
+            unix_helpers::read_fd_until_eof_outcome(err_r.as_raw_fd(), 8, Duration::from_secs(5)),
+            unix_helpers::PipeReadOutcome::Eof(ref b) if b.is_empty()
+        ));
+        let mut st = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+        assert_eq!(linux_runtime::decode_wait_status(st), 42);
+
+        // 2. Missing binary surfaces STAGE_EXEC + ENOENT on err_r.
+        let (pid, err_r) = spawn_pid1_init_test_child(
+            "/nonexistent-hack-pid1-init-bin",
+            &["/nonexistent-hack-pid1-init-bin"],
+            None,
+        );
+        match unix_helpers::read_fd_until_eof_outcome(err_r.as_raw_fd(), 8, Duration::from_secs(5))
+        {
+            unix_helpers::PipeReadOutcome::Eof(bytes) if bytes.len() >= 5 => {
+                assert_eq!(bytes[0], linux_runtime::STAGE_EXEC);
+                let errno = i32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+                assert_eq!(errno, libc::ENOENT);
+            }
+            other => panic!("expected STAGE_EXEC ENOENT, got {other:?}"),
+        }
+        let mut st = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+
+        // 3. SIGTERM and SIGINT are forwarded promptly and sibling pipe fd is closed before exit.
+        for (sig, expected_exit) in [(libc::SIGTERM, 143), (libc::SIGINT, 130)] {
+            let (sib_r, sib_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let (pid, err_r) =
+                spawn_pid1_init_test_child("/bin/sleep", &["sleep", "30"], Some(sib_w.as_raw_fd()));
+            drop(sib_w);
+            assert!(matches!(
+                unix_helpers::read_fd_until_eof_outcome(
+                    err_r.as_raw_fd(),
+                    8,
+                    Duration::from_secs(5)
+                ),
+                unix_helpers::PipeReadOutcome::Eof(ref b) if b.is_empty()
+            ));
+            // Sibling pipe must hit EOF immediately while `sleep 30` is still alive!
+            assert!(
+                matches!(
+                    unix_helpers::read_fd_until_eof_outcome(
+                        sib_r.as_raw_fd(),
+                        8,
+                        Duration::from_secs(2)
+                    ),
+                    unix_helpers::PipeReadOutcome::Eof(ref b) if b.is_empty()
+                ),
+                "PID 1 init shim must close inherited sibling fds immediately"
+            );
+
+            let t0 = Instant::now();
+            assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+            let mut st = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "signal {sig} forwarding must complete promptly"
+            );
+            assert_eq!(linux_runtime::decode_wait_status(st), expected_exit);
+        }
+
+        // 4. Adopted orphan grandchild is reaped by PID 1 while workload continues running.
+        let dir = std::env::temp_dir().join(format!("hack-pid1-orphan-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let orphan_pid_file = dir.join("orphan.pid");
+        let _ = std::fs::remove_file(&orphan_pid_file);
+        let script = format!(
+            "sh -c 'sleep 0.05 & echo $! > {}' && sleep 10",
+            orphan_pid_file.display()
+        );
+        let (pid, err_r) = spawn_pid1_init_test_child("/bin/sh", &["sh", "-c", &script], None);
+        assert!(matches!(
+            unix_helpers::read_fd_until_eof_outcome(err_r.as_raw_fd(), 8, Duration::from_secs(5)),
+            unix_helpers::PipeReadOutcome::Eof(ref b) if b.is_empty()
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let orphan_pid: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&orphan_pid_file)
+                && let Ok(p) = raw.trim().parse::<i32>()
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for orphan pid"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        // Wait until the orphan grandchild is completely reaped (not left as a zombie!).
+        let reap_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if unsafe { libc::kill(orphan_pid, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < reap_deadline,
+                "orphan grandchild {orphan_pid} remained unreaped/zombie"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Workload (sleep 10) must STILL be alive after orphan reaping, then exit cleanly on SIGTERM.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let mut st = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+
+        // 5. Unexpected monitor death (SIGKILL) terminates both PID 1 init shim and PID 2 workload
+        //    via PR_SET_PDEATHSIG rather than leaving orphaned live processes behind.
+        let workload_pid_file = dir.join("workload.pid");
+        let _ = std::fs::remove_file(&workload_pid_file);
+        let mon_script = format!("echo $$ > {} && exec sleep 30", workload_pid_file.display());
+        let exec_c = std::ffi::CString::new("/bin/sh").unwrap();
+        let arg0 = std::ffi::CString::new("sh").unwrap();
+        let arg1 = std::ffi::CString::new("-c").unwrap();
+        let arg2 = std::ffi::CString::new(mon_script).unwrap();
+        let argv_ptrs = [
+            arg0.as_ptr(),
+            arg1.as_ptr(),
+            arg2.as_ptr(),
+            std::ptr::null(),
+        ];
+        let env0 = std::ffi::CString::new("PATH=/usr/local/bin:/usr/bin:/bin").unwrap();
+        let env_ptrs = [env0.as_ptr(), std::ptr::null()];
+        let (pid_r, pid_w) = linux_runtime::create_cloexec_pipe().unwrap();
+        let (err_r, err_w) = linux_runtime::create_cloexec_pipe().unwrap();
+        let monitor = unsafe { libc::fork() };
+        assert!(monitor >= 0);
+        if monitor == 0 {
+            unsafe {
+                let _ = libc::close(pid_r.as_raw_fd());
+                let _ = libc::close(err_r.as_raw_fd());
+                let monitor_self_pidfd =
+                    linux_runtime::open_self_pidfd_for_child(err_w.as_raw_fd());
+                let gpid = libc::fork();
+                if gpid < 0 {
+                    libc::_exit(98);
+                }
+                if gpid == 0 {
+                    let _ = libc::close(pid_w.as_raw_fd());
+                    linux_runtime::run_container_pid1_init(
+                        err_w.as_raw_fd(),
+                        Some(monitor_self_pidfd),
+                        &exec_c,
+                        &argv_ptrs,
+                        &env_ptrs,
+                    );
+                }
+                let _ = libc::close(monitor_self_pidfd);
+                let bytes = (gpid as i32).to_be_bytes();
+                let _ = libc::write(pid_w.as_raw_fd(), bytes.as_ptr().cast(), 4);
+                let _ = libc::close(pid_w.as_raw_fd());
+                let _ = libc::close(err_w.as_raw_fd());
+                linux_runtime::wait_for_workload(gpid);
+            }
+        }
+        drop(pid_w);
+        drop(err_w);
+        let pid1_bytes = match unix_helpers::read_fd_until_eof_outcome(
+            pid_r.as_raw_fd(),
+            4,
+            Duration::from_secs(5),
+        ) {
+            unix_helpers::PipeReadOutcome::Eof(b) if b.len() == 4 => b,
+            other => panic!("failed reading monitor child pid1: {other:?}"),
+        };
+        let pid1 = i32::from_be_bytes([pid1_bytes[0], pid1_bytes[1], pid1_bytes[2], pid1_bytes[3]]);
+        assert!(matches!(
+            unix_helpers::read_fd_until_eof_outcome(err_r.as_raw_fd(), 8, Duration::from_secs(5)),
+            unix_helpers::PipeReadOutcome::Eof(ref b) if b.is_empty()
+        ));
+        let wpid_deadline = Instant::now() + Duration::from_secs(3);
+        let pid2: i32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&workload_pid_file)
+                && let Ok(p) = raw.trim().parse::<i32>()
+            {
+                break p;
+            }
+            assert!(
+                Instant::now() < wpid_deadline,
+                "timed out waiting for workload pid2"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(unsafe { libc::kill(pid1, 0) }, 0);
+        assert_eq!(unsafe { libc::kill(pid2, 0) }, 0);
+
+        // Kill the monitor abruptly; both PID 1 and PID 2 must exit promptly via PR_SET_PDEATHSIG.
+        assert_eq!(unsafe { libc::kill(monitor, libc::SIGKILL) }, 0);
+        let mut mon_st = 0;
+        assert_eq!(unsafe { libc::waitpid(monitor, &mut mon_st, 0) }, monitor);
+        let is_dead = |p: i32| -> bool {
+            let mut st = 0;
+            if unsafe { libc::waitpid(p, &mut st, libc::WNOHANG) } == p {
+                return true;
+            }
+            if unsafe { libc::kill(p, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return true;
+            }
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat"))
+                && let Some(idx) = stat.rfind(')')
+                && let Some(state) = stat[idx + 1..].trim_start().chars().next()
+            {
+                return matches!(state, 'Z' | 'X' | 'x');
+            }
+            false
+        };
+        let death_deadline = Instant::now() + Duration::from_secs(3);
+        let mut p1_gone = false;
+        let mut p2_gone = false;
+        loop {
+            p1_gone = p1_gone || is_dead(pid1);
+            p2_gone = p2_gone || is_dead(pid2);
+            if p1_gone && p2_gone {
+                break;
+            }
+            assert!(
+                Instant::now() < death_deadline,
+                "monitor SIGKILL left pid1={pid1} (gone={p1_gone}) or pid2={pid2} (gone={p2_gone}) alive"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pid1_init_in_real_pid_namespace_forwards_sigterm_despite_signal_unkillable() {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+
+        // UID 0 does not guarantee CAP_SYS_ADMIN (e.g. restricted root inside unprivileged Docker).
+        // Probe `unshare(CLONE_NEWPID)` in a disposable child so unavailable namespace privileges
+        // skip cleanly rather than panicking on an empty PID pipe.
+        let (probe_r, probe_w) = linux_runtime::create_cloexec_pipe().unwrap();
+        let probe = unsafe { libc::fork() };
+        assert!(probe >= 0);
+        if probe == 0 {
+            unsafe {
+                let _ = libc::close(probe_r.as_raw_fd());
+                let errno = if libc::unshare(libc::CLONE_NEWPID) == 0 {
+                    0i32
+                } else {
+                    io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EPERM)
+                };
+                let bytes = errno.to_be_bytes();
+                let _ = libc::write(probe_w.as_raw_fd(), bytes.as_ptr().cast(), 4);
+                let _ = libc::close(probe_w.as_raw_fd());
+                libc::_exit(0);
+            }
+        }
+        drop(probe_w);
+        let probe_bytes = match unix_helpers::read_fd_until_eof_outcome(
+            probe_r.as_raw_fd(),
+            4,
+            Duration::from_secs(5),
+        ) {
+            unix_helpers::PipeReadOutcome::Eof(b) if b.len() == 4 => b,
+            other => panic!("CLONE_NEWPID capability probe failed unexpectedly: {other:?}"),
+        };
+        let mut probe_st = 0;
+        assert_eq!(unsafe { libc::waitpid(probe, &mut probe_st, 0) }, probe);
+        let probe_errno = i32::from_be_bytes([
+            probe_bytes[0],
+            probe_bytes[1],
+            probe_bytes[2],
+            probe_bytes[3],
+        ]);
+        if matches!(probe_errno, libc::EPERM | libc::EACCES | libc::ENOSYS) {
+            return;
+        }
+        assert_eq!(
+            probe_errno, 0,
+            "unexpected CLONE_NEWPID probe errno: {probe_errno}"
+        );
+
+        let exec_c = CString::new("/bin/sleep").unwrap();
+        let arg0 = CString::new("sleep").unwrap();
+        let arg1 = CString::new("30").unwrap();
+        let argv_ptrs = [arg0.as_ptr(), arg1.as_ptr(), std::ptr::null()];
+        let env0 = CString::new("PATH=/usr/local/bin:/usr/bin:/bin").unwrap();
+        let env_ptrs = [env0.as_ptr(), std::ptr::null()];
+
+        // 1. Real CLONE_NEWPID PID 1 after `apply_workload_privileges` forwards SIGTERM & SIGINT
+        //    despite `SIGNAL_UNKILLABLE`.
+        for (sig, expected_exit) in [(libc::SIGTERM, 143), (libc::SIGINT, 130)] {
+            let (pid_r, pid_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let (err_r, err_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let monitor = unsafe { libc::fork() };
+            assert!(monitor >= 0);
+            if monitor == 0 {
+                unsafe {
+                    let _ = libc::close(pid_r.as_raw_fd());
+                    let _ = libc::close(err_r.as_raw_fd());
+                    if libc::unshare(libc::CLONE_NEWPID) != 0 {
+                        libc::_exit(99);
+                    }
+                    let monitor_self_pidfd =
+                        linux_runtime::open_self_pidfd_for_child(err_w.as_raw_fd());
+                    let gpid = libc::fork();
+                    if gpid < 0 {
+                        libc::_exit(98);
+                    }
+                    if gpid == 0 {
+                        let _ = libc::close(pid_w.as_raw_fd());
+                        linux_runtime::rearm_pdeathsig_and_verify_parent(
+                            Some(monitor_self_pidfd),
+                            libc::getppid(),
+                            err_w.as_raw_fd(),
+                            linux_runtime::STAGE_EXEC,
+                        );
+                        linux_runtime::apply_workload_privileges(
+                            WorkloadPrivilegePolicy::default_unprivileged(),
+                            Some(monitor_self_pidfd),
+                            err_w.as_raw_fd(),
+                        );
+                        linux_runtime::run_container_pid1_init(
+                            err_w.as_raw_fd(),
+                            Some(monitor_self_pidfd),
+                            &exec_c,
+                            &argv_ptrs,
+                            &env_ptrs,
+                        );
+                    }
+                    let _ = libc::close(monitor_self_pidfd);
+                    let bytes = (gpid as i32).to_be_bytes();
+                    let _ = libc::write(pid_w.as_raw_fd(), bytes.as_ptr().cast(), 4);
+                    let _ = libc::close(pid_w.as_raw_fd());
+                    let _ = libc::close(err_w.as_raw_fd());
+                    linux_runtime::wait_for_workload(gpid);
+                }
+            }
+            drop(pid_w);
+            drop(err_w);
+
+            let pid_bytes = match unix_helpers::read_fd_until_eof_outcome(
+                pid_r.as_raw_fd(),
+                4,
+                Duration::from_secs(5),
+            ) {
+                unix_helpers::PipeReadOutcome::Eof(b) if b.len() == 4 => b,
+                other => panic!("failed reading real pid1 pid: {other:?}"),
+            };
+            let pid1 = i32::from_be_bytes([pid_bytes[0], pid_bytes[1], pid_bytes[2], pid_bytes[3]]);
+            assert!(matches!(
+                unix_helpers::read_fd_until_eof_outcome(
+                    err_r.as_raw_fd(),
+                    8,
+                    Duration::from_secs(5)
+                ),
+                unix_helpers::PipeReadOutcome::Eof(ref b) if b.is_empty()
+            ));
+
+            let t0 = Instant::now();
+            assert_eq!(unsafe { libc::kill(pid1, sig) }, 0);
+            let mut st = 0;
+            assert_eq!(unsafe { libc::waitpid(monitor, &mut st, 0) }, monitor);
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "real CLONE_NEWPID PID 1 must forward signal {sig} promptly"
+            );
+            assert_eq!(linux_runtime::decode_wait_status(st), expected_exit);
+        }
+
+        // 2. Real CLONE_NEWPID PID 1 after `apply_workload_privileges` (credential drop!) STILL
+        //    dies immediately via re-armed `PR_SET_PDEATHSIG` if the monitor is SIGKILLed.
+        let (pid_r, pid_w) = linux_runtime::create_cloexec_pipe().unwrap();
+        let (err_r, err_w) = linux_runtime::create_cloexec_pipe().unwrap();
+        let monitor = unsafe { libc::fork() };
+        assert!(monitor >= 0);
+        if monitor == 0 {
+            unsafe {
+                let _ = libc::close(pid_r.as_raw_fd());
+                let _ = libc::close(err_r.as_raw_fd());
+                if libc::unshare(libc::CLONE_NEWPID) != 0 {
+                    libc::_exit(99);
+                }
+                let monitor_self_pidfd =
+                    linux_runtime::open_self_pidfd_for_child(err_w.as_raw_fd());
+                let gpid = libc::fork();
+                if gpid < 0 {
+                    libc::_exit(98);
+                }
+                if gpid == 0 {
+                    let _ = libc::close(pid_w.as_raw_fd());
+                    linux_runtime::rearm_pdeathsig_and_verify_parent(
+                        Some(monitor_self_pidfd),
+                        libc::getppid(),
+                        err_w.as_raw_fd(),
+                        linux_runtime::STAGE_EXEC,
+                    );
+                    linux_runtime::apply_workload_privileges(
+                        WorkloadPrivilegePolicy::default_unprivileged(),
+                        Some(monitor_self_pidfd),
+                        err_w.as_raw_fd(),
+                    );
+                    linux_runtime::run_container_pid1_init(
+                        err_w.as_raw_fd(),
+                        Some(monitor_self_pidfd),
+                        &exec_c,
+                        &argv_ptrs,
+                        &env_ptrs,
+                    );
+                }
+                let _ = libc::close(monitor_self_pidfd);
+                let bytes = (gpid as i32).to_be_bytes();
+                let _ = libc::write(pid_w.as_raw_fd(), bytes.as_ptr().cast(), 4);
+                let _ = libc::close(pid_w.as_raw_fd());
+                let _ = libc::close(err_w.as_raw_fd());
+                linux_runtime::wait_for_workload(gpid);
+            }
+        }
+        drop(pid_w);
+        drop(err_w);
+        let pid_bytes = match unix_helpers::read_fd_until_eof_outcome(
+            pid_r.as_raw_fd(),
+            4,
+            Duration::from_secs(5),
+        ) {
+            unix_helpers::PipeReadOutcome::Eof(b) if b.len() == 4 => b,
+            other => panic!("failed reading real pid1 pid for monitor-death test: {other:?}"),
+        };
+        let pid1 = i32::from_be_bytes([pid_bytes[0], pid_bytes[1], pid_bytes[2], pid_bytes[3]]);
+        assert!(matches!(
+            unix_helpers::read_fd_until_eof_outcome(err_r.as_raw_fd(), 8, Duration::from_secs(5)),
+            unix_helpers::PipeReadOutcome::Eof(ref b) if b.is_empty()
+        ));
+        assert_eq!(unsafe { libc::kill(pid1, 0) }, 0);
+        assert_eq!(unsafe { libc::kill(monitor, libc::SIGKILL) }, 0);
+        let mut st = 0;
+        assert_eq!(unsafe { libc::waitpid(monitor, &mut st, 0) }, monitor);
+        let death_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut reap_st = 0;
+            let reaped = unsafe { libc::waitpid(pid1, &mut reap_st, libc::WNOHANG) } == pid1;
+            let esrch = unsafe { libc::kill(pid1, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            let zombie = std::fs::read_to_string(format!("/proc/{pid1}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rfind(')')
+                        .and_then(|idx| stat[idx + 1..].trim_start().chars().next())
+                })
+                .is_some_and(|c| matches!(c, 'Z' | 'X' | 'x'));
+            if reaped || esrch || zombie {
+                break;
+            }
+            assert!(
+                Instant::now() < death_deadline,
+                "CLONE_NEWPID PID 1 survived monitor SIGKILL after apply_workload_privileges"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // 3. Deterministic credential-drop race inside CLONE_NEWPID (where `getppid() == 0`):
+        //    pause PID 1 right after `setresgid`/`setresuid` clears `PR_SET_PDEATHSIG`.
+        //    First run a positive control (monitor stays alive) proving the UID-65534 workload can
+        //    write the marker; then run the race case (SIGKILL monitor during the window) proving
+        //    the inherited `monitor_self_pidfd` aborts PID 1 before the workload ever executes.
+        let race_dir =
+            std::env::temp_dir().join(format!("hack-pid1-cred-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&race_dir);
+        std::fs::create_dir_all(&race_dir).unwrap();
+        std::fs::set_permissions(
+            &race_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o777),
+        )
+        .unwrap();
+
+        for kill_monitor_in_window in [false, true] {
+            let marker = race_dir.join(if kill_monitor_in_window {
+                "must-not-run"
+            } else {
+                "control-ran"
+            });
+            let _ = std::fs::remove_file(&marker);
+            let race_script = format!("echo ran > {} && exec sleep 30", marker.display());
+            let race_exec = CString::new("/bin/sh").unwrap();
+            let race_a0 = CString::new("sh").unwrap();
+            let race_a1 = CString::new("-c").unwrap();
+            let race_a2 = CString::new(race_script).unwrap();
+            let race_argv = [
+                race_a0.as_ptr(),
+                race_a1.as_ptr(),
+                race_a2.as_ptr(),
+                std::ptr::null(),
+            ];
+            let (pid_r, pid_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let (err_r, err_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let (cred_r, cred_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let (go_r, go_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let monitor = unsafe { libc::fork() };
+            assert!(monitor >= 0);
+            if monitor == 0 {
+                unsafe {
+                    let _ = libc::close(pid_r.as_raw_fd());
+                    let _ = libc::close(err_r.as_raw_fd());
+                    let _ = libc::close(cred_r.as_raw_fd());
+                    let _ = libc::close(go_w.as_raw_fd());
+                    if libc::unshare(libc::CLONE_NEWPID) != 0 {
+                        libc::_exit(99);
+                    }
+                    let monitor_self_pidfd =
+                        linux_runtime::open_self_pidfd_for_child(err_w.as_raw_fd());
+                    let gpid = libc::fork();
+                    if gpid < 0 {
+                        libc::_exit(98);
+                    }
+                    if gpid == 0 {
+                        let _ = libc::close(pid_w.as_raw_fd());
+                        // Arm PDEATHSIG, then drop credentials (which clears PDEATHSIG in Linux!).
+                        if libc::prctl(
+                            libc::PR_SET_PDEATHSIG,
+                            libc::SIGKILL as libc::c_ulong,
+                            0,
+                            0,
+                            0,
+                        ) != 0
+                            || libc::getppid() != 0
+                            || libc::setresgid(
+                                DEFAULT_WORKLOAD_GID,
+                                DEFAULT_WORKLOAD_GID,
+                                DEFAULT_WORKLOAD_GID,
+                            ) != 0
+                            || libc::setresuid(
+                                DEFAULT_WORKLOAD_UID,
+                                DEFAULT_WORKLOAD_UID,
+                                DEFAULT_WORKLOAD_UID,
+                            ) != 0
+                        {
+                            libc::_exit(97);
+                        }
+                        // Signal parent that we are inside the post-cred-drop, pre-rearm window.
+                        let _ = libc::write(cred_w.as_raw_fd(), b"1".as_ptr().cast(), 1);
+                        let _ = libc::close(cred_w.as_raw_fd());
+                        // Wait until parent either leaves monitor alive or kills monitor and closes `go_w`.
+                        let mut b = [0u8; 1];
+                        let _ = libc::read(go_r.as_raw_fd(), b.as_mut_ptr().cast(), 1);
+                        let _ = libc::close(go_r.as_raw_fd());
+                        linux_runtime::run_container_pid1_init(
+                            err_w.as_raw_fd(),
+                            Some(monitor_self_pidfd),
+                            &race_exec,
+                            &race_argv,
+                            &env_ptrs,
+                        );
+                    }
+                    let _ = libc::close(monitor_self_pidfd);
+                    let _ = libc::close(cred_w.as_raw_fd());
+                    let _ = libc::close(go_r.as_raw_fd());
+                    let bytes = (gpid as i32).to_be_bytes();
+                    let _ = libc::write(pid_w.as_raw_fd(), bytes.as_ptr().cast(), 4);
+                    let _ = libc::close(pid_w.as_raw_fd());
+                    let _ = libc::close(err_w.as_raw_fd());
+                    linux_runtime::wait_for_workload(gpid);
+                }
+            }
+            drop(pid_w);
+            drop(err_w);
+            drop(cred_w);
+            drop(go_r);
+            let pid_bytes = match unix_helpers::read_fd_until_eof_outcome(
+                pid_r.as_raw_fd(),
+                4,
+                Duration::from_secs(5),
+            ) {
+                unix_helpers::PipeReadOutcome::Eof(b) if b.len() == 4 => b,
+                other => panic!("failed reading cred-race pid1: {other:?}"),
+            };
+            let race_pid1 =
+                i32::from_be_bytes([pid_bytes[0], pid_bytes[1], pid_bytes[2], pid_bytes[3]]);
+            assert!(matches!(
+                unix_helpers::read_fd_until_eof_outcome(
+                    cred_r.as_raw_fd(),
+                    4,
+                    Duration::from_secs(5)
+                ),
+                unix_helpers::PipeReadOutcome::Eof(ref b) if b == b"1"
+            ));
+
+            if kill_monitor_in_window {
+                // Kill and reap monitor while PID 1 is paused in the post-cred-drop window.
+                assert_eq!(unsafe { libc::kill(monitor, libc::SIGKILL) }, 0);
+                let mut st = 0;
+                assert_eq!(unsafe { libc::waitpid(monitor, &mut st, 0) }, monitor);
+            }
+            // Release PID 1 into `run_container_pid1_init`.
+            drop(go_w);
+            assert!(matches!(
+                unix_helpers::read_fd_until_eof_outcome(
+                    err_r.as_raw_fd(),
+                    8,
+                    Duration::from_secs(5)
+                ),
+                unix_helpers::PipeReadOutcome::Eof(ref b) if b.is_empty()
+            ));
+
+            if kill_monitor_in_window {
+                let race_deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let mut reap_st = 0;
+                    let reaped = unsafe { libc::waitpid(race_pid1, &mut reap_st, libc::WNOHANG) }
+                        == race_pid1;
+                    let esrch = unsafe { libc::kill(race_pid1, 0) } != 0
+                        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                    let zombie = std::fs::read_to_string(format!("/proc/{race_pid1}/stat"))
+                        .ok()
+                        .and_then(|stat| {
+                            stat.rfind(')')
+                                .and_then(|idx| stat[idx + 1..].trim_start().chars().next())
+                        })
+                        .is_some_and(|c| matches!(c, 'Z' | 'X' | 'x'));
+                    if reaped || esrch || zombie {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < race_deadline,
+                        "CLONE_NEWPID PID 1 survived monitor death during post-credential-drop window"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(
+                    !marker.exists(),
+                    "workload must not execute when monitor died during credential transition"
+                );
+            } else {
+                // Positive control: with monitor alive, the UID-65534 workload must write the marker.
+                let ctrl_deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if let Ok(contents) = std::fs::read_to_string(&marker)
+                        && contents.trim() == "ran"
+                    {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < ctrl_deadline,
+                        "positive control UID-65534 workload failed to write marker"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(unsafe { libc::kill(race_pid1, libc::SIGTERM) }, 0);
+                let mut st = 0;
+                assert_eq!(unsafe { libc::waitpid(monitor, &mut st, 0) }, monitor);
+                assert_eq!(linux_runtime::decode_wait_status(st), 143);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&race_dir);
     }
 }

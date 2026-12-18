@@ -45,9 +45,9 @@ use crate::{
     },
 };
 use hack_vm_protocol::{
-    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL,
-    CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS,
-    ContainerStopSignal,
+    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_INIT, CAP_CONTAINER_PERSIST,
+    CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_MEMORY, CAP_POWER,
+    CAP_SOCKETS, ContainerStopSignal,
     client::{
         ContainerExecSpec, ContainerStartSpec, ContainerWaitOutcome, ContainerWaitReadyOutcome,
         ContainerWaitReadySpec, GuestClient, Session,
@@ -220,6 +220,11 @@ pub struct StackServiceSpec {
     /// `SIGUSR2`/`USR2`). Defaults to `SIGTERM` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_signal: Option<String>,
+    /// When `true`, run a minimal built-in PID 1 init shim inside the container PID namespace
+    /// that forwards graceful stop signals to the workload (PID 2) and reaps orphan zombies
+    /// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub init: bool,
 }
 
 impl StackServiceSpec {
@@ -2621,6 +2626,31 @@ fn start_stack_container(
                 .map(|sig| sig.as_oci_name().to_owned())
         })
         .transpose()?;
+    if svc.init {
+        let required_init = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT;
+        if !session.has_capability(required_init) {
+            return Err(VmmError::MissingCapability {
+                required: required_init,
+                negotiated: session.capabilities,
+            });
+        }
+        let started = session
+            .container_start_init(spec, true)
+            .map_err(|source| VmmError::Protocol { context, source })?;
+        return Ok((
+            StackServiceState {
+                id: started.id,
+                pid: started.pid,
+                erofs_mount_us: started.erofs_mount_us,
+                overlay_mount_us: started.overlay_mount_us,
+                start_us: started.start_us,
+                health_checked: false,
+                completed_init: false,
+                stop_signal: persisted_stop_signal,
+            },
+            Some(started.generation),
+        ));
+    }
     let needs_generation = (svc.wait_for_exit
         && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_WAIT))
         || (svc.health_exec_argv.is_some()
@@ -4155,6 +4185,15 @@ fn bootstrap_stack_session_until(
             negotiated: session.capabilities,
         });
     }
+    if manifest.services.iter().any(|svc| svc.init) {
+        let required_init = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT;
+        if !session.has_capability(required_init) {
+            return Err(VmmError::MissingCapability {
+                required: required_init,
+                negotiated: session.capabilities,
+            });
+        }
+    }
     for svc in &manifest.services {
         let _ = svc.resolved_stop_signal()?;
     }
@@ -5515,9 +5554,23 @@ fn restart_stack_session_until(
             .collect()
     };
 
-    // Prevalidate every targeted service's stop_signal before stopping any container.
+    // Prevalidate every targeted service's stop_signal and init capability before stopping any container.
+    let mut needs_init = false;
     for &idx in &target_indices {
-        let _ = manifest.services[idx].resolved_stop_signal()?;
+        let svc = &manifest.services[idx];
+        let _ = svc.resolved_stop_signal()?;
+        if svc.init {
+            needs_init = true;
+        }
+    }
+    if needs_init {
+        let required_init = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT;
+        if !session.has_capability(required_init) {
+            return Err(VmmError::MissingCapability {
+                required: required_init,
+                negotiated: session.capabilities,
+            });
+        }
     }
 
     let peers = agent_sock.map(DagPeers::new);
@@ -6081,6 +6134,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
                 StackServiceSpec {
                     id: "db".to_owned(),
@@ -6099,6 +6153,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
             ],
         }
@@ -7179,6 +7234,7 @@ mod tests {
             health_exec_argv: None,
             wait_for_exit: false,
             stop_signal: None,
+            init: false,
         };
         let services = vec![
             make_svc("web", &["migrate", "cache"]),
@@ -7521,6 +7577,7 @@ mod tests {
                     health_exec_argv: Some(vec!["pg_isready".to_owned()]),
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
                 StackServiceSpec {
                     id: "cache".to_owned(),
@@ -7535,6 +7592,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
                 StackServiceSpec {
                     id: "migrate".to_owned(),
@@ -7549,6 +7607,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: true,
                     stop_signal: None,
+                    init: false,
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -7563,6 +7622,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
             ],
         };
@@ -8114,6 +8174,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
                 StackServiceSpec {
                     id: "migrate".to_owned(),
@@ -8128,6 +8189,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: true,
                     stop_signal: None,
+                    init: false,
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -8142,6 +8204,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
             ],
         };
@@ -9143,6 +9206,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: true,
                     stop_signal: None,
+                    init: false,
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -9157,6 +9221,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
             ],
         };
@@ -9348,6 +9413,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: true,
                     stop_signal: None,
+                    init: false,
                 },
                 StackServiceSpec {
                     id: "web".to_owned(),
@@ -9362,6 +9428,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
             ],
         };
@@ -9482,6 +9549,7 @@ mod tests {
                 health_exec_argv: None,
                 wait_for_exit: true,
                 stop_signal: None,
+                init: false,
             }],
         };
 
@@ -9676,6 +9744,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: false,
                     stop_signal: pg_sig.map(str::to_owned),
+                    init: false,
                 },
                 StackServiceSpec {
                     id: "web".into(),
@@ -9690,6 +9759,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
             ],
         };
@@ -10192,6 +10262,7 @@ mod tests {
                     health_exec_argv: Some(vec!["pg_isready".into()]),
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
                 StackServiceSpec {
                     id: "web".into(),
@@ -10206,6 +10277,7 @@ mod tests {
                     health_exec_argv: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    init: false,
                 },
             ],
         };
@@ -11294,6 +11366,7 @@ mod tests {
                 health_exec_argv: Some(vec!["/bin/true".to_owned()]),
                 wait_for_exit: false,
                 stop_signal: None,
+                init: false,
             },
             StackServiceSpec {
                 id: "cache".to_owned(),
@@ -11308,6 +11381,7 @@ mod tests {
                 health_exec_argv: Some(vec!["/bin/true".to_owned()]),
                 wait_for_exit: false,
                 stop_signal: None,
+                init: false,
             },
             StackServiceSpec {
                 id: "api".to_owned(),
@@ -11322,6 +11396,7 @@ mod tests {
                 health_exec_argv: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                init: false,
             },
         ];
 
@@ -11631,6 +11706,7 @@ mod tests {
         });
 
         let mk_svc = |id: &str, deps: &[&str], stop_signal: Option<&str>| StackServiceSpec {
+            init: false,
             id: id.to_owned(),
             erofs_devices: vec!["/dev/vda".to_owned()],
             argv: vec!["/bin/true".to_owned()],
@@ -11847,6 +11923,7 @@ mod tests {
                 health_exec_argv: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                init: false,
             },
             StackServiceSpec {
                 id: "slow-init".to_owned(),
@@ -11861,6 +11938,7 @@ mod tests {
                 health_exec_argv: None,
                 wait_for_exit: true,
                 stop_signal: None,
+                init: false,
             },
             StackServiceSpec {
                 id: "web".to_owned(),
@@ -11875,6 +11953,7 @@ mod tests {
                 health_exec_argv: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                init: false,
             },
         ];
 
@@ -11980,6 +12059,7 @@ mod tests {
                 health_exec_argv: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                init: false,
             })
             .collect();
 
@@ -12082,6 +12162,7 @@ mod tests {
             health_exec_argv: None,
             wait_for_exit: false,
             stop_signal: None,
+            init: false,
         };
         let mut manifest = sample_manifest();
         manifest.shares.clear();
@@ -12213,6 +12294,7 @@ mod tests {
             health_exec_argv: None,
             wait_for_exit: false,
             stop_signal: None,
+            init: false,
         };
         let mut manifest = sample_manifest();
         manifest.shares.clear();
@@ -12503,6 +12585,7 @@ mod tests {
             health_exec_argv: None,
             wait_for_exit: false,
             stop_signal: None,
+            init: false,
         };
         let mut manifest = sample_manifest();
         manifest.shares.clear();
@@ -12704,6 +12787,7 @@ mod tests {
             health_exec_argv: None,
             wait_for_exit: false,
             stop_signal: sig.map(ToOwned::to_owned),
+            init: false,
         };
         let mut manifest = sample_manifest();
         manifest.shares.clear();
@@ -12920,6 +13004,7 @@ mod tests {
             health_exec_argv: None,
             wait_for_exit: false,
             stop_signal: None,
+            init: false,
         };
         let mut manifest = sample_manifest();
         manifest.shares.clear();
@@ -13145,6 +13230,247 @@ mod tests {
         drop(f_sess);
         drop(f_stream);
         foreign_srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_service_init_dispatches_container_start_init_and_fails_closed_on_legacy_agent() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct InitCaptureMock {
+            started: Mutex<Vec<(String, bool)>>,
+            stopped: Mutex<Vec<String>>,
+        }
+        impl ContainerOps for InitCaptureMock {
+            fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn start_container(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartOutcome> {
+                let mut g = self.started.lock().unwrap();
+                g.push((input.id.clone(), input.init));
+                Ok(ContainerStartOutcome {
+                    pid: 100 + g.len() as u32,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn start_container_gen(
+                &self,
+                input: &ContainerStartInput,
+            ) -> io::Result<ContainerStartGenOutcome> {
+                let mut g = self.started.lock().unwrap();
+                g.push((input.id.clone(), input.init));
+                Ok(ContainerStartGenOutcome {
+                    pid: 200 + g.len() as u32,
+                    generation: g.len() as u64,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 10,
+                    start_us: 20,
+                })
+            }
+            fn stop_container_keep_state(
+                &self,
+                id: &str,
+                _grace_ms: u32,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stopped.lock().unwrap().push(id.to_owned());
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 10,
+                })
+            }
+        }
+
+        let dir = short_temp_dir("hvm-init");
+        let manifest = StackManifest {
+            name: "init-demo".to_owned(),
+            cpus: 2,
+            memory_mib: 512,
+            rootfs: Some(dir.join("rootfs")),
+            agent: None,
+            owner_token: None,
+            disks: Vec::new(),
+            shares: Vec::new(),
+            services: vec![
+                StackServiceSpec {
+                    id: "db".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["postgres".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: Vec::new(),
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: None,
+                    init: false,
+                },
+                StackServiceSpec {
+                    id: "web".to_owned(),
+                    erofs_devices: vec!["/dev/vda".to_owned()],
+                    argv: vec!["/usr/local/bin/bun".to_owned(), "server.ts".to_owned()],
+                    env: Vec::new(),
+                    workdir: "/".to_owned(),
+                    memory_max_mib: None,
+                    depends_on: vec!["db".to_owned()],
+                    ports: Vec::new(),
+                    health_http_path: None,
+                    health_exec_argv: None,
+                    wait_for_exit: false,
+                    stop_signal: None,
+                    init: true,
+                },
+            ],
+        };
+
+        // 1. JSON serialization omits `init` when false and preserves `init: true`.
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert!(json["services"][0].get("init").is_none());
+        assert_eq!(json["services"][1]["init"], serde_json::json!(true));
+        let roundtrip: StackManifest = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip, manifest);
+
+        // 2. Agent with CAP_CONTAINER_INIT dispatches init=true for `web` and init=false for `db`
+        //    on both bootstrap and restart.
+        let mock = Arc::new(InitCaptureMock::default());
+        let sock = dir.join("agent.sock");
+        let agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000008101".to_owned(),
+                "00000000-0000-4000-8000-000000008102".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(mock.clone()),
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server_agent = Arc::clone(&agent);
+        let server = thread::spawn(move || {
+            let _ = serve_listener(listener, server_agent);
+        });
+        let stream = connect_ready_agent(&sock, Duration::from_secs(2)).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(2)).unwrap();
+
+        let boot = bootstrap_stack_session(&mut session, &manifest, &[], Duration::from_secs(5))
+            .expect("bootstrap with init:true succeeds");
+        assert_eq!(boot.services.len(), 2);
+        assert_eq!(
+            *mock.started.lock().unwrap(),
+            vec![("db".to_owned(), false), ("web".to_owned(), true)]
+        );
+
+        let mut restarted = Vec::new();
+        restart_stack_session_until(
+            &mut session,
+            None,
+            &manifest,
+            &[],
+            Some("web"),
+            Duration::from_secs(5),
+            None,
+            &mut |_| Ok(()),
+            &mut restarted,
+        )
+        .expect("restart of init:true service succeeds");
+        assert_eq!(
+            *mock.started.lock().unwrap(),
+            vec![
+                ("db".to_owned(), false),
+                ("web".to_owned(), true),
+                ("web".to_owned(), true),
+            ]
+        );
+        let _ = session.shutdown(false);
+        drop(session);
+        drop(stream);
+        server.join().unwrap();
+
+        // 3. Legacy agent without CAP_CONTAINER_INIT fails closed with ZERO RPCs on bootstrap and
+        //    on restart targeting `web`, while restarting `init: false` sibling `db` still succeeds.
+        let legacy_caps = hack_vm_protocol::ALL_CAPABILITIES & !CAP_CONTAINER_INIT;
+        let legacy_mock = Arc::new(InitCaptureMock::default());
+        let legacy_sock = dir.join("legacy.sock");
+        let legacy_agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000008103".to_owned(),
+                "00000000-0000-4000-8000-000000008104".to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(legacy_mock.clone()),
+        );
+        let legacy_listener = UnixListener::bind(&legacy_sock).unwrap();
+        let l_agent_srv = Arc::clone(&legacy_agent);
+        let l_server = thread::spawn(move || {
+            let _ = serve_listener(legacy_listener, l_agent_srv);
+        });
+        let legacy_stream = connect_ready_agent(&legacy_sock, Duration::from_secs(2)).unwrap();
+        let mut legacy_session = Session::offer(
+            &legacy_stream,
+            Duration::from_secs(2),
+            (1, hack_vm_protocol::VERSION),
+            legacy_caps,
+        )
+        .unwrap();
+        assert!(!legacy_session.has_capability(CAP_CONTAINER_INIT));
+
+        let err =
+            bootstrap_stack_session(&mut legacy_session, &manifest, &[], Duration::from_secs(5))
+                .expect_err("bootstrap must fail closed when agent lacks CAP_CONTAINER_INIT");
+        assert!(matches!(err, VmmError::MissingCapability { .. }));
+        assert!(legacy_mock.started.lock().unwrap().is_empty());
+
+        let mut stopped_cb = Vec::new();
+        let mut restarted = Vec::new();
+        let err = restart_stack_session_until(
+            &mut legacy_session,
+            None,
+            &manifest,
+            &[],
+            None,
+            Duration::from_secs(5),
+            None,
+            &mut |ids| {
+                stopped_cb.extend_from_slice(ids);
+                Ok(())
+            },
+            &mut restarted,
+        )
+        .expect_err("full restart must fail closed before stopping any container");
+        assert!(matches!(err, VmmError::MissingCapability { .. }));
+        assert!(legacy_mock.stopped.lock().unwrap().is_empty());
+        assert!(stopped_cb.is_empty());
+
+        // Restarting only `db` (init: false) on the legacy agent still succeeds.
+        restart_stack_session_until(
+            &mut legacy_session,
+            None,
+            &manifest,
+            &[],
+            Some("db"),
+            Duration::from_secs(5),
+            None,
+            &mut |_| Ok(()),
+            &mut restarted,
+        )
+        .expect("restarting non-init service on legacy agent must succeed");
+        assert_eq!(*legacy_mock.stopped.lock().unwrap(), vec!["db".to_owned()]);
+        assert_eq!(
+            *legacy_mock.started.lock().unwrap(),
+            vec![("db".to_owned(), false)]
+        );
+
+        let _ = legacy_session.shutdown(false);
+        drop(legacy_session);
+        drop(legacy_stream);
+        l_server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1933,3 +1933,142 @@ fn container_start_with_mounts_session_gating_and_reply_validation() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn container_start_v2_and_logs_session_gating_and_reply_validation() {
+    use hack_vm_protocol::{
+        CAP_CONTAINER, CAP_CONTAINER_CONFIG, CAP_CONTAINER_LOGS, CAP_CONTAINER_WAIT,
+        client::{ContainerLogs, ContainerStartSpec, ContainerStartedGen},
+    };
+
+    let sample_spec = || ContainerStartSpec {
+        id: "db".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["postgres".into()],
+        env: vec![],
+        workdir: "/tmp".into(),
+        memory_max_mib: 256,
+    };
+
+    // Missing CAP_CONTAINER_CONFIG or CAP_CONTAINER_LOGS fails locally before sending.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, CAP_CONTAINER | CAP_CONTAINER_WAIT);
+            assert_eq!(read_frame::<Request>(&mut guest).err(), Some(Error::Closed));
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_start_v2(
+                sample_spec(),
+                false,
+                vec![],
+                Some("70:70".into()),
+                vec!["db".into()]
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(s.container_logs("db", 50, 4096), Err(Error::Invalid));
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+
+    // With CAP_CONTAINER_CONFIG + CAP_CONTAINER_LOGS negotiated, both roundtrip + handle Absent/mismatch.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(
+                &mut guest,
+                2,
+                CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG | CAP_CONTAINER_LOGS,
+            );
+            let f1 = read_frame::<Request>(&mut guest).unwrap();
+            assert!(matches!(f1.message, Request::ContainerStartV2 { .. }));
+            write_frame(
+                &mut guest,
+                f1.channel,
+                true,
+                &Response::ContainerStartedGen {
+                    id: "db".into(),
+                    pid: 88,
+                    generation: 4,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 20,
+                    start_us: 30,
+                },
+            )
+            .unwrap();
+            let f2 = read_frame::<Request>(&mut guest).unwrap();
+            assert!(matches!(f2.message, Request::ContainerLogs { .. }));
+            write_frame(
+                &mut guest,
+                f2.channel,
+                true,
+                &Response::ContainerLogsResult {
+                    id: "db".into(),
+                    stdout: b"hello\n".to_vec(),
+                    stderr: b"warn\n".to_vec(),
+                    stdout_truncated: false,
+                    stderr_truncated: true,
+                    stdout_dropped_bytes: 0,
+                    stderr_dropped_bytes: 128,
+                },
+            )
+            .unwrap();
+            let f3 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(&mut guest, f3.channel, true, &Response::Absent {}).unwrap();
+            let f4 = read_frame::<Request>(&mut guest).unwrap();
+            write_frame(
+                &mut guest,
+                f4.channel,
+                true,
+                &Response::ContainerLogsResult {
+                    id: "wrong".into(),
+                    stdout: vec![],
+                    stderr: vec![],
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    stdout_dropped_bytes: 0,
+                    stderr_dropped_bytes: 0,
+                },
+            )
+            .unwrap();
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_start_v2(
+                sample_spec(),
+                false,
+                vec![],
+                Some("postgres".into()),
+                vec!["db".into(), "web".into()]
+            ),
+            Ok(ContainerStartedGen {
+                id: "db".into(),
+                pid: 88,
+                generation: 4,
+                erofs_mount_us: 10,
+                overlay_mount_us: 20,
+                start_us: 30,
+            })
+        );
+        assert_eq!(
+            s.container_logs("db", 50, 4096),
+            Ok(Some(ContainerLogs {
+                id: "db".into(),
+                stdout: b"hello\n".to_vec(),
+                stderr: b"warn\n".to_vec(),
+                stdout_truncated: false,
+                stderr_truncated: true,
+                stdout_dropped_bytes: 0,
+                stderr_dropped_bytes: 128,
+            }))
+        );
+        assert_eq!(s.container_logs("missing", 50, 4096), Ok(None));
+        assert_eq!(s.container_logs("db", 50, 4096), Err(Error::Invalid));
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+}

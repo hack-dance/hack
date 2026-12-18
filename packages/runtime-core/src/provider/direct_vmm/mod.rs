@@ -268,6 +268,43 @@ impl DirectVmmRuntime {
         self.invoke_json(&args, STACK_CMD_TIMEOUT)
     }
 
+    /// Fetch bounded recent stdout/stderr logs for one service or all services in a running
+    /// direct-vmm stack (including exited `wait_for_exit` init containers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn logs(
+        &self,
+        candidate: &Candidate,
+        project_id: &str,
+        service: Option<&str>,
+        tail_lines: Option<u32>,
+        max_bytes: Option<u32>,
+        timeout_ms: u64,
+    ) -> Result<serde_json::Value, CandidateError> {
+        let state_dir = project_stack_dir(candidate, project_id)?;
+        let mut args = vec![
+            "stack".to_owned(),
+            "logs".to_owned(),
+            "--state-dir".to_owned(),
+            state_dir.display().to_string(),
+            "--timeout-ms".to_owned(),
+            timeout_ms.to_string(),
+            "--json".to_owned(),
+        ];
+        if let Some(svc) = service {
+            args.push("--service".to_owned());
+            args.push(svc.to_owned());
+        }
+        if let Some(tail) = tail_lines {
+            args.push("--tail".to_owned());
+            args.push(tail.to_string());
+        }
+        if let Some(max) = max_bytes {
+            args.push("--max-bytes".to_owned());
+            args.push(max.to_string());
+        }
+        self.invoke_json(&args, command_supervisor_timeout(timeout_ms))
+    }
+
     /// Restart one or all services in-place inside a running direct-vmm microVM without rebooting.
     pub fn restart(
         &self,

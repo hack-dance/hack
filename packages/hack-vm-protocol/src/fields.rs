@@ -198,6 +198,9 @@ checked!(ContainerId, Text<64>, is_valid_container_id);
 checked!(ErofsDevice, Text<32>, is_valid_erofs_device);
 checked!(ContainerEnvEntry, Text<4096>, is_valid_container_env_entry);
 checked!(ContainerWorkdir, Text<4096>, is_valid_container_workdir);
+checked!(ContainerExecWorkdir, Text<4096>, |s: &str| {
+    s.is_empty() || is_valid_container_workdir(s)
+});
 checked!(BinfmtPath, Directory, |s: &str| !s.contains(':')
     && !s.bytes().any(|b| b.is_ascii_control())
     && s.split('/').all(|seg| seg != ".."));
@@ -415,3 +418,31 @@ checked!(
             .all(|(i, m)| v[..i].iter().all(|other| other.target != m.target))
     }
 );
+
+checked!(
+    ContainerUser,
+    Text<{ super::MAX_CONTAINER_USER_LEN }>,
+    |s: &str| { super::is_valid_container_user(s) }
+);
+
+checked!(
+    ContainerHost,
+    Text<{ super::MAX_CONTAINER_HOST_LEN }>,
+    |s: &str| { super::is_valid_container_host(s) }
+);
+
+checked!(
+    ContainerHostList,
+    List<ContainerHost, { super::MAX_CONTAINER_HOSTS }>,
+    |v: &Vec<String>| {
+        v.iter()
+            .enumerate()
+            .all(|(i, h)| v[..i].iter().all(|other| !other.eq_ignore_ascii_case(h)))
+    }
+);
+
+checked!(ContainerLogTailLines, U32, |v: &u32| *v
+    <= super::MAX_CONTAINER_LOG_TAIL_LINES);
+checked!(ContainerLogMaxBytes, U32, |v: &u32| (1
+    ..=super::MAX_CONTAINER_OUTPUT_BYTES as u32)
+    .contains(v));

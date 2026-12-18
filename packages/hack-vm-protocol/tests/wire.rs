@@ -518,6 +518,8 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
     assert_eq!(CAP_CONTAINER_WAIT_READY, 1 << 10);
     assert_eq!(CAP_CONTAINER_INIT, 1 << 11);
     assert_eq!(CAP_CONTAINER_MOUNTS, 1 << 12);
+    assert_eq!(CAP_CONTAINER_LOGS, 1 << 13);
+    assert_eq!(CAP_CONTAINER_CONFIG, 1 << 14);
     assert_eq!(
         ALL_CAPABILITIES,
         CAP_BOOTSTRAP
@@ -533,6 +535,8 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
             | CAP_CONTAINER_WAIT_READY
             | CAP_CONTAINER_INIT
             | CAP_CONTAINER_MOUNTS
+            | CAP_CONTAINER_LOGS
+            | CAP_CONTAINER_CONFIG
     );
 
     let requests = [
@@ -2131,5 +2135,175 @@ fn container_start_with_mounts_wire_roundtrip_and_refusals() {
     assert_eq!(
         write_frame(Vec::new(), 1, true, &too_many),
         Err(Error::Size)
+    );
+}
+
+#[test]
+fn container_start_v2_and_logs_wire_roundtrip_and_refusals() {
+    let start = Request::ContainerStartV2 {
+        id: "db".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["postgres".into()],
+        env: vec!["PGDATA=/var/lib/postgresql/data".into()],
+        workdir: "/tmp".into(),
+        memory_max_mib: 512,
+        init: true,
+        mounts: vec![ContainerBindMount {
+            source: "/mnt/pgdata".into(),
+            target: "/var/lib/postgresql/data".into(),
+            readonly: false,
+        }],
+        user: "70:70".into(),
+        hosts: vec!["db".into(), "web".into(), "api.internal".into()],
+    };
+    assert_eq!(
+        start.required_capability(),
+        CAP_CONTAINER
+            | CAP_CONTAINER_WAIT
+            | CAP_CONTAINER_CONFIG
+            | CAP_CONTAINER_INIT
+            | CAP_CONTAINER_MOUNTS
+    );
+    check(start);
+
+    // Without init or mounts, only CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG required.
+    let minimal = Request::ContainerStartV2 {
+        id: "redis".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["redis-server".into()],
+        env: vec![],
+        workdir: "/data".into(),
+        memory_max_mib: 0,
+        init: false,
+        mounts: vec![],
+        user: String::new(),
+        hosts: vec!["cache".into()],
+    };
+    assert_eq!(
+        minimal.required_capability(),
+        CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_CONFIG
+    );
+    check(minimal);
+
+    // Invalid user specs (root, 0, u32::MAX Linux sentinel -1, bad syntax) must be rejected.
+    for bad_user in [
+        "0",
+        "0:0",
+        "4294967295",
+        "4294967295:70",
+        "70:4294967295",
+        "root",
+        "ROOT",
+        "70:0",
+        "70:root",
+        ":70",
+        "70:",
+        "a:b:c",
+        "bad user",
+    ] {
+        let bad = Request::ContainerStartV2 {
+            id: "db".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/sh".into()],
+            env: vec![],
+            workdir: "/".into(),
+            memory_max_mib: 0,
+            init: false,
+            mounts: vec![],
+            user: bad_user.into(),
+            hosts: vec![],
+        };
+        assert_eq!(
+            write_frame(Vec::new(), 1, true, &bad),
+            Err(Error::Invalid),
+            "user '{bad_user}' must be refused"
+        );
+    }
+
+    // Invalid or duplicate hosts must be rejected.
+    for bad_hosts in [
+        vec!["".into()],
+        vec!["-bad".into()],
+        vec!["bad-".into()],
+        vec!["a..b".into()],
+        vec!["bad host".into()],
+        vec!["db".into(), "DB".into()],
+    ] {
+        let bad = Request::ContainerStartV2 {
+            id: "db".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/sh".into()],
+            env: vec![],
+            workdir: "/".into(),
+            memory_max_mib: 0,
+            init: false,
+            mounts: vec![],
+            user: String::new(),
+            hosts: bad_hosts,
+        };
+        assert_eq!(write_frame(Vec::new(), 1, true, &bad), Err(Error::Invalid));
+    }
+
+    // ContainerLogs request and response roundtrip + bounds checks.
+    let exec_inherit_wd = Request::ContainerExec {
+        id: "web".into(),
+        argv: vec!["pwd".into()],
+        env: vec![],
+        workdir: String::new(),
+        timeout_ms: 5_000,
+        max_output_bytes: 4096,
+    };
+    assert_eq!(
+        exec_inherit_wd.required_capability(),
+        CAP_CONTAINER | CAP_CONTAINER_CONFIG
+    );
+    check(exec_inherit_wd);
+
+    let logs_req = Request::ContainerLogs {
+        id: "db".into(),
+        tail_lines: 100,
+        max_bytes: 32_768,
+    };
+    assert_eq!(
+        logs_req.required_capability(),
+        CAP_CONTAINER | CAP_CONTAINER_LOGS
+    );
+    check(logs_req);
+
+    check(Response::ContainerLogsResult {
+        id: "db".into(),
+        stdout: b"ready to accept connections\n".to_vec(),
+        stderr: b"LOG: listening\n".to_vec(),
+        stdout_truncated: false,
+        stderr_truncated: true,
+        stdout_dropped_bytes: 0,
+        stderr_dropped_bytes: 4096,
+    });
+
+    assert_eq!(
+        write_frame(
+            Vec::new(),
+            1,
+            true,
+            &Request::ContainerLogs {
+                id: "db".into(),
+                tail_lines: MAX_CONTAINER_LOG_TAIL_LINES + 1,
+                max_bytes: 1024,
+            }
+        ),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        write_frame(
+            Vec::new(),
+            1,
+            true,
+            &Request::ContainerLogs {
+                id: "db".into(),
+                tail_lines: 0,
+                max_bytes: 0,
+            }
+        ),
+        Err(Error::Invalid)
     );
 }

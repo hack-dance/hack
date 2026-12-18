@@ -46,6 +46,7 @@ enum Command {
         block_size: ErofsBlockSize,
         platform: Option<String>,
         manifest_digest: Option<String>,
+        squash: bool,
         json: bool,
     },
     PlanVmm {
@@ -323,6 +324,7 @@ where
             let mut block_size = ErofsBlockSize::Kib16;
             let mut platform: Option<String> = None;
             let mut manifest_digest: Option<String> = None;
+            let mut squash = false;
             let mut json = false;
 
             while let Some(arg) = iter.next() {
@@ -352,6 +354,12 @@ where
                     "--manifest" => {
                         manifest_digest = Some(next_flag_value(&mut iter, "--manifest", inline)?);
                     }
+                    "--squash" => {
+                        if inline.is_some() {
+                            return Err("flag '--squash' does not accept a value".to_owned());
+                        }
+                        squash = true;
+                    }
                     "--json" => {
                         if inline.is_some() {
                             return Err("flag '--json' does not accept a value".to_owned());
@@ -376,6 +384,7 @@ where
                 block_size,
                 platform,
                 manifest_digest,
+                squash,
                 json,
             })
         }
@@ -644,7 +653,7 @@ Shared host OCI + dual 4 KiB / 16 KiB EROFS layer store CLI
 USAGE:
   hack-image-store ingest --tar <path> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--json]
   hack-image-store ingest-oci --layout <dir> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--platform <os/arch>] [--manifest <digest>] [--squash] [--json]
-  hack-image-store ingest-oci-archive --store <dir> --archive <tar_path> --ref <image_ref> [--platform <os/arch>] [--block-size 4k|16k] [--manifest <digest>] [--json]
+  hack-image-store ingest-oci-archive --store <dir> --archive <tar_path> --ref <image_ref> [--platform <os/arch>] [--block-size 4k|16k] [--manifest <digest>] [--squash] [--json]
   hack-image-store plan-vmm --store <dir> [--ref <image-ref>] [--tar <path>...] [--block-size 4k|16k] [--start-device-index <0..25>] [--verify-full] [--json]
   hack-image-store plan-stack --store <dir> --ref <image>... [--block-size 4k|16k] [--start-device-index <0..25>] [--verify-erofs] [--json]
   hack-image-store verify --image <path> [--json]
@@ -750,6 +759,7 @@ fn run_ingest_oci(
     emit_ingested_oci_output(ingested, json)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_ingest_oci_archive(
     archive_path: &Path,
     store_dir: &Path,
@@ -757,6 +767,7 @@ fn run_ingest_oci_archive(
     block_size: ErofsBlockSize,
     platform: Option<String>,
     manifest_digest: Option<String>,
+    squash: bool,
     json: bool,
 ) -> Result<(), String> {
     let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
@@ -764,6 +775,7 @@ fn run_ingest_oci_archive(
     options.image_ref = Some(image_ref);
     options.platform = Some(resolve_ingest_platform(platform)?);
     options.manifest_digest = manifest_digest;
+    options.squash = squash;
 
     let ingested: IngestedOciImage =
         ingest_oci_archive_tar(&store, archive_path, options).map_err(|e| e.to_string())?;
@@ -968,6 +980,7 @@ fn run_plan_vmm(
                     manifest_digest: None,
                     config_digest: None,
                     platform: None,
+                    defaults: None,
                     created_unix_s: 0,
                 })
                 .map_err(|e| e.to_string())?;
@@ -1195,6 +1208,7 @@ fn main() -> ExitCode {
             block_size,
             platform,
             manifest_digest,
+            squash,
             json,
         } => run_ingest_oci_archive(
             &archive,
@@ -1203,6 +1217,7 @@ fn main() -> ExitCode {
             block_size,
             platform,
             manifest_digest,
+            squash,
             json,
         ),
         Command::PlanVmm {
@@ -1567,6 +1582,7 @@ mod tests {
             "postgres:17-alpine",
             "--platform=linux/arm64",
             "--block-size=4k",
+            "--squash",
             "--json",
         ]))
         .expect("parse ingest-oci-archive");
@@ -1579,6 +1595,7 @@ mod tests {
                 block_size: ErofsBlockSize::Kib4,
                 platform: Some("linux/arm64".to_owned()),
                 manifest_digest: None,
+                squash: true,
                 json: true,
             }
         );

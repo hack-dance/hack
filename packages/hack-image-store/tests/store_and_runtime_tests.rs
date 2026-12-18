@@ -1212,6 +1212,7 @@ fn multi_handle_concurrent_updates_preserve_all_layers_refs_and_images() {
                     manifest_digest: None,
                     config_digest: None,
                     platform: Some("linux/arm64".to_owned()),
+                    defaults: None,
                     created_unix_s: 1_700_000_000 + worker_id as u64,
                 })
                 .expect("record worker image");

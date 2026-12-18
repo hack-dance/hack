@@ -204,6 +204,9 @@ pub struct OciContainerConfig {
     /// Default user string (e.g. `"1000:1000"` or `"node"`).
     #[serde(rename = "User", default)]
     pub user: Option<String>,
+    /// Default stop signal string (e.g. `"SIGINT"`, `"SIGTERM"`).
+    #[serde(rename = "StopSignal", default)]
+    pub stop_signal: Option<String>,
     /// Exposed port map (keys like `"8080/tcp"`).
     #[serde(rename = "ExposedPorts", default)]
     pub exposed_ports: Option<BTreeMap<String, serde_json::Value>>,
@@ -327,6 +330,33 @@ impl OciImageConfig {
             ));
         }
 
+        let stop_signal = match cfg.stop_signal.as_deref() {
+            None => None,
+            Some(raw) => {
+                if raw.contains('\0') {
+                    return Err(StoreError::invalid_manifest(
+                        None,
+                        "OCI config StopSignal contains NUL byte",
+                    ));
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > 32
+                    || !trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'_')
+                {
+                    return Err(StoreError::invalid_manifest(
+                        None,
+                        format!("OCI config StopSignal '{trimmed}' contains invalid characters"),
+                    ));
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+        };
+
         let exposed_ports = cfg
             .exposed_ports
             .as_ref()
@@ -341,6 +371,7 @@ impl OciImageConfig {
             entrypoint,
             working_dir,
             user,
+            stop_signal,
             exposed_ports,
             labels,
         })
@@ -360,6 +391,9 @@ pub struct OciImageDefaults {
     pub working_dir: Option<String>,
     /// Default user spec from `config.User` (`None` if omitted or empty).
     pub user: Option<String>,
+    /// Default stop signal from `config.StopSignal` (`None` if omitted or empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_signal: Option<String>,
     /// Sorted exposed port specs from `config.ExposedPorts` (e.g. `"8080/tcp"`).
     pub exposed_ports: Vec<String>,
     /// Deterministic image labels from `config.Labels`.
@@ -1041,6 +1075,7 @@ pub fn ingest_oci_layout(
             manifest_digest: Some(manifest_desc.digest.clone()),
             config_digest: Some(manifest.config.digest.clone()),
             platform: Some(platform.clone()),
+            defaults: Some(defaults.clone()),
             created_unix_s: 0,
         });
     }
@@ -1052,6 +1087,7 @@ pub fn ingest_oci_layout(
             manifest_digest: Some(manifest_desc.digest.clone()),
             config_digest: Some(manifest.config.digest.clone()),
             platform: Some(platform.clone()),
+            defaults: Some(defaults.clone()),
             created_unix_s: 0,
         });
     }
@@ -1862,13 +1898,15 @@ fn ingest_docker_save_dir(
     struct ArchiveLayerJob {
         layer_index: usize,
         blob_path: PathBuf,
-        expected_compressed_digest: Option<String>,
+        verified_compressed_digest: String,
         compressed_size: u64,
         diff_id: String,
         media_type: String,
     }
 
     let mut layer_jobs: Vec<ArchiveLayerJob> = Vec::with_capacity(selected.layers.len());
+    let mut synthetic_descriptors = Vec::with_capacity(selected.layers.len());
+    let mut hash_buf = vec![0u8; 256 * 1024];
     for (idx, (layer_rel_raw, diff_id)) in selected
         .layers
         .iter()
@@ -1890,179 +1928,82 @@ fn ingest_docker_save_dir(
                 format!("Docker save layer {idx} path is not a regular file"),
             ));
         }
+        let compressed_size = blob_meta.len();
         let expected_compressed_digest = layer_rel
             .strip_prefix("blobs/sha256/")
             .filter(|hex| is_valid_sha256_hex(hex))
             .map(|hex| format!("sha256:{hex}"));
+        let mut file = File::open(&blob_path).map_err(|e| {
+            StoreError::io(
+                format!("failed to open archive layer {idx} blob"),
+                Some(blob_path.clone()),
+                e,
+            )
+        })?;
+        let mut hasher = Sha256::new();
+        let mut total_read = 0u64;
+        loop {
+            let n = file.read(&mut hash_buf).map_err(|e| {
+                StoreError::io(
+                    format!("failed hashing archive layer {idx} blob"),
+                    Some(blob_path.clone()),
+                    e,
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            total_read = total_read.saturating_add(n as u64);
+            if total_read > compressed_size {
+                return Err(StoreError::invalid_manifest(
+                    Some(blob_path.clone()),
+                    format!(
+                        "archive layer {idx} grew while hashing (expected {compressed_size} bytes)"
+                    ),
+                ));
+            }
+            hasher.update(&hash_buf[..n]);
+        }
+        if total_read != compressed_size {
+            return Err(StoreError::invalid_manifest(
+                Some(blob_path.clone()),
+                format!(
+                    "archive layer {idx} size changed while hashing (expected {compressed_size}, read {total_read})"
+                ),
+            ));
+        }
+        let verified_compressed_digest = format_sha256_digest(&hasher.finalize());
+        if let Some(ref expected) = expected_compressed_digest
+            && expected != &verified_compressed_digest
+        {
+            return Err(StoreError::DigestMismatch {
+                kind: "compressed_digest",
+                expected: expected.clone(),
+                actual: verified_compressed_digest,
+            });
+        }
         let media_type = detect_layer_media_type(&blob_path, &layer_rel)?;
 
+        synthetic_descriptors.push(OciDescriptor {
+            media_type: media_type.to_owned(),
+            digest: verified_compressed_digest.clone(),
+            size: compressed_size,
+            platform: None,
+            annotations: BTreeMap::new(),
+        });
         layer_jobs.push(ArchiveLayerJob {
             layer_index: idx,
             blob_path,
-            expected_compressed_digest,
-            compressed_size: blob_meta.len(),
+            verified_compressed_digest,
+            compressed_size,
             diff_id: diff_id.clone(),
             media_type: media_type.to_owned(),
         });
     }
 
-    let mut effective_build_options = options.build_options.clone();
-    effective_build_options.block_size = options.block_size;
-
-    let txn = store.begin_transaction("oci-archive")?;
-
-    let layer_count = layer_jobs.len();
-    let worker_count = options
-        .max_concurrency
-        .clamp(1, MAX_LAYER_CONCURRENCY)
-        .min(layer_count);
-
-    let next_idx = AtomicUsize::new(0);
-    let cancelled = AtomicBool::new(false);
-    let results: Mutex<Vec<Option<IngestLayerResult>>> = Mutex::new(vec![None; layer_count]);
-    let first_error: Mutex<Option<(usize, StoreError)>> = Mutex::new(None);
-
-    let jobs_ref = &layer_jobs;
-    let txn_ref = &txn;
-    let build_opts_ref = &effective_build_options;
-    let results_ref = &results;
-    let first_error_ref = &first_error;
-    let next_idx_ref = &next_idx;
-    let cancelled_ref = &cancelled;
-
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(move || {
-                loop {
-                    if cancelled_ref.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = jobs_ref.get(idx) else {
-                        break;
-                    };
-
-                    let request = IngestLayerRequest {
-                        expected_diff_id: Some(job.diff_id.clone()),
-                        expected_compressed_digest: job.expected_compressed_digest.clone(),
-                        expected_compressed_bytes: Some(job.compressed_size),
-                        compression: LayerCompression::Auto,
-                        owner_ref: String::new(),
-                        build_options: build_opts_ref.clone(),
-                    };
-
-                    let outcome = (|| -> Result<IngestLayerResult, StoreError> {
-                        for attempt in 0..2 {
-                            let file = File::open(&job.blob_path).map_err(|e| {
-                                StoreError::io(
-                                    format!(
-                                        "failed to open archive layer {} blob",
-                                        job.layer_index
-                                    ),
-                                    Some(job.blob_path.clone()),
-                                    e,
-                                )
-                            })?;
-                            match txn_ref.ingest_layer_stream(file, &request) {
-                                Ok(res) => return Ok(res),
-                                Err(StoreError::LayerNotFound { .. }) if attempt == 0 => continue,
-                                Err(err) => return Err(err),
-                            }
-                        }
-                        Err(StoreError::LayerNotFound {
-                            diff_id: job.diff_id.clone(),
-                        })
-                    })();
-
-                    match outcome {
-                        Ok(res) => match results_ref.lock() {
-                            Ok(mut guard) => {
-                                if let Some(slot) = guard.get_mut(idx) {
-                                    *slot = Some(res);
-                                }
-                            }
-                            Err(_) => {
-                                cancelled_ref.store(true, Ordering::Release);
-                                break;
-                            }
-                        },
-                        Err(err) => {
-                            cancelled_ref.store(true, Ordering::Release);
-                            if let Ok(mut err_guard) = first_error_ref.lock() {
-                                let replace = match err_guard.as_ref() {
-                                    None => true,
-                                    Some((prev_idx, _)) => idx < *prev_idx,
-                                };
-                                if replace {
-                                    *err_guard = Some((idx, err));
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    if let Some((_, err)) = first_error
-        .into_inner()
-        .map_err(|_| StoreError::LockPoisoned)?
-    {
-        return Err(err);
-    }
-
-    let ordered_results = results.into_inner().map_err(|_| StoreError::LockPoisoned)?;
-    let mut ingested_layers = Vec::with_capacity(layer_count);
-    let mut runtime_layers = Vec::with_capacity(layer_count);
-    let mut erofs_paths = Vec::with_capacity(layer_count);
-    let mut synthetic_descriptors = Vec::with_capacity(layer_count);
-    let mut deduplicated_layers = 0usize;
-
-    for (job, maybe_res) in layer_jobs.into_iter().zip(ordered_results) {
-        let Some(res) = maybe_res else {
-            return Err(StoreError::invalid_manifest(
-                Some(job.blob_path),
-                format!(
-                    "parallel worker did not produce a result for archive layer {}",
-                    job.layer_index
-                ),
-            ));
-        };
-        if res.deduplicated {
-            deduplicated_layers += 1;
-        }
-        let compressed_digest = res.record.compressed_digest.clone();
-        synthetic_descriptors.push(OciDescriptor {
-            media_type: job.media_type.clone(),
-            digest: compressed_digest.clone(),
-            size: job.compressed_size,
-            platform: None,
-            annotations: BTreeMap::new(),
-        });
-        erofs_paths.push(res.blob_path.clone());
-        runtime_layers.push(ErofsLayerInput {
-            diff_id: res.record.diff_id.clone(),
-            compressed_digest: compressed_digest.clone(),
-            erofs_path: res.blob_path.clone(),
-            erofs_sha256: res.record.erofs_sha256.clone(),
-            erofs_bytes: res.record.erofs_bytes,
-        });
-        ingested_layers.push(IngestedOciLayer {
-            layer_index: job.layer_index,
-            diff_id: res.record.diff_id,
-            compressed_digest,
-            media_type: job.media_type,
-            erofs_path: res.blob_path,
-            erofs_sha256: res.record.erofs_sha256,
-            erofs_bytes: res.record.erofs_bytes,
-            unpacked_bytes: res.record.unpacked_bytes,
-            entry_count: res.record.entry_count,
-            deduplicated: res.deduplicated,
-        });
-    }
-
-    // Compute a deterministic canonical OCI Image Manifest digest from config + layer descriptors.
+    // Compute and verify the deterministic canonical OCI Image Manifest digest from the incoming
+    // archive's verified config + layer descriptors BEFORE staging any layers so normal and
+    // squashed modes always produce identical manifest identity regardless of cache history.
     let synthetic_manifest = OciImageManifest {
         schema_version: 2,
         media_type: Some(OCI_IMAGE_MANIFEST_MEDIA_TYPE.to_owned()),
@@ -2093,6 +2034,224 @@ fn ingest_docker_save_dir(
         });
     }
 
+    let mut effective_build_options = options.build_options.clone();
+    effective_build_options.block_size = options.block_size;
+
+    let txn = store.begin_transaction("oci-archive")?;
+
+    let (ingested_layers, runtime_layers, erofs_paths, deduplicated_layers) = if options.squash {
+        if effective_build_options.whiteout_mode != crate::erofs::WhiteoutMode::OverlayFs {
+            return Err(StoreError::invalid_manifest(
+                None,
+                "squashed OCI ingestion requires WhiteoutMode::OverlayFs",
+            ));
+        }
+        let mut diff_hasher = Sha256::new();
+        diff_hasher.update(b"hack-erofs-squash-v3\0whiteout=overlayfs\0");
+        let mut comp_hasher = Sha256::new();
+        comp_hasher.update(b"hack-erofs-squash-comp-v3\0whiteout=overlayfs\0");
+        for job in &layer_jobs {
+            diff_hasher.update(job.diff_id.as_bytes());
+            diff_hasher.update(b"\0");
+            comp_hasher.update(job.verified_compressed_digest.as_bytes());
+            comp_hasher.update(b"\0");
+        }
+
+        let squashed_diff_id = format_sha256_digest(&diff_hasher.finalize());
+        let squashed_comp_digest = format_sha256_digest(&comp_hasher.finalize());
+        let sources: Vec<SquashedLayerSource<'_>> = layer_jobs
+            .iter()
+            .map(|job| SquashedLayerSource {
+                blob_path: &job.blob_path,
+                expected_compressed_digest: job.verified_compressed_digest.as_str(),
+                expected_compressed_bytes: job.compressed_size,
+                expected_diff_id: &job.diff_id,
+                compression: LayerCompression::Auto,
+            })
+            .collect();
+        let res = txn.ingest_squashed_layers(
+            &squashed_diff_id,
+            &squashed_comp_digest,
+            &sources,
+            &effective_build_options,
+        )?;
+        let dedup = usize::from(res.deduplicated);
+        let erofs_paths = vec![res.blob_path.clone()];
+        let runtime_layers = vec![ErofsLayerInput {
+            diff_id: res.record.diff_id.clone(),
+            compressed_digest: squashed_comp_digest.clone(),
+            erofs_path: res.blob_path.clone(),
+            erofs_sha256: res.record.erofs_sha256.clone(),
+            erofs_bytes: res.record.erofs_bytes,
+        }];
+        let ingested_layers = vec![IngestedOciLayer {
+            layer_index: 0,
+            diff_id: res.record.diff_id,
+            compressed_digest: squashed_comp_digest,
+            media_type: OCI_LAYER_TAR_MEDIA_TYPE.to_owned(),
+            erofs_path: res.blob_path,
+            erofs_sha256: res.record.erofs_sha256,
+            erofs_bytes: res.record.erofs_bytes,
+            unpacked_bytes: res.record.unpacked_bytes,
+            entry_count: res.record.entry_count,
+            deduplicated: res.deduplicated,
+        }];
+        (ingested_layers, runtime_layers, erofs_paths, dedup)
+    } else {
+        let layer_count = layer_jobs.len();
+        let worker_count = options
+            .max_concurrency
+            .clamp(1, MAX_LAYER_CONCURRENCY)
+            .min(layer_count);
+
+        let next_idx = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let results: Mutex<Vec<Option<IngestLayerResult>>> = Mutex::new(vec![None; layer_count]);
+        let first_error: Mutex<Option<(usize, StoreError)>> = Mutex::new(None);
+
+        let jobs_ref = &layer_jobs;
+        let txn_ref = &txn;
+        let build_opts_ref = &effective_build_options;
+        let results_ref = &results;
+        let first_error_ref = &first_error;
+        let next_idx_ref = &next_idx;
+        let cancelled_ref = &cancelled;
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(move || {
+                    loop {
+                        if cancelled_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs_ref.get(idx) else {
+                            break;
+                        };
+
+                        let request = IngestLayerRequest {
+                            expected_diff_id: Some(job.diff_id.clone()),
+                            expected_compressed_digest: Some(
+                                job.verified_compressed_digest.clone(),
+                            ),
+                            expected_compressed_bytes: Some(job.compressed_size),
+                            compression: LayerCompression::Auto,
+                            owner_ref: String::new(),
+                            build_options: build_opts_ref.clone(),
+                        };
+
+                        let outcome = (|| -> Result<IngestLayerResult, StoreError> {
+                            for attempt in 0..2 {
+                                let file = File::open(&job.blob_path).map_err(|e| {
+                                    StoreError::io(
+                                        format!(
+                                            "failed to open archive layer {} blob",
+                                            job.layer_index
+                                        ),
+                                        Some(job.blob_path.clone()),
+                                        e,
+                                    )
+                                })?;
+                                match txn_ref.ingest_layer_stream(file, &request) {
+                                    Ok(res) => return Ok(res),
+                                    Err(StoreError::LayerNotFound { .. }) if attempt == 0 => {
+                                        continue;
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                            Err(StoreError::LayerNotFound {
+                                diff_id: job.diff_id.clone(),
+                            })
+                        })();
+
+                        match outcome {
+                            Ok(res) => match results_ref.lock() {
+                                Ok(mut guard) => {
+                                    if let Some(slot) = guard.get_mut(idx) {
+                                        *slot = Some(res);
+                                    }
+                                }
+                                Err(_) => {
+                                    cancelled_ref.store(true, Ordering::Release);
+                                    break;
+                                }
+                            },
+                            Err(err) => {
+                                cancelled_ref.store(true, Ordering::Release);
+                                if let Ok(mut err_guard) = first_error_ref.lock() {
+                                    let replace = match err_guard.as_ref() {
+                                        None => true,
+                                        Some((prev_idx, _)) => idx < *prev_idx,
+                                    };
+                                    if replace {
+                                        *err_guard = Some((idx, err));
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some((_, err)) = first_error
+            .into_inner()
+            .map_err(|_| StoreError::LockPoisoned)?
+        {
+            return Err(err);
+        }
+
+        let ordered_results = results.into_inner().map_err(|_| StoreError::LockPoisoned)?;
+        let mut ingested_layers = Vec::with_capacity(layer_count);
+        let mut runtime_layers = Vec::with_capacity(layer_count);
+        let mut erofs_paths = Vec::with_capacity(layer_count);
+        let mut deduplicated_layers = 0usize;
+
+        for (job, maybe_res) in layer_jobs.into_iter().zip(ordered_results) {
+            let Some(res) = maybe_res else {
+                return Err(StoreError::invalid_manifest(
+                    Some(job.blob_path),
+                    format!(
+                        "parallel worker did not produce a result for archive layer {}",
+                        job.layer_index
+                    ),
+                ));
+            };
+            if res.deduplicated {
+                deduplicated_layers += 1;
+            }
+            let compressed_digest = job.verified_compressed_digest;
+            erofs_paths.push(res.blob_path.clone());
+            runtime_layers.push(ErofsLayerInput {
+                diff_id: res.record.diff_id.clone(),
+                compressed_digest: compressed_digest.clone(),
+                erofs_path: res.blob_path.clone(),
+                erofs_sha256: res.record.erofs_sha256.clone(),
+                erofs_bytes: res.record.erofs_bytes,
+            });
+            ingested_layers.push(IngestedOciLayer {
+                layer_index: job.layer_index,
+                diff_id: res.record.diff_id,
+                compressed_digest,
+                media_type: job.media_type,
+                erofs_path: res.blob_path,
+                erofs_sha256: res.record.erofs_sha256,
+                erofs_bytes: res.record.erofs_bytes,
+                unpacked_bytes: res.record.unpacked_bytes,
+                entry_count: res.record.entry_count,
+                deduplicated: res.deduplicated,
+            });
+        }
+        (
+            ingested_layers,
+            runtime_layers,
+            erofs_paths,
+            deduplicated_layers,
+        )
+    };
+
     let image_digest = ImageDigest::parse(manifest_digest.clone()).map_err(|e| {
         StoreError::invalid_manifest(Some(manifest_path.to_path_buf()), e.to_string())
     })?;
@@ -2122,6 +2281,7 @@ fn ingest_docker_save_dir(
             manifest_digest: Some(manifest_digest.clone()),
             config_digest: Some(config_digest.clone()),
             platform: Some(platform.clone()),
+            defaults: Some(defaults.clone()),
             created_unix_s: 0,
         });
     }
@@ -2133,6 +2293,7 @@ fn ingest_docker_save_dir(
             manifest_digest: Some(manifest_digest.clone()),
             config_digest: Some(config_digest.clone()),
             platform: Some(platform.clone()),
+            defaults: Some(defaults.clone()),
             created_unix_s: 0,
         });
     }

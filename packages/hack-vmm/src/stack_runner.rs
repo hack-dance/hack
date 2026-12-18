@@ -13021,36 +13021,43 @@ mod tests {
 
     #[test]
     fn dag_stop_down_uses_caller_total_timeout_beyond_single_rpc_cap_and_delivers_stop_signals() {
+        const RPC: Duration = Duration::from_secs(1);
+        const DELAY: Duration = Duration::from_millis(600);
         struct SlowStopMock {
             stops: Mutex<Vec<(String, Option<ContainerStopSignal>)>>,
+        }
+        impl SlowStopMock {
+            fn record(
+                &self,
+                id: &str,
+                grace_ms: u32,
+                signal: Option<ContainerStopSignal>,
+            ) -> io::Result<ContainerStopOutcome> {
+                // A caller that silently uses the whole operation budget for
+                // each RPC must also fail this test.
+                assert_eq!(u128::from(grace_ms), RPC.as_millis());
+                thread::sleep(DELAY);
+                self.stops.lock().unwrap().push((id.to_owned(), signal));
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: DELAY.as_micros() as u64,
+                })
+            }
         }
         impl ContainerOps for SlowStopMock {
             fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
                 Err(io::Error::from(io::ErrorKind::Unsupported))
             }
-            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
-                thread::sleep(Duration::from_millis(120));
-                self.stops.lock().unwrap().push((id.to_owned(), None));
-                Ok(ContainerStopOutcome {
-                    exit_code: 0,
-                    stop_us: 120_000,
-                })
+            fn stop_container(&self, id: &str, grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                self.record(id, grace_ms, None)
             }
             fn stop_container_with_signal(
                 &self,
                 id: &str,
-                _grace_ms: u32,
+                grace_ms: u32,
                 signal: ContainerStopSignal,
             ) -> io::Result<ContainerStopOutcome> {
-                thread::sleep(Duration::from_millis(120));
-                self.stops
-                    .lock()
-                    .unwrap()
-                    .push((id.to_owned(), Some(signal)));
-                Ok(ContainerStopOutcome {
-                    exit_code: 0,
-                    stop_us: 120_000,
-                })
+                self.record(id, grace_ms, Some(signal))
             }
         }
 
@@ -13106,9 +13113,9 @@ mod tests {
         let mut stop_signals = BTreeMap::new();
         stop_signals.insert("db".to_owned(), ContainerStopSignal::Int);
 
-        // Two sequential stops (240ms) exceed `per_rpc_timeout` (200ms), while all three stops
-        // (360ms) fit comfortably inside `total_timeout` (2s). Every service including `db`
-        // must still receive its configured stop signal.
+        // Two stops still exceed one RPC budget. Leave 400 ms per call
+        // for the test runner to schedule both sides of the real socket.
+        let started = Instant::now();
         let mut stopped = Vec::new();
         let outcome = run_dag_stop_down(
             &mut session,
@@ -13116,10 +13123,11 @@ mod tests {
             &manifest,
             &[0, 1, 2],
             &stop_signals,
-            Duration::from_secs(2),
-            Duration::from_millis(200),
+            Duration::from_secs(5),
+            RPC,
             &mut stopped,
         );
+        assert!(started.elapsed() > RPC);
         assert!(!outcome.timed_out);
         assert_eq!(outcome.stopped_count, 3);
         assert_eq!(stopped, ["web", "api", "db"]);

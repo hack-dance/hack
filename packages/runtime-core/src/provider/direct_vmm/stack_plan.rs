@@ -37,6 +37,15 @@ pub struct ShareMountSpec {
     pub read_only: bool,
 }
 
+/// Per-container directory bind mount from a mounted guest share into the container rootfs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceMountSpec {
+    pub source: String,
+    pub target: String,
+    #[serde(default, rename = "readonly", alias = "read_only")]
+    pub read_only: bool,
+}
+
 /// High-level Compose service specification evaluated for direct `hack-vmm` execution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectVmmServiceSpec {
@@ -65,6 +74,8 @@ pub struct DirectVmmServiceSpec {
     pub stop_signal: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub init: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<ServiceMountSpec>,
 }
 
 fn default_workdir() -> String {
@@ -105,6 +116,8 @@ pub struct CompiledStackService {
     pub stop_signal: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub init: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<ServiceMountSpec>,
 }
 
 /// Complete per-project manifest consumed by `hack-vmm stack up --manifest <path>`.
@@ -223,6 +236,7 @@ pub fn compile_stack_manifest(
             wait_for_exit: svc.wait_for_exit,
             stop_signal: svc.stop_signal.clone(),
             init: svc.init,
+            mounts: svc.mounts.clone(),
         });
     }
 
@@ -374,6 +388,11 @@ mod tests {
                 wait_for_exit: false,
                 stop_signal: None,
                 init: true,
+                mounts: vec![ServiceMountSpec {
+                    source: "/src".to_owned(),
+                    target: "/app".to_owned(),
+                    read_only: true,
+                }],
             },
             DirectVmmServiceSpec {
                 id: "redis".to_owned(),
@@ -391,6 +410,7 @@ mod tests {
                 wait_for_exit: false,
                 stop_signal: Some("SIGINT".to_owned()),
                 init: false,
+                mounts: Vec::new(),
             },
         ];
         let manifest = compile_stack_manifest(
@@ -425,6 +445,10 @@ mod tests {
         assert!(!consumed.services[0].init);
         assert_eq!(consumed.services[1].id, "web");
         assert!(consumed.services[1].init);
+        assert_eq!(consumed.services[1].mounts.len(), 1);
+        assert_eq!(consumed.services[1].mounts[0].source, "/src");
+        assert_eq!(consumed.services[1].mounts[0].target, "/app");
+        assert!(consumed.services[1].mounts[0].readonly);
         assert_eq!(consumed.disks.len(), 2);
 
         let mut legacy = serde_json::to_value(&manifest).unwrap();
@@ -464,6 +488,7 @@ mod tests {
             wait_for_exit: false,
             stop_signal: None,
             init: false,
+            mounts: Vec::new(),
         }];
         assert!(matches!(
             classify_project_eligibility(&build_svc),
@@ -487,6 +512,7 @@ mod tests {
                 wait_for_exit: false,
                 stop_signal: None,
                 init: false,
+                mounts: Vec::new(),
             },
             DirectVmmServiceSpec {
                 id: "b".to_owned(),
@@ -504,6 +530,7 @@ mod tests {
                 wait_for_exit: false,
                 stop_signal: None,
                 init: false,
+                mounts: Vec::new(),
             },
         ];
         let err = compile_stack_manifest(

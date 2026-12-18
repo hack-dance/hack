@@ -14,9 +14,15 @@
 //!    `ContainerThaw`, `ContainerStop`).
 
 use hack_vm_protocol::{
-    ContainerStopSignal, ContainerSummary, MAX_CONTAINER_OUTPUT_BYTES, Response,
+    ContainerBindMount, ContainerStopSignal, ContainerSummary, MAX_CONTAINER_MOUNTS,
+    MAX_CONTAINER_OUTPUT_BYTES, Response, is_valid_container_mount_source,
+    is_valid_container_mount_target,
 };
-use std::{io, path::Path};
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+};
 
 /// Default `PATH` injected inside a container when the caller omits `PATH=...`.
 const DEFAULT_CONTAINER_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -135,6 +141,36 @@ pub struct ContainerRunOutcome {
     pub total_us: u64,
 }
 
+/// Authoritative guest mount record published atomically by `ConfigureMount` / `MountDisk` for
+/// container bind-mount authorization (`CAP_CONTAINER_MOUNTS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredGuestMount {
+    /// Canonical guest mountpoint directory path.
+    pub guest_path: PathBuf,
+    /// Effective read-only policy for this registered guest mount.
+    pub readonly: bool,
+    /// Captured `(st_dev, st_ino)` of `guest_path` when mounted on disk (verified post-fork).
+    pub dev_ino: Option<(u64, u64)>,
+}
+
+/// Validated per-container directory bind mount resolved against a registered guest mount root
+/// (`CAP_CONTAINER_MOUNTS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerBindMountInput {
+    /// Registered canonical guest mount root (from `ConfigureMount` / `MountDisk`) containing
+    /// `source`. Guest setup walks from `/` through every segment of `allowed_root` and `source`
+    /// with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    pub allowed_root: PathBuf,
+    /// Expected `(st_dev, st_ino)` of `allowed_root` captured at mount registration time.
+    pub expected_root_dev_ino: Option<(u64, u64)>,
+    /// Canonical absolute guest directory path inside `allowed_root`.
+    pub source: String,
+    /// Canonical absolute destination directory path inside the container rootfs.
+    pub target: String,
+    /// When `true`, apply `MOUNT_ATTR_RDONLY` to the detached bind mount before attaching it.
+    pub readonly: bool,
+}
+
 /// Validated inputs for starting a persistent container (`ContainerStart`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerStartInput {
@@ -155,6 +191,9 @@ pub struct ContainerStartInput {
     /// that forwards graceful stop signals to the workload (PID 2) and reaps orphan zombies
     /// (`CAP_CONTAINER_INIT`).
     pub init: bool,
+    /// Per-container directory bind mounts from registered guest shares/volumes into the
+    /// container rootfs (`CAP_CONTAINER_MOUNTS`).
+    pub mounts: Vec<ContainerBindMountInput>,
 }
 
 /// Outcome returned by [`ContainerOps::start_container`].
@@ -472,6 +511,142 @@ pub fn validate_container_input(input: &ContainerRunInput) -> Result<(), &'stati
     Ok(())
 }
 
+/// Check whether canonical path `path` equals `root` or is a strict path-segment subpath under `root`.
+pub(crate) fn path_is_under_canonical_root(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Inspect `guest_path` by walking from `/` with `O_NOFOLLOW | O_DIRECTORY` on Unix to capture
+/// its exact `(st_dev, st_ino)` at mount registration time.
+///
+/// Fails closed with `Err` if `guest_path` does not exist (`ENOENT`), or if any component is a
+/// symlink or non-directory.
+pub fn capture_registered_mount_dev_ino(guest_path: &str) -> io::Result<(u64, u64)> {
+    let trimmed = guest_path.trim_end_matches('/');
+    if !is_valid_container_mount_source(trimmed) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: Opening `/` and walking canonical non-`..` segments with `openat` + `O_NOFOLLOW`.
+        unsafe {
+            let mut cur = libc::open(
+                c"/".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            );
+            if cur < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for seg in trimmed[1..].split('/') {
+                let seg_c =
+                    CString::new(seg).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+                let next = libc::openat(cur, seg_c.as_ptr(), dir_flags);
+                let err = io::Error::last_os_error();
+                let _ = libc::close(cur);
+                if next < 0 {
+                    return Err(err);
+                }
+                cur = next;
+            }
+            let mut st: libc::stat = std::mem::zeroed();
+            let rc = libc::fstat(cur, &mut st);
+            let err = io::Error::last_os_error();
+            let _ = libc::close(cur);
+            if rc != 0 {
+                return Err(err);
+            }
+            Ok((st.st_dev as u64, st.st_ino as u64))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// Resolve and authorize wire [`ContainerBindMount`] entries against the guest agent's dedicated
+/// atomic mount authorization registry (populated exclusively by `ConfigureMount` / `MountDisk`).
+pub fn resolve_container_bind_mounts(
+    mounts: Vec<ContainerBindMount>,
+    registered: &HashMap<String, RegisteredGuestMount>,
+) -> Result<Vec<ContainerBindMountInput>, &'static str> {
+    if mounts.len() > MAX_CONTAINER_MOUNTS {
+        return Err("too many container bind mounts");
+    }
+    // Fold canonical registered roots; if multiple keys target the exact same root, stricter
+    // read-only wins and conflicting `dev_ino` identities invalidate the root.
+    #[derive(Clone, Copy)]
+    struct RootPolicy {
+        readonly: bool,
+        dev_ino: Option<(u64, u64)>,
+        identity_conflict: bool,
+    }
+    let mut normalized_roots: HashMap<String, RootPolicy> = HashMap::new();
+    for entry in registered.values() {
+        let Some(raw) = entry.guest_path.to_str() else {
+            continue;
+        };
+        let trimmed = raw.trim_end_matches('/');
+        if !is_valid_container_mount_source(trimmed) {
+            continue;
+        }
+        normalized_roots
+            .entry(trimmed.to_owned())
+            .and_modify(|existing| {
+                existing.readonly |= entry.readonly;
+                match (existing.dev_ino, entry.dev_ino) {
+                    (Some(a), Some(b)) if a != b => existing.identity_conflict = true,
+                    (None, Some(b)) => existing.dev_ino = Some(b),
+                    _ => {}
+                }
+            })
+            .or_insert(RootPolicy {
+                readonly: entry.readonly,
+                dev_ino: entry.dev_ino,
+                identity_conflict: false,
+            });
+    }
+
+    let mut resolved = Vec::with_capacity(mounts.len());
+    for (idx, mount) in mounts.iter().enumerate() {
+        if !is_valid_container_mount_source(&mount.source) {
+            return Err("invalid container bind mount source");
+        }
+        if !is_valid_container_mount_target(&mount.target) {
+            return Err("invalid container bind mount target");
+        }
+        if mounts[..idx].iter().any(|prev| prev.target == mount.target) {
+            return Err("duplicate container bind mount target");
+        }
+        let Some((matched_root, policy)) = normalized_roots
+            .iter()
+            .filter(|(root, _)| path_is_under_canonical_root(&mount.source, root))
+            .max_by_key(|(root, _)| root.len())
+        else {
+            return Err("container bind mount source is not under a registered guest mount");
+        };
+        if policy.identity_conflict {
+            return Err("conflicting mount identities for registered guest root");
+        }
+        if policy.readonly && !mount.readonly {
+            return Err("read-write container bind mount cannot target a read-only guest mount");
+        }
+        resolved.push(ContainerBindMountInput {
+            allowed_root: PathBuf::from(matched_root),
+            expected_root_dev_ino: policy.dev_ino,
+            source: mount.source.clone(),
+            target: mount.target.clone(),
+            readonly: mount.readonly,
+        });
+    }
+    Ok(resolved)
+}
+
 /// Validate all fields of a [`ContainerStartInput`] before performing any OS side effects.
 pub fn validate_container_start_input(input: &ContainerStartInput) -> Result<(), &'static str> {
     if !is_valid_container_id(&input.id) {
@@ -482,6 +657,31 @@ pub fn validate_container_start_input(input: &ContainerStartInput) -> Result<(),
     }
     if !input.erofs_devices.iter().all(|d| is_valid_erofs_device(d)) {
         return Err("erofs_devices entries must match /dev/vd[a-z]");
+    }
+    if input.mounts.len() > MAX_CONTAINER_MOUNTS {
+        return Err("container bind mounts exceed maximum");
+    }
+    for (idx, mount) in input.mounts.iter().enumerate() {
+        if !is_valid_container_mount_source(&mount.source) {
+            return Err("invalid container bind mount source");
+        }
+        if !is_valid_container_mount_target(&mount.target) {
+            return Err("invalid container bind mount target");
+        }
+        let Some(root) = mount.allowed_root.to_str() else {
+            return Err("non-UTF8 container bind mount root");
+        };
+        if !is_valid_container_mount_source(root)
+            || !path_is_under_canonical_root(&mount.source, root)
+        {
+            return Err("container bind mount source escapes allowed root");
+        }
+        if input.mounts[..idx]
+            .iter()
+            .any(|prev| prev.target == mount.target)
+        {
+            return Err("duplicate container bind mount target");
+        }
     }
     validate_argv_env_workdir(&input.argv, &input.env, &input.workdir)
 }
@@ -595,6 +795,33 @@ pub fn bound_container_output_bytes(
     }
 
     (stdout, stderr)
+}
+
+/// Build ordered candidate executable paths inside the container chroot from `argv[0]` and `PATH`
+/// (or [`DEFAULT_CONTAINER_PATH`]).
+///
+/// Pre-allocating these candidates before `fork()` allows the container process to resolve bare
+/// executable names inside the final chroot **after** private per-container bind mounts are active.
+pub fn build_container_exec_candidates(program: &str, env: &[String]) -> Vec<String> {
+    if program.contains('/') {
+        return vec![program.to_owned()];
+    }
+    let path_value = env
+        .iter()
+        .find_map(|entry| entry.strip_prefix("PATH="))
+        .unwrap_or(DEFAULT_CONTAINER_PATH);
+
+    let mut candidates = Vec::new();
+    for dir in path_value.split(':') {
+        if dir.is_empty() {
+            candidates.push(format!("./{program}"));
+        } else if dir.ends_with('/') {
+            candidates.push(format!("{dir}{program}"));
+        } else {
+            candidates.push(format!("{dir}/{program}"));
+        }
+    }
+    candidates
 }
 
 /// Resolve `argv[0]` inside `merged_root` using `PATH` from `env` (or [`DEFAULT_CONTAINER_PATH`]).
@@ -1599,6 +1826,379 @@ mod linux_runtime {
     const STAGE_PRIVILEGES: u8 = 11;
     const STAGE_CGROUP: u8 = 12;
     const STAGE_INIT_SETUP: u8 = 13;
+    pub(super) const STAGE_BIND_MOUNT: u8 = 14;
+
+    /// Linux `uapi/linux/openat2.h` `struct open_how`.
+    #[repr(C)]
+    struct LinuxOpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+
+    const RESOLVE_NO_XDEV: u64 = 0x01;
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+
+    /// Linux `uapi/linux/mount.h` `struct mount_attr` (`MOUNT_ATTR_SIZE_VER0 = 32`).
+    #[repr(C)]
+    struct LinuxMountAttr {
+        attr_set: u64,
+        attr_clr: u64,
+        propagation: u64,
+        userns_fd: u64,
+    }
+
+    const OPEN_TREE_CLONE: libc::c_uint = 1;
+    const OPEN_TREE_CLOEXEC: libc::c_uint = libc::O_CLOEXEC as libc::c_uint;
+    const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
+    const MOVE_MOUNT_T_EMPTY_PATH: libc::c_uint = 0x0000_0040;
+    const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+    const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+    const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+
+    /// Pre-allocated C-string representation of one validated per-container directory bind mount
+    /// ready for async-signal-safe execution inside the post-fork container mount namespace.
+    pub(super) struct PreparedBindMount {
+        allowed_root_segs: Vec<CString>,
+        expected_root_dev_ino: Option<(u64, u64)>,
+        source_rel_segs: Vec<CString>,
+        target_segs: Vec<CString>,
+        readonly: bool,
+    }
+
+    pub(super) fn prepare_bind_mounts(
+        mounts: &[ContainerBindMountInput],
+    ) -> io::Result<Vec<PreparedBindMount>> {
+        // Sort shallowest target paths first so parent mounts always precede nested child mounts.
+        let mut ordered: Vec<&ContainerBindMountInput> = mounts.iter().collect();
+        ordered.sort_by(|a, b| {
+            let depth_a = a.target[1..].split('/').count();
+            let depth_b = b.target[1..].split('/').count();
+            depth_a.cmp(&depth_b).then_with(|| a.target.cmp(&b.target))
+        });
+
+        let mut prepared = Vec::with_capacity(ordered.len());
+        for mount in ordered {
+            let root_str = mount
+                .allowed_root
+                .to_str()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            if !is_valid_container_mount_source(root_str)
+                || !is_valid_container_mount_source(&mount.source)
+                || !is_valid_container_mount_target(&mount.target)
+                || !path_is_under_canonical_root(&mount.source, root_str)
+            {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            let mut allowed_root_segs = Vec::new();
+            for seg in root_str[1..].split('/') {
+                allowed_root_segs.push(
+                    CString::new(seg).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+                );
+            }
+            if allowed_root_segs.is_empty() {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            let rel_source = mount
+                .source
+                .strip_prefix(root_str)
+                .unwrap_or("")
+                .trim_start_matches('/');
+            let mut source_rel_segs = Vec::new();
+            if !rel_source.is_empty() {
+                for seg in rel_source.split('/') {
+                    source_rel_segs.push(
+                        CString::new(seg)
+                            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+                    );
+                }
+            }
+            let mut target_segs = Vec::new();
+            for seg in mount.target[1..].split('/') {
+                target_segs.push(
+                    CString::new(seg).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+                );
+            }
+            if target_segs.is_empty() {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            prepared.push(PreparedBindMount {
+                allowed_root_segs,
+                expected_root_dev_ino: mount.expected_root_dev_ino,
+                source_rel_segs,
+                target_segs,
+                readonly: mount.readonly,
+            });
+        }
+        Ok(prepared)
+    }
+
+    pub(super) fn prepare_exec_candidates(
+        program: &str,
+        env: &[String],
+    ) -> io::Result<Vec<CString>> {
+        build_container_exec_candidates(program, env)
+            .into_iter()
+            .map(CString::new)
+            .collect::<Result<_, _>>()
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    }
+
+    /// Execute the first runnable `PATH` candidate inside the final container chroot (so binaries
+    /// supplied by per-container bind mounts are discovered with exact `PATH` precedence).
+    ///
+    /// # Safety
+    /// Must be called only in a single-threaded post-fork container process with pre-allocated
+    /// C strings and valid `err_w_fd`.
+    pub(super) unsafe fn exec_container_candidates(
+        candidates: &[CString],
+        argv_ptrs: &[*const libc::c_char],
+        env_ptrs: &[*const libc::c_char],
+        err_w_fd: libc::c_int,
+    ) -> ! {
+        unsafe {
+            let mut saved_errno: libc::c_int = libc::ENOENT;
+            for cand in candidates {
+                libc::execve(cand.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                let errno = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::ENOENT);
+                if matches!(errno, libc::ENOENT | libc::ENOTDIR) {
+                    continue;
+                }
+                if saved_errno == libc::ENOENT {
+                    saved_errno = errno;
+                }
+                if !matches!(errno, libc::EACCES | libc::EISDIR | libc::ELOOP) {
+                    report_raw_errno_and_exit(err_w_fd, STAGE_EXEC, errno);
+                }
+            }
+            report_raw_errno_and_exit(err_w_fd, STAGE_EXEC, saved_errno);
+        }
+    }
+
+    unsafe fn open_or_mkdir_pinned_dir(
+        parent_fd: libc::c_int,
+        seg: &CString,
+    ) -> Result<libc::c_int, libc::c_int> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let fd = unsafe { libc::openat(parent_fd, seg.as_ptr(), flags) };
+        if fd >= 0 {
+            return Ok(fd);
+        }
+        let errno = io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        if errno != libc::ENOENT {
+            return Err(errno);
+        }
+        if unsafe { libc::mkdirat(parent_fd, seg.as_ptr(), 0o755) } != 0 {
+            let mk_err = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if mk_err != libc::EEXIST {
+                return Err(mk_err);
+            }
+        }
+        let fd2 = unsafe { libc::openat(parent_fd, seg.as_ptr(), flags) };
+        if fd2 >= 0 {
+            Ok(fd2)
+        } else {
+            Err(io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO))
+        }
+    }
+
+    /// Apply pre-validated per-container directory bind mounts inside the container's private
+    /// `CLONE_NEWNS` mount namespace before `chroot(".")`.
+    ///
+    /// 1. Pins `allowed_root` by walking EVERY segment from `"/"` with
+    ///    `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verifies its `(st_dev, st_ino)` against the
+    ///    identity captured at mount registration time, and walks relative source segments with
+    ///    `O_NOFOLLOW`.
+    /// 2. Creates a detached non-recursive mount clone via `open_tree(OPEN_TREE_CLONE)` and
+    ///    applies `MS_PRIVATE`, `MOUNT_ATTR_NOSUID`, `MOUNT_ATTR_NODEV`, and optional
+    ///    `MOUNT_ATTR_RDONLY` atomically via `mount_setattr` BEFORE attaching the mount.
+    /// 3. Pins/creates the target mountpoint inside `child_merged_fd` with `O_NOFOLLOW` and
+    ///    attaches the configured detached tree directly via `move_mount` (zero reopen-by-name
+    ///    and zero writable-before-readonly race window).
+    ///
+    /// # Safety
+    /// Must be called only in the single-threaded post-fork container monitor child inside its
+    /// private `CLONE_NEWNS` before `chroot(".")`, with `child_merged_fd` and `err_w_fd` open.
+    pub(super) unsafe fn apply_container_bind_mounts(
+        child_merged_fd: libc::c_int,
+        mounts: &[PreparedBindMount],
+        err_w_fd: libc::c_int,
+    ) {
+        let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        unsafe {
+            for mount in mounts {
+                // 1. Walk every segment of `allowed_root` from `/` with O_NOFOLLOW so no
+                //    intermediate or final symlink can redirect resolution outside the mount root.
+                let mut src_fd = libc::open(
+                    c"/".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                );
+                if src_fd < 0 {
+                    report_err_and_exit(err_w_fd, STAGE_BIND_MOUNT);
+                }
+                for seg in &mount.allowed_root_segs {
+                    let next = libc::openat(src_fd, seg.as_ptr(), dir_flags);
+                    let errno = io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO);
+                    let _ = libc::close(src_fd);
+                    if next < 0 {
+                        report_raw_errno_and_exit(err_w_fd, STAGE_BIND_MOUNT, errno);
+                    }
+                    src_fd = next;
+                }
+                let Some((exp_dev, exp_ino)) = mount.expected_root_dev_ino else {
+                    let _ = libc::close(src_fd);
+                    report_raw_errno_and_exit(err_w_fd, STAGE_BIND_MOUNT, libc::EXDEV);
+                };
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::fstat(src_fd, &mut st) != 0 {
+                    let errno = io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO);
+                    let _ = libc::close(src_fd);
+                    report_raw_errno_and_exit(err_w_fd, STAGE_BIND_MOUNT, errno);
+                }
+                if (st.st_dev as u64, st.st_ino as u64) != (exp_dev, exp_ino) {
+                    let _ = libc::close(src_fd);
+                    report_raw_errno_and_exit(err_w_fd, STAGE_BIND_MOUNT, libc::EXDEV);
+                }
+                // Walk relative source segments strictly within the verified mount root using
+                // `openat2(RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH)` so traversal
+                // cannot follow symlinks or cross into any unregistered submount (including
+                // same-filesystem bind submounts).
+                let how = LinuxOpenHow {
+                    flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+                    mode: 0,
+                    resolve: RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+                };
+                for seg in &mount.source_rel_segs {
+                    let next = libc::syscall(
+                        libc::SYS_openat2,
+                        src_fd,
+                        seg.as_ptr(),
+                        &how as *const LinuxOpenHow,
+                        std::mem::size_of::<LinuxOpenHow>(),
+                    ) as libc::c_int;
+                    let errno = io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO);
+                    let _ = libc::close(src_fd);
+                    if next < 0 {
+                        report_raw_errno_and_exit(err_w_fd, STAGE_BIND_MOUNT, errno);
+                    }
+                    src_fd = next;
+                }
+
+                // Refuse RW bind mount when underlying filesystem is already read-only.
+                let mut vfs: libc::statvfs = std::mem::zeroed();
+                if libc::fstatvfs(src_fd, &mut vfs) != 0 {
+                    let errno = io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO);
+                    let _ = libc::close(src_fd);
+                    report_raw_errno_and_exit(err_w_fd, STAGE_BIND_MOUNT, errno);
+                }
+                if !mount.readonly && (vfs.f_flag & libc::ST_RDONLY) != 0 {
+                    let _ = libc::close(src_fd);
+                    report_raw_errno_and_exit(err_w_fd, STAGE_BIND_MOUNT, libc::EROFS);
+                }
+
+                // 2. Clone a detached non-recursive mount from `src_fd` and lock down its
+                //    attributes/propagation BEFORE attaching it to the container rootfs.
+                let tree_fd = libc::syscall(
+                    libc::SYS_open_tree,
+                    src_fd,
+                    c"".as_ptr(),
+                    (libc::AT_EMPTY_PATH as libc::c_uint) | OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC,
+                ) as libc::c_int;
+                let tree_errno = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                let _ = libc::close(src_fd);
+                if tree_fd < 0 {
+                    report_raw_errno_and_exit(err_w_fd, STAGE_BIND_MOUNT, tree_errno);
+                }
+
+                let mut attr = LinuxMountAttr {
+                    attr_set: MOUNT_ATTR_NOSUID
+                        | MOUNT_ATTR_NODEV
+                        | if mount.readonly { MOUNT_ATTR_RDONLY } else { 0 },
+                    attr_clr: 0,
+                    propagation: libc::MS_PRIVATE,
+                    userns_fd: 0,
+                };
+                if libc::syscall(
+                    libc::SYS_mount_setattr,
+                    tree_fd,
+                    c"".as_ptr(),
+                    libc::AT_EMPTY_PATH as libc::c_uint,
+                    (&mut attr as *mut LinuxMountAttr).cast::<libc::c_void>(),
+                    std::mem::size_of::<LinuxMountAttr>(),
+                ) != 0
+                {
+                    let errno = io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO);
+                    let _ = libc::close(tree_fd);
+                    report_raw_errno_and_exit(err_w_fd, STAGE_BIND_MOUNT, errno);
+                }
+
+                // 3. Pin (creating missing directories) target mountpoint inside `child_merged_fd`,
+                //    refusing any symlink or non-directory at every step.
+                let mut cur_fd = child_merged_fd;
+                let mut owns_cur = false;
+                for seg in &mount.target_segs {
+                    match open_or_mkdir_pinned_dir(cur_fd, seg) {
+                        Ok(next) => {
+                            if owns_cur {
+                                let _ = libc::close(cur_fd);
+                            }
+                            cur_fd = next;
+                            owns_cur = true;
+                        }
+                        Err(errno) => {
+                            let _ = libc::close(tree_fd);
+                            if owns_cur {
+                                let _ = libc::close(cur_fd);
+                            }
+                            report_raw_errno_and_exit(err_w_fd, STAGE_BIND_MOUNT, errno);
+                        }
+                    }
+                }
+
+                // 4. Attach the already-private, already-restricted detached mount directly onto
+                //    the pinned target fd via `move_mount`.
+                let move_rc = libc::syscall(
+                    libc::SYS_move_mount,
+                    tree_fd,
+                    c"".as_ptr(),
+                    cur_fd,
+                    c"".as_ptr(),
+                    MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
+                );
+                let move_errno = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                let _ = libc::close(tree_fd);
+                if owns_cur {
+                    let _ = libc::close(cur_fd);
+                }
+                if move_rc != 0 {
+                    report_raw_errno_and_exit(err_w_fd, STAGE_BIND_MOUNT, move_errno);
+                }
+            }
+        }
+    }
 
     /// Signals forwarded from the built-in container PID 1 init shim to the workload child (PID 2).
     const PID1_FORWARDED_SIGNALS: [libc::c_int; 7] = [
@@ -1762,6 +2362,7 @@ mod linux_runtime {
         container_pid: libc::pid_t,
         container_pidfd: Option<OwnedFd>,
         proc_dir_fd: Option<OwnedFd>,
+        #[allow(dead_code)]
         merged_dir: PathBuf,
         base_dir: PathBuf,
         rw_dir: PathBuf,
@@ -2761,6 +3362,7 @@ mod linux_runtime {
 
     /// Pinned non-symlink rootfs mount targets opened relative to `merged_dir`.
     struct PinnedMergedRoot {
+        #[allow(dead_code)]
         merged_dir: PathBuf,
         merged_cstr: CString,
         merged_dev: libc::dev_t,
@@ -3511,6 +4113,7 @@ mod linux_runtime {
             STAGE_PRIVILEGES => "privileges",
             STAGE_CGROUP => "cgroup",
             STAGE_INIT_SETUP => "init(pid1)",
+            STAGE_BIND_MOUNT => "mount(bind)",
             _ => "setup",
         }
     }
@@ -3525,7 +4128,7 @@ mod linux_runtime {
     pub(super) unsafe fn run_container_pid1_init(
         err_w_fd: libc::c_int,
         monitor_pidfd: Option<libc::c_int>,
-        exec_cstr: &CString,
+        exec_candidates: &[CString],
         argv_ptrs: &[*const libc::c_char],
         env_ptrs: &[*const libc::c_char],
     ) -> ! {
@@ -3610,8 +4213,7 @@ mod linux_runtime {
                 if libc::sigprocmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut()) != 0 {
                     report_err_and_exit(err_w_fd, STAGE_INIT_SETUP);
                 }
-                libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
-                report_err_and_exit(err_w_fd, STAGE_EXEC);
+                exec_container_candidates(exec_candidates, argv_ptrs, env_ptrs, err_w_fd);
             }
 
             // Container PID 1: close `err_w_fd` immediately so parent observes EOF once PID 2
@@ -4779,7 +5381,7 @@ mod linux_runtime {
             input: &ContainerExecInput,
             expected_generation: Option<u64>,
         ) -> io::Result<ContainerExecOutcome> {
-            let (ipc_fd, uts_fd, pid_fd, mnt_fd, root_fd, merged_dir, container_cgroup) = {
+            let (ipc_fd, uts_fd, pid_fd, mnt_fd, root_fd, container_cgroup) = {
                 let mut state = self
                     .state
                     .lock()
@@ -4858,7 +5460,6 @@ mod linux_runtime {
                     pid_fd,
                     mnt_fd,
                     root_fd,
-                    ctr.merged_dir.clone(),
                     ctr.cgroup_dir.clone(),
                 )
             };
@@ -4877,10 +5478,7 @@ mod linux_runtime {
                 None => (ExecCgroupGuard::new(None), None),
             };
 
-            let resolved_exec =
-                resolve_container_exec_path(&merged_dir, &input.argv[0], &input.env);
-            let exec_cstr = CString::new(resolved_exec)
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let exec_candidates = prepare_exec_candidates(&input.argv[0], &input.env)?;
             let argv_cstrings: Vec<CString> = input
                 .argv
                 .iter()
@@ -4999,8 +5597,12 @@ mod linux_runtime {
                         );
                         let _ = libc::close(monitor_self_pidfd);
 
-                        libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
-                        report_err_and_exit(err_pipe_w_fd, STAGE_EXEC);
+                        exec_container_candidates(
+                            &exec_candidates,
+                            &argv_ptrs,
+                            &env_ptrs,
+                            err_pipe_w_fd,
+                        );
                     }
 
                     let _ = libc::close(monitor_self_pidfd);
@@ -5139,9 +5741,7 @@ mod linux_runtime {
                 }
             };
             register_live_mounts(&mut live_mounts, &guard.mounts, None);
-            let resolved_exec =
-                resolve_container_exec_path(&pinned_root.merged_dir, &input.argv[0], &input.env);
-            let exec_cstr = match CString::new(resolved_exec) {
+            let exec_candidates = match prepare_exec_candidates(&input.argv[0], &input.env) {
                 Ok(c) => c,
                 Err(_) => {
                     guard.cleanup_with_locked_mounts(&mut live_mounts);
@@ -5268,8 +5868,12 @@ mod linux_runtime {
                         );
                         let _ = libc::close(monitor_self_pidfd);
 
-                        libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
-                        report_err_and_exit(err_pipe_w_fd, STAGE_EXEC);
+                        exec_container_candidates(
+                            &exec_candidates,
+                            &argv_ptrs,
+                            &env_ptrs,
+                            err_pipe_w_fd,
+                        );
                     }
 
                     let _ = libc::close(monitor_self_pidfd);
@@ -5424,6 +6028,7 @@ mod linux_runtime {
             let id_len = input.id.len();
             let workdir_cstr = CString::new(input.workdir.as_str())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let prepared_mounts = prepare_bind_mounts(&input.mounts)?;
             let privilege_policy = WorkloadPrivilegePolicy::default_unprivileged();
 
             let (pid_r, pid_w) = create_cloexec_pipe()?;
@@ -5455,9 +6060,7 @@ mod linux_runtime {
                     }
                 };
             register_live_mounts(&mut live_mounts, &guard.mounts, Some(&rw_dir));
-            let resolved_exec =
-                resolve_container_exec_path(&pinned_root.merged_dir, &input.argv[0], &input.env);
-            let exec_cstr = match CString::new(resolved_exec) {
+            let exec_candidates = match prepare_exec_candidates(&input.argv[0], &input.env) {
                 Ok(c) => c,
                 Err(_) => {
                     guard.cleanup_with_locked_mounts(&mut live_mounts);
@@ -5517,6 +6120,9 @@ mod linux_runtime {
                         err_w_fd,
                     );
                     mount_and_populate_pinned_dev(child_merged_fd, err_w_fd);
+                    if !prepared_mounts.is_empty() {
+                        apply_container_bind_mounts(child_merged_fd, &prepared_mounts, err_w_fd);
+                    }
 
                     let monitor_self_pidfd = open_self_pidfd_for_child(err_w_fd);
                     let gpid = libc::fork();
@@ -5581,15 +6187,19 @@ mod linux_runtime {
                             run_container_pid1_init(
                                 err_w_fd,
                                 Some(monitor_self_pidfd),
-                                &exec_cstr,
+                                &exec_candidates,
                                 &argv_ptrs,
                                 &env_ptrs,
                             );
                         }
                         let _ = libc::close(monitor_self_pidfd);
 
-                        libc::execve(exec_cstr.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
-                        report_err_and_exit(err_w_fd, STAGE_EXEC);
+                        exec_container_candidates(
+                            &exec_candidates,
+                            &argv_ptrs,
+                            &env_ptrs,
+                            err_w_fd,
+                        );
                     }
 
                     // Child A: report grandchild B's host PID to parent, close CLOEXEC pipe ends
@@ -6628,6 +7238,7 @@ mod tests {
             workdir: "/".into(),
             memory_max_mib: 64,
             init: false,
+            mounts: Vec::new(),
         };
         assert_eq!(
             handle_container_start(&rt, start_in("web")),
@@ -7371,6 +7982,7 @@ mod tests {
                     workdir: "/".to_owned(),
                     memory_max_mib: 0,
                     init: false,
+                    mounts: Vec::new(),
                 },
             ),
             Response::Conflict {}
@@ -8463,6 +9075,7 @@ mod tests {
             workdir: "/".to_owned(),
             memory_max_mib: 0,
             init: false,
+            mounts: Vec::new(),
         };
 
         // Zero generation from backend fails closed to Unknown.
@@ -9702,7 +10315,7 @@ mod tests {
                 linux_runtime::run_container_pid1_init(
                     err_w.as_raw_fd(),
                     None,
-                    &exec_c,
+                    std::slice::from_ref(&exec_c),
                     &argv_ptrs,
                     &env_ptrs,
                 );
@@ -9870,7 +10483,7 @@ mod tests {
                     linux_runtime::run_container_pid1_init(
                         err_w.as_raw_fd(),
                         Some(monitor_self_pidfd),
-                        &exec_c,
+                        std::slice::from_ref(&exec_c),
                         &argv_ptrs,
                         &env_ptrs,
                     );
@@ -10056,7 +10669,7 @@ mod tests {
                         linux_runtime::run_container_pid1_init(
                             err_w.as_raw_fd(),
                             Some(monitor_self_pidfd),
-                            &exec_c,
+                            std::slice::from_ref(&exec_c),
                             &argv_ptrs,
                             &env_ptrs,
                         );
@@ -10136,7 +10749,7 @@ mod tests {
                     linux_runtime::run_container_pid1_init(
                         err_w.as_raw_fd(),
                         Some(monitor_self_pidfd),
-                        &exec_c,
+                        std::slice::from_ref(&exec_c),
                         &argv_ptrs,
                         &env_ptrs,
                     );
@@ -10279,7 +10892,7 @@ mod tests {
                         linux_runtime::run_container_pid1_init(
                             err_w.as_raw_fd(),
                             Some(monitor_self_pidfd),
-                            &race_exec,
+                            std::slice::from_ref(&race_exec),
                             &race_argv,
                             &env_ptrs,
                         );
@@ -10384,5 +10997,637 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&race_dir);
+    }
+
+    #[test]
+    fn resolve_container_bind_mounts_enforces_registered_roots_longest_match_and_readonly() {
+        let mut registered = HashMap::new();
+        registered.insert(
+            "workspace".to_owned(),
+            RegisteredGuestMount {
+                guest_path: PathBuf::from("/mnt/shares/work/"),
+                readonly: false,
+                dev_ino: Some((10, 100)),
+            },
+        );
+        registered.insert(
+            "secrets_ro".to_owned(),
+            RegisteredGuestMount {
+                guest_path: PathBuf::from("/mnt/shares/work/readonly"),
+                readonly: true,
+                dev_ino: Some((10, 200)),
+            },
+        );
+
+        // Allowed RW subpath under RW share, and RO subpath under nested RO share.
+        let ok = resolve_container_bind_mounts(
+            vec![
+                ContainerBindMount {
+                    source: "/mnt/shares/work/data".into(),
+                    target: "/data".into(),
+                    readonly: false,
+                },
+                ContainerBindMount {
+                    source: "/mnt/shares/work/readonly/cfg".into(),
+                    target: "/cfg".into(),
+                    readonly: true,
+                },
+            ],
+            &registered,
+        )
+        .expect("valid mounts must resolve");
+        assert_eq!(ok[0].allowed_root, PathBuf::from("/mnt/shares/work"));
+        assert_eq!(ok[0].expected_root_dev_ino, Some((10, 100)));
+        assert_eq!(
+            ok[1].allowed_root,
+            PathBuf::from("/mnt/shares/work/readonly")
+        );
+        assert_eq!(ok[1].expected_root_dev_ino, Some((10, 200)));
+
+        // Longest matching root `/mnt/shares/work/readonly` is RO -> RW request rejected.
+        assert!(
+            resolve_container_bind_mounts(
+                vec![ContainerBindMount {
+                    source: "/mnt/shares/work/readonly/cfg".into(),
+                    target: "/cfg".into(),
+                    readonly: false,
+                }],
+                &registered,
+            )
+            .is_err()
+        );
+
+        // Prefix collision (`/mnt/shares/work2` is NOT under `/mnt/shares/work`).
+        assert!(
+            resolve_container_bind_mounts(
+                vec![ContainerBindMount {
+                    source: "/mnt/shares/work2".into(),
+                    target: "/data".into(),
+                    readonly: true,
+                }],
+                &registered,
+            )
+            .is_err()
+        );
+
+        // Unregistered host path rejected.
+        assert!(
+            resolve_container_bind_mounts(
+                vec![ContainerBindMount {
+                    source: "/etc".into(),
+                    target: "/host-etc".into(),
+                    readonly: true,
+                }],
+                &registered,
+            )
+            .is_err()
+        );
+
+        // Executable PATH candidates preserve literal POSIX PATH components (spaces, relative,
+        // `..`, empty CWD entries, and trailing slashes).
+        assert_eq!(
+            build_container_exec_candidates(
+                "mounted-tool",
+                &["PATH=bin: /with space:/opt/../usr/bin::/".into()]
+            ),
+            vec![
+                "bin/mounted-tool".to_owned(),
+                " /with space/mounted-tool".to_owned(),
+                "/opt/../usr/bin/mounted-tool".to_owned(),
+                "./mounted-tool".to_owned(),
+                "/mounted-tool".to_owned(),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn container_bind_mounts_persist_enforce_ro_order_nested_and_reject_symlinks_and_files() {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::time::Duration;
+
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        // Probe CLONE_NEWNS + open_tree/mount_setattr capability in a disposable child so
+        // restricted root skips cleanly.
+        let (probe_r, probe_w) = linux_runtime::create_cloexec_pipe().unwrap();
+        let probe = unsafe { libc::fork() };
+        assert!(probe >= 0);
+        if probe == 0 {
+            unsafe {
+                let _ = libc::close(probe_r.as_raw_fd());
+                let errno = if libc::unshare(libc::CLONE_NEWNS) == 0
+                    && libc::mount(
+                        std::ptr::null(),
+                        c"/".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_REC | libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    ) == 0
+                {
+                    0i32
+                } else {
+                    io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EPERM)
+                };
+                let bytes = errno.to_be_bytes();
+                let _ = libc::write(probe_w.as_raw_fd(), bytes.as_ptr().cast(), 4);
+                let _ = libc::close(probe_w.as_raw_fd());
+                libc::_exit(0);
+            }
+        }
+        drop(probe_w);
+        let probe_bytes = match unix_helpers::read_fd_until_eof_outcome(
+            probe_r.as_raw_fd(),
+            4,
+            Duration::from_secs(5),
+        ) {
+            unix_helpers::PipeReadOutcome::Eof(b) if b.len() == 4 => b,
+            other => panic!("CLONE_NEWNS capability probe failed unexpectedly: {other:?}"),
+        };
+        let mut st = 0;
+        assert_eq!(unsafe { libc::waitpid(probe, &mut st, 0) }, probe);
+        let probe_errno = i32::from_be_bytes([
+            probe_bytes[0],
+            probe_bytes[1],
+            probe_bytes[2],
+            probe_bytes[3],
+        ]);
+        if matches!(probe_errno, libc::EPERM | libc::EACCES | libc::ENOSYS) {
+            return;
+        }
+        assert_eq!(probe_errno, 0, "unexpected probe errno: {probe_errno}");
+
+        let base = std::env::temp_dir().join(format!("hack-bind-mounts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let share_root = base.join("share");
+        let app_dir = share_root.join("app");
+        let app_bin_dir = app_dir.join("bin");
+        let app_cache_in_app = app_dir.join("cache");
+        let cache_src = share_root.join("cache-rw");
+        let data_src = share_root.join("pgdata");
+        let reg_file = share_root.join("regular.txt");
+        let merged = base.join("merged");
+        std::fs::create_dir_all(&app_bin_dir).unwrap();
+        std::fs::create_dir_all(&app_cache_in_app).unwrap();
+        std::fs::create_dir_all(&cache_src).unwrap();
+        std::fs::create_dir_all(&data_src).unwrap();
+        std::fs::create_dir_all(&merged).unwrap();
+        std::fs::write(&reg_file, b"file").unwrap();
+        std::fs::write(app_dir.join("index.txt"), b"hello").unwrap();
+        let mounted_tool = app_bin_dir.join("mounted-tool");
+        std::fs::write(&mounted_tool, b"#!/bin/sh\nexit 42\n").unwrap();
+        std::fs::set_permissions(&mounted_tool, PermissionsExt::from_mode(0o755)).unwrap();
+        symlink("/etc", share_root.join("evil-link")).unwrap();
+        // Intermediate symlink in allowed_root (`base/root-sym -> base/share`).
+        symlink(&share_root, base.join("root-sym")).unwrap();
+        symlink("/etc", merged.join("target-link")).unwrap();
+        std::fs::write(merged.join("target-file"), b"not-a-dir").unwrap();
+
+        let share_dev_ino = capture_registered_mount_dev_ino(share_root.to_str().unwrap()).unwrap();
+
+        let run_mount_case = |mounts: Vec<ContainerBindMountInput>,
+                              check_fn: fn() -> i32|
+         -> Result<i32, (u8, i32)> {
+            let prepared = linux_runtime::prepare_bind_mounts(&mounts).unwrap();
+            let merged_c = CString::new(merged.to_str().unwrap()).unwrap();
+            let (err_r, err_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                unsafe {
+                    let _ = libc::close(err_r.as_raw_fd());
+                    if libc::unshare(libc::CLONE_NEWNS) != 0 {
+                        libc::_exit(99);
+                    }
+                    if libc::mount(
+                        std::ptr::null(),
+                        c"/".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_REC | libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    ) != 0
+                    {
+                        libc::_exit(98);
+                    }
+                    let merged_fd = libc::open(
+                        merged_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    );
+                    if merged_fd < 0 {
+                        libc::_exit(97);
+                    }
+                    linux_runtime::apply_container_bind_mounts(
+                        merged_fd,
+                        &prepared,
+                        err_w.as_raw_fd(),
+                    );
+                    if libc::fchdir(merged_fd) != 0
+                        || libc::chroot(c".".as_ptr()) != 0
+                        || libc::chdir(c"/".as_ptr()) != 0
+                    {
+                        libc::_exit(96);
+                    }
+                    let _ = libc::close(merged_fd);
+                    let _ = libc::close(err_w.as_raw_fd());
+                    libc::_exit(check_fn());
+                }
+            }
+            drop(err_w);
+            let err_bytes = match unix_helpers::read_fd_until_eof_outcome(
+                err_r.as_raw_fd(),
+                8,
+                Duration::from_secs(5),
+            ) {
+                unix_helpers::PipeReadOutcome::Eof(b) => b,
+                other => panic!("unexpected err_r outcome: {other:?}"),
+            };
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            if err_bytes.len() >= 5 {
+                let stage = err_bytes[0];
+                let errno =
+                    i32::from_be_bytes([err_bytes[1], err_bytes[2], err_bytes[3], err_bytes[4]]);
+                Err((stage, errno))
+            } else {
+                Ok(linux_runtime::decode_wait_status(status))
+            }
+        };
+
+        // 1. RW persistence + RO enforcement + reverse-ordered nested mounts (`/app/cache` RW over `/app` RO).
+        let code = run_mount_case(
+            vec![
+                // Deliberately pass child before parent to verify depth sorting!
+                ContainerBindMountInput {
+                    allowed_root: share_root.clone(),
+                    expected_root_dev_ino: Some(share_dev_ino),
+                    source: cache_src.to_str().unwrap().to_owned(),
+                    target: "/app/cache".into(),
+                    readonly: false,
+                },
+                ContainerBindMountInput {
+                    allowed_root: share_root.clone(),
+                    expected_root_dev_ino: Some(share_dev_ino),
+                    source: app_dir.to_str().unwrap().to_owned(),
+                    target: "/app".into(),
+                    readonly: true,
+                },
+                ContainerBindMountInput {
+                    allowed_root: share_root.clone(),
+                    expected_root_dev_ino: Some(share_dev_ino),
+                    source: data_src.to_str().unwrap().to_owned(),
+                    target: "/var/lib/postgresql/data".into(),
+                    readonly: false,
+                },
+            ],
+            || {
+                let Ok(idx) = std::fs::read_to_string("/app/index.txt") else {
+                    return 10;
+                };
+                if idx != "hello" {
+                    return 11;
+                }
+                match std::fs::write("/app/denied.txt", b"no") {
+                    Err(e) if e.raw_os_error() == Some(libc::EROFS) => {}
+                    _ => return 12,
+                }
+                if std::fs::write("/app/cache/ok.txt", b"cached").is_err() {
+                    return 13;
+                }
+                if std::fs::write("/var/lib/postgresql/data/persisted.txt", b"pg-ok").is_err() {
+                    return 14;
+                }
+                0
+            },
+        )
+        .expect("valid bind mount case must succeed");
+        assert_eq!(code, 0);
+        assert_eq!(
+            std::fs::read_to_string(cache_src.join("ok.txt")).unwrap(),
+            "cached"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data_src.join("persisted.txt")).unwrap(),
+            "pg-ok"
+        );
+        assert!(!app_dir.join("denied.txt").exists());
+
+        // 2. Second container sees persisted data cleanly.
+        let code2 = run_mount_case(
+            vec![ContainerBindMountInput {
+                allowed_root: share_root.clone(),
+                expected_root_dev_ino: Some(share_dev_ino),
+                source: data_src.to_str().unwrap().to_owned(),
+                target: "/var/lib/postgresql/data".into(),
+                readonly: false,
+            }],
+            || match std::fs::read_to_string("/var/lib/postgresql/data/persisted.txt") {
+                Ok(s) if s == "pg-ok" => 0,
+                _ => 20,
+            },
+        )
+        .expect("second container read must succeed");
+        assert_eq!(code2, 0);
+
+        // 3. Intermediate symlink inside `allowed_root` is rejected with ELOOP/ENOTDIR.
+        let (stage_root_sym, errno_root_sym) = run_mount_case(
+            vec![ContainerBindMountInput {
+                allowed_root: base.join("root-sym/app"),
+                expected_root_dev_ino: None,
+                source: base.join("root-sym/app").to_str().unwrap().to_owned(),
+                target: "/mnt/symroot".into(),
+                readonly: true,
+            }],
+            || 0,
+        )
+        .expect_err("intermediate symlink in allowed_root must be rejected");
+        assert_eq!(stage_root_sym, linux_runtime::STAGE_BIND_MOUNT);
+        assert!(
+            matches!(errno_root_sym, libc::ELOOP | libc::ENOTDIR),
+            "expected ELOOP or ENOTDIR for intermediate symlink in allowed_root, got {errno_root_sym}"
+        );
+
+        // 4. Missing OR mismatched `expected_root_dev_ino` fails closed with EXDEV.
+        let err_missing_dev_ino = run_mount_case(
+            vec![ContainerBindMountInput {
+                allowed_root: share_root.clone(),
+                expected_root_dev_ino: None,
+                source: app_dir.to_str().unwrap().to_owned(),
+                target: "/mnt/missing-identity".into(),
+                readonly: true,
+            }],
+            || 0,
+        )
+        .expect_err("missing root dev/ino must fail closed");
+        assert_eq!(
+            err_missing_dev_ino,
+            (linux_runtime::STAGE_BIND_MOUNT, libc::EXDEV)
+        );
+        let err_dev_ino = run_mount_case(
+            vec![ContainerBindMountInput {
+                allowed_root: share_root.clone(),
+                expected_root_dev_ino: Some((share_dev_ino.0, share_dev_ino.1.wrapping_add(1))),
+                source: app_dir.to_str().unwrap().to_owned(),
+                target: "/mnt/wrong-identity".into(),
+                readonly: true,
+            }],
+            || 0,
+        )
+        .expect_err("mismatched root dev/ino must be rejected");
+        assert_eq!(err_dev_ino, (linux_runtime::STAGE_BIND_MOUNT, libc::EXDEV));
+
+        // 4b. Unregistered submount beneath `allowed_root` is rejected with EXDEV by `openat2(RESOLVE_NO_XDEV)`.
+        {
+            let submount_dir = share_root.join("unregistered-sub");
+            std::fs::create_dir_all(&submount_dir).unwrap();
+            let sub_c = CString::new(submount_dir.to_str().unwrap()).unwrap();
+            let mounts = vec![ContainerBindMountInput {
+                allowed_root: share_root.clone(),
+                expected_root_dev_ino: Some(share_dev_ino),
+                source: submount_dir.to_str().unwrap().to_owned(),
+                target: "/mnt/sub".into(),
+                readonly: true,
+            }];
+            let prepared = linux_runtime::prepare_bind_mounts(&mounts).unwrap();
+            let merged_c = CString::new(merged.to_str().unwrap()).unwrap();
+            let (err_r, err_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                unsafe {
+                    let _ = libc::close(err_r.as_raw_fd());
+                    if libc::unshare(libc::CLONE_NEWNS) != 0
+                        || libc::mount(
+                            std::ptr::null(),
+                            c"/".as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_REC | libc::MS_PRIVATE,
+                            std::ptr::null(),
+                        ) != 0
+                    {
+                        libc::_exit(98);
+                    }
+                    // Mount a separate tmpfs submount inside `share_root` (NOT registered!).
+                    if libc::mount(
+                        c"tmpfs".as_ptr(),
+                        sub_c.as_ptr(),
+                        c"tmpfs".as_ptr(),
+                        libc::MS_NOSUID | libc::MS_NODEV,
+                        std::ptr::null(),
+                    ) != 0
+                    {
+                        libc::_exit(97);
+                    }
+                    let merged_fd = libc::open(
+                        merged_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    );
+                    if merged_fd < 0 {
+                        libc::_exit(96);
+                    }
+                    linux_runtime::apply_container_bind_mounts(
+                        merged_fd,
+                        &prepared,
+                        err_w.as_raw_fd(),
+                    );
+                    libc::_exit(0);
+                }
+            }
+            drop(err_w);
+            let err_bytes = match unix_helpers::read_fd_until_eof_outcome(
+                err_r.as_raw_fd(),
+                8,
+                Duration::from_secs(5),
+            ) {
+                unix_helpers::PipeReadOutcome::Eof(b) => b,
+                other => panic!("unexpected err_r outcome for submount test: {other:?}"),
+            };
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert!(
+                err_bytes.len() >= 5,
+                "unregistered submount crossing must fail closed"
+            );
+            assert_eq!(err_bytes[0], linux_runtime::STAGE_BIND_MOUNT);
+            let errno =
+                i32::from_be_bytes([err_bytes[1], err_bytes[2], err_bytes[3], err_bytes[4]]);
+            assert_eq!(
+                errno,
+                libc::EXDEV,
+                "expected EXDEV for unregistered submount crossing"
+            );
+        }
+
+        // 5. Symlink in source rejected with ELOOP or ENOTDIR.
+        let (stage_src_sym, errno_src_sym) = run_mount_case(
+            vec![ContainerBindMountInput {
+                allowed_root: share_root.clone(),
+                expected_root_dev_ino: Some(share_dev_ino),
+                source: share_root.join("evil-link").to_str().unwrap().to_owned(),
+                target: "/mnt/evil".into(),
+                readonly: true,
+            }],
+            || 0,
+        )
+        .expect_err("source symlink must be rejected");
+        assert_eq!(stage_src_sym, linux_runtime::STAGE_BIND_MOUNT);
+        assert!(
+            matches!(errno_src_sym, libc::ELOOP | libc::ENOTDIR),
+            "expected ELOOP or ENOTDIR for source symlink, got {errno_src_sym}"
+        );
+
+        // 6. Symlink in container rootfs target rejected with ELOOP or ENOTDIR.
+        let (stage_dst_sym, errno_dst_sym) = run_mount_case(
+            vec![ContainerBindMountInput {
+                allowed_root: share_root.clone(),
+                expected_root_dev_ino: Some(share_dev_ino),
+                source: app_dir.to_str().unwrap().to_owned(),
+                target: "/target-link/sub".into(),
+                readonly: true,
+            }],
+            || 0,
+        )
+        .expect_err("target symlink must be rejected");
+        assert_eq!(stage_dst_sym, linux_runtime::STAGE_BIND_MOUNT);
+        assert!(
+            matches!(errno_dst_sym, libc::ELOOP | libc::ENOTDIR),
+            "expected ELOOP or ENOTDIR for target symlink, got {errno_dst_sym}"
+        );
+
+        // 7. Regular file as source or target rejected with ENOTDIR.
+        let err_src_file = run_mount_case(
+            vec![ContainerBindMountInput {
+                allowed_root: share_root.clone(),
+                expected_root_dev_ino: Some(share_dev_ino),
+                source: reg_file.to_str().unwrap().to_owned(),
+                target: "/mnt/file".into(),
+                readonly: true,
+            }],
+            || 0,
+        )
+        .expect_err("regular file source must be rejected");
+        assert_eq!(
+            err_src_file,
+            (linux_runtime::STAGE_BIND_MOUNT, libc::ENOTDIR)
+        );
+        let err_dst_file = run_mount_case(
+            vec![ContainerBindMountInput {
+                allowed_root: share_root.clone(),
+                expected_root_dev_ino: Some(share_dev_ino),
+                source: app_dir.to_str().unwrap().to_owned(),
+                target: "/target-file".into(),
+                readonly: true,
+            }],
+            || 0,
+        )
+        .expect_err("regular file target must be rejected");
+        assert_eq!(
+            err_dst_file,
+            (linux_runtime::STAGE_BIND_MOUNT, libc::ENOTDIR)
+        );
+
+        // 8. Bare executable name supplied ONLY via a bind-mounted directory on a RELATIVE PATH
+        //    (`PATH=bin:/bin` with `workdir=/app`) resolves inside the final chroot via
+        //    `exec_container_candidates` and exits 42.
+        if let (Ok(bin_dev_ino), Ok(lib_dev_ino)) = (
+            capture_registered_mount_dev_ino("/bin"),
+            capture_registered_mount_dev_ino("/lib"),
+        ) && Path::new("/bin/sh").exists()
+        {
+            let env = vec!["PATH=bin:/bin".to_owned()];
+            let exec_cands = linux_runtime::prepare_exec_candidates("mounted-tool", &env).unwrap();
+            let argv0 = CString::new("mounted-tool").unwrap();
+            let argv_ptrs = [argv0.as_ptr(), std::ptr::null()];
+            let env0 = CString::new("PATH=bin:/bin").unwrap();
+            let env_ptrs = [env0.as_ptr(), std::ptr::null()];
+            let mounts = vec![
+                ContainerBindMountInput {
+                    allowed_root: share_root.clone(),
+                    expected_root_dev_ino: Some(share_dev_ino),
+                    source: app_dir.to_str().unwrap().to_owned(),
+                    target: "/app".into(),
+                    readonly: true,
+                },
+                ContainerBindMountInput {
+                    allowed_root: PathBuf::from("/bin"),
+                    expected_root_dev_ino: Some(bin_dev_ino),
+                    source: "/bin".into(),
+                    target: "/bin".into(),
+                    readonly: true,
+                },
+                ContainerBindMountInput {
+                    allowed_root: PathBuf::from("/lib"),
+                    expected_root_dev_ino: Some(lib_dev_ino),
+                    source: "/lib".into(),
+                    target: "/lib".into(),
+                    readonly: true,
+                },
+            ];
+            let prepared = linux_runtime::prepare_bind_mounts(&mounts).unwrap();
+            let merged_c = CString::new(merged.to_str().unwrap()).unwrap();
+            let (err_r, err_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                unsafe {
+                    let _ = libc::close(err_r.as_raw_fd());
+                    if libc::unshare(libc::CLONE_NEWNS) != 0
+                        || libc::mount(
+                            std::ptr::null(),
+                            c"/".as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_REC | libc::MS_PRIVATE,
+                            std::ptr::null(),
+                        ) != 0
+                    {
+                        libc::_exit(98);
+                    }
+                    let merged_fd = libc::open(
+                        merged_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    );
+                    if merged_fd < 0 {
+                        libc::_exit(97);
+                    }
+                    linux_runtime::apply_container_bind_mounts(
+                        merged_fd,
+                        &prepared,
+                        err_w.as_raw_fd(),
+                    );
+                    if libc::fchdir(merged_fd) != 0
+                        || libc::chroot(c".".as_ptr()) != 0
+                        || libc::chdir(c"/app".as_ptr()) != 0
+                    {
+                        libc::_exit(96);
+                    }
+                    let _ = libc::close(merged_fd);
+                    linux_runtime::exec_container_candidates(
+                        &exec_cands,
+                        &argv_ptrs,
+                        &env_ptrs,
+                        err_w.as_raw_fd(),
+                    );
+                }
+            }
+            drop(err_w);
+            assert!(matches!(
+                unix_helpers::read_fd_until_eof_outcome(
+                    err_r.as_raw_fd(),
+                    8,
+                    Duration::from_secs(5)
+                ),
+                unix_helpers::PipeReadOutcome::Eof(ref b) if b.is_empty()
+            ));
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert_eq!(linux_runtime::decode_wait_status(status), 42);
+        }
+
+        // 9. Mount namespace isolation: base directory removes cleanly with zero EBUSY!
+        std::fs::remove_dir_all(&base).expect("source and merged dirs must not be busy");
     }
 }

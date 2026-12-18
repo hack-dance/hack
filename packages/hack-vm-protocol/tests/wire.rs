@@ -517,6 +517,7 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
     assert_eq!(CAP_CONTAINER_STOP_SIGNAL, 1 << 9);
     assert_eq!(CAP_CONTAINER_WAIT_READY, 1 << 10);
     assert_eq!(CAP_CONTAINER_INIT, 1 << 11);
+    assert_eq!(CAP_CONTAINER_MOUNTS, 1 << 12);
     assert_eq!(
         ALL_CAPABILITIES,
         CAP_BOOTSTRAP
@@ -531,6 +532,7 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
             | CAP_CONTAINER_STOP_SIGNAL
             | CAP_CONTAINER_WAIT_READY
             | CAP_CONTAINER_INIT
+            | CAP_CONTAINER_MOUNTS
     );
 
     let requests = [
@@ -1971,4 +1973,163 @@ fn container_start_init_wire_roundtrip_and_refusals() {
         bad[last_idx] = bad_flag;
         assert_eq!(read_frame::<Request>(&bad[..]), Err(Error::Invalid));
     }
+}
+
+#[test]
+fn container_start_with_mounts_wire_roundtrip_and_refusals() {
+    let sample_mounts = vec![
+        ContainerBindMount {
+            source: "/mnt/shares/app".into(),
+            target: "/app".into(),
+            readonly: true,
+        },
+        ContainerBindMount {
+            source: "/mnt/shares/data/pg".into(),
+            target: "/var/lib/postgresql/data".into(),
+            readonly: false,
+        },
+    ];
+
+    let req_no_init = Request::ContainerStartWithMounts {
+        id: "pg".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["postgres".into()],
+        env: vec![],
+        workdir: "/".into(),
+        memory_max_mib: 256,
+        init: false,
+        mounts: sample_mounts.clone(),
+    };
+    assert_eq!(
+        req_no_init.required_capability(),
+        CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_MOUNTS
+    );
+    assert_eq!(format!("{req_no_init:?}"), "ContainerStartWithMounts");
+    check(req_no_init);
+
+    let req_with_init = Request::ContainerStartWithMounts {
+        id: "web".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["bun".into(), "server.ts".into()],
+        env: vec![],
+        workdir: "/app".into(),
+        memory_max_mib: 256,
+        init: true,
+        mounts: sample_mounts,
+    };
+    assert_eq!(
+        req_with_init.required_capability(),
+        CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT | CAP_CONTAINER_MOUNTS
+    );
+    check(req_with_init);
+
+    // Invalid sources, invalid/reserved targets, duplicate targets, and > MAX_CONTAINER_MOUNTS.
+    let bad_mount_lists: Vec<Vec<ContainerBindMount>> = vec![
+        // Root source or trailing slash or traversal
+        vec![ContainerBindMount {
+            source: "/".into(),
+            target: "/app".into(),
+            readonly: true,
+        }],
+        vec![ContainerBindMount {
+            source: "/mnt/shares/app/".into(),
+            target: "/app".into(),
+            readonly: true,
+        }],
+        vec![ContainerBindMount {
+            source: "/mnt/shares/../etc".into(),
+            target: "/app".into(),
+            readonly: true,
+        }],
+        vec![ContainerBindMount {
+            source: "relative/path".into(),
+            target: "/app".into(),
+            readonly: true,
+        }],
+        // Reserved or non-canonical targets
+        vec![ContainerBindMount {
+            source: "/mnt/shares/app".into(),
+            target: "/".into(),
+            readonly: true,
+        }],
+        vec![ContainerBindMount {
+            source: "/mnt/shares/app".into(),
+            target: "/proc".into(),
+            readonly: true,
+        }],
+        vec![ContainerBindMount {
+            source: "/mnt/shares/app".into(),
+            target: "/proc/self".into(),
+            readonly: true,
+        }],
+        vec![ContainerBindMount {
+            source: "/mnt/shares/app".into(),
+            target: "/dev".into(),
+            readonly: true,
+        }],
+        vec![ContainerBindMount {
+            source: "/mnt/shares/app".into(),
+            target: "/dev/shm".into(),
+            readonly: true,
+        }],
+        vec![ContainerBindMount {
+            source: "/mnt/shares/app".into(),
+            target: "/sys/fs".into(),
+            readonly: true,
+        }],
+        vec![ContainerBindMount {
+            source: "/mnt/shares/app".into(),
+            target: "/app//sub".into(),
+            readonly: true,
+        }],
+        // Duplicate targets
+        vec![
+            ContainerBindMount {
+                source: "/mnt/shares/a".into(),
+                target: "/app".into(),
+                readonly: true,
+            },
+            ContainerBindMount {
+                source: "/mnt/shares/b".into(),
+                target: "/app".into(),
+                readonly: false,
+            },
+        ],
+    ];
+
+    for mounts in bad_mount_lists {
+        let bad = Request::ContainerStartWithMounts {
+            id: "web".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/sh".into()],
+            env: vec![],
+            workdir: "/".into(),
+            memory_max_mib: 0,
+            init: false,
+            mounts,
+        };
+        assert_eq!(write_frame(Vec::new(), 1, true, &bad), Err(Error::Invalid));
+    }
+
+    // Exceeding MAX_CONTAINER_MOUNTS (33) returns Error::Size.
+    let too_many = Request::ContainerStartWithMounts {
+        id: "web".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["/bin/sh".into()],
+        env: vec![],
+        workdir: "/".into(),
+        memory_max_mib: 0,
+        init: false,
+        mounts: (0..=MAX_CONTAINER_MOUNTS)
+            .map(|i| ContainerBindMount {
+                source: format!("/mnt/shares/s{i}"),
+                target: format!("/mnt/t{i}"),
+                readonly: true,
+            })
+            .collect(),
+    };
+    assert_eq!(
+        write_frame(Vec::new(), 1, true, &too_many),
+        Err(Error::Size)
+    );
 }

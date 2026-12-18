@@ -1,6 +1,6 @@
 use super::{
-    ContainerStopSignal, ContainerSummary, DaemonKind, DaemonLifecycle, Error, Handle, Signal,
-    Stream,
+    ContainerBindMount, ContainerStopSignal, ContainerSummary, DaemonKind, DaemonLifecycle, Error,
+    Handle, Signal, Stream,
 };
 
 pub fn take<'a>(r: &mut &'a [u8], n: usize) -> Result<&'a [u8], Error> {
@@ -381,3 +381,37 @@ checked!(ContainerHealthIntervalMs, U32, |v: &u32| (10..=1_000)
     .contains(v));
 checked!(ContainerHealthProbeTimeoutMs, U32, |v: &u32| (50..=5_000)
     .contains(v));
+
+checked!(ContainerMountSource, Text<1024>, |s: &str| {
+    super::is_valid_container_mount_source(s)
+});
+checked!(ContainerMountTarget, Text<1024>, |s: &str| {
+    super::is_valid_container_mount_target(s)
+});
+
+pub struct ContainerBindMountField;
+impl Field for ContainerBindMountField {
+    type Value = ContainerBindMount;
+    fn read(r: &mut &[u8]) -> Result<Self::Value, Error> {
+        Ok(ContainerBindMount {
+            source: ContainerMountSource::read(r)?,
+            target: ContainerMountTarget::read(r)?,
+            readonly: Flag::read(r)?,
+        })
+    }
+    fn write(w: &mut Vec<u8>, v: &Self::Value) -> Result<(), Error> {
+        ContainerMountSource::write(w, &v.source)?;
+        ContainerMountTarget::write(w, &v.target)?;
+        Flag::write(w, &v.readonly)
+    }
+}
+
+checked!(
+    ContainerBindMountList,
+    List<ContainerBindMountField, { super::MAX_CONTAINER_MOUNTS }>,
+    |v: &Vec<ContainerBindMount>| {
+        v.iter()
+            .enumerate()
+            .all(|(i, m)| v[..i].iter().all(|other| other.target != m.target))
+    }
+);

@@ -16,10 +16,10 @@ use hack_vm_agent::{
     system::SystemOps,
 };
 use hack_vm_protocol::{
-    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_INIT, CAP_CONTAINER_PERSIST,
-    CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_DAEMON,
-    CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerStopSignal, ContainerSummary,
-    DaemonKind, DaemonLifecycle, Error, Request, Response,
+    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_INIT, CAP_CONTAINER_MOUNTS,
+    CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY,
+    CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerBindMount,
+    ContainerStopSignal, ContainerSummary, DaemonKind, DaemonLifecycle, Error, Request, Response,
     client::{
         ContainerExecSpec, ContainerRunSpec, ContainerStartSpec,
         ContainerWaitOutcome as ClientContainerWaitOutcome, DaemonState, GuestClient, Session,
@@ -656,7 +656,8 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
             | CAP_CONTAINER_WAIT
             | CAP_CONTAINER_STOP_SIGNAL
             | CAP_CONTAINER_WAIT_READY
-            | CAP_CONTAINER_INIT,
+            | CAP_CONTAINER_INIT
+            | CAP_CONTAINER_MOUNTS,
         ALL_CAPABILITIES
     );
 
@@ -1471,4 +1472,201 @@ fn container_start_init_dispatches_init_flag_over_v2_session() {
         *runtime.seen.lock().unwrap(),
         vec![("web".to_owned(), true), ("db".to_owned(), false)]
     );
+}
+
+#[test]
+fn container_start_with_mounts_authorizes_registered_shares_and_enforces_readonly() {
+    use hack_vm_agent::container::ContainerBindMountInput;
+
+    struct CaptureMountsRuntime {
+        seen: Mutex<Vec<(String, bool, Vec<ContainerBindMountInput>)>>,
+    }
+    impl ContainerOps for CaptureMountsRuntime {
+        fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn start_container_gen(
+            &self,
+            input: &ContainerStartInput,
+        ) -> io::Result<ContainerStartGenOutcome> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push((input.id.clone(), input.init, input.mounts.clone()));
+            Ok(ContainerStartGenOutcome {
+                pid: 88,
+                generation: seen.len() as u64,
+                erofs_mount_us: 10,
+                overlay_mount_us: 20,
+                start_us: 30,
+            })
+        }
+    }
+
+    let env = TestEnv::new("bind-mounts");
+    let runtime = Arc::new(CaptureMountsRuntime {
+        seen: Mutex::new(Vec::new()),
+    });
+    let agent = Arc::new(
+        Agent::from_proc(env.clone())
+            .unwrap()
+            .with_bootstrap(env.clone())
+            .with_containers(runtime.clone()),
+    );
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let server_agent = agent.clone();
+    let server_thread = thread::spawn(move || serve_connection(server_stream, &server_agent));
+
+    let mut session = Session::negotiate(&client_stream, Duration::from_secs(2)).unwrap();
+    assert!(session.has_capability(CAP_CONTAINER_MOUNTS));
+
+    let app_mount = env.root.join("shares/app");
+    let data_mount = env.root.join("shares/data");
+    let app_mount_str = app_mount.to_str().unwrap().to_owned();
+    let data_mount_str = data_mount.to_str().unwrap().to_owned();
+
+    session
+        .configure_mount("app", &app_mount_str, true)
+        .unwrap();
+    session
+        .configure_mount("data", &data_mount_str, false)
+        .unwrap();
+
+    let spec = |id: &str| ContainerStartSpec {
+        id: id.into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["/bin/sh".into()],
+        env: vec![],
+        workdir: "/".into(),
+        memory_max_mib: 128,
+    };
+
+    // 1. Unregistered source path fails closed (Invalid).
+    assert_eq!(
+        session.container_start_with_mounts(
+            spec("bad-src"),
+            false,
+            vec![ContainerBindMount {
+                source: "/etc".into(),
+                target: "/host-etc".into(),
+                readonly: true,
+            }],
+        ),
+        Err(Error::Invalid)
+    );
+
+    // 2. RW mount referencing a RO guest share fails closed (Invalid).
+    assert_eq!(
+        session.container_start_with_mounts(
+            spec("bad-rw"),
+            false,
+            vec![ContainerBindMount {
+                source: format!("{app_mount_str}/sub"),
+                target: "/app".into(),
+                readonly: false,
+            }],
+        ),
+        Err(Error::Invalid)
+    );
+
+    // 3. FsNotify discovery (InvalidatePaths on a mount present in /proc/mounts) must NOT
+    //    populate the dedicated container bind-mount authorization registry.
+    let discovered_dir = env.root.join("discovered-share");
+    fs::create_dir_all(&discovered_dir).unwrap();
+    fs::write(
+        env.proc_root.join("mounts"),
+        format!(
+            "discovered-tag {} virtiofs rw,relatime 0 0\n",
+            discovered_dir.display()
+        ),
+    )
+    .unwrap();
+    let _ = session
+        .invalidate_paths("discovered-tag", vec!["hello.txt".into()])
+        .unwrap();
+    assert_eq!(
+        session.container_start_with_mounts(
+            spec("bad-fsnotify"),
+            false,
+            vec![ContainerBindMount {
+                source: discovered_dir.to_str().unwrap().to_owned(),
+                target: "/discovered".into(),
+                readonly: true,
+            }],
+        ),
+        Err(Error::Invalid)
+    );
+
+    // 4. Re-registering an existing tag over a symlink fails identity capture (never BootstrapOk)
+    //    and invalidates the previously authorized container bind-mount entry for that tag.
+    let stale_tag_dir = env.root.join("shares/rebind-ok");
+    let stale_tag_str = stale_tag_dir.to_str().unwrap().to_owned();
+    session
+        .configure_mount("rebind", &stale_tag_str, true)
+        .unwrap();
+    let sym_target = env.root.join("shares/rebind-sym");
+    std::os::unix::fs::symlink(&stale_tag_dir, &sym_target).unwrap();
+    let sym_target_str = sym_target.to_str().unwrap().to_owned();
+    assert_eq!(
+        session.configure_mount("rebind", &sym_target_str, true),
+        Err(Error::Invalid)
+    );
+    // Stale authorization for the old path must have been invalidated!
+    assert_eq!(
+        session.container_start_with_mounts(
+            spec("stale-rebind"),
+            false,
+            vec![ContainerBindMount {
+                source: stale_tag_str,
+                target: "/stale".into(),
+                readonly: true,
+            }],
+        ),
+        Err(Error::Invalid)
+    );
+
+    // 5. Valid RO share + RW data subpath with init=true dispatches with resolved allowed_roots
+    //    and captured root (st_dev, st_ino) identities.
+    let pg_sub = format!("{data_mount_str}/pg");
+    let started = session
+        .container_start_with_mounts(
+            spec("web"),
+            true,
+            vec![
+                ContainerBindMount {
+                    source: app_mount_str.clone(),
+                    target: "/app".into(),
+                    readonly: true,
+                },
+                ContainerBindMount {
+                    source: pg_sub.clone(),
+                    target: "/var/lib/postgresql/data".into(),
+                    readonly: false,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(started.id, "web");
+    assert_eq!(started.generation, 1);
+
+    drop(session);
+    drop(client_stream);
+    server_thread.join().unwrap();
+
+    let seen = runtime.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "web");
+    assert!(seen[0].1);
+    assert_eq!(seen[0].2.len(), 2);
+    assert_eq!(seen[0].2[0].allowed_root, app_mount);
+    assert_eq!(seen[0].2[0].source, app_mount_str);
+    assert_eq!(seen[0].2[0].target, "/app");
+    assert!(seen[0].2[0].readonly);
+    assert!(
+        seen[0].2[0].expected_root_dev_ino.is_some(),
+        "real mounted share must capture (st_dev, st_ino) identity"
+    );
+    assert_eq!(seen[0].2[1].allowed_root, data_mount);
+    assert_eq!(seen[0].2[1].source, pg_sub);
+    assert_eq!(seen[0].2[1].target, "/var/lib/postgresql/data");
+    assert!(!seen[0].2[1].readonly);
+    assert!(seen[0].2[1].expected_root_dev_ino.is_some());
 }

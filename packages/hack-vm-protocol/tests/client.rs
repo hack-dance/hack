@@ -1836,3 +1836,100 @@ fn container_start_init_session_gating_and_reply_validation() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn container_start_with_mounts_session_gating_and_reply_validation() {
+    use hack_vm_protocol::{
+        CAP_CONTAINER, CAP_CONTAINER_INIT, CAP_CONTAINER_MOUNTS, CAP_CONTAINER_WAIT,
+        ContainerBindMount,
+        client::{ContainerStartSpec, ContainerStartedGen},
+    };
+
+    let sample_spec = || ContainerStartSpec {
+        id: "web".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["/usr/local/bin/bun".into(), "server.ts".into()],
+        env: vec![],
+        workdir: "/app".into(),
+        memory_max_mib: 256,
+    };
+    let sample_mounts = || {
+        vec![ContainerBindMount {
+            source: "/mnt/shares/app".into(),
+            target: "/app".into(),
+            readonly: true,
+        }]
+    };
+
+    // 1. Missing CAP_CONTAINER_MOUNTS fails locally; missing CAP_CONTAINER_INIT fails when init=true
+    //    but succeeds when init=false.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(
+                &mut guest,
+                2,
+                CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT,
+            );
+            assert_eq!(read_frame::<Request>(&mut guest).err(), Some(Error::Closed));
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_start_with_mounts(sample_spec(), false, sample_mounts()),
+            Err(Error::Invalid)
+        );
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(
+                &mut guest,
+                2,
+                CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_MOUNTS,
+            );
+            let f1 = read_frame::<Request>(&mut guest).unwrap();
+            assert!(matches!(
+                f1.message,
+                Request::ContainerStartWithMounts { init: false, .. }
+            ));
+            write_frame(
+                &mut guest,
+                f1.channel,
+                true,
+                &Response::ContainerStartedGen {
+                    id: "web".into(),
+                    pid: 55,
+                    generation: 3,
+                    erofs_mount_us: 10,
+                    overlay_mount_us: 20,
+                    start_us: 30,
+                },
+            )
+            .unwrap();
+            assert_eq!(read_frame::<Request>(&mut guest).err(), Some(Error::Closed));
+        });
+        let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_start_with_mounts(sample_spec(), false, sample_mounts()),
+            Ok(ContainerStartedGen {
+                id: "web".into(),
+                pid: 55,
+                generation: 3,
+                erofs_mount_us: 10,
+                overlay_mount_us: 20,
+                start_us: 30,
+            })
+        );
+        assert_eq!(
+            s.container_start_with_mounts(sample_spec(), true, sample_mounts()),
+            Err(Error::Invalid)
+        );
+        drop(s);
+        drop(host);
+        server.join().unwrap();
+    }
+}

@@ -42,6 +42,11 @@ pub const CAP_CONTAINER_WAIT_READY: u64 = 1 << 10;
 /// Built-in PID-1 init signal forwarding and zombie reaping for persistent containers
 /// (`ContainerStartInit`).
 pub const CAP_CONTAINER_INIT: u64 = 1 << 11;
+/// Per-container directory bind mounts from mounted guest shares/volumes into the container
+/// rootfs (`ContainerStartWithMounts`).
+pub const CAP_CONTAINER_MOUNTS: u64 = 1 << 12;
+/// Maximum number of per-container directory bind mounts per container start request.
+pub const MAX_CONTAINER_MOUNTS: usize = 32;
 /// Bitmask of all implemented v2 capabilities.
 pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_DAEMON
@@ -54,7 +59,8 @@ pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_CONTAINER_WAIT
     | CAP_CONTAINER_STOP_SIGNAL
     | CAP_CONTAINER_WAIT_READY
-    | CAP_CONTAINER_INIT;
+    | CAP_CONTAINER_INIT
+    | CAP_CONTAINER_MOUNTS;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -249,6 +255,53 @@ pub struct ContainerSummary {
     pub exit_code: i32,
     /// Current cgroup v2 `memory.current` usage in bytes (`0` if unavailable).
     pub memory_current_bytes: u64,
+}
+
+/// Directory bind mount from a mounted guest share/volume path into a container's private
+/// mount namespace and chroot (`CAP_CONTAINER_MOUNTS`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerBindMount {
+    /// Canonical absolute guest directory path inside a mounted guest share or volume
+    /// (e.g. `"/mnt/shares/app"` or `"/mnt/shares/volumes/pgdata"`).
+    pub source: String,
+    /// Canonical absolute destination directory path inside the container rootfs
+    /// (e.g. `"/app"` or `"/var/lib/postgresql/data"`). Must not be `"/"`, `"/proc"`, `"/dev"`,
+    /// `"/sys"`, or beneath those virtual system roots.
+    pub target: String,
+    /// When `true`, remount the bind mount read-only (`MS_BIND | MS_REMOUNT | MS_RDONLY`).
+    pub readonly: bool,
+}
+
+fn is_canonical_nonroot_abs_path(path: &str) -> bool {
+    if !(2..=1024).contains(&path.len())
+        || !path.starts_with('/')
+        || path.ends_with('/')
+        || path.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        return false;
+    }
+    path[1..]
+        .split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Validate a canonical absolute guest directory path for a container bind mount source.
+pub fn is_valid_container_mount_source(path: &str) -> bool {
+    is_canonical_nonroot_abs_path(path)
+}
+
+/// Validate a canonical absolute container rootfs target directory path for a bind mount.
+///
+/// Rejects `"/"`, non-canonical paths, and reserved virtual/system roots (`"/proc"`, `"/dev"`,
+/// `"/sys"`, and any subpath beneath them).
+pub fn is_valid_container_mount_target(path: &str) -> bool {
+    if !is_canonical_nonroot_abs_path(path) {
+        return false;
+    }
+    !matches!(path, "/proc" | "/dev" | "/sys")
+        && !path.starts_with("/proc/")
+        && !path.starts_with("/dev/")
+        && !path.starts_with("/sys/")
 }
 
 /// Wire implementations are sealed; field limits apply before allocation.
@@ -568,6 +621,9 @@ macro_rules! field_doc {
     (init) => {
         "When true, run a minimal PID-1 init inside the container PID namespace that forwards termination signals to the workload child and reaps orphaned zombies."
     };
+    (mounts) => {
+        "Bounded list of per-container directory bind mounts from mounted guest shares/volumes into the container rootfs (max 32, unique targets)."
+    };
 }
 macro_rules! messages {
     ($name:ident, $family:literal; $( $(#[$doc:meta])* $tag:literal => $variant:ident { $( $field:ident : $codec:ty ),* } ),+ $(,)?) => {
@@ -684,7 +740,13 @@ messages!(Request,1;
     /// Start a persistent isolated container on EROFS + OverlayFS with optional built-in PID-1
     /// init signal forwarding and zombie reaping, returning its monotonic boot-scoped generation
     /// (v2, requires `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT`).
-    41=>ContainerStartInit{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32,init:Flag}
+    41=>ContainerStartInit{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32,init:Flag},
+    /// Start a persistent isolated container on EROFS + OverlayFS with optional built-in PID-1
+    /// init shim and per-container directory bind mounts from mounted guest shares/volumes into
+    /// the container rootfs, returning its monotonic boot-scoped generation (v2, requires
+    /// `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_MOUNTS`, plus `CAP_CONTAINER_INIT`
+    /// when `init` is `true`).
+    42=>ContainerStartWithMounts{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32,init:Flag,mounts:ContainerBindMountList}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -811,6 +873,13 @@ impl Request {
             }
             Self::ContainerStartInit { .. } => {
                 CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT
+            }
+            Self::ContainerStartWithMounts { init, .. } => {
+                let mut caps = CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_MOUNTS;
+                if *init {
+                    caps |= CAP_CONTAINER_INIT;
+                }
+                caps
             }
         }
     }

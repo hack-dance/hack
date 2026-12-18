@@ -5790,7 +5790,7 @@ fn restart_stack_session_until(
 /// Reuses the live VM worker, VirtioFS mounts, and `AF_VSOCK` TCP forwards without rebooting.
 /// `options.timeout` is enforced as a single aggregate deadline across all restarted waves.
 pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport, VmmError> {
-    restart_admitted(options, None)
+    restart_admitted(options, || Ok(None))
 }
 
 /// The frontend resupplies the private configuration. Never replay a stop
@@ -5798,13 +5798,14 @@ pub fn stack_restart(options: &StackRestartOptions) -> Result<StackRestartReport
 pub fn stack_restart_from_stdin(
     options: &StackRestartOptions,
 ) -> Result<StackRestartReport, VmmError> {
-    let input = private_input::read(std::io::stdin().lock(), &options.state_dir)?;
-    restart_admitted(options, Some(input))
+    restart_admitted(options, || {
+        private_input::read(std::io::stdin().lock(), &options.state_dir).map(Some)
+    })
 }
 
 fn restart_admitted(
     options: &StackRestartOptions,
-    input: Option<StackManifest>,
+    read_input: impl FnOnce() -> Result<Option<StackManifest>, VmmError>,
 ) -> Result<StackRestartReport, VmmError> {
     let started_at = Instant::now();
     let _ = validate_absolute_host_path("state_dir", &options.state_dir)?;
@@ -5818,6 +5819,7 @@ fn restart_admitted(
         ));
     }
 
+    let input = read_input()?;
     let interrupt_guard = StartupInterruptGuard::install();
     if interrupt_guard.is_interrupted() {
         return Err(VmmError::supervisor(
@@ -6360,6 +6362,7 @@ mod tests {
         let mut manifest = sample_manifest();
         manifest.services[0].env = vec!["TEST=env-canary".into()];
         manifest.services[0].argv.push("arg-canary".into());
+        manifest.services[0].health_http_path = Some("/ready?probe=http-canary".into());
         manifest.services[1].health_exec_argv = Some(vec!["health-canary".into()]);
         manifest.services[1].stop_signal = Some("SIGINT".into());
         let wire = serde_json::to_vec(&manifest).unwrap();
@@ -6369,6 +6372,7 @@ mod tests {
         assert!(!disk.contains("canary"));
         let stop = private_input::stop_plan(&dir, Some(&digest)).unwrap();
         assert_eq!(stop.services[0].depends_on, ["db"]);
+        assert!(stop.services[0].health_http_path.is_none());
         assert_eq!(stop.services[1].stop_signal.as_deref(), Some("SIGINT"));
         assert!(private_input::restart_plan(&dir, Some(&digest), None).is_err());
         let restart = |m| private_input::restart_plan(&dir, Some(&digest), Some(m));
@@ -6377,6 +6381,9 @@ mod tests {
         assert_eq!(restart(refreshed.clone()).unwrap(), refreshed);
         let mut changed = input.clone();
         changed.services[0].argv.push("changed".into());
+        assert!(restart(changed).is_err());
+        let mut changed = input.clone();
+        changed.services[0].health_http_path = Some("/changed".into());
         assert!(restart(changed).is_err());
         let mut changed = input.clone();
         changed.disks.swap(0, 1);
@@ -6390,6 +6397,26 @@ mod tests {
             sample_manifest()
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_restart_options_do_not_read_private_input() {
+        for (dir, service, timeout) in [
+            ("relative", None, Duration::from_secs(1)),
+            (
+                "/tmp/stack",
+                Some("invalid/name".to_owned()),
+                Duration::from_secs(1),
+            ),
+            ("/tmp/stack", None, Duration::ZERO),
+        ] {
+            let options = StackRestartOptions {
+                state_dir: dir.into(),
+                service,
+                timeout,
+            };
+            assert!(restart_admitted(&options, || panic!("read private input")).is_err());
+        }
     }
 
     #[test]

@@ -41,10 +41,15 @@ pub(super) fn read(reader: impl Read, dir: &Path) -> Result<StackManifest, VmmEr
 fn stop_record(manifest: &StackManifest) -> Result<StackManifest, VmmError> {
     let mut record = manifest.clone();
     for service in &mut record.services {
-        let commands = serde_json::to_vec(&(&service.argv, &service.health_exec_argv))
-            .map_err(|_| invalid())?;
+        let commands = serde_json::to_vec(&(
+            &service.argv,
+            &service.health_exec_argv,
+            &service.health_http_path,
+        ))
+        .map_err(|_| invalid())?;
         service.argv = vec![crate::initramfs::sha256_hex(&commands)];
         service.health_exec_argv = None;
+        service.health_http_path = None;
         service.env.clear();
     }
     Ok(record)

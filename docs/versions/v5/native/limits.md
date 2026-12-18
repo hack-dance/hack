@@ -68,6 +68,13 @@ share mounts, container starts, forwards, waves, and readiness checks for the
 operation. These rules apply to the direct stack runner; the default project startup
 path has its own readiness checks.
 
+On `next`, a direct stack started with `hack-vmm stack up --manifest -`
+reads its configuration from stdin. Hack keeps the shutdown order and
+stop signals on disk and leaves service environments out of that record.
+Use `stack restart --manifest-stdin` to supply the configuration again.
+A change to a command, mount or disk requires a new start. File-based
+stacks can still restart from their saved manifest.
+
 On `next`, if a service behind a direct stack port rejects an upload early,
 the proxy forwards the response before it closes the connection. It can
 discard remaining upload data for up to one second after the response.

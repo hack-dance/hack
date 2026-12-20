@@ -58,7 +58,13 @@ The direct `hack-vmm stack up` and `hack-vmm stack restart` paths launch service
 in topological dependency waves: independent siblings in the same wave start together,
 and dependent waves wait until every readiness check in earlier waves passes. Each
 service can declare `health_http_path`, `health_exec_argv` (executed inside the
-container with its configured environment), or `wait_for_exit` (for init/migration
+container with its configured environment), optional `health_timing` (`timeout_ms`,
+`interval_ms`, `retries`, `start_period_ms`, `start_interval_ms`; waiting one
+initial interval before the first probe, honoring Compose probe budgets up to
+`600_000 ms` via generation-bound cancellable `ContainerHealthProbe` with
+`5_000 ms` default `start_interval` inside `start_period_ms`, and failing fast
+after `retries` consecutive failures past `start_period_ms`, while omitting
+`health_timing` keeps legacy fast polling), or `wait_for_exit` (for init/migration
 containers that must exit with code `0`; completed init services are skipped during
 stack-wide `freeze` and `thaw`). In-VM `hack-vmm stack restart` preserves each
 restarted container's writable overlay layer (`CAP_CONTAINER_PERSIST`) while reusing

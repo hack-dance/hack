@@ -13,8 +13,8 @@ pub mod system;
 
 use bootstrap::{BootstrapOps, OsBootstrap};
 use container::{
-    ContainerExecInput, ContainerOps, ContainerRunInput, ContainerStartInput,
-    ContainerWaitReadyInput, OsContainerRuntime, RegisteredGuestMount,
+    ContainerExecInput, ContainerHealthProbeInput, ContainerOps, ContainerRunInput,
+    ContainerStartInput, ContainerWaitReadyInput, OsContainerRuntime, RegisteredGuestMount,
 };
 use daemon::{DaemonManager, DaemonOps, OsDaemonOps};
 use fs_notify::{FsNotifyOps, OsFsNotify};
@@ -491,6 +491,10 @@ impl Agent {
 
     /// Execute one already capability-checked request.
     pub fn dispatch(&self, req: Request) -> Response {
+        self.dispatch_with_peer_fd(req, None)
+    }
+
+    pub(crate) fn dispatch_with_peer_fd(&self, req: Request, peer_fd: Option<RawFd>) -> Response {
         use Request::*;
         if let Shutdown { sync_first } = req {
             let admitted_shutdown = {
@@ -1032,6 +1036,31 @@ impl Agent {
                     },
                 );
             }
+            ContainerHealthProbe { .. } => {
+                let Request::ContainerHealthProbe {
+                    id,
+                    generation,
+                    argv,
+                    env,
+                    workdir,
+                    timeout_ms,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_health_probe(
+                    self.containers.as_ref(),
+                    ContainerHealthProbeInput {
+                        id,
+                        generation,
+                        argv,
+                        env,
+                        workdir,
+                        timeout_ms,
+                    },
+                    peer_fd,
+                );
+            }
             ContainerPs {} => return container::handle_container_ps(self.containers.as_ref()),
             ContainerFreeze { .. } => {
                 let Request::ContainerFreeze { id } = req else {
@@ -1526,7 +1555,7 @@ fn serve_fd_with_idle_timeout(
             if matches!(message, Request::InvalidatePaths { .. }) {
                 persistent_notify = true;
             }
-            agent.dispatch(message)
+            agent.dispatch_with_peer_fd(message, Some(fd.as_raw_fd()))
         };
         let shutting_down = matches!(reply, Response::ShuttingDown {});
         io.deadline = Instant::now() + Duration::from_secs(10);

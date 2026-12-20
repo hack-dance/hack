@@ -64,8 +64,17 @@ without this option still use the saved specification.
 
 Direct `hack-vmm stack up` starts services in topological `depends_on` order.
 After each service starts, its TCP forwards are enabled and its optional
-`health_http_path` must pass before the next service starts. A failed probe aborts
-startup before dependents start. Services without a probe require only startup.
+`health_exec_argv` or `health_http_path` must pass before the next service starts.
+A failed probe aborts startup before dependents start. Services without a probe
+require only startup. Optional `health_timing` (`timeout_ms`, `interval_ms`,
+`retries`, `start_period_ms`, `start_interval_ms`) honors Compose healthcheck
+timings up to `600_000 ms` — waiting one initial interval (`5_000 ms` default
+`start_interval` inside a positive `start_period_ms`, otherwise `interval_ms`)
+before the first probe, using generation-bound cancellable `ContainerHealthProbe`
+(`CAP_CONTAINER_HEALTH_TIMING`, zero stdout/stderr exposure) for timed exec
+probes, failing fast after `retries` consecutive failures past `start_period_ms`,
+and rejecting invalid or orphan timing settings before effects — while callers
+omitting `health_timing` retain legacy fast-polling defaults.
 Readiness waiting keeps the agent control session alive across its idle deadline.
 
 For private service inputs, `hack-vmm stack up --manifest -` reads one

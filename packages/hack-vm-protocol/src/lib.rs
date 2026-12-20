@@ -50,6 +50,9 @@ pub const CAP_CONTAINER_LOGS: u64 = 1 << 13;
 /// Extended persistent container start (`ContainerStartV2`) carrying optional non-root `user`
 /// credentials and loopback `/etc/hosts` service aliases (`hosts`).
 pub const CAP_CONTAINER_CONFIG: u64 = 1 << 14;
+/// Generation-bound cancellable single-shot container health probe (`ContainerHealthProbe`)
+/// with explicit timeout classification and zero stdout/stderr exposure.
+pub const CAP_CONTAINER_HEALTH_TIMING: u64 = 1 << 15;
 /// Maximum number of per-container directory bind mounts per container start request.
 pub const MAX_CONTAINER_MOUNTS: usize = 32;
 /// Maximum number of container `/etc/hosts` loopback aliases per container start request.
@@ -75,7 +78,8 @@ pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_CONTAINER_INIT
     | CAP_CONTAINER_MOUNTS
     | CAP_CONTAINER_LOGS
-    | CAP_CONTAINER_CONFIG;
+    | CAP_CONTAINER_CONFIG
+    | CAP_CONTAINER_HEALTH_TIMING;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -725,6 +729,9 @@ macro_rules! field_doc {
     (stderr_dropped_bytes) => {
         "Total stderr bytes evicted from the container's bounded in-guest log ring buffer."
     };
+    (timed_out) => {
+        "True when the guest enforced the configured probe timeout (distinct from an application explicitly exiting with code 124)."
+    };
 }
 macro_rules! messages {
     ($name:ident, $family:literal; $( $(#[$doc:meta])* $tag:literal => $variant:ident { $( $field:ident : $codec:ty ),* } ),+ $(,)?) => {
@@ -857,7 +864,11 @@ messages!(Request,1;
     43=>ContainerStartV2{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32,init:Flag,mounts:ContainerBindMountList,user:ContainerUser,hosts:ContainerHostList},
     /// Query bounded recent stdout and stderr logs for a managed persistent container (running or
     /// exited, v2, requires `CAP_CONTAINER | CAP_CONTAINER_LOGS`).
-    44=>ContainerLogs{id:ContainerId,tail_lines:ContainerLogTailLines,max_bytes:ContainerLogMaxBytes}
+    44=>ContainerLogs{id:ContainerId,tail_lines:ContainerLogTailLines,max_bytes:ContainerLogMaxBytes},
+    /// Execute one generation-bound single-shot container health probe inside `(id, generation)`
+    /// with explicit timeout classification and zero stdout/stderr exposure (v2, requires
+    /// `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
+    45=>ContainerHealthProbe{id:ContainerId,generation:ContainerGeneration,argv:Arguments,env:ContainerEnv,workdir:ContainerExecWorkdir,timeout_ms:ContainerTimeoutMs}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -933,7 +944,10 @@ messages!(Response,2;
     /// Outcome of a bounded generation-bound in-guest container readiness wait (v2, `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_WAIT_READY`).
     36=>ContainerWaitReadyResult{id:ContainerId,generation:ContainerGeneration,ready:Flag,container_exited:Flag,exit_code:ContainerExitCode,attempts:U32,wait_us:U64},
     /// Bounded recent stdout and stderr log snapshot for a managed persistent container (v2, `CAP_CONTAINER | CAP_CONTAINER_LOGS`).
-    37=>ContainerLogsResult{id:ContainerId,stdout:ContainerOutputBytes,stderr:ContainerOutputBytes,stdout_truncated:Flag,stderr_truncated:Flag,stdout_dropped_bytes:U64,stderr_dropped_bytes:U64}
+    37=>ContainerLogsResult{id:ContainerId,stdout:ContainerOutputBytes,stderr:ContainerOutputBytes,stdout_truncated:Flag,stderr_truncated:Flag,stdout_dropped_bytes:U64,stderr_dropped_bytes:U64},
+    /// Outcome of one generation-bound single-shot container health probe without stdout/stderr
+    /// exposure (v2, `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
+    38=>ContainerHealthProbeResult{id:ContainerId,generation:ContainerGeneration,exit_code:ContainerExitCode,timed_out:Flag,container_exited:Flag,exec_us:U64}
 );
 
 impl Request {
@@ -1011,6 +1025,9 @@ impl Request {
                 caps
             }
             Self::ContainerLogs { .. } => CAP_CONTAINER | CAP_CONTAINER_LOGS,
+            Self::ContainerHealthProbe { .. } => {
+                CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING
+            }
         }
     }
 }

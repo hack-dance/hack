@@ -319,6 +319,40 @@ pub struct ContainerExecOutcome {
     pub exec_us: u64,
 }
 
+/// Validated inputs for one generation-bound single-shot container health probe
+/// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerHealthProbeInput {
+    /// Strict container identifier (`[a-zA-Z0-9_-]{1,64}`).
+    pub id: String,
+    /// Monotonic boot-scoped generation captured at container start (`>= 1`).
+    pub generation: u64,
+    /// Health probe program and arguments (`argv[0]` non-empty).
+    pub argv: Vec<String>,
+    /// Environment entries in `KEY=VALUE` format.
+    pub env: Vec<String>,
+    /// Absolute working directory inside the container rootfs, or empty to inherit container workdir.
+    pub workdir: String,
+    /// Single-probe execution timeout in milliseconds (`1..=600_000`).
+    pub timeout_ms: u32,
+}
+
+/// Outcome returned by [`ContainerOps::health_probe_container`] and
+/// [`ContainerOps::health_probe_container_cancellable`]
+/// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerHealthProbeOutcome {
+    /// Observed probe exit code, or the container's exit code when `container_exited` is `true`.
+    pub exit_code: i32,
+    /// `true` iff the guest enforced the configured probe timeout (distinct from an application
+    /// process explicitly exiting with code `124`).
+    pub timed_out: bool,
+    /// `true` iff container `(id, generation)` exited before or during the health probe.
+    pub container_exited: bool,
+    /// Microseconds spent executing the probe.
+    pub exec_us: u64,
+}
+
 /// Outcome returned by [`ContainerOps::freeze_container`] and [`ContainerOps::thaw_container`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerFreezeOutcome {
@@ -400,6 +434,25 @@ pub trait ContainerOps: Send + Sync {
     /// Execute a command inside a running persistent container via `setns`.
     fn exec_container(&self, _input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// Execute one generation-bound single-shot container health probe without exposing
+    /// stdout/stderr (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
+    fn health_probe_container(
+        &self,
+        _input: &ContainerHealthProbeInput,
+    ) -> io::Result<ContainerHealthProbeOutcome> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// Execute one generation-bound single-shot container health probe that cancels and reaps the
+    /// probe process group promptly if `cancel_peer_fd` disconnects.
+    fn health_probe_container_cancellable(
+        &self,
+        input: &ContainerHealthProbeInput,
+        _cancel_peer_fd: Option<libc::c_int>,
+    ) -> io::Result<ContainerHealthProbeOutcome> {
+        self.health_probe_container(input)
     }
 
     /// List persistent managed containers and their live status/memory usage.
@@ -1206,6 +1259,43 @@ pub fn handle_container_wait_ready(
                 exit_code: outcome.exit_code.clamp(-128, 255),
                 attempts: outcome.attempts,
                 wait_us: outcome.wait_us,
+            }
+        }
+        Ok(_) => Response::Unknown {},
+        Err(err) => map_container_error(err),
+    }
+}
+
+/// Handle `Request::ContainerHealthProbe` via an injectable [`ContainerOps`] runtime boundary.
+pub fn handle_container_health_probe(
+    ops: &dyn ContainerOps,
+    input: ContainerHealthProbeInput,
+    cancel_peer_fd: Option<libc::c_int>,
+) -> Response {
+    let workdir_for_check = if input.workdir.is_empty() {
+        "/"
+    } else {
+        input.workdir.as_str()
+    };
+    if !is_valid_container_id(&input.id)
+        || input.generation == 0
+        || validate_argv_env_workdir(&input.argv, &input.env, workdir_for_check).is_err()
+        || !(1..=600_000).contains(&input.timeout_ms)
+    {
+        return Response::Invalid {};
+    }
+    match ops.health_probe_container_cancellable(&input, cancel_peer_fd) {
+        Ok(outcome)
+            if !(outcome.timed_out && outcome.container_exited)
+                && !(outcome.timed_out && outcome.exit_code == 0) =>
+        {
+            Response::ContainerHealthProbeResult {
+                id: input.id,
+                generation: input.generation,
+                exit_code: outcome.exit_code.clamp(-128, 255),
+                timed_out: outcome.timed_out,
+                container_exited: outcome.container_exited,
+                exec_us: outcome.exec_us,
             }
         }
         Ok(_) => Response::Unknown {},
@@ -5645,29 +5735,104 @@ mod linux_runtime {
         }
     }
 
-    struct ChildPipes {
-        stdout_r: OwnedFd,
-        stderr_r: OwnedFd,
-        err_r: OwnedFd,
+    pub(super) struct ChildPipes {
+        pub(super) stdout_r: OwnedFd,
+        pub(super) stderr_r: OwnedFd,
+        pub(super) err_r: OwnedFd,
     }
 
-    struct ChildCollectOptions<'a> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PeerFdState {
+        Active,
+        BufferedUnreadData,
+        Disconnected,
+    }
+
+    fn check_peer_fd_state(peer_fd: libc::c_int, revents: libc::c_short) -> PeerFdState {
+        if (revents & (libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return PeerFdState::Disconnected;
+        }
+        if (revents & libc::POLLIN) != 0 {
+            let mut byte: u8 = 0;
+            // SAFETY: `peer_fd` is a borrowed live socket fd for the current request; peeking
+            // 1 byte with `MSG_PEEK | MSG_DONTWAIT` never consumes buffered protocol bytes.
+            let rc = unsafe {
+                libc::recv(
+                    peer_fd,
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if rc == 0 {
+                return PeerFdState::Disconnected;
+            }
+            if rc > 0 {
+                return PeerFdState::BufferedUnreadData;
+            }
+            let err = io::Error::last_os_error();
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) {
+                return PeerFdState::Disconnected;
+            }
+        }
+        PeerFdState::Active
+    }
+
+    fn poll_peer_fd_state(peer_fd: libc::c_int, check_pollin: bool) -> PeerFdState {
+        let mut pfd = libc::pollfd {
+            fd: peer_fd,
+            events: if check_pollin {
+                libc::POLLIN | libc::POLLRDHUP
+            } else {
+                libc::POLLRDHUP
+            },
+            revents: 0,
+        };
+        // SAFETY: zero-timeout poll on the caller's live peer socket fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc > 0 {
+            check_peer_fd_state(peer_fd, pfd.revents)
+        } else {
+            PeerFdState::Active
+        }
+    }
+
+    fn peer_fd_already_disconnected(peer_fd: libc::c_int) -> bool {
+        poll_peer_fd_state(peer_fd, true) == PeerFdState::Disconnected
+    }
+
+    pub(super) struct ChildCollectOptions<'a> {
         /// Cleanup cgroup exclusively owned by this single run or exec (NEVER a shared persistent
         /// container cgroup).
-        cgroup_dir: Option<&'a Path>,
+        pub(super) cgroup_dir: Option<&'a Path>,
         /// Optional shutdown cancellation flag; when set, the collector kills and reaps the child
         /// tree immediately instead of waiting for `timeout_ms`.
-        cancel: Option<&'a AtomicBool>,
-        exec_start: Instant,
-        timeout_ms: u32,
-        max_output_bytes: u32,
+        pub(super) cancel: Option<&'a AtomicBool>,
+        /// Optional borrowed peer control socket fd; when the host closes or shuts down the
+        /// connection mid-probe, the collector kills and reaps the probe process group promptly.
+        pub(super) cancel_peer_fd: Option<libc::c_int>,
+        pub(super) exec_start: Instant,
+        pub(super) timeout_ms: u32,
+        pub(super) max_output_bytes: u32,
     }
 
-    fn collect_child_io_and_wait(
+    #[derive(Debug)]
+    pub(super) struct ChildCollectResult {
+        pub(super) exit_code: i32,
+        pub(super) timed_out: bool,
+        pub(super) stdout: Vec<u8>,
+        pub(super) stderr: Vec<u8>,
+        pub(super) exec_us: u64,
+    }
+
+    pub(super) fn collect_child_io_and_wait(
         child_pid: libc::pid_t,
         pipes: ChildPipes,
         opts: ChildCollectOptions<'_>,
-    ) -> io::Result<(i32, Vec<u8>, Vec<u8>, u64)> {
+    ) -> io::Result<ChildCollectResult> {
         let mut child_guard =
             ChildReapGuard::new(child_pid, opts.cgroup_dir.map(Path::to_path_buf));
         let ChildPipes {
@@ -5694,9 +5859,24 @@ mod linux_runtime {
         let mut child_exited = false;
         let mut timed_out = false;
         let mut cancelled_by_shutdown = false;
+        let mut cancelled_by_peer = false;
         let mut force_kill_group = false;
+        let mut peer_pollin_armed = opts.cancel_peer_fd.is_some();
 
-        loop {
+        if let Some(peer_fd) = opts.cancel_peer_fd {
+            match poll_peer_fd_state(peer_fd, true) {
+                PeerFdState::Disconnected => {
+                    cancelled_by_peer = true;
+                    force_kill_group = true;
+                }
+                PeerFdState::BufferedUnreadData => {
+                    peer_pollin_armed = false;
+                }
+                PeerFdState::Active => {}
+            }
+        }
+
+        while !cancelled_by_peer {
             drain_fd_bounded(
                 out_r_fd,
                 &mut stdout_buf,
@@ -5747,6 +5927,11 @@ mod linux_runtime {
             } else {
                 remaining_ms
             };
+            let peer_events = if peer_pollin_armed {
+                libc::POLLIN | libc::POLLRDHUP
+            } else {
+                libc::POLLRDHUP
+            };
             let mut pfds = [
                 libc::pollfd {
                     fd: if out_closed { -1 } else { out_r_fd },
@@ -5767,10 +5952,32 @@ mod linux_runtime {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: opts.cancel_peer_fd.unwrap_or(-1),
+                    events: peer_events,
+                    revents: 0,
+                },
             ];
-            // SAFETY: `pfds` is a valid 3-element array with owned/negative fds.
+            // SAFETY: `pfds` is a valid 4-element array with owned/borrowed/negative fds.
             let ready =
                 unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_ms) };
+            if ready > 0
+                && let Some(peer_fd) = opts.cancel_peer_fd
+            {
+                match check_peer_fd_state(peer_fd, pfds[3].revents) {
+                    PeerFdState::Disconnected => {
+                        cancelled_by_peer = true;
+                        force_kill_group = true;
+                        break;
+                    }
+                    PeerFdState::BufferedUnreadData => {
+                        // Suppress POLLIN while retaining POLLRDHUP/POLLHUP/POLLERR disconnect
+                        // wakeups so queued protocol bytes can never cause a busy-spin.
+                        peer_pollin_armed = false;
+                    }
+                    PeerFdState::Active => {}
+                }
+            }
             if ready == 0 && child_exited {
                 if !out_closed || !err_stream_closed || !err_pipe_closed {
                     force_kill_group = true;
@@ -5811,6 +6018,12 @@ mod linux_runtime {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "container cancelled by agent shutdown",
+            ));
+        }
+        if cancelled_by_peer {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "container health probe cancelled by peer disconnect",
             ));
         }
 
@@ -5867,7 +6080,13 @@ mod linux_runtime {
             1
         };
 
-        Ok((exit_code, stdout_buf, stderr_buf, exec_us))
+        Ok(ChildCollectResult {
+            exit_code,
+            timed_out,
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+            exec_us,
+        })
     }
 
     fn wait_cgroup_frozen_state(
@@ -6693,7 +6912,8 @@ mod linux_runtime {
             &self,
             input: &ContainerExecInput,
             expected_generation: Option<u64>,
-        ) -> io::Result<ContainerExecOutcome> {
+            cancel_peer_fd: Option<libc::c_int>,
+        ) -> io::Result<(ContainerExecOutcome, bool)> {
             let (
                 ipc_fd,
                 uts_fd,
@@ -6949,7 +7169,13 @@ mod linux_runtime {
             drop(mnt_fd);
             drop(root_fd);
 
-            let (exit_code, stdout, stderr, exec_us) = collect_child_io_and_wait(
+            let ChildCollectResult {
+                exit_code,
+                timed_out,
+                stdout,
+                stderr,
+                exec_us,
+            } = collect_child_io_and_wait(
                 child_pid,
                 ChildPipes {
                     stdout_r,
@@ -6959,18 +7185,22 @@ mod linux_runtime {
                 ChildCollectOptions {
                     cgroup_dir: exec_cgroup_guard.as_deref(),
                     cancel: Some(&self.shutdown_flag),
+                    cancel_peer_fd,
                     exec_start,
                     timeout_ms: input.timeout_ms,
                     max_output_bytes: input.max_output_bytes,
                 },
             )?;
 
-            Ok(ContainerExecOutcome {
-                exit_code,
-                stdout,
-                stderr,
-                exec_us,
-            })
+            Ok((
+                ContainerExecOutcome {
+                    exit_code,
+                    stdout,
+                    stderr,
+                    exec_us,
+                },
+                timed_out,
+            ))
         }
     }
 
@@ -7218,7 +7448,13 @@ mod linux_runtime {
             drop(err_w);
             drop(pinned_root);
 
-            let (exit_code, stdout_buf, stderr_buf, exec_us) = collect_child_io_and_wait(
+            let ChildCollectResult {
+                exit_code,
+                stdout: stdout_buf,
+                stderr: stderr_buf,
+                exec_us,
+                ..
+            } = collect_child_io_and_wait(
                 child_pid,
                 ChildPipes {
                     stdout_r,
@@ -7228,6 +7464,7 @@ mod linux_runtime {
                 ChildCollectOptions {
                     cgroup_dir: guard.cgroup_dir.as_deref(),
                     cancel: Some(&self.shutdown_flag),
+                    cancel_peer_fd: None,
                     exec_start,
                     timeout_ms: input.timeout_ms,
                     max_output_bytes: input.max_output_bytes,
@@ -7978,12 +8215,239 @@ mod linux_runtime {
                         max_output_bytes: 0,
                     },
                     Some(input.generation),
+                    None,
                 )
+                .map(|(outcome, _timed_out)| outcome)
             })
         }
 
         fn exec_container(&self, input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
-            self.exec_container_inner(input, None)
+            self.exec_container_inner(input, None, None)
+                .map(|(outcome, _timed_out)| outcome)
+        }
+
+        fn health_probe_container(
+            &self,
+            input: &ContainerHealthProbeInput,
+        ) -> io::Result<ContainerHealthProbeOutcome> {
+            self.health_probe_container_cancellable(input, None)
+        }
+
+        fn health_probe_container_cancellable(
+            &self,
+            input: &ContainerHealthProbeInput,
+            cancel_peer_fd: Option<libc::c_int>,
+        ) -> io::Result<ContainerHealthProbeOutcome> {
+            let probe_start = Instant::now();
+            if cancel_peer_fd.is_some_and(peer_fd_already_disconnected) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "container health probe cancelled by peer disconnect",
+                ));
+            }
+            let check_pid1_alive = |ctr: &PersistentContainer| -> Option<bool> {
+                let Some(ref pidfd) = ctr.container_pidfd else {
+                    return Some(false);
+                };
+                loop {
+                    let mut pfd = libc::pollfd {
+                        fd: pidfd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: Zero-timeout poll on pinned owned `container_pidfd`.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+                    if rc < 0 {
+                        if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return None;
+                    }
+                    if rc == 0 {
+                        return Some(true);
+                    }
+                    if (pfd.revents & libc::POLLNVAL) != 0 {
+                        return None;
+                    }
+                    if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                        return Some(false);
+                    }
+                    return None;
+                }
+            };
+
+            let inspect_after =
+                |allow_running: bool| -> io::Result<Option<ContainerHealthProbeOutcome>> {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if state.admission_closed {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "agent shutting down",
+                        ));
+                    }
+                    let Some(slot) = state.slots.get_mut(&input.id) else {
+                        return Err(io::Error::from(io::ErrorKind::NotFound));
+                    };
+                    let ContainerSlot::Active(ctr) = slot else {
+                        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                    };
+                    if ctr.generation != input.generation {
+                        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                    }
+                    ctr.refresh_exit_status();
+                    match ctr.exit_state {
+                        MonitorExitState::Exited(code) => {
+                            let exec_us =
+                                probe_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                            return Ok(Some(ContainerHealthProbeOutcome {
+                                exit_code: code,
+                                timed_out: false,
+                                container_exited: true,
+                                exec_us,
+                            }));
+                        }
+                        MonitorExitState::Unknown => {
+                            return Err(io::Error::other(
+                                "container monitor exit status unavailable",
+                            ));
+                        }
+                        MonitorExitState::Running => {}
+                    }
+                    if !allow_running {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "container unavailable for health probe",
+                        ));
+                    }
+                    match check_pid1_alive(ctr) {
+                        Some(true) => Ok(None),
+                        Some(false) => {
+                            let dup_monitor = ctr
+                                .monitor_pidfd
+                                .as_ref()
+                                .and_then(|fd| dup_fd_cloexec(fd).ok());
+                            drop(state);
+                            let settle_deadline = Instant::now() + Duration::from_millis(200);
+                            loop {
+                                if self.shutdown_flag.load(Ordering::Acquire) {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::BrokenPipe,
+                                        "agent shutting down",
+                                    ));
+                                }
+                                if cancel_peer_fd.is_some_and(peer_fd_already_disconnected) {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::ConnectionAborted,
+                                        "container health probe cancelled by peer disconnect",
+                                    ));
+                                }
+                                let mut s = self
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let Some(ContainerSlot::Active(c)) = s.slots.get_mut(&input.id)
+                                else {
+                                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                                };
+                                if c.generation != input.generation {
+                                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                                }
+                                c.refresh_exit_status();
+                                match c.exit_state {
+                                    MonitorExitState::Exited(code) => {
+                                        let exec_us = probe_start
+                                            .elapsed()
+                                            .as_micros()
+                                            .min(u128::from(u64::MAX))
+                                            as u64;
+                                        return Ok(Some(ContainerHealthProbeOutcome {
+                                            exit_code: code,
+                                            timed_out: false,
+                                            container_exited: true,
+                                            exec_us,
+                                        }));
+                                    }
+                                    MonitorExitState::Unknown => {
+                                        return Err(io::Error::other(
+                                            "container monitor exit status unavailable",
+                                        ));
+                                    }
+                                    MonitorExitState::Running => {}
+                                }
+                                drop(s);
+                                let Some(rem) = settle_deadline
+                                    .checked_duration_since(Instant::now())
+                                    .filter(|d| !d.is_zero())
+                                else {
+                                    return Err(io::Error::other(
+                                        "container PID 1 exited before monitor reported exit code",
+                                    ));
+                                };
+                                let poll_ms = rem.min(Duration::from_millis(10)).as_millis().max(1)
+                                    as libc::c_int;
+                                if let Some(ref mfd) = dup_monitor {
+                                    let mut pfds = [
+                                        libc::pollfd {
+                                            fd: mfd.as_raw_fd(),
+                                            events: libc::POLLIN,
+                                            revents: 0,
+                                        },
+                                        libc::pollfd {
+                                            fd: cancel_peer_fd.unwrap_or(-1),
+                                            events: libc::POLLIN | libc::POLLRDHUP,
+                                            revents: 0,
+                                        },
+                                    ];
+                                    // SAFETY: `pfds` holds live owned/borrowed/negative descriptors.
+                                    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
+                                } else {
+                                    thread::sleep(Duration::from_millis(poll_ms as u64));
+                                }
+                            }
+                        }
+                        None => Err(io::Error::other(
+                            "container PID 1 liveness could not be verified",
+                        )),
+                    }
+                };
+
+            // Pre-check generation and liveness BEFORE forking any probe process.
+            if let Some(exited) = inspect_after(true)? {
+                return Ok(exited);
+            }
+
+            let exec_input = ContainerExecInput {
+                id: input.id.clone(),
+                argv: input.argv.clone(),
+                env: input.env.clone(),
+                workdir: input.workdir.clone(),
+                timeout_ms: input.timeout_ms,
+                max_output_bytes: 0,
+            };
+            match self.exec_container_inner(&exec_input, Some(input.generation), cancel_peer_fd) {
+                Ok((outcome, timed_out)) => {
+                    if let Some(exited) = inspect_after(true)? {
+                        return Ok(exited);
+                    }
+                    Ok(ContainerHealthProbeOutcome {
+                        exit_code: outcome.exit_code,
+                        timed_out,
+                        container_exited: false,
+                        exec_us: outcome.exec_us,
+                    })
+                }
+                Err(err) if err.kind() == io::ErrorKind::ConnectionAborted => Err(err),
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                    if let Some(exited) = inspect_after(false)? {
+                        return Ok(exited);
+                    }
+                    Err(err)
+                }
+                Err(err) => Err(err),
+            }
         }
 
         fn logs_container(
@@ -13652,5 +14116,167 @@ sentinel-grp:x:4294967295:
 
         drainer.shutdown();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn collect_child_distinguishes_timeout_exit124_and_cancels_on_peer_disconnect() {
+        use std::ffi::CString;
+        use std::net::Shutdown;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let spawn_sh = |script: &str| {
+            let (stdout_r, stdout_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let (stderr_r, stderr_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let (err_r, err_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let sh = CString::new("/bin/sh").unwrap();
+            let dash_c = CString::new("-c").unwrap();
+            let cmd = CString::new(script).unwrap();
+            let argv = [sh.as_ptr(), dash_c.as_ptr(), cmd.as_ptr(), std::ptr::null()];
+            // SAFETY: single-threaded post-fork child executes only async-signal-safe syscalls.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                unsafe {
+                    let _ = libc::setpgid(0, 0);
+                    let _ = libc::dup2(stdout_w.as_raw_fd(), 1);
+                    let _ = libc::dup2(stderr_w.as_raw_fd(), 2);
+                    let _ = libc::close(stdout_r.as_raw_fd());
+                    let _ = libc::close(stderr_r.as_raw_fd());
+                    let _ = libc::close(err_r.as_raw_fd());
+                    let _ = libc::close(stdout_w.as_raw_fd());
+                    let _ = libc::close(stderr_w.as_raw_fd());
+                    let _ = libc::close(err_w.as_raw_fd());
+                    libc::execv(sh.as_ptr(), argv.as_ptr());
+                    libc::_exit(127);
+                }
+            }
+            drop(stdout_w);
+            drop(stderr_w);
+            drop(err_w);
+            (
+                pid,
+                linux_runtime::ChildPipes {
+                    stdout_r,
+                    stderr_r,
+                    err_r,
+                },
+            )
+        };
+
+        // 1. Application exiting explicitly with code 124 reports timed_out=false.
+        let (pid1, pipes1) = spawn_sh("exit 124");
+        let res1 = linux_runtime::collect_child_io_and_wait(
+            pid1,
+            pipes1,
+            linux_runtime::ChildCollectOptions {
+                cgroup_dir: None,
+                cancel: None,
+                cancel_peer_fd: None,
+                exec_start: Instant::now(),
+                timeout_ms: 5_000,
+                max_output_bytes: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(res1.exit_code, 124);
+        assert!(
+            !res1.timed_out,
+            "explicit app exit 124 must not set timed_out"
+        );
+
+        // 2. Child exceeding timeout_ms reports exit_code=124 and timed_out=true.
+        let (pid2, pipes2) = spawn_sh("sleep 30");
+        let res2 = linux_runtime::collect_child_io_and_wait(
+            pid2,
+            pipes2,
+            linux_runtime::ChildCollectOptions {
+                cgroup_dir: None,
+                cancel: None,
+                cancel_peer_fd: None,
+                exec_start: Instant::now(),
+                timeout_ms: 80,
+                max_output_bytes: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(res2.exit_code, 124);
+        assert!(res2.timed_out, "timeout must set timed_out=true");
+
+        // 3. Peer disconnect cancels a 60s probe promptly and kills+reaps the child process group.
+        let (host_peer, agent_peer) = UnixStream::pair().unwrap();
+        let (pid3, pipes3) = spawn_sh("sleep 60");
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            let _ = host_peer.shutdown(Shutdown::Both);
+        });
+        let start = Instant::now();
+        let err = linux_runtime::collect_child_io_and_wait(
+            pid3,
+            pipes3,
+            linux_runtime::ChildCollectOptions {
+                cgroup_dir: None,
+                cancel: None,
+                cancel_peer_fd: Some(agent_peer.as_raw_fd()),
+                exec_start: start,
+                timeout_ms: 60_000,
+                max_output_bytes: 0,
+            },
+        )
+        .expect_err("peer disconnect must cancel child");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "peer disconnect must cancel promptly, elapsed={:?}",
+            start.elapsed()
+        );
+        killer.join().unwrap();
+        // Verify child was reaped cleanly.
+        let kill_rc = unsafe { libc::kill(pid3, 0) };
+        assert_eq!(kill_rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+
+        // 4. Buffered unread bytes on peer socket must not cause disconnect or busy-spin, yet a
+        //    subsequent peer shutdown still cancels the probe promptly via POLLRDHUP/POLLHUP.
+        use std::io::Write;
+        let (mut host_peer4, agent_peer4) = UnixStream::pair().unwrap();
+        host_peer4.write_all(b"x").unwrap();
+        let (pid4, pipes4) = spawn_sh("sleep 60");
+        let killer4 = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            let _ = host_peer4.shutdown(Shutdown::Both);
+        });
+        let start4 = Instant::now();
+        let err4 = linux_runtime::collect_child_io_and_wait(
+            pid4,
+            pipes4,
+            linux_runtime::ChildCollectOptions {
+                cgroup_dir: None,
+                cancel: None,
+                cancel_peer_fd: Some(agent_peer4.as_raw_fd()),
+                exec_start: start4,
+                timeout_ms: 60_000,
+                max_output_bytes: 0,
+            },
+        )
+        .expect_err("peer shutdown after buffered byte must still cancel child");
+        assert_eq!(err4.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(
+            start4.elapsed() >= Duration::from_millis(90),
+            "buffered unread byte must not spuriously cancel before shutdown, elapsed={:?}",
+            start4.elapsed()
+        );
+        assert!(
+            start4.elapsed() < Duration::from_secs(1),
+            "subsequent shutdown must still cancel promptly, elapsed={:?}",
+            start4.elapsed()
+        );
+        killer4.join().unwrap();
+        let kill_rc4 = unsafe { libc::kill(pid4, 0) };
+        assert_eq!(kill_rc4, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
 }

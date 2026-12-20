@@ -520,6 +520,7 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
     assert_eq!(CAP_CONTAINER_MOUNTS, 1 << 12);
     assert_eq!(CAP_CONTAINER_LOGS, 1 << 13);
     assert_eq!(CAP_CONTAINER_CONFIG, 1 << 14);
+    assert_eq!(CAP_CONTAINER_HEALTH_TIMING, 1 << 15);
     assert_eq!(
         ALL_CAPABILITIES,
         CAP_BOOTSTRAP
@@ -537,6 +538,7 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
             | CAP_CONTAINER_MOUNTS
             | CAP_CONTAINER_LOGS
             | CAP_CONTAINER_CONFIG
+            | CAP_CONTAINER_HEALTH_TIMING
     );
 
     let requests = [
@@ -2293,6 +2295,64 @@ fn container_start_v2_and_logs_wire_roundtrip_and_refusals() {
         ),
         Err(Error::Invalid)
     );
+    // ContainerHealthProbe request/response roundtrip + capability/bounds checks.
+    let probe_req = Request::ContainerHealthProbe {
+        id: "db".into(),
+        generation: 7,
+        argv: vec!["pg_isready".into(), "-U".into(), "postgres".into()],
+        env: vec!["PGHOST=127.0.0.1".into()],
+        workdir: String::new(),
+        timeout_ms: 13_000,
+    };
+    assert_eq!(
+        probe_req.required_capability(),
+        CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING
+    );
+    check(probe_req);
+    check(Response::ContainerHealthProbeResult {
+        id: "db".into(),
+        generation: 7,
+        exit_code: 124,
+        timed_out: false,
+        container_exited: false,
+        exec_us: 4_200,
+    });
+    check(Response::ContainerHealthProbeResult {
+        id: "db".into(),
+        generation: 7,
+        exit_code: 124,
+        timed_out: true,
+        container_exited: false,
+        exec_us: 13_000_000,
+    });
+    for bad in [
+        Request::ContainerHealthProbe {
+            id: "db".into(),
+            generation: 0,
+            argv: vec!["true".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 1000,
+        },
+        Request::ContainerHealthProbe {
+            id: "db".into(),
+            generation: 1,
+            argv: vec!["true".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 0,
+        },
+        Request::ContainerHealthProbe {
+            id: "db".into(),
+            generation: 1,
+            argv: vec!["true".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 600_001,
+        },
+    ] {
+        assert_eq!(write_frame(Vec::new(), 1, true, &bad), Err(Error::Invalid));
+    }
     assert_eq!(
         write_frame(
             Vec::new(),

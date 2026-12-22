@@ -37,6 +37,15 @@ const DOCTOR = "packages/hack-cli/doctor.json";
 const INSPECTION = "packages/hack-cli/inspection.json";
 const ACTIVITY = "packages/hack-cli/activity.json";
 const AGENTS = "packages/hack-cli/agent-text.json";
+const JSON_CATALOGS = {
+  [ACTIVITY]: activityCatalog,
+  [MCP]: mcpCatalog,
+  [ASSETS]: globalAssets,
+  [DOCKER]: dockerCatalog,
+  [DOCTOR]: doctorCatalog,
+  [INSPECTION]: inspectionCatalog,
+  [AGENTS]: agentText,
+};
 const catalogPath = resolve(import.meta.dir, "..", CATALOG);
 const children = fixtureChildren("projected CLI reference");
 let scratch: string | undefined;
@@ -54,32 +63,19 @@ describe("generated CLI reference", () => {
     const rendered = renderCliReferenceMarkdown({ cli: CLI_SPEC });
     expect(committed).toBe(rendered);
     expect(await Bun.file(catalogPath).text()).toBe(cliCatalog(CLI_SPEC));
-    expect(
-      await Bun.file(resolve(import.meta.dir, "..", ACTIVITY)).text()
-    ).toBe(activityCatalog());
-    expect(await Bun.file(resolve(import.meta.dir, "..", MCP)).text()).toBe(
-      await mcpCatalog()
-    );
-    expect(await Bun.file(resolve(import.meta.dir, "..", ASSETS)).text()).toBe(
-      globalAssets()
-    );
+    // Verify source data and key order here. The scratch run below compares
+    // the exact formatted bytes of each catalog.
+    for (const [path, render] of Object.entries(JSON_CATALOGS)) {
+      const data: unknown = await Bun.file(
+        resolve(import.meta.dir, "..", path)
+      ).json();
+      expect(`${JSON.stringify(data, null, 2)}\n`).toBe(await render());
+    }
     expect(await Bun.file(resolve(import.meta.dir, "..", PLIST)).text()).toBe(
       daemonPlistTemplate()
     );
     expect(await Bun.file(resolve(import.meta.dir, "..", UNIT)).text()).toBe(
       daemonUnitTemplate()
-    );
-    expect(await Bun.file(resolve(import.meta.dir, "..", DOCKER)).text()).toBe(
-      dockerCatalog()
-    );
-    expect(await Bun.file(resolve(import.meta.dir, "..", DOCTOR)).text()).toBe(
-      doctorCatalog()
-    );
-    expect(
-      await Bun.file(resolve(import.meta.dir, "..", INSPECTION)).text()
-    ).toBe(inspectionCatalog());
-    expect(await Bun.file(resolve(import.meta.dir, "..", AGENTS)).text()).toBe(
-      agentText()
     );
   });
 
@@ -107,11 +103,16 @@ describe("generated CLI reference", () => {
       resolve(import.meta.dir, "../scripts/export-cli-spec.ts"),
       join(scratch, "scripts/export-cli-spec.ts")
     );
-    await symlink(
-      resolve(import.meta.dir, "../src"),
-      join(scratch, "src"),
-      "dir"
-    );
+    for (const directory of ["src", "node_modules"]) {
+      await symlink(
+        resolve(import.meta.dir, "..", directory),
+        join(scratch, directory),
+        "dir"
+      );
+    }
+    for (const name of ["biome.jsonc", ".gitignore"]) {
+      await copyFile(resolve(import.meta.dir, "..", name), join(scratch, name));
+    }
     expect(await Bun.file(script).text()).toBe(await Bun.file(source).text());
     const result = await children.run({
       cmd: [process.execPath, script],
@@ -128,22 +129,16 @@ describe("generated CLI reference", () => {
     expect(await Bun.file(join(scratch, CATALOG)).text()).toBe(
       cliCatalog(CLI_SPEC)
     );
-    expect(await Bun.file(join(scratch, AGENTS)).text()).toBe(agentText());
-    expect(await Bun.file(join(scratch, ACTIVITY)).text()).toBe(
-      activityCatalog()
-    );
-    expect(await Bun.file(join(scratch, MCP)).text()).toBe(await mcpCatalog());
-    expect(await Bun.file(join(scratch, ASSETS)).text()).toBe(globalAssets());
+    for (const path of Object.keys(JSON_CATALOGS)) {
+      expect(await Bun.file(join(scratch, path)).text()).toBe(
+        await Bun.file(resolve(import.meta.dir, "..", path)).text()
+      );
+    }
     expect(await Bun.file(join(scratch, PLIST)).text()).toBe(
       daemonPlistTemplate()
     );
     expect(await Bun.file(join(scratch, UNIT)).text()).toBe(
       daemonUnitTemplate()
-    );
-    expect(await Bun.file(join(scratch, DOCKER)).text()).toBe(dockerCatalog());
-    expect(await Bun.file(join(scratch, DOCTOR)).text()).toBe(doctorCatalog());
-    expect(await Bun.file(join(scratch, INSPECTION)).text()).toBe(
-      inspectionCatalog()
     );
     expect(await Bun.file(DOCS_PATH).text()).toBe(original);
     expect(await Bun.file(catalogPath).text()).toBe(originalCatalog);

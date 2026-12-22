@@ -59,6 +59,13 @@ async function main(): Promise<void> {
   process.stdout.write(`wrote ${inspection}\n`);
   const agents = resolve(dirname(catalog), "agent-text.json");
   await Bun.write(agents, agentText());
+  // Match the repository hook. The line-oriented command catalog and
+  // service templates have their own byte formats.
+  const biome = Bun.resolveSync("@biomejs/biome/bin/biome", import.meta.dir);
+  const json = [activity, mcp, assets, docker, doctor, inspection, agents];
+  await Bun.$`${process.execPath} ${biome} format --write ${json}`
+    .cwd(resolve(import.meta.dir, ".."))
+    .quiet();
   process.stdout.write(`wrote ${agents}\n`);
   process.stdout.write(`wrote ${catalog}\n`);
   process.stdout.write(`wrote ${outPath}\n`);

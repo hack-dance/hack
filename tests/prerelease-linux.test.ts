@@ -1904,7 +1904,11 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
   ]);
   const runs = linux.steps.map((step) => step.run ?? "");
   const order = [
+    "bash scripts/setup-linux-release.sh",
     'scripts/build-compose-candidate.sh "$HACK_PRERELEASE_BUNDLE" "--version=$HACK_PRERELEASE_VERSION"',
+    "/bundle/hack-cli --version",
+    "/bundle/hack-lifecycle-supervisor --version",
+    "/bundle/hack-config-compiler --protocol",
     'bun scripts/check-candidate-daemon-identity.ts "$HACK_PRERELEASE_BUNDLE" "$HACK_PRERELEASE_VERSION"',
     "bun scripts/prerelease-plan.ts package-linux",
     "bun scripts/prerelease-plan.ts rehearsal-installer",

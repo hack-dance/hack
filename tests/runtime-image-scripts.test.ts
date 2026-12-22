@@ -235,7 +235,20 @@ describe("Dockerfiles and image/feature workflows", () => {
       ).text();
       const native = recipe.split(" AS cli-build\n")[1]?.split("\nFROM ")[0];
       expect(native).toContain("packages/hack-cli/Cargo.toml");
+      expect(native).toContain("bash scripts/setup-cli-zig.sh /opt/zig");
+      expect(native).toContain('ENV PATH="/opt/zig:$PATH"');
       expect(native).toContain("COPY src/project-private-files.json ./src/");
+      // Cargo embeds these non-crate inputs, including the published agent guides.
+      for (const input of [
+        "src/ui/planet-animations.data.ts",
+        "src/lib/service-catalog.json",
+        "src/lib/dependency-cache.sh.in",
+        ".codex/skills/hack-cli/SKILL.md",
+        ".codex/skills/hack-init/SKILL.md",
+        ".cursor/rules/hack.mdc",
+      ]) {
+        expect(native).toContain(input);
+      }
       expect(native).not.toContain("bun");
       expect(native).not.toContain("node_modules");
       expect(recipe).toContain(

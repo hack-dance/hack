@@ -79,6 +79,35 @@ describe("Dev Container Feature metadata and install script", () => {
     expect(source).not.toMatch(/\bsudo\b/);
   });
 
+  test("a private build umask still installs the companion for other users", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "hack-feature-"));
+    try {
+      const result = await runFeatureHelper(`
+        set -eu
+        umask 077
+        cd "${dir}"
+        mkdir src downloads scratch
+        for name in hack-cli hack-cli-compat hack-v5; do
+          printf '#!/bin/sh\\nexit 0\\n' >"src/$name"
+          printf '%s  %s\\n' "$(sha256_of "src/$name")" "$name" >>src/SHA256SUMS
+        done
+        file=hack-5.0.0-next.39-linux-x86_64-compose.tar.gz
+        tar -C src -czf "downloads/$file" hack-cli hack-cli-compat hack-v5 SHA256SUMS
+        printf '%s  %s\\n' "$(sha256_of "downloads/$file")" "$file" >downloads/SHA256SUMS-linux
+        curl_https() { cp "downloads/$(basename "$1")" "$3"; }
+        install_prerelease v5.0.0-next.39 x86_64 "$PWD/scratch" "$PWD/bin" "$PWD/lib"
+      `);
+      expect(result.exitCode, result.stderr).toBe(0);
+      for (const name of ["hack-cli", "hack-cli-compat", "hack-v5"]) {
+        expect((await stat(path.join(dir, "lib", name))).mode & 0o777).toBe(
+          0o755
+        );
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("classify_version_spec handles next, latest, 5.x, exact tags, and rejects invalid inputs", async () => {
     const cases: ReadonlyArray<readonly [string, string]> = [
       ["", "next-latest"],

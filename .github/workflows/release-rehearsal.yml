@@ -13,7 +13,10 @@ on:
     paths:
       - ".github/workflows/release-rehearsal.yml"
       - "scripts/build-release.ts"
+      - "scripts/setup-cli-zig.sh"
+      - "scripts/setup-linux-release.sh"
       - "scripts/update-homebrew-tap.ts"
+      - "scripts/zig-linux-cc"
 
 permissions:
   contents: read
@@ -46,6 +49,12 @@ jobs:
         with:
           bun-version: "1.4.4"
       - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Link Linux releases against glibc 2.34
+        if: runner.os == 'Linux'
+        run: bash scripts/setup-linux-release.sh
+      - name: Install the CLI guest toolchain on macOS
+        if: runner.os == 'macOS'
+        run: bash scripts/setup-cli-zig.sh
       - run: bun install --frozen-lockfile
       - name: Build and qualify installed stable package
         shell: bash

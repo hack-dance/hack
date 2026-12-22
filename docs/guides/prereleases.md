@@ -37,6 +37,11 @@ platform in the `prerelease.json` inside it.
 - `linux-x86_64`: the Compose prerelease archive for Linux on x86_64 with glibc.
 - `linux-arm64`: the Compose prerelease archive for Linux on arm64 with glibc.
 
+Starting with `5.0.0-next.39`, the Rust executables target glibc 2.34 on
+both architectures. The release workflow starts the CLI, lifecycle supervisor
+and config compiler on Ubuntu 22.04. Building the CLI requires Zig 0.15.2 for
+the embedded guest helpers. Installed CLIs do not require Zig.
+
 A Linux archive holds the CLI, the launcher, the config compiler and its schemas,
 the lifecycle supervisor, the install guide, checksums and provenance. It has no
 native executor, guest relay, storage witness, provider pins or MCP bundle, and
@@ -323,11 +328,12 @@ mise exec -- scripts/build-native-candidate.sh /absolute/new/candidate-bundle \
 This builds software and provenance only; it does not reserve the version number,
 create a tag, or publish a release.
 
-On Linux x86_64 or arm64, the Compose bundle builds the same way with the pinned
-Bun and Rust and a clean, committed checkout:
+On Linux x86_64 or arm64, use the pinned Bun, Rust and Zig 0.15.2 in a clean,
+committed checkout. The wrapper links against the release glibc version even
+when your host has a newer one.
 
 ```sh
-scripts/build-compose-candidate.sh /absolute/new/compose-bundle \
+bash scripts/setup-linux-release.sh scripts/build-compose-candidate.sh /absolute/new/compose-bundle \
   --version=5.0.0-next.1
 ```
 

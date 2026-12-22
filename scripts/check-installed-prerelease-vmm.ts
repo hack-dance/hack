@@ -9,7 +9,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { verifyBundle, verifySignatures } from "./installer/bundle.ts";
+import {
+  bundleInventory,
+  verifyBundle,
+  verifySignatures,
+} from "./installer/bundle.ts";
 import {
   archiveEntries,
   checksums,
@@ -42,6 +46,14 @@ const SIGNING_MANIFEST = "notarized-binaries.sha256";
 const RECEIPT = "notarization.json";
 const flat = (name: string) => name.replace("assets/native/", "");
 
+// Older candidates ship a single CLI. Use the same set for the notarization
+// manifest, Developer ID requirement and per-executable entitlements.
+function signedExecutables(payload: readonly string[]) {
+  return payload.includes("hack-cli-compat")
+    ? [...SIGNED, "hack-cli-compat"]
+    : SIGNED;
+}
+
 /** Older managers accept bundles with no VMM group. A VM qualification cannot. */
 export function checkVmmEvidence(opts: {
   readonly installed: Readonly<Record<string, string>>;
@@ -66,10 +78,7 @@ export function checkVmmEvidence(opts: {
       receipt.id.trim().length > 0,
     "Apple notarization was not accepted."
   );
-  // Preserve qualification of older, single-executable bundles.
-  const executables = opts.installed["hack-cli-compat"]
-    ? [...SIGNED, "hack-cli-compat"]
-    : SIGNED;
+  const executables = signedExecutables(Object.keys(opts.installed));
   const signed = checksums(opts.signingChecksums, executables);
   for (const [paths, manifest] of [
     [NATIVE, native],
@@ -121,6 +130,9 @@ export function compareEvidence(
 
 export function verifyDeveloperId(directory: string) {
   verifySignatures(directory, "darwin-arm64");
+  const names = signedExecutables(
+    bundleInventory(directory, "darwin-arm64")
+  ).map(flat);
   // The first '=' separates the option. The second marks an inline requirement.
   execFileSync(
     "/usr/bin/codesign",
@@ -128,11 +140,11 @@ export function verifyDeveloperId(directory: string) {
       "--verify",
       "--strict",
       "--test-requirement==anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
-      ...SIGNED.map((name) => join(directory, flat(name))),
+      ...names.map((name) => join(directory, name)),
     ],
     { timeout: 30_000, stdio: "pipe" }
   );
-  for (const name of SIGNED.map(flat)) {
+  for (const name of names) {
     const entitlements = readEntitlements(join(directory, name));
     if (name === "hack-vmm") {
       requireThat(

@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+# Link Rust against the release ABI, including the C objects built by cc-rs.
+# Otherwise even weak pidfd imports can require the build host's glibc 2.39.
+case "$(uname -m)" in
+  x86_64|amd64) arch=x86_64 ;;
+  aarch64|arm64) arch=aarch64 ;;
+  *) exit 69 ;;
+esac
+for arg do
+  shift
+  case "$arg" in
+    -Wl,-O1|--target="$arch-unknown-linux-gnu") ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+exec zig cc -target "$arch-linux-gnu.2.34" "$@"

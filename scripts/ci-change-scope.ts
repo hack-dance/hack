@@ -75,6 +75,7 @@ const RUNTIME_CORE_PATHS = [
 const RUST_PATHS = [
   /^packages\/hack-cli\//,
   /^scripts\/(?:build-rust-cli|export-cli-spec)\.ts$/,
+  /^scripts\/setup-cli-zig\.sh$/,
   /^packages\/config-compiler\//,
   /(^|\/)Cargo\.(toml|lock)$/,
   /(^|\/)rust-toolchain(\.toml)?$/,

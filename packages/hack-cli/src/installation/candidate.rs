@@ -11,7 +11,12 @@ use std::{
     time::Duration,
 };
 use zeroize::Zeroizing;
-const IMAGE_NAMES: [&str; 3] = ["hack-cli", "hack-native", "hack-lifecycle-supervisor"];
+const IMAGE_NAMES: [&str; 4] = [
+    "hack-cli",
+    "hack-cli-compat",
+    "hack-native",
+    "hack-lifecycle-supervisor",
+];
 
 fn version(text: &str) -> Option<Version> {
     let v = Version::parse(text).ok()?;
@@ -184,6 +189,18 @@ pub(crate) fn inspect(exe: &Path, signal: &AtomicUsize) -> Option<(bool, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_companion_identifies_its_own_version() {
+        let root = Path::new("/channel");
+        let v = version("5.0.0-next.39").unwrap();
+        let mut versions = BTreeMap::from([(v.clone(), vec![])]);
+        let path = root.join("versions/5.0.0-next.39/bundle/hack-cli-compat");
+        assert_eq!(image(root, &path), Some("5.0.0-next.39"));
+        let table = format!(" 17 {0} daemon run\n 18 {0}-backup\n", path.display());
+        assert!(observations(root, &table, &mut versions));
+        assert_eq!(versions[&v], [17]);
+    }
 
     #[test]
     fn channel_inventory_requires_the_installed_version_and_exact_program() {

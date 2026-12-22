@@ -96,6 +96,9 @@ export function touchesCandidate(path: string): boolean {
 
 /** Rust compiler/host inputs require its native host matrix, not just Linux. */
 export function touchesCompilerHost(path: string): boolean {
+  if (path === "scripts/setup-cli-zig.sh") {
+    return true;
+  }
   return /^(?:packages\/(?:config-compiler|hack-cli)\/|scripts\/(?:build-config-compiler|build-rust-cli|export-cli-spec)\.ts$|mise\.toml$|\.github\/|(?:.*\/)?rust-toolchain(?:\.toml)?$)/.test(
     path
   );

@@ -15,8 +15,18 @@ RUN bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autol
 
 FROM rust:1.97.1-slim-bookworm AS cli-build
 WORKDIR /src
+COPY scripts/setup-cli-zig.sh scripts/fetch-zig.sh ./scripts/
+COPY scripts/lib/fetch-verified.sh ./scripts/lib/
+RUN apt-get update && apt-get install -y --no-install-recommends curl xz-utils && \
+    bash scripts/setup-cli-zig.sh /opt/zig
+ENV PATH="/opt/zig:$PATH"
 COPY package.json ./
 COPY src/project-private-files.json ./src/
+COPY src/lib/dependency-cache.sh.in src/lib/service-catalog.json ./src/lib/
+COPY src/ui/planet-animations.data.ts ./src/ui/
+COPY .codex/skills/hack-cli/SKILL.md ./.codex/skills/hack-cli/
+COPY .codex/skills/hack-init/SKILL.md ./.codex/skills/hack-init/
+COPY .cursor/rules/hack.mdc ./.cursor/rules/
 COPY packages ./packages
 RUN cargo +1.97.1 build --release --locked --jobs 2 --manifest-path packages/hack-cli/Cargo.toml --target-dir /build/cli
 

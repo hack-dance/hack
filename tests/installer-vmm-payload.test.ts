@@ -53,11 +53,12 @@ const NOOP_HOOKS = { signatures: () => {}, quiescence: () => {} };
 
 function releaseEvidence(
   receipt = jsonBytes({ id: "submission", status: "Accepted" }),
-  replaceSigning?: (raw: Buffer) => Buffer
+  replaceSigning?: (raw: Buffer) => Buffer,
+  legacy = false
 ) {
   const cli = [
     "hack-cli",
-    "hack-cli-compat",
+    ...(legacy ? [] : ["hack-cli-compat"]),
     "hack-native",
     "hack-config-compiler",
     "hack-lifecycle-supervisor",
@@ -88,6 +89,13 @@ function releaseEvidence(
 }
 
 describe("installed VMM release evidence", () => {
+  test("the companion is required in signing evidence only when installed", () => {
+    const old = releaseEvidence(undefined, undefined, true);
+    expect(() => checkVmmEvidence(old)).not.toThrow();
+    const installed = releaseEvidence().installed;
+    expect(() => checkVmmEvidence({ ...old, installed })).toThrow();
+  });
+
   test("requires the complete VMM group even for a valid legacy install", () => {
     const proof = releaseEvidence();
     expect(() => checkVmmEvidence(proof)).not.toThrow();

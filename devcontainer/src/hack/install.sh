@@ -394,7 +394,7 @@ install_prerelease() {
   mkdir -p "$install_lib" "$install_bin"
   cp -R "$scratch/bundle/." "$install_lib/"
   chmod 0755 "$install_lib"
-  for exec_name in hack-cli hack-v5 hack-lifecycle-supervisor hack-config-compiler; do
+  for exec_name in hack-cli hack-cli-compat hack-v5 hack-lifecycle-supervisor hack-config-compiler; do
     if [ -f "${install_lib}/${exec_name}" ]; then
       chmod 0755 "${install_lib}/${exec_name}"
     fi

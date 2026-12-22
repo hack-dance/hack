@@ -424,6 +424,7 @@ jobs:
           # The macOS runner's default Node heap is about 2 GiB, which the CLI typecheck can exhaust.
           NODE_OPTIONS: ${{ runner.os == 'macOS' && '--max-old-space-size=4096' || '' }}
         run: bun run --cwd packages/cli typecheck
+      - run: bash scripts/setup-cli-zig.sh
       - name: Check the Rust CLI and terminal contracts
         shell: bash
         run: |
@@ -874,6 +875,7 @@ jobs:
         with:
           bun-version: "1.4.4"
       - uses: dtolnay/rust-toolchain@1.97.1
+      - run: bash scripts/setup-cli-zig.sh
       - name: Prepare Compose fixtures
         run: |
           # tmux comes from Ubuntu's own archive. The runner image also ships a
@@ -901,6 +903,7 @@ jobs:
         with:
           bun-version: "1.4.4"
       - uses: dtolnay/rust-toolchain@1.97.1
+      - run: bash scripts/setup-cli-zig.sh
       - name: Install the desktop workspace toolchain
         working-directory: apps/desktop
         run: rustup toolchain install
@@ -972,7 +975,8 @@ jobs:
           docker pull postgres:17.6-alpine
           docker pull lucaslorentz/caddy-docker-proxy:2.10.0-alpine
       - uses: dtolnay/rust-toolchain@1.97.1
-      # Each shard builds its own binaries (about 20 s), so the hashes it records match what it runs.
+      - run: bash scripts/setup-cli-zig.sh
+      # Each shard builds its own binaries so the hashes it records match what it runs.
       - name: Build current-branch CLI and native config compiler
         run: |
           bun run build
@@ -1214,6 +1218,8 @@ jobs:
             ${{ runner.temp }}/test-shard-symlink-durations.json
           if-no-files-found: ignore
           retention-days: 7
+      - run: bash scripts/setup-cli-zig.sh
+        if: matrix.shard == 8 && needs.changes.outputs.build_smoke == 'true'
       - name: Build CLI
         if: matrix.shard == 8 && needs.changes.outputs.build_smoke == 'true'
         run: bun run build

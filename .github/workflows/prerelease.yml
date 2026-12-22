@@ -116,8 +116,20 @@ jobs:
           bun-version: "1.4.4"
       - uses: dtolnay/rust-toolchain@1.97.1
       - run: bun install --frozen-lockfile
+      - name: Link Linux releases against glibc 2.34
+        run: bash scripts/setup-linux-release.sh
       - name: Build the Compose-only bundle for this architecture
         run: scripts/build-compose-candidate.sh "$HACK_PRERELEASE_BUNDLE" "--version=$HACK_PRERELEASE_VERSION"
+      - name: Exercise the packaged CLI on an older glibc
+        run: |
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" -v "$HACK_PRERELEASE_BUNDLE:/bundle:ro" ubuntu:22.04 \
+            sh -ec '
+              test "$(/bundle/hack-cli --version)" = "hack v$1"
+              /bundle/hack-cli --help >/dev/null
+              /bundle/hack-lifecycle-supervisor --version
+              /bundle/hack-config-compiler --protocol >/dev/null
+            ' sh "$HACK_PRERELEASE_VERSION"
       - name: Check the candidate starts its own hackd with the release version
         run: bun scripts/check-candidate-daemon-identity.ts "$HACK_PRERELEASE_BUNDLE" "$HACK_PRERELEASE_VERSION"
       - name: Package the verified archive and build this architecture's manager

@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { isMap, isScalar, type Node, parseDocument, type YAMLMap } from "yaml";
+import {
+  isMap,
+  isScalar,
+  type Node,
+  parseDocument,
+  visit,
+  type YAMLMap,
+} from "yaml";
 import { HackCliError } from "./cli-result.ts";
 import recipes from "./service-catalog.json";
 import { TARGET_SERVICE_PATTERN } from "./target-inspect.ts";
@@ -76,6 +83,7 @@ function splicePlan(text: string, edits: readonly Splice[], file: string) {
       finishSegment(lineStart);
     }
     const newline =
+      edit.start > 0 &&
       edit.start === edit.end &&
       !(text.slice(0, edit.start).endsWith("\n") || segment.endsWith("\n"))
         ? eol
@@ -95,8 +103,40 @@ function indentation(text: string, offset: number): number {
   return offset - (text.lastIndexOf("\n", offset - 1) + 1);
 }
 
+// For an implicit null the YAML range can end just before its newline.
+function afterMapping(text: string, end: number) {
+  if (text[end - 1] === "\n") {
+    return end;
+  }
+  if (text.startsWith("\r\n", end)) {
+    return end + 2;
+  }
+  return end + Number(text[end] === "\n");
+}
+function protectFinalBlock(root: YAMLMap, text: string) {
+  // The YAML reader clips a final block scalar differently from Compose
+  // when the last line is unterminated. Appending can change an existing
+  // value, so insert before its enclosing block instead.
+  let protectEnd = false;
+  if (!text.endsWith("\n")) {
+    visit(root, {
+      Scalar(_, node) {
+        if (
+          node.range?.[2] === text.length &&
+          (node.type === "BLOCK_LITERAL" || node.type === "BLOCK_FOLDED")
+        ) {
+          protectEnd = true;
+          return visit.BREAK;
+        }
+      },
+    });
+  }
+
+  return protectEnd;
+}
 function mappingInsertion(opts: {
   readonly root: YAMLMap;
+  readonly protectEnd: boolean;
   readonly key: "services" | "volumes";
   readonly node: Node | undefined;
   readonly text: string;
@@ -111,9 +151,12 @@ function mappingInsertion(opts: {
   const [rootStart = 0, , rootEnd = text.length] = root.range ?? [];
   const rootIndent = indentation(text, rootStart);
   if (node === undefined) {
+    const at = opts.protectEnd
+      ? rootStart - rootIndent
+      : afterMapping(text, rootEnd);
     return {
-      start: rootEnd,
-      end: rootEnd,
+      start: at,
+      end: at,
       prefix: `${" ".repeat(rootIndent)}${key}:${eol}`,
       indent: rootIndent + 2,
     };
@@ -133,9 +176,13 @@ function mappingInsertion(opts: {
   }
   const [start, end, lineEnd] = node.range;
   if (!node.flow) {
+    const at =
+      opts.protectEnd && lineEnd === text.length
+        ? start - indentation(text, start)
+        : lineEnd;
     return {
-      start: lineEnd,
-      end: lineEnd,
+      start: at,
+      end: at,
       prefix: "",
       indent: indentation(text, start),
     };
@@ -150,6 +197,40 @@ function mappingInsertion(opts: {
     prefix: suffix.endsWith("\n") ? suffix : suffix + eol,
     indent: rootIndent + 2,
   };
+}
+
+function readRoot(text: string) {
+  const doc = parseDocument(text);
+  const root = doc.contents;
+  if (
+    doc.errors.length > 0 ||
+    !isMap(root) ||
+    root.flow ||
+    root.has("include") ||
+    root.has("<<") ||
+    !root.range
+  ) {
+    unsupported();
+  }
+  return root;
+}
+
+function checkInsertedMappings(
+  text: string,
+  service: string,
+  mounts: readonly { readonly name: string }[]
+) {
+  const revised = parseDocument(text);
+  const services = revised.get("services", true);
+  if (revised.errors.length > 0 || !isMap(services) || !services.has(service)) {
+    unsupported();
+  }
+  const volumes = revised.get("volumes", true);
+  for (const mount of mounts) {
+    if (!(isMap(volumes) && volumes.has(mount.name))) {
+      unsupported();
+    }
+  }
 }
 
 /** Splice source ranges so existing YAML is never serialized or reformatted. */
@@ -177,18 +258,7 @@ export function planCatalogEdit(opts: {
     });
   }
 
-  const doc = parseDocument(text);
-  const root = doc.contents;
-  if (
-    doc.errors.length > 0 ||
-    !isMap(root) ||
-    root.flow ||
-    root.has("include") ||
-    root.has("<<") ||
-    !root.range
-  ) {
-    unsupported();
-  }
+  const root = readRoot(text);
   const services = root.get("services", true);
   if (isMap(services) && services.has(name)) {
     throw new HackCliError({
@@ -198,6 +268,7 @@ export function planCatalogEdit(opts: {
   }
 
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const protectEnd = protectFinalBlock(root, text);
   const insertMapping = (
     key: "services" | "volumes",
     node: Node | undefined,
@@ -205,6 +276,7 @@ export function planCatalogEdit(opts: {
   ): Splice => {
     const { start, end, prefix, indent } = mappingInsertion({
       root,
+      protectEnd,
       key,
       node,
       text,
@@ -245,22 +317,19 @@ export function planCatalogEdit(opts: {
           "A catalog volume name already exists. Choose a different service name.",
       });
     }
-    edits.push(
-      insertMapping(
-        "volumes",
-        volumes,
-        mounts.map((mount) => `${mount.name}: {}`)
-      )
+    const volumeEdit = insertMapping(
+      "volumes",
+      volumes,
+      mounts.map((mount) => `${mount.name}: {}`)
     );
+    // Equal offsets must finish the existing section before opening another.
+    if (services === undefined && volumes !== undefined) {
+      edits.unshift(volumeEdit);
+    } else {
+      edits.push(volumeEdit);
+    }
   }
   const edit = splicePlan(text, edits, file);
-  const revised = parseDocument(edit.updated);
-  const revisedServices = revised.get("services", true);
-  if (
-    revised.errors.length > 0 ||
-    !(isMap(revisedServices) && revisedServices.has(name))
-  ) {
-    unsupported();
-  }
+  checkInsertedMappings(edit.updated, name, mounts);
   return { ...edit, file, service: name, credentials: recipe.env_names };
 }

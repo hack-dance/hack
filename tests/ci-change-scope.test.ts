@@ -85,6 +85,9 @@ describe("change scope classification", () => {
       // The checkout launcher: local_contract.rs copies it, CI runs it.
       ["hack-local", "runtime-core"],
       [".hack-local/target/x", "typescript"],
+      ["packages/hack-cli/src/main.rs", "rust"],
+      ["scripts/build-rust-cli.ts", "rust"],
+      ["scripts/export-cli-spec.ts", "rust"],
       ["packages/config-compiler/src/lib.rs", "rust"],
       ["packages/runtime-core/Cargo.lock", "runtime-core"],
       ["Cargo.toml", "rust"],

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -8,7 +9,6 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   type NativeProjectRun,
@@ -18,6 +18,8 @@ import {
   classifyNativeAlreadyRunning,
   nativeScopedCommand,
 } from "../src/commands/native-up-already-running.ts";
+import { DAEMON_CLI_VERSION } from "../src/daemon/client.ts";
+import { daemonSocketsFitInDir } from "../src/daemon/paths.ts";
 import { nativeSetupShellReply } from "./helpers/native-setup-inspection.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
@@ -69,9 +71,7 @@ async function fixture(opts: {
   readonly record?: NativeProjectRun;
   readonly branch?: string;
 }) {
-  const root = await realpath(
-    await mkdtemp(join(tmpdir(), "native-up-running-cli-"))
-  );
+  const root = await realpath(await mkdtemp("/tmp/h-up-"));
   roots.push(root);
   const project = join(root, "project");
   const projectDir = join(project, ".hack");
@@ -99,6 +99,11 @@ async function fixture(opts: {
 case "$1" in --internal-timings=*) shift;; esac
 ${nativeSetupShellReply()}
 printf '%s\\n' "$*" >> '${stub}/calls'
+if [ "$3" = direct-vmm ] && [ "$4" = project ]; then
+  # Read the private request before replying, even when the writer is delayed.
+  [ "$#" = 6 ] && [ "$5" = ps ] && [ "$6" = --json ] || exit 1
+  [ "$(wc -c)" -gt 0 ] || exit 1
+fi
 if [ -f '${stub}/'"$3-$4"'.out' ]; then cat '${stub}/'"$3-$4"'.out'; exit 0; fi
 printf '%s' '{"code":"runtime_not_running"}' >&2
 exit 1
@@ -161,6 +166,12 @@ exit 1
     });
   }
   const registryDir = join(root, "user-home", ".hack");
+  expect(
+    daemonSocketsFitInDir({
+      dir: join(registryDir, "daemon"),
+      platform: "darwin",
+    })
+  ).toBe(true);
   await mkdir(registryDir, { recursive: true, mode: 0o700 });
   await writeFile(
     join(registryDir, "projects.json"),
@@ -215,12 +226,13 @@ const LIVE_OWNER = {
   runtime_verified: true,
 };
 
-async function up(
+async function runCli(
   f: Awaited<ReturnType<typeof fixture>>,
   args: readonly string[],
   opts: {
     readonly scopeArgs?: readonly string[];
     readonly timeoutMs?: number;
+    readonly command?: "up" | "ps" | "status" | "open";
   } = {}
 ) {
   const child = Bun.spawn(
@@ -228,7 +240,7 @@ async function up(
       process.execPath,
       entrypoint,
       ...(opts.scopeArgs ?? ["--path", f.project]),
-      "up",
+      opts.command ?? "up",
       ...args,
     ],
     {
@@ -247,6 +259,385 @@ async function up(
   ]);
   return { stdout, stderr, code, output: stdout + stderr };
 }
+
+const up = runCli;
+
+async function directFixture({
+  routed,
+  starting,
+  declaration = routed ? "map" : "none",
+  inactive = false,
+}: {
+  readonly routed: boolean;
+  readonly starting?: boolean;
+  readonly declaration?: "none" | "map" | "list" | "numbered";
+  readonly inactive?: boolean;
+}) {
+  const boot = "01234567-1234-4567-89ab-123456789abc";
+  const f = await fixture({
+    phase: "ready-observed",
+    services: { web: { state: "running" } },
+    record: {
+      ...run,
+      direct: starting
+        ? { phase: "starting", boot: null }
+        : { phase: "running", boot },
+    },
+  });
+  const labels = {
+    caddy: "web.hack.local",
+    "caddy.reverse_proxy": "{{upstreams 80}}",
+  };
+  const compose = JSON.stringify({
+    services: {
+      web: {
+        image: IMAGE,
+        ...(declaration === "map" ? { labels } : {}),
+        ...(declaration === "list"
+          ? {
+              labels: [
+                "caddy=web.hack.local",
+                "caddy.reverse_proxy={{upstreams 80}}",
+              ],
+            }
+          : {}),
+        ...(declaration === "numbered"
+          ? {
+              labels: [
+                "caddy_1=web.hack.local",
+                "caddy_1.reverse_proxy={{upstreams 80}}",
+              ],
+            }
+          : {}),
+      },
+      ...(inactive
+        ? { tools: { image: IMAGE, profiles: ["tools"], labels } }
+        : {}),
+    },
+  });
+  await writeFile(join(f.projectDir, "docker-compose.yml"), compose);
+  await writeFile(
+    join(f.root, "stub", "project-plan.out"),
+    JSON.stringify({
+      plan_id: run.planId,
+      start_refusals: [],
+      plan: {
+        namespace: run.namespace,
+        compose_sha256: createHash("sha256").update(compose).digest("hex"),
+        enrollment_compatible: true,
+        services: {
+          web: {
+            active: true,
+            ...(declaration !== "none"
+              ? { routing: { hostnames: ["web.hack.local"], port: 80 } }
+              : {}),
+          },
+        },
+      },
+    })
+  );
+  await writeFile(
+    join(f.root, "stub", "direct-vmm-project.out"),
+    JSON.stringify({
+      phase: "running",
+      boot,
+      plan: run.planId,
+      running: true,
+      ready: true,
+      services: ["web"],
+      completed: [],
+      containers: [
+        {
+          id: "web",
+          pid: 1,
+          state: "running",
+          exit_code: 0,
+          memory_current_bytes: 0,
+        },
+      ],
+      forwards: [
+        { service_id: "web", guest_port: 80, host_port: 8200, published: true },
+      ],
+      routes: routed
+        ? [
+            {
+              service: "web",
+              hostname: "web.hack.local",
+              target: 80,
+              port: 8200,
+            },
+          ]
+        : [],
+    })
+  );
+  return {
+    ...f,
+    env: {
+      ...f.env,
+      HACK_NATIVE_CADDY_BINARY: join(f.root, "caddy"),
+      HACK_NATIVE_CADDY_SHA256: "f".repeat(64),
+      HACK_NATIVE_HTTPS_PORT: "19443",
+    },
+  };
+}
+
+test(
+  "detached Direct up refuses a missing HTTPS lease before sending up to the VM",
+  async () => {
+    const f = await directFixture({ routed: true });
+    const result = await up(f, ["-d", "--offline"]);
+    expect(result.output).toContain(
+      "Hack could not verify the running Direct VM's HTTPS routes."
+    );
+    const [first, ...review] = await f.calls();
+    expect(first).toBe("direct-vmm project");
+    expect(new Set(review)).toEqual(new Set(["project plan"]));
+    expect(result.code).toBe(1);
+    expect(result.output).not.toContain("already running");
+    expect(result.output).not.toContain("web.hack.local");
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test.each(["map", "list", "numbered"] as const)(
+  "detached Direct up checks a newly declared route (%s) before answering",
+  async (declaration) => {
+    const f = await directFixture({ routed: false, declaration });
+    const result = await up(f, ["-d", "--offline"]);
+    expect(result.code).toBe(1);
+    if (declaration === "numbered") {
+      expect(result.output).toContain(
+        "Native service labels are unsupported: caddy_1"
+      );
+      expect(await f.calls()).toEqual(["direct-vmm project"]);
+      return;
+    }
+    expect(result.output).toContain(
+      "Hack could not verify the running Direct VM's HTTPS routes."
+    );
+    const [first, ...review] = await f.calls();
+    expect(first).toBe("direct-vmm project");
+    expect(new Set(review)).toEqual(new Set(["project plan"]));
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test.each([true, false])(
+  "detached Direct up can still answer from an unrouted boot (inactive route %s)",
+  async (inactive) => {
+    const f = await directFixture({ routed: false, inactive });
+    const result = await up(f, ["--json"]);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout).data.alreadyRunning).toBe(true);
+    expect(await f.calls()).toEqual(["direct-vmm project"]);
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test(
+  "routed Direct up checks refresh usage first and leaves notices to the launch path",
+  async () => {
+    const f = await directFixture({ routed: true, inactive: true });
+    const refresh = await up(f, ["-d", "--refresh-images"]);
+    expect(refresh.code).not.toBe(0);
+    expect(refresh.output).toContain("Stop the running project with hack down");
+    expect(await f.calls()).toEqual(["direct-vmm project"]);
+    const drift = { ...f, env: { ...f.env, COMPOSE_PROFILES: "tools" } };
+    const refused = await up(drift, ["-d", "--offline"]);
+    expect(refused.output).toContain(
+      "Hack could not verify the running Direct VM's HTTPS routes."
+    );
+    // The owner reports its retained selection once during ordinary startup.
+    expect(refused.stderr.match(/this instance's retained run/g)).toHaveLength(
+      1
+    );
+    expect(refused.stderr).not.toContain("--remove-data");
+    const plain = await directFixture({ routed: false, inactive: true });
+    const answer = await up(
+      { ...plain, env: { ...plain.env, COMPOSE_PROFILES: "tools" } },
+      ["--json"]
+    );
+    expect(answer.code).toBe(0);
+    expect(answer.stderr.match(/this instance's retained run/g)).toHaveLength(
+      1
+    );
+    expect(answer.stderr).not.toContain("--remove-data");
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test(
+  "Direct status cannot present configured URLs while the VM is starting",
+  async () => {
+    const f = await directFixture({ routed: true, starting: true });
+    const status = await runCli(f, ["--json"], {
+      command: "status",
+      scopeArgs: ["--project", "running-fixture"],
+    });
+    expect(status.code).toBe(0);
+    const data = JSON.parse(status.stdout).data;
+    expect(data.status).toBe("pending");
+    expect(data.routes).toBeUndefined();
+    expect(await f.calls()).not.toContain("direct-vmm project");
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test(
+  "Direct status and open never report an unverified frontend as serving",
+  async () => {
+    const f = await directFixture({ routed: true });
+    const status = await runCli(f, ["--json"], {
+      command: "status",
+      scopeArgs: ["--project", "running-fixture"],
+    });
+    expect(status.code).toBe(0);
+    const data = JSON.parse(status.stdout).data;
+    expect(data.items[0].state).toBe("running");
+    expect(data.routes).toBeUndefined();
+    const ps = await runCli(f, ["--json"], { command: "ps" });
+    expect(ps.code).toBe(0);
+    expect(JSON.parse(ps.stdout).data.items[0].state).toBe("running");
+    for (const output of [ps.stdout, status.stdout]) {
+      expect(output).not.toContain(run.owner);
+      expect(output).not.toContain(f.nativeHome);
+      expect(output).not.toContain("web.hack.local");
+    }
+    const opened = await runCli(f, ["web", "--json"], { command: "open" });
+    expect(opened.code).toBe(0);
+    const response = JSON.parse(opened.stdout);
+    expect(response.url).toContain(":19443");
+    expect(response.serving).toBe(false);
+    expect(response.loopback_url).toBeUndefined();
+    expect(await f.calls()).toEqual([
+      "direct-vmm project",
+      "direct-vmm project",
+      "direct-vmm project",
+    ]);
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test.each([
+  ["live", "running"],
+  ["cached", "running"],
+  ["starting", "starting"],
+  ["idle", "stopped"],
+  ["degraded", "degraded"],
+  ["refused", "unknown"],
+] as const)(
+  "mixed status verifies the per-project Direct boot before showing routes (%s)",
+  async (mode, state) => {
+    const f = await directFixture({
+      routed: true,
+      starting: mode === "starting",
+    });
+    const file = join(f.root, "stub", "direct-vmm-project.out");
+    if (mode === "refused") {
+      await writeFile(file, "{}");
+    } else if (mode === "idle" || mode === "degraded") {
+      const live = JSON.parse(await readFile(file, "utf8"));
+      const idle = {
+        phase: "idle",
+        boot: null,
+        running: false,
+        containers: [],
+        routes: [],
+        forwards: [],
+      };
+      await writeFile(
+        file,
+        JSON.stringify({
+          ...live,
+          ready: false,
+          ...(mode === "idle" ? idle : {}),
+        })
+      );
+    }
+    await writeFile(
+      join(f.projectDir, "hack.config.json"),
+      JSON.stringify({ name: "running-fixture", runtime: { engine: "native" } })
+    );
+    const env: Record<string, string> = { ...f.env };
+    Reflect.deleteProperty(env, "HACK_RUNTIME_BACKEND");
+    const dir = join(f.root, "user-home", ".hack", "daemon");
+    await mkdir(dir, { mode: 0o700 });
+    let requests = 0;
+    const server =
+      mode === "cached"
+        ? Bun.serve({
+            unix: join(dir, "hackd.sock"),
+            fetch(request) {
+              const path = new URL(request.url).pathname;
+              if (path === "/v1/status") {
+                return Response.json({ version: DAEMON_CLI_VERSION });
+              }
+              if (path !== "/v1/projects") {
+                return new Response(null, { status: 404 });
+              }
+              requests++;
+              return Response.json({
+                projects: [
+                  {
+                    project_id: "1".repeat(12),
+                    repo_root: f.project,
+                    project_dir: f.projectDir,
+                    name: "running-fixture",
+                    engine: "native",
+                    engine_source: "project",
+                    backend: "native",
+                    status: "running",
+                    state: "running",
+                    services: [{ name: "web", state: "running" }],
+                    service_hosts: { web: ["web.hack.local"] },
+                  },
+                ],
+              });
+            },
+          })
+        : null;
+    try {
+      const status = await runCli({ ...f, env }, ["--json"], {
+        command: "status",
+        scopeArgs: [],
+      });
+      expect(status.code, status.stderr).toBe(0);
+      const payload = JSON.parse(status.stdout);
+      expect(payload.engine).toBe("compose");
+      expect(payload.projects).toHaveLength(1);
+      expect(payload.projects[0]).toMatchObject({
+        engine: "native",
+        engine_source: "project",
+        state,
+      });
+      expect(requests).toBe(mode === "cached" ? 1 : 0);
+      expect(payload.projects[0].routes).toEqual([]);
+      expect(status.stdout).not.toContain("19443");
+      expect(status.stdout).not.toContain(run.owner);
+      expect(status.stdout).not.toContain(f.nativeHome);
+      expect(await f.calls()).toEqual(
+        mode === "starting" ? [] : ["direct-vmm project"]
+      );
+    } finally {
+      await server?.stop(true);
+    }
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test.each([true, false])(
+  "Direct ps keeps observed forwards but omits unconfirmed HTTPS addresses (routed %s)",
+  async (routed) => {
+    const f = await directFixture({ routed, declaration: "map" });
+    const result = await runCli(f, [], { command: "ps" });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("127.0.0.1:8200");
+    expect(result.stdout).not.toContain("web.hack.local");
+    expect(result.stdout).not.toContain("19443");
+    expect(await f.calls()).toEqual(["direct-vmm project"]);
+  },
+  SPAWN_TIMEOUT_MS
+);
 
 test(
   "hack up -d on a native project that is already up and ready succeeds without starting anything",

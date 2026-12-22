@@ -181,7 +181,7 @@ mod log_follow;
 mod restore_history;
 mod routes;
 mod service_logs;
-pub use log_follow::{LogFollowOptions, follow_logs};
+pub use log_follow::{LogFollowOptions, LogFragment, follow_logs, follow_native_logs};
 mod shutdown;
 pub use service_logs::{
     ServiceLogOptions, ServiceLogResult, ServiceSelection, current_service_logs, service_logs,
@@ -530,6 +530,40 @@ fn expected_labels(receipt: &Receipt, resource: &Resource) -> Value {
         resource,
     )
 }
+/// A lost checkout mapping is not evidence that a project has no pool data.
+/// Inspect retained journals without booting or connecting to the pool.
+pub(super) fn has_pool_history(
+    candidate: &Candidate,
+    namespace: &str,
+) -> Result<bool, CandidateError> {
+    let parent = candidate.state_root.join("run/graphs");
+    for run in storage_inventory::runs(&parent)? {
+        let receipt: Receipt = state::read(&parent.join(&run).join("state.json"))?;
+        if receipt.run != run || receipt.version != 1 || !hex(&receipt.namespace, 64) {
+            return Err(error(
+                "graph_storage_inventory",
+                "Cannot identify a retained pool project.",
+            ));
+        }
+        if receipt.namespace == namespace {
+            return Ok(true);
+        }
+    }
+    #[cfg(feature = "native-config-plan")]
+    {
+        native::has_history(candidate, namespace)
+    }
+
+    // A runtime built without the authored compiler cannot verify its receipts.
+    #[cfg(not(feature = "native-config-plan"))]
+    Ok(["run/native-graphs", "run/native-graph-archive"]
+        .iter()
+        .any(|root| {
+            !fs::symlink_metadata(candidate.state_root.join(root))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        }))
+}
+
 fn directory(candidate: &Candidate, run: &str) -> Result<PathBuf, CandidateError> {
     if !hex(run, 32) {
         return Err(error(

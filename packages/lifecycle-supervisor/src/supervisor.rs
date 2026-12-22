@@ -1,10 +1,10 @@
 use crate::{
     Result, os,
-    protocol::{self, Control, GuardLaunch, Launch},
+    protocol::{self, Control, GuardLaunch, Launch, Receipt},
     refused,
     storage::{Root, State},
 };
-use serde::Serialize;
+use hack_lifecycle_supervisor::mask::{Buffer, Matcher};
 use std::{
     fs::File,
     io::{Read, Write},
@@ -39,42 +39,31 @@ const COMMAND_LOCK_WAIT: Duration = Duration::from_secs(10);
 pub(crate) const INSTANCE_LOCK_WAIT: Duration = Duration::from_secs(10);
 const LINE_LIMIT: usize = 64 * 1024;
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Receipt {
-    version: u32,
+pub(crate) fn receipt(
     supervisor_pid: u32,
     outcome: &'static str,
     processes: Vec<State>,
-    live_process_names: Vec<String>,
-    unknown_process_names: Vec<String>,
-    /// Why a stop or status request did not complete; absent on success.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<&'static str>,
-}
-
-impl Receipt {
-    pub(crate) fn new(supervisor_pid: u32, outcome: &'static str, processes: Vec<State>) -> Self {
-        let mut live_process_names = Vec::new();
-        let mut unknown_process_names = Vec::new();
-        for state in &processes {
-            match os::observe_state(state) {
-                os::Observation::Live => live_process_names
-                    .push(state.display_name.as_ref().unwrap_or(&state.name).clone()),
-                os::Observation::Unknown => unknown_process_names
-                    .push(state.display_name.as_ref().unwrap_or(&state.name).clone()),
-                os::Observation::Absent => (),
+) -> Receipt {
+    let mut live_process_names = Vec::new();
+    let mut unknown_process_names = Vec::new();
+    for state in &processes {
+        match os::observe_state(state) {
+            os::Observation::Live => {
+                live_process_names.push(state.display_name.as_ref().unwrap_or(&state.name).clone())
             }
+            os::Observation::Unknown => unknown_process_names
+                .push(state.display_name.as_ref().unwrap_or(&state.name).clone()),
+            os::Observation::Absent => (),
         }
-        Self {
-            version: 1,
-            supervisor_pid,
-            outcome,
-            processes,
-            live_process_names,
-            unknown_process_names,
-            reason: None,
-        }
+    }
+    Receipt {
+        version: 1,
+        supervisor_pid,
+        outcome: outcome.into(),
+        processes,
+        live_process_names,
+        unknown_process_names,
+        reason: None,
     }
 }
 
@@ -93,8 +82,8 @@ fn control(action: &str) -> Result<()> {
     let (request, root) = match admitted {
         Ok(admitted) => admitted,
         Err(error) => {
-            let mut receipt = Receipt::new(0, "refused", Vec::new());
-            receipt.reason = Some("invalid-request");
+            let mut receipt = receipt(0, "refused", Vec::new());
+            receipt.reason = Some("invalid-request".into());
             protocol::write(&mut stdout, &receipt)?;
             return Err(error);
         }
@@ -122,9 +111,9 @@ fn control(action: &str) -> Result<()> {
         (Ok(()), "stop") => "stopped",
         (Ok(()), _) => "observed",
     };
-    let mut receipt = Receipt::new(0, outcome, processes);
+    let mut receipt = receipt(0, outcome, processes);
     if result.is_err() {
-        receipt.reason = Some(reason);
+        receipt.reason = Some(reason.into());
     }
     protocol::write(&mut stdout, &receipt)?;
     result
@@ -210,10 +199,7 @@ fn control_effects(
 pub fn main() -> Result<()> {
     let result = dispatch();
     if result.is_err() && !protocol::stdout_started() {
-        let _ = protocol::write(
-            &mut std::io::stdout(),
-            &Receipt::new(0, "refused", Vec::new()),
-        );
+        let _ = protocol::write(&mut std::io::stdout(), &receipt(0, "refused", Vec::new()));
     }
     result
 }
@@ -294,7 +280,7 @@ fn run(request: Launch) -> Result<()> {
         }
         protocol::write(
             &mut std::io::stdout(),
-            &Receipt::new(std::process::id(), "ready", states),
+            &receipt(std::process::id(), "ready", states),
         )?;
         drop(launch_lock);
         detach_stdio()?;
@@ -560,6 +546,15 @@ fn guard_command(
     os::nonblocking(&stderr)?;
     protocol::write(&mut std::io::stdout(), state)?;
     detach_stdio()?;
+    let protected = zeroize::Zeroizing::new(
+        process
+            .mask_environment
+            .iter()
+            .map(|key| process.env[key].clone())
+            .collect::<Vec<_>>(),
+    );
+    let mask = Matcher::for_hooks(&protected);
+    drop(protected);
     let mut out = Lines::default();
     let mut err = Lines::default();
     let mut stopping = None;
@@ -572,10 +567,10 @@ fn guard_command(
     loop {
         // Alternate bounded reads so stdout bursts cannot starve stderr/stop.
         if stdout_open {
-            stdout_open = out.drain(&mut stdout, log, &log_name, "stdout")?;
+            stdout_open = out.drain(&mut stdout, &mask, log, &log_name, "stdout")?;
         }
         if stderr_open {
-            stderr_open = err.drain(&mut stderr, log, &log_name, "stderr")?;
+            stderr_open = err.drain(&mut stderr, &mask, log, &log_name, "stderr")?;
         }
         let was_exited = direct_exited(state);
         if !was_exited && let Some(status) = child.try_wait()? {
@@ -618,6 +613,8 @@ fn guard_command(
             // Never wait on EOF: foreign fork/exec activity can transiently
             // inherit a pipe on Darwin. Drain a bounded final interval instead.
             if since.elapsed() >= Duration::from_millis(100) {
+                out.project(&mask, true, log, &log_name, "stdout")?;
+                err.project(&mask, true, log, &log_name, "stderr")?;
                 if !out.pending.is_empty() {
                     out.flush(log, &log_name, "stdout", true)?;
                 }
@@ -835,6 +832,7 @@ pub(crate) fn detach_stdio() -> Result<()> {
 
 #[derive(Default)]
 struct Lines {
+    masked: Buffer,
     pending: Vec<u8>,
 }
 
@@ -842,6 +840,7 @@ impl Lines {
     fn drain(
         &mut self,
         input: &mut impl Read,
+        mask: &Matcher,
         log: &mut File,
         name: &str,
         stream: &str,
@@ -851,19 +850,8 @@ impl Lines {
             match input.read(&mut buffer) {
                 Ok(0) => return Ok(false),
                 Ok(count) => {
-                    for byte in &buffer[..count] {
-                        if *byte == b'\n' {
-                            self.flush(log, name, stream, true)?;
-                        } else {
-                            self.pending.push(*byte);
-                            if self.pending.len() == LINE_LIMIT {
-                                let tail_length = incomplete_utf8_tail(&self.pending);
-                                let tail = self.pending.split_off(self.pending.len() - tail_length);
-                                self.flush(log, name, stream, false)?;
-                                self.pending = tail;
-                            }
-                        }
-                    }
+                    self.masked.push(mask, &buffer[..count]);
+                    self.project(mask, false, log, name, stream)?;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -871,6 +859,34 @@ impl Lines {
             }
         }
         Ok(true)
+    }
+
+    fn project(
+        &mut self,
+        mask: &Matcher,
+        finished: bool,
+        log: &mut File,
+        name: &str,
+        stream: &str,
+    ) -> Result<()> {
+        let mut masked = std::mem::take(&mut self.masked);
+        let bytes = masked.ready(mask, finished);
+        for byte in bytes {
+            if *byte == b'\n' {
+                self.flush(log, name, stream, true)?;
+            } else {
+                self.pending.push(*byte);
+                if self.pending.len() == LINE_LIMIT {
+                    let tail_length = incomplete_utf8_tail(&self.pending);
+                    let tail = self.pending.split_off(self.pending.len() - tail_length);
+                    self.flush(log, name, stream, false)?;
+                    self.pending = tail;
+                }
+            }
+        }
+        masked.consume(bytes.len());
+        self.masked = masked;
+        Ok(())
     }
 
     fn flush(&mut self, log: &mut File, name: &str, stream: &str, trim_cr: bool) -> Result<()> {

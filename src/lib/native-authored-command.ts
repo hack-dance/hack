@@ -122,7 +122,10 @@ import {
 } from "./native-authored-down-result.ts";
 import { nativeAuthoredFormRefusalMessage } from "./native-authored-form-refusal.ts";
 import { nativeAuthoredImageRefusalDetail } from "./native-authored-image-references.ts";
-import { nativeAuthoredOpenTarget } from "./native-authored-open.ts";
+import {
+  nativeAuthoredOpenTarget,
+  observeNativeAuthoredRoutes,
+} from "./native-authored-open.ts";
 import {
   nativeAuthoredOpenHostname,
   nativeAuthoredRoute,
@@ -743,6 +746,8 @@ const STATUS_NOTES: Readonly<
     "Native project startup is pending: a start reserved its intent but has not reached Ready (it is still starting, or it failed and its startup evidence is retained). No current service status is confirmed. Stop a live foreground start there; after it exits, `hack down` attempts exact-proof recovery of settled runtime state or retirement of an unreserved attempt.",
   runtime_not_running:
     "Native runtime is not running; no services are running.",
+  runtime_degraded:
+    "The direct VM is running, but one or more services are not ready. Check hack ps and hack logs.",
   runtime_busy:
     "Native project changed during status observation; retry `hack ps` for a current snapshot.",
 };
@@ -1107,6 +1112,7 @@ async function statusAddressing(input: LifecycleInput): Promise<{
 async function inspectNativeAuthoredStatusRoutes(opts: {
   readonly input: LifecycleInput;
   readonly result: NativeAuthoredProjectStatus;
+  readonly direct: boolean;
 }): Promise<readonly RouteStatus[]> {
   const candidates: RouteCandidate[] = [];
   const seen = new Set<string>();
@@ -1124,7 +1130,7 @@ async function inspectNativeAuthoredStatusRoutes(opts: {
       });
     }
   }
-  if (candidates.length === 0) {
+  if (!opts.direct && candidates.length === 0) {
     const target = await nativeAuthoredOpenTarget({
       projectRoot: opts.input.scope.projectRoot,
       ...(opts.input.scope.branch ? { instance: opts.input.scope.branch } : {}),
@@ -1161,17 +1167,24 @@ async function inspectNativeAuthoredStatusRoutes(opts: {
 }
 
 async function runStatus(input: LifecycleInput): Promise<number> {
-  const observed = await (input.seams.observe ?? nativeAuthoredProjectPs)({
-    runtime: input.runtime,
-    scope: input.scope,
-    signal: input.signal,
-    ...(await statusAddressing(input)),
-  });
+  const { result: observed, direct } = await observeNativeAuthoredRoutes(
+    {
+      runtime: input.runtime,
+      scope: input.scope,
+      signal: input.signal,
+      ...(await statusAddressing(input)),
+    },
+    {
+      ps: input.seams.observe ?? nativeAuthoredProjectPs,
+      env: input.env,
+    }
+  );
   if (input.signal.aborted) {
     return 130;
   }
   // HACK-2780: services still observed with their foreground `hack up` gone.
   const result =
+    !direct &&
     observed.status === "observed" &&
     (await (input.seams.frontendLost ?? nativeAuthoredFrontendLost)(
       input.scope,
@@ -1180,7 +1193,7 @@ async function runStatus(input: LifecycleInput): Promise<number> {
       ? { ...observed, frontend: "lost" as const }
       : observed;
   const routes = input.options.statusMetadata
-    ? await inspectNativeAuthoredStatusRoutes({ input, result })
+    ? await inspectNativeAuthoredStatusRoutes({ input, result, direct })
     : [];
   await showStatus({
     selection: input.options,

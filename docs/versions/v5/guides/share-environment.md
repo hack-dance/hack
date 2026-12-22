@@ -75,9 +75,15 @@ hack env get PORT --env qa --service api
 - `--secret` stores the value encrypted. Leave the value out and, in a terminal,
   Hack asks for it with a hidden prompt. Or pipe it with `--value-stdin`. Do not type a secret as
   an argument; it would stay in your shell history.
-- `hack env list` shows names, scopes and source files. It hides every value,
-  unless you pass `--show-values` in a terminal.
-- `hack env get <key>` prints one value. Treat its output as plaintext.
+- `hack env list` shows names, scopes and source files. It hides values by
+  default. To reveal secrets, use `--show-values` in a terminal.
+- `hack env explain api.PORT --env qa` shows which file and scope supplied
+  `PORT`. Add `--target compose` to check the value a service would receive.
+  The default target is the host. An external secret shows its reference
+  without fetching its value.
+- `hack env get <key>` prints one value without adding a newline. An empty
+  value succeeds and writes zero bytes. A missing key exits with an error.
+  Treat the output as plaintext.
 
 A running service keeps its old values. `hack env apply --service api`
 recreates `api` with the overlay the project runs with. To use values you just
@@ -222,7 +228,7 @@ hack env get API_TOKEN
     variables it set to an empty string for them.
   - If the env files or Compose files change while a provider is answering,
     the command stops; run it again.
-  - Containers get a changed secret on the next `hack restart`.
+  - If you change the reference, `hack exec` warns that the service has\n    older settings. Rotating the value at the same location gives no\n    warning. Run `hack restart` to pick up the new value in either case.
 - `hack exec`, `hack ps`, `hack logs` and `hack down` start no provider, so
   stopping a project never needs a sign-in.
 

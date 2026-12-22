@@ -3,7 +3,11 @@ import { access, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { nativeAuthoredProjectPs } from "../backends/native-authored-project-observe.ts";
 import { NATIVE_BETA_DOCS_URL } from "../backends/native-beta.ts";
-import { nativeProjectPs } from "../backends/native-project-observe.ts";
+import type { DirectPsObservation } from "../backends/native-direct-observe.ts";
+import {
+  type nativeProjectPs,
+  observeNativeProjectPs,
+} from "../backends/native-project-observe.ts";
 import { isNativeForeignHomeRefusal } from "../backends/native-project-run.ts";
 import { resolveNativeRuntimeSelection } from "../backends/native-runtime-client.ts";
 import {
@@ -65,6 +69,7 @@ type Copy = {
 };
 
 type Observation = {
+  readonly direct?: DirectPsObservation;
   readonly states: ReadonlyMap<string, string>;
   readonly state: string;
   readonly recovery?: string;
@@ -132,8 +137,12 @@ async function readNativeCopy(
   path: string
 ): Promise<Observation> {
   try {
-    const ps = authored ? nativeAuthoredProjectPs : nativeProjectPs;
-    const result = await ps({ runtime, scope, signal });
+    const { result, direct } = authored
+      ? {
+          result: await nativeAuthoredProjectPs({ runtime, scope, signal }),
+          direct: undefined,
+        }
+      : await observeNativeProjectPs({ runtime, scope, signal });
     if (result.status === "pending") {
       return { ...unknownCopy, state: "starting" };
     }
@@ -157,7 +166,7 @@ async function readNativeCopy(
         }
       }
     }
-    return { states, state: copyState([...states.values()]) };
+    return { states, state: copyState([...states.values()]), direct };
   } catch (error) {
     return {
       ...unknownCopy,
@@ -251,7 +260,8 @@ type CopiesOptions = {
   readonly addresses: (
     project: ProjectContext,
     branch: string | null,
-    native: boolean
+    native: boolean,
+    direct?: DirectPsObservation
   ) => Promise<ReadonlyMap<string, readonly string[]>>;
 };
 
@@ -476,7 +486,7 @@ async function addressFor(
   observation: Observation
 ) {
   const routes = await opts
-    .addresses(context, instance, native)
+    .addresses(context, instance, native, observation.direct)
     .catch(() => null);
   for (const [service, urls] of routes ?? []) {
     const state = observation.states.get(service) ?? "";

@@ -22,6 +22,35 @@ export interface NativeHttpsFileIdentity {
 export function nativeHttpsOwnerRoot(home: string): string {
   return join(home, "native-https", "shared-owner");
 }
+export async function readNativeHttpsOwnerConfigurationAtHome(
+  home: string
+): Promise<NativeHttpsOwnerConfiguration> {
+  return (await readNativeHttpsOwnerRecord(home)).configuration;
+}
+/** Keep the file identity when a borrower must prove the same owner after I/O. */
+export async function readNativeHttpsOwnerRecord(home: string) {
+  if ((await realpath(home)) !== home) {
+    throw nativeHttpsOwnerRefused();
+  }
+  for (const directory of [
+    home,
+    join(home, "native-https"),
+    nativeHttpsOwnerRoot(home),
+  ]) {
+    await nativeHttpsPrivateDirectory(directory);
+  }
+  const { bytes, identity } = await nativeHttpsReadFile(
+    join(nativeHttpsOwnerRoot(home), "configuration.json")
+  );
+  const configuration: unknown = JSON.parse(bytes.toString("utf8"));
+  if (
+    !isNativeHttpsOwnerConfiguration(configuration) ||
+    configuration.binding.runtime.home !== home
+  ) {
+    throw nativeHttpsOwnerRefused();
+  }
+  return { configuration, identity };
+}
 export function nativeHttpsLeaseReleasePath(
   home: string,
   identity: NativeHttpsLeaseIdentity

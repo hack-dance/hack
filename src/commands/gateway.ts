@@ -22,6 +22,7 @@ import { resolveGlobalConfigPath } from "../lib/config-paths.ts";
 import { ensureDir, readTextFile, writeTextFileIfChanged } from "../lib/fs.ts";
 import { getString, isRecord } from "../lib/guards.ts";
 import { resolveHackInvocation } from "../lib/hack-cli.ts";
+import { canPrompt } from "../lib/interactivity.ts";
 import type { ProjectContext } from "../lib/project.ts";
 import {
   defaultProjectSlugFromPath,
@@ -34,19 +35,13 @@ import {
   upsertProjectRegistration,
 } from "../lib/projects-registry.ts";
 import { display } from "../ui/display.ts";
-import {
-  gumChooseOne,
-  gumConfirm,
-  gumInput,
-  isGumAvailable,
-} from "../ui/gum.ts";
 import { logger } from "../ui/logger.ts";
+import { choicePrompt, confirmPrompt, textPrompt } from "../ui/prompts.ts";
 import {
   buildGatewayQrPayload,
   buildSshQrPayload,
   renderQrPayload,
 } from "../ui/qr.ts";
-import { isTty } from "../ui/terminal.ts";
 
 const gatewaySpec = defineCommand({
   name: "gateway",
@@ -327,11 +322,11 @@ async function promptAllowWrites(opts: {
   if (opts.allowWritesCurrent) {
     return true;
   }
-  if (!(isTty() && isGumAvailable())) {
+  if (!canPrompt()) {
     return false;
   }
 
-  const confirmed = await gumConfirm({
+  const confirmed = await confirmPrompt({
     prompt:
       "Enable write access for jobs/shells? (recommended for remote shell)",
     default: false,
@@ -502,11 +497,11 @@ async function runExposureWizard(opts: {
   readonly project: ProjectContext;
   readonly config: ControlPlaneConfig;
 }): Promise<ExposurePlan> {
-  if (!(isTty() && isGumAvailable())) {
+  if (!canPrompt()) {
     return { mode: "local", configChanged: false };
   }
 
-  const choice = await gumChooseOne({
+  const choice = await choicePrompt({
     header: "How will you connect remotely?",
     options: [
       "Cloudflare Tunnel (HTTPS gateway, recommended for mobile)",
@@ -514,7 +509,6 @@ async function runExposureWizard(opts: {
       "SSH tunnel (port forward)",
       "Skip (local only for now)",
     ],
-    selectIfOne: true,
   });
 
   if (!choice.ok) {
@@ -708,7 +702,7 @@ async function maybeRunCloudflareSetup(opts: {
   readonly sshHostname: string | null;
   readonly sshOrigin: string | null;
 }): Promise<void> {
-  const runSetup = await gumConfirm({
+  const runSetup = await confirmPrompt({
     prompt: "Run Cloudflare tunnel setup now?",
     default: true,
   });
@@ -729,7 +723,7 @@ async function maybeRunCloudflareSetup(opts: {
     ],
   });
 
-  const runStart = await gumConfirm({
+  const runStart = await confirmPrompt({
     prompt: "Start the Cloudflare tunnel now?",
     default: true,
   });
@@ -832,7 +826,7 @@ async function promptHostname(opts: {
   readonly placeholder?: string;
   readonly initial?: string;
 }): Promise<string | null> {
-  const result = await gumInput({
+  const result = await textPrompt({
     prompt: `${opts.label}: `,
     placeholder: opts.placeholder,
     value: opts.initial,
@@ -848,7 +842,7 @@ async function promptText(opts: {
   readonly label: string;
   readonly placeholder?: string;
 }): Promise<string> {
-  const result = await gumInput({
+  const result = await textPrompt({
     prompt: `${opts.label}: `,
     placeholder: opts.placeholder,
   });
@@ -862,7 +856,7 @@ async function promptNumber(opts: {
   readonly label: string;
   readonly fallback: number;
 }): Promise<number> {
-  const result = await gumInput({
+  const result = await textPrompt({
     prompt: `${opts.label}: `,
     placeholder: String(opts.fallback),
   });
@@ -1355,14 +1349,13 @@ async function resolveGatewayTokenScope(opts: {
   if (!opts.allowWrites) {
     return "read";
   }
-  if (!(isTty() && isGumAvailable())) {
+  if (!canPrompt()) {
     return "write";
   }
 
-  const choice = await gumChooseOne({
+  const choice = await choicePrompt({
     header: "Token scope",
     options: ["write", "read"],
-    selectIfOne: true,
   });
   if (!choice.ok) {
     return "write";
@@ -1371,10 +1364,10 @@ async function resolveGatewayTokenScope(opts: {
 }
 
 async function resolveGatewayTokenLabel(): Promise<string | undefined> {
-  if (!(isTty() && isGumAvailable())) {
+  if (!canPrompt()) {
     return undefined;
   }
-  const label = await gumInput({
+  const label = await textPrompt({
     prompt: "Token label (optional):",
     placeholder: "e.g. phone, agent, laptop",
   });

@@ -612,3 +612,45 @@ fn completed_stop_retires_a_delayed_initial_launch_before_any_authored_effect() 
     assert!(!wait(&mut delayed).success());
     assert!(!fixture.root.join("late.json").exists());
 }
+
+#[test]
+fn supervised_output_masks_only_designated_values_before_splitting_lines() {
+    let mut fixture = Fixture::new();
+    let log = fixture.root.join("lifecycle.log");
+    let mut request = fixture.launch(fixture.process("redaction", "hold"));
+    let process = &mut request["processes"][0];
+    process["argv"] = json!([
+        "/bin/sh",
+        "-c",
+        r#"printf 'public %s %s\n' "$KEEP" "$SHORT"
+        printf 'credential-'
+        /bin/sleep 0.15
+        printf 'part\ncontinuation\n'
+        printf '%s\n' "$LONG" >&2
+        printf '%s\n' 'ready'
+        exec /bin/sleep 20"#
+    ]);
+    process["env"] = json!({"LONG":"credential-part\ncontinuation","SHORT":"zap","KEEP":"visible"});
+    process["maskEnvironment"] = json!(["LONG", "SHORT"]);
+    let (owner, reply) = fixture.call("serve", &request);
+    fixture.owners.push(owner);
+    assert_eq!(reply["outcome"], "ready");
+    eventually(|| {
+        fs::read_to_string(&log).is_ok_and(|s| s.contains("ready") && s.contains("\tstderr\t"))
+    });
+    let text = fs::read_to_string(log).unwrap();
+    assert!(text.contains("public visible ***"));
+    for fragment in ["credential", "part", "continuation", "zap"] {
+        assert!(!text.contains(fragment));
+    }
+    assert_eq!(
+        text.matches(&"*".repeat("credential-part\ncontinuation".len()))
+            .count(),
+        2
+    );
+    let mut invalid = fixture.launch(fixture.process("invalid", "hold"));
+    invalid["processes"][0]["maskEnvironment"] = json!(["MISSING"]);
+    let (mut caller, reply) = fixture.call("add", &invalid);
+    assert_eq!(reply["outcome"], "refused");
+    assert!(!wait(&mut caller).success());
+}

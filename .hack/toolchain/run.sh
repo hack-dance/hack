@@ -20,6 +20,12 @@ case "$task" in
   check) install_deps; bun run typecheck; exec bun run check ;;
   rust-check) cargo fmt --manifest-path packages/runtime-core/Cargo.toml --check; exec cargo clippy --locked --manifest-path packages/runtime-core/Cargo.toml --target-dir /build/rust --all-targets --all-features --jobs 2 -- -D warnings ;;
   rust) exec cargo test --all-features --locked --manifest-path packages/runtime-core/Cargo.toml --target-dir /build/rust --jobs 2 "$@" ;;
+  rust-cli)
+    manifest=packages/hack-cli/Cargo.toml
+    cargo fmt --manifest-path "$manifest" --check
+    cargo clippy --locked --release --manifest-path "$manifest" --target-dir /build/cli --all-targets --jobs 2 -- -D warnings
+    exec cargo test --locked --release --manifest-path "$manifest" --target-dir /build/cli --jobs 2 "$@"
+    ;;
   lifecycle-supervisor) exec bun scripts/build-lifecycle-supervisor.ts ;;
   config-compiler)
     install_deps
@@ -35,10 +41,11 @@ case "$task" in
     # Bun 1.3.9 stages in cwd; its cross-device fallback can emit zero-filled
     # executables when cwd is the host bind mount and dist is a named volume.
     cd /app/dist
-    bun build /app/index.ts --compile --define 'process.env.OPENTUI_LIBC="glibc"' --outfile hack "$@"
+    bun build /app/index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --bytecode --format=esm --outfile hack-cli-compat "$@"
+    HACK_CLI_TARGET_DIR=/build/cli bun /app/scripts/build-rust-cli.ts
     # A successful compiler exit does not prove the emitted executable can run.
     exec /app/dist/hack --version
     ;;
   exec) exec "$@" ;;
-  *) echo "Tasks: models, install, test [paths], check, rust [args], rust-check, lifecycle-supervisor, config-compiler, build, exec <command>" >&2; exit 2 ;;
+  *) echo "Tasks: models, install, test [paths], check, rust [args], rust-check, rust-cli [args], lifecycle-supervisor, config-compiler, build, exec <command>" >&2; exit 2 ;;
 esac

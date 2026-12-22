@@ -2043,8 +2043,9 @@ diagnostic: one entry for each failed predicate (`host`, `memory`,
 `memory_pressure`, `load`, `disk`, `thermal` or `swap`) with the observed and
 required byte counts for memory and disk. `runtime probe --profile development
 --json` prints the same list under `refusal`. The CLI writes its message from
-these entries ("Free disk is 55.7 GiB; the first native start needs 58 GiB free
-..."), and `hack doctor` reports them as `native start capacity`.
+these entries ("Free disk is 55.7 GiB. The first pool start needs 58 GiB free
+..."). The `native start capacity` check in `hack doctor` reports these
+requirements for the shared pool only. Direct VMs skip that pool disk check.
 
 For live Development effects, the host headroom floor is 2 GiB under normal
 pressure and 4 GiB under warning, plus measured provider footprint above the

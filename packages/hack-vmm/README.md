@@ -65,6 +65,15 @@ without this option still use the saved specification.
 Direct `hack-vmm stack up` starts services in topological `depends_on` order.
 After each service starts, its TCP forwards are enabled and its optional
 `health_exec_argv` or `health_http_path` must pass before the next service starts.
+A standalone string path keeps its original 2xx or 3xx status-line check.
+Native Compose uses tagged paths to distinguish an inferred route
+(`{"route": "/"}`, HTTP 200–499) from an explicit health check
+(`{"health": "/health"}`, HTTP 200–299). For example, a healthy API can
+return 404 at its root. Both Native probes require complete response headers
+within 8192 bytes. They never follow redirects or wait for the body. An inferred
+route can skip up to four interim responses within the same time and byte budget.
+Private restarts bind the probe type and path. Stop a stack started with an older
+probe definition before starting it with a different one.
 A failed probe aborts startup before dependents start. Services without a probe
 require only startup. Optional `health_timing` (`timeout_ms`, `interval_ms`,
 `retries`, `start_period_ms`, `start_interval_ms`) honors Compose healthcheck
@@ -76,6 +85,17 @@ probes, failing fast after `retries` consecutive failures past `start_period_ms`
 and rejecting invalid or orphan timing settings before effects — while callers
 omitting `health_timing` retain legacy fast-polling defaults.
 Readiness waiting keeps the agent control session alive across its idle deadline.
+
+When a service fails during a cold start, the runner stops dispatching
+services. An already started service with a writable mount and a timed
+exec probe can keep checking readiness for up to ten more seconds. A late
+success cannot start a dependent. The runner then asks ready services to
+stop in reverse dependency order over the original agent connection,
+skipping completed initializers. These requests share a five-second budget.
+Both steps use time left on the original deadline and preserve the first
+failure. An interrupt, lost connection or expired budget can prevent a
+clean stop. The runner never resets a volume or assumes initialization
+finished. An in-place restart keeps its existing cancellation behavior.
 
 For private service inputs, `hack-vmm stack up --manifest -` reads one
 bounded JSON document from stdin. Its admission record keeps the dependency

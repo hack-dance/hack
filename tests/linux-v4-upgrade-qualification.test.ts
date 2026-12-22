@@ -128,6 +128,9 @@ test("shouldRunV4UpgradeQualification scopes PRs to upgrade, updater, and instal
     "src/lib/install-companions.ts",
     "src/lib/upgrade-check-probes.ts",
     "scripts/build-release.ts",
+    "scripts/build-rust-cli.ts",
+    "packages/hack-cli/src/launcher.rs",
+    "src/lib/cli-executable.ts",
     "scripts/build-config-compiler.ts",
     "scripts/build-lifecycle-supervisor.ts",
     "scripts/install.sh",
@@ -643,6 +646,7 @@ test("preserveDistBinaries restores pre-existing dist binaries and removes newly
       backupDir,
       fn: async () => {
         await writeFile(join(distDir, "hack"), "staged-5.0.0-hack");
+        await writeFile(join(distDir, "hack-cli-compat"), "staged handler");
         await writeFile(
           join(distDir, "hack-config-compiler"),
           "staged-5.0.0-compiler"
@@ -658,9 +662,12 @@ test("preserveDistBinaries restores pre-existing dist binaries and removes newly
       result: "built",
       preserved: true,
       restoredCount: 2,
-      removedCount: 1,
+      removedCount: 2,
     });
     expect(await readFile(join(distDir, "hack"), "utf8")).toBe("original-hack");
+    expect(
+      await lstat(join(distDir, "hack-cli-compat")).catch(() => null)
+    ).toBeNull();
     expect(await readFile(join(distDir, "hack-config-compiler"), "utf8")).toBe(
       "original-compiler"
     );
@@ -675,6 +682,10 @@ test("preserveDistBinaries restores pre-existing dist binaries and removes newly
         fn: async () => {
           await writeFile(join(distDir, "hack"), "mutated-before-throw");
           await writeFile(
+            join(distDir, "hack-cli-compat"),
+            "staged before error"
+          );
+          await writeFile(
             join(distDir, "hack-lifecycle-supervisor"),
             "temp-supervisor"
           );
@@ -683,6 +694,9 @@ test("preserveDistBinaries restores pre-existing dist binaries and removes newly
       })
     ).rejects.toThrow(/simulated build failure/);
     expect(await readFile(join(distDir, "hack"), "utf8")).toBe("original-hack");
+    expect(
+      await lstat(join(distDir, "hack-cli-compat")).catch(() => null)
+    ).toBeNull();
     expect(
       await lstat(join(distDir, "hack-lifecycle-supervisor")).catch(() => null)
     ).toBeNull();
@@ -810,6 +824,9 @@ test("existing linux-first-run.yml wires opt-in v4 upgrade step safely after fir
       "src/lib/install-companions.ts",
       "src/lib/upgrade-check-probes.ts",
       "scripts/build-release.ts",
+      "scripts/build-rust-cli.ts",
+      "packages/hack-cli/src/launcher.rs",
+      "src/lib/cli-executable.ts",
       "scripts/build-config-compiler.ts",
       "scripts/build-lifecycle-supervisor.ts",
       "scripts/install.sh",

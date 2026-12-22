@@ -28,6 +28,11 @@ import {
   observeLegacyComposeRetainedFileProof,
   observeLegacyComposeRetainedFileSources,
 } from "./native-compose-adoption-files.ts";
+import {
+  CUSTOM_CONTAINER_NETWORK_FORMAT,
+  formats,
+  SOURCE_BIND_CONTAINER_FORMAT,
+} from "./native-compose-adoption-formats.ts";
 import { retainLegacyAdoptionLocalRefusal } from "./native-compose-adoption-local.ts";
 import {
   type LegacyComposeStorageIntent,
@@ -90,8 +95,6 @@ const ENDPOINT_PLACEHOLDER = /^ep-[a-f0-9]{64}$/;
 const NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$/;
 const ENGINE_ID = /^[a-zA-Z0-9:._-]{1,128}$/;
 const TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/;
-const PROJECT = "com.docker.compose.project";
-const VERSION = "io.hack.native-config.version";
 const ROUTING = [
   "PATH",
   "DOCKER_HOST",
@@ -103,39 +106,9 @@ const ROUTING = [
   "CI",
   "HACK_EXECUTION_MODE",
 ] as const;
-const formats = {
-  container: {
-    list: `{"id":{{json .ID}},"name":{{json .Names}},"project":{{json (.Label "${PROJECT}")}}}`,
-    inspect: `{"id":{{json .Id}},"name":{{json .Name}},"project":{{json (index .Config.Labels "${PROJECT}")}},"native":{{json (index .Config.Labels "${VERSION}")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"number":{{json (index .Config.Labels "com.docker.compose.container-number")}},"oneoff":{{json (index .Config.Labels "com.docker.compose.oneoff")}},"running":{{json .State.Running}},"workingDir":{{json (index .Config.Labels "com.docker.compose.project.working_dir")}},"configFiles":{{json (index .Config.Labels "com.docker.compose.project.config_files")}},"mounts":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}{"type":{{json $m.Type}},"name":{{$name := ""}}{{range $key, $value := $m}}{{if eq $key "Name"}}{{$name = $value}}{{end}}{{end}}{{json $name}},"source":{{json $m.Source}},"target":{{json $m.Destination}},"rw":{{json $m.RW}}}{{end}}],"networks":[{{$first := true}}{{range $name, $n := .NetworkSettings.Networks}}{{if not $first}},{{end}}{{$first = false}}{"name":{{json $name}},"id":{{json $n.NetworkID}}}{{end}}]}`,
-  },
-  volume: {
-    list: `{"id":{{json .Name}},"name":{{json .Name}},"project":{{json (.Label "${PROJECT}")}}}`,
-    inspect: `{"id":{{json .Name}},"name":{{json .Name}},"project":{{json (index .Labels "${PROJECT}")}},"native":{{json (index .Labels "${VERSION}")}},"storage":{{json (index .Labels "com.docker.compose.volume")}},"createdAt":{{json .CreatedAt}},"driver":{{json .Driver}},"scope":{{json .Scope}},"mountpoint":{{json .Mountpoint}},"options":{{json .Options}}}`,
-  },
-  network: {
-    list: `{"id":{{json .ID}},"name":{{json .Name}},"project":{{json (.Label "${PROJECT}")}}}`,
-    inspect: `{"id":{{json .Id}},"name":{{json .Name}},"project":{{json (index .Labels "${PROJECT}")}},"native":{{json (index .Labels "${VERSION}")}},"logical":{{json (index .Labels "com.docker.compose.network")}},"createdAt":{{json .Created}},"driver":{{json .Driver}},"scope":{{json .Scope}},"internal":{{json .Internal}},"containers":[{{$first := true}}{{range $id, $c := .Containers}}{{if not $first}},{{end}}{{$first = false}}{{json $id}}{{end}}]}`,
-  },
-} as const;
 /** Observation text only: only omitted bind Name defaults empty; present values stay literal. */
 export const legacyComposeAdoptionContainerInspectFormat =
   formats.container.inspect;
-const CUSTOM_CONTAINER_NETWORK_FORMAT = formats.container.inspect.replace(
-  '"id":{{json $n.NetworkID}}}',
-  '"id":{{json $n.NetworkID}},"aliases":{{json $n.Aliases}}}'
-);
-const SOURCE_BIND_CONTAINER_FORMAT = formats.container.inspect.replace(
-  '{{$name := ""}}{{range $key, $value := $m}}{{if eq $key "Name"}}{{$name = $value}}{{end}}{{end}}{{json $name}}',
-  '{{if eq $m.Type "bind"}}{{json (index $m "Name")}}{{else}}{{json $m.Name}}{{end}}'
-);
-if (
-  CUSTOM_CONTAINER_NETWORK_FORMAT === formats.container.inspect ||
-  SOURCE_BIND_CONTAINER_FORMAT === formats.container.inspect
-) {
-  throw new Error(
-    "Legacy adoption inspection format is invalid; values omitted."
-  );
-}
 type Kind = keyof typeof formats;
 type Probe = (args: readonly string[]) => Promise<string>;
 type Inventory = {

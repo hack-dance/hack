@@ -5,6 +5,7 @@ import { hackReexecEnvironment } from "../../../lib/child-environment.ts";
 import { resolveGlobalConfigPath } from "../../../lib/config-paths.ts";
 import { isRecord } from "../../../lib/guards.ts";
 import { resolveHackInvocation } from "../../../lib/hack-cli.ts";
+import { canPrompt } from "../../../lib/interactivity.ts";
 import type { ProjectContext } from "../../../lib/project.ts";
 import {
   findProjectContext,
@@ -16,7 +17,7 @@ import {
   upsertProjectRegistration,
 } from "../../../lib/projects-registry.ts";
 import { display } from "../../../ui/display.ts";
-import { gumConfirm, isGumAvailable } from "../../../ui/gum.ts";
+import { confirmPrompt } from "../../../ui/prompts.ts";
 import { isTty } from "../../../ui/terminal.ts";
 import type { GatewayClient } from "../../sdk/gateway-client.ts";
 import { createGatewayClient } from "../../sdk/gateway-client.ts";
@@ -1403,13 +1404,13 @@ async function maybeEnableGatewayWrites(opts: {
   };
   readonly project?: ProjectContext;
 }): Promise<boolean> {
-  if (!(isTty() && isGumAvailable())) {
+  if (!canPrompt()) {
     return false;
   }
 
   const configPath = resolveGlobalConfigPath();
   const prompt = `Gateway writes disabled. Enable writes + restart hackd? (updates ${configPath})`;
-  const confirmed = await gumConfirm({ prompt, default: true });
+  const confirmed = await confirmPrompt({ prompt, default: true });
   if (!(confirmed.ok && confirmed.value)) {
     return false;
   }

@@ -1,5 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+  chmod,
+  link,
   mkdir,
   mkdtemp,
   readdir,
@@ -15,6 +17,7 @@ import { join } from "node:path";
 import { nativeRestartWasDetached } from "../src/backends/native-project-restart.ts";
 import {
   clearNativeLostRemoval,
+  directRunStopped,
   loadNativeProjectRun as load,
   nativeLostRemovalRecorded,
   nativeRunEnvironmentAvailable,
@@ -144,6 +147,115 @@ test("retained run mapping is replaced only by the same confirmed owner", async 
   ).rejects.toThrow();
   expect(await load(opts)).toEqual(resumed);
 });
+const directLive = {
+  ...run,
+  effectiveEnvName: null,
+  profiles: [],
+  aws: null,
+  direct: { phase: "running", boot: "01020304-5555-4666-a777-123456789abc" },
+} as const;
+const directIdle = {
+  ...directLive,
+  direct: { phase: "idle", boot: null },
+} as const;
+
+test("Direct shutdown observes idle published between open and stat", async () => {
+  const opts = await fixture();
+  await save({ ...opts, run: directLive });
+  expect(await directRunStopped(opts, directLive)).toBe(false);
+  const stopped = await directRunStopped(opts, directLive, {
+    afterOpen: () => save({ ...opts, expected: directLive, run: directIdle }),
+  });
+  expect(stopped).toBe(true);
+  expect(await load(opts)).toEqual(directIdle);
+});
+
+test.each([
+  "missing",
+  "alias",
+  "linked",
+  "mode",
+  "invalid",
+  "replaced",
+])("Direct shutdown refuses a %s publication without a second retry", async (fault) => {
+  const opts = await fixture();
+  await save({ ...opts, run: directLive });
+  let reopens = 0;
+  const publish = () =>
+    save({ ...opts, expected: directLive, run: directIdle });
+  await expectClosedRefusal(
+    directRunStopped(opts, directLive, {
+      afterOpen: async (path) => {
+        await publish();
+        if (fault === "missing") {
+          await rm(path);
+        } else if (fault === "alias") {
+          await rename(path, `${path}.other`);
+          await symlink(`${path}.other`, path);
+        } else if (fault === "linked") {
+          await link(path, `${path}.other`);
+        } else if (fault === "mode") {
+          await chmod(path, 0o644);
+        } else if (fault === "invalid") {
+          await writeFile(path, "{}");
+        }
+      },
+      beforeReopen: async () => {
+        reopens++;
+        if (fault === "replaced") {
+          await save({ ...opts, expected: directIdle, run: directIdle });
+        }
+      },
+    }),
+    "Native project run mapping"
+  );
+  expect(reopens).toBe(fault === "replaced" || fault === "invalid" ? 1 : 0);
+});
+
+test("Direct shutdown accepts only this boot or the same selection at idle", async () => {
+  const opts = await fixture();
+  await save({ ...opts, run: directLive });
+  const error = "Native project run mapping";
+  const otherBoot = {
+    ...directLive,
+    direct: {
+      ...directLive.direct,
+      boot: "11111111-5555-4666-a777-123456789abc",
+    },
+  };
+  await expectClosedRefusal(directRunStopped(opts, otherBoot), error);
+  await expectClosedRefusal(directRunStopped(opts, directIdle), error);
+  await save({ ...opts, expected: directLive, run: directIdle });
+  for (const change of [
+    { run: "e".repeat(32) },
+    { owner: "f".repeat(32) },
+    { planId: "1".repeat(64) },
+    { namespace: "2".repeat(64) },
+    { profiles: ["other"] },
+  ]) {
+    await expectClosedRefusal(
+      directRunStopped(opts, { ...directLive, ...change }),
+      error
+    );
+  }
+  expect(await directRunStopped(opts, directLive)).toBe(true);
+});
+
+test("Direct shutdown rejects a changed native home during publication", async () => {
+  const opts = await fixture();
+  await save({ ...opts, run: directLive });
+  await expectClosedRefusal(
+    directRunStopped(opts, directLive, {
+      afterOpen: () => save({ ...opts, expected: directLive, run: directIdle }),
+      beforeReopen: async () => {
+        await rename(opts.nativeHome, `${opts.nativeHome}-old`);
+        await mkdir(opts.nativeHome);
+      },
+    }),
+    "Native project run mapping"
+  );
+});
+
 test("concurrent admission has one publisher and state stays ignored", async () => {
   const opts = await fixture();
   const results = await Promise.allSettled([

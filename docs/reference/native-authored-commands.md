@@ -94,6 +94,20 @@ path or project detail. The two refusal columns are separate, stable contracts:
 | `run` | `run SERVICE -- COMMAND ARG...` through a ready foreground owner, closed stdin, no TTY, optional absolute `--workdir`; the service's managed env as `exec` gets it; member must have no mounts other than its own env launcher | The `exec` refusals in this column; source, persistent-data or env-file mounts, and env values that cannot be passed, refuse before the one-off effect | The `exec` refusals in this column |
 | `restart` | Stops the whole project and starts it again in its previous foreground or background mode. `--branch`, `--profile` and `--env` select the fresh generation. `--wait` is accepted and changes nothing. `--json` restarts detached through the launcher and prints one JSON result | Service subsets, `--target`, frontend recovery and other unsupported foreground options. An unconfirmed stop prevents startup. With nothing running and nothing retained, `restart` starts the project on the `next` branch. | `--detach` (no backend accepts it), `--recover`, a malformed `--target` or frontend recovery value |
 
+For a native-format project already running in a Direct VM, `up -d` and
+`up --json` can confirm the saved run without preparing the shared pool.
+This requires a matching installation with the Direct VM helpers. If Hack
+cannot confirm a running VM, the usual setup requirements still apply.
+To use `--refresh-images`, stop the project first. A running Direct VM
+refuses that flag with `E_USAGE`.
+
+Before reporting `alreadyRunning`, Hack checks every HTTPS route.
+The project host and any OAuth alias must match the live
+service, target port and listener. Adding the first route, removing a route
+or changing the listener can return `E_STARTUP_INCOMPLETE`. The running
+project keeps its data and configuration. Use the installation that started
+it to run `hack down` before applying route changes.
+
 Both backends remain experimental. This table records the refusal boundary of the
 current slices; it is not a parity claim against the Compose owner and does not
 report installed live acceptance.
@@ -308,7 +322,7 @@ point, so `up -d` and `up --json` report the same code, sentence and detail, and
 When the runtime refused to boot the VM for free disk, available memory or host
 state (`admission_rejected`), the message is the one a Compose-format start prints:
 "Native start refused (admission_rejected): the native VM was not started. Free disk
-is 56.4 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus
+is 56.4 GiB. The first pool start needs 58 GiB free (42 GiB for the VM's disks plus
 a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk
 space, then run the command again." `error.detail.admission.reasons` lists each
 reason with its byte counts, and `error.detail.nativeCode` is `admission_rejected`.
@@ -467,13 +481,18 @@ line.
 `hack open` and `hack open --json` resolve the address of a native-format project
 on the native engine from its configuration and the machine's native HTTPS
 selection (the environment, then the machine settings file, then the setup
-Caddy), the same inputs a start reads. They make no runtime request, read no
-saved run and start nothing, so the answer does not depend on whether the
-project runs. For the one route shape the native engine serves, the address is
-`https://<project hostname>` with the native HTTPS port unless that is 443: the
-value `ps` shows as `address` and `up -d` prints in its closing line for a ready
-run. `--json` prints `{ "url": "<address>" }`. With `--branch <name>` it is the
-branch instance's own address, `https://<name>.<project>.<domain>`.
+Caddy). A saved Direct VM run supplies its profiles and environment selection.
+The address is `https://<project hostname>` with the native HTTPS port unless
+that is 443. With `--branch <name>` the branch has its own address,
+`https://<name>.<project>.<domain>`.
+
+`hack open --json` reports the requested `url`, whether the service is
+`serving`, and the DNS result. It can report a URL for a stopped project
+without starting anything. For a running Direct VM, Hack checks the live
+boot, hostname, service, target port and HTTPS lease. If the service is
+running but Hack cannot confirm its listener, the reply says
+`"serving": false`. If service status is unavailable, it can say
+`"serving": "unknown"`.
 
 | Case | Result |
 | --- | --- |
@@ -482,7 +501,7 @@ branch instance's own address, `https://<name>.<project>.<domain>`.
 | A route of another shape, an `open` preference, or a linked worktree's own branch instance without `--branch` | `E_NATIVE_PROJECT_UNSUPPORTED`: "This project has no address on the native engine yet: <reason>.", with the reason `hack up` and `config validate` give; exit 1 |
 | The machine has no native HTTPS | The same refusal, with "its route needs native HTTPS, which is not configured on this machine"; exit 1 |
 | Any other target, including `logs` and a full URL | `E_NATIVE_PROJECT_UNSUPPORTED`: the target is not the project's route; exit 1 |
-| `--prefer alias` | `E_USAGE`: the served route has no OAuth alias; `--prefer auto` and `--prefer dev` give the address |
+| `--prefer alias` | The OAuth alias if configured. Otherwise `E_USAGE`. Use `--prefer dev` for the project host. |
 | The configuration does not compile | `E_CONFIG_INVALID`, pointing to `hack config validate`; exit 1 |
 
 `open` does not check host processes or host bindings: a project that has a
@@ -495,6 +514,15 @@ saved run.
 [Source](../diagrams/native-open-address.mmd)
 
 ## Saved-run `ps`
+
+For a native-format project running in a Direct VM, `ps` and `status` use
+one live service observation. To display an HTTPS address, Hack also
+compiles the selected route and verifies the existing listener. A stale
+registry hostname, a missing lease or a changed port leaves the service
+visible without an HTTPS address. These read-only checks also apply to
+the native rows of a mixed project listing in `hack status`.
+
+### Shared pool
 
 `ps` and `ps --json` issue one authenticated `observe` request for the exact
 saved project and explicit branch selection. Text output lists service, container,
@@ -898,13 +926,19 @@ multiple services and JSON formatting are unsupported. No shell is inserted.
 The command gets the same managed env as the service process: env-layer values,
 secrets and `env_ref` remaps for that service, resolved now with the env and
 profile selection the run started with, under the names startup delivers. Another
-service's values are never sent. The values travel only as the request's private
-stdin, through the owner to the service's env launcher, which reads them from that
-exec's own stdin; they never appear in arguments, logs, receipts or errors. The
-owner rechecks its selection before each Engine step until the values are
+service's values are never sent. With format 2, Hack authenticates the
+original layer, scope and key before applying any remap. Multiple
+destinations for one source count once in the startup fingerprint.
+The Rust CLI sends the values in a private request bound to the review,
+run and service. For terminal exec
+a separate socket carries the frame so the terminal stays available to
+the user. The owner delivers the values to the service's env launcher on
+private stdin. They never appear in arguments, logs, receipts or errors.
+The owner rechecks its selection before each Engine step until the values are
 released, so a selection that changes on the way never starts the command. A
 service without managed values, or a project without env layers, runs as before.
-A ready run whose project has env layers but whose selection is not recorded
+A ready run with env layers, including eligible local layers in the primary
+checkout, whose selection is missing
 (startup records it after readiness) refuses with `E_LIFECYCLE_FAILED` before
 anything is sent; retry once startup finishes, or run `hack restart`.
 If the service started without the env launcher (its env changed after `up`), its
@@ -1017,8 +1051,8 @@ no TTY is allocated.
 The command gets the same managed env as `exec`: env-layer values, secrets and
 `env_ref` remaps for that service, resolved now with the env and profile
 selection the run started with, under the names startup delivers. Another
-service's values are never sent. The values travel only as the request's private
-stdin to the owner. The owner runs the one-off behind the member's own env
+service's values are never sent. The owner receives a private request
+bound to the review, run and service. The owner runs the one-off behind the member's own env
 launcher: its entrypoint is the launcher, then the entrypoint the service
 started with, and the command replaces only the service's command, as Compose
 `run` does. The one-off mounts only that launcher, read-only, and is created with

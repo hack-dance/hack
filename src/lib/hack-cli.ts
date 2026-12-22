@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { cliExecutable } from "./cli-executable.ts";
 
 import { pathExists } from "./fs.ts";
 
@@ -45,7 +46,7 @@ export async function resolveHackInvocation(opts?: {
   // On Linux `process.execPath` is the resolved real path, so a unit or MCP
   // config written in this case names that exact (possibly versioned) file.
   if (main.startsWith("/$bunfs/") || main.includes("~BUN")) {
-    return { bin: opts?.execPath ?? process.execPath, args: [] };
+    return { bin: cliExecutable(opts?.execPath), args: [] };
   }
 
   const argv0 = process.argv[0];

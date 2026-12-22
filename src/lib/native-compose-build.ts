@@ -8,7 +8,7 @@ const TOKEN = /^[a-f0-9]{32}$/;
 const IMAGE = /^sha256:[a-f0-9]{64}$/;
 const ENGINE = /^[A-Za-z0-9:-]{1,128}$/;
 const UNSAFE_PATH = /[\0\r\n]/;
-const IMAGE_FORMAT =
+export const NATIVE_COMPOSE_BUILD_IMAGE_FORMAT =
   '{"id":{{json .Id}},"version":{{json (index .Config.Labels "io.hack.native-config.version")}},"instance":{{json (index .Config.Labels "io.hack.native-config.instance")}},"owner":{{json (index .Config.Labels "io.hack.native-config.owner")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"kind":{{json (index .Config.Labels "io.hack.native-config.workload")}}}';
 
 export class NativeComposeBuildError extends Error {
@@ -303,7 +303,13 @@ async function image(
   let value: unknown;
   try {
     value = JSON.parse(
-      await probe(["image", "inspect", intent.tag, "--format", IMAGE_FORMAT])
+      await probe([
+        "image",
+        "inspect",
+        intent.tag,
+        "--format",
+        NATIVE_COMPOSE_BUILD_IMAGE_FORMAT,
+      ])
     );
   } catch {
     throw new NativeComposeBuildError();

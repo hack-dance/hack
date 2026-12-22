@@ -95,12 +95,29 @@ async function stagedCliHandshake(cli: string): Promise<string | null> {
  */
 export async function verifyStagedReleaseCompanions(opts: {
   readonly cli: string;
+  readonly requireHandshake?: boolean;
+  readonly compatibilityCli?: string | null;
   readonly supervisor: string | null;
   readonly compiler: string | null;
 }): Promise<void> {
   const expected = await stagedCliHandshake(opts.cli);
   if (expected === null) {
+    if (opts.requireHandshake) {
+      throw new Error(
+        "Rust release CLI did not complete the companion handshake. Installation unchanged."
+      );
+    }
     return;
+  }
+  // The Rust CLI now answers directly. Preserve the staged handler check
+  // even if both executables report the same public release version.
+  if (
+    opts.compatibilityCli &&
+    (await stagedCliHandshake(opts.compatibilityCli)) !== expected
+  ) {
+    throw new Error(
+      "Compatibility CLI does not match the Rust lifecycle protocol. Installation unchanged."
+    );
   }
   const actualSupervisor = opts.supervisor
     ? await outputOf([opts.supervisor, "--version"])

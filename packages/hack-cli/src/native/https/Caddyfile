@@ -1,0 +1,41 @@
+{
+ admin @ADMIN@
+ persist_config off
+ skip_install_trust
+ auto_https disable_redirects
+ grace_period 1s
+ on_demand_tls {
+  permission http http://127.0.0.1:@PERMISSION@/ask
+ }
+ servers {
+  strict_sni_host on
+ }
+}
+http://127.0.0.1:@PERMISSION@ {
+ bind 127.0.0.1
+ route {
+  @permission path /ask
+  reverse_proxy @permission @AUTHORITY@
+  respond 404
+ }
+}
+https://:@HTTPS@ {
+ bind 127.0.0.1
+ tls internal {
+  on_demand
+ }
+ route {
+  vars native_probe {http.request.header.X-Hack-Probe-Request}
+  request_header -X-Hack-Probe-Request
+  request_header -X-Hack-Endpoint
+  forward_auth @AUTHORITY@ {
+   uri /route?
+   copy_headers X-Hack-Endpoint
+  }
+  reverse_proxy unix/{http.request.header.X-Hack-Endpoint} {
+   header_up Host {hostport}
+   header_up -X-Hack-Endpoint
+   header_down X-Hack-Upstream-Proof {http.vars.native_probe}
+  }
+ }
+}

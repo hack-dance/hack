@@ -239,7 +239,6 @@ import {
 } from "../templates.ts";
 import { display } from "../ui/display.ts";
 import { dockerComposeLogsPretty } from "../ui/docker-logs.ts";
-import { ensureBundledGumInstalled } from "../ui/gum.ts";
 import {
   captureLoggedProblems,
   logger,
@@ -1270,32 +1269,8 @@ async function ensureOptionalInstallDependencies(opts: {
   readonly installBrewDeps: boolean;
   readonly spinner: ReturnType<typeof spinner>;
 }): Promise<void> {
-  await ensureManagedGum({ spinner: opts.spinner });
   await ensureManagedMutagen({ spinner: opts.spinner });
   await ensureMacInstallDependencies(opts.installBrewDeps);
-}
-
-async function ensureManagedGum(opts: {
-  readonly spinner: ReturnType<typeof spinner>;
-}): Promise<void> {
-  opts.spinner.start("Ensuring gum…");
-  const gum = await ensureBundledGumInstalled();
-  if (gum.ok) {
-    opts.spinner.stop(
-      gum.installed ? "Installed bundled gum" : "gum already installed"
-    );
-    return;
-  }
-
-  const systemGum = Bun.which("gum");
-  opts.spinner.stop(
-    systemGum ? "gum available on PATH" : "gum not installed (optional)"
-  );
-  if (gum.reason === "failed") {
-    logger.warn({
-      message: `gum install failed: ${gum.message ?? "unknown error"}`,
-    });
-  }
 }
 
 async function ensureManagedMutagen(opts: {

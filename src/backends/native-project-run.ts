@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import {
   link,
   lstat,
@@ -13,6 +13,7 @@ import {
   unlink,
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
 import {
@@ -49,6 +50,8 @@ const AWS_PROFILE = /^[A-Za-z0-9_+=,.@-]{1,128}$/;
 const AWS_REGION = /^[a-z]{2}(?:-[a-z]+)+-\d+$/;
 const CONTROL = /[\x00-\x1f\x7f]/;
 export type NativeProjectRun = {
+  /** Present only for a per-project VM. Persist the enrollment across down. */
+  readonly direct?: DirectProjectBinding;
   /** Absent on foreground and legacy runs. */
   readonly detached?: true;
   readonly run: string;
@@ -81,6 +84,27 @@ export type NativeProjectRun = {
    */
   readonly baseOnlyEnvironment?: true;
 };
+export type DirectProjectBinding =
+  | { readonly phase: "reserving" | "idle" | "starting"; readonly boot: null }
+  | { readonly phase: "running"; readonly boot: string };
+
+function validDirect(value: unknown): value is DirectProjectBinding {
+  if (!isRecord(value) || Object.keys(value).sort().join() !== "boot,phase") {
+    return false;
+  }
+  if (value.phase === "running") {
+    return typeof value.boot === "string" && DIRECT_BOOT.test(value.boot);
+  }
+  return (
+    value.boot === null &&
+    (value.phase === "reserving" ||
+      value.phase === "idle" ||
+      value.phase === "starting")
+  );
+}
+
+const DIRECT_BOOT = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+
 /** The startup environment markers a run mapping can carry; at most one is set. */
 export type NativeRunEnvironmentMarkers = Pick<
   NativeProjectRun,
@@ -316,6 +340,7 @@ const LEGACY_KEY_SETS = [
 const SELECTED_KEYS =
   "aws,effectiveEnvName,namespace,owner,planId,profiles,run";
 const OPTIONAL_KEYS = new Set([
+  "direct",
   "detached",
   "baseOnlyEnvironment",
   "gcloud",
@@ -339,10 +364,16 @@ function validEnvironmentMarkers(value: Record<string, unknown>): boolean {
     (!(unmanaged || baseOnly) || typeof value.effectiveEnvName === "string")
   );
 }
-function valid(value: unknown): value is NativeProjectRun {
+export function validNativeProjectRun(
+  value: unknown
+): value is NativeProjectRun {
   return (
     isRecord(value) &&
     validKeys(value) &&
+    (!Object.hasOwn(value, "direct") ||
+      (validDirect(value.direct) &&
+        value.aws === null &&
+        !Object.hasOwn(value, "gcloud"))) &&
     (!Object.hasOwn(value, "detached") || value.detached === true) &&
     (!Object.hasOwn(value, "gcloud") || validGcloud(value.gcloud)) &&
     (!Object.hasOwn(value, "runtimeMetadata") ||
@@ -397,13 +428,63 @@ async function scope(opts: NativeProjectRunScope) {
     homeIdentity: await directory(nativeHome),
   };
 }
-async function read(path: string): Promise<unknown> {
+type StopObservation = {
+  /** @internal Inject a publication at the open/stat boundary in tests. */
+  readonly afterOpen?: (path: string) => Promise<void>;
+  /** @internal Change the published name before the single reopen. */
+  readonly beforeReopen?: (path: string) => Promise<void>;
+};
+
+function privateMapping(info: Stats) {
+  return (
+    info.isFile() &&
+    info.uid === process.getuid?.() &&
+    (info.mode & 0o777) === 0o600 &&
+    info.size > 0 &&
+    info.size <= LIMIT
+  );
+}
+
+/** An external down can rename idle over running after the observer opens
+ * running. Never parse the unlinked file. Pin the new name once and require
+ * a stable private read of that inode. Writers and other readers never retry. */
+async function readStopReplacement(
+  path: string,
+  previous: Stats,
+  stop: StopObservation
+) {
+  const named = await lstat(path);
+  if (
+    !privateMapping(named) ||
+    named.nlink !== 1 ||
+    (named.dev === previous.dev && named.ino === previous.ino)
+  ) {
+    throw refused();
+  }
+  await stop.beforeReopen?.(path);
+  const { identity, value } = await readRecoveryFile(path);
+  if (identity.dev !== named.dev || identity.ino !== named.ino) {
+    throw refused();
+  }
+  return value;
+}
+
+async function read(path: string, stop?: StopObservation): Promise<unknown> {
   const fd = await open(
     path,
     constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW
   );
   try {
+    if (stop?.afterOpen) {
+      await stop.afterOpen(path);
+    }
     const stat = await fd.stat();
+    if (stop && !privateMapping(stat)) {
+      throw refused();
+    }
+    if (stop && stat.nlink === 0) {
+      return await readStopReplacement(path, stat, stop);
+    }
     if (
       !stat.isFile() ||
       stat.nlink !== 1 ||
@@ -548,9 +629,20 @@ export async function nativeRestartOperationLock(
   return { root: p.root, lock: `${p.lock}.operation` };
 }
 /** Serialize cleanup and replacement hooks; uncertain abandoned ownership requires inspection. */
-export async function withNativeRestartLock<T>(
+export function withNativeRestartLock<T>(
   opts: NativeProjectRunScope,
   action: (release: () => Promise<void>) => Promise<T>
+): Promise<T> {
+  return withVerifiedNativeRestartLock(opts, action);
+}
+
+/** Keep the directory open across external work and verify it before effects. */
+export async function withVerifiedNativeRestartLock<T>(
+  opts: NativeProjectRunScope,
+  action: (
+    release: () => Promise<void>,
+    verify: () => Promise<void>
+  ) => Promise<T>
 ): Promise<T> {
   const { lock } = await nativeRestartOperationLock(opts);
   try {
@@ -560,15 +652,16 @@ export async function withNativeRestartLock<T>(
       "Native restart is already owned or was interrupted; inspect the pending restart before recovery."
     );
   }
+  const held = await heldDirectory(lock);
   let released = false;
   const release = async () => {
     if (!released) {
-      await rmdir(lock);
       released = true;
+      await releaseHeldDirectory(lock, held);
     }
   };
   try {
-    return await action(release);
+    return await action(release, held.verify);
   } finally {
     await release();
   }
@@ -752,7 +845,7 @@ function record(value: unknown, identity: unknown): NativeProjectRun {
     !isRecord(value) ||
     value.version !== 1 ||
     JSON.stringify(value.scope) !== JSON.stringify(identity) ||
-    !valid(value.run)
+    !validNativeProjectRun(value.run)
   ) {
     throw refused();
   }
@@ -805,14 +898,7 @@ async function readRecoveryFile(path: string): Promise<{
   );
   try {
     const before = await fd.stat();
-    if (
-      !before.isFile() ||
-      before.nlink !== 1 ||
-      before.size < 1 ||
-      before.size > LIMIT ||
-      before.uid !== process.getuid?.() ||
-      (before.mode & 0o777) !== 0o600
-    ) {
+    if (!privateMapping(before) || before.nlink !== 1) {
       throw refused();
     }
     const bytes = Buffer.alloc(before.size);
@@ -912,7 +998,7 @@ function oldMapping(
     !isRecord(value) ||
     Object.keys(value).sort().join() !== "run,scope,version" ||
     value.version !== 1 ||
-    !valid(value.run) ||
+    !validNativeProjectRun(value.run) ||
     !isRecord(value.scope) ||
     Object.keys(value.scope).sort().join() !== SCOPE_KEYS
   ) {
@@ -1481,7 +1567,7 @@ function foreignHomeMapping(
     !isRecord(value) ||
     Object.keys(value).sort().join() !== "run,scope,version" ||
     value.version !== 1 ||
-    !valid(value.run) ||
+    !validNativeProjectRun(value.run) ||
     !isRecord(value.scope) ||
     Object.keys(value.scope).sort().join() !== SCOPE_KEYS
   ) {
@@ -2396,6 +2482,36 @@ export async function loadNativeProjectRun(
     throw (await foreignHomeRefusal(opts)) ?? refused();
   }
 }
+
+/** Only the exact running selection can acknowledge its transition to idle.
+ * The other CLI may serialize those same fields in a different order. */
+export async function directRunStopped(
+  opts: NativeProjectRunScope,
+  run: NativeProjectRun,
+  observation: StopObservation = {}
+): Promise<boolean> {
+  if (run.direct?.phase !== "running") {
+    throw refused();
+  }
+  const idle = { ...run, direct: { phase: "idle", boot: null } };
+  try {
+    const p = await paths(opts, false);
+    const current = record(await read(p.file, observation), p.identity);
+    if (isDeepStrictEqual(current, run)) {
+      return false;
+    }
+    if (
+      isDeepStrictEqual(current, idle) &&
+      isDeepStrictEqual(await paths(opts, false), p)
+    ) {
+      return true;
+    }
+  } catch {
+    throw refused();
+  }
+  throw refused();
+}
+
 /** Publish a new owner once, or replace its exact stopped mapping after restore. */
 export async function saveNativeProjectRun(
   opts: NativeProjectRunScope & {
@@ -2404,7 +2520,7 @@ export async function saveNativeProjectRun(
   }
 ): Promise<void> {
   try {
-    if (!valid(opts.run)) {
+    if (!validNativeProjectRun(opts.run)) {
       throw refused();
     }
     const p = await paths(opts, true);
@@ -2414,12 +2530,16 @@ export async function saveNativeProjectRun(
     try {
       if (opts.expected) {
         const current = record(await read(p.file), p.identity);
+        const newDirectRun =
+          current.direct?.phase === "idle" &&
+          opts.run.direct?.phase === "starting";
         if (
           JSON.stringify(current) !== JSON.stringify(opts.expected) ||
-          current.run !== opts.run.run ||
+          Boolean(current.direct) !== Boolean(opts.run.direct) ||
+          (!newDirectRun && current.run !== opts.run.run) ||
           current.owner !== opts.run.owner ||
           current.namespace !== opts.run.namespace ||
-          current.planId !== opts.run.planId
+          (!newDirectRun && current.planId !== opts.run.planId)
         ) {
           throw refused();
         }
@@ -2451,6 +2571,10 @@ export async function saveNativeProjectRun(
 export async function removeNativeProjectRun(
   opts: NativeProjectRunScope & { readonly expected: NativeProjectRun }
 ): Promise<void> {
+  // Pool cleanup has no authority to retire a direct volume enrollment.
+  if (opts.expected.direct) {
+    throw refused();
+  }
   try {
     const p = await paths(opts, false);
     await mkdir(p.lock, { mode: 0o700 });

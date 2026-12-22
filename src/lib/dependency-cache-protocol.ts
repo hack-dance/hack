@@ -1,3 +1,4 @@
+import installerTemplate from "./dependency-cache.sh.in" with { type: "text" };
 import { isRecord } from "./guards.ts";
 
 const PROTOCOL = "hack.dependencies.cache-protocol";
@@ -207,64 +208,23 @@ export function createDependencyCacheProtocol(opts: {
         `[ "\${${index + 1}}" = ${quote(argument)} ] || reject_command`
     )
     .join("\n  ");
-  const script = `#!/bin/sh
-set -eu
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export PATH
-reject_command() { printf '%s\\n' 'Dependency cache command override refused; use the declared initializer command.' >&2; exit 64; }
-validate_command() {
-  [ "$#" -eq ${opts.service.command.length} ] || reject_command
-  ${commandChecks}
-}
-validate_command "$@"
-umask 077
-phase() { printf '%s\\n' "HACK_DEPENDENCY_PHASE_V1 $1"; }
-fail() { phase failed; printf '%s\\n' 'Dependency cache incomplete or invalid; bump hack.dependencies.cache-generation to use a new volume.' >&2; exit 74; }
-command -v flock >/dev/null 2>&1 || fail
-command -v cmp >/dev/null 2>&1 || fail
-command -v env >/dev/null 2>&1 || fail
-cache=${quote(target)}
-meta="$cache/.hack-dependency-cache-v1"
-[ -d "$cache" ] && [ ! -L "$cache" ] || fail
-if ! mkdir "$meta" 2>/dev/null; then
-  [ -d "$meta" ] && [ ! -L "$meta" ] || fail
-fi
-[ ! -L "$meta/lock" ] || fail
-if [ ! -e "$meta/lock" ]; then
-  (set -C; : > "$meta/lock") 2>/dev/null || [ -f "$meta/lock" ] || fail
-fi
-[ -f "$meta/lock" ] && [ ! -L "$meta/lock" ] || fail
-exec 9>>"$meta/lock"
-phase waiting
-waited=0
-until flock -n 9; do
-  [ "$waited" -lt 60 ] || fail
-  sleep 1 || fail
-  waited=$((waited + 1))
-done
-for marker in attempt ready ready.pending; do
-  [ ! -L "$meta/$marker" ] || fail
-  if [ -e "$meta/$marker" ]; then [ -f "$meta/$marker" ] || fail; fi
-done
-expected() { printf '%s\\n' 'locked-v1' ${quote(opts.fingerprint)}; }
-if [ -e "$meta/ready" ] || [ -L "$meta/ready" ]; then
-  [ -f "$meta/ready" ] && [ ! -L "$meta/ready" ] || fail
-  expected | cmp -s - "$meta/ready" || fail
-  phase ready
-  printf '%s\\n' 'Dependency cache ready (locked-v1).'
-  exit 0
-fi
-[ ! -e "$meta/attempt" ] && [ ! -L "$meta/attempt" ] || fail
-[ ! -e "$meta/ready.pending" ] && [ ! -L "$meta/ready.pending" ] || fail
-(set -C; : > "$meta/attempt") || fail
-phase installing
-env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp "$@" || fail
-phase verifying
-env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp ${verify.map(quote).join(" ")} || fail
-(set -C; expected > "$meta/ready.pending") || fail
-mv "$meta/ready.pending" "$meta/ready" || fail
-phase ready
-printf '%s\\n' 'Dependency cache initialized (locked-v1).'
-`;
+  const substitutions: Record<string, string> = {
+    COUNT: String(opts.service.command.length),
+    CHECKS: commandChecks,
+    TARGET: quote(target),
+    FINGERPRINT: quote(opts.fingerprint),
+    VERIFY: verify.map(quote).join(" "),
+  };
+  // Substitute in one pass. An argument may itself contain placeholder text.
+  const script = installerTemplate.replace(
+    /@@([A-Z]+)@@/g,
+    (_, key: string) => {
+      const value = substitutions[key];
+      if (value === undefined) {
+        throw invalid();
+      }
+      return value;
+    }
+  );
   return { entrypoint: ["/bin/sh", opts.scriptPath], script, target, verify };
 }

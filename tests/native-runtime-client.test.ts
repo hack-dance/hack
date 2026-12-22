@@ -1181,11 +1181,11 @@ test("HACK-3001: a refused start says each reason with its numbers and never the
         required_bytes: 10 * GIB,
         basis: "free-plus-file-cache-estimate",
       },
-      "Available memory is 6.2 GiB (free plus file cache); a native start needs 10 GiB.",
+      "Available memory is 6.2 GiB (free plus file cache). The pool needs 10 GiB.",
     ],
     [
       { kind: "memory_pressure", state: "critical" },
-      "macOS reports critical memory pressure; a native start needs it to ease first.",
+      "macOS reports critical memory pressure.",
     ],
     [
       { kind: "load" },
@@ -1199,16 +1199,10 @@ test("HACK-3001: a refused start says each reason with its numbers and never the
         basis: "new-pool-storage-overlay-host-reserve",
         existing_pool_required_bytes: 16 * GIB,
       },
-      "Free disk is 55.5 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB.",
+      "Free disk is 55.5 GiB. The first pool start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB.",
     ],
-    [
-      { kind: "thermal" },
-      "macOS reports a thermal or performance warning; a native start needs none.",
-    ],
-    [
-      { kind: "swap" },
-      "macOS swapped memory out while the start was being checked; a native start needs a host that is not swapping.",
-    ],
+    [{ kind: "thermal" }, "macOS reports a thermal or performance warning."],
+    [{ kind: "swap" }, "macOS swapped memory out during the startup check."],
   ];
   for (const [reason, sentence] of reasons) {
     const error = await refused({ version: 1, reasons: [reason] });
@@ -1291,8 +1285,7 @@ test("HACK-3001: reasons belong to a refused admission only", () => {
       admission,
     })
   ).toEqual({
-    message:
-      "macOS reports a thermal or performance warning; a native start needs none.",
+    message: "macOS reports a thermal or performance warning.",
   });
   // Any other code ignores the field, and its unfixed message stays unprinted.
   expect(

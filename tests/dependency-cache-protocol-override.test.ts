@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { YAML } from "bun";
@@ -86,6 +86,17 @@ test("explicit protocol generates wrapper mount and identity changes for generat
   expect(await Bun.file(mount.source).text()).toContain(
     first.fingerprint ?? "missing"
   );
+  const overridePath = first.overridePath ?? "";
+  expect((await stat(overridePath)).mode & 0o777).toBe(0o600);
+  expect((await stat(mount.source)).mode & 0o777).toBe(0o644);
+  await chmod(mount.source, 0o600);
+  await f.run();
+  expect((await stat(mount.source)).mode & 0o777).toBe(0o644);
+  expect((await stat(overridePath)).mode & 0o777).toBe(0o600);
+  await chmod(mount.source, 0o600);
+  await link(mount.source, `${mount.source}.alias`);
+  await expect(f.run()).rejects.toThrow("installer has changed");
+  expect((await stat(mount.source)).mode & 0o777).toBe(0o600);
   f.labels["hack.dependencies.cache-generation"] = "1";
   const second = await f.run();
   expect(second.fingerprint).not.toBe(first.fingerprint);

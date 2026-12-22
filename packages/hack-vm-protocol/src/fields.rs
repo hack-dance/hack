@@ -334,7 +334,8 @@ checked!(FileMode, U32, |n: &u32| (*n & 0o600) == 0o600
     && (*n & !0o770) == 0);
 checked!(ContainerTimeoutMs, U32, |n: &u32| (1..=600_000).contains(n));
 checked!(MaxOutputBytes, U32, |n: &u32| *n <= super::MAX_FRAME as u32);
-checked!(ContainerGraceMs, U32, |n: &u32| *n <= 60_000);
+checked!(ContainerGraceMs, U32, |n: &u32| *n
+    <= crate::MAX_CONTAINER_GRACE_MS);
 checked!(ForwardVsockPort, U32, |n: &u32| (1024..=65535).contains(n)
     && *n != 5000);
 checked!(TcpPort, U16, |n: &u16| *n >= 1);

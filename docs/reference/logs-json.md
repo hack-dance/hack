@@ -42,7 +42,12 @@ Every line has `type` and `ts` (ISO 8601). Lines also carry `backend`
 | `end` | Always the last line of a stream that finished. | `reason`, and sometimes `phase`, `message` |
 
 Only the `start` line has `schema`. A stream that stops without an `end` line
-was interrupted, for example because the reader stopped the process.
+was interrupted, for example because the reader stopped the process. A
+finite Compose read waits for both output streams and the process exit.
+If Docker reports that its logging driver cannot read logs and the local
+logging stack is off, an implicit snapshot can emit a Loki `error` inside
+the Compose stream. It then closes with `exit:1`. An explicit `--compose`
+keeps the original Docker diagnostic and exit status.
 
 `end.reason` is `eof` when the backend finished cleanly, `closed` when a Loki
 follow closed cleanly, `exit:<n>` when the backend process exited with status
@@ -72,12 +77,17 @@ settings. If an overlay specifies a separate Docker config, Logs uses its
 context and TLS paths with the launcher's plugin directories. Application
 values from the project overlay are excluded from the Docker log process.
 
-- `--services a,b`: only these services. A service given as the argument is
-  added to the list. On Compose, persistent `hack up` processes in the list are
-  read from the lifecycle log, and the other names are passed to
-  `docker compose logs`. On Loki they build the selector. `--services` does
-  not choose a backend; it works with `--compose` and `--loki`. Native logs do
-  not accept it yet: pass one service as the argument.
+- `--services a,b` selects services. Hack adds a positional service to
+  the list. Compose reads persistent processes from the lifecycle log
+  and sends the remaining declared services to Docker. An unknown name
+  goes to Docker only when no lifecycle state or log exists and the
+  command is reading a snapshot. Loki uses the list to build its selector.
+  For native logs, pass one service as the argument.
+- For a lifecycle log, `--tail` counts lines before service and time
+  filtering. The entry keeps the original message in both `message` and
+  `raw`. With `--follow`, Hack waits for a missing file. A mixed stream
+  finishes when Docker exits and its output drains. A lifecycle-only
+  stream keeps waiting until you stop it.
 - `--max-line-bytes <n>`: keep at most `n` UTF-8 bytes of each entry's
   `message` and `raw`, cutting on a character boundary. A cut entry has
   `truncated: true` and no `fields`. `n` is a whole number from 1 to 1,048,576.
@@ -92,6 +102,13 @@ stream. With `--json` it is one standard envelope on stdout and a nonzero exit:
 ```json
 { "ok": false, "error": { "code": "E_USAGE", "message": "--max-line-bytes requires a whole number from 1 to 1048576." } }
 ```
+
+With `--expect-compose-project`, Hack checks the saved Docker connection
+before and after listing containers. A stale project key, an incomplete
+listing or a selected container with unknown or foreign ownership gives
+`E_COMPOSE_FAILED`. A saved Docker connection or daemon mismatch gives
+`E_USAGE`. These refusals precede the `start` event, even if the requested
+service only writes to the lifecycle log.
 
 On the native backend (`HACK_RUNTIME_BACKEND=native`), a refused follow keeps
 stdout for stream lines only: the same envelope, as one line, goes to stderr.

@@ -43,19 +43,19 @@ const RUNTIME_REASONS = [
 
 const SENTENCES = [
   "The native engine needs an Apple Silicon Mac.",
-  "Available memory is 6.2 GiB (free plus file cache); a native start needs 10 GiB.",
-  "macOS reports critical memory pressure; a native start needs it to ease first.",
+  "Available memory is 6.2 GiB (free plus file cache). The pool needs 10 GiB.",
+  "macOS reports critical memory pressure.",
   "The one-minute load is at or above this profile's ceiling.",
-  "Free disk is 55.5 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB.",
-  "macOS reports a thermal or performance warning; a native start needs none.",
-  "macOS swapped memory out while the start was being checked; a native start needs a host that is not swapping.",
+  "Free disk is 55.5 GiB. The first pool start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB.",
+  "macOS reports a thermal or performance warning.",
+  "macOS swapped memory out during the startup check.",
 ];
 
 function read(reasons: readonly unknown[], version: unknown = 1) {
   return readNativeAdmissionRefusal({ version, reasons });
 }
 
-test("each reason the runtime can send reads into one sentence with its numbers", () => {
+test("each startup refusal names its cause and keeps the measured numbers", () => {
   const refusal = read(RUNTIME_REASONS);
   expect(refusal?.reasons.map((reason) => reason.kind)).toEqual(
     RUNTIME_REASONS.map((reason) => reason.kind)
@@ -105,9 +105,7 @@ test("the other budgets and pressure levels have their own sentences", () => {
       required_bytes: 16 * GIB,
       basis: "verified-stopped-owned-pool-host-reserve",
     })
-  ).toBe(
-    "Free disk is 12 GiB; a native start with the VM in place needs 16 GiB free."
-  );
+  ).toBe("Free disk is 12 GiB. Starting the existing pool needs 16 GiB free.");
   expect(
     sentence({
       kind: "disk",
@@ -115,9 +113,7 @@ test("the other budgets and pressure levels have their own sentences", () => {
       required_bytes: 16 * GIB,
       basis: "verified-live-owned-pool-host-reserve",
     })
-  ).toBe(
-    "Free disk is 12 GiB; a native start with the VM in place needs 16 GiB free."
-  );
+  ).toBe("Free disk is 12 GiB. Starting the existing pool needs 16 GiB free.");
   expect(
     sentence({
       kind: "disk",
@@ -125,7 +121,7 @@ test("the other budgets and pressure levels have their own sentences", () => {
       required_bytes: 58 * GIB,
       basis: FIRST_START,
     })
-  ).toBe("Free disk is 30 GiB; the first native start needs 58 GiB free.");
+  ).toBe("Free disk is 30 GiB. The first pool start needs 58 GiB free.");
   expect(
     sentence({
       kind: "disk",
@@ -143,10 +139,10 @@ test("the other budgets and pressure levels have their own sentences", () => {
     })
   ).toBe("Free memory is 1 GiB; the research profile needs 2 GiB.");
   expect(sentence({ kind: "memory_pressure", state: "warning" })).toBe(
-    "macOS reports memory pressure at the warning level; this profile needs normal pressure."
+    "macOS reports elevated memory pressure. This profile requires normal pressure."
   );
   expect(sentence({ kind: "memory_pressure", state: "unknown" })).toBe(
-    "macOS memory pressure could not be read; a native start needs a known level."
+    "Hack could not read the memory pressure level required by this profile."
   );
 });
 
@@ -166,7 +162,7 @@ test("an amount just under a requirement never prints as the requirement", () =>
     },
   ]);
   expect(refusal && nativeAdmissionRefusalText(refusal)).toStartWith(
-    "Free disk is 57.9 GiB; the first native start needs 58 GiB free"
+    "Free disk is 57.9 GiB. The first pool start needs 58 GiB free"
   );
 });
 

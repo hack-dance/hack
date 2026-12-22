@@ -439,7 +439,20 @@ fn content_generation_is_immutable_and_excludes_managed_environment() {
         "do-not-transfer",
     )
     .unwrap();
-    fs::write(fixture.project.join("app.txt"), "revision A").unwrap();
+    // The cheap plan identifies metadata. A content revision also includes
+    // file bytes. Select the clock explicitly so a coarse filesystem tick
+    // cannot silently turn the changed-metadata case into an equal one.
+    let app = fixture.project.join("app.txt");
+    let write_at = |text: &str, seconds: u64| {
+        fs::write(&app, text).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&app)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    };
+    write_at("revision A", 1_000_000_000);
     let plan = fixture.plan();
     let captured = project::snapshot::capture(
         &fixture.project,
@@ -454,7 +467,23 @@ fn content_generation_is_immutable_and_excludes_managed_environment() {
             .iter()
             .any(|e| e.path.contains("hack.env"))
     );
-    fs::write(fixture.project.join("app.txt"), "revision B").unwrap();
+    write_at("revision B", 1_000_000_000);
+    let same_metadata = project::snapshot::capture(
+        &fixture.project,
+        &Default::default(),
+        &plan.plan.source_selection.metadata_sha256,
+    )
+    .unwrap();
+    assert_ne!(
+        captured.receipt().revision,
+        same_metadata.receipt().revision
+    );
+    let (_, updated) = same_metadata
+        .files()
+        .find(|(e, _)| e.path == "app.txt")
+        .unwrap();
+    assert_eq!(updated, b"revision B");
+    write_at("revision B", 1_000_000_010);
     let (_, bytes) = captured.files().find(|(e, _)| e.path == "app.txt").unwrap();
     assert_eq!(bytes, b"revision A");
     assert!(

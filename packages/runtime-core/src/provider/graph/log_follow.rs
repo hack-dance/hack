@@ -1,6 +1,46 @@
 //! Following observes an admitted graph; it never takes a provider or graph lease.
 use crate::{Candidate, CandidateError};
 
+/// A bounded fragment from an admitted log reader. A chunk contains at most
+/// 4096 bytes and can end in the middle of a UTF-8 sequence or a log line.
+/// Attached is sent only after the Engine has accepted the selected stream.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LogFragment<'a> {
+    Attached,
+    Chunk {
+        stderr: bool,
+        timestamp: Option<&'a str>,
+        bytes: &'a [u8],
+    },
+}
+
+/// The linked CLI receives the same authorized stream as the standalone
+/// reader, without a base64 / JSON round trip. A caller must pin the container
+/// as well as the run, owner, plan and namespace. There is no reselection.
+pub fn follow_native_logs(
+    candidate: &Candidate,
+    options: &LogFollowOptions<'_>,
+    accept: impl FnMut(LogFragment<'_>) -> std::io::Result<()>,
+) -> Result<(), CandidateError> {
+    options.validate()?;
+    if !options.native || options.selection_only || options.expected_container.is_none() {
+        return Err(changed());
+    }
+    #[cfg(all(target_os = "macos", feature = "native-config-plan"))]
+    {
+        super::native::follow_logs(
+            candidate,
+            options,
+            &mut crate::provider::engine::log_follow::Linked(accept),
+        )
+    }
+    #[cfg(not(all(target_os = "macos", feature = "native-config-plan")))]
+    {
+        let _ = (candidate, accept);
+        Err(changed())
+    }
+}
+
 /// Exact saved frontend selection. No source, environment or replay authority.
 pub struct LogFollowOptions<'a> {
     pub run: &'a str,
@@ -77,7 +117,7 @@ pub fn follow_logs(
     {
         if options.native {
             #[cfg(feature = "native-config-plan")]
-            return super::native::follow_logs(candidate, options);
+            return super::native::follow_logs(candidate, options, &mut std::io::stdout().lock());
             #[cfg(not(feature = "native-config-plan"))]
             return Err(changed());
         }
@@ -169,6 +209,7 @@ fn imported(candidate: &Candidate, options: &LogFollowOptions<'_>) -> Result<(),
             observer.guest().verify()?;
             validate_state(state()?, &generation)
         },
+        &mut std::io::stdout().lock(),
     )
 }
 

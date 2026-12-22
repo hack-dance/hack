@@ -454,11 +454,15 @@ test("the adapter still refuses what is listed, and admits a route only with its
     start.match(/\.\.\.routeSource\(inputs, opts, persistent\),/g)
   ).toHaveLength(2);
   expect(start).toContain("hostProcesses: persistent,");
-  // The adapter refuses a route for an owner with host processes, and a
-  // host-process source (version 5) never carries the route fields.
+  // A pool process permit cannot publish. Only Direct can combine a
+  // process receipt with an admitted route. The Rust adapter tests cover
+  // both permits on the same input.
+  expect(source).toContain("owner.processes.is_some()");
+  expect(source).toContain("|| (host_lifecycle");
   expect(source).toContain(
-    "if publishing.is_some() && frontend.is_some_and(|owner| owner.processes.is_some()) {"
+    "publishing.is_some() && (!direct || route.is_none())"
   );
+  // A version 5 pool source still cannot carry route fields.
   const selection = await Bun.file(
     join(root, "packages/runtime-core/src/provider/graph/native/selection.rs")
   ).text();

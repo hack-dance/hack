@@ -72,12 +72,11 @@ export function offlineTagNotice(reply: unknown): string | undefined {
   return `${reason}, using the loaded image resolved ${time.toISOString()}`;
 }
 
-export async function pullNativeProjectImages(opts: {
+/** Both engines inspect the same overlay and profile-active services. */
+export async function prepareNativePullInput(opts: {
   readonly project: Project;
-  readonly runtime: NativeRuntimeSelection;
   readonly profiles: readonly string[];
-  readonly invoke?: typeof invokeNativeRuntime;
-}): Promise<readonly unknown[]> {
+}) {
   const input = await prepareNativeProjectInput({
     ...opts.project,
     profiles: opts.profiles,
@@ -87,13 +86,11 @@ export async function pullNativeProjectImages(opts: {
     env: process.env,
     projectDir: opts.project.projectDir,
   });
-  const adapted = await prepareNativeProjectAdaptation({
-    input,
-    path: selectNativeEnvFile({
-      selection: adaptation,
-      envName: input.effectiveEnvName,
-    }),
+  const path = selectNativeEnvFile({
+    selection: adaptation,
+    envName: input.effectiveEnvName,
   });
+  const adapted = await prepareNativeProjectAdaptation({ input, path });
   const specs = Object.entries(
     services(JSON.parse(adapted.normalizedComposeJson))
   ).flatMap(([name, spec]) =>
@@ -101,6 +98,16 @@ export async function pullNativeProjectImages(opts: {
       ? [[name, spec] as const]
       : []
   );
+  return { input: adapted, specs, adaptation: path };
+}
+
+export async function pullNativeProjectImages(opts: {
+  readonly project: Project;
+  readonly runtime: NativeRuntimeSelection;
+  readonly profiles: readonly string[];
+  readonly invoke?: typeof invokeNativeRuntime;
+}): Promise<readonly unknown[]> {
+  const { input: adapted, specs } = await prepareNativePullInput(opts);
   const seen = new Set<string>();
   const pins = new Map<string, string>();
   const results: unknown[] = [];
@@ -201,7 +208,7 @@ export async function pullNativeProjectImages(opts: {
     });
     refuseManagedSecretBuildArguments({
       builds,
-      managedSecretValues: input.managedSecretValues ?? [],
+      managedSecretValues: adapted.managedSecretValues ?? [],
     });
     bases = await nativeBuildBases({
       projectRoot: opts.project.projectRoot,

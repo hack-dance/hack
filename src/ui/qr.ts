@@ -1,7 +1,7 @@
+import { canPrompt } from "../lib/interactivity.ts";
 import { display } from "./display.ts";
-import { gumConfirm, isGumAvailable } from "./gum.ts";
 import { logger } from "./logger.ts";
-import { isTty } from "./terminal.ts";
+import { confirmPrompt } from "./prompts.ts";
 
 export function buildGatewayQrPayload(opts: {
   readonly baseUrl: string;
@@ -85,13 +85,13 @@ async function confirmSensitiveQr(opts: {
   if (opts.yes) {
     return true;
   }
-  if (!(isTty() && isGumAvailable())) {
+  if (!canPrompt()) {
     logger.error({
       message: `Refusing to print ${opts.label} QR in non-interactive mode. Re-run with --yes.`,
     });
     return false;
   }
-  const confirmed = await gumConfirm({
+  const confirmed = await confirmPrompt({
     prompt: `${opts.label} QR includes a token. Print it?`,
     default: false,
   });

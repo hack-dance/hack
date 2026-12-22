@@ -9,10 +9,10 @@ export const rendererCanary: BunPlugin = {
   name: "isolated-cli-renderer-loading-canary",
   setup(build) {
     build.onLoad(
-      { filter: /[/\\]src[/\\](?:commands[/\\]remote|tui[/\\]hack-tui)\.ts$/ },
+      { filter: /[/\\]src[/\\]commands[/\\](?:remote|tui)\.ts$/ },
       async ({ path }) => {
         const contents = await Bun.file(path).text();
-        const specifier = '"@opentui/core"';
+        const specifier = '"../ui/terminal-view.ts"';
         if (!contents.includes(specifier)) {
           throw new Error("Missing renderer import in loading control.");
         }

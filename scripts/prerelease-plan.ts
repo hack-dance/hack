@@ -38,6 +38,7 @@ import {
   type BundlePlatform,
   bundleArchiveName,
   COMPOSE_PAYLOAD,
+  compareCandidateVersions,
   composeOnly,
   digest,
   hostBundlePlatform,
@@ -64,6 +65,7 @@ export const PRERELEASE_PAYLOAD = [
   NATIVE_STORAGE_TOOL_FILE,
   NATIVE_STORAGE_TOOL_MANIFEST,
   "hack-cli",
+  "hack-cli-compat",
   "hack-v5",
   "provider-pins.json",
   "README.md",
@@ -94,6 +96,8 @@ export const PAYLOAD_MODES: Readonly<Record<string, number>> = {
   [NATIVE_STORAGE_TOOL_MANIFEST]: 0o600,
   "hack-config-compiler": 0o755,
   "hack-lifecycle-supervisor": 0o755,
+  "hack-cli": 0o755,
+  "hack-cli-compat": 0o755,
   "hack.project.schema.json": 0o600,
   "hack.local.schema.json": 0o600,
   "hack-vmm": 0o755,
@@ -228,6 +232,14 @@ export function prereleaseNotes({
   tag,
   source_revision: sourceRevision,
 }: Pick<PrereleasePlan, "tag" | "source_revision">) {
+  const managerChanges =
+    compareCandidateVersions(tag.slice(1), "5.0.0-next.38") > 0
+      ? [
+          "If your channel still uses the 5.0.0-next.38 manager or an earlier one, update it first. Older managers cannot install the new `hack-cli-compat` file. A fresh channel needs no extra step.",
+          "Stop the channel's runtimes. Download this release's standalone manager for your platform and verify it against `INSTALLER-SHA256SUMS` on macOS or `SHA256SUMS-linux` on Linux. Run that download with `--root <channel-root> upgrade-manager`, then retry the upgrade.",
+          `[Manager replacement instructions](https://github.com/hack-dance/hack/blob/${tag}/docs/guides/candidate-install.md#rollback-recovery-and-replacing-the-manager)`,
+        ]
+      : [];
   const envChanges =
     tag === "v5.0.0-next.17"
       ? [
@@ -240,6 +252,7 @@ export function prereleaseNotes({
   return [
     `Native macOS ARM64 candidate and Compose-only Linux (x86_64, arm64) candidate from ${sourceRevision}. Requires explicit opt-in; stable installation is unchanged.`,
     `Supported platform, unsupported platforms and capability limits: https://github.com/hack-dance/hack/blob/${tag}/docs/guides/prereleases.md#${PRERELEASE_SUPPORT_ANCHOR}`,
+    ...managerChanges,
     ...envChanges,
   ].join("\n\n");
 }

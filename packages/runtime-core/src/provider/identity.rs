@@ -1,4 +1,6 @@
 //! Strict native process and disk identities; no PID-only or argv-substring adoption.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) mod daemon;
 mod incarnation;
 #[cfg(any(target_os = "linux", test))]
 mod linux;

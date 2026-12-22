@@ -1,0 +1,226 @@
+//! A command that found an unambiguous checkout refreshes the existing
+//! project list. Keep registration optional. Never adopt a different
+//! checkout, change autostart, or repair old permissions during a touch.
+mod branch_registration;
+use super::{Project, REGISTRY_LIMIT, registry};
+use crate::{
+    inputs, output, registry_lock,
+    saved::{Directory, Record},
+    settings,
+};
+pub(crate) use branch_registration::remember;
+use hack_runtime_core::Hex;
+use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
+use std::{io, path::Path};
+
+/// Create an absent registry home only through its already-owned parent.
+/// This never repairs an existing directory or changes its permissions.
+pub(crate) fn directory(root: &Path, create: bool) -> Option<Directory> {
+    if create && inputs::absent(root) {
+        let parent = Directory::hold(root.parent()?, false)?;
+        let name = std::ffi::CString::new(root.file_name()?.as_encoded_bytes()).ok()?;
+        parent.ensure_child(&name).ok()?;
+    }
+    Directory::hold(root, false)
+}
+
+/// Every writer selects from the locked registry. Validate its original
+/// inode and contents immediately before the one atomic replacement.
+pub(crate) struct Edit<'a> {
+    directory: &'a Directory,
+    lock: registry_lock::Claim<'a>,
+    file: std::path::PathBuf,
+    original: Option<Record>,
+    pub data: Value,
+}
+impl<'a> Edit<'a> {
+    pub(crate) fn begin(root: &Path, directory: &'a Directory) -> Option<Self> {
+        let lock = registry_lock::try_claim(directory, c"projects.json.lock").ok()?;
+        Self::held(root, directory, lock)
+    }
+    pub(crate) fn wait(
+        root: &Path,
+        directory: &'a Directory,
+        signal: &std::sync::atomic::AtomicUsize,
+    ) -> Option<Self> {
+        let lock = registry_lock::wait::acquire(
+            directory,
+            c"projects.json.lock",
+            signal,
+            std::time::Duration::from_secs(2),
+        )
+        .ok()?;
+        Self::held(root, directory, lock)
+    }
+    fn held(root: &Path, directory: &'a Directory, lock: registry_lock::Claim<'a>) -> Option<Self> {
+        let file = root.join("projects.json");
+        let original = if inputs::absent(&file) {
+            None
+        } else {
+            Some(Record::registry(&file, REGISTRY_LIMIT)?)
+        };
+        let data = match original.as_ref() {
+            None => json!({"version":1,"projects":[]}),
+            Some(record) => hack_config_compiler::read_document(record.contents()).ok()?,
+        };
+        if data["version"] != 1
+            || registry::entries(&data).count() != data["projects"].as_array()?.len()
+        {
+            return None;
+        }
+        Some(Self {
+            directory,
+            lock,
+            file,
+            original,
+            data,
+        })
+    }
+    pub(crate) fn publish(&self, current: impl FnOnce() -> bool) -> io::Result<()> {
+        let text = serde_json::to_string_pretty(&self.data)? + "\n";
+        if text.len() > REGISTRY_LIMIT {
+            return Err(io::Error::other("projects registry too large"));
+        }
+        self.directory
+            .replace(c"projects.json", text.as_bytes(), || {
+                if !current() || self.current().is_none() {
+                    return Err(io::Error::other("project registration changed"));
+                }
+                Ok(())
+            })
+    }
+}
+
+pub(crate) fn home() -> Option<std::path::PathBuf> {
+    if let Some(dir) = settings::activated_cli_home().ok()? {
+        return Some(dir);
+    }
+    Some(settings::config_path()?.parent()?.to_owned())
+}
+
+pub(crate) fn touch(project: &Project, settings: &Value) -> Option<()> {
+    touch_registration(project, settings, false)
+}
+
+pub(crate) fn touch_branch(project: &Project, settings: &Value) -> Option<()> {
+    touch_registration(project, settings, true)
+}
+
+fn project_name(repo_root: &Path, settings: &Value) -> Option<String> {
+    let name = match settings.get("name") {
+        Some(name) => super::selector(name.as_str()?).ok()?,
+        None => super::slug(repo_root.file_name()?.to_str()?)?,
+    };
+    Some(name)
+}
+
+fn touch_registration(project: &Project, settings: &Value, branch: bool) -> Option<()> {
+    let root = home()?;
+    let directory = directory(&root, true)?;
+    let mut edit = Edit::begin(&root, &directory)?;
+    if project.dir.canonicalize().ok()? != project.dir
+        || project.root.canonicalize().ok()? != project.root
+    {
+        return None;
+    }
+    let current = || {
+        project.unchanged()
+            && (!branch
+                || crate::compose::Compose::settings(project, &project.root).as_ref()
+                    == Some(settings))
+    };
+    if branch {
+        current().then_some(())?;
+        let name = project_name(&project.root, settings)?;
+        match super::named::find(&edit.data, &name) {
+            Ok(row) if row["projectDir"].as_str()? != project.dir.to_str()? => {
+                return branch_registration::other_checkout(&mut edit, project, &name, current);
+            }
+            Ok(_) | Err(super::Lookup::Missing) => {}
+            Err(_) => return None,
+        }
+    }
+    edit.prepare(&project.root, &project.dir, settings)?;
+    edit.publish(current).ok()
+}
+
+impl Edit<'_> {
+    pub(crate) fn prepare(&mut self, repo_root: &Path, dir: &Path, settings: &Value) -> Option<()> {
+        if registry::entries(&self.data).any(|(row, _)| {
+            row["projectDir"].as_str().map(Path::new) == Some(dir)
+                && (row.get("autostart").is_some() || row.get("worktrees").is_some())
+        }) {
+            return None;
+        }
+        prepare_entry(&mut self.data, repo_root, dir, settings)
+    }
+    pub(crate) fn current(&self) -> Option<()> {
+        self.lock.owns()?;
+        match &self.original {
+            Some(rec) => rec.registry_unchanged(),
+            None => inputs::absent(&self.file).then_some(()),
+        }
+    }
+}
+
+pub(crate) fn prepare_entry(
+    doc: &mut Value,
+    repo_root: &Path,
+    dir: &Path,
+    settings: &Value,
+) -> Option<()> {
+    let path = dir.to_str()?;
+    let repo = repo_root.to_str()?;
+    let name = project_name(repo_root, settings)?;
+    let dev = settings
+        .get("dev_host")
+        .or_else(|| settings.get("devHost"))
+        .and_then(Value::as_str)
+        .map(settings::trim)
+        .filter(|s| !s.is_empty());
+    let now = output::now();
+    let rows = doc["projects"].as_array_mut()?;
+    let mut index = None;
+    for (i, row) in rows.iter().enumerate() {
+        if row["projectDir"] == path {
+            if index.replace(i).is_some()
+                || row
+                    .get("worktrees")
+                    .is_some_and(|w| !w.as_array().is_some_and(Vec::is_empty))
+            {
+                return None;
+            }
+        } else if row["name"].as_str()?.eq_ignore_ascii_case(&name)
+            || row["worktrees"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|w| w["path"] == repo))
+        {
+            return None;
+        }
+    }
+    let index = match index {
+        Some(i) => i,
+        None => {
+            // v1 project identifier. This is a display key, never ownership evidence.
+            let id = format!("{:x}", Hex(Sha1::digest(format!("{name}\n{path}"))));
+            let id = &id[..12];
+            if rows.iter().any(|row| row["id"] == id) {
+                return None;
+            }
+            rows.push(json!({"id":id,"createdAt":now,"projectDir":path}));
+            rows.len() - 1
+        }
+    };
+    let row = &mut rows[index];
+    row.as_object_mut()?.remove("worktrees");
+    row["repoRoot"] = json!(repo);
+    row["projectDirName"] = json!(dir.file_name()?.to_str()?);
+    row["name"] = json!(name);
+    row["lastSeenAt"] = json!(now);
+    if let Some(host) = dev {
+        row["devHost"] = json!(host)
+    }
+
+    Some(())
+}

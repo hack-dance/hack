@@ -66,10 +66,14 @@ export function checkVmmEvidence(opts: {
       receipt.id.trim().length > 0,
     "Apple notarization was not accepted."
   );
-  const signed = checksums(opts.signingChecksums, SIGNED);
+  // Preserve qualification of older, single-executable bundles.
+  const executables = opts.installed["hack-cli-compat"]
+    ? [...SIGNED, "hack-cli-compat"]
+    : SIGNED;
+  const signed = checksums(opts.signingChecksums, executables);
   for (const [paths, manifest] of [
     [NATIVE, native],
-    [SIGNED, signed],
+    [executables, signed],
   ] as const) {
     for (const path of paths) {
       const name = flat(path);

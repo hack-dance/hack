@@ -23,6 +23,10 @@ on:
         description: 'Request publication after exact-head CI and environment review (default prepares artifacts only)'
         type: boolean
         default: false
+      accept_compat_manager_step:
+        description: 'Allow the verified manager upgrade for next.38 channels that reject hack-cli-compat'
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -47,6 +51,7 @@ jobs:
       version: ${{ inputs.prerelease_version }}
       source_revision: ${{ inputs.source_revision }}
       publish: ${{ inputs.publish_prerelease }}
+      accept_compat_manager_step: ${{ inputs.accept_compat_manager_step }}
     secrets:
       APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
       APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}

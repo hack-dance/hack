@@ -1,0 +1,239 @@
+//! Daemon data is a runtime observation. Registration, machine policy,
+//! route readiness and provider identity belong to this invocation.
+use super::{Engines, autostart::Global, live, rows, status};
+use crate::{
+    cli::Invocation,
+    compose, daemon, inputs, output,
+    project::{self, registry},
+};
+use serde_json::{Value, json};
+use std::{collections::HashMap, path::Path, sync::atomic::AtomicUsize};
+
+pub(super) struct Hit {
+    pub data: Value,
+    pub profile: Value,
+}
+
+fn present(root: &Value, dir: &Value) -> Option<bool> {
+    for path in [root, dir] {
+        let path = Path::new(path.as_str()?);
+        if !path.is_absolute() {
+            return None;
+        }
+        if inputs::absent(path) {
+            return Some(false);
+        }
+        path.metadata().ok()?;
+    }
+    Some(true)
+}
+
+fn overlay(data: &mut Value, registry: &Value, filter: Option<&str>) -> Option<bool> {
+    let mut current = HashMap::new();
+    for (entry, name) in registry::entries(registry) {
+        if filter.is_some() && project::slug(&name).as_deref() != filter {
+            continue;
+        }
+        if current.insert(entry["id"].as_str()?, entry).is_some() {
+            return None;
+        }
+    }
+    let policy = Global::read(registry)?;
+    data["autostart_global"] = json!(policy);
+    let mut provider = false;
+    for row in data["projects"].as_array_mut()? {
+        row.as_object()?;
+        let entry = match &row["project_id"] {
+            Value::Null if row["kind"] != "registered" => &Value::Null,
+            Value::String(id) => {
+                let entry = current.remove(id.as_str())?;
+                if entry["repoRoot"] != row["repo_root"]
+                    || present(&entry["repoRoot"], &entry["projectDir"])?
+                        == (row["status"] == "missing")
+                {
+                    return None;
+                }
+                entry
+            }
+            _ => return None,
+        };
+        row["autostart"] = json!(policy.project(entry));
+        provider |= row["engine"] == "compose";
+    }
+    current.is_empty().then_some(provider)
+}
+
+fn enrich(data: &mut Value, request: &Request<'_>) -> Option<()> {
+    let mut projects = rows(request.registry, request.filter, request.engines)?;
+    let raw = data["projects"].as_array_mut()?;
+    if projects.len() != raw.len() {
+        return None;
+    }
+    let index: HashMap<_, _> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, row)| Some((row["project_id"].as_str()?.to_owned(), i)))
+        .collect::<Option<_>>()?;
+    for p in &mut projects {
+        let row = &raw[*index.get(p.row["id"].as_str()?)?];
+        if row["project_dir"] != p.row["projectDir"]
+            || row["engine"] != "compose"
+            || p.checkout.native
+            || !row["input_diagnostic"].is_null()
+        {
+            return None;
+        }
+        live::cached(p, row)?;
+    }
+    request.timings.measure("routes_ms", || {
+        status::inspect(&mut projects, None, request.cmd, request.signal)
+    })?;
+    for mut p in projects {
+        let row = &mut raw[*index.get(p.row["id"].as_str()?)?];
+        let result = p.live.status.take()?;
+        row["routes"] = json!(result.routes);
+        if let Some(value) = result.env_freshness {
+            row["env_freshness"] = value
+        }
+        if let Some(branches) = row.get_mut("branch_runtime").and_then(Value::as_array_mut) {
+            for (branch, copy) in branches.iter_mut().zip(p.live.branches) {
+                if let Some(value) = copy.env_freshness {
+                    branch["env_freshness"] = value
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+pub(super) struct Request<'a> {
+    pub cmd: &'a Invocation,
+    pub filter: Option<&'a str>,
+    pub registry: &'a Value,
+    pub root: &'a Path,
+    pub timings: &'a output::Timings,
+    pub engines: &'a Engines,
+    pub machine_reason: Option<&'static str>,
+    pub signal: &'a AtomicUsize,
+}
+
+impl Request<'_> {
+    // A cached row can supply the observation only after this invocation
+    // resolved the exact registration and its engine. Do not probe twice.
+    fn refresh_named_compose(&self, data: &mut Value) -> Option<()> {
+        if self.filter.is_none() || crate::standard::identity().is_none() {
+            return Some(());
+        }
+        let projects = rows(self.registry, self.filter, self.engines)?;
+        let [project] = projects.as_slice() else {
+            return None;
+        };
+        let [row] = data["projects"].as_array_mut()?.as_mut_slice() else {
+            return None;
+        };
+        if !project.checkout.present
+            || row["project_dir"] != project.row["projectDir"]
+            || row["engine"] != "compose"
+            || row["backend"] == "native"
+        {
+            return None;
+        }
+        match self.engines.project_choice(&projects)? {
+            Some(("compose", reason)) => {
+                row["engine_source"] = json!("default");
+                row["engine_reason"] = json!(reason);
+            }
+            Some(_) => return None,
+            None => {
+                let (engine, source) = self.engines.select(project.checkout.engine);
+                if engine != "compose" || source == "default" {
+                    return None;
+                }
+                row["engine_source"] = json!(source);
+                row.as_object_mut()?.remove("engine_reason");
+            }
+        }
+        Some(())
+    }
+
+    fn finish(&self, mut data: Value) -> Option<Hit> {
+        if self.cmd.flag("summary") && data["detail_level"] != "summary" {
+            return None;
+        }
+        if self.cmd.path == "status"
+            && data["projects"]
+                .as_array()?
+                .iter()
+                .any(|row| row["engine"] == "native" || row["backend"] == "native")
+        {
+            // A daemon snapshot cannot prove a current VM boot and HTTPS lease.
+            return None;
+        }
+        let doc = data.as_object_mut()?;
+        doc.remove("state_token");
+        let profile = doc.remove("profiling").unwrap_or(Value::Null);
+        let compose = overlay(&mut data, self.registry, self.filter)?;
+        self.refresh_named_compose(&mut data)?;
+        let status = self.cmd.path == "status";
+        let provider = if compose || status {
+            compose::inventory::provider(self.signal)
+        } else {
+            None
+        };
+        for row in data["projects"].as_array_mut()? {
+            row["provider"] = if row["engine"] == "compose" {
+                json!(provider)
+            } else {
+                Value::Null
+            };
+        }
+        if status {
+            let (engine, engine_source) = self.engines.select(None);
+            data["engine"] = json!(engine);
+            data["engine_source"] = json!(engine_source);
+            if let Some(reason) = self.machine_reason {
+                data["engine_reason"] = json!(reason);
+            } else {
+                data.as_object_mut()?.remove("engine_reason");
+            }
+            data["provider"] = json!(provider);
+            enrich(&mut data, self)?;
+        }
+        Some(Hit { data, profile })
+    }
+
+    /// No request can carry a selector derived from an unregistered path.
+    pub fn read(
+        &self,
+        query: &mut daemon::ProjectQuery,
+        listing: super::Listing,
+    ) -> Option<Option<Hit>> {
+        if self.filter != self.cmd.value("project").map(crate::settings::trim)
+            && !registry::entries(self.registry)
+                .any(|(_, name)| project::slug(&name).as_deref() == self.filter)
+        {
+            return Some(None);
+        }
+        let data = query.read(
+            self.root,
+            self.cmd,
+            self.filter,
+            self.timings,
+            self.signal,
+            || {
+                // Leave unsupported registrations to their owner before a request
+                // or startup. Re-read local inputs after a miss to catch late changes.
+                Global::read(self.registry)?;
+                super::listing_rows(
+                    self.registry,
+                    self.filter,
+                    self.engines,
+                    listing,
+                    Some(self.signal),
+                )?;
+                Some(())
+            },
+        )?;
+        Some(data.and_then(|data| self.finish(data)))
+    }
+}

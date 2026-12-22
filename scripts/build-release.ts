@@ -15,8 +15,8 @@ import {
 } from "../src/templates.ts";
 import { buildConfigCompiler } from "./build-config-compiler.ts";
 import { buildLifecycleSupervisor } from "./build-lifecycle-supervisor.ts";
+import { buildRustCli } from "./build-rust-cli.ts";
 import { writeStableDownloadInstallers } from "./installer/stable-download.ts";
-import { CLI_COMPILE_DEFINE_ARGS } from "./lib/cli-compile-define.ts";
 
 interface BuildArgs {
   readonly outDirRaw: string | null;
@@ -118,14 +118,13 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
       );
     }
   }
-  const binaryPath = resolve(distRoot, "hack");
+  const binaryPath = resolve(distRoot, "hack-cli-compat");
   const buildExit = await run({
     cmd: [
       "bun",
       "build",
       "index.ts",
       "--compile",
-      ...CLI_COMPILE_DEFINE_ARGS,
       "--define",
       `__HACK_BUILD_VERSION__=${JSON.stringify(version)}`,
       ...(standard
@@ -153,6 +152,18 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
     return buildExit;
   }
 
+  // Published v4.3 updaters copy exactly the archive member named hack.
+  // Leave a self-contained upgrade/repair CLI there. Current installers put
+  // the Rust binary on PATH and install this payload beside it.
+  const rust = resolve(distRoot, "hack");
+  await buildRustCli({
+    output: rust,
+    version,
+    ...(standard ? { standardNative: identity } : {}),
+  });
+  const rustRelease = resolve(releaseDir, "hack-rust");
+  await copyFile({ from: rust, to: rustRelease });
+  await chmodExecutable({ path: rustRelease });
   const releaseBinary = resolve(releaseDir, "hack");
   await copyFile({ from: binaryPath, to: releaseBinary });
   await chmodExecutable({ path: releaseBinary });
@@ -207,19 +218,6 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
       from: resolve(repoRoot, "packages/config-compiler/generated", name),
       to: resolve(schemasDir, name),
     });
-  }
-
-  const gumSourceDir = resolve(repoRoot, "binaries", "gum");
-  const gumDestDir = resolve(releaseDir, "binaries", "gum");
-  const gumFiles = await listFiles({ dir: gumSourceDir });
-  if (gumFiles.length > 0) {
-    await ensureDir(gumDestDir);
-    for (const file of gumFiles) {
-      await copyFile({
-        from: resolve(gumSourceDir, file),
-        to: resolve(gumDestDir, file),
-      });
-    }
   }
 
   await copyIfPresent({
@@ -403,15 +401,6 @@ async function ensureDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true });
 }
 
-async function listFiles({ dir }: { readonly dir: string }): Promise<string[]> {
-  try {
-    const entries = await readdir(dir);
-    return entries.filter((entry) => !entry.startsWith(".")).sort();
-  } catch {
-    return [];
-  }
-}
-
 async function fileExists(path: string): Promise<boolean> {
   try {
     await Bun.file(path).stat();
@@ -560,7 +549,8 @@ export function renderInstallScript(
     'mkdir -p "$INSTALL_BIN" "$INSTALL_ASSETS"',
     'install_executable "$ROOT/hack-config-compiler" "$INSTALL_BIN/hack-config-compiler"',
     'install_executable "$ROOT/hack-lifecycle-supervisor" "$INSTALL_BIN/hack-lifecycle-supervisor"',
-    'install_executable "$ROOT/hack" "$INSTALL_BIN/hack"',
+    'install_executable "$ROOT/hack" "$INSTALL_BIN/hack-cli-compat"',
+    'install_executable "$ROOT/hack-rust" "$INSTALL_BIN/hack"',
     "",
     ...installAssetsLines({ nativeBundle: opts.nativeBundle === true }),
     "",
@@ -580,13 +570,6 @@ export function renderInstallScript(
     '  local suffix="[y/N]"',
     '  if [ "$default" = "y" ]; then',
     '    suffix="[Y/n]"',
-    "  fi",
-    "  if has_cmd gum; then",
-    '    if [ "$default" = "y" ]; then',
-    '      gum confirm "$prompt" && return 0 || return 1',
-    "    else",
-    '      gum confirm --default=false "$prompt" && return 0 || return 1',
-    "    fi",
     "  fi",
     '  read -r -p "$prompt $suffix " reply',
     '  if [ -z "$reply" ]; then',
@@ -713,7 +696,8 @@ export function renderCodexSlimInstallScript(
     'mkdir -p "$INSTALL_BIN" "$INSTALL_ASSETS"',
     'install_executable "$ROOT/hack-config-compiler" "$INSTALL_BIN/hack-config-compiler"',
     'install_executable "$ROOT/hack-lifecycle-supervisor" "$INSTALL_BIN/hack-lifecycle-supervisor"',
-    'install_executable "$ROOT/hack" "$REAL_BIN"',
+    'install_executable "$ROOT/hack" "$INSTALL_BIN/hack-cli-compat"',
+    'install_executable "$ROOT/hack-rust" "$REAL_BIN"',
     "",
     ...installAssetsLines({ nativeBundle: opts.nativeBundle === true }),
     "",

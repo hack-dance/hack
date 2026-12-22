@@ -63,7 +63,9 @@ let checks = 0;
 try {
   await mkdir(authoredDir, { recursive: true });
   await mkdir(bundle);
-  await copyFile(join(root, "dist/hack"), join(bundle, "hack"));
+  for (const name of ["hack", "hack-cli-compat"]) {
+    await copyFile(join(root, "dist", name), join(bundle, name));
+  }
   await copyFile(
     process.env.HACK_CONFIG_COMPILER_BINARY ??
       join(root, "dist/hack-config-compiler"),

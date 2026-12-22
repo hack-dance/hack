@@ -17,6 +17,9 @@ on:
       - 'tests/linux-v4-upgrade-qualification.test.ts'
       - 'docs/qualification/v4-upgrade.md'
       - 'scripts/build-release.ts'
+      - 'scripts/build-rust-cli.ts'
+      - 'packages/hack-cli/**'
+      - 'src/lib/cli-executable.ts'
       - 'scripts/build-*-candidate.sh'
       - 'scripts/build-config-compiler.ts'
       - 'scripts/build-lifecycle-supervisor.ts'
@@ -152,6 +155,9 @@ jobs:
                   src/lib/install-companions.ts | \
                   src/lib/upgrade-*.ts | \
                   scripts/build-release.ts | \
+                  scripts/build-rust-cli.ts | \
+                  packages/hack-cli/* | \
+                  src/lib/cli-executable.ts | \
                   scripts/build-config-compiler.ts | \
                   scripts/build-lifecycle-supervisor.ts | \
                   scripts/install* | \

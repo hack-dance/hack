@@ -20,6 +20,7 @@ import {
 } from "./native-project-run.ts";
 import { NativeStartupCanceledError } from "./native-project-start.ts";
 import { NativeRuntimeRequestError } from "./native-runtime-client.ts";
+import { nativeRuntimeFirstRun } from "./native-runtime-setup-state.ts";
 
 /**
  * Stop requests of a native restart until its new foreground `up` installs its
@@ -95,6 +96,9 @@ const DEFAULTS = {
 export async function nativeRestartWasDetached(
   scope: NativeProjectRunScope
 ): Promise<boolean> {
+  if (await nativeRuntimeFirstRun({ ...scope, home: scope.nativeHome })) {
+    return false;
+  }
   const pending = await loadNativeRestartIntent(scope);
   const selected = pending?.run ?? (await loadNativeProjectRun(scope));
   return selected?.detached === true;

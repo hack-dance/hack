@@ -415,6 +415,12 @@ runtime before changing versions. Use `select` for a version you already
 installed. If the manager refuses a busy channel, keep the original home.
 Online upgrades require a newer manager than the one shipped in .38.
 
+If the target release includes `hack-cli-compat`, managers from
+`5.0.0-next.38` and earlier cannot install that file. First
+[replace the manager](#rollback-recovery-and-replacing-the-manager) using the
+download from the target release. Then run `upgrade` again. A fresh channel
+already has the manager for its release.
+
 ```sh
 "$HOME/.hack-next/bin/hack-next" --manager status
 "$HOME/.hack-next/bin/hack-next" --manager upgrade --version 5.0.0-next.NEWER
@@ -513,29 +519,67 @@ manager first. Such an `upgrade` refuses, names the unknown file and this step,
 and changes nothing. The installed manager cannot fetch a newer one:
 `upgrade-manager` installs the executable it is run from. Download the
 standalone manager from the release you are upgrading to, verify it against that
-release's `INSTALLER-SHA256SUMS`, then run that file against your channel root.
-The example names `v5.0.0-next.38`; use the release you are upgrading to in both
-URLs and replace `NEWER` with its number. The takeover works only on a channel
-the newer manager can validate; if it refuses an older channel layout, install
-into a fresh `--root` instead.
+release's checksums, then run the downloaded file against your channel root.
+
+| Platform | Download | Checksum file |
+| --- | --- | --- |
+| Apple Silicon macOS | `hack-next-manager-darwin-arm64` | `INSTALLER-SHA256SUMS` |
+| Linux x86_64 | `hack-next-manager-linux-x86_64` | `SHA256SUMS-linux` |
+| Linux arm64 | `hack-next-manager-linux-arm64` | `SHA256SUMS-linux` |
+
+The example names `v5.0.0-next.38`. Set `V` to the **target** release without
+the leading `v` before running either example. Both downloads and the upgrade
+use that setting. For a bundle with `hack-cli-compat`, use the newer manager
+from the release containing that file. The next.38 manager cannot add support
+for it. If the newer manager refuses to validate your older channel layout,
+install into a fresh `--root` instead. If you use a custom channel root,
+replace both occurrences of `$HOME/.hack-next`.
+
+On Apple Silicon macOS, verify the checksum and signature before running the
+downloaded manager.
 
 ```sh
+V=5.0.0-next.38 &&
+release="https://github.com/hack-dance/hack/releases/download/v$V" &&
 dir=$(mktemp -d) && cd "$dir" &&
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-manager-darwin-arm64 \
+  "$release/hack-next-manager-darwin-arm64" \
   --output hack-next-manager-darwin-arm64 &&
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/INSTALLER-SHA256SUMS \
+  "$release/INSTALLER-SHA256SUMS" \
   --output INSTALLER-SHA256SUMS &&
 grep '[ *]hack-next-manager-darwin-arm64$' INSTALLER-SHA256SUMS > manager.sha256 &&
 shasum -a 256 --check manager.sha256 &&
 codesign --verify --strict hack-next-manager-darwin-arm64 &&
 chmod 0700 hack-next-manager-darwin-arm64 &&
 ./hack-next-manager-darwin-arm64 --root "$HOME/.hack-next" upgrade-manager &&
-"$HOME/.hack-next/bin/hack-next" --manager upgrade --version 5.0.0-next.NEWER
+"$HOME/.hack-next/bin/hack-next" --manager upgrade --version "$V"
 ```
 
-Run it as one command. Every step is joined with `&&`, so a failed download, a
+On Linux, choose the manager for your architecture and verify it against the
+Linux checksums.
+
+```sh
+V=5.0.0-next.38 &&
+release="https://github.com/hack-dance/hack/releases/download/v$V" &&
+case "$(uname -m)" in
+  x86_64) manager=hack-next-manager-linux-x86_64 ;;
+  aarch64|arm64) manager=hack-next-manager-linux-arm64 ;;
+  *) echo "Unsupported Linux architecture" >&2 && false ;;
+esac &&
+dir=$(mktemp -d) && cd "$dir" &&
+curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  "$release/$manager" --output "$manager" &&
+curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  "$release/SHA256SUMS-linux" --output SHA256SUMS-linux &&
+grep "[ *]${manager}$" SHA256SUMS-linux > manager.sha256 &&
+sha256sum --check manager.sha256 &&
+chmod 0700 "$manager" &&
+"./$manager" --root "$HOME/.hack-next" upgrade-manager &&
+"$HOME/.hack-next/bin/hack-next" --manager upgrade --version "$V"
+```
+
+Run the block for your platform as one command. Each step uses `&&`, so a failed download, a
 missing or mismatched checksum, or a failed signature check stops before the
 manager runs. The work happens in a new private temporary directory.
 

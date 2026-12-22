@@ -1325,3 +1325,180 @@ fn ingest_oci_archive_squash_docker_save_and_oci_layout_persists_defaults_includ
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn exported_image_pins_are_checked_before_store_mutation() {
+    let root = temp_dir("build-pins");
+    let layer = build_tar(&[("app", b"data")]);
+    let diff_id = sha256_digest(&layer);
+    let other = sha256_digest(b"different");
+    let archives = [
+        (
+            "oci",
+            build_oci_layout_tar_gz(
+                "linux",
+                "arm64",
+                &[(OCI_LAYER_TAR_MEDIA_TYPE, layer.clone(), diff_id.clone())],
+                "app:test",
+            ),
+        ),
+        (
+            "docker",
+            build_docker_save_tar(
+                "linux",
+                "arm64",
+                &[("layer-0.tar", layer, diff_id)],
+                &["app:test"],
+            ),
+        ),
+    ];
+    for (kind, bytes) in archives {
+        let archive = root.join(format!("{kind}.tar"));
+        fs::write(&archive, bytes).unwrap();
+        let reference = ErofsLayerStore::open(root.join(format!("{kind}-reference"))).unwrap();
+        let mut opts = OciIngestOptions::with_block_size("app:test", ErofsBlockSize::Kib4);
+        opts.platform = Some("linux/arm64".to_string());
+        opts.squash = true;
+        let actual = ingest_oci_archive_tar(&reference, &archive, opts).unwrap();
+        let path = root.join(format!("{kind}-verified"));
+        let config = actual.config_digest.as_str();
+        let manifest = actual.manifest_digest.as_str();
+        let ingest = |expected: &str, selected: &str| {
+            Command::new(cli_bin())
+                .args(["ingest-oci-archive", "--archive"])
+                .arg(&archive)
+                .arg("--store")
+                .arg(&path)
+                .args([
+                    "--ref",
+                    config,
+                    "--expected-config",
+                    expected,
+                    "--manifest",
+                    selected,
+                    "--platform",
+                    "linux/arm64",
+                    "--block-size",
+                    "4k",
+                    "--squash",
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        };
+        for (expected, selected) in [("invalid", manifest), (&other, manifest), (config, &other)] {
+            let denied = ingest(expected, selected);
+            assert!(!denied.status.success(), "{kind}");
+            let store = ErofsLayerStore::open(&path).unwrap();
+            assert!(store.list_images().unwrap().is_empty());
+            assert!(store.list_layers().unwrap().is_empty());
+        }
+        let accepted = ingest(config, manifest);
+        assert!(
+            accepted.status.success(),
+            "{kind}: {}",
+            String::from_utf8_lossy(&accepted.stderr)
+        );
+        let receipt: Value = serde_json::from_slice(&accepted.stdout).unwrap();
+        assert_eq!(receipt["config_digest"], config);
+        assert_eq!(receipt["manifest_digest"], manifest);
+        assert_eq!(receipt["image_ref"], config);
+        let before = fs::read(path.join("index.json")).unwrap();
+        assert!(!ingest(&other, manifest).status.success());
+        assert_eq!(fs::read(path.join("index.json")).unwrap(), before);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn direct_image_inspection_distinguishes_loss_from_invalid_state_without_writing() {
+    let root = temp_dir("image-presence");
+    let path = root.join("cache");
+    let probe = |dir: &std::path::Path, config: &str| {
+        let result = Command::new(cli_bin())
+            .args(["inspect", "--store"])
+            .arg(dir)
+            .args(["--direct-image", config, "--json"])
+            .output()
+            .unwrap();
+        if !result.status.success() {
+            assert!(result.stdout.is_empty());
+            return None;
+        }
+        Some(serde_json::from_slice::<Value>(&result.stdout).unwrap())
+    };
+    let missing = Some(json!({"present":false}));
+    let present = Some(json!({"present":true}));
+    let unknown = sha256_digest(b"unknown");
+    assert_eq!(probe(&path, &unknown), missing);
+    assert_eq!(probe(&path, "not-a-digest"), None);
+    assert!(!path.exists());
+    let archive = root.join("image.tar");
+    let layer = build_tar(&[("app", b"data")]);
+    let id = sha256_digest(&layer);
+    fs::write(
+        &archive,
+        build_oci_layout_tar_gz(
+            "linux",
+            "arm64",
+            &[(OCI_LAYER_TAR_MEDIA_TYPE, layer, id)],
+            "app:test",
+        ),
+    )
+    .unwrap();
+    let store = ErofsLayerStore::open(&path).unwrap();
+    let ingest = |name: &str| {
+        let mut opts = OciIngestOptions::with_block_size(name, ErofsBlockSize::Kib4);
+        opts.platform = Some("linux/arm64".into());
+        opts.squash = true;
+        ingest_oci_archive_tar(&store, &archive, opts).unwrap()
+    };
+    let config = ingest("app:test").config_digest;
+    // The layer and the mutable tag exist, but the immutable alias does not.
+    assert_eq!(probe(&path, &config), missing);
+    ingest(&config);
+    let index = path.join("index.json");
+    let bytes = fs::read(&index).unwrap();
+    assert_eq!(probe(&path, &config), present);
+    assert_eq!(probe(&path, &unknown), missing);
+    let mut recorded: Value = serde_json::from_slice(&bytes).unwrap();
+    let key = format!("{config}@4k");
+    for (platform, accepted) in [
+        ("linux/arm64/v8", true),
+        ("linux/arm64/v9", false),
+        ("linux/amd64", false),
+        ("linux/arm64/", false),
+    ] {
+        recorded["images"][&key]["platform"] = json!(platform);
+        let changed = serde_json::to_vec(&recorded).unwrap();
+        fs::write(&index, &changed).unwrap();
+        let expected = if accepted { present.clone() } else { None };
+        assert_eq!(probe(&path, &config), expected, "{platform}");
+        assert_eq!(fs::read(&index).unwrap(), changed);
+    }
+    fs::write(&index, &bytes).unwrap();
+    let blob = store.list_layers().unwrap()[0].blob_path(&path).unwrap();
+    let moved = root.join("saved");
+    fs::rename(&blob, &moved).unwrap();
+    assert_eq!(probe(&path, &config), missing);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let alias = root.join("alias");
+        symlink(&path, &alias).unwrap();
+        assert_eq!(probe(&alias, &config), None);
+        symlink(&moved, &blob).unwrap();
+        assert_eq!(probe(&path, &config), None);
+        fs::remove_file(&blob).unwrap();
+    }
+    fs::write(&blob, b"short").unwrap();
+    assert_eq!(probe(&path, &config), None);
+    assert_eq!(fs::read(&index).unwrap(), bytes);
+    fs::remove_file(&blob).unwrap();
+    ingest(&config);
+    assert_eq!(probe(&path, &config), present);
+    fs::write(&index, b"{").unwrap();
+    assert_eq!(probe(&path, &config), None);
+    assert_eq!(fs::read(&index).unwrap(), b"{");
+    fs::remove_dir_all(root).unwrap();
+}

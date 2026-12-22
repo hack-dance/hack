@@ -22,8 +22,23 @@ report `missing`. Prune keeps that repository registered. `runtime_status`
 describes the runtime separately. Preview missing roots with `hack projects prune --dry-run`, then run `hack projects prune`
 to review and confirm removal. A live checkout can lack a Compose file.
 
+Use `hack projects --json --observe` to check saved projects and sessions
+without contacting the runtime. Add `--summary` for counts. An `unknown`
+service state means this listing did not check whether the service is running.
+`hack autostart list` shows which projects are set to start at login and
+which are paused. Use `hack activity --project <name>` for recent starts,
+stops and restarts, newest first.
+
 A **service** is one part of a project, such as a web app, API or database. Each
 instance runs its own copy of every service.
+
+In a Compose checkout, run `hack project target --json` to check which
+instance and environment overlay a command would use. Add `--service web`
+to check whether the project defines a service named `web`. The result
+describes the configuration without checking whether a container is running.
+`hack project task list` shows the project's reviewed recipes and any
+refusals. Use `hack project task inspect <id>` to read one recipe. Neither
+command runs it.
 
 New projects get `https://<project>.hack.local` with per-service subdomains such as
 `api.<project>.hack.local`. Existing `.hack` names, `.hack.gy` OAuth aliases and
@@ -81,6 +96,12 @@ hack down
 If startup fails, read the error and run `hack doctor`. Review what a repair
 touches before applying it with `hack doctor --fix`.
 
+For a shell in a running service, use `hack exec web -- sh`. In the native
+preview, a foreground terminal attaches directly. For a finite command,
+use `hack --no-interactive exec web -- id`. If the connection breaks,
+check the service before retrying. `hack exec-sessions` lists any retained
+sessions and `hack exec-sessions --reconcile` checks which can be cleared.
+
 ## Keep configuration with the project
 
 [Environment and secrets](../env.md) explains committed configuration and
@@ -117,7 +138,9 @@ A [session](../sessions.md) is a named tmux session that Hack starts in a projec
 repository, with the project's env loaded. Use `hack session start <project>` for a
 terminal that survives a closed window or a lost SSH connection, and that a person
 or a coding agent can come back to by name. It is not a sandbox. Sessions require
-tmux; `sessions.mux=auto` detects tmux only. Coming from zellij in v4? See the
+tmux. Use the full name from `hack session list` with `attach`, `capture` or
+`stop`. If tmux times out, check the list before repeating a command. The
+original request may have succeeded. Coming from zellij in v4? See the
 [upgrade guide](upgrade.md#1-prepare-while-still-on-v4).
 
 ## Resources and cleanup

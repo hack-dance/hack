@@ -85,6 +85,7 @@ use std::{
 pub(super) mod aliases;
 mod client_relay;
 mod context;
+pub(super) mod direct;
 mod output;
 pub mod reclaim;
 pub mod retain;
@@ -620,16 +621,34 @@ fn scan_request(request: &BuildRequest) -> Result<Scanned, CandidateError> {
 /// Read only the admitted Dockerfile and list external bases for a forced pull.
 pub fn build_bases(request: &Path) -> Result<Vec<String>, CandidateError> {
     let request: BuildRequest = state::read_bounded(request, MAX_REQUEST_BYTES)?;
-    Ok(scan_request(&request)?
-        .scan
-        .images
-        .into_iter()
-        .map(|base| base.reference.canonical())
-        .collect())
+    request.bases()
+}
+
+impl BuildRequest {
+    /// Select the external bases of the requested target without building,
+    /// making a registry request or writing a private request file.
+    pub fn bases(&self) -> Result<Vec<String>, CandidateError> {
+        Ok(scan_request(self)?
+            .scan
+            .images
+            .into_iter()
+            .map(|base| base.reference.canonical())
+            .collect())
+    }
 }
 
 /// Validate and fingerprint the complete build input without network access.
 pub(super) fn prepare(request: BuildRequest, builds: &Path) -> Result<Inputs, CandidateError> {
+    fingerprint(request, Some(builds), context::Bounds::DEFAULT)
+}
+
+// A project eligibility check never writes a stat cache. Use the very same
+// path, ignore, symlink and Dockerfile admission rules for both engines.
+fn fingerprint(
+    request: BuildRequest,
+    builds: Option<&Path>,
+    bounds: context::Bounds,
+) -> Result<Inputs, CandidateError> {
     let Scanned {
         root,
         context,
@@ -663,13 +682,13 @@ pub(super) fn prepare(request: BuildRequest, builds: &Path) -> Result<Inputs, Ca
     let ignore = IgnoreFiles::read(&project, &context, &dockerfile)?;
     let ignore_digests = ignore.digests();
     let ignore = ignore.effective();
-    let cache = builds.join(&namespace).join(context::cache_name(&context));
+    let cache = builds.map(|dir| dir.join(&namespace).join(context::cache_name(&context)));
     let context_digest = context::digest(
         &context,
         &ignore,
-        Some(&cache),
+        cache.as_deref(),
         SystemTime::now(),
-        context::Bounds::DEFAULT,
+        bounds,
     )?;
     let key_input = serde_json::json!({
         "v": KEY_VERSION,

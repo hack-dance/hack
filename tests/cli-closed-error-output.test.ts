@@ -394,11 +394,8 @@ test("restart renders an explicit start blocker but not the code-based up guidan
   expect(output).toBe("ERROR: E_LIFECYCLE_FAILED: Closed lifecycle refusal.\n");
 });
 
-test("a handler's usage refusal stays on stderr when the logger backend is clack", async () => {
-  // Hosted CI has no gum, so the default backend is clack, which writes to
-  // stdout. Usage refusals must still put their specific message on stderr
-  // (HACK-2332).
-  setLoggerBackendOverride({ backend: "clack" });
+test("a handler's usage refusal stays on stderr with the default logger", async () => {
+  setLoggerBackendOverride({ backend: null });
   const error = new CliUsageError("--plaintext-values requires --json");
   expect(
     await handleRunCliError({

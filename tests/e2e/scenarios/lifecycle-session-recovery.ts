@@ -1014,6 +1014,9 @@ export async function writeFakeDocker(opts: {
       '  case " $* " in',
       '    *" down "*)',
       '      : > "$marker"',
+      // Engine observations run with a transport-only environment.
+      // Save the simulated listing at down so ps can read it independently.
+      '      printf \'%s\\n%s\\n\' "${E2E_DOCKER_PS_FAIL:-0}" "${E2E_DOCKER_PS_ORPHAN:-}" > "$marker.clients"',
       "      ;;",
       '    *" up "*)',
       '      rm -f "$marker"',
@@ -1025,7 +1028,10 @@ export async function writeFakeDocker(opts: {
       // A failed up started nothing, unless it failed after starting some
       // services (E2E_DOCKER_FAIL_UP_PARTIAL).
       '      if [ "${E2E_DOCKER_FAIL_UP:-}" = "1" ]; then exit 0; fi',
-      '      printf \'{"ID":"fixture-api","Service":"api","State":"running","ExitCode":0,"Labels":"com.docker.compose.project.working_dir=%s"}\\n\' "$PWD"',
+      // Report both fixture services with the selected project, directory
+      // and container IDs so clients can verify ownership and readiness.
+      '      printf \'{"Project":"%s","Name":"%s-api-1","ID":"a1","Service":"api","State":"running","ExitCode":0,"Labels":"com.docker.compose.project.working_dir=%s"}\\n\' "$project" "$project" "$PWD"',
+      '      printf \'{"Project":"%s","Name":"%s-web-1","ID":"b1","Service":"web","State":"running","ExitCode":0,"Labels":"com.docker.compose.project.working_dir=%s"}\\n\' "$project" "$project" "$PWD"',
       "      exit 0",
       "      ;;",
       '    *" up "*)',
@@ -1050,12 +1056,26 @@ export async function writeFakeDocker(opts: {
       "    *) exit 0 ;;",
       "  esac",
       "fi",
-      'if [ "$1" = "info" ]; then exit 0; fi',
+      // Both clients probe the same stable local daemon and shared network.
+      'if [ "$1" = "info" ]; then echo fixture-daemon; exit 0; fi',
+      'if [ "$1" = "events" ] || [ "$1" = "version" ]; then exit 0; fi',
+      'if [ "$1" = "network" ]; then if [ "$2" = "inspect" ]; then echo hack-dev; fi; exit 0; fi',
       // Plain `docker ps` (the label listing behind hack down's helper
       // release): empty unless a surviving orphan or a failure is injected.
       'if [ "$1" = "ps" ]; then',
-      '  if [ "${E2E_DOCKER_PS_FAIL:-}" = "1" ]; then exit 1; fi',
-      '  if [ -n "${E2E_DOCKER_PS_ORPHAN:-}" ]; then printf \'{"name":"%s","state":"running"}\\n\' "$E2E_DOCKER_PS_ORPHAN"; fi',
+      '  fail="${E2E_DOCKER_PS_FAIL:-0}" orphan="${E2E_DOCKER_PS_ORPHAN:-}"',
+      '  for arg in "$@"; do',
+      '    case "$arg" in',
+      "      label=com.docker.compose.project=*)",
+      '        project="${arg#label=com.docker.compose.project=}"',
+      '        case "$project" in *[!a-zA-Z0-9_.-]*) exit 1 ;; esac',
+      '        clients="$(dirname "$0")/.compose-down-$project.clients"',
+      '        if [ -f "$clients" ]; then { read -r fail; read -r orphan; } < "$clients"; fi',
+      "        ;;",
+      "    esac",
+      "  done",
+      '  if [ "$fail" = "1" ]; then exit 1; fi',
+      '  if [ -n "$orphan" ]; then printf \'{"name":"%s","state":"running"}\\n\' "$orphan"; fi',
       "  exit 0",
       "fi",
       "exit 1",

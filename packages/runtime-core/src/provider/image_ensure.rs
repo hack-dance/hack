@@ -33,6 +33,7 @@ struct CacheState {
 /// Told when the download of an archive starts (`true`) and when it ends (`false`), with
 /// the pinned reference.
 type DownloadReporter = Box<dyn Fn(bool, &str) + Send + Sync>;
+type ArchiveConsumer = Box<dyn Fn(&Path, &str) -> Result<(), CandidateError> + Send + Sync>;
 
 #[derive(Default)]
 struct ImageCache {
@@ -43,6 +44,9 @@ struct ImageCache {
     /// Set only for a request that asked for the report (HACK-3032). No other request,
     /// batch or build reports a download.
     download_report: Option<DownloadReporter>,
+    /// Read a validated archive while the cache still holds its eviction lock.
+    /// No guest engine or relay participates in a direct image import.
+    direct_import: Option<ArchiveConsumer>,
     /// Set when at least one archive was actually uploaded into the guest engine during this
     /// ensure operation (used to trigger bounded, quiescent post-import cold-page release).
     imported_any: std::sync::atomic::AtomicBool,
@@ -959,30 +963,15 @@ fn ensure_one_warm(
             platform: *selected,
         }));
     }
-    let tag = if reference.contains('@') {
-        None
-    } else {
-        match image_tag_store::resolve_warm(candidate, reference, policy, requested_platform)? {
-            Some(tag) => Some(tag),
-            None => return Ok(WarmEnsureOutcome::NeedsFullEnsure),
-        }
-    };
-    let pinned = match &tag {
-        Some(tag) => tag.pinned_reference.clone(),
-        None => registry_image::pinned(reference, policy)?.canonical(),
-    };
-    let proof_policy = tag
-        .as_ref()
-        .map_or(requested_platform, |tag| tag.proof_policy);
-    let Some(proof) = recorded_proof(candidate, &pinned, proof_policy)? else {
+    let Some(WarmIdentity {
+        tag,
+        pinned,
+        selected,
+        config,
+    }) = warm_identity(candidate, reference, policy, requested_platform)?
+    else {
         return Ok(WarmEnsureOutcome::NeedsFullEnsure);
     };
-    let (selected, config) = proof.verified_config(&pinned, requested_platform)?;
-    if let Some(tag) = &tag
-        && (selected != tag.platform || config != tag.image_id)
-    {
-        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
-    }
     if !image_load::observe_image(observer, &config, selected)? {
         return Ok(WarmEnsureOutcome::NeedsFullEnsure);
     }
@@ -1024,6 +1013,83 @@ fn ensure_one_warm(
 }
 
 pub use super::image_tag_store::{present as present_tags, status as tag_status};
+
+struct WarmIdentity {
+    tag: Option<image_tag_store::TagResolution>,
+    pinned: String,
+    selected: ImagePlatform,
+    config: String,
+}
+
+// A tag is only a selector. Both backends require the config proved by the
+// recorded registry manifest and the current tag TTL, platform and pull mode.
+fn warm_identity(
+    candidate: &Candidate,
+    reference: &str,
+    policy: &ImagePolicy,
+    requested_platform: PlatformPolicy,
+) -> Result<Option<WarmIdentity>, CandidateError> {
+    let tag = if reference.contains('@') {
+        None
+    } else {
+        match image_tag_store::resolve_warm(candidate, reference, policy, requested_platform)? {
+            Some(tag) => Some(tag),
+            None => return Ok(None),
+        }
+    };
+    let pinned = match &tag {
+        Some(tag) => tag.pinned_reference.clone(),
+        None => registry_image::pinned(reference, policy)?.canonical(),
+    };
+    let proof_policy = tag
+        .as_ref()
+        .map_or(requested_platform, |tag| tag.proof_policy);
+    let Some(proof) = recorded_proof(candidate, &pinned, proof_policy)? else {
+        return Ok(None);
+    };
+    let (selected, config) = proof.verified_config(&pinned, requested_platform)?;
+    if let Some(tag) = &tag
+        && (selected != tag.platform || config != tag.image_id)
+    {
+        return Ok(None);
+    }
+    Ok(Some(WarmIdentity {
+        tag,
+        pinned,
+        selected,
+        config,
+    }))
+}
+
+/// Reuse a direct projection only for the exact config proved by the registry.
+/// On a miss, resolve, download and validate through the same cache as `pull`.
+pub(super) fn direct_image(
+    candidate: &Candidate,
+    reference: &str,
+    policy: &ImagePolicy,
+    present: impl FnOnce(&str) -> Result<bool, CandidateError>,
+    import: ArchiveConsumer,
+) -> Result<String, CandidateError> {
+    if let Some(identity) = warm_identity(candidate, reference, policy, PlatformPolicy::Native)?
+        && present(&identity.config)?
+    {
+        return Ok(identity.config);
+    }
+    let cache = ImageCache {
+        direct_import: Some(import),
+        ..ImageCache::default()
+    };
+    Ok(timed_acquire(
+        Step::ImageCache,
+        candidate,
+        reference,
+        policy,
+        PlatformPolicy::Native,
+        false,
+        (&cache, None, None),
+    )?
+    .image_id)
+}
 
 /// Resolve and verify an archive for `hack pull` without requiring a running guest.
 pub fn cache(
@@ -1175,27 +1241,23 @@ fn acquire_selection(
     cache: &ImageCache,
     mut tag: Option<image_tag_store::TagResolution>,
 ) -> Result<EnsuredImage, CandidateError> {
-    let mut ensured = match tag.as_mut() {
-        Some(tag) if observer.is_some() => tag.confirm(|tag| {
-            confirm_selection(
-                candidate,
-                reference,
-                policy,
-                platform,
-                observer,
-                (cache, None),
-                Some(tag),
-            )
-        })?,
-        _ => confirm_selection(
+    let verify = |selection: Option<&image_tag_store::TagResolution>| {
+        confirm_selection(
             candidate,
             reference,
             policy,
             platform,
             observer,
             (cache, None),
-            tag.as_ref(),
-        )?,
+            selection,
+        )
+    };
+    // A host-only pull also needs the tag for the first offline start.
+    // Publish it under the tag lock only after the archive (and, when
+    // requested, the guest load or Direct import) has been verified.
+    let mut ensured = match tag.as_mut() {
+        Some(tag) => tag.confirm(|current| verify(Some(current)))?,
+        None => verify(None)?,
     };
     if observer.is_none() {
         ensured.phase = "archive-verified";
@@ -1406,23 +1468,26 @@ fn confirm_selection(
                         policy,
                         prevalidated.as_ref(),
                     ) {
-                        return image_load::verify_owned_file_digest(
+                        image_load::verify_owned_file_digest(
                             path,
                             &receipt.archive_sha256,
                             receipt.archive_bytes,
                             None,
                             policy,
-                        )
-                        .map(|_| ());
+                        )?;
+                    } else {
+                        image_load::validate_file_for(
+                            path,
+                            &receipt.archive_sha256,
+                            &receipt.image_id,
+                            policy,
+                            receipt.platform,
+                        )?;
                     }
-                    return image_load::validate_file_for(
-                        path,
-                        &receipt.archive_sha256,
-                        &receipt.image_id,
-                        policy,
-                        receipt.platform,
-                    )
-                    .map(|_| ());
+                    if let Some(import) = &cache.direct_import {
+                        import(path, &receipt.image_id)?;
+                    }
+                    return Ok(());
                 };
                 let archive = image_load::CachedArchive {
                     path,

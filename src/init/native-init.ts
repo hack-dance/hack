@@ -333,17 +333,21 @@ export function initNativeNextSteps(opts: {
   const validate = command(["config", "validate"]);
   const up = command(["up", "--detach"]);
   const open = command(["open"]);
+  const share =
+    opts.backend === "native"
+      ? `\nNative shares this checkout read-only, including ignored files. To allow it for one start, run HACK_NATIVE_SHARED_SOURCE=1 ${up}.`
+      : "";
   if (opts.routed === false) {
     const ps = command(["ps"]);
     return {
       commands: [validate, up, ps],
       autoCommand: `${validate} && ${up} && ${ps}`,
-      routing: `No service has an HTTP route, so there is nothing to open yet; add one under routes.http in ${NATIVE_CONFIG_PATH} to serve a service at ${opts.devHost}.`,
+      routing: `No service has an HTTP route, so there is nothing to open yet; add one under routes.http in ${NATIVE_CONFIG_PATH} to serve a service at ${opts.devHost}.${share}`,
     };
   }
   const routing =
     opts.backend === "native"
-      ? `Routes for ${opts.devHost} use the native HTTPS frontend; check it with ${command(["doctor"])} --browser-url https://${opts.devHost}.`
+      ? `Routes for ${opts.devHost} use the Native HTTPS frontend. Check it with ${command(["doctor"])} --browser-url https://${opts.devHost}.${share}`
       : `Routes for ${opts.devHost} go through the global proxy, which must be running before ${up}; ${command(["global", "install"])} sets it up (needs sudo).`;
   return {
     commands: [validate, up, open],
@@ -402,8 +406,18 @@ export function renderNativeHackFolderReadme(opts: {
     "hack down              # stop the project",
     "```",
     "",
-    "Routes go through the global proxy, which `hack global install` sets up",
-    "(needs sudo).",
+    ...(opts.backend === "native"
+      ? [
+          "Native mounts the checkout read-only, including ignored files. Only share it",
+          "with services you trust. To grant access for one start, run",
+          "`HACK_NATIVE_SHARED_SOURCE=1 hack up --detach`.",
+          "",
+          "HTTP routes use the Native HTTPS frontend.",
+        ]
+      : [
+          "Routes go through the global proxy, which `hack global install` sets up",
+          "(needs sudo).",
+        ]),
     "",
     "## Hostnames",
     "",

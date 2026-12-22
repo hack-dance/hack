@@ -1,0 +1,23 @@
+# Managed by hack: written by `hack daemon install`, removed by `hack daemon uninstall`.
+# Local changes are replaced on the next install; use `systemctl --user edit hackd` for overrides.
+[Unit]
+Description=hack local daemon (hackd)
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+KillMode=control-group
+ExecStart="/template/bin/hack" daemon start --foreground
+Restart=on-failure
+RestartSec=2
+WorkingDirectory=%h
+Environment="PATH=/template/bin:/usr/local/bin:/usr/bin:/bin:%h/.local/bin:%h/.bun/bin:%h/.hack/bin"
+Environment=HACK_NO_INTERACTIVE=1
+Environment=HACK_DAEMON_LOGIN_SERVICE=1
+UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH BASH_ENV ENV SHELLOPTS BASHOPTS PS4 NODE_OPTIONS NODE_PATH BUN_OPTIONS PYTHONPATH PYTHONSTARTUP PERL5LIB PERL5OPT RUBYOPT RUBYLIB
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=default.target

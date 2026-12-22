@@ -56,6 +56,7 @@ hack run --profile toolchain toolchain -- test
 hack run --profile toolchain toolchain -- check
 hack run --profile toolchain toolchain -- rust
 hack run --profile toolchain toolchain -- rust-check
+hack run --profile toolchain toolchain -- rust-cli
 hack run --profile toolchain toolchain -- lifecycle-supervisor
 hack run --profile toolchain toolchain -- config-compiler
 hack run --profile toolchain toolchain -- build
@@ -78,9 +79,14 @@ spend hosted build minutes on it.
 The service uses Compose `init: true` to reap orphaned process-group descendants;
 direct Docker test invocations must likewise pass `--init`.
 
+The `rust-cli` task runs rustfmt, Clippy and the Rust CLI tests in release
+mode. Cargo reads the command catalog from `packages/hack-cli/commands.jsonl`.
+Regenerate it with `bun run docs:cli-reference` after editing the CLI spec.
+The `build` task also produces the compatibility executable.
+
 The Linux `node_modules`, compiled CLI `dist`, Rust registry, and `/build` outputs
 use separate named volumes. They do not overwrite native build outputs. The build
-task compiles from `/app/dist` so Bun 1.3.9 stages on the output filesystem; a
+task compiles the compatibility executable from `/app/dist` so Bun stages it on the output filesystem; a
 cross-device fallback from the host bind mount can otherwise emit an invalid binary
 despite a successful compiler exit. The task also executes the result to verify it.
 Dependency installation

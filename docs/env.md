@@ -545,13 +545,16 @@ Hack refuses to write through a symlink at that path. Other generated Compose ov
 under `.hack/.internal/` and `.hack/.branch/` and `.hack/.env.state.json` are likewise
 written atomically with mode `0600`. A value reaches the container literally, `$` included.
 
-The file always declares every service in the Compose graph, whichever command wrote
-it: a targeted `hack up <service>`, `hack restart <service>`, `hack run` or `hack exec`
-rewrites the entries for all services, not only its targets, and passes the values for
-all of them. A Compose command that later recreates another service from this file,
-such as a dependency of a targeted `up`, still declares that service's managed
-variables. A service removed from the Compose file loses its entry the next time the
-file is written.
+A targeted `hack up <service>`, `hack restart <service>` or `hack run` prepares
+references for every service with managed variables. This lets Compose start a
+dependency with its own values. A service removed from the Compose file loses
+its entry the next time Hack writes the override. After the last managed entry
+is removed, Hack keeps an empty override at the same path for existing containers
+that refer to it. A new command omits that empty file.
+
+`hack exec` reuses the override from the running copy and leaves it unchanged.
+If it still names a service that the project has removed, `hack exec` omits
+the file.
 
 Only the `docker compose` invocations that read the override (`up`, `run`, `exec`,
 `ps` and the dependency cache initialization) receive the `HACK_ENV_*` values. The other
@@ -792,6 +795,25 @@ into a host command, and `--target` on env and host commands chooses the `host` 
 | `hack session start` | `--env`, `--service` | When the workspace is created; the name gains `.env-<name>` (`.env-base` for base spellings), and `--up` runs `hack up -d` with the same selection. | Start a new workspace or pass `--env` to `hack session exec`. | Injects into the workspace shell, not into containers. |
 | `hack session exec` | `--env`, `--service` | Per command; omitted reuses the selection encoded in the workspace name. | Each command resolves again. | Injects into the workspace command, not into containers. |
 
+### Check a running Compose environment with `hack ps`
+
+Run `hack ps` for the same checkout and branch you started. Hack compares
+each running service's current environment with the fingerprint from its
+last start. It uses the saved overlay, even if the project default has
+changed. A comment edit or a reverted change produces no warning when
+all running services still match.
+
+In `hack ps --json`, look for `env.stale` and `env.applyCommand`. When the
+reason is `fingerprint_changed`, `staleServices` names the services that
+differ. If just one of several running services changed, the command
+targets that service. Replicas count as one service.
+
+When Hack cannot compare every running service and finds no confirmed
+difference, newer source files can still trigger a `sources_modified`
+warning. Check `modifiedSources` before applying the environment to the
+whole instance. The report omits variable names and values. If the listing
+has no running services or no matching startup record, it omits `env`.
+
 ### Stale env warning on `hack exec`
 
 `hack up` and `hack restart` record, for each Compose service they create, a keyed
@@ -815,7 +837,12 @@ the same selection again: for a Compose-file (image) project, the env for the ru
 recorded env name; for an authored project, the managed values for the recorded
 `--env` and `--profile` selection. When they differ, it prints one fixed warning to
 stderr that names the service and suggests `hack restart`, since native restart is
-whole-project. An image-project exec receives freshly resolved values itself, so its
+whole-project. For authored projects the digest includes each selected source
+key once, even if multiple `env_ref` destinations use it. The command receives
+the destination names. If local layers exist only in the primary checkout,
+they count when worktree inheritance is enabled. A missing startup selection
+then prevents `exec` and `run` from guessing which values to send.
+An image-project exec receives freshly resolved values itself, so its
 warning says the running service still uses the env it started with. A restart drops
 the record once the previous run stops, so a failed restart produces no warning. A
 record from another run, a missing record, or any resolution failure produces no
@@ -1299,6 +1326,15 @@ hack env hydrate --secret --file .secrets.env
 hack env hydrate --secret --file secrets.json --format json --env qa --service api
 ```
 
+The Rust CLI can import a pipe or a regular file into a canonical layer
+in either format. It checks that the current key opens all existing
+ciphertext, including entries about to change. Use `--secret` when an
+imported name already has an encrypted value. If the key or layer changes
+while input is arriving, verify both before starting another import.
+The CLI never retries a consumed stream. An identical import preserves
+the file's timestamp and permissions. Use `hack env fix-perms` to tighten
+an existing layer's permissions.
+
 Input comes only from piped stdin or `--file`, never from arguments, and is at most
 1 MiB. The default `env` format is strict, one entry per line:
 
@@ -1385,10 +1421,17 @@ seconds if necessary. Hack returns 130 for SIGINT and 143 for SIGTERM. Interacti
 commands use a supervisor in their own foreground group on the same terminal,
 preserving stdin, separate output streams, and Ctrl-Z/foreground resume. Piped
 stdin also retains the controlling terminal, so commands can open `/dev/tty`
-for native authentication prompts. The
-supervisor holds group ownership until cancellation cleanup finishes. SIGKILL cannot be forwarded; supervisors must terminate the
-whole owned process tree when force-killing a wrapper. Commands have no implicit
-time limit, and normal completion preserves the command's exit status.
+for native authentication prompts.
+
+Ctrl-Z gives the shell its original terminal settings. Run `fg` to resume
+with the program's settings. When a job is cancelled, Hack restores the
+shell's settings. A normal return preserves the program's changes and exit
+status. Commands have no implicit time limit.
+
+If the wrapper dies before confirming completion, the terminal group leader
+tries to stop its own group. SIGKILL cannot be forwarded. A process that
+started a separate session can outlive that group, so external supervisors
+should manage the whole process tree when force-killing a wrapper.
 
 When you want to inspect an injected value, avoid `hack host exec -- echo $VAR`. Your current
 shell expands `$VAR` before Hack starts the child process, so the command often sees an empty
@@ -1402,7 +1445,10 @@ hack host exec -- sh -lc 'printf "%s\n" "$APPLE_TEAM_ID"'
 hack host exec --shell 'echo $APPLE_TEAM_ID'
 ```
 
-Open a host shell with injected env:
+Open a login shell at the project root with the selected environment.
+Hack uses the caller's `SHELL` or falls back to `/bin/sh`. A project value
+for `SHELL` changes the variable inside the session. The caller still
+chooses the executable.
 
 ```bash
 hack host shell
@@ -2111,8 +2157,8 @@ If you are writing new docs or new project setup flows, document the YAML overla
 executable basename, project, process identities, owned process group, intended
 lifetime, elapsed time, exit/cancellation/timeout outcome, and final child CPU/RSS
 accounting. Arguments, shell strings, environment values and command output are
-not recorded. Completed records expire after seven days during later executions;
-interrupted records remain available for review. A diagnostic storage failure
+not recorded. Later executions expire records seven days after completion or
+after Hack first confirmed the interruption. A diagnostic storage failure
 warns on stderr and preserves command execution and exit status.
 
 ```sh
@@ -2132,10 +2178,19 @@ mux session; it cannot be combined with a timeout. Persistent commands still
 respond to explicit cancellation. Use lifecycle processes or `hack session` for
 managed persistent workspaces.
 
+For a command without a terminal, Hack starts a separate process group.
+An interrupt or termination request goes to that group. A second request
+forces the group to stop. If the leader exits during cancellation, Hack
+also signals the remaining group members before collecting its exit status.
+A slow diagnostics read cannot keep the command timeout active after exit.
+
 `hack host ps` also inspects existing lifecycle sessions using their stored mux
-ownership evidence. It is read-only: missing wrappers and unverified groups are
-reported for review and never killed. A PID must match its recorded start time
-before live command metrics are attributed to it. Lifecycle definition freshness
+ownership evidence. It never stops a process. When a process listing confirms
+that both the wrapper and its child are gone, Hack updates a saved running
+record to `interrupted` and freezes its elapsed time. If a process listing is
+unavailable, the record stays unchanged. Missing measurements for a PID
+leave its identity uncertain without discarding other rows. A PID must match its recorded start
+time before Hack attributes live metrics to it. Lifecycle definition freshness
 is not revalidated by this resource snapshot. Commands started before tracking was
 available cannot be retroactively assigned ownership.
 

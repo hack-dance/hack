@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 
-import { buildGumRenderEnv } from "../src/ui/gum.ts";
 import { logger, setLoggerBackendOverride } from "../src/ui/logger.ts";
 import { isColorDisabledByEnv, isColorEnabled } from "../src/ui/terminal.ts";
 
@@ -52,13 +51,10 @@ test("isColorEnabled is false when NO_COLOR is set even on a TTY", () => {
   expect(isColorEnabled()).toBe(false);
 });
 
-test("buildGumRenderEnv forces plain output for non-TTY or NO_COLOR runs", () => {
+test("NO_COLOR wins over forced terminal colors", () => {
   process.env.NO_COLOR = "1";
   process.env.FORCE_COLOR = "3";
-  const env = buildGumRenderEnv();
-  expect(env.NO_COLOR).toBe("1");
-  expect("FORCE_COLOR" in env).toBe(false);
-  expect("CLICOLOR_FORCE" in env).toBe(false);
+  expect(isColorEnabled()).toBe(false);
 });
 
 test("console logger backend writes plain lines to stderr (no ANSI)", () => {

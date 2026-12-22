@@ -40,6 +40,51 @@ fn basic() -> Value {
 }
 
 #[test]
+fn direct_election_checks_retained_authored_pool_journals() {
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "native-history-{}-{}",
+        std::process::id(),
+        crate::next_test_scratch()
+    ));
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(root);
+    state::private_directory(&scratch.0).unwrap();
+    let candidate = Candidate::discover(&scratch.0).unwrap();
+    state::private_directory(&candidate.state_root).unwrap();
+    state::private_directory(&candidate.state_root.join("run")).unwrap();
+    let prepared = prepare(basic(), json!({"web":{}}), &ManagedValues::new());
+    let config = configuration(&prepared, OWNER).unwrap();
+    let mut receipt =
+        Receipt::preparing(&config, OWNER, "12345678-abcd-abcd-abcd-123456789abc").unwrap();
+    let scope = prepared.review().scope();
+    let history = |name| super::super::has_pool_history(&candidate, name);
+    let other = "f".repeat(64);
+    assert!(!history(scope.namespace).unwrap());
+    let active = journal::reserve(&candidate, &receipt).unwrap();
+    assert!(history(scope.namespace).unwrap());
+    assert!(!history(&other).unwrap());
+    for resource in receipt.resources.values_mut() {
+        resource.phase = "removed".into();
+    }
+    receipt.phase = Phase::Removed;
+    journal::save(&active, &receipt).unwrap();
+    assert!(history(scope.namespace).unwrap());
+    let archived = archive::directory(&candidate, scope.run).unwrap();
+    state::private_directory(archived.parent().unwrap()).unwrap();
+    std::fs::rename(active, &archived).unwrap();
+    assert!(history(scope.namespace).unwrap());
+    assert!(!history(&other).unwrap());
+    std::fs::write(archived.join("state.pending"), b"partial").unwrap();
+    assert!(history(scope.namespace).is_err());
+    assert!(history(&other).is_err());
+}
+
+#[test]
 fn retirement_requires_removed_same_owner_and_no_pending_work() {
     let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
         "native-pool-retirement-{}-{}",
@@ -73,6 +118,39 @@ fn retirement_requires_removed_same_owner_and_no_pending_work() {
     assert!(retired(&candidate, &run, &"d".repeat(32)).is_err());
     std::fs::write(directory.join("storage-call.pending"), b"pending").unwrap();
     assert!(retired(&candidate, &run, OWNER).is_err());
+}
+
+#[test]
+fn read_selection_needs_the_exact_ready_run_and_live_membership() {
+    let prepared = prepare(basic(), json!({"web":{}}), &ManagedValues::new());
+    let config = configuration(&prepared, OWNER).unwrap();
+    let mut receipt =
+        Receipt::preparing(&config, OWNER, "12345678-abcd-abcd-abcd-123456789abc").unwrap();
+    let namespace = "a".repeat(64);
+    assert!(receipt.ready_run(&namespace).is_err());
+    receipt.phase = Phase::ReadyObserved;
+    assert!(receipt.ready_run(&namespace).is_err());
+    for (index, (key, resource)) in receipt.resources.iter_mut().enumerate() {
+        resource.id = Some(format!("{:064x}", index + 1));
+        resource.phase = if key.starts_with("container:") {
+            "started"
+        } else {
+            "created"
+        }
+        .into();
+    }
+    assert_eq!(receipt.ready_run(&namespace).unwrap(), "b".repeat(32));
+    assert!(receipt.ready_run(&"f".repeat(64)).is_err());
+    receipt.verify_observation(&receipt).unwrap();
+    let mut next = receipt.clone();
+    next.phase = Phase::StopIntent;
+    next.verify_observation(&receipt).unwrap();
+    assert!(receipt.verify_observation(&next).is_err());
+    next.resources.get_mut("container:web").unwrap().id = Some("f".repeat(64));
+    assert!(next.verify_observation(&receipt).is_err());
+    let mut other = receipt.clone();
+    other.boot = "87654321-abcd-abcd-abcd-123456789abc".into();
+    assert!(other.verify_observation(&receipt).is_err());
 }
 
 #[test]

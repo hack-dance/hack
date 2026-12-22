@@ -74,6 +74,7 @@ const BUILDER_PATH =
 const MAX_SETUP_RESULT = 64 * 1024;
 export type NativeSetupInspection = {
   readonly protocol_version: 1;
+  readonly direct_projects?: true;
   readonly state: NativeSetupState;
   readonly code: string;
   readonly installation_state: NativeSetupState;
@@ -250,6 +251,9 @@ export function parseNativeSetupInspection(
     installation_state: installationState,
     supported_host: value.supported_host,
     setup_only: value.setup_only,
+    ...(value.direct_projects === true && value.supported_host
+      ? { direct_projects: true as const }
+      : {}),
     pins,
     ...(builder ? { builder } : {}),
   };
@@ -289,23 +293,26 @@ export function nativeSetupCanResume(
 }
 
 /**
- * What a setup run downloads for `inspection`: every pin, or for an in-place
- * provider upgrade only the primary provider archive (the first pin), plus the
- * image builder when the home lacks it.
+ * What setup can download with consent. Prepared homes can add Caddy, the
+ * isolated BuildKit worker and missing Buildx. An in-place provider upgrade
+ * also fetches the primary provider archive (the first pin).
  */
 export function nativeSetupDownloadPins(
   inspection: Pick<NativeSetupInspection, "state" | "pins" | "builder">
 ): readonly NativeSetupPin[] {
-  if (inspection.state !== "upgrade_available") {
+  const upgrade = inspection.state === "upgrade_available";
+  if (!upgrade && inspection.state !== "ready") {
     return inspection.pins;
   }
-  const provider = [
-    ...inspection.pins.slice(0, 1),
-    ...inspection.pins.filter((pin) => pin.url === pins.caddy.url),
-  ];
+  const tools = inspection.pins.filter(
+    (pin, index) =>
+      (upgrade && index === 0) ||
+      pin.url === pins.caddy.url ||
+      pin.url === pins.buildkit.url
+  );
   return inspection.builder?.state === "not_prepared"
-    ? [...provider, inspection.builder.pin]
-    : provider;
+    ? [...tools, inspection.builder.pin]
+    : tools;
 }
 
 function refuse(inspection: Pick<NativeSetupInspection, "state">): never {
@@ -339,14 +346,15 @@ function refuse(inspection: Pick<NativeSetupInspection, "state">): never {
 
 /**
  * Pin previews contain compiled public metadata only; no project env is read.
- * `pins` narrows the list to what this run can download: the image builder
- * alone for a home that is already set up.
  */
 export function previewNativeSetup(opts: {
   readonly inspection: NativeSetupInspection;
   readonly runtime: NativeRuntimeSelection;
-  readonly pins?: readonly NativeSetupPin[];
 }): void {
+  const downloads = nativeSetupDownloadPins(opts.inspection);
+  if (downloads.length === 0) {
+    return;
+  }
   process.stderr.write(
     `Native runtime home: ${opts.runtime.home}\nPinned downloads (verified before preparation):\n`
   );
@@ -355,7 +363,7 @@ export function previewNativeSetup(opts: {
       "Provider upgrade: this home is upgraded in place; its volumes and project state are kept.\n"
     );
   }
-  for (const pin of opts.pins ?? nativeSetupDownloadPins(opts.inspection)) {
+  for (const pin of downloads) {
     const url = new URL(pin.url);
     process.stderr.write(
       `  ${basename(url.pathname)}: ${pin.size_bytes} bytes; source ${url.hostname}; SHA-256 ${pin.archive_sha256}\n`
@@ -363,18 +371,6 @@ export function previewNativeSetup(opts: {
   }
   process.stderr.write(
     `Private download cache: ${join(opts.runtime.home, ".hack-local/setup/downloads")}\nInstall destination: ${join(opts.runtime.home, ".hack-local/providers")}\n`
-  );
-}
-
-/**
- * A set-up home that has no image builder, as a home set up before setup
- * installed one. Setup adds it only with download consent or the offline file.
- */
-export function nativeSetupLacksBuilder(
-  inspection: Pick<NativeSetupInspection, "state" | "builder">
-): boolean {
-  return (
-    inspection.state === "ready" && inspection.builder?.state === "not_prepared"
   );
 }
 
@@ -521,6 +517,9 @@ export async function requireNativeSetup(opts: {
   readonly cwd: string;
   readonly json: boolean;
   readonly action?: "up" | "restart";
+  /** A complete Direct VM bundle can prepare a Compose project or answer
+   * a read-only repeat start of a running native-format project. */
+  readonly prepareDirect?: () => Promise<boolean>;
   /** Test seam; defaults to whether this process is the detached owner. */
   readonly detachedOwner?: boolean;
   /** Test seam for the inspection request. */
@@ -537,6 +536,14 @@ export async function requireNativeSetup(opts: {
     refuse({ state: "unavailable" });
   }
   if (inspection.state === "ready") {
+    return 0;
+  }
+  if (
+    inspection.direct_projects &&
+    (inspection.state === "not_set_up" ||
+      inspection.state === "partial_resumable") &&
+    (await opts.prepareDirect?.())
+  ) {
     return 0;
   }
   if (!nativeSetupCanResume(inspection) || opts.json || !canPrompt()) {

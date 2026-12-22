@@ -2,12 +2,14 @@ import {
   nativeInteractiveExec,
   nativeInteractiveRequested,
 } from "../../src/backends/native-interactive-exec.ts";
+import { setNoInteractiveFlag } from "../../src/lib/interactivity.ts";
 
 const [root, mode] = process.argv.slice(2);
 if (!(root && mode)) {
   throw new Error("fixture arguments");
 }
 if (mode.startsWith("selection-")) {
+  setNoInteractiveFlag({ enabled: mode === "selection-flag" });
   await Bun.write(
     `${root}/selection.json`,
     JSON.stringify(nativeInteractiveRequested())

@@ -43,6 +43,28 @@ pub struct Report {
     omissions: BTreeMap<&'static str, u64>,
     deletion_candidates: bool,
 }
+impl Report {
+    /// Incomplete observations are lower bounds, never deletion estimates.
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Host allocation followed by logical length, counting each inode once.
+    pub fn file_bytes(&self) -> (u64, u64) {
+        (
+            self.total_allocated_file_bytes,
+            self.total_logical_file_bytes,
+        )
+    }
+
+    /// A missing category is different from an observed empty directory.
+    pub fn category_file_bytes(&self, category: &str) -> Option<(u64, u64)> {
+        self.categories
+            .get(category)
+            .map(|usage| (usage.allocated_file_bytes, usage.logical_file_bytes))
+    }
+}
+
 struct Scanner {
     report: Report,
     seen: HashSet<(u64, u64)>,

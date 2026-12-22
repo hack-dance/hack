@@ -43,6 +43,7 @@ enum Command {
         archive: PathBuf,
         store: PathBuf,
         image_ref: String,
+        expected_config: Option<String>,
         block_size: ErofsBlockSize,
         platform: Option<String>,
         manifest_digest: Option<String>,
@@ -72,6 +73,7 @@ enum Command {
     },
     Inspect {
         store: PathBuf,
+        direct_image: Option<String>,
         json: bool,
     },
     Gc {
@@ -319,6 +321,7 @@ where
         }
         "ingest-oci-archive" => {
             let mut archive: Option<PathBuf> = None;
+            let mut expected_config = None;
             let mut store: Option<PathBuf> = None;
             let mut image_ref: Option<String> = None;
             let mut block_size = ErofsBlockSize::Kib16;
@@ -334,6 +337,10 @@ where
                     "--archive" => {
                         let val = next_flag_value(&mut iter, "--archive", inline)?;
                         archive = Some(PathBuf::from(val));
+                    }
+                    "--expected-config" => {
+                        expected_config =
+                            Some(next_flag_value(&mut iter, "--expected-config", inline)?);
                     }
                     "--store" => {
                         let val = next_flag_value(&mut iter, "--store", inline)?;
@@ -381,6 +388,7 @@ where
                 archive,
                 store,
                 image_ref,
+                expected_config,
                 block_size,
                 platform,
                 manifest_digest,
@@ -564,12 +572,16 @@ where
         }
         "inspect" => {
             let mut store: Option<PathBuf> = None;
+            let mut direct_image = None;
             let mut json = false;
 
             while let Some(arg) = iter.next() {
                 let (flag, inline) = split_flag(&arg);
                 match flag {
                     "-h" | "--help" => return Ok(Command::Help),
+                    "--direct-image" => {
+                        direct_image = Some(next_flag_value(&mut iter, "--direct-image", inline)?);
+                    }
                     "--store" => {
                         let val = next_flag_value(&mut iter, "--store", inline)?;
                         store = Some(PathBuf::from(val));
@@ -586,7 +598,11 @@ where
 
             let store =
                 store.ok_or_else(|| "required flag '--store <dir>' was not provided".to_owned())?;
-            Ok(Command::Inspect { store, json })
+            Ok(Command::Inspect {
+                store,
+                direct_image,
+                json,
+            })
         }
         "gc" => {
             let mut store: Option<PathBuf> = None;
@@ -653,11 +669,11 @@ Shared host OCI + dual 4 KiB / 16 KiB EROFS layer store CLI
 USAGE:
   hack-image-store ingest --tar <path> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--json]
   hack-image-store ingest-oci --layout <dir> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--platform <os/arch>] [--manifest <digest>] [--squash] [--json]
-  hack-image-store ingest-oci-archive --store <dir> --archive <tar_path> --ref <image_ref> [--platform <os/arch>] [--block-size 4k|16k] [--manifest <digest>] [--squash] [--json]
+  hack-image-store ingest-oci-archive --store <dir> --archive <tar_path> --ref <image_ref> [--platform <os/arch>] [--block-size 4k|16k] [--manifest <digest>] [--expected-config <digest>] [--squash] [--json]
   hack-image-store plan-vmm --store <dir> [--ref <image-ref>] [--tar <path>...] [--block-size 4k|16k] [--start-device-index <0..25>] [--verify-full] [--json]
   hack-image-store plan-stack --store <dir> --ref <image>... [--block-size 4k|16k] [--start-device-index <0..25>] [--verify-erofs] [--json]
   hack-image-store verify --image <path> [--json]
-  hack-image-store inspect --store <dir> [--json]
+  hack-image-store inspect --store <dir> [--direct-image <config_digest>] [--json]
   hack-image-store gc --store <dir> [--max-bytes <N>] [--pin-ref <ref>...] [--dry-run] [--json]
   hack-image-store version [--json]
   hack-image-store --help
@@ -675,6 +691,7 @@ OPTIONS:
   --dry-run                      Preview gc changes without mutating index.json or deleting files
   --platform <os/arch>           Optional platform selector for OCI layouts/archives
   --manifest <digest>            Optional manifest digest selector for OCI layouts/archives
+  --expected-config <digest>     Match the archive config and any selected leaf manifest before import
   --json                         Emit machine-readable JSON output",
         version = env!("CARGO_PKG_VERSION"),
         default_ref = DEFAULT_OWNER_REF,
@@ -764,6 +781,7 @@ fn run_ingest_oci_archive(
     archive_path: &Path,
     store_dir: &Path,
     image_ref: String,
+    expected_config: Option<String>,
     block_size: ErofsBlockSize,
     platform: Option<String>,
     manifest_digest: Option<String>,
@@ -773,6 +791,7 @@ fn run_ingest_oci_archive(
     let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
     let mut options = OciIngestOptions::with_block_size(image_ref.clone(), block_size);
     options.image_ref = Some(image_ref);
+    options.expected_config = expected_config;
     options.platform = Some(resolve_ingest_platform(platform)?);
     options.manifest_digest = manifest_digest;
     options.squash = squash;
@@ -1075,7 +1094,72 @@ fn run_verify(image_path: &Path, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn run_inspect(store_dir: &Path, json: bool) -> Result<(), String> {
+/// A cold Direct build may restore a missing cache entry. Read one index snapshot
+/// without creating a store or accepting a fallback layer reference. Full disk
+/// and default verification still happens in the launch path.
+fn direct_image_present(root: &Path, config: &str) -> Result<bool, String> {
+    use hack_image_store::index::{
+        LayerIndex, image_index_key, layer_index_key, validate_sha256_digest,
+    };
+    use std::io::ErrorKind;
+
+    validate_sha256_digest(config).map_err(|e| e.to_string())?;
+    let invalid = || "Invalid Direct VM image cache entry.".to_owned();
+    match root.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        _ => return Err(invalid()),
+    }
+    let path = root.join("index.json");
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        _ => return Err(invalid()),
+    }
+    let index = LayerIndex::load(&path).map_err(|_| invalid())?;
+    let size = ErofsBlockSize::Kib4;
+    let Some(image) = index.images.get(&image_index_key(config, size)) else {
+        return Ok(false);
+    };
+    let [id] = image.layer_diff_ids.as_slice() else {
+        return Err(invalid());
+    };
+    if image.config_digest.as_deref() != Some(config)
+        // A registry image may retain the explicit ARMv8 variant in its
+        // config even when requested as linux/arm64.
+        || !matches!(image.platform.as_deref(), Some("linux/arm64" | "linux/arm64/v8"))
+        || image.defaults.is_none()
+    {
+        return Err(invalid());
+    }
+    let Some(layer) = index.layers.get(&layer_index_key(id, size)) else {
+        return Ok(false);
+    };
+    for name in ["blobs", "blobs/sha256"] {
+        match root.join(name).symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            _ => return Err(invalid()),
+        }
+    }
+    let blob = layer.blob_path(root).map_err(|_| invalid())?;
+    match blob.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() == layer.erofs_bytes => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        _ => Err(invalid()),
+    }
+}
+
+fn run_inspect(store_dir: &Path, direct_image: Option<&str>, json: bool) -> Result<(), String> {
+    if let Some(config) = direct_image {
+        let present = direct_image_present(store_dir, config)?;
+        if json {
+            emit_json(&serde_json::json!({"present":present}))?;
+        } else {
+            println!("present={present}");
+        }
+        return Ok(());
+    }
     let inspection: StoreInspection =
         ErofsLayerStore::inspect_root(store_dir).map_err(|e| e.to_string())?;
     if json {
@@ -1205,6 +1289,7 @@ fn main() -> ExitCode {
             archive,
             store,
             image_ref,
+            expected_config,
             block_size,
             platform,
             manifest_digest,
@@ -1214,6 +1299,7 @@ fn main() -> ExitCode {
             &archive,
             &store,
             image_ref,
+            expected_config,
             block_size,
             platform,
             manifest_digest,
@@ -1253,7 +1339,11 @@ fn main() -> ExitCode {
             json,
         ),
         Command::Verify { image, json } => run_verify(&image, json),
-        Command::Inspect { store, json } => run_inspect(&store, json),
+        Command::Inspect {
+            store,
+            direct_image,
+            json,
+        } => run_inspect(&store, direct_image.as_deref(), json),
         Command::Gc {
             store,
             max_bytes,
@@ -1476,6 +1566,7 @@ mod tests {
             parse_args(vec_s(&["inspect", "--store", "/s"])).expect("inspect"),
             Command::Inspect {
                 store: PathBuf::from("/s"),
+                direct_image: None,
                 json: false,
             }
         );
@@ -1592,6 +1683,7 @@ mod tests {
                 archive: PathBuf::from("/tmp/pg.tar.gz"),
                 store: PathBuf::from("/var/store"),
                 image_ref: "postgres:17-alpine".to_owned(),
+                expected_config: None,
                 block_size: ErofsBlockSize::Kib4,
                 platform: Some("linux/arm64".to_owned()),
                 manifest_digest: None,

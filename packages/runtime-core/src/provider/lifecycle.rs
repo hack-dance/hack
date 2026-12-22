@@ -11,6 +11,7 @@ use backend::{MachineSpec, VmBackend, root};
 mod admission_pool;
 mod backend;
 mod boot_agent;
+pub(super) use boot_agent::current as current_boot_agent;
 mod disk_handles;
 mod guest_memory_peak;
 pub mod host_filesystem;

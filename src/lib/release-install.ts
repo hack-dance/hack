@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Stats } from "node:fs";
+import { createReadStream, type Stats } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -8,7 +8,6 @@ import {
   mkdtemp,
   open,
   readdir,
-  readFile,
   rename,
   rm,
   writeFile,
@@ -209,6 +208,78 @@ async function stageReleaseAssets(opts: {
   }
 }
 
+async function fileDigest(file: string): Promise<string> {
+  const digest = createHash("sha256");
+  for await (const bytes of createReadStream(file)) {
+    digest.update(bytes);
+  }
+  return digest.digest("hex");
+}
+
+/** All executable companions use the same replace-by-rename transaction as
+ * the frontend. Keep the original inode until the staged set is verified,
+ * and never roll back over a file another process has since installed. */
+async function stageCompanion(opts: {
+  readonly name:
+    | "hack-config-compiler"
+    | "hack-lifecycle-supervisor"
+    | "hack-cli-compat";
+  readonly source: string | null;
+  readonly installDir: string;
+  readonly backup: string;
+  readonly stage: string;
+  readonly rollbackName: string;
+}) {
+  const dest = join(opts.installDir, opts.name);
+  const old = await present(dest);
+  if (old && !old.isFile()) {
+    throw new Error(
+      "Refused non-regular installation target; installation unchanged."
+    );
+  }
+  const previous = old ? join(opts.backup, opts.name) : null;
+  const staged = opts.source ? join(opts.stage, opts.name) : null;
+  if (previous) {
+    await copyFile(dest, previous);
+  }
+  if (opts.source && staged) {
+    await copyFile(opts.source, staged);
+    await chmod(staged, 0o755);
+  }
+  const identity = staged ? await lstat(staged) : null;
+  let published = false;
+  return {
+    installed: staged ? dest : null,
+    previous,
+    staged,
+    previousSha256: previous ? await fileDigest(previous) : null,
+    installedSha256: staged ? await fileDigest(staged) : null,
+    async publish() {
+      if (!staged) {
+        return;
+      }
+      await assertIdentity(dest, old);
+      await assertIdentity(staged, identity);
+      await rename(staged, dest);
+      published = true;
+    },
+    async rollback() {
+      if (!published) {
+        return;
+      }
+      await assertIdentity(dest, identity);
+      if (old && previous) {
+        const path = join(opts.stage, opts.rollbackName);
+        await copyFile(previous, path);
+        await chmod(path, old.mode & 0o777);
+        await rename(path, dest);
+      } else {
+        await rm(dest);
+      }
+    },
+  };
+}
+
 type ReleaseBackupManifest = {
   readonly schema: typeof RELEASE_BACKUP_SCHEMA;
   readonly version: string;
@@ -228,6 +299,10 @@ type ReleaseBackupManifest = {
   readonly installedCompilerSha256: string | null;
   readonly previousCompiler: string | null;
   readonly previousCompilerSha256: string | null;
+  readonly compat: string | null;
+  readonly installedCompatSha256: string | null;
+  readonly previousCompat: string | null;
+  readonly previousCompatSha256: string | null;
   readonly supervisor: string | null;
   readonly installedSupervisorSha256: string | null;
   readonly previousSupervisor: string | null;
@@ -284,31 +359,10 @@ export async function publishRelease(opts: {
       });
       const oldBinary = await present(opts.binaryPath);
       const oldAssets = await present(opts.assetsDir);
-      const compilerPath = join(
-        dirname(opts.binaryPath),
-        "hack-config-compiler"
-      );
-      const oldCompiler = await present(compilerPath);
-      const compilerSource = join(
-        opts.extractedReleaseDir,
-        "hack-config-compiler"
-      );
-      const hasCompiler = Boolean(await present(compilerSource));
-      const supervisorPath = join(
-        dirname(opts.binaryPath),
-        "hack-lifecycle-supervisor"
-      );
-      const oldSupervisor = await present(supervisorPath);
-      const supervisorSource = join(
-        opts.extractedReleaseDir,
-        "hack-lifecycle-supervisor"
-      );
-      const hasSupervisor = Boolean(await present(supervisorSource));
-      if (
-        (oldBinary && !oldBinary.isFile()) ||
-        (oldCompiler && !oldCompiler.isFile()) ||
-        (oldSupervisor && !oldSupervisor.isFile())
-      ) {
+      const archiveCli = join(opts.extractedReleaseDir, "hack");
+      const rust = join(opts.extractedReleaseDir, "hack-rust");
+      const split = Boolean(await present(rust));
+      if (oldBinary && !oldBinary.isFile()) {
         throw new Error(
           "Refused non-regular installation target; installation unchanged."
         );
@@ -342,13 +396,10 @@ export async function publishRelease(opts: {
       let assetsMoved = false;
       let assetsPublished = false;
       let binaryPublished = false;
-      let compilerPublished = false;
-      let supervisorPublished = false;
+      const helpers: Awaited<ReturnType<typeof stageCompanion>>[] = [];
       let complete = false;
       let assetsIdentity: Stats | null = null;
       let binaryIdentity: Stats | null = null;
-      let compilerIdentity: Stats | null = null;
-      let supervisorIdentity: Stats | null = null;
       let manifest: ReleaseBackupManifest | null = null;
       try {
         await markReleaseStage(binaryStage, opts.binaryPath);
@@ -361,31 +412,42 @@ export async function publishRelease(opts: {
         if (oldBinary) {
           await copyFile(opts.binaryPath, previousBinary);
         }
-        if (oldCompiler) {
-          await copyFile(compilerPath, join(backup, "hack-config-compiler"));
-        }
-        if (hasCompiler) {
-          await copyFile(
-            compilerSource,
-            join(binaryStage, "hack-config-compiler")
+        const installDir = dirname(opts.binaryPath);
+        const prepare = async (
+          name: Parameters<typeof stageCompanion>[0]["name"],
+          rollbackName: string,
+          from: string | null = join(opts.extractedReleaseDir, name)
+        ) => {
+          const source = from && (await present(from)) ? from : null;
+          const item = await stageCompanion({
+            name,
+            source,
+            rollbackName,
+            installDir,
+            stage: binaryStage,
+            backup,
+          });
+          helpers.push(item);
+          return item;
+        };
+        const compiler = await prepare(
+          "hack-config-compiler",
+          "rollback-compiler"
+        );
+        const supervisor = await prepare(
+          "hack-lifecycle-supervisor",
+          "rollback-supervisor"
+        );
+        const compat = split
+          ? await prepare("hack-cli-compat", "rollback-compat", archiveCli)
+          : null;
+        if (split && !compat?.staged) {
+          throw new Error(
+            "Missing compatibility CLI in release archive. Installation unchanged."
           );
-          await chmod(join(binaryStage, "hack-config-compiler"), 0o755);
-        }
-        if (oldSupervisor) {
-          await copyFile(
-            supervisorPath,
-            join(backup, "hack-lifecycle-supervisor")
-          );
-        }
-        if (hasSupervisor) {
-          await copyFile(
-            supervisorSource,
-            join(binaryStage, "hack-lifecycle-supervisor")
-          );
-          await chmod(join(binaryStage, "hack-lifecycle-supervisor"), 0o755);
         }
         const next = join(binaryStage, "hack");
-        await copyFile(join(opts.extractedReleaseDir, "hack"), next);
+        await copyFile(split ? rust : archiveCli, next);
         await chmod(next, 0o755);
         const file = await open(next, "r");
         try {
@@ -393,8 +455,6 @@ export async function publishRelease(opts: {
         } finally {
           await file.close();
         }
-        const hash = (bytes: Buffer) =>
-          createHash("sha256").update(bytes).digest("hex");
         manifest = {
           schema: RELEASE_BACKUP_SCHEMA,
           version: opts.version,
@@ -408,59 +468,38 @@ export async function publishRelease(opts: {
           assets: opts.assetsDir,
           previousBinary: oldBinary ? previousBinary : null,
           previousAssets: oldAssets ? oldAssetsPath : null,
-          previousSha256: oldBinary
-            ? hash(await readFile(previousBinary))
-            : null,
-          installedSha256: hash(await readFile(next)),
-          compiler: hasCompiler ? compilerPath : null,
-          installedCompilerSha256: hasCompiler
-            ? hash(await readFile(join(binaryStage, "hack-config-compiler")))
-            : null,
-          previousCompiler: oldCompiler
-            ? join(backup, "hack-config-compiler")
-            : null,
-          previousCompilerSha256: oldCompiler
-            ? hash(await readFile(join(backup, "hack-config-compiler")))
-            : null,
-          supervisor: hasSupervisor ? supervisorPath : null,
-          installedSupervisorSha256: hasSupervisor
-            ? hash(
-                await readFile(join(binaryStage, "hack-lifecycle-supervisor"))
-              )
-            : null,
-          previousSupervisor: oldSupervisor
-            ? join(backup, "hack-lifecycle-supervisor")
-            : null,
-          previousSupervisorSha256: oldSupervisor
-            ? hash(await readFile(join(backup, "hack-lifecycle-supervisor")))
-            : null,
+          previousSha256: oldBinary ? await fileDigest(previousBinary) : null,
+          installedSha256: await fileDigest(next),
+          compiler: compiler.installed,
+          installedCompilerSha256: compiler.installedSha256,
+          previousCompiler: compiler.previous,
+          previousCompilerSha256: compiler.previousSha256,
+          supervisor: supervisor.installed,
+          installedSupervisorSha256: supervisor.installedSha256,
+          previousSupervisor: supervisor.previous,
+          previousSupervisorSha256: supervisor.previousSha256,
+          compat: compat?.installed ?? null,
+          installedCompatSha256: compat?.installedSha256 ?? null,
+          previousCompat: compat?.previous ?? null,
+          previousCompatSha256: compat?.previousSha256 ?? null,
         };
         await writeManifestAtomic(backup, manifest);
         await syncTree(backup);
         await syncTree(binaryStage);
         await verifyStagedReleaseVersion(next, opts.version);
+        if (compat?.staged) {
+          await verifyStagedReleaseVersion(compat.staged, opts.version);
+        }
         await verifyStagedReleaseCompanions({
           cli: next,
-          supervisor: hasSupervisor
-            ? join(binaryStage, "hack-lifecycle-supervisor")
-            : null,
-          compiler: hasCompiler
-            ? join(binaryStage, "hack-config-compiler")
-            : null,
+          supervisor: supervisor.staged,
+          compiler: compiler.staged,
+          requireHandshake: split,
+          compatibilityCli: compat?.staged ?? null,
         });
         opts.checkpoint?.("staged");
         assetsIdentity = await lstat(assetsStage);
         binaryIdentity = await lstat(next);
-        if (hasCompiler) {
-          compilerIdentity = await lstat(
-            join(binaryStage, "hack-config-compiler")
-          );
-        }
-        if (hasSupervisor) {
-          supervisorIdentity = await lstat(
-            join(binaryStage, "hack-lifecycle-supervisor")
-          );
-        }
         await assertIdentity(opts.assetsDir, oldAssets);
         if (oldAssets) {
           // Record `assets-displaced` before moving `assetsDir` so a kill at
@@ -479,18 +518,11 @@ export async function publishRelease(opts: {
         manifest = { ...manifest, status: "assets-published" };
         await writeManifestAtomic(backup, manifest);
         opts.checkpoint?.("assets-published");
-        if (hasCompiler) {
-          await assertIdentity(compilerPath, oldCompiler);
-          await rename(join(binaryStage, "hack-config-compiler"), compilerPath);
-          compilerPublished = true;
+        for (const helper of helpers) {
+          await helper.publish();
         }
-        if (hasSupervisor) {
-          await assertIdentity(supervisorPath, oldSupervisor);
-          await rename(
-            join(binaryStage, "hack-lifecycle-supervisor"),
-            supervisorPath
-          );
-          supervisorPublished = true;
+        if (split) {
+          opts.checkpoint?.("compat-published");
         }
         opts.checkpoint?.("compiler-published");
         opts.checkpoint?.("supervisor-published");
@@ -533,30 +565,8 @@ export async function publishRelease(opts: {
               await rm(opts.binaryPath);
             }
           }
-          if (compilerPublished) {
-            await assertIdentity(compilerPath, compilerIdentity);
-            if (oldCompiler) {
-              const rollback = join(binaryStage, "rollback-compiler");
-              await copyFile(join(backup, "hack-config-compiler"), rollback);
-              await chmod(rollback, oldCompiler.mode & 0o777);
-              await rename(rollback, compilerPath);
-            } else {
-              await rm(compilerPath);
-            }
-          }
-          if (supervisorPublished) {
-            await assertIdentity(supervisorPath, supervisorIdentity);
-            if (oldSupervisor) {
-              const rollback = join(binaryStage, "rollback-supervisor");
-              await copyFile(
-                join(backup, "hack-lifecycle-supervisor"),
-                rollback
-              );
-              await chmod(rollback, oldSupervisor.mode & 0o777);
-              await rename(rollback, supervisorPath);
-            } else {
-              await rm(supervisorPath);
-            }
+          for (const helper of helpers.toReversed()) {
+            await helper.rollback();
           }
           if (assetsPublished) {
             await assertIdentity(opts.assetsDir, assetsIdentity);

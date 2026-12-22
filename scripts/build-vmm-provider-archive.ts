@@ -1072,7 +1072,11 @@ export function buildLibkrunFromSource(opts: {
       "-C link-arg=-fuse-ld=lld -C link-arg=-Wl,-strip-debug",
       remap,
     ].join(" "),
-    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: remap,
+    // On Darwin, stripping after link can drop the four-byte pad between
+    // an odd indirect-symbol table and the 64-bit string pool. The library
+    // still signs, but dyld rejects it. Keep the linker's layout. This
+    // does not enable debug info or change the embedded Linux init blob.
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: `${remap} -Cstrip=none`,
     CARGO_INCREMENTAL: "0",
   });
   for (const key of [

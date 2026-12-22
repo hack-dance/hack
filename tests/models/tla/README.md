@@ -1,5 +1,34 @@
 # Runtime state models
 
+## Starting a Direct VM from a Dockerfile
+
+[DirectBuild](direct-build/COVERAGE.md) checks engine selection, worker
+exit, image verification, interrupted publication and live restart.
+TLC explores 584 states. Fifteen controls break individual checks and
+four more reach fallback, restart and both paths through a repair.
+
+## Refreshing a Direct VM image before an offline start
+
+[DirectPull](direct-pull/COVERAGE.md) checks when a host pull publishes a tag
+and which archive an offline reader may use. TLC explores 542 states.
+Nine controls break individual checks. Five more reach a first hit,
+an interruption, a retry, a lost reply and a read across a tag change.
+
+## A failed start while another service initializes a volume
+
+[DirectRollback](direct-rollback/COVERAGE.md) checks which probes can
+finish, when a stop can be sent and how the original failure survives
+cleanup. TLC explores 1,282 states. Twelve controls break individual
+checks. Three more reach a late success, expiry and a lost stop reply.
+
+## Stopping a Direct VM and releasing helper claims
+
+[DirectStop](direct-stop/COVERAGE.md) checks when an empty stop reply
+confirms shutdown and when a retry may release the remaining host helpers.
+TLC explores 1,153 states. Fourteen controls exercise unsafe changes.
+Two more reach successful retries, including an interrupted start that has
+already released one of two helpers.
+
 ## Early responses on forwarded ports
 
 [ProxyUpload](proxy-upload/COVERAGE.md) checks both orders in which an upload
@@ -394,6 +423,15 @@ crash inside the lock (it refuses closed and needs inspection), multiple generat
 more than two `down` invocations, environment resolution, or the graph owner's process
 group on a real host. Ordinary tests map its counterexamples: concurrent claim,
 second-interrupt cancellation, failure, crash recovery and unknown refusal.
+
+Direct VM projects use the same record format. The Rust
+[journal](../../../packages/hack-cli/src/saved/direct/hooks.rs) implements
+the generation and phase claims. The [owner](../../../packages/hack-cli/src/native/direct/owner.rs)
+and [down command](../../../packages/hack-cli/src/native/direct/state.rs)
+serialize on the project operation lock. The [interoperability tests](../../../packages/hack-cli/tests/direct_project/hooks.rs)
+exercise stopping a project from the other CLI. The pool boot actions only
+apply to the pool. The [Direct VM model](cli-direct-project/COVERAGE.md)
+covers ownership, readiness and rollback for that path.
 
 ## Projects registry writer ownership
 
@@ -2395,6 +2433,180 @@ pending coordinator's directory; it does not acknowledge or roll over that
 coordinator. Directory derivation and a real coordinator start/stop regression
 cover this restored-owner boundary outside the finite publisher model.
 
+## Dashboard shutdown
+
+The [dashboard model](cli-dashboard/COVERAGE.md) checks a single action,
+terminal restoration before waiting, child ownership, signal forwarding and
+separate stdout and stderr drains. A Direct VM action requires the same
+project record as the status read. Shell admission rechecks the checkout
+after terminal restoration. The model has 713 states and nineteen
+negative controls. See the coverage table for the bounds and PTY tests.
+
+## Native status during startup
+
+The [selection model](cli-authored-selection/COVERAGE.md) distinguishes
+an empty project, a saved startup intent and a Ready run. It checks
+branch isolation and admission. For a Ready run it also checks which
+HTTPS address a status read can show after a settings or ownership
+change. It has 2,473 reachable states and 29 negative controls.
+
+## Authored Compose lifecycle hooks
+
+The [hook model](cli-compose-hooks/COVERAGE.md) covers the four finite phases,
+generation ownership, terminal handoff, late changes and recovery without
+replay. It has 196 reachable states and 17 negative controls.
+
+## Direct VM startup and recovery
+
+The [Direct VM model](cli-direct-project/COVERAGE.md) covers engine
+selection, enrollment, lost replies, interrupted startup, owner and boot
+checks, finite hooks and retained data across two attempts. A persistent
+host process needs a ready receipt from the same attempt. An in-place restart
+requires a live session. TLC checks 2,450 states and 41 negative controls.
+
+The [routed resume model](cli-direct-resume/COVERAGE.md) follows a
+repeated `up` or in-place `restart` when another installed client can own
+the HTTPS lease. It checks rejection before dispatch, loss of a reply and
+proof of the original listener at readiness. TLC checks 122 states and
+ten negative controls.
+
+The [detached command model](cli-direct-background/COVERAGE.md) checks
+the original Direct run, private input, request key publication and
+retries, and admission after cancellation or an unconfirmed guest exit.
+TLC checks 276 states and ten negative controls.
+
+## Native service command environment selection
+
+The [environment model](cli-authored-environment/COVERAGE.md) checks
+selection for exec and one-off commands, including inherited layers,
+changes to the reader key before dispatch, service-only delivery, source-key
+fingerprints, terminal restoration and a lost reply. Direct VM startup sends the
+selected source keys to the compiler. Exec sends the resolved destinations. The
+model checks that a changed binding cannot move the command to the pool. An
+isolated checkout skips primary inputs. An unverified or changed Git link stops
+delivery. A shutdown worker checks the launch owner and accepts the selected
+hook values by slot. The guest receives only its workload inputs.
+A host process receives managed values in its private command frame.
+TLC explores 2,254 states and checks 52 negative controls.
+
+## Native status and stop timelines
+
+The [command timing model](cli-command-timings/COVERAGE.md) separates a
+read-only probe from a dispatched stop, and a provider error from the
+command outcome. It checks exclusive trace creation and stream order
+across 444 states and twelve negative controls.
+
+## Detached native startup
+
+The [authored startup model](cli-authored-start/COVERAGE.md) checks setup
+and timeout precedence, selection of a repeat start, exclusive trace
+creation and retirement of failed launches on a repeat or empty stop.
+It has 991 reachable states and 21 negative controls.
+
+The [foreground and detached owner model](cli-authored-owner/COVERAGE.md) follows a fresh
+launch or a replacement through admission, boot, pinned images, managed
+delivery, readiness, handoff, launcher disconnect and cleanup. It checks whether the old
+generation survives a failed key or boot settings check and whether a private input
+can reach an unconfirmed child. The model also checks that a shared
+HTTPS lease matches the selected owner before readiness and remains
+accounted for until retirement. An explicit pool refusal requires release,
+a valid private reply, a clean exit and EOF. No late or cancelled refusal
+can trigger another start. It has 986 reachable states and 54
+negative controls.
+
+## Authored Compose routes
+
+The [route model](cli-authored-routes/COVERAGE.md) checks reservation,
+dispatch, one-off isolation and recovery when a writer loses the proof of
+which containers or hostnames are still live. It explores 140 states and
+has 11 negative controls.
+
+## Internal host aliases
+
+The [alias model](cli-compose-aliases/COVERAGE.md) checks worktree
+inheritance, local edits and selection of the effective mapping for a
+Compose run. It distinguishes a hidden managed alias from an independent
+route. It has 844 reachable states and sixteen negative controls.
+
+## Address discovery for Compose one-offs
+
+The [ingress model](cli-compose-ingress/COVERAGE.md) checks when a run
+can trust the current pair, what a partial read proves and how a failed
+command can update the next run without repeating the current task.
+It has 400 reachable states and eighteen negative controls.
+
+## Internal DNS and trust for Compose one-offs
+
+The [internal override model](cli-compose-internal/COVERAGE.md) checks
+which services receive DNS, branch-specific host mappings and read-only
+trust mounts. A check before dispatch catches a changed store or trust
+source. It has 626 reachable states and twelve negative controls.
+
+## Foreground Compose one-offs
+
+The [one-off model](cli-compose-run/COVERAGE.md) checks when a request
+may transfer, where it records branch usage and how it publishes route
+labels and environment references. It checks which status evidence
+allows `--no-deps` and whether the command can start after cancellation
+or execute twice. It has 1,256 reachable states and thirty-one negative
+controls.
+
+## Pinned Compose commands
+
+The [ownership model](cli-compose-ownership/COVERAGE.md) checks the exact
+project key, saved engine evidence, all selected replicas and the last
+observation before log output or execution. It has 115 reachable states
+and fifteen negative controls.
+
+## Compose logs
+
+The [companion model](cli-compose-companion/COVERAGE.md) checks service
+selection, waiting for a new file, reset on rotation, cancellation and
+completion with or without a Docker client. It has 384 reachable states
+and thirteen negative controls.
+
+The [Docker reader model](cli-compose-logs/COVERAGE.md) checks exit and
+both pipe closures, cancellation, drain expiry and when a Docker driver
+diagnostic can cause an error about disabled logging. It has 184 reachable
+states and fourteen negative controls.
+
+## Foreground Compose execution
+
+The [Compose exec model](cli-compose-exec/COVERAGE.md) checks when the
+CLI may transfer a command to another handler, start Docker or explain a
+failure. It covers branch usage and a project change during a usage
+update, warning or status read. It has 299 reachable states and eighteen
+negative controls.
+
+## Host commands
+
+The [host command model](cli-host/COVERAGE.md) separates command completion
+from diagnostic writes. It checks cancellation before reaping a group leader
+and the evidence needed to retire an interrupted receipt. It has 371 reachable
+states and twelve negative controls.
+
+The [host terminal model](cli-host-terminal/COVERAGE.md) checks foreground
+transfer, suspension, cancellation and loss of the wrapper or group leader.
+It distinguishes a stopped child from an exit and checks acknowledgment,
+EOF and leader exit separately. It has 393 reachable states and seventeen
+negative controls.
+
+## Native CLI terminal
+
+The [CLI terminal model](cli-terminal/COVERAGE.md) separates a private
+exec report, control EOF, child exit, terminal restoration and the receipt
+query. It has 651 reachable states and fourteen negative controls.
+
+## Native CLI stop
+
+The [CLI stop model](cli-stop/COVERAGE.md) separates connecting from sending,
+and an acknowledgment from the removal of the selected records. It has 53
+reachable states and nine negative controls.
+
+The [CLI activity model](cli-activity/COVERAGE.md) checks who records a
+stop and what happens when two rotations retire a writer's file. It has
+129 reachable states and six negative controls.
+
 ## CLI process exit
 
 `cli-process-exit/ProcessExit.tla` checks how the CLI process ends
@@ -2406,7 +2618,7 @@ the exit was delivered).
 
 | Model operation | Source boundary |
 | --- | --- |
-| `Register` / `Settle` | `holdProcessUntil`: the stdio MCP session and each tool call, the foreground daemon, TUI and remote monitor renderer `closed`, TUI action child plus its stderr drain. |
+| `Register` / `Settle` | `holdProcessUntil`: the stdio MCP session and each tool call, the foreground daemon and command timings. |
 | `CommandReturns` / `SnapshotSettled` | `runCli` resolves; `waitForHolds` awaits a snapshot and loops while holds remain. |
 | `EndStreams` / `Exit` | `endStream` on stdout and stderr (`end` callback), then `process.exit`. |
 

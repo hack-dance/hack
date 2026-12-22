@@ -1570,7 +1570,30 @@ fn only_a_publishing_owner_admits_the_supported_route_into_native_inputs() {
 }
 
 #[test]
-fn a_hook_owner_admits_the_supported_route_and_a_host_process_owner_refuses_it() {
+fn service_urls_reject_ambiguous_loopback_and_numeric_host_names() {
+    use hack_config_compiler::endpoint::{EndpointProtocol, EndpointTarget};
+    for name in [
+        "localhost",
+        "LOCALHOST",
+        "127",
+        "0x7f",
+        "127.1",
+        "-alias",
+        "alias.",
+        "web",
+    ] {
+        let target = EndpointTarget::Service {
+            name: name.to_owned(),
+            port: 8080,
+            protocol: EndpointProtocol::Http,
+        };
+        let aliases = [name.to_owned(), "WEB".to_owned()];
+        assert!(service_url(&target, &aliases).is_err());
+    }
+}
+
+#[test]
+fn a_hook_owner_admits_the_supported_route_and_a_pool_process_owner_refuses_it() {
     // HACK-2947: the hook capability and the route permit combine; neither
     // admits the other's intent, and host processes with a route stay refused.
     let empty = BTreeMap::new();
@@ -1653,13 +1676,18 @@ fn a_hook_owner_admits_the_supported_route_and_a_host_process_owner_refuses_it()
         .route
         .is_none()
     );
-    // Host processes with a route refuse, with or without the process names.
+    // A pool process permit cannot publish. On the same project, Direct
+    // still needs the route permit as well as the process selection.
     let mut persistent = project.clone();
     persistent["host"]["processes"] = json!({"tunnel":{"command":{"exec":["sleep","60"]}}});
     let persistent_bytes = host_request(&persistent);
     let persistent_hash = semantic(&persistent_bytes);
     let processes =
         FrontendHooks::verified_processes(persistent_hash.clone(), Some(vec!["tunnel".into()]));
+    assert!(direct_inputs(&persistent_bytes, &[], None, Some(&processes), false).is_err());
+    assert!(direct_inputs(&persistent_bytes, &[], None, None, true).is_err());
+    let direct = direct_inputs(&persistent_bytes, &[], None, Some(&processes), true).unwrap();
+    assert_eq!(direct.route, reviewed.route);
     refusal(
         review_frontend_routed(&persistent_bytes, &[], &processes, &permit),
         "native_graph_subset",

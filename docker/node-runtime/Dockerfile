@@ -11,7 +11,14 @@ COPY packages ./packages
 COPY src ./src
 RUN bun install --frozen-lockfile
 # No autoload: the working directory of this CLI is a mounted project.
-RUN bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --define 'process.env.OPENTUI_LIBC="glibc"' --outfile /out/hack
+RUN bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --outfile /out/hack
+
+FROM rust:1.97.1-slim-bookworm AS cli-build
+WORKDIR /src
+COPY package.json ./
+COPY src/project-private-files.json ./src/
+COPY packages ./packages
+RUN cargo +1.97.1 build --release --locked --jobs 2 --manifest-path packages/hack-cli/Cargo.toml --target-dir /build/cli
 
 FROM docker:27-cli AS docker-cli
 FROM tailscale/tailscale:stable AS tailscale-bin
@@ -44,10 +51,11 @@ COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr
 COPY --from=tailscale-bin /usr/local/bin/tailscale /usr/local/bin/tailscale
 COPY --from=tailscale-bin /usr/local/bin/tailscaled /usr/local/bin/tailscaled
 
-COPY --from=hack-build /out/hack /usr/local/bin/hack
+COPY --from=hack-build /out/hack /usr/local/bin/hack-cli-compat
+COPY --from=cli-build /build/cli/release/hack /usr/local/bin/hack
 COPY docker/node-runtime/entrypoint.sh /usr/local/bin/hack-node-entrypoint
 
-RUN chmod +x /usr/local/bin/hack /usr/local/bin/hack-node-entrypoint \
+RUN chmod +x /usr/local/bin/hack /usr/local/bin/hack-cli-compat /usr/local/bin/hack-node-entrypoint \
   /usr/local/bin/tailscale /usr/local/bin/tailscaled \
   && ln -sf /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/bin/docker-compose \
   && mkdir -p /var/lib/hack /workspace

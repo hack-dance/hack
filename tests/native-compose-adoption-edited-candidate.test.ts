@@ -1,6 +1,7 @@
 import { test as boundedTest, expect } from "bun:test";
 import { createHash } from "node:crypto";
 import {
+  chmod,
   link,
   lstat,
   readFile,
@@ -50,6 +51,9 @@ function activePath() {
 async function renameOverSave(text: string, mode = 0o600) {
   const temporary = join(context.projectRoot, ".hack/.hack.project.json.swp");
   await writeFile(temporary, text, { mode });
+  // Create the requested mode even under a private umask so the widened
+  // fixture reaches the adoption check.
+  await chmod(temporary, mode);
   await rename(temporary, activePath());
 }
 

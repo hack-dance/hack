@@ -872,6 +872,25 @@ fn pinned_tag_and_repository_digest_references_run_the_callers_content_ids() {
         (digest.clone(), digest_id.clone()),
     ]);
     let selected = select_with(serde_json::to_value(&pins).unwrap()).unwrap();
+    let compiled = || {
+        let mut options = fixture.options();
+        options.metadata = metadata(workloads.clone());
+        preview(&fixture.candidate, options).unwrap()
+    };
+    let initial = compiled();
+    assert_ne!(initial.authored_review(), selected.review());
+    assert_eq!(
+        initial.resolve(&fixture.candidate, &pins).unwrap().review(),
+        selected.review()
+    );
+    assert!(
+        compiled()
+            .resolve(&fixture.candidate, &native::ImagePins::new())
+            .is_err()
+    );
+    let mut wrong = pins.clone();
+    wrong.insert("unknown:1".into(), tag_id.clone());
+    assert!(compiled().resolve(&fixture.candidate, &wrong).is_err());
     let review = serde_json::to_value(selected.review()).unwrap();
     let review_id = selected.review().review_id().to_owned();
     // The review names the hash of exactly these pins.
@@ -957,4 +976,175 @@ fn image_pins_are_closed_and_an_empty_map_changes_nothing() {
         selection_refused(Source::read(&pinned_source(&fixture, &workloads, pins)));
     }
     assert!(!fixture.candidate.state_root.exists());
+}
+
+struct Linked {
+    fixture: Fixture,
+    primary: PathBuf,
+    admin: PathBuf,
+}
+
+impl Linked {
+    fn new(relative: bool) -> Self {
+        let fixture = Fixture::new();
+        let primary = fixture.root.join("main repo");
+        let admin = primary.join(".git/worktrees/fork");
+        fs::create_dir_all(&admin).unwrap();
+        fs::create_dir(primary.join(".hack")).unwrap();
+        fs::copy(fixture.marker(), primary.join(NATIVE_PROJECT_FILE)).unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let here = fixture.project.join(".git");
+        let (to, from) = if relative {
+            (
+                "../main repo/.git/worktrees/fork".to_owned(),
+                "../../../../project/.git".to_owned(),
+            )
+        } else {
+            (admin.display().to_string(), here.display().to_string())
+        };
+        fs::write(here, format!("gitdir: {to}\n")).unwrap();
+        fs::write(admin.join("gitdir"), format!("{from}\n")).unwrap();
+        Self {
+            fixture,
+            primary,
+            admin,
+        }
+    }
+
+    fn direct(&self) -> Result<Preview, CandidateError> {
+        preview_direct(
+            &self.fixture.candidate,
+            self.fixture.options(),
+            &DirectLocal::Primary(self.primary.clone()),
+        )
+    }
+}
+
+#[test]
+fn direct_inherits_from_the_verified_primary_and_rechecks_primary_inputs() {
+    for relative in [false, true] {
+        let linked = Linked::new(relative);
+        let fixture = &linked.fixture;
+        let local = linked.primary.join(".hack/hack.local.json");
+        let before = linked.direct().unwrap();
+        let isolated = preview_direct(
+            &fixture.candidate,
+            fixture.options(),
+            &DirectLocal::Isolated,
+        )
+        .unwrap();
+        let original = before
+            .authored_review()
+            .compiler_identity()
+            .local_resolution_hash
+            .clone();
+        fs::write(
+            &local,
+            r#"{"schema_version":1,"environment":{"default_overlay":null}}"#,
+        )
+        .unwrap();
+        selection_refused(before.assert_fresh(&fixture.candidate));
+        isolated.assert_fresh(&fixture.candidate).unwrap();
+        let after = linked.direct().unwrap();
+        assert_ne!(
+            after
+                .authored_review()
+                .compiler_identity()
+                .local_resolution_hash,
+            original
+        );
+        let (selected, _) = after
+            .compile_direct(&fixture.candidate, &native::ManagedValues::new(), None)
+            .unwrap();
+        let pin = selected.read_pin();
+        // An editor can replace a config atomically without changing the selection.
+        let next = local.with_extension("new");
+        fs::copy(&local, &next).unwrap();
+        fs::rename(next, &local).unwrap();
+        pin.verify(&fixture.candidate).unwrap();
+        fs::write(&local, r#"{"schema_version":1}"#).unwrap();
+        selection_refused(pin.verify(&fixture.candidate));
+        let fresh = linked.direct().unwrap();
+        fs::write(linked.primary.join(NATIVE_PROJECT_FILE), "{}").unwrap();
+        selection_refused(fresh.assert_fresh(&fixture.candidate));
+        assert!(!fixture.candidate.state_root.exists());
+    }
+}
+
+#[test]
+fn direct_rejects_wrong_or_replaced_git_links_and_never_expands_pool_admission() {
+    for case in 0..8 {
+        let linked = Linked::new(false);
+        let fixture = &linked.fixture;
+        let direct = linked.direct().unwrap();
+        selection_refused(
+            linked
+                .direct()
+                .unwrap()
+                .resolve(&fixture.candidate, &native::ImagePins::new()),
+        );
+        selection_refused(select(&fixture.candidate, fixture.options()));
+        let back = linked.admin.join("gitdir");
+        let shared = linked.admin.join("commondir");
+        let marker = fixture.project.join(".git");
+        match case {
+            0 => fs::write(back, "/synthetic-private/.git\n").unwrap(),
+            1 => fs::write(shared, "../wrong\n").unwrap(),
+            2 => fs::write(marker, "gitdir: /synthetic-private\n").unwrap(),
+            3 => fs::hard_link(back, fixture.root.join("alias")).unwrap(),
+            4 => {
+                fs::rename(&back, fixture.root.join("original")).unwrap();
+                symlink(fixture.root.join("original"), &back).unwrap();
+            }
+            5 => fs::write(shared, "../..\n../..\n").unwrap(),
+            6 => {
+                let real = fixture.root.join("original");
+                fs::rename(&linked.admin, &real).unwrap();
+                symlink(real, &linked.admin).unwrap();
+            }
+            _ => symlink(
+                fixture.marker(),
+                linked.primary.join(".hack/hack.local.json"),
+            )
+            .unwrap(),
+        }
+        selection_refused(direct.assert_fresh(&fixture.candidate));
+        selection_refused(linked.direct());
+        assert!(!fixture.candidate.state_root.exists());
+    }
+}
+
+#[test]
+fn direct_primary_requires_the_project_and_frontend_to_agree_on_inheritance() {
+    let linked = Linked::new(false);
+    let fixture = &linked.fixture;
+    let mut project = basic();
+    project["worktree"] = json!({"inherit_local":false});
+    fixture.write_project(project);
+    selection_refused(linked.direct());
+    fs::write(linked.admin.join("gitdir"), "invalid").unwrap();
+    let explicit = preview_direct(
+        &fixture.candidate,
+        fixture.options(),
+        &DirectLocal::Unspecified,
+    )
+    .unwrap();
+    explicit.assert_fresh(&fixture.candidate).unwrap();
+    fixture.write_project(basic());
+    selection_refused(preview_direct(
+        &fixture.candidate,
+        fixture.options(),
+        &DirectLocal::Unspecified,
+    ));
+    preview_direct(
+        &fixture.candidate,
+        fixture.options(),
+        &DirectLocal::Isolated,
+    )
+    .unwrap();
+    selection_refused(preview_direct(
+        &fixture.candidate,
+        fixture.options(),
+        &DirectLocal::Primary(fixture.root.join("wrong")),
+    ));
 }

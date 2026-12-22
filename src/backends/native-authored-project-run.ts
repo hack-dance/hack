@@ -42,6 +42,7 @@ import {
   type NativeAuthoredArtifactPhase,
   nativeAuthoredArtifactError,
 } from "./native-authored-artifact-error.ts";
+import { readAuthoredDirect } from "./native-authored-direct.ts";
 import {
   type NativeAuthoredReceipt,
   type NativeAuthoredReview,
@@ -85,6 +86,7 @@ import {
   isNativeHttpsLeaseIdentity,
   type NativeHttpsLeaseIdentity,
 } from "./native-https-owner-protocol.ts";
+import type { NativeProjectRun } from "./native-project-run.ts";
 import {
   NATIVE_GRAPH_UNRESERVED,
   NativeRuntimeRequestError,
@@ -1153,6 +1155,66 @@ export async function loadNativeAuthoredProjectRun(
       }
       throw error;
     }
+  });
+}
+
+/** Only status may read the Rust CLI's Direct envelope. In particular a
+ * pool operation must never treat an idle Direct mapping as a vacant slot. */
+export async function withAuthoredDirectStatus<T>(
+  scope: NativeAuthoredProjectRunScope,
+  observe: (run: NativeProjectRun, check: () => Promise<void>) => Promise<T>
+): Promise<T | undefined> {
+  return await storage(scope, false, async (store) => {
+    if (!store) {
+      return;
+    }
+    const record = await readPrivate(store.file, LIMIT).catch(
+      (error: unknown) => {
+        if (!hasCode(error, "ENOENT")) {
+          throw error;
+        }
+      }
+    );
+    if (!record) {
+      return;
+    }
+    const selected = readAuthoredDirect({
+      scope,
+      namespace: nativeAuthoredProjectNamespace(scope),
+      file: store.file,
+      held: store.held,
+      record,
+    });
+    if (!selected) {
+      return;
+    }
+    const check = async () => {
+      await store.check();
+      for (const path of [
+        store.mutationPath,
+        store.mutationRecovery,
+        `${store.mutationPath}.recovery`,
+        store.admissionRecovery,
+        `${store.admissionRecovery}.recovery`,
+        `${store.file}.recovery.json`,
+        `${store.file}.recovery.json.pending`,
+        store.startFile,
+        liveStopPath(store),
+        join(
+          store.root.path,
+          `${digest(JSON.stringify(scope.branch))}.hooks.json`
+        ),
+      ]) {
+        await absent(path);
+      }
+      await privateIgnore(join(store.root.path, ".gitignore"), false);
+      await selected.assertFresh();
+      await store.check();
+    };
+    await check();
+    const result = await observe(selected.run, check);
+    await check();
+    return result;
   });
 }
 

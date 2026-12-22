@@ -8,6 +8,7 @@ use std::{
     io::Write,
     time::{Duration, Instant},
 };
+pub mod client;
 mod host_boot;
 mod owner;
 pub mod recovery;
@@ -1315,6 +1316,35 @@ fn request_selected(
     one_off_selected: Option<runtime::RunSelection>,
     environment: Option<transport::PrivateText>,
 ) -> Result<Value, CandidateError> {
+    let reply = exchange(
+        candidate,
+        Target { run, guard: None },
+        action,
+        selected,
+        exec_selected,
+        one_off_selected,
+        environment,
+    )?;
+    serde_json::to_value(reply).map_err(|_| refused())
+}
+
+struct Target<'a> {
+    run: &'a str,
+    guard: Option<(&'a Receipt, &'a dyn Fn() -> bool)>,
+}
+
+// Both the standalone runtime and the linked CLI use this single exchange.
+// Only the latter also holds the requesting project's directory handles.
+fn exchange(
+    candidate: &Candidate,
+    target: Target<'_>,
+    action: Action,
+    selected: Option<LogsSelection>,
+    exec_selected: Option<runtime::ExecSelection>,
+    one_off_selected: Option<runtime::RunSelection>,
+    environment: Option<transport::PrivateText>,
+) -> Result<Reply, CandidateError> {
+    let run = target.run;
     // For a command (exec, one-off run), every failure before the request is
     // written is pre-send. The owner may have exited while the requester waited
     // for the lease (its own `hack down`, HACK-2742 review): its pin is gone or no
@@ -1363,6 +1393,12 @@ fn request_selected(
         environment,
         terminal_environment: false,
     };
+    if let Some((receipt, fresh)) = target.guard {
+        expected.verify_observation(receipt).map_err(not_sent)?;
+        if expected.phase != Phase::ReadyObserved || !fresh() {
+            return Err(not_sent(refused()));
+        }
+    }
     let written = transport::write(&mut stream, &input, Duration::from_secs(5));
     let budget = if command {
         Duration::from_secs(40)
@@ -1426,5 +1462,5 @@ fn request_selected(
         error.stop_failures = stop_failures.map(Box::new);
         return Err(error);
     }
-    serde_json::to_value(reply).map_err(|_| refused())
+    Ok(reply)
 }

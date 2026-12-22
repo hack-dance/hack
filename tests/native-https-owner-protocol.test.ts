@@ -7,6 +7,7 @@ import {
   encodeNativeHttpsOwnerFrame,
   isNativeHttpsLeaseIdentity,
   NATIVE_HTTPS_OWNER_FRAME_LIMIT,
+  nativeHttpsLeaseIdentity,
   parseNativeHttpsOwnerRequest,
 } from "../src/backends/native-https-owner-protocol.ts";
 import { nativeHttpsReadFile } from "../src/backends/native-https-owner-storage.ts";
@@ -21,6 +22,34 @@ const identity = {
   namespace: "f".repeat(64),
   planId: "0".repeat(64),
 } as const;
+// Keep this wire vector in sync with runtime-core provider/shared_https.rs.
+test("the Rust and TypeScript owners address the same lease attempt", () => {
+  const configuration = {
+    version: 1,
+    ownerGeneration: "a".repeat(32),
+    binding: {
+      runtime: { home: "/runtime", binary: "/bundle/runtime" },
+      frontend: { binary: "/bundle/cli", sha256: "9".repeat(64) },
+      runtimeSha256: "8".repeat(64),
+      pool: {
+        owner: "c".repeat(32),
+        bootId: "11111111-2222-3333-4444-555555555555",
+      },
+      caddyBinary: "/bundle/caddy",
+      caddySha256: "7".repeat(64),
+      httpsPort: 18_443,
+      certificateNameLimit: 256,
+    },
+  } as const;
+  const lease = nativeHttpsLeaseIdentity(configuration, {
+    run: "b".repeat(32),
+    attempt: "d".repeat(32),
+    namespace: "e".repeat(64),
+    planId: "f".repeat(64),
+  });
+  expect(lease.leaseId).toBe("88c781106c8192c10f37390bd47a5940");
+});
+
 test("lease framing refuses oversize, pipelined, partial and malformed requests", () => {
   const request = { version: 1, operation: "release", identity } as const;
   expect(

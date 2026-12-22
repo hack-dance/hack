@@ -28,7 +28,14 @@ hack --version
 
 If an older build prints a blank help page, try `NO_COLOR=1 hack --help` or
 `NO_COLOR=1 "$HOME/.hack-next/bin/hack-next" --help` for the prerelease.
-This skips the external formatter. New builds print help directly.
+This skips the external formatter. New builds print help, tables and
+diagnostics directly. You do not need Gum. Warnings and errors go to stderr
+so that scripts can read results on stdout.
+
+The Rust CLI includes its own help and terminal dashboard. Keep the files
+from the installer together. Some commands still use a bundled compatibility
+executable. You do not need to install Bun separately. If Hack reports a
+missing companion, reinstall the complete bundle for the same channel.
 
 If a candidate install stops before the new version is selected, check
 `"$HOME/.hack-next/bin/hack-next" --manager status` and keep both versions.
@@ -60,6 +67,10 @@ before selecting an engine, verify Docker and its Compose plugin.
 docker info
 docker compose version
 ```
+
+For a Compose file, the Rust CLI may check the host Docker daemon for
+existing data even if the guest runs without Docker. See [Direct VM projects](native/start.md#direct-vm-projects-in-the-rust-cli)
+for the startup and data ownership rules.
 
 Choose the download for your system.
 
@@ -302,8 +313,20 @@ v4.3.1 has no Hack VMM and cannot run `hack config set runtime.engine native`.
 
 ### What the native engine needs
 
-Native runs every native project in one Linux VM. Before it starts that VM, Hack
-checks the Mac and refuses the start if there is not enough room:
+The .38 preview runs native projects in a shared Linux VM. The table below
+applies to that pool. On the `next` branch, an Apple Silicon build with the
+[Direct VM runtime](native/limits.md#direct-vm-projects) can start an eligible
+project in its own VM. A Direct VM uses two virtual CPUs and 2 GiB of guest
+memory. It needs space for images and project data, but skips the pool's
+42 GiB disks and 58 GiB first-start check.
+
+For a supported [local Dockerfile](native/existing-compose-project.md#direct-vm-builds),
+Hack runs BuildKit in a separate temporary VM with two virtual CPUs and
+2 GiB of memory. It exits before the project VM starts. Allow space for the
+build context, base images, exported archive and cached service images.
+Prebuilt images skip this step.
+
+Before starting the shared pool, Hack checks the Mac for available capacity.
 
 | What | Needs | Why |
 | --- | --- | --- |
@@ -312,11 +335,11 @@ checks the Mac and refuses the start if there is not enough room:
 | Available memory | 10 GiB | Free memory plus file cache: 6 GiB for the VM, 2 GiB for the process that runs it and 2 GiB left for macOS. |
 | Machine state | settled | Critical or unreadable memory pressure, a thermal or performance warning, or swapping while the start is checked refuses it. |
 
-Starting another project normally joins the running VM.
+Another pool project normally joins the running VM.
 
 After an upgrade, rollback or interrupted stop, Hack may be unable to
 verify a clean stop with the current runtime. It then asks for the full
-58 GiB even if both disks exist. The words “first native start” describe
+58 GiB even if both disks exist. The words “first pool start” describe
 the space check. Hack can still reuse the existing disks once the check
 passes. Free the space in the message and keep the VM files and receipts
 in place.
@@ -324,13 +347,14 @@ in place.
 A refused start says which number fell short, and starts nothing:
 
 ```text
-Native start refused (admission_rejected): the native VM was not started. Free disk is 55.7 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run the command again.
+Native start refused (admission_rejected): the native VM was not started. Free disk is 55.7 GiB. The first pool start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run the command again.
 ```
 
-Before starting the VM, run `"$HOME/.hack-next/bin/hack-next" doctor` and
+Before starting the pool, run `"$HOME/.hack-next/bin/hack-next" doctor` and
 look for `native start capacity`. Doctor estimates the space needed from the
-recorded VM state. The launcher checks again before starting the VM. There
-is no setting or flag that skips the check.
+recorded pool state. The .38 preview calls this the “first native start”.
+The launcher checks again before starting the pool. This machine check
+does not assess individual Direct VMs.
 
 Use the CLI that owns your runtime. For a standard v5 build, see
 [Check the selected engine](#check-the-selected-engine). The

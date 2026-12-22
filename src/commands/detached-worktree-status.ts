@@ -1,9 +1,11 @@
 import { realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import type { DirectPsObservation } from "../backends/native-direct-observe.ts";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import {
   type NativeProjectPsResult,
   nativeProjectPs,
+  observeNativeProjectPs,
 } from "../backends/native-project-observe.ts";
 import type { NativeRuntimeSelection } from "../backends/native-runtime-client.ts";
 import { composeRuntimeBackend } from "../backends/runtime-backend.ts";
@@ -582,7 +584,8 @@ export async function runDetachedWorktreeNativeStatus(opts: {
   readonly readRegistry?: typeof readProjectsRegistry;
   readonly readAddresses?: (
     branch: string | null,
-    target?: DetachedWorktreeAddressTarget
+    target?: DetachedWorktreeAddressTarget,
+    direct?: DirectPsObservation
   ) => Promise<ReadonlyMap<string, readonly string[]>>;
   readonly statusMetadata?: Readonly<Record<string, unknown>>;
 }): Promise<number> {
@@ -728,6 +731,10 @@ export async function runDetachedWorktreeNativeStatus(opts: {
 
   const psFn = opts.psFn ?? nativeProjectPs;
   const instances: DetachedWorktreeNativeInstance[] = [];
+  const directByObservation = new Map<
+    NativeProjectPsResult,
+    DirectPsObservation
+  >();
   for (const target of orderedTargets) {
     if (!(target.knownCheckout && target.projectRoot && target.projectDir)) {
       instances.push({
@@ -739,16 +746,22 @@ export async function runDetachedWorktreeNativeStatus(opts: {
       });
       continue;
     }
-    const observation = await psFn({
-      runtime: opts.native,
-      scope: {
-        projectRoot: target.projectRoot,
-        projectDir: target.projectDir,
-        nativeHome: opts.native.home,
-        branch: target.branch,
+    const { result: observation, direct } = await observeNativeProjectPs(
+      {
+        runtime: opts.native,
+        scope: {
+          projectRoot: target.projectRoot,
+          projectDir: target.projectDir,
+          nativeHome: opts.native.home,
+          branch: target.branch,
+        },
+        includeReadiness: true,
       },
-      includeReadiness: true,
-    });
+      psFn
+    );
+    if (direct) {
+      directByObservation.set(observation, direct);
+    }
     instances.push({
       branch: target.branch,
       currentCheckout: target.currentCheckout,
@@ -820,7 +833,8 @@ export async function runDetachedWorktreeNativeStatus(opts: {
     const addresses = opts.readAddresses
       ? await opts.readAddresses(
           instance.branch,
-          owningProject ? { project: owningProject } : undefined
+          owningProject ? { project: owningProject } : undefined,
+          directByObservation.get(instance.observation)
         )
       : new Map<string, readonly string[]>();
     await displayNativePs(instance.observation, false, {

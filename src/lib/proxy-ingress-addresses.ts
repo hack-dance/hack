@@ -121,6 +121,17 @@ function candidateNames(service: IngressService): readonly string[] {
   ];
 }
 
+/** The CLI catalog projects this exact, value-free request into Rust. */
+export const INGRESS_INSPECT_ARGS = [
+  "inspect",
+  "--type",
+  "container",
+  "--format",
+  INSPECT_FORMAT,
+  ...candidateNames("coredns"),
+  ...candidateNames("caddy"),
+] as const;
+
 /**
  * Resolves both global addresses.
  *
@@ -175,16 +186,7 @@ export async function resolveIngressAddresses(
   }
 
   // Both are read even when an env value covers one, so the record stays whole.
-  const inspect = await deps.exec([
-    "docker",
-    "inspect",
-    "--type",
-    "container",
-    "--format",
-    INSPECT_FORMAT,
-    ...candidateNames("coredns"),
-    ...candidateNames("caddy"),
-  ]);
+  const inspect = await deps.exec(["docker", ...INGRESS_INSPECT_ARGS]);
   const found = parseInspectLines(inspect.stdout);
   const coredns = found.get("coredns");
   const caddy = found.get("caddy");

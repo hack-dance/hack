@@ -523,7 +523,7 @@ function admissionRefusalOf(
 }
 
 /**
- * Render the closed admission refusal (HACK-3001): one sentence per reason with
+ * Render each reason in the closed admission refusal (HACK-3001) with
  * its numbers, in place of the runtime's own sentences, which carry none.
  */
 function admissionFailureMessage(
@@ -672,6 +672,18 @@ export class NativeRuntimeRequestError extends ClosedCliError {
         })
       );
     }
+  }
+}
+
+/** Only a complete cache-image refusal can carry this guidance out of pull. */
+export class NativeCacheImageRateLimitError extends NativeRuntimeRequestError {
+  constructor() {
+    super({
+      message:
+        "The registry rate-limited this pull (HTTP 429). Wait before retrying.",
+      nativeCode: "registry_image",
+      nativeCauseCode: "registry_http_429",
+    });
   }
 }
 
@@ -1139,14 +1151,17 @@ export async function invokeNativeRuntime(opts: {
       drainTimer = setTimeout(() => drain.abort(), exitDrainBoundMs);
     });
   }
-  const failureDetails = readNativeFailure(
-    child.stderr,
-    drain?.signal,
-    undefined,
-    false,
-    opts.onImageWait,
-    opts.onLeaseWait
-  );
+  const failureDetails =
+    runtimeCommand === "cache-image"
+      ? readCacheImageFailure(child.stderr)
+      : readNativeFailure(
+          child.stderr,
+          drain?.signal,
+          undefined,
+          false,
+          opts.onImageWait,
+          opts.onLeaseWait
+        );
   let timedOut = false;
   let canceled = false;
   let appendForced = false;
@@ -1509,6 +1524,16 @@ function completionResponse(
     });
   }
   if (code !== 0 || (serviceExecResponse && failure)) {
+    if (
+      args[0] === "runtime" &&
+      args[1] === "cache-image" &&
+      code === 2 &&
+      bytes.byteLength === 0 &&
+      failure?.code === "registry_image" &&
+      failure.causeCode === "registry_http_429"
+    ) {
+      throw new NativeCacheImageRateLimitError();
+    }
     throw new NativeRuntimeRequestError({
       message: nativeFailureMessage(failure, args, runtime),
       nativeCode: failure?.code,
@@ -1710,6 +1735,50 @@ function processRefusalsOf(value: unknown): {
   const processRefusals =
     value === undefined ? undefined : readNativeProcessRefusals(value);
   return processRefusals ? { processRefusals } : {};
+}
+
+// Cache refresh has no progress frames. Require one UTF-8 JSON object with
+// unique keys and ignore all free text, including allegedly fixed messages.
+async function readCacheImageFailure(
+  stream: ReadableStream<Uint8Array>
+): Promise<NativeFailure | undefined> {
+  const reader = stream.getReader();
+  try {
+    // Drain even oversized replies so the child can finish writing.
+    const bytes = new Uint8Array(16 * 1024);
+    let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (size + value.byteLength <= bytes.length) {
+        bytes.set(value, size);
+      }
+      size += value.byteLength;
+    }
+    if (!size || size > bytes.length) {
+      return;
+    }
+    const text = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true,
+    }).decode(bytes.subarray(0, size));
+    const { parseImportDocument } = await import(
+      "../lib/native-config-import-parser.ts"
+    );
+    const { value } = parseImportDocument({ text, document: "config" });
+    if (
+      value?.code === "registry_image" &&
+      value.cause_code === "registry_http_429"
+    ) {
+      return { code: value.code, causeCode: value.cause_code };
+    }
+  } catch {
+    return;
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 /** Only bounded native error codes leave this boundary, never stderr messages. */

@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -111,13 +111,16 @@ pub fn atomic_write_file(target: &Path, content: &[u8], mode: u32) -> io::Result
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    // Only clean up a file we created. The guest may inherit a private
+    // umask, but unprivileged processes must also be able to read resolv.conf.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
     let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
         file.write_all(content)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
         Ok(())
     })();

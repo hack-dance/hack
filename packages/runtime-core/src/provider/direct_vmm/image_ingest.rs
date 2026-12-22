@@ -147,7 +147,14 @@ impl ImageStoreCli {
         image_ref: &str,
         platform: &str,
     ) -> Result<serde_json::Value, CandidateError> {
-        self.ingest_oci_archive_with_options(store_dir, archive_path, image_ref, platform, false)
+        self.ingest_oci_archive_with_options(
+            store_dir,
+            archive_path,
+            image_ref,
+            platform,
+            false,
+            None,
+        )
     }
 
     /// Ingest an OCI archive tarball squashed into a single deduplicated 4 KiB EROFS disk
@@ -159,7 +166,31 @@ impl ImageStoreCli {
         image_ref: &str,
         platform: &str,
     ) -> Result<serde_json::Value, CandidateError> {
-        self.ingest_oci_archive_with_options(store_dir, archive_path, image_ref, platform, true)
+        self.ingest_oci_archive_with_options(
+            store_dir,
+            archive_path,
+            image_ref,
+            platform,
+            true,
+            None,
+        )
+    }
+
+    pub(in crate::provider) fn ingest_build(
+        &self,
+        store: &Path,
+        archive: &Path,
+        config: &str,
+        manifest: &str,
+    ) -> Result<serde_json::Value, CandidateError> {
+        self.ingest_oci_archive_with_options(
+            store,
+            archive,
+            config,
+            "linux/arm64",
+            true,
+            Some(manifest),
+        )
     }
 
     fn ingest_oci_archive_with_options(
@@ -169,6 +200,7 @@ impl ImageStoreCli {
         image_ref: &str,
         platform: &str,
         squash: bool,
+        manifest: Option<&str>,
     ) -> Result<serde_json::Value, CandidateError> {
         let mut args = vec![
             "ingest-oci-archive".to_owned(),
@@ -185,6 +217,16 @@ impl ImageStoreCli {
         ];
         if squash {
             args.push("--squash".to_owned());
+        }
+        if let Some(digest) = manifest {
+            // A mismatched build must never overwrite a previously valid
+            // store entry under the claimed config ID, even provisionally.
+            args.extend([
+                "--manifest".to_owned(),
+                digest.to_owned(),
+                "--expected-config".to_owned(),
+                image_ref.to_owned(),
+            ]);
         }
         args.push("--json".to_owned());
         self.invoke_json(&args)
@@ -221,6 +263,36 @@ impl ImageStoreCli {
                 format!("Invalid plan-stack JSON from hack-image-store: {e}"),
             )
         })
+    }
+
+    /// A missing cache entry is recoverable for a stopped project. Never
+    /// interpret an error or a newer protocol as permission to rebuild.
+    pub(in crate::provider) fn direct_image_present(
+        &self,
+        store: &Path,
+        config: &str,
+    ) -> Result<bool, CandidateError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Presence {
+            present: bool,
+        }
+        let value = self.invoke_json(&[
+            "inspect".into(),
+            "--store".into(),
+            store.display().to_string(),
+            "--direct-image".into(),
+            config.into(),
+            "--json".into(),
+        ])?;
+        serde_json::from_value::<Presence>(value)
+            .map(|report| report.present)
+            .map_err(|_| {
+                CandidateError::new(
+                    "hack_image_store_protocol",
+                    "Invalid image presence report.",
+                )
+            })
     }
 
     /// Run pinned-safe garbage collection enforcing `max_bytes` while protecting active `pinned_refs`.

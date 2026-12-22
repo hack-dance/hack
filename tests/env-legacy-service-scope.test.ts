@@ -2510,6 +2510,25 @@ test("a contract project or a linked layer keeps the older behaviour", async () 
   });
 });
 
+test("materialize counts malformed names without revealing them", async () => {
+  const repo = await createLegacyRepo();
+  await writeFile(
+    resolve(repo.projectDir, "hack.env.default.yaml"),
+    LAYER_EMPTY
+  );
+  await writeFile(
+    resolve(repo.projectDir, ".env"),
+    "first-fixture=x\nsecond-fixture=y\n"
+  );
+  const { message } = await inspectProjectEnvMaterialization({
+    projectRoot: repo.projectRoot,
+    projectDir: repo.projectDir,
+    serviceNames: ["api"],
+  });
+  expect(message).toContain("2 malformed entries");
+  expect(message).not.toContain("fixture");
+});
+
 test("diagnostics never echo a malformed entry, and it still blocks materialize", async () => {
   const secret = ["hunter", "2-synthetic"].join("");
   for (const line of [

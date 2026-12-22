@@ -100,6 +100,13 @@ export function requireNativeRunSelection(opts: {
   readonly selection?: NativeRunSelection;
 }): void {
   const { run, selection } = opts;
+  if (Object.hasOwn(run, "direct")) {
+    throw new HackCliError({
+      code: "E_USAGE",
+      message:
+        "Direct VM projects cannot start a separate one-off container yet. No command ran. To use a running service, use hack exec <service> -- <command>.",
+    });
+  }
   // A legacy mapping without a recorded env has `effectiveEnvName` undefined,
   // which never equals a given selection (a string or the base `null`).
   const envDiffers =
@@ -172,7 +179,13 @@ async function nativeProjectOneOffAttempt(opts: {
       "Native run currently requires a started project; run up first."
     );
   }
-  requireNativeRunSelection({ run: mapping, selection: opts.selection });
+  try {
+    requireNativeRunSelection({ run: mapping, selection: opts.selection });
+  } catch (error) {
+    // A rejected selection never acquired a command lease or started a job.
+    await noteNativeExitConfirmed();
+    throw error;
+  }
   // `up` may have returned at started: wait for ready first, as scripts
   // written for `up -d && hack exec` expect (bounded by the start budget).
   await waitForNativeProjectReady({

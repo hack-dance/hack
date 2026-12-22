@@ -1,0 +1,130 @@
+//! Protect generated files without editing a tracked .gitignore. Add only
+//! the selected project's block. A damaged or outdated block needs the
+//! complete merge logic, so hand it off before making any change.
+use crate::{inputs, project::Project, saved::Directory, settings, worktree};
+use hack_config_compiler::MAX_INPUT_BYTES;
+use std::{
+    io,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::{Path, PathBuf},
+    sync::atomic::AtomicUsize,
+};
+
+pub(crate) struct Addition {
+    repository: worktree::Repository,
+    info: Directory,
+    path: PathBuf,
+    prior: Option<String>,
+    mode: u32,
+    text: String,
+}
+
+fn block(prefix: &str) -> Option<String> {
+    if prefix.is_empty() || prefix.contains(['\r', '\n']) {
+        return None;
+    }
+    let anchor = format!("/{prefix}/");
+    let mut escaped = String::new();
+    for c in anchor.chars() {
+        if "\\*?[]".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    let mut text = format!(
+        "# managed by hack — machine-local generated files under {anchor} (do not edit between markers)\n"
+    );
+    for entry in hack_runtime_core::project::project_ignore_patterns() {
+        let pattern = if let Some(pattern) = entry.strip_prefix('!') {
+            text.push('!');
+            pattern
+        } else {
+            &entry
+        };
+        text.push_str(&escaped);
+        text.push_str(pattern);
+        text.push('\n');
+    }
+    text.push_str(&format!("# end managed by hack: {anchor}\n"));
+    Some(text)
+}
+
+fn permission(path: &Path, existing: bool) -> Option<u32> {
+    if !existing {
+        return inputs::absent(path).then_some(0o644);
+    }
+    let meta = path.symlink_metadata().ok()?;
+    // SAFETY: getuid has no preconditions.
+    (meta.is_file() && meta.uid() == unsafe { libc::getuid() } && meta.nlink() == 1)
+        .then_some(meta.mode() & 0o777)
+}
+
+impl Addition {
+    pub fn prepare(project: &Project, signal: &AtomicUsize) -> Option<Option<Self>> {
+        if !inputs::absent(&project.dir.join(".git")) {
+            return None;
+        }
+        let Some(repository) = worktree::repository(&project.root, signal)? else {
+            return Some(None);
+        };
+        let block = block(project.dir.strip_prefix(&repository.root).ok()?.to_str()?)?;
+        let parent = repository.common().join("info");
+        let info = Directory::hold(&parent, false)?;
+        let path = parent.join("exclude");
+        let prior = inputs::document(&path)?;
+        let mut text = String::new();
+        if let Some(current) = prior.as_deref() {
+            let begin = block.lines().next()?;
+            if let Some((offset, _)) = current.match_indices(begin).next() {
+                return ((offset == 0 || current[..offset].ends_with('\n'))
+                    && current[offset..].starts_with(&block)
+                    && current.ends_with('\n'))
+                .then_some(None);
+            }
+            text.push_str(current);
+            if !current.ends_with('\n') {
+                text.push('\n');
+            }
+            if !settings::trim(current).is_empty() {
+                text.push('\n');
+            }
+        }
+        text.push_str(&block);
+        let mode = permission(&path, prior.is_some())?;
+        if mode & 0o222 == 0 {
+            return Some(None);
+        }
+        if !matches!(mode, 0o600 | 0o644) || text.len() > MAX_INPUT_BYTES {
+            return None;
+        }
+        info.check()?;
+        Some(Some(Self {
+            repository,
+            info,
+            path,
+            prior,
+            mode,
+            text,
+        }))
+    }
+
+    /// Best effort, just like ensureHackGitInfoExclude. Never replace a
+    /// competing edit or a file the caller cannot write.
+    pub fn publish(self, signal: &AtomicUsize) {
+        let _ = self
+            .info
+            .replace_exclude(self.text.as_bytes(), self.mode, || {
+                if !self.repository.unchanged(signal)
+                || inputs::document(&self.path).as_ref() != Some(&self.prior)
+                || permission(&self.path, self.prior.is_some()) != Some(self.mode)
+                // SAFETY: a single constant component relative to a held fd.
+                || (self.prior.is_some() && unsafe {
+                    libc::faccessat(self.info.as_raw_fd(), c"exclude".as_ptr(), libc::W_OK, 0)
+                } != 0)
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(())
+            });
+    }
+}

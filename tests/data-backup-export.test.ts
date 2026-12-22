@@ -2172,6 +2172,61 @@ describe("a create whose outcome cannot be reconciled is reported, not hidden", 
     });
   }
 
+  test("empty or incomplete helper inspections keep the cleanup instruction", async () => {
+    const id = "a".repeat(64);
+    for (const response of [
+      "",
+      id,
+      `${id} 1234`,
+      `${id} ${"b".repeat(32)} extra`,
+    ]) {
+      const fake = engine({ only: "db" });
+      const real = fake.docker();
+      let creates = 0;
+      const docker: DataBackupDocker = {
+        ...real,
+        capture: async (argv, opts) => {
+          if (argv[1] === "create") {
+            creates += 1;
+            await real.capture(argv, opts);
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          if (
+            argv[2] === "inspect" &&
+            argv.some((arg) => arg.includes(".Config.Labels"))
+          ) {
+            return { exitCode: 0, stdout: response, stderr: "" };
+          }
+          return await real.capture(argv, opts);
+        },
+      };
+      const error = await caught(
+        exportProjectData({
+          ...input(fake, {
+            outDir: join(root, `bad-inspect-${response.length}`),
+          }),
+          docker,
+        })
+      );
+      expect(creates).toBe(1);
+      expect(fake.leftovers()).toHaveLength(1);
+      const [left] = fake.leftovers();
+      const nonce = fake.containers.get(left ?? "")?.labels[
+        "io.hack.data-backup.nonce"
+      ];
+      expect(nonce).toMatch(/^[a-f0-9]{32}$/);
+      expect(error.detail).toMatchObject({
+        cleanup: {
+          container: null,
+          removed: false,
+          outcome: "unknown",
+          label: `io.hack.data-backup.nonce=${nonce}`,
+          hackCommand: `hack data cleanup --nonce=${nonce}`,
+        },
+      });
+    }
+  });
+
   test("a lost reference create that the lookup recovers is cleaned up normally", async () => {
     const fake = engine({ only: "db" });
     const error = await caught(

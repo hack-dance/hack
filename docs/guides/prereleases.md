@@ -305,6 +305,13 @@ that run to review the archive, provenance and checksum. The reusable candidate
 workflow resolves from the same commit as its caller; no new default-branch
 workflow registration is needed for this entry point.
 
+When the previous published version is `5.0.0-next.38`, its manager rejects
+the new `hack-cli-compat` executable. The release owner can accept the
+[manager replacement step](candidate-install.md#rollback-recovery-and-replacing-the-manager)
+by adding `-f accept_compat_manager_step=true` to the dispatch. The option
+defaults to false. Use the same choice for preparation and publication.
+The generated notes explain how to verify the replacement for each platform.
+
 A local versioned build uses the same native bundle builder and requires a clean,
 committed source checkout:
 
@@ -335,15 +342,17 @@ Before anything is published, the build job also checks that an existing channel
 can take the new prerelease. It installs the previous published prerelease into a fresh
 root with that release's own standalone manager, then upgrades it to the new prerelease
 with the documented `hack-next --manager upgrade` command, which runs the retained
-older manager. If that fails, the job fails. Release assets can be replaced after
+older manager. By default, a failed upgrade fails the job. Release assets can be replaced after
 publication, so the gate runs the previous release only when its manager digest is
 a reviewed predecessor in `scripts/installer/channel.ts` and both its manager and
 archive digests are pinned for that release in `scripts/check-prerelease-upgrade.ts`.
 Add them for each release when it publishes. The managers run without the workflow token, and the job fails if the
-packaged candidate changed while the gate ran. It also reports whether the documented
-`upgrade-manager` step would work. A release can pass on that step only with
-`HACK_PRERELEASE_ACCEPT_MANAGER_STEP=1` and release notes that tell existing users to
-run it.
+packaged candidate changed while the gate ran. After a refusal, the job tries
+`upgrade-manager` and repeats the upgrade. The dispatch option sets
+`HACK_PRERELEASE_ACCEPT_MANAGER_STEP=1` only for these upgrade checks. It
+accepts only the exact next.38 diagnostic naming `hack-cli-compat` on that
+platform. A failed manager replacement, a failed second attempt or any other
+original error still fails the release.
 
 The Linux jobs run the same gate for their platform, with pins in
 `PUBLISHED_LINUX_RELEASES` in the same file. Those reviewed pins, not a release's

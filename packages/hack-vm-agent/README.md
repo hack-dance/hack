@@ -14,6 +14,16 @@ later connection can inspect the same execution. Commands inherit only their
 explicitly supplied environment. Use absolute executable paths when selecting
 guest programs.
 
+The separate Linux `--oci-build` entry point runs only during boot of a
+disposable builder VM. It starts the pinned BuildKit OCI worker over a
+guest-local Unix socket and gives each Dockerfile `RUN` step an isolated
+network namespace. The host stages a context snapshot and verified OCI
+layouts before boot. BuildKit keeps its snapshots on a 1200 MiB tmpfs and
+exports a single OCI archive of at most 512 MiB. The agent stops the
+worker and syncs the archive before publishing the completion record.
+The host requires that record and independently checks the export before
+it can start a service VM.
+
 Each Linux container start, run or exec forks a monitor and a workload.
 The monitor releases its inherited descriptors after reporting startup and
 before waiting for the workload. A concurrent operation can then see EOF on

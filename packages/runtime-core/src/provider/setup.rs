@@ -6,10 +6,12 @@
 mod caddy;
 mod download;
 mod inspection;
+pub(crate) mod oci_builder;
 pub use inspection::{
     Inspection, InstallationState, create_home, inspect_candidate, inspect_home,
     inspect_home_quiescence, validate_home_path,
 };
+pub use oci_builder::prepare_oci_builder;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +58,7 @@ struct Pins {
     docker: FilePin,
     network_tools: Vec<FilePin>,
     buildx: FilePin,
+    buildkit: FilePin,
     caddy: caddy::Pin,
 }
 
@@ -64,6 +67,7 @@ struct Pins {
 pub fn pins() -> Result<Vec<FilePin>, CandidateError> {
     let (mut files, builder) = pin_set()?;
     files.push(caddy::pin()?.archive);
+    files.push(oci_builder::pin()?);
     files.push(builder);
     Ok(files)
 }
@@ -212,15 +216,16 @@ impl Installation {
         self
     }
 
-    fn with_caddy(
+    fn with_tools(
         mut self,
         candidate: &Candidate,
         source: BuilderSource<'_>,
     ) -> Result<Self, CandidateError> {
-        if matches!(source, BuilderSource::Download)
-            && let Some(file) = caddy::install(candidate)?
-        {
-            self.files.push(file);
+        if matches!(source, BuilderSource::Download) {
+            if let Some(file) = caddy::install(candidate)? {
+                self.files.push(file);
+            }
+            self.files.push(oci_builder::install(candidate)?);
         }
         Ok(self)
     }
@@ -328,7 +333,7 @@ pub fn reuse_existing(
     }
     let installation = Installation::reused()
         .with_builder(ensure_pinned_builder(candidate, builder)?)
-        .with_caddy(candidate, builder)?;
+        .with_tools(candidate, builder)?;
     Ok(Some(installation.with_probe(super::probe_with_profile(
         candidate,
         super::Profile::Development,
@@ -367,7 +372,7 @@ pub fn run(
         download::client,
     )?
     .with_builder(ensure_pinned_builder(candidate, builder)?)
-    .with_caddy(candidate, builder)?;
+    .with_tools(candidate, builder)?;
     Ok(installation.with_probe(super::probe_with_profile(
         candidate,
         super::Profile::Development,
@@ -423,7 +428,7 @@ fn upgrade(
     };
     let installation = Installation::new("upgraded", vec![result])
         .with_builder(ensure_pinned_builder(candidate, builder)?)
-        .with_caddy(candidate, builder)?;
+        .with_tools(candidate, builder)?;
     let mut value = installation.with_probe(super::probe_with_profile(
         candidate,
         super::Profile::Development,

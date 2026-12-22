@@ -1,15 +1,17 @@
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import { YAML } from "bun";
 import { CliUsageError } from "../cli/command.ts";
 import { validateDependencyCacheLayout } from "./dependency-cache-layout.ts";
 import { createDependencyCacheProtocol } from "./dependency-cache-protocol.ts";
 import {
+  AtomicWriteConflictError,
   ensureDir,
   pathExists,
   readTextFile,
   writeTextFileAtomicIfChanged,
-  writeTextFileIfChanged,
 } from "./fs.ts";
 import { isRecord } from "./guards.ts";
 import { discoverDependencyBootstrapServices } from "./registry-credential-preflight.ts";
@@ -356,6 +358,52 @@ function sanitizeVolumeSegment(value: string): string {
     .replaceAll(/-+/g, "-");
 }
 
+/** Only the generated installer is mounted read-only into a non-root
+ * container. The private override and its parent stay owner-only. */
+async function publishInstaller(path: string, script: string): Promise<void> {
+  if (!(await pathExists(path))) {
+    try {
+      await writeTextFileAtomicIfChanged(path, script, {
+        expectedExisting: null,
+        createMode: 0o644,
+        noFollowTarget: true,
+        staging: "sibling",
+      });
+    } catch (error: unknown) {
+      // A second launch may have installed the same fingerprint. Verify the
+      // winner through an open descriptor before accepting it.
+      if (!(error instanceof AtomicWriteConflictError)) {
+        throw error;
+      }
+    }
+  }
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+  );
+  try {
+    const stat = await file.stat();
+    const mode = stat.mode & 0o7777;
+    if (
+      !stat.isFile() ||
+      stat.uid !== process.getuid?.() ||
+      stat.nlink !== 1 ||
+      ![0o600, 0o604, 0o640, 0o644].includes(mode) ||
+      stat.size !== Buffer.byteLength(script) ||
+      (await file.readFile("utf8")) !== script
+    ) {
+      throw new CliUsageError("The dependency cache installer has changed.");
+    }
+    // createMode is subject to the host umask. A bind mount bypasses
+    // directory traversal, but the container still needs read permission.
+    if (mode !== 0o644) {
+      await file.chmod(0o644);
+    }
+  } finally {
+    await file.close();
+  }
+}
+
 export async function resolveDependencyCacheOverride(opts: {
   readonly projectRoot: string;
   readonly projectDir: string;
@@ -469,7 +517,7 @@ export async function resolveDependencyCacheOverride(opts: {
       internalDir,
       `dependency-cache-${fingerprint}-${createHash("sha256").update(declaration.service).digest("hex").slice(0, 12)}.sh`
     );
-    await writeTextFileIfChanged(scriptPath, protocol.script, 0o644);
+    await publishInstaller(scriptPath, protocol.script);
     services[declaration.service] = {
       entrypoint: protocol.entrypoint,
       volumes: [

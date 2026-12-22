@@ -89,6 +89,7 @@ test("loose machine-local env files are reported once per 24h, by name and mode 
   ];
   for (const [name, mode] of files) {
     await writeFile(join(projectDir, name), `KEY=${SENTINEL}\n`, { mode });
+    await chmod(join(projectDir, name), mode);
   }
   const written: string[] = [];
   const write = (text: string) => written.push(text);
@@ -162,6 +163,7 @@ test("a loose layer's name never reaches a copyable command or the terminal raw 
   const withEscape = "hack.env.\u001b[31mred.local.yaml";
   for (const name of [shell, withEscape]) {
     await writeFile(join(projectDir, name), "x: 1\n", { mode: 0o644 });
+    await chmod(join(projectDir, name), 0o644);
   }
   const written: string[] = [];
   await reportLooseEnvLayerModes({
@@ -437,6 +439,7 @@ test("reportLooseEnvLayerModes falls back to in-process 24h throttle when thrott
   await writeFile(join(projectDir, "hack.env.local.yaml"), "x: 1\n", {
     mode: 0o644,
   });
+  await chmod(join(projectDir, "hack.env.local.yaml"), 0o644);
   const written: string[] = [];
   const startMs = Date.UTC(2026, 1, 1, 12, 0, 0);
 

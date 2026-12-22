@@ -1,4 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
 import { nativeAuthoredRouteAddress } from "../backends/native-authored-graph-protocol.ts";
+import type { nativeAuthoredProjectPs } from "../backends/native-authored-project-observe.ts";
+import type { DirectPsObservation } from "../backends/native-direct-observe.ts";
+import type { NativeProjectRun } from "../backends/native-project-run.ts";
 import { resolveNativeHttpsSelection } from "../backends/native-project-settings.ts";
 import { parseNativeHttpsSelection } from "../backends/native-project-start.ts";
 import { CliUsageError } from "../cli/command.ts";
@@ -52,12 +56,21 @@ function routeName(plan: unknown): string | undefined {
     : undefined;
 }
 
-export type NativeAuthoredOpenTarget = {
+type AuthoredAddress = {
   readonly url: string;
   readonly service: string;
   readonly devHost: string;
   readonly httpsPort: number | undefined;
   readonly preferredHostname: string;
+};
+
+export type NativeAuthoredOpenTarget = AuthoredAddress & {
+  readonly selectedDirect: boolean;
+  /** Keep the listener selection private to the configuration read. */
+  readonly verifyDirect: (
+    direct: DirectPsObservation,
+    scope?: "selected" | "all"
+  ) => Promise<boolean>;
 };
 
 /** Resolve the route address and target metadata for a native-format project. */
@@ -68,7 +81,10 @@ function nativeAuthoredOpenResolved(opts: {
   readonly target?: string;
   readonly prefer?: string;
   readonly instance?: string;
-}): NativeAuthoredOpenTarget {
+}): AuthoredAddress & {
+  readonly upstreamPort: number;
+  readonly hostnames: readonly string[];
+} {
   const preferred = preference(opts.prefer);
   if (!declaresRoute(opts.plan)) {
     return refused(NATIVE_AUTHORED_OPEN_NO_ROUTE);
@@ -112,6 +128,8 @@ function nativeAuthoredOpenResolved(opts: {
     devHost: route.hostname,
     httpsPort: opts.httpsPort,
     preferredHostname: hostname,
+    upstreamPort: route.port,
+    hostnames: route.hostnames,
   };
 }
 
@@ -165,19 +183,28 @@ export type NativeAuthoredOpenSeams = {
  * native engine, returning both the URL and the service/host metadata needed
  * for runtime and DNS inspection.
  */
-export async function nativeAuthoredOpenTarget(
-  opts: {
-    readonly projectRoot: string;
-    readonly instance?: string;
-    readonly target?: string;
-    readonly prefer?: string;
-    readonly env: Environment;
-  } & NativeAuthoredOpenSeams
-): Promise<NativeAuthoredOpenTarget> {
+type TargetOptions = {
+  readonly projectRoot: string;
+  readonly signal?: AbortSignal;
+  readonly run?: NativeProjectRun;
+  readonly instance?: string;
+  readonly target?: string;
+  readonly prefer?: string;
+  readonly env: Environment;
+} & NativeAuthoredOpenSeams;
+
+async function compileTarget(opts: TargetOptions) {
   let result: Awaited<ReturnType<typeof validateNativeProject>>;
   try {
     result = await (opts.resolve ?? validateNativeProject)({
       startDir: opts.projectRoot,
+      ...(opts.run
+        ? {
+            profiles: opts.run.profiles,
+            explicitOverlay: opts.run.effectiveEnvName,
+          }
+        : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
       ...(opts.instance === undefined ? {} : { compilerBranch: opts.instance }),
     });
   } catch (error: unknown) {
@@ -196,6 +223,11 @@ export async function nativeAuthoredOpenTarget(
         "The project configuration is not valid. Run hack config validate to see why. Values omitted.",
     });
   }
+  return result;
+}
+
+async function resolveTarget(opts: TargetOptions) {
+  const result = await compileTarget(opts);
   const name = result.plan.name;
   // A project without a route has no address on any port: do not read the
   // machine's settings for it.
@@ -208,7 +240,7 @@ export async function nativeAuthoredOpenTarget(
           })
         : parseNativeHttpsSelection(opts.env))
     : undefined;
-  return nativeAuthoredOpenResolved({
+  const { upstreamPort, hostnames, ...target } = nativeAuthoredOpenResolved({
     plan: result.plan,
     resolution: result.routing_resolution,
     httpsPort: https?.httpsPort,
@@ -216,6 +248,149 @@ export async function nativeAuthoredOpenTarget(
     prefer: opts.prefer,
     ...(opts.instance === undefined ? {} : { instance: opts.instance }),
   });
+  return { upstreamPort, hostnames, target, https };
+}
+
+export async function nativeAuthoredOpenTarget(
+  opts: TargetOptions
+): Promise<NativeAuthoredOpenTarget> {
+  const selected = await resolveTarget(opts);
+  const { upstreamPort, hostnames, target, https } = selected;
+  return {
+    ...target,
+    selectedDirect: opts.run !== undefined,
+    async verifyDirect(direct, scope = "selected") {
+      const { borrowDirectHttps, directRouteView } = await import(
+        "../backends/native-direct-https.ts"
+      );
+      const view = directRouteView(direct);
+      if (
+        !(
+          https &&
+          opts.run &&
+          isDeepStrictEqual(direct.run, opts.run) &&
+          direct.ctx.scope.projectRoot === opts.projectRoot &&
+          direct.ctx.scope.branch === (opts.instance ?? null) &&
+          view
+        )
+      ) {
+        return false;
+      }
+      const expected = scope === "all" ? hostnames : [target.preferredHostname];
+      if (
+        (scope === "all" && view.routes.length !== expected.length) ||
+        !expected.every((hostname) =>
+          view.routes.some(
+            (route) =>
+              route.hostname === hostname &&
+              route.service === target.service &&
+              route.target === upstreamPort
+          )
+        )
+      ) {
+        return false;
+      }
+      await borrowDirectHttps({
+        ctx: direct.ctx,
+        run: direct.run,
+        selection: https,
+      });
+      // The compiler input and machine settings can change during the live
+      // proof, even when the same private run record is still held.
+      return isDeepStrictEqual(selected, await resolveTarget(opts));
+    },
+  };
+}
+
+/** A repeat up answers for the whole route, including its alias. An empty
+ * live list also needs a check in case the project just added its first route. */
+export async function authoredDirectRoutesReady(
+  direct: DirectPsObservation,
+  env: Environment
+): Promise<boolean> {
+  const { ctx, run, view } = direct;
+  if (
+    !view?.running ||
+    run.direct?.phase !== "running" ||
+    run.direct.boot !== view.boot
+  ) {
+    return false;
+  }
+  const opts = {
+    projectRoot: ctx.scope.projectRoot,
+    instance: ctx.scope.branch ?? undefined,
+    signal: ctx.signal,
+    run,
+    env,
+  };
+  if (!view.routes.length) {
+    return !declaresRoute((await compileTarget(opts)).plan);
+  }
+  const target = await nativeAuthoredOpenTarget(opts);
+  return await target.verifyDirect(direct, "all");
+}
+
+/** All authored readers use one ps. A Direct read, including an idle or
+ * unverified one, rules out guessing a listener from the project registry.
+ * A selected open target retains its --prefer choice and compiler snapshot. */
+export async function observeNativeAuthoredRoutes(
+  request: Parameters<typeof nativeAuthoredProjectPs>[0],
+  opts: {
+    readonly ps: typeof nativeAuthoredProjectPs;
+    readonly env?: Environment;
+    readonly open?: NativeAuthoredOpenTarget;
+  }
+) {
+  let direct = false;
+  let verified: AuthoredAddress | undefined;
+  const result = await opts.ps({
+    ...request,
+    onDirectStatus: async (snapshot) => {
+      direct = true;
+      if (!(snapshot.view?.routes.length && (opts.open || opts.env))) {
+        return;
+      }
+      const { projectRoot, branch } = request.scope;
+      try {
+        const target =
+          opts.open ??
+          (await nativeAuthoredOpenTarget({
+            projectRoot,
+            instance: branch ?? undefined,
+            run: snapshot.run,
+            env: opts.env ?? {},
+            signal: request.signal,
+          }));
+        if (await target.verifyDirect(snapshot)) {
+          verified = target;
+        }
+      } catch {
+        // Configuration and listener failures do not erase service status.
+        request.signal?.throwIfAborted();
+      }
+    },
+  });
+  const address = verified;
+  if (
+    !address ||
+    result.status !== "observed" ||
+    !result.items.some(
+      (item) => item.service === address.service && item.state === "running"
+    )
+  ) {
+    return { result, direct };
+  }
+  const { service, url, devHost } = address;
+  return {
+    direct,
+    route: { service, url, devHost, serving: true as const },
+    result: {
+      ...result,
+      items: result.items.map((item) =>
+        item.service === service ? { ...item, address: url } : item
+      ),
+    },
+  };
 }
 
 /**

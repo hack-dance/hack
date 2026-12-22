@@ -1,6 +1,5 @@
 import { access, rm } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
-
 import { confirm, isCancel } from "@clack/prompts";
 import type { CommandHandlerFor } from "../cli/command.ts";
 import {
@@ -134,6 +133,18 @@ export function candidateUpdateRefusal(launcher: CandidateLauncher): string {
   return "Refusing to self-update the opt-in native candidate. Install a separately reviewed candidate bundle to update it.";
 }
 
+// The Rust front end sets only its own basename for this invocation.
+function updateExecutable(): string {
+  if (basename(process.execPath) !== "hack-cli-compat") {
+    return process.execPath;
+  }
+  const name = process.env.HACK_CLI_UPDATE_ENTRY;
+  if (name === "hack" || name === "hack-real" || name === "hack-cli") {
+    return resolve(dirname(process.execPath), name);
+  }
+  return process.execPath;
+}
+
 /** A compiled CLI must never search PATH for another install to replace.
  * Only source runs need discovery, and legacy native candidates must refuse
  * before that lookup even when they lack a launcher marker. */
@@ -143,7 +154,8 @@ function updateInvocation(
   | { readonly ok: true; readonly executable: string }
   | { readonly ok: false; readonly error: string } {
   const compiled = Bun.main.startsWith("/$bunfs/");
-  const name = basename(process.execPath);
+  const executable = updateExecutable();
+  const name = basename(executable);
   if (
     process.env.HACK_CANDIDATE_ENTRYPOINT ||
     (compiled
@@ -161,10 +173,10 @@ function updateInvocation(
   if (name !== "hack" && name !== "hack-real") {
     return {
       ok: false,
-      error: `Refusing to self-update a renamed executable: ${escapeTerminalControls(process.execPath)}. Run the installed hack command instead.`,
+      error: `Refusing to self-update a renamed executable: ${escapeTerminalControls(executable)}. Run the installed hack command instead.`,
     };
   }
-  return { ok: true, executable: process.execPath };
+  return { ok: true, executable };
 }
 
 const handleUpdate: CommandHandlerFor<Spec> = async ({
@@ -493,7 +505,7 @@ const handleObserve: CommandHandlerFor<Spec> = async ({ ctx, args }) => {
   }
   const report = await observeUpdate({
     version: ctx.cli.version,
-    executable: process.execPath,
+    executable: updateExecutable(),
     compiled: Bun.main.startsWith("/$bunfs/"),
     env: process.env,
   });

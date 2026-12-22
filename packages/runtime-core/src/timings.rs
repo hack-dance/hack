@@ -5,7 +5,7 @@ pub(crate) use collector::current;
 pub use collector::{Collector, Config, MemorySink, Parent, Sink, Span, TimeSource, observe};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-pub use transport::{REQUEST_PREFIX, enable_argument, exit, requested_fd, shutdown};
+pub use transport::{REQUEST_PREFIX, enable_argument, exit, host_time, requested_fd, shutdown};
 
 pub const SCHEMA: &str = "hack.timings/1";
 pub const RECORD_LIMIT: usize = 2048;

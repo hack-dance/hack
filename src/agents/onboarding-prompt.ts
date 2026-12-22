@@ -217,14 +217,32 @@ export function renderOnboardingFrame(opts: {
 export function renderOnboardingCore(opts: {
   readonly context: OnboardingContext;
 }): string {
-  const { context } = opts;
-  const lines: string[] = [];
+  return renderOnboardingSections(
+    opts.context,
+    renderInventorySection(opts.context.inventory)
+  );
+}
 
+/** Render the same sections with an inventory supplied by the native CLI. */
+export function renderOnboardingTemplate(opts: {
+  readonly mode: OnboardingMode;
+  readonly projectName?: string;
+  readonly devHost?: string;
+  readonly inventory: string;
+}): string {
+  return renderOnboardingSections(opts, collectedInventory([opts.inventory]));
+}
+
+function renderOnboardingSections(
+  context: Omit<OnboardingContext, "inventory">,
+  inventory: readonly string[]
+): string {
+  const lines: string[] = [];
   lines.push(renderHeader(context));
   lines.push("");
   lines.push(...renderIntro(context));
   lines.push("");
-  lines.push(...renderInventorySection(context.inventory));
+  lines.push(...inventory);
   lines.push("");
   lines.push(...renderInventoryPhase());
   lines.push("");
@@ -247,18 +265,26 @@ function assertNeverEntryPoint(value: never): never {
 }
 
 function renderInventorySection(inventory: OnboardingInventory): string[] {
-  const heading = ["## Repo inventory (pre-computed by Hack)", ""];
+  const heading = inventoryHeading();
   if (inventory.status === "not-run") {
     return [
       ...heading,
       `- Not run: ${INVENTORY_GAP_TEXT[inventory.reason]}. Inventory the repo yourself in Phase 1 and report that no pre-computed inventory was available.`,
     ];
   }
+  return collectedInventory(
+    renderInitAssistantInventory({ report: inventory.report })
+  );
+}
+function inventoryHeading(): string[] {
+  return ["## Repo inventory (pre-computed by Hack)", ""];
+}
+function collectedInventory(lines: readonly string[]): string[] {
   return [
-    ...heading,
+    ...inventoryHeading(),
     "Hack read file names and manifest keys to build this inventory. Confirm and extend it in Phase 1; an absent signal is not an absent requirement.",
     "",
-    ...renderInitAssistantInventory({ report: inventory.report }),
+    ...lines,
   ];
 }
 

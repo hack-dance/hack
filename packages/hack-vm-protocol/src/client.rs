@@ -1693,7 +1693,8 @@ impl GuestClient for Session<'_> {
             | Request::ContainerStopWithSignal { .. }
             | Request::ContainerStopKeepStateWithSignal { .. }
             | Request::ContainerWaitReady { .. }
-            | Request::ContainerHealthProbe { .. } => None,
+            | Request::ContainerHealthProbe { .. }
+            | Request::ContainerAttach { .. } => None,
         };
         if handle.is_some_and(|h| h.boot != self.boot || h.incarnation != self.incarnation) {
             return Err(Error::StaleHandle);
@@ -1719,7 +1720,10 @@ impl GuestClient for Session<'_> {
         if reply.channel != channel || !reply.end {
             return Err(Error::Invalid);
         }
-        self.next = channel.checked_add(1);
+        // A negotiated attach consumes this session, even on refusal.
+        if !matches!(req, Request::ContainerAttach { .. }) {
+            self.next = channel.checked_add(1);
+        }
         Ok(reply.message)
     }
 }

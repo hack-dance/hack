@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { legacyComposeAdoptionContainerInspectFormat } from "../src/lib/native-compose-adoption-binding.ts";
+import { CUSTOM_CONTAINER_NETWORK_FORMAT } from "../src/lib/native-compose-adoption-formats.ts";
 import {
   adoptionDependencyHealthcheck,
   adoptionDependencyReadAllowed,
@@ -219,41 +220,32 @@ test("dependency forwarder preserves the separate shipping config-hash observati
   ).toBe(false);
 });
 
-test("combined bridge and health forwarder accepts only the binding owner's exact alias inspection", async () => {
-  const source = await readFile(
-    new URL("../src/lib/native-compose-adoption-binding.ts", import.meta.url),
-    "utf8"
+test("combined bridge and health forwarder accepts only the binding owner's exact alias inspection", () => {
+  const ordinary = legacyComposeAdoptionContainerInspectFormat;
+  const custom = CUSTOM_CONTAINER_NETWORK_FORMAT;
+  expect(custom).toBe(
+    ordinary.replace(
+      '"id":{{json $n.NetworkID}}}',
+      '"id":{{json $n.NetworkID}},"aliases":{{json $n.Aliases}}}'
+    )
   );
-  const template = source.match(
-    /container:\s*\{\s*list:\s*`[^`]+`,\s*inspect:\s*`([^`]+)`/s
-  )?.[1];
-  expect(template).toBeDefined();
-  const ordinary = template
-    ?.replaceAll("${PROJECT}", "com.docker.compose.project")
-    .replaceAll("${VERSION}", "io.hack.native-config.version");
-  expect(ordinary).toBe(legacyComposeAdoptionContainerInspectFormat);
-  const custom = ordinary?.replace(
-    '"id":{{json $n.NetworkID}}}',
-    '"id":{{json $n.NetworkID}},"aliases":{{json $n.Aliases}}}'
-  );
-  expect(custom).toBeDefined();
   expect(custom).not.toBe(ordinary);
   expect(
     adoptionDependencyReadAllowed({
       ...readScope,
-      args: ["container", "inspect", "--format", ordinary ?? "", db],
+      args: ["container", "inspect", "--format", ordinary, db],
     })
   ).toBe(true);
   expect(
     adoptionDependencyReadAllowed({
       ...readScope,
-      args: ["container", "inspect", "--format", custom ?? "", db],
+      args: ["container", "inspect", "--format", custom, db],
     })
   ).toBe(true);
   expect(
     adoptionDependencyReadAllowed({
       ...readScope,
-      args: ["container", "inspect", "--format", custom ?? "", "e".repeat(64)],
+      args: ["container", "inspect", "--format", custom, "e".repeat(64)],
     })
   ).toBe(false);
   expect(
@@ -262,7 +254,7 @@ test("combined bridge and health forwarder accepts only the binding owner's exac
       args: ["container", "inspect", "--format", `${custom}PRIVATE`, db],
     })
   ).toBe(false);
-  const missingFieldPredecessor = ordinary?.replace(
+  const missingFieldPredecessor = ordinary.replace(
     '{{$name := ""}}{{range $key, $value := $m}}{{if eq $key "Name"}}{{$name = $value}}{{end}}{{end}}{{json $name}}',
     "{{json $m.Name}}"
   );
@@ -270,16 +262,10 @@ test("combined bridge and health forwarder accepts only the binding owner's exac
   expect(
     adoptionDependencyReadAllowed({
       ...readScope,
-      args: [
-        "container",
-        "inspect",
-        "--format",
-        missingFieldPredecessor ?? "",
-        db,
-      ],
+      args: ["container", "inspect", "--format", missingFieldPredecessor, db],
     })
   ).toBe(false);
-  const truthinessDefault = ordinary?.replace(
+  const truthinessDefault = ordinary.replace(
     '{{$name := ""}}{{range $key, $value := $m}}{{if eq $key "Name"}}{{$name = $value}}{{end}}{{end}}{{json $name}}',
     '{{with (index $m "Name")}}{{json .}}{{else}}""{{end}}'
   );
@@ -287,7 +273,7 @@ test("combined bridge and health forwarder accepts only the binding owner's exac
   expect(
     adoptionDependencyReadAllowed({
       ...readScope,
-      args: ["container", "inspect", "--format", truthinessDefault ?? "", db],
+      args: ["container", "inspect", "--format", truthinessDefault, db],
     })
   ).toBe(false);
 });

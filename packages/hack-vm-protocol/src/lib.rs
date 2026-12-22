@@ -11,6 +11,8 @@ pub const MIN_USABLE_FRAME: usize = 128;
 pub const MAX_FRAME: usize = 65536;
 /// Maximum combined UTF-8 bytes carried by `ContainerRunResult` stdout/stderr fields.
 pub const MAX_CONTAINER_OUTPUT_BYTES: usize = 61_440;
+/// Longest grace period accepted by container stop and restart requests, in milliseconds.
+pub const MAX_CONTAINER_GRACE_MS: u32 = 60_000;
 /// Highest implemented command schema.
 pub const VERSION: u16 = 2;
 
@@ -53,6 +55,8 @@ pub const CAP_CONTAINER_CONFIG: u64 = 1 << 14;
 /// Generation-bound cancellable single-shot container health probe (`ContainerHealthProbe`)
 /// with explicit timeout classification and zero stdout/stderr exposure.
 pub const CAP_CONTAINER_HEALTH_TIMING: u64 = 1 << 15;
+/// Dedicated, duplex exec and one-off channels bound to a running service.
+pub const CAP_CONTAINER_ATTACH: u64 = 1 << 16;
 /// Maximum number of per-container directory bind mounts per container start request.
 pub const MAX_CONTAINER_MOUNTS: usize = 32;
 /// Maximum number of container `/etc/hosts` loopback aliases per container start request.
@@ -79,7 +83,8 @@ pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_CONTAINER_MOUNTS
     | CAP_CONTAINER_LOGS
     | CAP_CONTAINER_CONFIG
-    | CAP_CONTAINER_HEALTH_TIMING;
+    | CAP_CONTAINER_HEALTH_TIMING
+    | CAP_CONTAINER_ATTACH;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -729,6 +734,15 @@ macro_rules! field_doc {
     (stderr_dropped_bytes) => {
         "Total stderr bytes evicted from the container's bounded in-guest log ring buffer."
     };
+    (one_off) => {
+        "Use a disposable writable layer and the source service's bind mounts."
+    };
+    (cols) => {
+        "Terminal width in cells. Zero with zero rows selects pipes."
+    };
+    (rows) => {
+        "Terminal height in cells. Zero with zero columns selects pipes."
+    };
     (timed_out) => {
         "True when the guest enforced the configured probe timeout (distinct from an application explicitly exiting with code 124)."
     };
@@ -868,7 +882,9 @@ messages!(Request,1;
     /// Execute one generation-bound single-shot container health probe inside `(id, generation)`
     /// with explicit timeout classification and zero stdout/stderr exposure (v2, requires
     /// `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
-    45=>ContainerHealthProbe{id:ContainerId,generation:ContainerGeneration,argv:Arguments,env:ContainerEnv,workdir:ContainerExecWorkdir,timeout_ms:ContainerTimeoutMs}
+    45=>ContainerHealthProbe{id:ContainerId,generation:ContainerGeneration,argv:Arguments,env:ContainerEnv,workdir:ContainerExecWorkdir,timeout_ms:ContainerTimeoutMs},
+    /// Reserve this connection for one command. No workload starts yet.
+    46=>ContainerAttach{id:ContainerId,pid:U32,one_off:Flag}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -947,7 +963,33 @@ messages!(Response,2;
     37=>ContainerLogsResult{id:ContainerId,stdout:ContainerOutputBytes,stderr:ContainerOutputBytes,stdout_truncated:Flag,stderr_truncated:Flag,stdout_dropped_bytes:U64,stderr_dropped_bytes:U64},
     /// Outcome of one generation-bound single-shot container health probe without stdout/stderr
     /// exposure (v2, `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
-    38=>ContainerHealthProbeResult{id:ContainerId,generation:ContainerGeneration,exit_code:ContainerExitCode,timed_out:Flag,container_exited:Flag,exec_us:U64}
+    38=>ContainerHealthProbeResult{id:ContainerId,generation:ContainerGeneration,exit_code:ContainerExitCode,timed_out:Flag,container_exited:Flag,exec_us:U64},
+    /// The next frame must launch exactly once against this generation.
+    39=>ContainerAttached{id:ContainerId,pid:U32,generation:ContainerGeneration}
+);
+
+// After ContainerAttached the connection carries only these messages, each
+// with channel zero and end=true. EOF is cancellation, not a stdin close.
+messages!(AttachInput,3;
+    /// The first and only command. Never send before admission.
+    1=>Launch{generation:ContainerGeneration,argv:Arguments,env:ContainerEnv,workdir:ContainerExecWorkdir,cols:U16,rows:U16},
+    /// Binary standard input.
+    2=>Data{bytes:Bytes},
+    /// Close standard input while continuing to receive output.
+    3=>Eof{},
+    /// Apply a new window size to the guest terminal.
+    4=>Resize{cols:U16,rows:U16},
+    /// Terminate and reap this command.
+    5=>Cancel{}
+);
+
+messages!(AttachOutput,4;
+    /// Binary output. A terminal has one combined stream.
+    1=>Data{stream:StreamCode,bytes:Bytes},
+    /// Final frame, after output and cleanup.
+    2=>Exit{exit_code:ContainerExitCode},
+    /// Execution or cleanup failed. No diagnostic contains launch data.
+    3=>Failed{}
 );
 
 impl Request {
@@ -1025,6 +1067,9 @@ impl Request {
                 caps
             }
             Self::ContainerLogs { .. } => CAP_CONTAINER | CAP_CONTAINER_LOGS,
+            Self::ContainerAttach { .. } => {
+                CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_ATTACH
+            }
             Self::ContainerHealthProbe { .. } => {
                 CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING
             }
@@ -1085,5 +1130,7 @@ pub fn write_frame_limited<T: Message>(
     Ok(())
 }
 
+#[cfg(unix)]
+pub mod attach;
 #[cfg(unix)]
 pub mod client;

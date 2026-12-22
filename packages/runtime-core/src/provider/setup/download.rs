@@ -201,6 +201,57 @@ pub(super) fn verify_file(path: &Path, pin: &FilePin) -> Result<(), CandidateErr
     hash(&mut private_file(path, pin, false)?, pin)
 }
 
+/// Keep the verified descriptor across extraction. A replacement of its name
+/// cannot substitute bytes for those of the archive we just checked.
+pub(super) fn verified_archive(path: &Path, pin: &FilePin) -> Result<File, CandidateError> {
+    let mut file = private_file(path, pin, false)?;
+    hash(&mut file, pin)?;
+    file.rewind().map_err(state::io)?;
+    Ok(file)
+}
+
+/// Called with the setup lock held. Reuse the download cache publication
+/// protocol, including its private copy and verification before rename.
+pub(super) fn cache_offline(
+    input: &Path,
+    directory: &Path,
+    pin: &FilePin,
+) -> Result<(), CandidateError> {
+    verify_input(input, pin)?;
+    let destination = directory.join(pin.name()?);
+    match destination.symlink_metadata() {
+        Ok(_) => return verify_file(&destination, pin),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(state::io(e)),
+    }
+    let source = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(input)
+        .map_err(state::io)?;
+    if !source.metadata().map_err(state::io)?.is_file() {
+        return Err(error(pin, "setup_file_unsafe", "not a regular file"));
+    }
+    let partial = directory.join(format!(".offline-{}", state::scratch_id()?));
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)
+        .map_err(state::io)?;
+    let publish = || {
+        std::io::copy(&mut source.take(pin.size_bytes + 1), &mut file).map_err(state::io)?;
+        hash(&mut file, pin)?;
+        commit(file, &partial, &destination, directory, pin, false)
+    };
+    let result = publish();
+    if result.is_err() {
+        let _ = fs::remove_file(partial);
+    }
+    result
+}
+
 /// Offline archives have the manual prepare contract: input paths may be symlinks
 /// or hardlinks. No bytes are trusted until their bounded digest matches; preparation
 /// rehashes its owned copy before extraction. Guest packages retain their manual

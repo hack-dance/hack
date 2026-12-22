@@ -198,6 +198,11 @@ const KNOWN_RENDER_FINGERPRINTS: Readonly<
   ]),
 };
 
+/** Export the reviewed history for the standalone Rust CLI. */
+export function knownIntegrationRenders(surface: IntegrationSurface): string[] {
+  return [...KNOWN_RENDER_FINGERPRINTS[surface]];
+}
+
 /** Hack ownership markers that every render of a surface carries. */
 const OWNERSHIP_MARKERS: Readonly<
   Record<IntegrationSurface, readonly RegExp[]>

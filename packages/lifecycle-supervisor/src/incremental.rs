@@ -6,7 +6,7 @@ use crate::{
     protocol::{self, Launch},
     refused,
     storage::Root,
-    supervisor::{self, Receipt},
+    supervisor,
 };
 use std::{
     fs,
@@ -251,7 +251,7 @@ pub(crate) fn serve(request: Launch) -> Result<()> {
         }
         protocol::write(
             &mut std::io::stdout(),
-            &Receipt::new(
+            &supervisor::receipt(
                 std::process::id(),
                 "ready",
                 root.states()?
@@ -281,7 +281,7 @@ pub(crate) fn serve(request: Launch) -> Result<()> {
                     if added.is_err() && !response_started {
                         let _ = protocol::write(
                             &mut stream,
-                            &Receipt::new(std::process::id(), "refused", Vec::new()),
+                            &supervisor::receipt(std::process::id(), "refused", Vec::new()),
                         );
                     }
                 }
@@ -361,7 +361,7 @@ fn handle_add(
         supervisor::rollback(&mut children[before..]);
         return Err(refused());
     }
-    let receipt = Receipt::new(
+    let receipt = supervisor::receipt(
         std::process::id(),
         "ready",
         root.states()?

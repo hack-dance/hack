@@ -1007,10 +1007,10 @@ test("HACK-3001: restart preflight says why admission failed, with the runtime's
       ],
     })
   ).toBe(
-    "Native restart refused before cleanup (admission_rejected): Available memory is 6.2 GiB (free plus file cache); a native start needs 10 GiB. Free disk is 12 GiB; a native start with the VM in place needs 16 GiB free. Free disk space and close applications to free memory, then run the command again. The current graph was not stopped."
+    "Native restart refused before cleanup (admission_rejected): Available memory is 6.2 GiB (free plus file cache). The pool needs 10 GiB. Free disk is 12 GiB. Starting the existing pool needs 16 GiB free. Free disk space and close applications to free memory, then run the command again. The current graph was not stopped."
   );
   expect(await refused({ version: 1, reasons: [{ kind: "thermal" }] })).toBe(
-    "Native restart refused before cleanup (admission_rejected): macOS reports a thermal or performance warning; a native start needs none. Let the machine settle, then run the command again. The current graph was not stopped."
+    "Native restart refused before cleanup (admission_rejected): macOS reports a thermal or performance warning. Let the machine settle, then run the command again. The current graph was not stopped."
   );
   // Reasons this version cannot read: the earlier sentence, nothing in part.
   for (const refusal of [

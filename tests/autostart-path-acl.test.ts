@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rootCertificates } from "node:tls";
@@ -128,11 +135,11 @@ test("checkout and Docker plugin trust refuse ACL mutation on their complete inv
 test("policy, TLS and routing ACL refusals happen before effects", async () => {
   const pki = join(root, "caddy", "pki");
   await mkdir(pki, { recursive: true, mode: 0o700 });
-  await writeFile(
-    join(pki, "caddy-local-authority.crt"),
-    rootCertificates[0] ?? "",
-    { mode: 0o644 }
-  );
+  const cert = join(pki, "caddy-local-authority.crt");
+  await writeFile(cert, rootCertificates[0] ?? "", { mode: 0o644 });
+  // A restrictive umask can remove the public read bit. The test needs a
+  // readable fixture to reach the injected ACL refusal.
+  await chmod(cert, 0o644);
   const audit = spyOn(acl, "assertAutostartPathAclsTrusted").mockImplementation(
     async () => {
       throw new Error("Synthetic mutation ACL");

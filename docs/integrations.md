@@ -124,7 +124,9 @@ claude plugin install hack-mcp@hack-dance
 
 Alternatively, `hack mcp print --claude --scope project` previews a project MCP
 entry and `hack mcp install --claude --scope project` writes it (`--codex` and
-`--cursor` likewise). Claude Code reads project servers from `.mcp.json` and
+`--cursor` likewise). Use `hack mcp print --all --scope project` to preview
+all three entries. It writes the snippets to stdout and the suggested file
+paths to stderr. It creates no files. Claude Code reads project servers from `.mcp.json` and
 user-scoped servers from `~/.claude.json`. Keep one Hack MCP registration per
 client: either the plugin or one `hack mcp install` entry, never both. The
 `hack` plugin ships no `.mcp.json` so that a repository `.mcp.json` remains the

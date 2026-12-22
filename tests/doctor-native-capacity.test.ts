@@ -49,7 +49,7 @@ const MEMORY = {
   basis: "free-plus-file-cache-estimate",
 };
 
-test("a running VM needs nothing more and is not judged on the probe", () => {
+test("a running shared pool skips its probe without promising capacity for another VM", () => {
   const check = nativeStartCapacityCheck({
     running: true,
     probe: probe({ admitted: false, refusal: { version: 1, reasons: [DISK] } }),
@@ -58,7 +58,7 @@ test("a running VM needs nothing more and is not judged on the probe", () => {
     name: NATIVE_START_CAPACITY_CHECK,
     status: "ok",
     message:
-      "The native VM is running; a start joins it and needs no new disk or memory.",
+      "The shared pool is running. Projects that join it skip the pool startup check.",
     nativeStartCapacity: {
       state: "running",
       diskFreeBytes: null,
@@ -76,7 +76,7 @@ test("an admitted probe reports the room there is and what this start needs", ()
     name: NATIVE_START_CAPACITY_CHECK,
     status: "ok",
     message:
-      "This Mac has room to start the native VM. Free disk is 200 GiB (a first start needs 58 GiB). Available memory is 24 GiB (a start needs 10 GiB).",
+      "This Mac has room to start the shared pool. Free disk is 200 GiB (a first start needs 58 GiB). Available memory is 24 GiB (a start needs 10 GiB).",
     nativeStartCapacity: {
       state: "admitted",
       diskFreeBytes: 200 * GIB,
@@ -101,7 +101,7 @@ test("an admitted probe reports the room there is and what this start needs", ()
       }),
     });
     expect(later.message).toBe(
-      "This Mac has room to start the native VM. Free disk is 30.7 GiB (a start with the VM in place needs 16 GiB). Available memory is 24 GiB (a start needs 10 GiB)."
+      "This Mac has room to start the shared pool. Free disk is 30.7 GiB (a start with the VM in place needs 16 GiB). Available memory is 24 GiB (a start needs 10 GiB)."
     );
     expect(later.nativeStartCapacity.firstStart).toBe(false);
   }
@@ -114,7 +114,7 @@ test("an admitted probe reports the room there is and what this start needs", ()
     }),
   });
   expect(partial.message).toBe(
-    "This Mac has room to start the native VM. Available memory is 24 GiB (a start needs 10 GiB)."
+    "This Mac has room to start the shared pool. Available memory is 24 GiB (a start needs 10 GiB)."
   );
   expect(partial.nativeStartCapacity).toMatchObject({
     state: "admitted",
@@ -123,7 +123,7 @@ test("an admitted probe reports the room there is and what this start needs", ()
   });
 });
 
-test("a refusing probe warns with the sentences and numbers a refused start prints", () => {
+test("a pool refusal keeps the numbers without predicting a Direct VM refusal", () => {
   const check = nativeStartCapacityCheck({
     running: false,
     probe: probe({
@@ -138,7 +138,7 @@ test("a refusing probe warns with the sentences and numbers a refused start prin
   // Printed whole in the human summary, not folded into a group count.
   expect(check.standaloneSummary).toBe(true);
   expect(check.message).toBe(
-    "A native start would be refused now. Available memory is 6.2 GiB (free plus file cache); a native start needs 10 GiB. Free disk is 55.5 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space and close applications to free memory, then run hack up."
+    "The shared pool cannot start now. This check does not cover Direct VMs. Available memory is 6.2 GiB (free plus file cache). The pool needs 10 GiB. Free disk is 55.5 GiB. The first pool start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space and close applications to free memory, then run hack up."
   );
   expect(check.nativeStartCapacity).toEqual({
     state: "refused",
@@ -183,7 +183,7 @@ test("a refusal with no readable reasons, and no answer at all, warn without gue
     expect(check).toMatchObject({
       status: "warn",
       message:
-        "A native start would be refused now; the runtime gave no reason this version can read.",
+        "The shared pool cannot start now. The runtime gave no reason this version can read.",
       nativeStartCapacity: { state: "refused", reasons: [] },
     });
   }
@@ -194,7 +194,7 @@ test("a refusal with no readable reasons, and no answer at all, warn without gue
     ).toMatchObject({
       status: "warn",
       message:
-        "Native start capacity could not be checked: the runtime probe gave no answer.",
+        "Hack could not check shared pool capacity. The runtime probe gave no answer.",
       nativeStartCapacity: { state: "unknown", reasons: [] },
     });
   }

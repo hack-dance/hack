@@ -207,6 +207,13 @@ describe("native VMM provider source builds", () => {
         cargoCall?.env?.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS
       ).toContain("=/build");
 
+      expect(
+        cargoCall?.env?.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS
+      ).toContain("-Cstrip=none");
+      expect(
+        cargoCall?.env?.CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS
+      ).toContain("-Wl,-strip-debug");
+
       // Wrong rustc version fails closed.
       expect(() =>
         buildLibkrunFromSource({

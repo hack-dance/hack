@@ -19,10 +19,19 @@ COPY src ./src
 RUN bun install --frozen-lockfile
 # No autoload: the working directory of this CLI is a mounted project.
 RUN if [ -n "${HACK_VERSION}" ] && [ "${HACK_VERSION}" != "dev" ]; then \
-      bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --define 'process.env.OPENTUI_LIBC="glibc"' --define "__HACK_BUILD_VERSION__=\"${HACK_VERSION}\"" --outfile /out/hack; \
+      bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --define "__HACK_BUILD_VERSION__=\"${HACK_VERSION}\"" --outfile /out/hack; \
     else \
-      bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --define 'process.env.OPENTUI_LIBC="glibc"' --outfile /out/hack; \
+      bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --outfile /out/hack; \
     fi
+
+FROM rust:1.97.1-slim-bookworm AS cli-build
+WORKDIR /src
+COPY package.json ./
+COPY src/project-private-files.json ./src/
+COPY packages ./packages
+ARG HACK_VERSION=""
+RUN if [ "$HACK_VERSION" != dev ]; then export HACK_CLI_BUILD_VERSION="$HACK_VERSION"; fi && \
+    cargo +1.97.1 build --release --locked --jobs 2 --manifest-path packages/hack-cli/Cargo.toml --target-dir /build/cli
 
 FROM oven/bun:1.4.4
 
@@ -46,11 +55,12 @@ RUN apt-get update \
     openssh-client \
   && rm -rf /var/lib/apt/lists/*
 
-COPY --from=hack-build /out/hack /usr/local/bin/hack
+COPY --from=hack-build /out/hack /usr/local/bin/hack-cli-compat
+COPY --from=cli-build /build/cli/release/hack /usr/local/bin/hack
 COPY --from=supervisor-build /build/supervisor/release/hack-lifecycle-supervisor /usr/local/bin/hack-lifecycle-supervisor
 COPY --from=supervisor-build /build/compiler/release/hack-config-compiler /usr/local/bin/hack-config-compiler
 
-RUN chmod 755 /usr/local/bin/hack /usr/local/bin/hack-lifecycle-supervisor /usr/local/bin/hack-config-compiler \
+RUN chmod 755 /usr/local/bin/hack /usr/local/bin/hack-cli-compat /usr/local/bin/hack-lifecycle-supervisor /usr/local/bin/hack-config-compiler \
   && mkdir -p /var/lib/hack /workspace
 
 ENV HOME=/var/lib/hack

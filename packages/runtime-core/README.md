@@ -588,12 +588,32 @@ The default private build includes native HTTP graph probes (local `_docs/docs/p
 and requires Zig 0.15.2 plus a host C compiler.
 [Provider pins](provider-pins.json) record the exact package inputs for the native runtime
 (`hack-vmm` provider archive backed by `libkrun`, `libkrunfw`, and `hack-vm-agent`, plus the
-guest Docker engine, Alpine network tools, Caddy, and BuildKit client); the engine runs inside
-the VM. The `hack-vmm` provider archive is built deterministically with
+pool's guest Docker engine, Alpine network tools, Caddy, the host Buildx client
+and the Direct VM builder's Linux BuildKit archive).
+The `hack-vmm` provider archive is built deterministically with
 [`scripts/build-vmm-provider-archive.ts`](../../scripts/build-vmm-provider-archive.ts) from
 [`provider-patches/hack-vmm.json`](provider-patches/hack-vmm.json); see
 [`provider-patches/README.md`](provider-patches/README.md). Pin updates are qualified by hand
 on Apple Silicon macOS before release.
+
+For Direct VM builds, setup with download consent caches the pinned Linux
+archive. For an offline checkout, run
+`./hack-local runtime prepare-oci-builder --archive <pinned-buildkit-tar-gz> --json`.
+The separate `--builder` setup option supplies the pool's host Buildx client.
+Direct startup verifies the archive and extracts only `buildctl`, `buildkitd`
+and `buildkit-runc` into a temporary guest root. The builder gets a snapshot
+of the reviewed context and local OCI layouts for the selected base images.
+It exits before the runtime imports the checked export as one read-only
+EROFS disk. A cold start can rebuild a missing cached image. A live
+restart requires the original build inputs and selected image.
+
+Before a Direct VM uses a set of images, the runtime verifies each unique
+read-only disk against its expected size and SHA-256 digest. It checks up
+to two disks at a time, starting with the largest. It checks the paths and
+file identities again after both readers finish. A changed disk stops the
+launch. The order of guest devices stays the same, and the runtime still
+serializes imports and receipt writes.
+
 `runtime setup` (`provider/setup.rs`) installs the three provider artifacts and then
 the pinned host BuildKit client, the image builder. The provider, the engine and the
 guest network tools are prepared in a private staging home and published together

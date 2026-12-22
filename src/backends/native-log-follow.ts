@@ -98,7 +98,7 @@ export type NativeLogFollowSelection = {
   readonly native: boolean;
   readonly container?: string;
 };
-class NativeLogError extends HackCliError {
+export class NativeLogError extends HackCliError {
   readonly reason: string;
   readonly phase: NativeLogFailurePhase | undefined;
   readonly runtimeMessage: string | undefined;
@@ -296,6 +296,8 @@ export function nativeLogLineDecoder(input: {
   };
   let container = input.container;
   return {
+    // Direct VM snapshots arrive as decoded text, without the pool's wire frames.
+    append,
     async accept(line: string): Promise<void> {
       let value: unknown;
       try {
@@ -434,8 +436,12 @@ function runtimeEnvironment(): Record<string, string> {
   return env;
 }
 
+type LogTarget = Pick<
+  FollowInput,
+  "json" | "stdout" | "stderr" | "branch" | "project" | "since" | "timestamps"
+> & { readonly service?: string };
 function logOutput(
-  input: FollowInput,
+  input: LogTarget,
   signal: AbortSignal,
   failed: (error: Error) => void
 ) {
@@ -449,19 +455,20 @@ function logOutput(
     backend: "native",
     project: input.project,
     branch: input.branch,
-    services: [input.service],
     follow: true,
     since: input.since,
   };
+  let started = false;
   return {
-    async start() {
+    async start(services: readonly string[]) {
       if (input.json) {
         await write(
           stdout,
-          `${JSON.stringify(buildLogStreamStartEvent({ context }))}\n`,
+          `${JSON.stringify(buildLogStreamStartEvent({ context: { ...context, services } }))}\n`,
           signal
         );
       }
+      started = true;
     },
     async end(
       code: number,
@@ -470,7 +477,8 @@ function logOutput(
       phase?: NativeLogFailurePhase,
       message?: string
     ) {
-      if (input.json) {
+      if (input.json && started) {
+        started = false;
         await write(
           stdout,
           `${JSON.stringify(buildLogStreamEndEvent({ context, reason, phase, message }))}\n`,
@@ -481,8 +489,8 @@ function logOutput(
     notice(message: string, noticeSignal = signal) {
       return write(stderr, `${message}\n`, noticeSignal);
     },
-    async restarted() {
-      const message = `Service ${input.service} restarted; following the new container.`;
+    async restarted(service: string) {
+      const message = `Service ${service} restarted; following the new container.`;
       await write(
         input.json ? stdout : stderr,
         input.json
@@ -492,19 +500,21 @@ function logOutput(
       );
     },
     decoder: (
-      selection: NativeLogFollowSelection,
-      onAttached: (container: string) => Promise<void>
-    ) =>
-      nativeLogLineDecoder({
-        service: input.service,
-        container: selection.container,
+      service: string,
+      selection?: Pick<NativeLogFollowSelection, "container">,
+      onAttached?: (container: string) => Promise<void>
+    ) => {
+      const prefix = input.service ? "" : `${service} | `;
+      return nativeLogLineDecoder({
+        service,
+        container: selection?.container,
         onAttached,
         onLine: async (stream, text, completeness) => {
-          const raw = `${input.service} | ${text}`;
+          const raw = `${service} | ${text}`;
           const entry: LogJsonEntry = {
             ...parseComposeLogLine({ line: raw, stream }),
             source: "native",
-            service: input.service,
+            service,
             instance: undefined,
             project: input.project,
             ...(completeness.timestamp
@@ -517,11 +527,12 @@ function logOutput(
             stdout,
             input.json
               ? `${JSON.stringify(buildLogStreamLogEvent({ context, entry }))}\n`
-              : `${input.timestamps && completeness.timestamp ? `${completeness.timestamp} ` : ""}${text}\n`,
+              : `${prefix}${input.timestamps && completeness.timestamp ? `${completeness.timestamp} ` : ""}${text}\n`,
             signal
           );
         },
-      }),
+      });
+    },
     dispose() {
       stdout.off("error", failed);
       if (stderr !== stdout) {
@@ -586,6 +597,20 @@ function ownLogReader(
 /** One session owns admission, sequential readers, and its final NDJSON event. */
 export async function followNativeLogs(input: FollowInput): Promise<number> {
   const opts = nativeLogFollowOptions(input);
+  return await withNativeLogSession(input, async (signal, output) => {
+    await output.start([input.service]);
+    return await runLogSession(input, opts, signal, output);
+  });
+}
+
+/** A shared cancellation and write boundary for the pool reader and Direct snapshots. */
+export async function withNativeLogSession(
+  input: LogTarget,
+  run: (
+    signal: AbortSignal,
+    output: ReturnType<typeof logOutput>
+  ) => Promise<number>
+): Promise<number> {
   const controller = new AbortController();
   let consumerClosed = false;
   let outputError: Error | undefined;
@@ -619,8 +644,7 @@ export async function followNativeLogs(input: FollowInput): Promise<number> {
       input.stdout ?? process.stdout,
       close
     );
-    await output.start();
-    return await runLogSession(input, opts, controller.signal, output);
+    return await run(controller.signal, output);
   } catch (error) {
     if (consumerClosed || closedOutput(error)) {
       return 0;
@@ -762,13 +786,17 @@ async function readSelectedLogs({
       const failure = readLogFailure(child.stderr, reader.exited, signal);
       let marked = !resumed;
       let attachedContainer: string | undefined;
-      const decoder = output.decoder(selection, async (container) => {
-        attachedContainer = container;
-        if (!marked) {
-          await output.restarted();
-          marked = true;
+      const decoder = output.decoder(
+        opts.service,
+        selection,
+        async (container) => {
+          attachedContainer = container;
+          if (!marked) {
+            await output.restarted(opts.service);
+            marked = true;
+          }
         }
-      });
+      );
       try {
         for await (const line of nativeLogWireLines(
           child.stdout,

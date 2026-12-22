@@ -2157,6 +2157,22 @@ test("parallel operations inside one mutation refuse before double application",
   });
 });
 
+// Unlinking first lets the filesystem immediately reuse the recorded inode.
+// Create the copy while the original is still linked so identity is the only
+// changed input to the generation check.
+async function replaceWithIdenticalCopy(path: string): Promise<void> {
+  const original = await lstat(path, { bigint: true });
+  const replacement = `${path}.replacement`;
+  await writeFile(replacement, await Bun.file(path).bytes(), {
+    flag: "wx",
+    mode: 0o600,
+  });
+  await rename(replacement, path);
+  const current = await lstat(path, { bigint: true });
+  expect(current.dev).toBe(original.dev);
+  expect(current.ino).not.toBe(original.ino);
+}
+
 for (const mutation of [
   "symlink",
   "hardlink",
@@ -2182,9 +2198,7 @@ for (const mutation of [
       await writeFile(path, "{}", { mode: 0o600 });
     }
     if (mutation === "replacement") {
-      const text = await Bun.file(path).text();
-      await unlink(path);
-      await writeFile(path, text, { mode: 0o600 });
+      await replaceWithIdenticalCopy(path);
     }
     let effects = 0;
     await rejected(
@@ -2205,14 +2219,12 @@ for (const mutation of [
   });
 }
 
-test("manifest replacement/changed digest is rejected by saved receipt anchor", async () => {
+test("saved receipt rejects a replacement manifest with identical bytes", async () => {
   const root = await fixture();
   const owner = await store(root);
   const generation = await activate(owner);
   const path = join(dirname(generation.composeFile), "manifest.json");
-  const original = await Bun.file(path).text();
-  await unlink(path);
-  await writeFile(path, original, { mode: 0o600 });
+  await replaceWithIdenticalCopy(path);
   const saved = await store(root, null, "saved");
   await rejected(saved.loadCurrent(), "E_NATIVE_COMPOSE_STATE");
 });

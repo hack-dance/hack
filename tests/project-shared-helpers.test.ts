@@ -1,5 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -12,6 +21,7 @@ import {
   buildSharedHelperSpec,
   captureSharedHelperShutdownGeneration,
   createSharedHelperSessionOwnership,
+  directStopMarker,
   markSharedHelperInstanceStopping,
   type ProjectSharedHelperConfig,
   parseProjectSharedHelpers,
@@ -20,6 +30,7 @@ import {
   resolveSharedHelperStateDir,
   SharedHelperStartError,
   SharedHelperSupersededError,
+  selectDirectHelperStop,
   startProjectSharedHelpers,
 } from "../src/lib/project-shared-helpers.ts";
 import { withProjectsRegistryLock } from "../src/lib/projects-registry-lock.ts";
@@ -1389,6 +1400,124 @@ test(
       composeProject: BRANCH_A,
       hackDir,
     });
+  },
+  TIMEOUT
+);
+
+test("Direct helper shutdown binds the Rust CLI's ordered ledger, session, generation and owner", () => {
+  const inputs = {
+    run: "run",
+    owner: "owner",
+    holder: "lab",
+    generation: "generation",
+    epoch: "session",
+    acquired: [
+      { name: "tools", port: 8000 },
+      { name: "preview", port: 1234 },
+    ],
+  };
+  const marker = directStopMarker(inputs);
+  expect(marker).toBe(
+    "stopping:direct-v1:629088847356c4c2d99b6e9d86a0388bc295756c4c4cc9fff28e38ed92123a03"
+  );
+  for (const change of [
+    { run: "other" },
+    { owner: "other" },
+    { holder: "other" },
+    { generation: "other" },
+    { epoch: null },
+    { acquired: [...inputs.acquired].reverse() },
+  ]) {
+    expect(directStopMarker({ ...inputs, ...change })).not.toBe(marker);
+  }
+});
+
+test(
+  "Direct releases a helper through a symlinked home and refuses a retargeted home",
+  async () => {
+    const root = await scratch();
+    const home = context(root);
+    const hackDir = join(root, "home-alias");
+    await mkdir(home.hackDir, { mode: 0o700 });
+    await symlink(home.hackDir, hackDir);
+    const helper = helperConfig({ port: freePort() });
+    const args = {
+      ...home,
+      hackDir,
+      composeProject: BRANCH_A,
+      helpers: [helper],
+    };
+    await startProjectSharedHelpers(args);
+    const process = await ownedIdentity(root, helper);
+    const selection = await selectDirectHelperStop({
+      ...args,
+      run: "run",
+      owner: "owner",
+    });
+    if (!selection) {
+      throw new Error("missing helper state");
+    }
+    const valid = async () => {};
+    await selection.mark(valid);
+    await rm(hackDir);
+    await symlink(root, hackDir);
+    await expect(selection.release(valid)).rejects.toThrow("ownership changed");
+    expect(await isAlive(process)).toBe(true);
+    await rm(hackDir);
+    await symlink(home.hackDir, hackDir);
+    expect((await selection.release(valid))[0]?.result.state).toBe("stopped");
+    expect(await isAlive(process)).toBe(false);
+    expect(await readHelperClaim(root, helper)).toBeNull();
+  },
+  TIMEOUT
+);
+
+test(
+  "Direct release retries the recorded claims after a partial failure without adopting changed config",
+  async () => {
+    const root = await realpath(await scratch());
+    const a = helperConfig({ port: freePort() });
+    const args = { ...context(root), composeProject: BRANCH_A };
+    await startProjectSharedHelpers({ ...args, helpers: [a] });
+    const b = helperConfig({ name: "second-bridge", port: freePort() });
+    await startProjectSharedHelpers({ ...args, helpers: [a, b] });
+    const first = await ownedIdentity(root, a);
+    const second = await ownedIdentity(root, b);
+    const stop = { ...args, run: "run", owner: "owner" };
+    const selection = await selectDirectHelperStop(stop);
+    if (!selection) {
+      throw new Error("missing helper state");
+    }
+    const valid = async () => {};
+    await selection.mark(valid);
+    expect(selection.pending()).toBe(true);
+    const firstClaim = join(
+      resolveSharedHelperStateDir({ ...args, ...a }),
+      `${a.name}.claim.json`
+    );
+    const alias = join(root, "first-claim");
+    await link(firstClaim, alias);
+    await expect(selection.release(valid)).rejects.toThrow(
+      "release incomplete"
+    );
+    expect(await isAlive(first)).toBe(true);
+    expect(await isAlive(second)).toBe(false);
+    expect(await readHelperClaim(root, b)).toBeNull();
+    await rm(alias);
+    const changed = await selectDirectHelperStop({ ...stop, run: "foreign" });
+    expect(() => changed?.pending()).toThrow("ownership changed");
+    const retry = await selectDirectHelperStop({
+      ...stop,
+      helpers: [helperConfig({ name: "replacement", port: freePort() })],
+    });
+    expect(retry?.pending()).toBe(true);
+    expect(
+      (await retry?.release(valid))?.map((entry) => entry.result.state)
+    ).toEqual(["absent", "stopped"]);
+    expect(await isAlive(first)).toBe(false);
+    expect(await readHelperClaim(root, a)).toBeNull();
+    expect(await selectDirectHelperStop(stop)).toBeUndefined();
+    await expect(selection.release(valid)).rejects.toThrow("ownership changed");
   },
   TIMEOUT
 );

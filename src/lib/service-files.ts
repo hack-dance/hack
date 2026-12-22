@@ -55,6 +55,17 @@ if [ -d "$path" ]; then
 fi
 `;
 
+/** Static wire contract shared with the Rust reader. No project data or values. */
+export const SERVICE_FILE_PROTOCOL = {
+  inspect: INSPECT,
+  volume: VOLUME,
+  read: READ_FILES,
+  previewBytes: PREVIEW_BYTES,
+  directoryEntries: DIRECTORY_ENTRIES,
+  outputBytes: OUTPUT_BYTES,
+  containerTimeout: CONTAINER_TIMEOUT_SECONDS,
+} as const;
+
 type FileKind = "directory" | "file" | "symlink" | "other";
 type FileSource = "worktree" | "container" | "volume";
 

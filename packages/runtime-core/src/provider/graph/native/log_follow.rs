@@ -8,6 +8,7 @@ use crate::provider::graph::log_follow::{
 pub(in crate::provider::graph) fn follow_logs(
     candidate: &Candidate,
     options: &LogFollowOptions<'_>,
+    output: &mut impl log_follow::Output,
 ) -> Result<(), CandidateError> {
     let observer = Observer::connect(candidate)?;
     let read = || {
@@ -76,5 +77,6 @@ pub(in crate::provider::graph) fn follow_logs(
             observer.guest().verify()?;
             validate_state(state()?, &generation)
         },
+        output,
     )
 }

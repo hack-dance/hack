@@ -57,6 +57,7 @@ function releaseEvidence(
 ) {
   const cli = [
     "hack-cli",
+    "hack-cli-compat",
     "hack-native",
     "hack-config-compiler",
     "hack-lifecycle-supervisor",
@@ -246,6 +247,7 @@ function buildArchive(opts: {
     "hack-native": Buffer.from("fixture-native"),
     "hack-relay-guest": Buffer.from("fixture-guest"),
     "hack-cli": Buffer.from("fixture-cli"),
+    "hack-cli-compat": Buffer.from("fixture-compat"),
     "hack-v5": Buffer.from("fixture-launcher"),
     "provider-pins.json": Buffer.from("{}\n"),
     "README.md": Buffer.from("fixture\n"),
@@ -399,6 +401,7 @@ describe("prerelease manager VMM payload group support", () => {
   test("refuses VMM files in Compose-only Linux bundles", () => {
     const linuxBase = [
       "hack-cli",
+      "hack-cli-compat",
       "hack-v5",
       "README.md",
       "prerelease.json",
@@ -408,6 +411,14 @@ describe("prerelease manager VMM payload group support", () => {
       "hack.local.schema.json",
       "SHA256SUMS",
     ];
+    for (const payload of [
+      linuxBase,
+      linuxBase.filter((name) => name !== "hack-cli-compat"),
+    ]) {
+      expect(inventory(payload, "linux-x86_64")).toEqual(
+        payload.filter((name) => name !== "SHA256SUMS")
+      );
+    }
     expect(() =>
       inventory([...linuxBase, ...VMM_FILES], "linux-x86_64")
     ).toThrow("Incomplete or foreign Compose candidate bundle.");
@@ -429,6 +440,7 @@ describe("prerelease manager VMM payload group support", () => {
     const machoNames = [
       "hack-native",
       "hack-cli",
+      "hack-cli-compat",
       "hack-lifecycle-supervisor",
       "hack-config-compiler",
       "hack-vmm",
@@ -491,7 +503,7 @@ spec = importlib.util.spec_from_file_location("install_prerelease", "scripts/ins
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-base = set(mod.BUNDLE_FILES | mod.COMPILER_PAYLOAD | mod.SUPERVISOR_PAYLOAD)
+base = set(mod.BUNDLE_FILES | mod.COMPILER_PAYLOAD | mod.HELPER_PAYLOAD)
 assert len(mod.payload_inventory(base)) == len(base) - 1
 
 with_vmm = set(base | mod.VMM_PAYLOAD)

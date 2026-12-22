@@ -1,5 +1,6 @@
 import { HackCliError } from "./cli-result.ts";
 import { isRecord } from "./guards.ts";
+import { NATIVE_COMPOSE_ONEOFF_LABEL_FORMAT as FORMAT } from "./native-compose-engine-reads.ts";
 import {
   createNativeComposeProbe,
   type NativeComposeOwnershipObservation,
@@ -9,8 +10,6 @@ import { readNativeComposeRouteMetadata } from "./native-compose-route-owner.ts"
 const ROUTING = "x-hack-native-routing";
 const ROUTE_LABEL = /^(?:caddy(?:\.|$)|caddy_)/;
 const ID = /^[a-f0-9]{64}$/;
-const FORMAT =
-  '{"id":{{json .Id}},"routeLabels":[{{range $key,$value := .Config.Labels}}{{if or (eq $key "caddy") (and (ge (len $key) 6) (eq (slice $key 0 6) "caddy.")) (and (ge (len $key) 6) (eq (slice $key 0 6) "caddy_"))}}{{json $key}},{{end}}{{end}}null]}';
 type Document = Readonly<Record<string, unknown>>;
 
 function invalid(): never {

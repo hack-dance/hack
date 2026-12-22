@@ -2,7 +2,8 @@
 //!
 //! A reader waits for the first header byte up to the caller's idle bound, then
 //! must receive the rest of the frame within [`FRAME_DEADLINE`]. A writer must
-//! send the whole frame within the same bound. Each bound is one monotonic
+//! send the whole frame within the same bound except for terminal input, which
+//! shares the terminal reader’s separate budget. Each bound is one monotonic
 //! deadline: retries after a signal and partial transfers never extend it. Bytes
 //! that arrive after a read's deadline do not complete its frame. A write's
 //! deadline bounds its waits and its further sends: a write that has handed the
@@ -26,6 +27,7 @@
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Cap for control frames (spec 4.2). Frames that carry private input arrive in a
@@ -101,6 +103,27 @@ pub fn write_by(
     write_within(stream, bytes, limit, FRAME_DEADLINE, Some(by))
 }
 
+/// Terminal input waits for the spawned reader. A cancellation can come
+/// from another thread, so readiness alone cannot authorize a send.
+pub(crate) fn write_cancellable_by(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    limit: usize,
+    by: Instant,
+    cancel: &AtomicUsize,
+) -> Result<(), FrameError> {
+    let remaining = by.saturating_duration_since(Instant::now());
+    write_chunks(
+        stream,
+        bytes,
+        limit,
+        remaining,
+        Some(by),
+        send_limit(stream),
+        Some(cancel),
+    )
+}
+
 /// The earlier of `frame` from now and `cap`; `None` only if neither exists.
 fn deadline_for(frame: Duration, cap: Option<Instant>) -> Option<Instant> {
     match (Instant::now().checked_add(frame), cap) {
@@ -152,7 +175,7 @@ fn first_byte(stream: &UnixStream, byte: &mut [u8], first: Wait) -> Result<(), F
     };
     loop {
         if let Some(deadline) = deadline {
-            if !wait(stream, libc::POLLIN, deadline)? {
+            if !wait(stream, libc::POLLIN, deadline, None)? {
                 return Err(FrameError::Idle);
             }
         }
@@ -176,7 +199,7 @@ fn read_exact_by(
     deadline: Option<Instant>,
 ) -> Result<(), FrameError> {
     while !bytes.is_empty() {
-        if !wait(stream, libc::POLLIN, deadline)? {
+        if !wait(stream, libc::POLLIN, deadline, None)? {
             return Err(FrameError::Truncated);
         }
         match recv_now(stream, bytes) {
@@ -200,7 +223,7 @@ fn write_within(
     frame: Duration,
     cap: Option<Instant>,
 ) -> Result<(), FrameError> {
-    write_chunks(stream, bytes, limit, frame, cap, send_limit(stream))
+    write_chunks(stream, bytes, limit, frame, cap, send_limit(stream), None)
 }
 
 /// The writer, with the most one `send` may be given as a parameter, so the tests
@@ -212,16 +235,44 @@ fn write_chunks(
     frame: Duration,
     cap: Option<Instant>,
     chunk: usize,
+    cancel: Option<&AtomicUsize>,
 ) -> Result<(), FrameError> {
     let length = frame_length(bytes.len(), limit)?;
-    let deadline = deadline_for(frame, cap);
+    write_parts(
+        stream,
+        [&length.to_be_bytes()[..], bytes],
+        deadline_for(frame, cap),
+        chunk,
+        cancel,
+    )
+}
+
+/// The private graph stdin protocol terminates at EOF. Share the bounded
+/// sends and cancellation path, without adding a terminal frame prefix.
+#[cfg(feature = "native-config-plan")]
+pub(crate) fn write_document_by(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    by: Instant,
+    cancel: &AtomicUsize,
+) -> Result<(), FrameError> {
+    write_parts(stream, [bytes], Some(by), send_limit(stream), Some(cancel))
+}
+
+fn write_parts<'a>(
+    stream: &mut UnixStream,
+    parts: impl IntoIterator<Item = &'a [u8]>,
+    deadline: Option<Instant>,
+    chunk: usize,
+    cancel: Option<&AtomicUsize>,
+) -> Result<(), FrameError> {
     let chunk = chunk.max(1);
-    for mut part in [&length.to_be_bytes()[..], bytes] {
+    for mut part in parts {
         while !part.is_empty() {
             // Bytes are left: never start a send after the deadline (a late
             // header would leave the peer a partial frame), and wait for room.
             if deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                || !wait(stream, libc::POLLOUT, deadline)?
+                || !wait(stream, libc::POLLOUT, deadline, cancel)?
             {
                 return Err(FrameError::Truncated);
             }
@@ -277,8 +328,13 @@ fn wait(
     stream: &UnixStream,
     events: libc::c_short,
     deadline: Option<Instant>,
+    cancel: Option<&AtomicUsize>,
 ) -> Result<bool, FrameError> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed) != 0);
     loop {
+        if cancelled() {
+            return Ok(false);
+        }
         let millis = match deadline {
             None => -1,
             Some(deadline) => {
@@ -290,6 +346,11 @@ fn wait(
                 left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
             }
         };
+        let millis = if cancel.is_some() {
+            millis.min(25)
+        } else {
+            millis
+        };
         let mut fd = libc::pollfd {
             fd: stream.as_raw_fd(),
             events,
@@ -298,7 +359,9 @@ fn wait(
         // SAFETY: one initialized pollfd that outlives the call.
         match unsafe { libc::poll(&mut fd, 1, millis) } {
             n if n > 0 => {
-                return Ok(deadline.is_none_or(|deadline| Instant::now() <= deadline));
+                return Ok(
+                    !cancelled() && deadline.is_none_or(|deadline| Instant::now() <= deadline)
+                );
             }
             0 => {}
             _ => {
@@ -513,7 +576,9 @@ mod tests {
     ) -> Result<(), FrameError> {
         match chunk {
             None => write_within(stream, bytes, CONTROL_FRAME_LIMIT, frame, None),
-            Some(chunk) => write_chunks(stream, bytes, CONTROL_FRAME_LIMIT, frame, None, chunk),
+            Some(chunk) => {
+                write_chunks(stream, bytes, CONTROL_FRAME_LIMIT, frame, None, chunk, None)
+            }
         }
     }
 

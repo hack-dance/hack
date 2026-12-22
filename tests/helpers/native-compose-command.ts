@@ -7,7 +7,6 @@ import {
   realpath,
   rm,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { nativeComposeStorageDockerFixtureScript } from "./native-compose-storage-docker.ts";
 import { writeStorageDockerClient } from "./native-compose-storage-docker-client.ts";
@@ -69,9 +68,8 @@ export async function fixture(
     >;
   } = {}
 ) {
-  const root = await realpath(
-    await mkdtemp(join(tmpdir(), "native-after-command-"))
-  );
+  // The daemon and fake Docker sockets must also fit Darwin’s sun_path.
+  const root = await realpath(await mkdtemp("/tmp/hack-after-"));
   roots.push(root);
   if (opts.cleanupAllowed) {
     cleanupGuards.set(root, opts.cleanupAllowed);

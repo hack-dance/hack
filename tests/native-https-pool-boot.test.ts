@@ -57,15 +57,22 @@ test("an unreadable or partial pool record never ends the owner's boot", () => {
   );
 });
 
-test("the runtime's previous-boot archive matches the owner by the same argument", async () => {
-  const source = await readFile(
-    join(
-      import.meta.dir,
-      "../packages/runtime-core/src/provider/shared_https_recovery.rs"
-    ),
-    "utf8"
+test("the previous-boot archive uses the shared HTTPS owner's exact invocation", async () => {
+  const provider = join(
+    import.meta.dir,
+    "../packages/runtime-core/src/provider"
   );
-  expect(source).toContain(
-    `const OWNER_ARGUMENT: &str = "${NATIVE_HTTPS_OWNER_ARGUMENT}";`
+  const [protocol, recovery] = await Promise.all([
+    readFile(join(provider, "shared_https.rs"), "utf8"),
+    readFile(join(provider, "shared_https_recovery.rs"), "utf8"),
+  ]);
+  expect(protocol).toContain(
+    `pub const OWNER_ARGUMENT: &str = "${NATIVE_HTTPS_OWNER_ARGUMENT}";`
+  );
+  expect(recovery).toMatch(
+    /use super::shared_https::\{[^}]*\bOWNER_ARGUMENT\b/
+  );
+  expect(recovery).toContain(
+    "&[OWNER_ARGUMENT.as_ref(), configuration.as_os_str()]"
   );
 });

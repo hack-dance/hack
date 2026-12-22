@@ -16,6 +16,7 @@ import {
   nativeCrossBootRecoverable,
   parseNativeForegroundOwner,
 } from "./native-cross-boot-recovery.ts";
+import type { DirectLifecycle } from "./native-direct-lifecycle.ts";
 import { awaitNativeEndedBootOwner } from "./native-ended-boot-owner.ts";
 import {
   nativeFrontendGone,
@@ -1070,6 +1071,8 @@ async function nativeProjectDownOnce(opts: {
    */
   readonly beforeCleanup?: (run: NativeProjectRun) => Promise<void>;
   readonly retireHostProcesses?: (run: NativeProjectRun) => Promise<void>;
+  /** Direct stops release only the claims captured for this run. */
+  readonly directLifecycle?: DirectLifecycle;
   readonly after?: (run: NativeProjectRun) => Promise<void>;
   /**
    * Journaled `down.before`/`down.after` (see `native-project-down-hooks.ts`).
@@ -1134,6 +1137,10 @@ async function nativeProjectDownOnce(opts: {
 }) {
   const verb = downVerb(opts.recover);
   const run = await downRun(opts);
+  if (run?.direct) {
+    const { directDown } = await import("./native-direct-down.ts");
+    return directDown(opts, run);
+  }
   if (!run) {
     return {
       backend: "native",
@@ -2097,6 +2104,11 @@ export async function nativeProjectRemoveData(opts: {
     dataPreserved: true,
   } as const;
   const selected = await loadNativeProjectRun(opts.scope);
+  if (selected?.direct) {
+    throw new ClosedCliError(
+      "Direct VM volume removal is not supported. The project and its data were retained."
+    );
+  }
   if (!selected) {
     return notStarted;
   }

@@ -59,6 +59,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub(super) mod layout;
+
 const MAX_METADATA: usize = 1024 * 1024;
 const MAX_TOKEN_RESPONSE: usize = 64 * 1024;
 const MAX_TOKEN: usize = 32 * 1024;

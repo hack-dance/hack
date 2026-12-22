@@ -1,0 +1,143 @@
+{
+  "transport": [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSH_AUTH_SOCK",
+    "SYSTEMROOT",
+    "WINDIR",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_TLS",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "DOCKER_API_VERSION",
+    "DOCKER_CUSTOM_HEADERS",
+    "CONTAINER_HOST",
+    "CONTAINER_CONNECTION",
+    "CONTAINER_SSHKEY",
+    "PODMAN_CONNECTIONS_CONF",
+    "CONTAINERS_CONF",
+    "CONTAINERS_CONF_OVERRIDE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR"
+  ],
+  "selection": [
+    "DOCKER_TLS",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "CONTAINER_HOST",
+    "CONTAINER_CONNECTION",
+    "CONTAINER_SSHKEY",
+    "PODMAN_CONNECTIONS_CONF",
+    "CONTAINERS_CONF",
+    "CONTAINERS_CONF_OVERRIDE",
+    "XDG_CONFIG_HOME"
+  ],
+  "daemonTimeoutMs": 1500,
+  "containerList": "{\"ID\":{{json .ID}},\"Service\":{{json (.Label \"com.docker.compose.service\")}},\"State\":{{json .State}},\"Labels\":{\"com.docker.compose.project.working_dir\":{{json (.Label \"com.docker.compose.project.working_dir\")}},\"com.docker.compose.oneoff\":{{json (.Label \"com.docker.compose.oneoff\")}}}}",
+  "adoption": {
+    "container": {
+      "list": "{\"id\":{{json .ID}},\"name\":{{json .Names}},\"project\":{{json (.Label \"com.docker.compose.project\")}}}",
+      "inspect": "{\"id\":{{json .Id}},\"name\":{{json .Name}},\"project\":{{json (index .Config.Labels \"com.docker.compose.project\")}},\"native\":{{json (index .Config.Labels \"io.hack.native-config.version\")}},\"service\":{{json (index .Config.Labels \"com.docker.compose.service\")}},\"number\":{{json (index .Config.Labels \"com.docker.compose.container-number\")}},\"oneoff\":{{json (index .Config.Labels \"com.docker.compose.oneoff\")}},\"running\":{{json .State.Running}},\"workingDir\":{{json (index .Config.Labels \"com.docker.compose.project.working_dir\")}},\"configFiles\":{{json (index .Config.Labels \"com.docker.compose.project.config_files\")}},\"mounts\":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}{\"type\":{{json $m.Type}},\"name\":{{$name := \"\"}}{{range $key, $value := $m}}{{if eq $key \"Name\"}}{{$name = $value}}{{end}}{{end}}{{json $name}},\"source\":{{json $m.Source}},\"target\":{{json $m.Destination}},\"rw\":{{json $m.RW}}}{{end}}],\"networks\":[{{$first := true}}{{range $name, $n := .NetworkSettings.Networks}}{{if not $first}},{{end}}{{$first = false}}{\"name\":{{json $name}},\"id\":{{json $n.NetworkID}}}{{end}}]}"
+    },
+    "volume": {
+      "list": "{\"id\":{{json .Name}},\"name\":{{json .Name}},\"project\":{{json (.Label \"com.docker.compose.project\")}}}",
+      "inspect": "{\"id\":{{json .Name}},\"name\":{{json .Name}},\"project\":{{json (index .Labels \"com.docker.compose.project\")}},\"native\":{{json (index .Labels \"io.hack.native-config.version\")}},\"storage\":{{json (index .Labels \"com.docker.compose.volume\")}},\"createdAt\":{{json .CreatedAt}},\"driver\":{{json .Driver}},\"scope\":{{json .Scope}},\"mountpoint\":{{json .Mountpoint}},\"options\":{{json .Options}}}"
+    },
+    "network": {
+      "list": "{\"id\":{{json .ID}},\"name\":{{json .Name}},\"project\":{{json (.Label \"com.docker.compose.project\")}}}",
+      "inspect": "{\"id\":{{json .Id}},\"name\":{{json .Name}},\"project\":{{json (index .Labels \"com.docker.compose.project\")}},\"native\":{{json (index .Labels \"io.hack.native-config.version\")}},\"logical\":{{json (index .Labels \"com.docker.compose.network\")}},\"createdAt\":{{json .Created}},\"driver\":{{json .Driver}},\"scope\":{{json .Scope}},\"internal\":{{json .Internal}},\"containers\":[{{$first := true}}{{range $id, $c := .Containers}}{{if not $first}},{{end}}{{$first = false}}{{json $id}}{{end}}]}"
+    },
+    "networks": "{\"id\":{{json .Id}},\"name\":{{json .Name}},\"project\":{{json (index .Config.Labels \"com.docker.compose.project\")}},\"native\":{{json (index .Config.Labels \"io.hack.native-config.version\")}},\"service\":{{json (index .Config.Labels \"com.docker.compose.service\")}},\"number\":{{json (index .Config.Labels \"com.docker.compose.container-number\")}},\"oneoff\":{{json (index .Config.Labels \"com.docker.compose.oneoff\")}},\"running\":{{json .State.Running}},\"workingDir\":{{json (index .Config.Labels \"com.docker.compose.project.working_dir\")}},\"configFiles\":{{json (index .Config.Labels \"com.docker.compose.project.config_files\")}},\"mounts\":[{{range $i, $m := .Mounts}}{{if $i}},{{end}}{\"type\":{{json $m.Type}},\"name\":{{$name := \"\"}}{{range $key, $value := $m}}{{if eq $key \"Name\"}}{{$name = $value}}{{end}}{{end}}{{json $name}},\"source\":{{json $m.Source}},\"target\":{{json $m.Destination}},\"rw\":{{json $m.RW}}}{{end}}],\"networks\":[{{$first := true}}{{range $name, $n := .NetworkSettings.Networks}}{{if not $first}},{{end}}{{$first = false}}{\"name\":{{json $name}},\"id\":{{json $n.NetworkID}},\"aliases\":{{json $n.Aliases}}}{{end}}]}"
+  },
+  "authored": {
+    "container": {
+      "list": "{\"id\":{{json .ID}},\"name\":{{json .Names}},\"project\":{{json (.Label \"com.docker.compose.project\")}}}",
+      "inspect": "{\"id\":{{json .Id}},\"name\":{{json .Name}},\"project\":{{json (index .Config.Labels \"com.docker.compose.project\")}},\"version\":{{json (index .Config.Labels \"io.hack.native-config.version\")}},\"instance\":{{json (index .Config.Labels \"io.hack.native-config.instance\")}},\"owner\":{{json (index .Config.Labels \"io.hack.native-config.owner\")}},\"generation\":{{json (index .Config.Labels \"io.hack.native-config.generation\")}},\"service\":{{json (index .Config.Labels \"com.docker.compose.service\")}},\"oneoff\":{{json (index .Config.Labels \"com.docker.compose.oneoff\")}},\"state\":{{json .State.Status}},\"exitCode\":{{json .State.ExitCode}},\"health\":{{with (index .State \"Health\")}}{{json .Status}}{{else}}null{{end}},\"networks\":{{json .NetworkSettings.Networks}}}"
+    },
+    "volume": {
+      "list": "{\"id\":{{json .Name}},\"name\":{{json .Name}},\"project\":{{json (.Label \"com.docker.compose.project\")}}}",
+      "inspect": "{\"id\":{{json .Name}},\"name\":{{json .Name}},\"project\":{{json (index .Labels \"com.docker.compose.project\")}},\"version\":{{json (index .Labels \"io.hack.native-config.version\")}},\"instance\":{{json (index .Labels \"io.hack.native-config.instance\")}},\"owner\":{{json (index .Labels \"io.hack.native-config.owner\")}},\"storage\":{{json (index .Labels \"io.hack.native-config.storage\")}},\"createdAt\":{{json .CreatedAt}}}"
+    },
+    "network": {
+      "list": "{\"id\":{{json .ID}},\"name\":{{json .Name}},\"project\":{{json (.Label \"com.docker.compose.project\")}}}",
+      "inspect": "{\"id\":{{json .Id}},\"name\":{{json .Name}},\"project\":{{json (index .Labels \"com.docker.compose.project\")}},\"version\":{{json (index .Labels \"io.hack.native-config.version\")}},\"instance\":{{json (index .Labels \"io.hack.native-config.instance\")}},\"owner\":{{json (index .Labels \"io.hack.native-config.owner\")}},\"driver\":{{json .Driver}},\"internal\":{{json .Internal}},\"containers\":{{json .Containers}}}"
+    }
+  },
+  "authoredImage": "{\"id\":{{json .Id}},\"version\":{{json (index .Config.Labels \"io.hack.native-config.version\")}},\"instance\":{{json (index .Config.Labels \"io.hack.native-config.instance\")}},\"owner\":{{json (index .Config.Labels \"io.hack.native-config.owner\")}},\"service\":{{json (index .Config.Labels \"com.docker.compose.service\")}},\"kind\":{{json (index .Config.Labels \"io.hack.native-config.workload\")}}}",
+  "authoredRoutes": {
+    "network": "{\"id\":{{json .Id}},\"name\":{{json .Name}}}",
+    "proxy": "{\"id\":{{json .Id}},\"project\":{{json (index .Config.Labels \"com.docker.compose.project\")}},\"service\":{{json (index .Config.Labels \"com.docker.compose.service\")}},\"running\":{{json .State.Running}},\"network\":{{with (index .NetworkSettings.Networks \"hack-dev\")}}{{json .NetworkID}}{{else}}null{{end}},\"ip\":{{with (index .NetworkSettings.Networks \"hack-dev\")}}{{json .IPAddress}}{{else}}null{{end}}}",
+    "inventory": "{\"id\":{{json .Id}},\"project\":{{json (index .Config.Labels \"com.docker.compose.project\")}},\"owner\":{{json (index .Config.Labels \"io.hack.native-config.owner\")}},\"instance\":{{json (index .Config.Labels \"io.hack.native-config.instance\")}},\"generation\":{{json (index .Config.Labels \"io.hack.native-config.generation\")}},\"sites\":[{{range $key,$value := .Config.Labels}}{{if or (eq $key \"caddy\") (and (ge (len $key) 7) (eq (slice $key 0 6) \"caddy_\") (eq (len (split $key \".\")) 1) (ne $key \"caddy_ingress_network\"))}}{{json $value}},{{end}}{{end}}null]}",
+    "target": "{\"id\":{{json .Id}},\"project\":{{json (index .Config.Labels \"com.docker.compose.project\")}},\"owner\":{{json (index .Config.Labels \"io.hack.native-config.owner\")}},\"instance\":{{json (index .Config.Labels \"io.hack.native-config.instance\")}},\"generation\":{{json (index .Config.Labels \"io.hack.native-config.generation\")}},\"service\":{{json (index .Config.Labels \"com.docker.compose.service\")}},\"oneoff\":{{json (index .Config.Labels \"com.docker.compose.oneoff\")}},\"running\":{{json .State.Running}},\"network\":{{with (index .NetworkSettings.Networks \"hack-dev\")}}{{json .NetworkID}}{{else}}null{{end}},\"ip\":{{with (index .NetworkSettings.Networks \"hack-dev\")}}{{json .IPAddress}}{{else}}null{{end}}}",
+    "oneoff": "{\"id\":{{json .Id}},\"routeLabels\":[{{range $key,$value := .Config.Labels}}{{if or (eq $key \"caddy\") (and (ge (len $key) 6) (eq (slice $key 0 6) \"caddy.\")) (and (ge (len $key) 6) (eq (slice $key 0 6) \"caddy_\"))}}{{json $key}},{{end}}{{end}}null]}"
+  },
+  "backup": {
+    "image": "oven/bun@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3e0b5af1db187d9a4",
+    "tree": "\nconst fs=require(\"node:fs\"),crypto=require(\"node:crypto\");\nconst NUL=Buffer.from([0]),SLASH=Buffer.from(\"/\"),ROOT=Buffer.from(\".\");\nconst entries=[];let sockets=0;\nconst kind=s=>s.isFile()?\"f\":s.isDirectory()?\"d\":s.isSymbolicLink()?\"l\":s.isCharacterDevice()?\"c\":s.isBlockDevice()?\"b\":s.isFIFO()?\"p\":s.isSocket()?\"s\":\"?\";\nconst fileHash=p=>{const h=crypto.createHash(\"sha256\"),fd=fs.openSync(p,\"r\"),b=Buffer.allocUnsafe(1<<20);try{let n;while((n=fs.readSync(fd,b,0,b.length,null))>0)h.update(b.subarray(0,n));}finally{fs.closeSync(fd);}return h.digest(\"hex\");};\nconst walk=(abs,rel)=>{\n const s=fs.lstatSync(abs),t=kind(s);let size=0,content=Buffer.alloc(0);\n if(t===\"s\"){sockets++;return;}\n if(t===\"f\"){size=s.size;content=Buffer.from(fileHash(abs));}\n else if(t===\"l\"){content=fs.readlinkSync(abs,{encoding:\"buffer\"});}\n else if(t===\"c\"||t===\"b\"){content=Buffer.from(String(s.rdev));}\n entries.push([rel,Buffer.from(t),Buffer.from((s.mode&0o7777).toString(8)),Buffer.from(String(s.uid)),Buffer.from(String(s.gid)),Buffer.from(String(size)),content]);\n if(t===\"d\")for(const name of fs.readdirSync(abs,{encoding:\"buffer\"}))walk(Buffer.concat([abs,SLASH,name]),rel===ROOT?name:Buffer.concat([rel,SLASH,name]));\n};\nwalk(Buffer.from(\"/v\"),ROOT);\nentries.sort((a,b)=>Buffer.compare(a[0],b[0]));\nconst h=crypto.createHash(\"sha256\");\nfor(const fields of entries)for(const field of fields){h.update(field);h.update(NUL);}\nprocess.stdout.write(JSON.stringify({algorithm:\"hack.tree-digest.v1\",entries:entries.length,excludedSockets:sockets,digest:h.digest(\"hex\")})+\"\\n\");\n",
+    "archive": "\nconst crypto=require(\"node:crypto\");\nconst NUL=Buffer.from([0]),ROOT=Buffer.from(\".\");\nconst reader=Bun.stdin.stream().getReader();\nlet buf=Buffer.alloc(0),eof=false;\nconst need=async n=>{while(buf.length<n&&!eof){const r=await reader.read();if(r.done){eof=true;break;}buf=buf.length?Buffer.concat([buf,Buffer.from(r.value)]):Buffer.from(r.value);}return buf.length>=n;};\nconst fail=m=>{process.stderr.write(m+\"\\n\");process.exit(3);};\nconst take=async n=>{if(!(await need(n)))fail(\"truncated archive\");const out=buf.subarray(0,n);buf=buf.subarray(n);return out;};\nconst data=async(size,onChunk)=>{let left=size;while(left>0){if(buf.length===0&&!(await need(1)))fail(\"truncated archive\");const n=Math.min(left,buf.length);onChunk(buf.subarray(0,n));buf=buf.subarray(n);left-=n;}const pad=(512-(size%512))%512;if(pad)await take(pad);};\nconst bytesOf=async size=>{const parts=[];await data(size,c=>parts.push(Buffer.from(c)));return Buffer.concat(parts);};\nconst field=(b,o,l)=>{const s=b.subarray(o,o+l);const z=s.indexOf(0);return z<0?s:s.subarray(0,z);};\nconst num=(b,o,l)=>{if(b[o]&0x80){let v=0n;for(let i=o;i<o+l;i++)v=(v<<8n)|BigInt(i===o?b[i]&0x7f:b[i]);return Number(v);}const t=field(b,o,l).toString(\"latin1\").trim();return t?parseInt(t,8):0;};\nconst norm=b=>{let s=b;while(s.length>=2&&s[0]===46&&s[1]===47)s=s.subarray(2);while(s.length>1&&s[s.length-1]===47)s=s.subarray(0,s.length-1);return s.length===0||(s.length===1&&s[0]===46)?ROOT:s;};\nconst paxRecords=b=>{const out={};let o=0;while(o<b.length){const sp=b.indexOf(32,o);if(sp<0)break;const len=parseInt(b.subarray(o,sp).toString(\"latin1\"),10);if(!(len>0))fail(\"bad pax record\");const rec=b.subarray(sp+1,o+len-1);const eq=rec.indexOf(61);if(eq>0)out[rec.subarray(0,eq).toString(\"latin1\")]=rec.subarray(eq+1);o+=len;}return out;};\nconst makedev=(ma,mi)=>{const M=BigInt(ma),m=BigInt(mi);return String(Number(((M&0xfffff000n)<<32n)|((M&0xfffn)<<8n)|((m&0xffffff00n)<<12n)|(m&0xffn)));};\nconst entries=[],known=new Map();\nlet longName=null,longLink=null,pax={},global={};\nfor(;;){\n if(!(await need(512)))fail(buf.length===0&&entries.length===0?\"empty archive\":\"truncated archive\");\n const h=await take(512);\n if(h.every(x=>x===0))break;\n let sum=0;for(let i=0;i<512;i++)sum+=i>=148&&i<156?32:h[i];\n if(sum!==num(h,148,8))fail(\"bad header checksum\");\n const type=h[156]===0?\"0\":String.fromCharCode(h[156]);\n let size=num(h,124,12);\n if(type===\"L\"){longName=field(await bytesOf(size),0,size);continue;}\n if(type===\"K\"){longLink=field(await bytesOf(size),0,size);continue;}\n if(type===\"x\"){pax=paxRecords(await bytesOf(size));continue;}\n if(type===\"g\"){global={...global,...paxRecords(await bytesOf(size))};continue;}\n const meta={...global,...pax};\n const ustar=h.subarray(257,263).toString(\"latin1\")===\"ustar\\u0000\"&&h.subarray(263,265).toString(\"latin1\")===\"00\";\n const prefix=ustar?field(h,345,155):Buffer.alloc(0);\n const raw=longName??meta.path??(prefix.length?Buffer.concat([prefix,Buffer.from(\"/\"),field(h,0,100)]):field(h,0,100));\n const link=longLink??meta.linkpath??field(h,157,100);\n if(meta.size)size=parseInt(meta.size.toString(\"latin1\"),10);\n const mode=num(h,100,8)&0o7777;\n const uid=meta.uid?parseInt(meta.uid.toString(\"latin1\"),10):num(h,108,8);\n const gid=meta.gid?parseInt(meta.gid.toString(\"latin1\"),10):num(h,116,8);\n longName=null;longLink=null;pax={};\n const rel=norm(raw);\n const key=rel.toString(\"latin1\");\n let t,fsize=0,content=Buffer.alloc(0);\n if(type===\"0\"||type===\"7\"){const hash=crypto.createHash(\"sha256\");await data(size,c=>hash.update(c));const hex=hash.digest(\"hex\");t=\"f\";fsize=size;content=Buffer.from(hex);}\n else if(type===\"1\"){await data(size,()=>{});const target=known.get(norm(link).toString(\"latin1\"));if(!target)fail(\"hard link to an unknown entry\");t=target.t;fsize=target.fsize;content=target.content;}\n else if(type===\"2\"){await data(size,()=>{});t=\"l\";content=Buffer.from(link);}\n else if(type===\"3\"||type===\"4\"){await data(size,()=>{});t=type===\"3\"?\"c\":\"b\";content=Buffer.from(makedev(num(h,329,8),num(h,337,8)));}\n else if(type===\"5\"){await data(size,()=>{});t=\"d\";}\n else if(type===\"6\"){await data(size,()=>{});t=\"p\";}\n else fail(\"unsupported archive entry type \"+type);\n known.set(key,{t,fsize,content});\n entries.push([rel,Buffer.from(t),Buffer.from(mode.toString(8)),Buffer.from(String(uid)),Buffer.from(String(gid)),Buffer.from(String(fsize)),content]);\n}\nentries.sort((a,b)=>Buffer.compare(a[0],b[0]));\nconst d=crypto.createHash(\"sha256\");\nfor(const fields of entries)for(const f of fields){d.update(f);d.update(NUL);}\nprocess.stdout.write(JSON.stringify({algorithm:\"hack.tree-digest.v1\",entries:entries.length,excludedSockets:0,digest:d.digest(\"hex\")})+\"\\n\");\n",
+    "backing": "\nconst fs=require(\"node:fs\");\nconst unescape=s=>s.replace(/\\\\([0-7]{3})/g,(_,o)=>String.fromCharCode(parseInt(o,8)));\nconst mounts=fs.readFileSync(\"/proc/self/mountinfo\",\"utf8\").split(\"\\n\").filter(Boolean).map(l=>{const f=l.split(\" \");return {dev:f[2],root:unescape(f[3]),at:unescape(f[4])};});\nconst within=(p,r)=>r===\"/\"||p===r||p.startsWith(r+\"/\");\nconst own=fs.readdirSync(\"/o\").map(j=>{const at=\"/o/\"+j;const m=mounts.filter(x=>x.at===at).pop();if(!m)throw new Error(\"owned mount missing\");return {j,at,m,st:fs.statSync(at,{bigint:true})};});\nconst results={},roots={},files=[];\nfor(const i of fs.readdirSync(\"/c\")){\n  const at=\"/c/\"+i;\n  const es=mounts.filter(x=>x.at===at||x.at.startsWith(at+\"/\"));\n  const exact=es.filter(e=>e.at===at);\n  if(exact.length!==1)throw new Error(\"candidate mount missing or ambiguous\");\n  roots[i]=require(\"node:crypto\").createHash(\"sha256\").update(exact[0].root).digest(\"hex\");\n  results[i]=own.filter(o=>es.some(e=>e.dev===o.m.dev&&(within(o.m.root,e.root)||within(e.root,o.m.root)))).map(o=>o.j);\n  const st=fs.lstatSync(at,{bigint:true});\n  if(!st.isDirectory())files.push({i,st});\n}\nfor(const o of own){\n  const same=files.filter(f=>f.st.dev===o.st.dev&&!results[f.i].includes(o.j));\n  if(same.length===0)continue;\n  const stack=[o.at];\n  while(stack.length>0){\n    const d=stack.pop();\n    for(const name of fs.readdirSync(d)){\n      const p=d+\"/\"+name,s=fs.lstatSync(p,{bigint:true});\n      for(const f of same)if(s.dev===f.st.dev&&s.ino===f.st.ino&&!results[f.i].includes(o.j))results[f.i].push(o.j);\n      if(s.isDirectory())stack.push(p);\n    }\n  }\n}\nprocess.stdout.write(JSON.stringify({results,roots})+\"\\n\");\n",
+    "events": [
+      "events",
+      "--filter",
+      "type=volume",
+      "--filter",
+      "type=container",
+      "--filter",
+      "event=mount",
+      "--filter",
+      "event=start",
+      "--filter",
+      "event=create",
+      "--filter",
+      "event=destroy",
+      "--format",
+      "{{json .}}"
+    ]
+  },
+  "ingressInspect": [
+    "inspect",
+    "--type",
+    "container",
+    "--format",
+    "{{index .Config.Labels \"com.docker.compose.project\"}}\t{{index .Config.Labels \"com.docker.compose.service\"}}\t{{.State.Running}}\t{{.Id}}\t{{.State.StartedAt}}\t{{json .NetworkSettings.Networks}}",
+    "hack-dev-proxy-coredns-1",
+    "hack-dev-proxy_coredns_1",
+    "hack-dev-proxy-caddy-1",
+    "hack-dev-proxy_caddy_1"
+  ],
+  "runtimeInspect": "{\"Id\":{{json .Id}},\"Config\":{\"Labels\":{{json .Config.Labels}},\"Image\":{{json .Config.Image}}},\"State\":{\"Status\":{{json .State.Status}},\"ExitCode\":{{json .State.ExitCode}},\"StartedAt\":{{json .State.StartedAt}},\"Health\":{{with index .State \"Health\"}}{\"Status\":{{json .Status}}}{{else}}null{{end}}},\"Memory\":{{json .HostConfig.Memory}},\"Mounts\":{{json .Mounts}},\"Tmpfs\":{{json (index .HostConfig \"Tmpfs\")}},\"NetworkSettings\":{\"Networks\":{{json .NetworkSettings.Networks}}}}",
+  "files": {
+    "inspect": "{\"id\":{{json .Id}},\"state\":{{json .State.Status}},\"service\":{{json (index .Config.Labels \"com.docker.compose.service\")}},\"project\":{{json (index .Config.Labels \"com.docker.compose.project\")}},\"number\":{{json (index .Config.Labels \"com.docker.compose.container-number\")}},\"oneOff\":{{json (index .Config.Labels \"com.docker.compose.oneoff\")}},\"workingDir\":{{json (index .Config.Labels \"com.docker.compose.project.working_dir\")}},\"mounts\":{{json (index . \"Mounts\")}},\"binds\":{{json (index .HostConfig \"Binds\")}},\"configured\":{{json (index .HostConfig \"Mounts\")}},\"tmpfs\":{{json (index .HostConfig \"Tmpfs\")}}}",
+    "volume": "{\"name\":{{json .Name}},\"anonymous\":\"{{range $key, $_ := .Labels}}{{if eq $key \"com.docker.volume.anonymous\"}}yes{{end}}{{end}}\"}",
+    "read": "\nset -eu\nexport LC_ALL=C\npath=$(readlink -f -- \"$1\" && printf .) || exit 66\npath=${path%??}\nmetadata() {\n  stat -c '%f:%s:%Y' -- \"$1\" || exit 66\n}\ninfo=$(metadata \"$path\") || exit 66\nprintf '%s\\0%s\\0' \"$path\" \"$info\"\nif [ \"$2\" = cat ]; then\n  [ -f \"$path\" ] || exit 65\n  exec head -c 65537 -- \"$path\"\nfi\nif [ -d \"$path\" ]; then\n  [ -r \"$path\" ] && [ -x \"$path\" ] || exit 77\n  count=0\n  for entry in \"${path%/}\"/* \"${path%/}\"/.[!.]* \"${path%/}\"/..?*; do\n    [ -e \"$entry\" ] || [ -L \"$entry\" ] || continue\n    count=$((count + 1))\n    [ \"$count\" -le 2000 ] || exit 75\n    info=$(metadata \"$entry\") || exit 66\n    printf '%s\\0%s\\0' \"$entry\" \"$info\"\n  done\nfi\n",
+    "previewBytes": 65536,
+    "directoryEntries": 2000,
+    "outputBytes": 2097152,
+    "containerTimeout": 4
+  },
+  "linuxDnsUnit": "# Managed by hack (hack global install), format=2. Remove with: hack global down\n# Routes Hack's DNS suffixes to Hack's CoreDNS on the Docker bridge that\n# carries 172.30.0.1. Started for each new bridge by /etc/udev/rules.d/90-hack-dns.rules.\n[Unit]\nDescription=Hack split DNS on %i\nAfter=systemd-resolved.service\n\n[Service]\nType=oneshot\nExecStart=/bin/sh -ec 'case \"$$1\" in \"\"|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.-]*) exit 0;; esac; [ \"$${#1}\" -le 15 ] || exit 0; n=0; found=0; while [ \"$$n\" -lt 40 ]; do if ip -o -4 addr show dev \"$$1\" 2>/dev/null | grep -qF \" inet 172.30.0.1/\"; then found=1; break; fi; n=$$((n+1)); sleep 0.25; done; [ \"$$found\" = 1 ] || exit 0; resolvectl dns -- \"$$1\" 172.30.0.53; resolvectl domain -- \"$$1\" \"~route.invalid\"; resolvectl default-route -- \"$$1\" no; resolvectl dnssec -- \"$$1\" no; resolvectl dnsovertls -- \"$$1\" no' hack-dns %i\n",
+  "linuxDnsRule": "# Managed by hack (hack global install), format=2. Remove with: hack global down\n# Starts hack-dns@<ifname>.service for every new bridge; the unit skips\n# bridges that are not Hack's ingress network.\nACTION==\"add\", SUBSYSTEM==\"net\", ENV{DEVTYPE}==\"bridge\", KERNEL==\"[A-Za-z0-9_]*\", TAG+=\"systemd\", ENV{SYSTEMD_WANTS}+=\"hack-dns@%k.service\"\n"
+}

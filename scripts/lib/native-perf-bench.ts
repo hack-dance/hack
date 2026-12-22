@@ -32,6 +32,7 @@ export type CommandSample = {
   readonly wallSeconds: number;
   readonly first200Seconds?: number | null;
   readonly applicationVerified?: boolean;
+  readonly outputVerified?: boolean;
   readonly cliCpuSeconds: number | null;
   readonly loadBefore: number;
   readonly loadAfter: number;
@@ -63,6 +64,7 @@ export function sampleFailure(opts: {
   readonly result: Parameters<typeof commandFailure>[0];
   readonly first200Seconds?: number | null;
   readonly markerOk?: boolean;
+  readonly outputVerified?: boolean;
   readonly slept?: boolean;
   readonly closed?: boolean;
   readonly traced?: boolean;
@@ -75,6 +77,9 @@ export function sampleFailure(opts: {
   }
   if (opts.markerOk === false) {
     return "database marker missing";
+  }
+  if (opts.outputVerified === false) {
+    return "command output unverified";
   }
   if (opts.slept === false) {
     return "pause transition unverified";
@@ -101,6 +106,35 @@ export type FootprintMetrics = {
   readonly physFootprintPeakBytes: number | null;
 };
 
+export type LaneMemory = {
+  readonly vmPids: readonly number[];
+  readonly vmRssBytes: number;
+  readonly vmFootprintBytes: number | null;
+  readonly helperRssBytes: number;
+  readonly helperFootprintBytes: number | null;
+};
+
+/** Warm and idle samples require a VM. RSS does not depend on footprint access. */
+export function summarizeMemorySamples(points: readonly LaneMemory[]) {
+  const present = points.filter((point) => point.vmPids.length > 0);
+  const rss = summarizeNumbers(
+    present.map((point) => point.vmRssBytes + point.helperRssBytes)
+  );
+  const footprint = summarizeNumbers(
+    present.flatMap(({ vmFootprintBytes, helperFootprintBytes }) =>
+      vmFootprintBytes === null || helperFootprintBytes === null
+        ? []
+        : [vmFootprintBytes + helperFootprintBytes]
+    )
+  );
+  return {
+    medianRssBytes: rss.median,
+    peakRssBytes: rss.max,
+    medianFootprintBytes: footprint.median,
+    peakFootprintBytes: footprint.max,
+  };
+}
+
 export type MemoryWindowSummary = {
   readonly sampleCount: number;
   readonly medianRssBytes: number | null;
@@ -108,21 +142,24 @@ export type MemoryWindowSummary = {
   readonly medianFootprintBytes: number | null;
   readonly peakFootprintBytes: number | null;
   readonly cpuDeltaSeconds: number | null;
-  readonly windowSeconds: number;
+  readonly windowSeconds: number | null;
   readonly cpuPercentOfOneCore: number | null;
 };
 
 export type DiskBreakdown = {
-  readonly totalBytes: number;
-  readonly providersBytes?: number;
-  readonly artifactsBytes?: number;
-  readonly vmDisksBytes?: number;
-  readonly cliHomeBytes?: number;
-  readonly projectBytes?: number;
-  readonly engineImagesBytes?: number;
-  readonly engineVolumesBytes?: number;
-  readonly engineContainersRwBytes?: number;
-  readonly engineBuildCacheBytes?: number;
+  /** Allocated, dedicated homes only. Shared logical sizes have no such total. */
+  readonly totalBytes: number | null;
+  readonly providersBytes?: number | null;
+  readonly artifactsBytes?: number | null;
+  readonly vmDisksBytes?: number | null;
+  readonly directStateBytes?: number | null;
+  readonly imageStoreBytes?: number | null;
+  readonly cliHomeBytes?: number | null;
+  readonly projectBytes?: number | null;
+  readonly engineImagesBytes?: number | null;
+  readonly engineVolumesBytes?: number | null;
+  readonly engineContainersRwBytes?: number | null;
+  readonly engineBuildCacheBytes?: number | null;
   readonly sharedWithOtherProjects?: boolean;
 };
 
@@ -199,30 +236,38 @@ export function round(value: number, digits = 3): number {
 }
 
 /** Parses `ps -o time=` cumulative CPU time into seconds. */
-export function parsePsCpuSeconds(text: string): number {
+export function parsePsCpuSeconds(text: string): number | null {
   const match = CPU_TIME.exec(text.trim());
   if (!match) {
-    return 0;
+    return null;
   }
-  return (
-    Number(match[1] ?? 0) * 86_400 +
-    Number(match[2] ?? 0) * 3600 +
-    Number(match[3]) * 60 +
-    Number(match[4])
-  );
+  const days = Number(match[1] ?? 0);
+  const hours = Number(match[2] ?? 0);
+  const minutes = Number(match[3]);
+  const seconds = Number(match[4]);
+  // macOS can accumulate minutes past 59 in the two-field form.
+  if (
+    seconds >= 60 ||
+    (match[2] !== undefined && minutes >= 60) ||
+    (match[1] !== undefined && (match[2] === undefined || hours >= 24))
+  ) {
+    return null;
+  }
+  const total = days * 86_400 + hours * 3600 + minutes * 60 + seconds;
+  return total <= Number.MAX_SAFE_INTEGER ? total : null;
 }
 
 /** Parses `ps -A -ww -o pid=,rss=,time=,command=` rows. */
 export function parsePsRows(output: string): readonly {
   readonly pid: number;
   readonly rssBytes: number;
-  readonly cpuSeconds: number;
+  readonly cpuSeconds: number | null;
   readonly command: string;
 }[] {
   const rows: {
     pid: number;
     rssBytes: number;
-    cpuSeconds: number;
+    cpuSeconds: number | null;
     command: string;
   }[] = [];
   for (const line of output.split("\n")) {
@@ -427,38 +472,71 @@ export function renderComparisonTable(opts: {
   return lines.join("\n");
 }
 
+type SampleField = "wallSeconds" | "cliCpuSeconds" | "first200Seconds";
+
+function sampleValue(row: CommandSample, field: SampleField): number | null {
+  const value = row[field];
+  return row.ok &&
+    !row.flagged &&
+    row.exitCode === 0 &&
+    (!["ps", "exec", "logs"].includes(row.command) ||
+      row.outputVerified === true) &&
+    (field !== "first200Seconds" || row.applicationVerified === true) &&
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0
+    ? value
+    : null;
+}
+
+// Group before dropping failures. A successful retry cannot disambiguate two
+// observations of the same arm in a round. Both reports use these exact pairs.
+function matchedValues(
+  samples: readonly CommandSample[],
+  command: string,
+  field: SampleField
+) {
+  const rounds = Map.groupBy(
+    samples.filter((row) => row.command === command),
+    (row) => `${row.shape ?? ""}:${row.pair}`
+  );
+  const pairs: { pair: number; native: number; compose: number }[] = [];
+  for (const rows of rounds.values()) {
+    const n = rows.find((row) => row.engine === "native");
+    const c = rows.find((row) => row.engine === "compose");
+    if (rows.length !== 2 || !(n && c)) {
+      continue;
+    }
+    const native = sampleValue(n, field);
+    const compose = sampleValue(c, field);
+    if (native !== null && compose !== null) {
+      pairs.push({ pair: n.pair, native, compose });
+    }
+  }
+  return pairs;
+}
+
 export function summarizeCommandSamples(
   samples: readonly CommandSample[],
   engine: BenchEngine,
   command: string,
   useFirst200 = false
 ) {
-  const qualified = samples.filter((s) => {
-    const value = useFirst200 ? s.first200Seconds : s.wallSeconds;
-    return (
-      s.command === command &&
-      s.ok &&
-      !s.flagged &&
-      typeof value === "number" &&
-      Number.isFinite(value) &&
-      (!useFirst200 || s.applicationVerified !== false)
-    );
-  });
+  const field = useFirst200 ? "first200Seconds" : "wallSeconds";
   const nativeOnly = ["sleep", "wake", "stopped-pool-up", "pool-stop"].includes(
     command
   );
-  const admitted = qualified.filter(
-    (s) =>
-      s.engine === engine &&
-      (nativeOnly ||
-        qualified.some(
-          (peer) => peer.engine !== engine && peer.pair === s.pair
-        ))
+  if (nativeOnly) {
+    return summarizeNumbers(
+      samples
+        .filter((row) => row.command === command && row.engine === engine)
+        .map((row) => sampleValue(row, field))
+        .filter((value) => value !== null)
+    );
+  }
+  return summarizeNumbers(
+    matchedValues(samples, command, field).map((pair) => pair[engine])
   );
-  const nums = admitted
-    .map((r) => (useFirst200 ? (r.first200Seconds ?? null) : r.wallSeconds))
-    .filter((v): v is number => v !== null && Number.isFinite(v));
-  return summarizeNumbers(nums);
 }
 
 /** Summaries use one observation per arm, from the same shape and round. */
@@ -471,36 +549,7 @@ export function summarizePairs(samples: readonly CommandSample[]) {
         ? [...fields, "first200Seconds" as const]
         : fields;
     return metrics.map((field) => {
-      const rows = samples.filter(
-        (s) =>
-          s.command === command &&
-          s.ok &&
-          !s.flagged &&
-          s.exitCode === 0 &&
-          (field !== "first200Seconds" || s.applicationVerified === true)
-      );
-      const pairs = rows.flatMap((n) => {
-        if (n.engine !== "native") {
-          return [];
-        }
-        const match = rows.filter(
-          (p) => p.pair === n.pair && p.shape === n.shape
-        );
-        const native = n[field];
-        const compose = match.find((s) => s.engine === "compose")?.[field];
-        if (
-          match.length !== 2 ||
-          typeof native !== "number" ||
-          typeof compose !== "number" ||
-          !Number.isFinite(native) ||
-          !Number.isFinite(compose) ||
-          native < 0 ||
-          compose < 0
-        ) {
-          return [];
-        }
-        return [{ pair: n.pair, native, compose }];
-      });
+      const pairs = matchedValues(samples, command, field);
       return {
         command,
         field,

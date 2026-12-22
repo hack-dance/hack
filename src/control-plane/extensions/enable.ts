@@ -3,8 +3,8 @@ import { PROJECT_CONFIG_FILENAME } from "../../constants.ts";
 import { hackReexecEnvironment } from "../../lib/child-environment.ts";
 import { resolveGlobalConfigPath } from "../../lib/config-paths.ts";
 import { resolveHackInvocation } from "../../lib/hack-cli.ts";
-import { gumConfirm, isGumAvailable } from "../../ui/gum.ts";
-import { isTty } from "../../ui/terminal.ts";
+import { canPrompt } from "../../lib/interactivity.ts";
+import { confirmPrompt } from "../../ui/prompts.ts";
 import type { ResolvedExtension } from "./types.ts";
 
 export type EnableInstruction = {
@@ -131,7 +131,7 @@ export async function maybeEnableExtension(opts: {
   if (!(opts.projectDir || opts.extension.manifest.scopes.includes("global"))) {
     return false;
   }
-  if (!(isTty() && isGumAvailable())) {
+  if (!canPrompt()) {
     return false;
   }
 
@@ -156,7 +156,7 @@ export async function maybeEnableExtension(opts: {
     (configPath
       ? `Enable ${opts.extension.manifest.id}? (updates ${configPath})`
       : `Enable ${opts.extension.manifest.id}?`);
-  const confirmed = await gumConfirm({ prompt, default: true });
+  const confirmed = await confirmPrompt({ prompt, default: true });
   if (!(confirmed.ok && confirmed.value)) {
     return false;
   }

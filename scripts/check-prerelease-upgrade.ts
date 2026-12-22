@@ -10,9 +10,9 @@
  * The gate fails when that upgrade fails. It then also reports whether the
  * documented extra step works (the candidate's standalone manager running
  * `upgrade-manager` on the channel, then the same upgrade). A release may pass on
- * that step only with HACK_PRERELEASE_ACCEPT_MANAGER_STEP=1, which means its
- * release notes tell existing users to run it. The prerelease workflow does not
- * set it: using it is a deliberate maintainer change to that workflow.
+ * that step only for the known next.38 refusal of hack-cli-compat, with
+ * HACK_PRERELEASE_ACCEPT_MANAGER_STEP=1. The release owner opts in at dispatch.
+ * The release notes explain which manager to verify and run first.
  *
  * It executes the previous release only when its manager is a reviewed
  * predecessor and its archive is pinned in this file; release assets are
@@ -60,6 +60,7 @@ import {
   hostBundlePlatform,
   type LINUX_BUNDLE_PLATFORMS,
   managerAssetName,
+  newerReleaseMemberMessage,
   UNSUPPORTED_HOST,
 } from "./installer/integrity.ts";
 
@@ -617,6 +618,39 @@ export function freshChannelLeg(opts: {
   }
 }
 
+/** Check that the new manager kept both choices and can switch between them. */
+function verifyUpgradeSelection(opts: {
+  readonly root: string;
+  readonly env: Record<string, string>;
+  readonly candidate: string;
+  readonly previous: string;
+}): void {
+  const { root, env, candidate, previous } = opts;
+  const check = (args: readonly string[], selected: string, other: string) => {
+    const output = required(
+      step([join(root, "bin/hack-next"), "--manager", ...args], 600_000, env),
+      `Checking upgrade with ${args.join(" ")}`
+    );
+    const state: unknown = JSON.parse(output.split("\n").at(-1) ?? "");
+    if (
+      !state ||
+      typeof state !== "object" ||
+      !("selected" in state && state.selected === selected) ||
+      !("previous" in state && state.previous === other) ||
+      !("installed" in state && Array.isArray(state.installed)) ||
+      !state.installed.includes(selected) ||
+      !state.installed.includes(other)
+    ) {
+      throw new Error(
+        `Expected ${args[0]} to select ${selected} and retain ${other} for rollback.`
+      );
+    }
+  };
+  check(["status"], candidate, previous);
+  check(["rollback"], previous, candidate);
+  check(["select", "--version", candidate], candidate, previous);
+}
+
 /**
  * The upgrade itself, on any platform: install the previous release into a
  * fresh channel with its own manager, then upgrade it to the candidate with
@@ -626,6 +660,7 @@ export function freshChannelLeg(opts: {
  */
 export function upgradeLeg(opts: {
   readonly work: string;
+  readonly platform: BundlePlatform;
   readonly previous: string;
   readonly previousManager: string;
   readonly previousArchive: string;
@@ -639,6 +674,7 @@ export function upgradeLeg(opts: {
 }): number {
   const {
     work,
+    platform,
     previous,
     previousManager,
     previousArchive,
@@ -689,8 +725,9 @@ export function upgradeLeg(opts: {
       env
     );
   const direct = upgrade();
-  unchanged();
   if (direct.ok) {
+    verifyUpgradeSelection({ root, env, candidate, previous });
+    unchanged();
     console.log(
       `The ${previous} manager upgrades its channel to ${candidate} with the documented command.`
     );
@@ -699,6 +736,7 @@ export function upgradeLeg(opts: {
   console.error(
     `The ${previous} manager cannot upgrade its channel to ${candidate}: ${direct.output}`
   );
+  unchanged();
   chmodSync(candidateManager, 0o700);
   const takeover = step(
     [candidateManager, "--root", root, "upgrade-manager"],
@@ -706,13 +744,28 @@ export function upgradeLeg(opts: {
     env
   );
   const retried = takeover.ok ? upgrade() : null;
-  unchanged();
   if (!(takeover.ok && retried?.ok)) {
+    unchanged();
     console.error(
       `The documented upgrade-manager step does not work either: ${takeover.ok ? retried?.output : takeover.output}`
     );
     return 1;
   }
+  // A retry could also mask an unrelated failure. Match the pinned manager's
+  // entire diagnostic, including the host's manager and checksum filenames.
+  if (
+    previous !== "5.0.0-next.38" ||
+    direct.output !==
+      `hack-next: ${newerReleaseMemberMessage("hack-cli-compat", platform)}`
+  ) {
+    unchanged();
+    console.error(
+      "The retry succeeded, but the direct upgrade failed for an unexpected reason. Review the original failure."
+    );
+    return 1;
+  }
+  verifyUpgradeSelection({ root, env, candidate, previous });
+  unchanged();
   if (opts.acceptManagerStep) {
     console.log(
       `Accepted: ${previous} users must run the ${candidate} standalone manager's upgrade-manager first; the release notes must say so.`
@@ -720,7 +773,7 @@ export function upgradeLeg(opts: {
     return 0;
   }
   console.error(
-    `The documented upgrade-manager step works. Publish only with HACK_PRERELEASE_ACCEPT_MANAGER_STEP=1 and release notes that tell ${previous} users to run it.`
+    `The documented upgrade-manager step works. Review the release notes for ${previous} users and select accept_compat_manager_step to accept this transition.`
   );
   return 1;
 }
@@ -908,6 +961,7 @@ async function main(): Promise<number> {
     };
     return upgradeLeg({
       work,
+      platform,
       previous,
       previousManager,
       previousArchive,

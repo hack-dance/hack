@@ -5,6 +5,7 @@ use crate::{CandidateError, LogFailurePhase};
 mod fragmentation_tests;
 #[path = "log_timestamp.rs"]
 mod timestamp;
+use crate::provider::graph::LogFragment;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::io::{self, BufRead, Read, Write};
 use std::{
@@ -13,6 +14,50 @@ use std::{
     time::{Duration, Instant},
 };
 pub(in crate::provider) use timestamp::unix_nanos;
+
+pub(in crate::provider) trait Output {
+    fn emit(&mut self, service: &str, container: &str, fragment: LogFragment<'_>)
+    -> io::Result<()>;
+}
+
+#[cfg(any(all(target_os = "macos", feature = "native-config-plan"), test))]
+pub(in crate::provider) struct Linked<F>(pub(in crate::provider) F);
+
+#[cfg(any(all(target_os = "macos", feature = "native-config-plan"), test))]
+impl<F: FnMut(LogFragment<'_>) -> io::Result<()>> Output for Linked<F> {
+    fn emit(&mut self, _: &str, _: &str, fragment: LogFragment<'_>) -> io::Result<()> {
+        (self.0)(fragment)
+    }
+}
+
+// The standalone runtime's wire format remains version 2. The CLI-linked
+// variant below uses exactly the same frame parser and generation checks.
+impl<W: Write> Output for W {
+    fn emit(
+        &mut self,
+        service: &str,
+        container: &str,
+        fragment: LogFragment<'_>,
+    ) -> io::Result<()> {
+        let event = match fragment {
+            LogFragment::Attached => serde_json::json!({"version":2,
+                "kind":"native-log-attached","service":service,"container":container}),
+            LogFragment::Chunk {
+                stderr,
+                timestamp,
+                bytes,
+            } => serde_json::json!({
+                "version":2, "kind":"native-log-chunk", "timestamp":timestamp,
+                "service":service,"container":container,
+                "stream":if stderr { "stderr" } else { "stdout" },
+                "data":STANDARD.encode(bytes)
+            }),
+        };
+        serde_json::to_writer(&mut *self, &event)?;
+        self.write_all(b"\n")?;
+        self.flush()
+    }
+}
 
 pub(in crate::provider) fn failure() -> CandidateError {
     CandidateError::new(
@@ -48,7 +93,7 @@ pub(in crate::provider) fn copy(
 
 fn copy_started(
     input: impl Read,
-    output: &mut impl Write,
+    output: &mut impl Output,
     service: &str,
     container: &str,
     timestamps: bool,
@@ -60,15 +105,8 @@ fn copy_started(
         error
     })?;
     started();
-    serde_json::to_writer(
-        &mut *output,
-        &serde_json::json!({"version":2,
-        "kind":"native-log-attached","service":service,"container":container}),
-    )
-    .map_err(|_| failure())?;
     output
-        .write_all(b"\n")
-        .and_then(|_| output.flush())
+        .emit(service, container, LogFragment::Attached)
         .map_err(|_| failure())?;
     let mut body = Body {
         reader,
@@ -117,15 +155,16 @@ fn copy_started(
             if size == 0 {
                 return Err(CandidateError::new("native_log_stream_uncertain", "Engine mux payload ended before its declared length; the final log line may be incomplete.").with_log_phase(LogFailurePhase::Payload));
             }
-            let event = serde_json::json!({"version":2,"kind":"native-log-chunk",
-                "timestamp": timestamp,
-                "service":service,"container":container,
-                "stream":if header[0] == 1 { "stdout" } else { "stderr" },
-                "data":STANDARD.encode(&bytes[..size])});
-            serde_json::to_writer(&mut *output, &event).map_err(|_| failure())?;
             output
-                .write_all(b"\n")
-                .and_then(|_| output.flush())
+                .emit(
+                    service,
+                    container,
+                    LogFragment::Chunk {
+                        stderr: header[0] == 2,
+                        timestamp: timestamp.as_deref(),
+                        bytes: &bytes[..size],
+                    },
+                )
                 .map_err(|_| failure())?;
             remaining -= size;
         }
@@ -349,16 +388,10 @@ pub(in crate::provider) fn follow(
     service: &str,
     options: LogOptions,
     check: impl Fn() -> Result<bool, CandidateError>,
+    output: &mut impl Output,
 ) -> Result<(), CandidateError> {
     let path = observer.guest().engine_socket()?;
-    follow_socket(
-        &path,
-        container,
-        service,
-        options,
-        check,
-        &mut std::io::stdout().lock(),
-    )
+    follow_socket(&path, container, service, options, check, output)
 }
 
 /// The portable transport used by the observer. The caller supplies the verified
@@ -369,7 +402,7 @@ pub(in crate::provider) fn follow_socket(
     service: &str,
     options: LogOptions,
     check: impl Fn() -> Result<bool, CandidateError>,
-    output: &mut impl Write,
+    output: &mut impl Output,
 ) -> Result<(), CandidateError> {
     let running = check().map_err(|e| e.with_log_phase(LogFailurePhase::Admission))?;
     let mut stream =
@@ -435,6 +468,61 @@ fn request(container: &str, options: &LogOptions) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linked_fragments_observe_the_same_limits_and_framing_errors_as_the_wire() {
+        let mut second = frame(&[0xff; 4101]);
+        second[0] = 2;
+        let wire = [
+            b"HTTP/1.1 200 OK\r\n\r\n".as_slice(),
+            &frame(b"a\n"),
+            &second,
+            &[2, 8, 0, 0, 0, 0, 0, 1, b'x'],
+        ]
+        .concat();
+        let mut wire_bytes = Vec::new();
+        let error = copy(&wire[..], &mut wire_bytes, "svc", "id").unwrap_err();
+        let mut calls = Vec::new();
+        let mut sink = Linked(|data: LogFragment<'_>| {
+            match data {
+                LogFragment::Attached => calls.push(None),
+                LogFragment::Chunk {
+                    stderr,
+                    bytes,
+                    timestamp,
+                } => {
+                    assert!(timestamp.is_none());
+                    assert!(bytes.len() <= 4096);
+                    calls.push(Some((stderr, bytes.to_vec())));
+                }
+            }
+            Ok(())
+        });
+        let linked = copy_started(&wire[..], &mut sink, "svc", "id", false, || {}).unwrap_err();
+        assert_eq!(error.code, linked.code);
+        assert!(matches!(
+            error.log_phase,
+            Some(LogFailurePhase::FrameHeader)
+        ));
+        assert!(matches!(
+            linked.log_phase,
+            Some(LogFailurePhase::FrameHeader)
+        ));
+        assert_eq!(calls[0], None);
+        assert_eq!(calls[1], Some((false, b"a\n".to_vec())));
+        assert!(
+            calls[2..]
+                .iter()
+                .all(|event| matches!(event, Some((true, _))))
+        );
+        let recovered: Vec<_> = calls
+            .into_iter()
+            .skip(2)
+            .flatten()
+            .flat_map(|(_, data)| data)
+            .collect();
+        assert_eq!(recovered, vec![0xff; 4101]);
+    }
+
     #[test]
     fn without_follow_the_existing_output_is_the_whole_read() {
         use std::io::{BufRead, BufReader};

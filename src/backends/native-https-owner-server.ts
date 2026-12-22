@@ -253,6 +253,25 @@ export async function verifyNativeHttpsLeaseGraph(
           signal: opts.signal,
         }),
     });
+  if (binding.pool.kind === "direct") {
+    const result = await call([
+      "direct-vmm",
+      "https",
+      "verify",
+      phase,
+      binding.pool.owner,
+      binding.pool.bootId,
+      lease.namespace,
+      lease.attempt,
+      lease.run,
+      lease.planId,
+      "--json",
+    ]);
+    if (!isRecord(result) || result.verified !== true) {
+      throw nativeHttpsOwnerRefused();
+    }
+    return;
+  }
   const checkStatus = async () => {
     const status = await call(["runtime", "status", "--json"]);
     if (
@@ -981,7 +1000,11 @@ async function runPinnedNativeHttpsOwner(opts: {
   await serveNativeHttpsOwner({
     configurationPath: opts.configurationPath,
     dependencies: {
-      start: (selected) => startNativeProjectHttps(selected),
+      start: (selected) =>
+        startNativeProjectHttps({
+          ...selected,
+          direct: selected.pool.kind === "direct",
+        }),
       verify: (selected, lease, phase, signal) =>
         verifyNativeHttpsLeaseGraph(
           selected,
@@ -990,7 +1013,9 @@ async function runPinnedNativeHttpsOwner(opts: {
           invokeNativeRuntime,
           { signal }
         ),
-      poolBootEnded: readNativeHttpsPoolBootEnded,
+      ...(binding.pool.kind === "direct"
+        ? {}
+        : { poolBootEnded: readNativeHttpsPoolBootEnded }),
       verifyIdle: (selected, signal) =>
         verifyNativeHttpsOwnerIdle(selected, invokeNativeRuntime, { signal }),
     },
@@ -1014,7 +1039,17 @@ export async function verifyNativeHttpsOwnerIdle(
       invoke({
         runtime: binding.runtime,
         cwd: binding.runtime.home,
-        args: ["runtime", "publication-hostnames", "--json"],
+        args:
+          binding.pool.kind === "direct"
+            ? [
+                "direct-vmm",
+                "https",
+                "claims",
+                binding.pool.owner,
+                binding.pool.bootId,
+                "--json",
+              ]
+            : ["runtime", "publication-hostnames", "--json"],
         timeoutMs: 30_000,
         signal: opts.signal,
       }),

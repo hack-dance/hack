@@ -1,0 +1,754 @@
+{
+  "target": {
+    "conflicting_selectors": {
+      "code": "E_USAGE",
+      "stage": "selector",
+      "retry": "fix_selector",
+      "message": "Use only one of --project or --path."
+    },
+    "invalid_selector": {
+      "code": "E_USAGE",
+      "stage": "selector",
+      "retry": "fix_selector",
+      "message": "Invalid target selector. Check the project, branch, service and expected generation values."
+    },
+    "project_not_found": {
+      "code": "E_PROJECT_NOT_FOUND",
+      "stage": "project",
+      "retry": "fix_selector",
+      "message": "Unknown project. Run 'hack projects' to see registered projects."
+    },
+    "ambiguous_project": {
+      "code": "E_USAGE",
+      "stage": "project",
+      "retry": "fix_selector",
+      "message": "Ambiguous project selection: multiple registrations match. Select by path and inspect 'hack projects' before renaming or pruning an entry."
+    },
+    "registered_root_missing": {
+      "code": "E_PROJECT_NOT_FOUND",
+      "stage": "project",
+      "retry": "fix_project",
+      "message": "The registered project root no longer exists. Select the checkout by path or run 'hack projects' to inspect the registration."
+    },
+    "path_not_found": {
+      "code": "E_PROJECT_NOT_FOUND",
+      "stage": "project",
+      "retry": "fix_selector",
+      "message": "Path not found."
+    },
+    "no_project_context": {
+      "code": "E_PROJECT_NOT_FOUND",
+      "stage": "project",
+      "retry": "fix_selector",
+      "message": "No hack project found at the selected location."
+    },
+    "project_inputs_unsupported": {
+      "code": "E_CONFIG_INVALID",
+      "stage": "project",
+      "retry": "fix_project",
+      "message": "The selected project's inputs are not supported by this inspector (native or conflicting project files)."
+    },
+    "adoption_state_unsafe": {
+      "code": "E_CONFIG_INVALID",
+      "stage": "project",
+      "retry": "fix_project",
+      "message": "The project's legacy adoption state is unreadable, interrupted or unsafe. Use explicit adoption recovery."
+    },
+    "config_parse_failed": {
+      "code": "E_CONFIG_PARSE",
+      "stage": "project",
+      "retry": "fix_project",
+      "message": "The project config could not be parsed."
+    },
+    "compose_parse_failed": {
+      "code": "E_CONFIG_PARSE",
+      "stage": "project",
+      "retry": "fix_project",
+      "message": "The project's Compose file could not be parsed."
+    },
+    "detached_checkout": {
+      "code": "E_USAGE",
+      "stage": "instance",
+      "retry": "fix_selector",
+      "message": "Detached linked worktree cannot select an instance implicitly. Pass a branch, or set worktree.auto_branch=false to target the base instance."
+    },
+    "service_not_found": {
+      "code": "E_SERVICE_NOT_FOUND",
+      "stage": "service",
+      "retry": "fix_selector",
+      "message": "The selected service is not declared in the project's Compose file."
+    },
+    "stale_generation": {
+      "code": "E_USAGE",
+      "stage": "generation",
+      "retry": "reinspect",
+      "message": "The project config generation differs from the expected generation. Inspect the target again before acting."
+    },
+    "generation_changed_during_read": {
+      "code": "E_USAGE",
+      "stage": "generation",
+      "retry": "reinspect",
+      "message": "The project config changed while the target was being read. Inspect the target again."
+    },
+    "generation_input_too_large": {
+      "code": "E_CONFIG_INVALID",
+      "stage": "generation",
+      "retry": "fix_project",
+      "message": "A project config input exceeds the inspector size bound."
+    },
+    "input_permission_denied": {
+      "code": "E_PERMISSION",
+      "stage": "project",
+      "retry": "fix_project",
+      "message": "A project input could not be read: permission denied. Fix the permissions first: make the project directory (.hack or .dev), the directories inside it and its input files readable by your user, and the directories searchable (for example chmod u+rwx .hack), then retry."
+    },
+    "input_unreadable": {
+      "code": "E_CONFIG_INVALID",
+      "stage": "project",
+      "retry": "fix_project",
+      "message": "A project input could not be read."
+    }
+  },
+  "catalog": {
+    "invalid_task_id": {
+      "code": "E_USAGE",
+      "retry": "fix_selector",
+      "message": "Invalid task id. Use lowercase letters, digits, '.', '_' or '-', starting with a letter or digit."
+    },
+    "task_not_found": {
+      "code": "E_USAGE",
+      "retry": "fix_selector",
+      "message": "No recipe with that id in the project's task catalog. Run 'hack project task list' to see recipes."
+    },
+    "catalog_parse_failed": {
+      "code": "E_CONFIG_PARSE",
+      "retry": "fix_catalog",
+      "message": "The project's task catalog is not valid JSON."
+    },
+    "catalog_invalid": {
+      "code": "E_CONFIG_INVALID",
+      "retry": "fix_catalog",
+      "message": "The project's task catalog does not match the provisional catalog schema."
+    },
+    "catalog_too_large": {
+      "code": "E_CONFIG_INVALID",
+      "retry": "fix_catalog",
+      "message": "The project's task catalog exceeds the catalog size bound."
+    },
+    "catalog_changed_during_read": {
+      "code": "E_USAGE",
+      "retry": "reinspect",
+      "message": "The task catalog changed while it was being read. List the tasks again."
+    }
+  },
+  "recipe": {
+    "recipe_invalid": {
+      "code": "E_CONFIG_INVALID",
+      "retry": "fix_catalog",
+      "message": "The task recipe does not match the provisional recipe schema or declares inconsistent effects."
+    },
+    "ambiguous_task": {
+      "code": "E_CONFIG_INVALID",
+      "retry": "fix_catalog",
+      "message": "More than one recipe in the catalog uses this task id. No recipe with this id is reviewed."
+    },
+    "untrusted_provenance": {
+      "code": "E_CONFIG_INVALID",
+      "retry": "fix_catalog",
+      "message": "The task recipe does not come from a reviewed repository script. Log, suggested or generated commands are never catalog tasks."
+    },
+    "inline_command": {
+      "code": "E_CONFIG_INVALID",
+      "retry": "fix_catalog",
+      "message": "The task argv evaluates inline code or shell syntax. Recipes must run a reviewed script with exact arguments."
+    },
+    "unapproved_host_profile": {
+      "code": "E_CONFIG_INVALID",
+      "retry": "fix_catalog",
+      "message": "The task recipe needs a host profile that is not approved. No host profile can be enforced in this release."
+    },
+    "missing_capability": {
+      "code": "E_CONFIG_INVALID",
+      "retry": "fix_catalog",
+      "message": "The task recipe requires a capability its runner does not grant. There is no fallback to a broader runner."
+    },
+    "env_scope_mismatch": {
+      "code": "E_USAGE",
+      "retry": "fix_selector",
+      "message": "The selected env overlay differs from the env scope the recipe was reviewed for. Select the recipe's env scope explicitly."
+    },
+    "service_not_found": {
+      "code": "E_SERVICE_NOT_FOUND",
+      "retry": "fix_catalog",
+      "message": "The task recipe names a service that is not declared in the target's Compose file."
+    },
+    "input_path_invalid": {
+      "code": "E_CONFIG_INVALID",
+      "retry": "fix_catalog",
+      "message": "A pinned task input is not a Git-tracked regular file inside the checkout, or exceeds the input size bound."
+    },
+    "input_missing": {
+      "code": "E_CONFIG_INVALID",
+      "retry": "review",
+      "message": "A pinned task input is absent from the checkout, or its pinned JSON value no longer exists."
+    },
+    "stale_recipe": {
+      "code": "E_CONFIG_INVALID",
+      "retry": "review",
+      "message": "The script or service definition behind this recipe changed since review. Review the change and update the recipe's pins."
+    }
+  },
+  "grants": [
+    "checkout_read",
+    "checkout_write",
+    "named_volumes",
+    "network_egress",
+    "managed_env"
+  ],
+  "ungranted": [
+    "host_ports",
+    "host_network",
+    "docker_socket",
+    "home_mount",
+    "privileged",
+    "ssh_agent",
+    "credential_store"
+  ],
+  "effects": {
+    "reads_checkout": "checkout_read",
+    "writes_checkout": "checkout_write",
+    "writes_named_volumes": "named_volumes",
+    "network_egress": "network_egress",
+    "creates_ephemeral_container": null
+  },
+  "programs": {
+    "always": [
+      "eval",
+      "env",
+      "xargs",
+      "su",
+      "runuser",
+      "ssh",
+      "nix-shell",
+      "concurrently",
+      "watchexec",
+      "tmux",
+      "iex",
+      "vi",
+      "vim",
+      "nvim",
+      "gvim",
+      "emacs",
+      "awk",
+      "gawk",
+      "mawk",
+      "nawk",
+      "sed",
+      "gsed"
+    ],
+    "shell": [
+      "|",
+      "||",
+      "&&",
+      "&",
+      ";",
+      ";;",
+      ">",
+      ">>",
+      "<",
+      "<<",
+      "2>",
+      "2>&1"
+    ],
+    "evaluators": {
+      "sh": {
+        "flags": ["-c", "--command", "-s", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "bash": {
+        "flags": ["-c", "--command", "-s", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "zsh": {
+        "flags": ["-c", "--command", "-s", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "dash": {
+        "flags": ["-c", "--command", "-s", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "ksh": {
+        "flags": ["-c", "--command", "-s", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "mksh": {
+        "flags": ["-c", "--command", "-s", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "ash": {
+        "flags": ["-c", "--command", "-s", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "fish": {
+        "flags": ["-c", "--command", "-s", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "csh": {
+        "flags": ["-c", "--command", "-s", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "tcsh": {
+        "flags": ["-c", "--command", "-s", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "node": {
+        "flags": ["-e", "--eval", "-p", "--print", "-i", "--interactive"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "nodejs": {
+        "flags": ["-e", "--eval", "-p", "--print", "-i", "--interactive"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "bun": {
+        "flags": ["-e", "--eval", "-p", "--print"],
+        "words": [],
+        "subcommands": ["repl", "exec"],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "deno": {
+        "flags": ["-"],
+        "words": [],
+        "subcommands": ["eval", "repl"],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "tsx": {
+        "flags": ["-e", "--eval", "-p", "--print", "-i", "--interactive"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "ts-node": {
+        "flags": ["-e", "--eval", "-p", "--print", "-i", "--interactive"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "npx": {
+        "flags": ["-c", "--call"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "npm": {
+        "flags": ["-c", "--call"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "pnpm": {
+        "flags": ["-c", "--shell-mode"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "yarn": {
+        "flags": [],
+        "words": [],
+        "subcommands": ["exec"],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "nodemon": {
+        "flags": ["--exec", "-x"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "python": {
+        "flags": ["-c", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "pythonw": {
+        "flags": ["-c", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "pypy": {
+        "flags": ["-c", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "uv": {
+        "flags": ["-"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "perl": {
+        "flags": ["-e", "-E"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "ruby": {
+        "flags": ["-e"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "irb": {
+        "flags": [],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "php": {
+        "flags": ["-r", "-B", "-R", "-E", "-a"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "lua": {
+        "flags": ["-e", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "luajit": {
+        "flags": ["-e", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "rscript": {
+        "flags": ["-e"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "r": {
+        "flags": ["-e"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "osascript": {
+        "flags": ["-e"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "expect": {
+        "flags": ["-c", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "tclsh": {
+        "flags": [],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "pwsh": {
+        "flags": ["-c", "-command", "-encodedcommand", "-e", "-ec"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "powershell": {
+        "flags": ["-c", "-command", "-encodedcommand", "-e", "-ec"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "cmd": {
+        "flags": ["/c", "/k"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "elixir": {
+        "flags": ["-e", "--eval", "--rpc-eval"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "mix": {
+        "flags": ["-e", "--eval"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "erl": {
+        "flags": ["-eval"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "julia": {
+        "flags": ["-e", "--eval", "--print", "-i"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": true,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "sudo": {
+        "flags": ["-s", "-i", "--shell", "--login"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "doas": {
+        "flags": ["-s"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "git": {
+        "flags": [
+          "-c",
+          "--config",
+          "--config-env",
+          "--exec",
+          "-x",
+          "--extcmd",
+          "--upload-pack",
+          "--receive-pack",
+          "--cmd"
+        ],
+        "words": [
+          "foreach",
+          "bisect",
+          "filter-branch",
+          "remote-ext",
+          "archimport"
+        ],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "psql": {
+        "flags": ["-c", "--command"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "mysql": {
+        "flags": ["-e", "--execute", "--init-command", "--init-command-add"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "mariadb": {
+        "flags": ["-e", "--execute", "--init-command", "--init-command-add"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "sqlite": {
+        "flags": ["-cmd"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": 1
+      },
+      "duckdb": {
+        "flags": ["-c", "-cmd", "-s"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": 1
+      },
+      "nix": {
+        "flags": ["--expr"],
+        "words": [],
+        "subcommands": ["repl", "eval", "develop", "shell"],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "make": {
+        "flags": ["--eval", "-E", "-"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "entr": {
+        "flags": ["-s"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "flock": {
+        "flags": ["-c", "--command"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "script": {
+        "flags": ["-c", "--command"],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": false,
+        "codeOperandsAfter": null
+      },
+      "watch": {
+        "flags": [],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": true,
+        "codeOperandsAfter": null
+      },
+      "parallel": {
+        "flags": [],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": true,
+        "codeOperandsAfter": null
+      },
+      "sg": {
+        "flags": [],
+        "words": [],
+        "subcommands": [],
+        "needsOperand": false,
+        "evaluatesOperands": true,
+        "codeOperandsAfter": null
+      }
+    }
+  }
+}

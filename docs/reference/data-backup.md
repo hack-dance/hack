@@ -323,7 +323,10 @@ label, hackCommand}`) and, in text too, the only recovery instruction:
 `hack data cleanup --nonce <nonce>` with the run's `--path`, `--project`
 and `--branch` (`hackCommand`). No raw `docker` command is printed, and no
 engine endpoint (a `DOCKER_HOST` value or a context's endpoint) appears in
-any output. A create the daemon itself refused created
+any output. An empty or incomplete inspection cannot prove that another
+run owns the name. Hack needs both the full container ID and a complete
+nonce label to make that determination. Until then cleanup remains
+unconfirmed. A create the daemon itself refused created
 nothing and is not reported. A create that timed out (or was interrupted)
 is not settled by one "No such container": the daemon may still register
 it after the client gave up, so Hack looks it up again, five times 400 ms

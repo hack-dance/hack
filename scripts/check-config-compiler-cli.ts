@@ -6,13 +6,19 @@ import { isRecord } from "../src/lib/guards.ts";
 
 /** Exercises a relocated compiled CLI + sidecar without source/Bun/Rust on PATH. */
 const root = resolve(import.meta.dir, "..");
+const release = Bun.argv[2] === "--release";
+if (Bun.argv.length !== (release ? 3 : 2)) {
+  throw new Error(
+    "Usage: bun scripts/check-config-compiler-cli.ts [--release]"
+  );
+}
 const directory = await mkdtemp(join(tmpdir(), "hack-config-cli-acceptance-"));
 try {
   const bundle = join(directory, "bundle");
   const home = join(directory, "home");
   const cwd = join(directory, "checkout");
   await Promise.all([mkdir(bundle), mkdir(home), mkdir(cwd)]);
-  for (const name of ["hack", "hack-config-compiler"]) {
+  for (const name of ["hack", "hack-cli-compat", "hack-config-compiler"]) {
     await copyFile(join(root, "dist", name), join(bundle, name));
   }
   const project = {
@@ -172,31 +178,59 @@ try {
       "E_NATIVE_PROJECT_CONFLICT", "mixed input refuses project-aware validation");
   await rm(join(cwd, ".hack/hack.config.json"));
   await rm(join(bundle, "hack-config-compiler"));
-  const missing = await invoke([
-    "config",
-    "validate",
-    "--file",
-    file,
-    "--json",
-  ]);
-  const missingResult: unknown = JSON.parse(missing.stdout);
-  require(missing.exit === 1 &&
-    isRecord(missingResult) &&
-    isRecord(missingResult.error) &&
-    missingResult.error.code ===
-      "E_COMPILER_MISSING", "missing bundle refusal");
+  const explicit = ["config", "validate", "--file", file, "--json"];
+  async function expectMissingCompiler(executable: string) {
+    const missing = await invoke(explicit, cwd, executable);
+    const result: unknown = JSON.parse(missing.stdout);
+    require(missing.exit === 1 &&
+      isRecord(result) &&
+      result.ok === false &&
+      isRecord(result.error) &&
+      result.error.code === "E_COMPILER_MISSING" &&
+      !(missing.stdout + missing.stderr).includes(
+        "private-credential-sentinel"
+      ), `${executable} refuses an incomplete compiler bundle`);
+  }
+  await expectMissingCompiler("hack-cli-compat");
+  await expectMissingCompiler("hack");
+  await rm(join(bundle, "hack-cli-compat"));
+  // Only an unversioned Cargo binary can run without both siblings. A
+  // versioned CLI must still diagnose a damaged installation after losing both.
+  if (release) {
+    await expectMissingCompiler("hack");
+    await copyFile(
+      join(root, "dist/hack-config-compiler"),
+      join(bundle, "hack-config-compiler")
+    );
+  }
+  const direct = await invoke(explicit);
+  require(direct.exit === invalid.exit &&
+    direct.stdout === invalid.stdout &&
+    direct.stderr ===
+      invalid.stderr, "Rust reports the same duplicate-key diagnostic without the TypeScript companion");
+  await Bun.write(file, JSON.stringify(project));
+  const standalone = await invoke(explicit);
+  require(standalone.exit === 0 &&
+    standalone.stdout === valid.stdout &&
+    standalone.stderr ===
+      valid.stderr, "Rust validates the same plan without the TypeScript companion");
   require((await readdir(home)).length === 0 &&
     JSON.stringify((await readdir(join(cwd, ".hack"))).sort()) ===
       '["hack.local.json","hack.project.json"]' &&
     JSON.stringify((await readdir(join(worktree, ".hack"))).sort()) ===
       '["hack.project.json"]', "no registry, env, or generated runtime state");
   process.stdout.write(
-    "Relocated compiled CLI acceptance: explicit/project validation, local tri-state, linked-worktree precedence/opt-out, separate hashes, role diagnostics, mixed/missing-sidecar refusal, symbolic env and no state writes passed\n"
+    `Relocated compiled CLI acceptance (${release ? "release" : "development"}): explicit/project validation, local tri-state, linked-worktree precedence/opt-out, separate hashes, role diagnostics, mixed-input refusal, missing-compiler refusal, Rust validation, symbolic env and no state writes passed\n`
   );
 
-  async function invoke(args: readonly string[], selectedCwd = cwd) {
-    const child = Bun.spawn([join(bundle, "hack"), ...args], {
+  async function invoke(
+    args: readonly string[],
+    selectedCwd = cwd,
+    executable = "hack"
+  ) {
+    const child = Bun.spawn([join(bundle, executable), ...args], {
       cwd: selectedCwd,
+      timeout: 30_000,
       env: {
         PATH: "/usr/bin:/bin",
         HOME: home,

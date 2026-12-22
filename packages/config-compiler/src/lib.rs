@@ -25,6 +25,12 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use ts_rs::TS;
 
+/// Read an authored document for metadata without validating or compiling
+/// the workloads. The same byte, depth and duplicate-key rules still apply.
+pub fn read_document(bytes: &[u8]) -> Result<Value, Diagnostic> {
+    Ok(json::parse(bytes)?.value)
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema, TS)]
 pub struct Diagnostic {
     pub code: String,

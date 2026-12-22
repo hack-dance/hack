@@ -1,7 +1,12 @@
 import { realpath } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
+import type { DirectPsObservation } from "../backends/native-direct-observe.ts";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
-import { nativeProjectPs } from "../backends/native-project-observe.ts";
+import {
+  type nativeProjectPs,
+  nativeServiceRoutes,
+  observeNativeProjectPs,
+} from "../backends/native-project-observe.ts";
 import { resolveNativeStatusHttpsPort } from "../backends/native-project-settings.ts";
 import {
   type NativeRuntimeSelection,
@@ -55,6 +60,7 @@ import {
 } from "../lib/operation-timings.ts";
 import {
   findProjectContext,
+  findProjectContextAtRoot,
   readProjectConfig,
   readProjectDevHost,
   resolveProjectRouteBaseHosts,
@@ -66,7 +72,10 @@ import {
   AmbiguousProjectNameError,
   normalizeProjectName,
 } from "../lib/project-name.ts";
-import { observeNativeProject } from "../lib/project-native-observation.ts";
+import {
+  inspectObservedDirectRoutes,
+  observeNativeProject,
+} from "../lib/project-native-observation.ts";
 import { assertPruneRuntimeOwnership } from "../lib/project-prune-ownership.ts";
 import {
   findOrphanRuntimeProjects,
@@ -76,6 +85,7 @@ import type { ProjectView } from "../lib/project-views.ts";
 import {
   buildProjectViews,
   registeredProjectDirPresent,
+  savedDirectSelection,
   serializeProjectAutostart,
   serializeProjectSummary,
   serializeProjectView,
@@ -794,15 +804,18 @@ async function runNativeStatus(opts: {
     });
   }
   const branch = resolved.branch;
-  const result = await (opts.ps ?? nativeProjectPs)({
-    runtime: opts.native,
-    scope: {
-      projectRoot: project.projectRoot,
-      projectDir: project.projectDir,
-      nativeHome: opts.native.home,
-      branch,
+  const { result, direct } = await observeNativeProjectPs(
+    {
+      runtime: opts.native,
+      scope: {
+        projectRoot: project.projectRoot,
+        projectDir: project.projectDir,
+        nativeHome: opts.native.home,
+        branch,
+      },
     },
-  });
+    opts.ps
+  );
   const imageTags = opts.ps
     ? []
     : await nativeImageTagStatuses({
@@ -842,6 +855,7 @@ async function runNativeStatus(opts: {
     project,
     branch,
     result,
+    direct,
   });
   if (opts.json) {
     emitCliResult({
@@ -1005,6 +1019,7 @@ async function runProjects(opts: {
   const rawViews = await profiler.measure("project_views_ms", () =>
     buildProjectViews({
       observeNative,
+      inspectNativeRoutes: opts.status && !opts.summary && !branch,
       registryProjects: commandRegistrations(
         registry.projects,
         effectiveFilter
@@ -1046,6 +1061,7 @@ async function runProjects(opts: {
             const observation = await runtimeEngineScope.run(selection, () =>
               observeNativeProject({
                 view,
+                inspectRoutes: opts.status && !opts.summary,
                 branch: resolveBranchForProjectView({
                   view,
                   branch,
@@ -1321,6 +1337,19 @@ async function outputDaemonProjects({
     // `state_token` is the daemon's long-poll marker (`?wait=`), not part of
     // the published `projects --json` shape.
     const { profiling, state_token: _stateToken, ...cached } = daemon.json;
+    // The daemon cannot serialize the boot or lease behind a native row.
+    // Rebuild status from the local registry instead of trusting cached
+    // paths or guessing the current listener from the caller's settings.
+    if (
+      opts.status &&
+      Array.isArray(cached.projects) &&
+      cached.projects.some(
+        (row: unknown) =>
+          isRecord(row) && (row.engine === "native" || row.backend === "native")
+      )
+    ) {
+      return false;
+    }
     // Policy changes do not wait for Docker's next cache refresh.
     const registry = await readProjectsRegistry();
     const selection = namedStandardSelection(filterLabel);
@@ -1472,6 +1501,15 @@ async function cachedRegistrationsCurrent(
       present.get(project.id) === (row.status === "missing") ||
       (inspected && inspected !== resolve(project.repoRoot)) ||
       (selection && row.engine !== selection.engine)
+    ) {
+      return false;
+    }
+    // Older daemon snapshots can describe an enrolled Direct project
+    // as a stopped Compose project. Refresh its base observation.
+    if (
+      !filter &&
+      row.engine_source === "default" &&
+      (await savedDirectSelection(project))
     ) {
       return false;
     }
@@ -1974,6 +2012,8 @@ function mergeServiceRouteUrls(opts: {
 }
 
 async function inspectNativeStatusRoutes(opts: {
+  readonly direct?: DirectPsObservation;
+  readonly lookup?: (hostname: string) => Promise<HostAddressLookupResult>;
   readonly project: NonNullable<Awaited<ReturnType<typeof findProjectContext>>>;
   readonly branch: string | null;
   readonly result: Awaited<ReturnType<typeof nativeProjectPs>>;
@@ -1989,19 +2029,24 @@ async function inspectNativeStatusRoutes(opts: {
     project: opts.project,
     cfg: cfg ?? undefined,
   });
-  const httpsPort = await resolveNativeStatusHttpsPort({
-    env: process.env,
-    projectName,
-    projectRoot: opts.project.projectRoot,
-  }).catch(() => null);
-  const addresses = composeServiceAddresses({
+  const input = {
     composeYaml,
     branch: opts.branch,
     baseHosts: devHost
       ? resolveProjectRouteBaseHosts({ devHost, aliasHost: null })
       : [],
-    httpsPort,
-  });
+  };
+  const addresses = await nativeServiceRoutes({
+    ...input,
+    projectName,
+    projectRoot: opts.project.projectRoot,
+  })
+    .then((routes) => routes.observed(opts.direct))
+    .catch(() =>
+      opts.direct
+        ? new Map<string, readonly string[]>()
+        : composeServiceAddresses(input)
+    );
   const upstreams = extractComposeServiceRouteUpstreams(composeYaml);
   const candidates: RouteCandidate[] = [];
   const seenUrls = new Set<string>();
@@ -2057,6 +2102,7 @@ async function inspectNativeStatusRoutes(opts: {
   return await inspectRoutesStatus({
     routes: candidates,
     backend: "native",
+    lookup: opts.lookup,
   });
 }
 
@@ -2182,6 +2228,36 @@ async function inspectProjectViewRoutes(opts: {
       : "compose";
   const projectRunning =
     view.status === "running" && (backend === "native" || opts.runtimeOk);
+  if (backend === "native" && view.observation) {
+    const routes = await inspectObservedDirectRoutes(
+      view.observation,
+      async (snapshot) => {
+        if ("authored" in snapshot) {
+          return await inspectRoutesStatus({
+            routes: [snapshot.authored],
+            backend,
+            lookup: opts.lookup,
+          });
+        }
+        const { direct, result } = snapshot;
+        const { projectRoot, projectDir, branch } = direct.ctx.scope;
+        const project = await findProjectContextAtRoot({ projectRoot });
+        if (project?.projectDir !== projectDir) {
+          return [];
+        }
+        return await inspectNativeStatusRoutes({
+          project,
+          branch,
+          result,
+          direct,
+          lookup: opts.lookup,
+        });
+      }
+    );
+    if (routes !== undefined) {
+      return routes;
+    }
+  }
   const inspect = (routes: readonly RouteCandidate[]) =>
     inspectRoutesStatus({
       routes,

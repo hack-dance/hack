@@ -414,6 +414,9 @@ pub struct OciIngestOptions {
     pub image_ref: Option<String>,
     /// Optional `"sha256:..."` manifest digest selector when `index.json` has multiple entries.
     pub manifest_digest: Option<String>,
+    /// Verify an exported config before adding any layer or image reference.
+    /// With a manifest selector, require the exact leaf manifest as well.
+    pub expected_config: Option<String>,
     /// Optional platform selector (e.g. `"linux/arm64"`) for multi-arch `index.json`.
     pub platform: Option<String>,
     /// Worker thread cap (clamped to `1..=MAX_LAYER_CONCURRENCY`, default `4`).
@@ -435,12 +438,37 @@ impl OciIngestOptions {
             owner_ref: owner_ref.into(),
             image_ref: None,
             manifest_digest: None,
+            expected_config: None,
             platform: None,
             max_concurrency: MAX_LAYER_CONCURRENCY,
             max_layers: MAX_OCI_LAYERS,
             build_options: ErofsBuildOptions::default(),
             squash: false,
         }
+    }
+
+    fn verify_export(&self, config: &str, manifest: &str) -> Result<(), StoreError> {
+        let Some(expected) = &self.expected_config else {
+            return Ok(());
+        };
+        validate_sha256_digest(expected)?;
+        if expected != config {
+            return Err(StoreError::DigestMismatch {
+                kind: "config_digest",
+                expected: expected.clone(),
+                actual: config.to_owned(),
+            });
+        }
+        if let Some(selected) = &self.manifest_digest
+            && selected != manifest
+        {
+            return Err(StoreError::DigestMismatch {
+                kind: "manifest_digest",
+                expected: selected.clone(),
+                actual: manifest.to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Construct ingestion options targeting `block_size` (`Kib4` or `Kib16`), pinned to `owner_ref`.
@@ -756,6 +784,7 @@ pub fn ingest_oci_layout(
     )?;
 
     let manifest = parse_oci_manifest_with_path(&manifest_bytes, Some(manifest_path.clone()))?;
+    options.verify_export(&manifest.config.digest, &manifest_desc.digest)?;
 
     let effective_max_layers = options.max_layers.clamp(1, MAX_OCI_LAYERS_HARD_CAP);
     if manifest.layers.len() > effective_max_layers {
@@ -2024,6 +2053,7 @@ fn ingest_docker_save_dir(
         )
     })?;
     let manifest_digest = format_sha256_digest(&Sha256::digest(&synthetic_bytes));
+    options.verify_export(&config_digest, &manifest_digest)?;
     if let Some(ref requested_digest) = options.manifest_digest
         && requested_digest != &manifest_digest
     {

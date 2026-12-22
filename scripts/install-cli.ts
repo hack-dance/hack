@@ -240,7 +240,16 @@ async function desiredInstall(opts: {
       `Missing lifecycle supervisor at ${supervisor}. Build it with bun run build:lifecycle-supervisor or select a directory with both binaries.`
     );
   }
-  const linkTarget = resolve(opts.binDir, CLI_NAME);
+  // Release archives reserve hack for updaters that copy just that file.
+  // A development dist directory already uses the installed layout.
+  const rust = resolve(opts.binDir, "hack-rust");
+  const archive = await fileExists(rust);
+  const linkTarget = archive ? rust : resolve(opts.binDir, CLI_NAME);
+  if (archive && !(await fileExists(resolve(opts.binDir, CLI_NAME)))) {
+    throw new Error(
+      "Incomplete release archive. Missing compatibility executable."
+    );
+  }
   const exists = await fileExists(linkTarget);
   if (!exists) {
     throw new Error(

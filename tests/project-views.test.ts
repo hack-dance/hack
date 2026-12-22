@@ -16,6 +16,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { saveNativeProjectRun } from "../src/backends/native-project-run.ts";
 import {
   PROJECT_COMPOSE_FILENAME,
   PROJECT_CONFIG_FILENAME,
@@ -32,6 +33,10 @@ import {
 } from "../src/lib/project-views.ts";
 
 import type { RegisteredProject } from "../src/lib/projects-registry.ts";
+import {
+  bindStandardNative,
+  runtimeEngineScope,
+} from "../src/lib/runtime-engine.ts";
 import type {
   RuntimeContainer,
   RuntimeProject,
@@ -1335,4 +1340,111 @@ test("a native-format instance whose saved store cannot be read reports no state
     state: "unknown",
     state_reason: "observation-unavailable",
   });
+});
+
+test("a live unfiltered listing observes only a verified Direct base in the selected home", async () => {
+  if (!tempDir) {
+    throw new Error("tempDir not set");
+  }
+  const home = join(tempDir, "native-home");
+  const other = join(tempDir, "other-home");
+  for (const dir of [home, other]) {
+    await mkdir(dir, { mode: 0o700 });
+  }
+  const registrations: RegisteredProject[] = [];
+  for (const name of [
+    "base",
+    "branch",
+    "foreign",
+    "ordinary",
+    "pinned",
+    "pool",
+  ]) {
+    const project = await createProject({
+      name,
+      services: ["api"],
+      configJson: JSON.stringify({
+        name,
+        ...(name === "pinned" ? { runtime: { engine: "compose" } } : {}),
+      }),
+    });
+    registrations.push(project);
+    if (name === "ordinary") {
+      continue;
+    }
+    await saveNativeProjectRun({
+      projectRoot: project.repoRoot,
+      projectDir: project.projectDir,
+      nativeHome: name === "foreign" ? other : home,
+      branch: name === "branch" ? "topic" : null,
+      run: {
+        run: "a".repeat(32),
+        owner: "b".repeat(32),
+        planId: "c".repeat(64),
+        namespace: "d".repeat(64),
+        aws: null,
+        profiles: [],
+        effectiveEnvName: null,
+        ...(name === "pool"
+          ? {}
+          : { direct: { phase: "idle" as const, boot: null } }),
+      },
+    });
+  }
+  const view = (observeNative: boolean) =>
+    runtimeEngineScope.run(
+      bindStandardNative(join(home, "runtime"), home),
+      () =>
+        buildProjectViews({
+          registryProjects: registrations,
+          runtime: [],
+          runtimeOk: true,
+          includeUnregistered: false,
+          filter: null,
+          muxSessions: [],
+          observeNative,
+        })
+    );
+  const previous = process.env.HACK_RUNTIME_BACKEND;
+  try {
+    Reflect.deleteProperty(process.env, "HACK_RUNTIME_BACKEND");
+    expect(
+      (await view(false)).every(
+        (row) => row.engineSelection?.engine === "compose"
+      )
+    ).toBe(true);
+    await withEngine("compose", async () =>
+      expect(
+        (await view(true)).every(
+          (row) => row.engineSelection?.engine === "compose"
+        )
+      ).toBe(true)
+    );
+    expect(nativeReadCount).toBe(0);
+    const live = await view(true);
+    expect(
+      live
+        .filter((v) => v.engineSelection?.engine === "native")
+        .map((v) => v.name)
+    ).toEqual(["base"]);
+    expect(live.find((v) => v.name === "base")).toMatchObject({
+      status: "running",
+      runtimeStatus: "running",
+      observation: { state: "running" },
+      engineSelection: { engine_source: "default", engine_reason: "eligible" },
+    });
+    expect(nativeReadCount).toBe(1);
+    await writeFile(
+      join(tempDir, "global.config.json"),
+      JSON.stringify({ runtime: { engine: "compose" } })
+    );
+    expect(
+      (await view(true)).every(
+        (row) => row.engineSelection?.engine === "compose"
+      )
+    ).toBe(true);
+    expect(nativeReadCount).toBe(1);
+  } finally {
+    restoreEnv("HACK_RUNTIME_BACKEND", previous);
+  }
 });

@@ -42,7 +42,6 @@ import {
   renderGlobalCaddyCompose,
   renderGlobalLoggingCompose,
 } from "../src/templates.ts";
-import { resetGumPathCacheForTests } from "../src/ui/gum.ts";
 import { restoreEnv } from "./helpers/env.ts";
 import { machineData, machineError } from "./helpers/machine-output.ts";
 import { registerScopedModuleMock } from "./helpers/scoped-module-mock.ts";
@@ -230,7 +229,6 @@ afterEach(async () => {
   for (const key of DAEMON_AUTOSTART_DENY_ENV) {
     restoreEnv(key, originalDenyEnv.get(key));
   }
-  resetGumPathCacheForTests();
 });
 
 afterAll(() => {

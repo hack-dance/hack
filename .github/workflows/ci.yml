@@ -169,12 +169,12 @@ jobs:
                     resource_e2e=true ;;
                 esac
                 case "$path" in
-                  src/*|index.ts|packages/cli/*|scripts/check-*-cli.ts|scripts/check-native-plan-clis.ts)
+                  src/*|index.ts|packages/cli/*|packages/hack-cli/*|scripts/check-*-cli.ts|scripts/check-native-plan-clis.ts)
                     relocated_cli=true ;;
                 esac
                 case "$path" in
-                  packages/runtime-core/*.md|packages/config-compiler/*.md|packages/hack-vm-agent/*.md|packages/hack-vm-protocol/*.md|packages/hack-vmm/*.md|packages/hack-image-store/*.md) ;;
-                  packages/runtime-core/*|packages/config-compiler/*|packages/relay-guest/*|packages/hack-vm-agent/*|packages/hack-vm-protocol/*|packages/hack-vmm/*|packages/hack-image-store/*|tests/models/tla/guest-execution/*)
+                  packages/runtime-core/*.md|packages/hack-cli/*.md|packages/config-compiler/*.md|packages/hack-vm-agent/*.md|packages/hack-vm-protocol/*.md|packages/hack-vmm/*.md|packages/hack-image-store/*.md) ;;
+                  packages/runtime-core/*|packages/hack-cli/*|packages/config-compiler/*|packages/relay-guest/*|packages/hack-vm-agent/*|packages/hack-vm-protocol/*|packages/hack-vmm/*|packages/hack-image-store/*|tests/models/tla/guest-execution/*)
                     linux_rust=true ;;
                 esac
                 case "$path" in
@@ -344,8 +344,8 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.compiler_hosts) }}
     runs-on: ${{ matrix.os }}
-    # Intel needs time for full compiler, schema and bundle verification.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 30 || 15 }}
+    # Share the release target between Rust CLI tests and the relocated bundles.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 35 || 25 }}
     permissions:
       contents: read
     steps:
@@ -360,6 +360,10 @@ jobs:
       - uses: ./.github/actions/ci-dependency-cache
         with:
           mode: rust
+          kind: compiler-cli
+          target: |
+            .hack-local/config-compiler-target
+            .hack-local/cli-target
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -420,13 +424,21 @@ jobs:
           # The macOS runner's default Node heap is about 2 GiB, which the CLI typecheck can exhaust.
           NODE_OPTIONS: ${{ runner.os == 'macOS' && '--max-old-space-size=4096' || '' }}
         run: bun run --cwd packages/cli typecheck
+      - name: Check the Rust CLI and terminal contracts
+        shell: bash
+        run: |
+          manifest=packages/hack-cli/Cargo.toml
+          args=(--locked --release --manifest-path "$manifest" --target-dir .hack-local/cli-target --jobs 2)
+          cargo fmt --manifest-path "$manifest" --check
+          cargo clippy "${args[@]}" --all-targets -- -D warnings
+          cargo test "${args[@]}"
       - name: Verify compiled bundle and native plans
         run: |
           bun test tests/release-download-installer.test.ts
           bun run build:release --skip-tests --out=dist/config-compiler-release
           bun scripts/check-release-config-compiler.ts dist/config-compiler-release
           bun scripts/check-release-lifecycle-supervisor.ts dist/config-compiler-release
-          bun scripts/check-config-compiler-cli.ts
+          bun scripts/check-config-compiler-cli.ts --release
           bunx ultracite check scripts/check-native-env-plan-cli.ts tests/native-env-plan-transport.test.ts tests/native-env-metadata.test.ts
           bun test tests/native-env-plan-transport.test.ts tests/native-env-metadata.test.ts tests/project-env-config.test.ts tests/project-env-metadata.test.ts
           bun scripts/check-native-env-plan-cli.ts
@@ -888,6 +900,7 @@ jobs:
       - uses: oven-sh/setup-bun@v1
         with:
           bun-version: "1.4.4"
+      - uses: dtolnay/rust-toolchain@1.97.1
       - name: Install the desktop workspace toolchain
         working-directory: apps/desktop
         run: rustup toolchain install

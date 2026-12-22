@@ -82,6 +82,10 @@ pub(super) struct Budget {
     _lock: state::Lock,
 }
 impl Budget {
+    pub(super) fn direct(&self, candidate: &Candidate) -> bool {
+        self.root == candidate.state_root.join("direct/certificate-admission")
+    }
+
     pub(super) fn open(root: &Path, owner: &str, limit: usize) -> Result<Self, CandidateError> {
         if !(1..=4096).contains(&limit) {
             return Err(refused());

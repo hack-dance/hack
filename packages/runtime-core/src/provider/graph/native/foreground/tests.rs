@@ -2148,6 +2148,121 @@ fn ready_receipt(fixture: &Fixture) -> Receipt {
     receipt
 }
 
+fn completed_command(receipt: &Receipt, action: Action) -> Reply {
+    let container = receipt.resources["container:web"].id.clone().unwrap();
+    let result = match action {
+        Action::Exec => Outcome::Exec {
+            exec: runtime::ServiceExec {
+                receipt: receipt.clone(),
+                service: "web".into(),
+                container,
+                exit_code: 17,
+                stdout_base64: "AP9B".into(),
+                stderr_base64: String::new(),
+                truncated: false,
+                stdout_dropped: 0,
+                stderr_dropped: 0,
+            },
+        },
+        _ => Outcome::OneOff {
+            one_off: runtime::ServiceRun {
+                receipt: receipt.clone(),
+                service: "web".into(),
+                member: container,
+                container: "f".repeat(64),
+                name: format!("hkn-{RUN}-oneoff-{}", "a".repeat(32)),
+                exit_code: 17,
+                stdout_base64: "AP9B".into(),
+                stderr_base64: String::new(),
+                truncated: false,
+                stdout_dropped: 0,
+                stderr_dropped: 0,
+            },
+        },
+    };
+    Reply {
+        version: 2,
+        kind: ReplyKind::NativeGraphControlReply,
+        run: RUN.into(),
+        review: receipt.review.review_id().into(),
+        result,
+    }
+}
+
+/// Use the real finite client and a synthetic authenticated owner. Verify both
+/// private request versions and the exact completion that reaches the CLI.
+#[test]
+#[cfg(feature = "environment-launcher")]
+fn managed_command_client_binds_one_private_delivery_to_one_completed_command() {
+    use crate::provider::managed_environment::{ServiceInput, receive_forwarded_for_one_off};
+    for (action, kind, version) in [
+        (Action::Exec, client::Kind::Exec, ENVIRONMENT_VERSION),
+        (Action::Run, client::Kind::OneOff, RUN_ENVIRONMENT_VERSION),
+    ] {
+        let fixture = Fixture::new();
+        let receipt = ready_receipt(&fixture);
+        let review = receipt.review.review_id();
+        let mut publication =
+            owner::Publication::bind(&fixture.candidate, &receipt.review).unwrap();
+        journal::reserve(&fixture.candidate, &receipt).unwrap();
+        let values = BTreeMap::from([("REMAP".to_owned(), "private fixture".to_owned())]);
+        let input = ServiceInput::prepare(review, RUN, "web", values.clone()).unwrap();
+        let run = |fresh: &dyn Fn() -> bool| {
+            client::execute(
+                &fixture.candidate,
+                client::Command {
+                    saved: &receipt,
+                    kind,
+                    service: "web",
+                    argv: &["tool".to_owned(), "two words".to_owned()],
+                    workdir: Some("/app"),
+                    environment: Some(&input),
+                    fresh,
+                },
+            )
+        };
+        assert!(run(&|| false).is_err());
+        assert!(publication.accept().unwrap().is_none());
+        for complete in [true, false] {
+            std::thread::scope(|scope| {
+                let caller = scope.spawn(|| run(&|| true));
+                let (mut stream, request) = taken(&publication, &receipt.review);
+                assert_eq!(request.version, version);
+                assert!(request.action == action);
+                assert!(!request.terminal_environment);
+                let managed = receive_forwarded_for_one_off(
+                    request.environment.as_ref().unwrap().as_bytes(),
+                    review,
+                    RUN,
+                    "web",
+                )
+                .unwrap();
+                assert!(managed.values()["web"] == values);
+                transport::send_marker(&stream, ACCEPTED, Duration::from_secs(1)).unwrap();
+                if complete {
+                    let reply = completed_command(&receipt, action);
+                    transport::write(&mut stream, &reply, Duration::from_secs(2)).unwrap();
+                    let output = caller.join().unwrap().unwrap();
+                    assert_eq!(output.exit_code, 17);
+                    assert_eq!(output.stdout, [0, 255, b'A']);
+                    assert!(output.stderr.is_empty());
+                } else {
+                    drop(stream);
+                    let Err(error) = caller.join().unwrap() else {
+                        panic!("lost reply confirmed a command")
+                    };
+                    assert_ne!(
+                        error.cause_code.as_deref(),
+                        Some(runtime::OWNER_COMMAND_NOT_STARTED)
+                    );
+                }
+                assert!(publication.accept().unwrap().is_none());
+            });
+        }
+        publication.finish().unwrap();
+    }
+}
+
 /// HACK-2742 review (M1): an owner started by an earlier prerelease publishes
 /// record version 4 and serves only version-2 commands. The requester sends it
 /// version 2 with no acceptance byte expected, so exec and run work as before.
@@ -2172,44 +2287,7 @@ fn an_owner_from_before_the_upgrade_still_runs_exec_and_run() {
             let (mut stream, input) = taken(&publication, &receipt.review);
             // The version an old owner validates: it would close on any other.
             assert_eq!(input.version, 2);
-            let container = receipt.resources["container:web"].id.clone().unwrap();
-            let result = match action {
-                Action::Exec => Outcome::Exec {
-                    exec: runtime::ServiceExec {
-                        receipt: receipt.clone(),
-                        service: "web".into(),
-                        container,
-                        exit_code: 17,
-                        stdout_base64: "AP9B".into(),
-                        stderr_base64: String::new(),
-                        truncated: false,
-                        stdout_dropped: 0,
-                        stderr_dropped: 0,
-                    },
-                },
-                _ => Outcome::OneOff {
-                    one_off: runtime::ServiceRun {
-                        receipt: receipt.clone(),
-                        service: "web".into(),
-                        member: container,
-                        container: "f".repeat(64),
-                        name: format!("hkn-{RUN}-oneoff-{}", "a".repeat(32)),
-                        exit_code: 17,
-                        stdout_base64: "AP9B".into(),
-                        stderr_base64: String::new(),
-                        truncated: false,
-                        stdout_dropped: 0,
-                        stderr_dropped: 0,
-                    },
-                },
-            };
-            let reply = Reply {
-                version: 2,
-                kind: ReplyKind::NativeGraphControlReply,
-                run: RUN.into(),
-                review: receipt.review.review_id().into(),
-                result,
-            };
+            let reply = completed_command(&receipt, action);
             // An old owner wrote replies with the request bound.
             transport::write(&mut stream, &reply, Duration::from_secs(2)).unwrap();
             let value = caller.join().unwrap().unwrap();

@@ -5,10 +5,12 @@
 //! `~11 ms` `exec`, `~1.7 ms` freeze / `~0.1 ms` thaw) using content-addressed EROFS layers
 //! from `hack-image-store` and `AF_VSOCK` port forwarding into Hack's `.hack` HTTPS router.
 //!
-//! Workloads requiring BuildKit / image builds remain transparently routed through Hack's
-//! `hack-vmm` pool backend (still zero `smolvm`).
+//! The project planner resolves supported Dockerfiles in a separate offline VM before
+//! compiling a service stack. Only a new project may select the pool on ineligibility.
 
 pub mod image_ingest;
+mod settle;
+pub use settle::wait_for_launch;
 pub mod stack_plan;
 
 use crate::provider::process;

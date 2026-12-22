@@ -20,6 +20,15 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(feature = "native-config-plan")]
+mod startup;
+#[cfg(feature = "native-config-plan")]
+pub use startup::StartupInput;
+mod service;
+pub use service::ServiceInput;
+
+pub(super) const TERMINAL_INPUT_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) const MAX_INPUT_BYTES: usize = 256 * 1024;
 
 type Values = BTreeMap<String, BTreeMap<String, String>>;
@@ -426,18 +435,23 @@ impl Managed {
             services: &self.values,
             files,
         };
-        // Fixed storage prevents serializer growth from leaving prior secret copies.
-        let mut bytes = Zeroizing::new(vec![0; MAX_INPUT_BYTES]);
-        let used = {
-            let mut cursor = std::io::Cursor::new(bytes.as_mut_slice());
-            serde_json::to_writer(&mut cursor, &document).map_err(|_| refused())?;
-            cursor.position() as usize
-        };
-        bytes.truncate(used);
+        let bytes = bounded_document(&document)?;
         self.remaining()?;
         Ok(bytes)
     }
 }
+/// Fixed storage prevents serializer growth from leaving prior secret copies.
+fn bounded_document(document: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, CandidateError> {
+    let mut bytes = Zeroizing::new(vec![0; MAX_INPUT_BYTES]);
+    let used = {
+        let mut cursor = std::io::Cursor::new(bytes.as_mut_slice());
+        serde_json::to_writer(&mut cursor, document).map_err(|_| refused())?;
+        cursor.position() as usize
+    };
+    bytes.truncate(used);
+    Ok(bytes)
+}
+
 /// Decode after peer and operation authorization. The caller owns and erases raw
 /// bytes; this function owns decoded values, including every rejection path.
 pub fn receive_forwarded(

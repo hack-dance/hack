@@ -1,11 +1,14 @@
 //! Guest agent library implementing v1 job supervision and the full v2 control plane
 //! (`CAP_BOOTSTRAP`, `CAP_DAEMON`, `CAP_SOCKETS`, `CAP_MEMORY`, `CAP_POWER`, `CAP_FS_NOTIFY`, `CAP_CONTAINER`).
+mod attach;
 pub mod bootstrap;
 pub mod container;
 pub mod daemon;
 pub mod fs_notify;
 pub mod jobs;
 pub mod memory;
+#[cfg(target_os = "linux")]
+mod oci_build;
 pub mod port_forward;
 pub mod power;
 pub mod sockets;
@@ -1036,6 +1039,9 @@ impl Agent {
                     },
                 );
             }
+            // ContainerAttach is valid only on a dedicated transport. Never
+            // translate it to a bounded exec on a non-streaming caller.
+            ContainerAttach { .. } => return Response::Invalid {},
             ContainerHealthProbe { .. } => {
                 let Request::ContainerHealthProbe {
                     id,
@@ -1552,6 +1558,10 @@ fn serve_fd_with_idle_timeout(
         let reply = if required != 0 && (version < 2 || capabilities & required != required) {
             Response::Invalid {}
         } else {
+            if let Request::ContainerAttach { id, pid, one_off } = message {
+                attach::serve(agent, &mut io, channel, id, pid, one_off);
+                return;
+            }
             if matches!(message, Request::InvalidatePaths { .. }) {
                 persistent_notify = true;
             }
@@ -2240,6 +2250,10 @@ fn poweroff_if_pid1() {}
 /// Entrypoint for the production guest agent binary.
 pub fn run() -> io::Result<()> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args.as_slice() == ["--oci-build"] {
+        return oci_build::run();
+    }
     let vsock_env = std::env::var("HACK_AGENT_VSOCK_PORT").ok();
     let init_env = std::env::var("HACK_AGENT_INIT").ok();
     let mode = parse_agent_mode(

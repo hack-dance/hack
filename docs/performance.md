@@ -7,20 +7,33 @@ container IDs, daemon freshness and the workload window. A healthy endpoint is n
 evidence that every project is fast. Avoid treating stopped containers, large RSS,
 or bind mounts as a cause without measuring the associated work.
 
-The CLI loads its terminal renderer only when a TUI handler is selected after
-project resolution. Help, version output and the TUI's
-non-TTY refusal keep their ordinary parser behavior without initializing OpenTUI.
-The MCP server, candidate bundle verifier and QR renderers also load only in
-the operations that use them. Nested control-plane defaults are parsed on
-demand, with fresh objects for each read. The startup tests check module
-loading in a fresh process. Measure the compiled executable separately for
-CPU, memory and latency.
+The packaged `hack` entry point is a Rust executable. It uses clap to
+select the command, then builds the arguments for that command family.
+Help and version requests do not start a runtime or open a terminal.
+Only `hack tui` enters the alternate screen. The dashboard uses Ratatui and
+Crossterm and runs the same project commands as the ordinary CLI.
+`hack log-pipe` formats stdin one line at a time in Rust. It does not
+connect to a project or start another process.
 
-Compiled executables (`bun run build`, release and candidate builds) carry a
-JavaScriptCore bytecode cache (`--bytecode --format=esm`), so a start does not parse
-the whole bundle. On the Linux build host this took `hack --version` from about
-320 ms to about 75 ms and made the executable about 22 MB larger. A source run
-(`bun index.ts`) has no such cache and is not a startup measurement.
+On supported Compose projects `hack ps` runs one bounded
+`docker compose ps --all --format json` read, including for text output.
+When the listing includes container IDs, `hack ps --json` also inspects
+the engine and images to identify architecture mismatches. Include these
+probes when measuring the dashboard or the JSON command.
+
+Some operations still run in the bundled `hack-cli-compat` executable.
+The Rust entry point hands over the original arguments before dispatch. It
+never replays an operation after sending it to the runtime. The compatibility
+executable uses Bun bytecode. Its startup cost still counts when measuring
+an installed command. A source invocation with `bun index.ts` measures a
+different program.
+
+Compare installed launchers with the same arguments, home, checkout, cache
+state and output destination. Keep first-run samples separate. Alternate
+the order of repeated pairs and record elapsed time, CPU time and peak
+resident memory for the whole process tree. A help or version benchmark
+measures startup only. Use the matched workload harness below to compare
+a running project with Compose.
 
 ## End-to-end latency baseline
 
@@ -59,6 +72,11 @@ existing short **parent** directory: the harness exclusively creates a new
 `hnp-*` child and never reuses the parent's existing project or home directories.
 The default parent is the system temporary directory, canonicalized for sockets.
 
+The harness copies only the files needed by each fixture. It sets workload
+files to `0644` and directories to `0755` in both copies so the guest user
+can read the same inputs even under `umask 077`. The run root and the copied
+`.hack` directories stay private. The source checkout is unchanged.
+
 Use `--bundle` to select a CLI and executor together, or set `--hack` and
 `--native-tool` separately. The harness passes the resolved executor to the CLI
 through `HACK_NATIVE_BINARY` and uses it directly for runtime status and teardown.
@@ -69,8 +87,13 @@ both match the report.
 Each shape starts with a fresh native home. The harness runs `native setup` in
 that home before timing the first start. For offline setup pass
 `--engine-archive <file> --network-tools-directory <directory>`. The older
-`--docker-archive` spelling is an alias for `--engine-archive`. Include
-`--builder <file>` for `multi-service` or `all` because the API builds an image.
+`--docker-archive` spelling is an alias for `--engine-archive`. For
+`multi-service` or `all`, the API also needs an image builder. Pass
+`--oci-builder <archive>` for the pinned Linux arm64 BuildKit archive used
+by Direct VM or `--builder <file>` for the shared pool's Buildx executable.
+You can supply both. The selected executor must confirm BuildKit preparation
+before the first timed build. Offline setup covers tools only. A fresh home
+still needs access to the workload images and application dependencies.
 To consent to pinned downloads instead, pass `--accept-downloads` alone.
 The dry run prints the planned setup arguments without requiring these inputs.
 Setup failure stops the run before either engine starts and leaves an
@@ -102,8 +125,21 @@ can report `started` before the application is ready. For a first-probe check,
 record the listener, HTTP status, curl exit code, fixture body and latency for
 that single request. Use retries only for diagnosis.
 
+Both engines can use the same VM executable. The report identifies the
+project engine in `nativeProjectEngine` and the VM provider in
+`detectedVmmEngine`. Outside the timer, the harness reads the saved project
+selection after first start, warm start and restart. For Direct VM, it checks
+the live boot, service set, completed initializer and published web port,
+then checks that the saved mapping is unchanged. A change of engine or
+missing proof makes the run inconclusive.
+
 Both shapes write and read back a unique Postgres value, then check it outside
-the timed interval after warm start, restart, wake and stopped-pool startup.
+the timed interval after warm start and restart. Only shared-pool runs also
+check the value after wake and stopped-pool startup. Those rows show `n/a`
+for Direct VM. Read `memory.nativeAfterDown` for the observations after
+shutdown on either engine. When no VM is observed, the VM memory summary
+is unavailable. Only shared-pool runs populate `memory.nativeIdlePoolOnly`.
+
 Both engines poll during restart so the first response from a new application
 boot can be timed before the command returns. A failed command or missing
 pre-restart boot leaves readiness inconclusive. Sleep records command return.
@@ -113,10 +149,20 @@ of the same run and containers changing from running to paused. Without that
 transition, the wake result stays inconclusive. `--port-base` selects four consecutive
 loopback ports (default 18441). Missing marker readback, old responders, timeouts and load-gate failures
 cannot qualify a successful readiness sample. Flagged samples are never used as
-a fallback. Paired comparisons use the intersection of qualified pair IDs on both
-engines; unmatched observations remain raw diagnostics. All launch modes read the
+a fallback. For each workload and paired command, the table and JSON require
+one successful observation per engine in the same round. Duplicate or
+unmatched observations remain raw diagnostics. HTTP times also require
+verified application readiness on both sides. All launch modes read the
 benchmark port, environment and network settings from the copied base Compose file.
 The harness writes each timed sample to `samples.jsonl` before reporting an error.
+A successful `ps` must list every long-running service as running or healthy.
+Both engines run `cat /app/benchmark-identity` through `exec` in the web
+container. The output must match the file in that run's project copy.
+The last 50 log lines per service must include the web boot ID observed
+over HTTP. For `hack logs --compose`, the check accepts Compose timestamps
+and requires any project prefix to match the current run.
+The harness records `outputVerified` without retaining command
+output. Older timings for `exec true` measure a different command.
 A command failure, missing proof or load violation makes the run exit nonzero.
 Check every required command in smoke tests. Preserve the first failure and
 bounded, redacted diagnostics through cleanup. Test that a failed `down` still
@@ -125,12 +171,33 @@ Inspect `inconclusive.json` and the saved samples before retrying in a fresh dir
 The `hack-native-perf-matched/1` result retains raw samples, per-pair ratios
 and distribution summaries. The table divides the two arm medians.
 
-CLI CPU, VM CPU and physical footprint have different scopes. The loop CPU
-window includes both arms and idle time. Short-lived helpers may escape the
-snapshots. Each window reports the largest footprint observed during that
-window and keeps process lifetime peaks separately. Compose VM totals include
-unrelated workloads. Its logical image sizes cannot be compared with allocated
-native home bytes. These observations cannot establish a resource ratio.
+The benchmark records CLI CPU separately from VM and helper CPU. For each
+idle window, it divides the increase in process CPU time by the time between
+the first and last process reads. Each read uses the midpoint of the host
+`ps` call on a monotonic clock. The final memory query falls outside that
+interval. The active loop uses one process table for both engines at each
+boundary. It includes both arms and idle time. `cpu.observations` contains
+the boundary and warm samples. Missing VMs, changes in the observed process
+set, unreadable counters and counter resets leave CPU usage unknown.
+Processes can start and exit between samples.
+
+Each window reports the largest footprint observed during that window and
+keeps process lifetime peaks separately. Warm startup and idle memory
+summaries exclude samples with no observed VM. A missing footprint still
+permits a separate RSS reading. Both engines use the same settling time
+and observation interval after shutdown. See `memory.nativeAfterDown` and
+`memory.composeAfterDown`.
+
+The `disk` section records the running project and the state after `down`.
+Native `totalBytes` counts allocated blocks in the runtime and CLI homes.
+The report also shows the Direct project state and the image store inside
+that total. The copied project has a separate allocation on each engine.
+Compose `engineImagesBytes` estimates logical image sizes. Different tags
+can share layers. Compose `totalBytes` is `null` because the shared VM
+cannot attribute its disk allocation to this project. A failed size lookup
+leaves the affected sum unknown. JSON uses `null` for unavailable readings
+and the table shows `n/a`. Shared VM totals can include unrelated workloads.
+These observations cannot establish a resource ratio.
 
 `scripts/benchmark-runtime-footprint.ts` runs one project on one backend and records
 what a developer waits for and what the runtime holds while idle. Run it once per

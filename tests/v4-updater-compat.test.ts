@@ -154,6 +154,16 @@ async function createV5ReleaseFixture(opts: {
     ].join("\n"),
     { mode: 0o755 }
   );
+  // A published v4 updater copies only hack. Current installation promotes
+  // hack-rust and preserves that repair-capable CLI as its sibling.
+  await writeFile(
+    join(releaseDir, "hack-rust"),
+    (await readFile(join(releaseDir, "hack"), "utf8")).replace(
+      "#!/bin/sh",
+      "#!/bin/sh\n# rust frontend"
+    ),
+    { mode: 0o755 }
+  );
   await writeFile(
     join(releaseDir, "hack-config-compiler"),
     `#!/bin/sh\n[ "$1" = --protocol ] && printf '%s\\n' '${COMPILER_PROTOCOL_REPLY}'\n`,
@@ -482,6 +492,12 @@ test("published v4.3.0/.1 updater layout omits companions, refuses PATH decoys, 
   expect(typeof manifest.completedAt).toBe("string");
   expect(manifest.installedCompilerSha256).toBe(
     sha256(await readFile(join(binDir, "hack-config-compiler")))
+  );
+  expect(manifest.installedCompatSha256).toBe(
+    sha256(await readFile(join(binDir, "hack-cli-compat")))
+  );
+  expect(await readFile(join(binDir, "hack"), "utf8")).toContain(
+    "# rust frontend"
   );
   expect(manifest.installedSupervisorSha256).toBe(
     sha256(await readFile(join(binDir, "hack-lifecycle-supervisor")))

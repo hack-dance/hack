@@ -64,10 +64,10 @@ Prepare the bundled Hack VMM runtime once for this candidate home:
 ```
 
 Setup shows file sizes, download hosts, hashes and locations, then asks once for
-consent. Read the list. It includes the image builder that `build:` services
-need; a home that an earlier build set up gains it with
-`native setup --accept-downloads` ([the image builder](setup.md#the-image-builder)).
-A matching install is checked and reused. Noninteractive
+consent. Check the list for the [pinned build tools](setup.md#the-image-builder).
+A matching release can add missing tools to an existing home with
+`native setup --accept-downloads`.
+A matching install is checked and reused. For the .38 preview, noninteractive
 `up` refuses until setup is complete; interactive `up` can offer setup with the
 same consent and continue after success. For offline inputs or an interrupted
 download, use [setup and recovery details](setup.md).
@@ -87,11 +87,51 @@ confirm runtime setup or start the VM.
 The preflight below is for a project with a Compose file. Run setup first.
 `hack upgrade check` reviews configuration but cannot establish runtime readiness.
 
-A first start also needs 58 GiB of free disk and 10 GiB of available memory
+On `next`, an Apple Silicon build with the matching Direct VM components
+can start a new, eligible Compose project without preparing the shared pool.
+Grant source access first. A writable share lets services change files in
+your checkout, including ignored files. Review the [sharing settings](setup.md#https-routes-and-source-sharing)
+and [Direct VM limits](limits.md#direct-vm-projects) before you start.
+An existing project keeps the runtime that owns its data.
+
+For a local Dockerfile, put the context inside the project and keep
+environment files outside it. A Direct VM build needs the pinned BuildKit
+archive. Its `RUN` steps must work offline. After changing the build
+inputs, use `hack down` followed by `hack up` to replace the image.
+A live `hack restart` reuses the image and refuses changed inputs.
+See [Direct VM build limits](limits.md#local-dockerfile-builds).
+
+Use `hack pull` to refresh the images for a Direct VM project while you
+have registry access. It caches the selected service images on the host,
+then the external base images needed by the selected Dockerfile targets.
+It skips inactive profiles and unused stages. A target built only from
+`scratch` needs no base image. Use `hack pull --json` to see the verified
+archives in `data.images`.
+
+With `HACK_NATIVE_BUILDS=0`, a new project with an active `build` service
+uses the shared pool for `hack pull`. A project already using a Direct VM
+stays on that engine. Unset the variable to refresh its build bases.
+
+Hack saves each tag after it verifies the corresponding archive. If the
+download or verification fails, Hack keeps the previous selection for
+that tag. An interrupted pull can leave some tags updated, even if the
+command didn't print a result. Run `hack pull` again to finish the refresh.
+If the registry rate-limits the pull (HTTP 429), Hack stops without
+retrying. Wait before running `hack pull` again.
+
+The pull leaves running services and their profile selection alone. It
+does not build images, start a VM or enroll the project. For a new project
+with a Dockerfile, prepare the [image builder](setup.md#the-image-builder)
+first. You can then use `hack up -d --offline` with the same inputs while
+the archives remain cached.
+
+The shared pool needs 58 GiB of free disk and 10 GiB of available memory on first start
 ([what the native engine needs](../install.md#what-the-native-engine-needs)).
 The same disk check can apply after an upgrade, rollback or interrupted
-stop. `hack doctor` estimates the requirement under `native start capacity`.
-`hack up` checks the VM again before using the smaller 16 GiB reserve.
+stop. The `native start capacity` check in `hack doctor` covers the shared
+pool only. An eligible [Direct VM](limits.md#direct-vm-projects) can start
+even when this check warns about free disk space. `hack up` verifies the
+pool again before using its smaller 16 GiB reserve.
 
 ```sh
 "$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project
@@ -102,8 +142,11 @@ Native `hack up` selects Compose profiles as Compose does: `--profile`, else
 else in the shell (a `COMPOSE_PROFILES` stored as a secret selects nothing).
 Preflight selects them the same way, so without `--profile` it reviews the services
 a fresh `up` starts. A run that already exists keeps the profiles it started
-with; when the env now selects others, `up` says so, and changing them means
+with. If the environment now selects other profiles, review the saved
+selection first. On the shared pool, changing it requires
 `hack down --remove-data` (this deletes the data volumes) and `hack up`.
+Direct VM projects keep the saved profiles after `hack down` and refuse
+`--remove-data`.
 Preflight reads the Compose project and lists blockers with fixes. It starts no VM or service. Continue only
 when there are no blockers **and** the report says `Runtime review: completed`.
 The runtime setup item must also say ready. In JSON, this means `ready: true`
@@ -127,11 +170,55 @@ env files native reads, which declarations refuse and how to fix them.
 "$HOME/.hack-next/bin/hack-next" logs api --no-follow --tail 50 --path /absolute/project
 ```
 
-Replace `api` with a service in your project. Start still checks images, source
+Replace `api` with a service in your project. In a terminal you can also run
+`"$HOME/.hack-next/bin/hack-next" tui --path /absolute/project` to watch
+the services and logs together. Press `?` for the keys. Selecting a service
+filters the log view. The start, stop and restart keys act on the project.
+
+Start still checks images, source
 sharing, credentials, ownership and readiness. Preflight does not prove these.
 If writable source sharing asks for consent, review the exact source roots and
 [sharing limits](full-reference.md#explicit-writable-development-source) before
 opting in. Check the app and saved data yourself; a running VM is not acceptance.
+
+### Direct VM projects in the Rust CLI
+
+A standard Apple Silicon build with the Direct VMM project runtime can
+start eligible Compose files in a dedicated VM. This applies to new Native
+projects using supported images and networks. Enable shared source in
+Native setup first. The guest runs services without Docker. Existing
+projects keep their Compose containers or Native pool data. Choosing
+another engine does not copy volumes.
+
+The CLI checks ownership **before** choosing a VM. With automatic engine
+selection, Hack may need the selected Docker daemon to identify existing
+Compose containers and volumes. Restore access if that check fails. If
+you already know which engine owns the checkout, you can select the engine
+explicitly. Check the checkout, branch and runtime home before you do.
+
+Run `hack up -d` and check `hack ps --json`. Use `hack logs api --no-follow`
+for recent output. Replace `api` with a running service name. With matching
+stream support in the Rust CLI, runtime and guest, you can also run these
+commands.
+
+| Command | What it does |
+| --- | --- |
+| `hack exec api --no-interactive -- pwd` | Run a bounded command inside the service. |
+| `hack exec api -- /bin/sh` | Open a shell when the image includes it and input and output are terminals. In `hack tui`, select the service and press `i` for the same shell. |
+| `hack run api -- pwd` | Run a separate command from the service image with a fresh writable layer. The service’s approved mounts still point to shared data. |
+
+A one-off run inherits the saved environment and profiles. Restarting or
+stopping its service ends the one-off. Older builds can refuse an
+attachment or a one-off when the guest lacks the required capability.
+With the matching builder, a Compose project can also build local images.
+See [the image builder](setup.md#the-image-builder) before the first start.
+
+Use `hack restart` to restart services in the running VM. Use `hack down`
+to stop the VM. The next start reopens named volumes in the same checkout,
+branch and Native home. If startup is interrupted, check `hack ps` before
+retrying. Hack will not replay a Direct VM operation in the shared pool.
+
+### Projects using the shared pool
 
 `hack up` starts the native VM itself when it is not running. This holds for a
 Compose-format project and for a native-format one (`hack.config.json`). In a
@@ -223,9 +310,9 @@ runtime's own code. A foreground `up` also prints each failed service's last
 output lines with managed values redacted. A detached `up` never carries service
 output, so run `hack up` without `-d` in a terminal to see them.
 
-If the Mac is short of free disk or memory, `up` is refused before the VM
-starts and says why with the numbers, for example "Free disk is 55.7 GiB; the
-first native start needs 58 GiB free". Free the space or memory in the
+If the Mac lacks the disk space or memory to start the shared pool, `up`
+reports the shortfall before booting it. For example, "Free disk is 55.7 GiB.
+The first pool start needs 58 GiB free". Free the space or memory in the
 message and retry. Keep the VM files and receipts. Hack can still reuse
 existing disks even when it asks for the full 58 GiB.
 `hack doctor` reports `native start capacity`, and
@@ -399,8 +486,14 @@ project that was never started and for one that was already stopped, so a
 teardown step can run `hack down` in every project. It is also the answer on a
 machine that selected the native engine but has no native home yet (`hack native
 setup` never ran), for a project with no native run state; `hack down` does not
-create the home. It still fails when a stop could not be confirmed or the run's
-ownership changed.
+create the home. The Rust CLI checks the run directory locally for both
+`down` and `down --recover`. If the directory is absent or contains only
+its marker, neither command needs to contact the VM. For a running project
+without host processes or hooks, `down` can ask the current owner to stop it
+directly. Hack confirms both the owner's reply and removal of the selected
+run records. A lost reply leaves the outcome unconfirmed. Hack never repeats
+a stop request automatically. A saved lease, incomplete startup or unfinished
+recovery still goes through the full stop or recovery checks.
 
 On the `next` branch, if `up` or `restart` stops a running startup process
 because its deadline expires before Hack confirms readiness, the JSON error can include
@@ -435,8 +528,19 @@ Use
 Terminal stdin and stdout are required; redirects or `HACK_NO_INTERACTIVE=1`
 select finite exec, which waits up to 30 seconds; with fresh per-command values, a command that
 finished on a busy host still returns its output and exit code. Use the matching runtime, and restart old managed-env
-launchers if requested. After an uncertain outcome, inspect
-`hack exec-sessions` and follow the
+launchers if requested.
+
+To work in your checkout instead, use `hack host shell --scope api`.
+It opens a login shell at the project root with the selected environment.
+[Choose where a command runs](../guides/run-commands.md) explains the host
+and container address settings.
+
+After an uncertain exit, run `hack exec-sessions` in the same native home.
+The listing shows the service, run and session IDs and whether the runtime
+recorded the exec. It omits command arguments and environment values.
+`hack exec-sessions --reconcile` clears only sessions with proof of exit,
+container absence or a stopped boot. If reconciliation is incomplete, it
+prints the remaining evidence and exits with status 1. Follow the
 [recovery instructions](https://github.com/hack-dance/hack/blob/5002cf87bb50686b17ceae8a4c835f524ee1b3a5/docs/guides/native-candidate.md#normal-native-exec).
 
 ### Check readiness and retry a failed start
@@ -502,6 +606,11 @@ Stop with the **same version and native home**:
 ```sh
 hack down --path /absolute/project
 ```
+
+`hack ps --json` reports `frontend: "lost"` when it can still observe the
+services and confirms the graph owner lost its original parent. `hack ps`
+prints the same warning after the service table. Neither command stops the
+project.
 
 If a foreground `up` is lost (its terminal closed or the process was killed)
 while its services run, run `hack down --recover --path /absolute/project`,

@@ -1727,7 +1727,8 @@ test("permission-only env key repairs snapshot exact bytes and mode and resume a
   await writeRegistry([a]);
   const key = join(a.repoRoot, PROJECT_ENV_KEY_FILENAME);
   const value = randomBytes(32).toString("base64url");
-  await writeFile(key, value, { mode: 0o644 });
+  await writeFile(key, value, { mode: 0o600 });
+  await chmod(key, 0o644);
   await writeFile(
     join(a.repoRoot, ".gitignore"),
     `${PROJECT_ENV_KEY_FILENAME}\n`
@@ -1817,7 +1818,8 @@ test("permission repair is never offered for tracked keys and never creates a mi
   });
   expect(missing.status).toBe("nothing-to-do");
   expect(await lstat(key).catch(() => null)).toBeNull();
-  await writeFile(key, randomBytes(32).toString("base64url"), { mode: 0o644 });
+  await writeFile(key, randomBytes(32).toString("base64url"), { mode: 0o600 });
+  await chmod(key, 0o644);
   git(a.repoRoot, ["add", "-f", PROJECT_ENV_KEY_FILENAME]);
   const report = await check();
   expect(report.plan.some((step) => step.id === "env-key-permissions")).toBe(
@@ -1840,7 +1842,8 @@ test("permission repair is never offered for tracked keys and never creates a mi
 test("linked worktrees sharing one primary key repair it once and retain a complete rollback", async () => {
   const a = await project("app-a");
   const key = join(a.repoRoot, PROJECT_ENV_KEY_FILENAME);
-  await writeFile(key, randomBytes(32).toString("base64url"), { mode: 0o644 });
+  await writeFile(key, randomBytes(32).toString("base64url"), { mode: 0o600 });
+  await chmod(key, 0o644);
   await writeFile(
     join(a.repoRoot, ".gitignore"),
     `${PROJECT_ENV_KEY_FILENAME}\n`

@@ -17,7 +17,7 @@ export function isDockerTransportName(name: string): boolean {
   return DOCKER_HELPER_NAMES.has(name);
 }
 
-const DOCKER_HELPER_NAMES: ReadonlySet<string> = new Set([
+export const DOCKER_HELPER_NAMES: ReadonlySet<string> = new Set([
   "PATH",
   "HOME",
   "USER",
@@ -75,7 +75,7 @@ export function dockerHelperEnvironment(
   return env;
 }
 
-const ENGINE_SELECTION_NAMES = [
+export const ENGINE_SELECTION_NAMES = [
   "DOCKER_TLS",
   "DOCKER_TLS_VERIFY",
   "DOCKER_CERT_PATH",

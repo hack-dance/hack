@@ -1,15 +1,17 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
   access,
   chmod,
+  copyFile,
   lstat,
   mkdtemp,
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -17,6 +19,22 @@ import {
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { nativeAuthoredProjectPs } from "../src/backends/native-authored-project-observe.ts";
+import { nativeAuthoredProjectNamespace } from "../src/backends/native-authored-project-run.ts";
+import {
+  borrowDirectHttps,
+  directHttpsRoutes,
+  observedDirectAddresses,
+} from "../src/backends/native-direct-https.ts";
+import { directPs } from "../src/backends/native-direct-observe.ts";
+import type { DirectStatus } from "../src/backends/native-direct-project.ts";
+import { ensureNativeHttpsOwner } from "../src/backends/native-https-owner.ts";
+import { nativeHttpsLeaseIdentity } from "../src/backends/native-https-owner-protocol.ts";
+import {
+  nativeHttpsOwnerRoot,
+  nativeHttpsRecordRelease,
+  nativeHttpsWriteNew,
+} from "../src/backends/native-https-owner-storage.ts";
 import { NativeHttpsStartupError } from "../src/backends/native-https-startup-failure.ts";
 import {
   captureNativeHttpsChildFailure,
@@ -31,13 +49,31 @@ import {
   verifyActiveNativeHttpsConnection,
   verifyNativeHttpsHostname,
 } from "../src/backends/native-project-https.ts";
+import { saveNativeProjectRun } from "../src/backends/native-project-run.ts";
 import {
   type invokeNativeRuntime,
   NativeRuntimeRequestError,
 } from "../src/backends/native-runtime-client.ts";
+import { answerNativeAlreadyRunning } from "../src/commands/native-up-already-running.ts";
+import { __testOnlyProjectsCommand } from "../src/commands/projects.ts";
+import {
+  type nativeAuthoredOpenTarget,
+  observeNativeAuthoredRoutes,
+} from "../src/lib/native-authored-open.ts";
+import { observeNativeProject } from "../src/lib/project-native-observation.ts";
+import {
+  buildProjectViews,
+  serializeProjectView,
+} from "../src/lib/project-views.ts";
+import { runtimeEngineScope } from "../src/lib/runtime-engine.ts";
 import { listenPublishedUnixSocket } from "../src/lib/unix-socket-publish.ts";
+import { authoredDirectEncoder } from "./helpers/authored-direct-record.ts";
 import { CURRENT_CA_PEM, OLD_CA_PEM } from "./helpers/ca-certificates.ts";
 import { expectClosedRefusal } from "./helpers/closed-refusal.ts";
+import { restoreEnv } from "./helpers/env.ts";
+import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
+
+const compiler = requireTestConfigCompiler();
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -47,7 +83,7 @@ afterEach(async () => {
 });
 const hash = (bytes: string | Buffer) =>
   createHash("sha256").update(bytes).digest("hex");
-async function fixture() {
+async function fixture(direct = false) {
   const root = await mkdtemp(join(await realpath(tmpdir()), "https-test-"));
   await chmod(root, 0o700);
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -78,6 +114,9 @@ async function fixture() {
   let wrongPeer = false;
   let peerAccepted = true;
   const peerProofCalls: string[][] = [];
+  const authorityCalls: string[][] = [];
+  let providerCalls = 0;
+  let authorityUnavailable = false;
   const events: string[] = [];
   const deps: NonNullable<
     Parameters<typeof startNativeProjectHttps>[0]["dependencies"]
@@ -86,6 +125,7 @@ async function fixture() {
     permissionPort: async () => 18_443,
     adminReady: async () => true,
     invoke: async (request) => {
+      providerCalls++;
       if (request.args[1] === "inspect-host-listener") {
         const peer = request.args.includes("--peer-port");
         if (peer) {
@@ -117,6 +157,16 @@ async function fixture() {
         events.push("0:cooperative-stop");
         children[0]?.finish(0);
         return { stopped: true, process_exit_observed: true };
+      }
+      authorityCalls.push([...request.args]);
+      const expected = direct
+        ? ["direct-vmm", "https", "inspect", "--json"]
+        : ["runtime", "managed-hostname-authority", "--json"];
+      if (
+        authorityUnavailable ||
+        request.args.join(" ") !== expected.join(" ")
+      ) {
+        throw new Error("Authority unavailable for the requested engine");
       }
       inspectCount++;
       if (authorityExited) {
@@ -175,7 +225,11 @@ async function fixture() {
       };
       children.push({ child, finish });
       if (input.pipe) {
-        expect(input.argv).toContain("serve-managed-hostnames");
+        expect(input.argv.slice(3, direct ? 6 : 5)).toEqual(
+          direct
+            ? ["direct-vmm", "https", "serve"]
+            : ["runtime", "serve-managed-hostnames"]
+        );
         server = createServer();
         servers.push(server);
         server.listen(socket, () => chmodSync(socket, 0o600));
@@ -209,6 +263,7 @@ async function fixture() {
     },
   };
   const opts = {
+    direct,
     runtime: { binary: join(root, "hack-native"), home: root },
     caddyBinary: binary,
     caddySha256: hash("synthetic executable"),
@@ -218,6 +273,11 @@ async function fixture() {
   return {
     root,
     opts,
+    authorityCalls,
+    providerCalls: () => providerCalls,
+    setUnavailable: (value: boolean) => {
+      authorityUnavailable = value;
+    },
     events,
     children,
     config: () => configText,
@@ -283,6 +343,795 @@ test("owns authority and Caddy lifetimes, writes strict routing config and prese
   await expect(
     access(join(f.root, "native-https/active-owner.json"))
   ).rejects.toThrow();
+});
+test("Direct HTTPS uses its bound authority at startup, on independent inspection and for the accepted peer", async () => {
+  const f = await fixture(true);
+  const {
+    runtime,
+    dependencies: { invoke },
+  } = f.opts;
+  await ensureNativeHttpsOwner({
+    binding: {
+      runtime,
+      frontend: { binary: process.execPath, sha256: "a".repeat(64) },
+      runtimeSha256: "b".repeat(64),
+      pool: {
+        kind: "direct",
+        owner: "a".repeat(32),
+        bootId: "12345678-1234-1234-1234-123456789abc",
+      },
+      caddyBinary: f.opts.caddyBinary,
+      caddySha256: f.opts.caddySha256,
+      httpsPort: f.opts.httpsPort,
+      certificateNameLimit: 256,
+    },
+    spawnOwner: async () => undefined,
+  });
+  const running = await startNativeProjectHttps(f.opts);
+  cleanups.push(() => running.close());
+  const owner = await inspectActiveNativeHttpsOwner({ runtime, invoke });
+  const peer = () =>
+    verifyActiveNativeHttpsConnection({
+      runtime,
+      owner,
+      peerPort: 52_341,
+      invoke,
+    });
+  await peer();
+  expect(f.peerProofCalls.length).toBe(1);
+  const before = f.authorityCalls.length;
+  f.setUnavailable(true);
+  try {
+    await expectClosedRefusal(peer(), "ownership verification failed");
+  } finally {
+    f.setUnavailable(false);
+  }
+  expect(f.authorityCalls.length).toBe(before + 1);
+  expect(f.peerProofCalls.length).toBe(1);
+  await running.close();
+  expect(f.authorityCalls.length).toBeGreaterThanOrEqual(7);
+  for (const args of f.authorityCalls) {
+    expect(args).toEqual(["direct-vmm", "https", "inspect", "--json"]);
+  }
+});
+async function borrowedFixture(branch: string | null = null) {
+  const f = await fixture(true);
+  const { runtime, caddyBinary, caddySha256, httpsPort } = f.opts;
+  const selection = { caddyBinary, caddySha256, httpsPort };
+  const original = join(f.root, "other-cli");
+  await writeFile(original, "original", { mode: 0o700 });
+  await writeFile(runtime.binary, "runtime", { mode: 0o700 });
+  const pool = {
+    kind: "direct",
+    owner: "a".repeat(32),
+    bootId: "12345678-1234-1234-1234-123456789abc",
+  } as const;
+  const configuration = await ensureNativeHttpsOwner({
+    binding: {
+      runtime,
+      pool,
+      frontend: { binary: original, sha256: hash("original") },
+      runtimeSha256: hash("runtime"),
+      ...selection,
+      certificateNameLimit: 256,
+    },
+    spawnOwner: async () => undefined,
+  });
+  const scope = {
+    projectRoot: f.root,
+    projectDir: join(f.root, ".hack"),
+    nativeHome: f.root,
+    branch,
+  };
+  const run = {
+    owner: "b".repeat(32),
+    run: "c".repeat(32),
+    namespace: nativeAuthoredProjectNamespace(scope),
+    planId: "e".repeat(64),
+    direct: { phase: "running", boot: "01234567-1234-4567-89ab-123456789abc" },
+  } as const;
+  const identity = nativeHttpsLeaseIdentity(configuration, {
+    run: run.run,
+    attempt: run.owner,
+    namespace: run.namespace,
+    planId: run.planId,
+  });
+  const root = nativeHttpsOwnerRoot(runtime.home);
+  const lease = join(root, "leases", `${identity.leaseId}.json`);
+  await nativeHttpsWriteNew(lease, identity);
+  const running = await startNativeProjectHttps(f.opts);
+  cleanups.push(() => running.close());
+  const proofs: string[][] = [];
+  const state = { valid: true, afterProof: async () => {} };
+  const invoke: typeof invokeNativeRuntime = async (req) => {
+    if (req.args[2] === "verify") {
+      proofs.push([...req.args]);
+      await state.afterProof();
+      return { verified: state.valid };
+    }
+    if (!f.opts.dependencies.invoke) {
+      throw new Error("missing listener fixture");
+    }
+    return f.opts.dependencies.invoke(req);
+  };
+  const opts = { ctx: { runtime, scope, invoke }, run, selection };
+  return {
+    f,
+    opts,
+    proofs,
+    state,
+    original,
+    lease,
+    identity,
+    configuration,
+    config: join(root, "configuration.json"),
+    proof: [
+      "direct-vmm",
+      "https",
+      "verify",
+      "acquire",
+      pool.owner,
+      pool.bootId,
+      run.namespace,
+      run.owner,
+      run.run,
+      run.planId,
+      "--json",
+    ],
+  };
+}
+
+async function addressFixture(authored?: { branch: string | null }) {
+  const fixture = await borrowedFixture(authored?.branch);
+  const { ctx, selection } = fixture.opts;
+  mkdirSync(ctx.scope.projectDir, { mode: 0o700 });
+  const run = {
+    ...fixture.opts.run,
+    profiles: [],
+    aws: null,
+    effectiveEnvName: null,
+  };
+  if (!authored) {
+    await saveNativeProjectRun({ ...ctx.scope, run });
+  }
+  const view: DirectStatus = {
+    phase: "running",
+    boot: run.direct.boot,
+    plan: run.planId,
+    running: true,
+    ready: true,
+    services: ["web"],
+    completed: [],
+    containers: [
+      {
+        id: "web",
+        state: "running",
+        pid: 12,
+        exit_code: 0,
+        memory_current_bytes: 0,
+      },
+    ],
+    forwards: [
+      { service_id: "web", host_port: 8000, guest_port: 80, published: false },
+    ],
+    routes: [{ service: "web", hostname: "web.hack", target: 80, port: 8000 }],
+  };
+  const input = {
+    selection,
+    direct: { ctx, run, view },
+    addresses: new Map([["web", ["https://web.hack"]]]),
+    composeYaml:
+      'services: {web: {labels: {caddy: web.hack, caddy.reverse_proxy: "{{upstreams 80}}"}}}',
+  };
+  return { ...fixture, input };
+}
+
+async function routedAuthoredFixture(branch: string | null) {
+  const fixture = await addressFixture({ branch });
+  const { input } = fixture;
+  const { ctx, run, view } = input.direct;
+  const { projectDir, projectRoot } = ctx.scope;
+  const store = join(projectDir, ".internal", "native-authored-runs");
+  mkdirSync(store, { recursive: true, mode: 0o700 });
+  await writeFile(join(store, ".gitignore"), "*\n", { mode: 0o600 });
+  const encode = await authoredDirectEncoder(ctx.scope);
+  const mapping = join(store, `${hash(JSON.stringify(branch))}.json`);
+  await writeFile(mapping, encode({ ...run, profiles: ["ui"] }), {
+    mode: 0o600,
+  });
+  const configure = (port: number | null) =>
+    writeFile(
+      join(projectDir, "hack.config.json"),
+      JSON.stringify({
+        schema_version: 1,
+        name: "web",
+        runtime: { engine: "native" },
+        oauth: port === null ? undefined : { enabled: true },
+        profiles: ["ui", "extra"],
+        services: {
+          web: {
+            profiles: ["ui"],
+            image: `sha256:${"d".repeat(64)}`,
+            command: { exec: ["/bin/true"] },
+          },
+        },
+        routes:
+          port === null
+            ? undefined
+            : { http: { site: { service: "web", port, hostname: "project" } } },
+      })
+    );
+  await configure(80);
+  const dev = `${branch ? `${branch}.` : ""}web.hack.local`;
+  const alias = dev.replace(".local", ".gy");
+  const live = {
+    ...view,
+    routes: [dev, alias].map((hostname) => ({
+      hostname,
+      service: "web",
+      target: 80,
+      port: 8000,
+    })),
+  };
+  let reads = 0;
+  const invoke: typeof invokeNativeRuntime = async (call) => {
+    if (call.args[1] === "project") {
+      expect(call.args).toEqual(["direct-vmm", "project", "ps", "--json"]);
+      reads++;
+      return live;
+    }
+    return await ctx.invoke(call);
+  };
+  const env = {
+    HACK_NATIVE_BINARY: ctx.runtime.binary,
+    HACK_NATIVE_HOME: ctx.runtime.home,
+    HACK_NATIVE_CADDY_BINARY: input.selection.caddyBinary,
+    HACK_NATIVE_CADDY_SHA256: input.selection.caddySha256,
+    HACK_NATIVE_HTTPS_PORT: String(input.selection.httpsPort),
+    HACK_CONFIG_COMPILER_BINARY: compiler,
+    HACK_GLOBAL_CONFIG_PATH: join(projectRoot, "global.json"),
+    XDG_CONFIG_HOME: join(projectRoot, "config"),
+  };
+  const before = Object.keys(env).map(
+    (key) => [key, process.env[key]] as const
+  );
+  cleanups.push(async () => {
+    for (const [key, value] of before) {
+      restoreEnv(key, value);
+    }
+  });
+  Object.assign(process.env, env);
+  return {
+    ...fixture,
+    configure,
+    mapping,
+    live,
+    dev,
+    alias,
+    env,
+    reads: () => reads,
+    request: { ...ctx, invoke },
+  };
+}
+
+test("authored Direct ps and open verify the exact branch host, selected alias, upstream and held run", async () => {
+  const {
+    request,
+    env,
+    configure,
+    live,
+    dev,
+    alias,
+    proofs,
+    proof,
+    mapping,
+    state,
+  } = await routedAuthoredFixture("test");
+  const observe = (
+    open?: Awaited<ReturnType<typeof nativeAuthoredOpenTarget>>
+  ) =>
+    observeNativeAuthoredRoutes(request, {
+      ps: nativeAuthoredProjectPs,
+      env,
+      open,
+    });
+  const target = await runtimeEngineScope.run(
+    { engine: "native", engine_source: "project" },
+    async () => {
+      const { tryNativeComposeOpenResult } = await import(
+        "../src/lib/native-compose-open.ts"
+      );
+      return await tryNativeComposeOpenResult({
+        cwd: request.scope.projectRoot,
+        instance: "test",
+        prefer: "dev",
+      });
+    }
+  );
+  if (target?.kind !== "authored") {
+    throw new Error("expected the selected authored target");
+  }
+  expect((await observe(target)).result.items[0]?.address).toBe(
+    `https://${dev}`
+  );
+  expect((await observe()).result.items[0]?.address).toBe(`https://${alias}`);
+  expect(proofs).toEqual([proof, proof]);
+  await configure(81);
+  expect((await observe()).route).toBeUndefined();
+  await configure(80);
+  live.routes.shift();
+  expect((await observe(target)).route).toBeUndefined();
+  expect(proofs).toEqual([proof, proof]);
+  state.afterProof = () => configure(81);
+  expect((await observe()).route).toBeUndefined();
+  expect(proofs).toEqual([proof, proof, proof]);
+  await configure(80);
+  state.afterProof = async () => {
+    const moved = `${mapping}.old`;
+    await rename(mapping, moved);
+    await copyFile(moved, mapping);
+  };
+  await expect(observe()).rejects.toThrow();
+  expect(proofs).toEqual([proof, proof, proof, proof]);
+}, 30_000);
+
+test("authored Direct detached up confirms all saved hosts and detects a newly declared route", async () => {
+  const { request, configure, live, proof, proofs, reads, mapping, env } =
+    await routedAuthoredFixture("test");
+  const { projectRoot, branch } = request.scope;
+  const original = await readFile(mapping);
+  const answer = async () => {
+    const output: string[] = [];
+    const write = spyOn(process.stdout, "write").mockImplementation(
+      (chunk: string | Uint8Array) => {
+        output.push(String(chunk));
+        return true;
+      }
+    );
+    try {
+      const code = await answerNativeAlreadyRunning({
+        native: request.runtime,
+        json: true,
+        selection: { path: projectRoot },
+        resolveAuthored: async () => ({ projectRoot, branch }),
+        resolveProject: () => Promise.reject(new Error("unexpected project")),
+        resolveBranch: () => Promise.reject(new Error("unexpected branch")),
+        authoredPs: (input) =>
+          nativeAuthoredProjectPs({ ...input, invoke: request.invoke }),
+      });
+      expect(code).toBe(0);
+      return JSON.parse(output.join("")).data;
+    } finally {
+      write.mockRestore();
+    }
+  };
+  const unverified = async () => {
+    await expect(answer()).rejects.toMatchObject({
+      code: "E_STARTUP_INCOMPLETE",
+      message: expect.stringContaining("could not confirm its HTTPS routes"),
+    });
+  };
+  const ready = { alreadyRunning: true, readiness: "ready" };
+  expect(await answer()).toMatchObject(ready);
+  expect(proofs).toEqual([proof]);
+  process.env.HACK_NATIVE_HTTPS_PORT = "19443";
+  await unverified();
+  process.env.HACK_NATIVE_HTTPS_PORT = env.HACK_NATIVE_HTTPS_PORT;
+  await configure(81);
+  await unverified();
+  await configure(80);
+  const routes = [...live.routes];
+  live.routes.shift(); // The preferred alias alone is insufficient.
+  await unverified();
+  live.routes.push(...live.routes);
+  await unverified();
+  live.routes.splice(0);
+  await unverified();
+  await configure(null);
+  expect(await answer()).toMatchObject(ready);
+  live.routes.push(...routes);
+  await unverified();
+  expect(proofs).toEqual([proof]);
+  await configure(80);
+  expect(await answer()).toMatchObject(ready);
+  expect(proofs).toEqual([proof, proof]);
+  expect(reads()).toBe(9);
+  expect(await readFile(mapping)).toEqual(original);
+}, 30_000);
+
+test("mixed authored Direct status ignores a stale registry address and rechecks the live lease on every read", async () => {
+  const { request, alias, proof, proofs, reads, lease, live, input } =
+    await routedAuthoredFixture(null);
+  const { projectRoot, projectDir } = request.scope;
+  const [base] = await buildProjectViews({
+    registryProjects: [
+      {
+        id: "1".repeat(12),
+        name: "web",
+        projectDirName: ".hack",
+        projectDir,
+        repoRoot: projectRoot,
+        createdAt: "2026-01-01T00:00:00Z",
+        devHost: "stale.hack.local",
+      },
+    ],
+    runtime: [],
+    runtimeOk: false,
+    filter: null,
+    includeUnregistered: false,
+    muxSessions: [],
+  });
+  if (!base || base.projectFormat !== "native") {
+    throw new Error("missing authored registration");
+  }
+  const engineSelection = {
+    engine: "native",
+    engine_source: "project",
+  } as const;
+  const inspect = async (inspectRoutes = true) => {
+    const observation = await runtimeEngineScope.run(engineSelection, () =>
+      observeNativeProject({
+        view: base,
+        inspectRoutes,
+        authoredPs: (opts) =>
+          nativeAuthoredProjectPs({ ...opts, invoke: request.invoke }),
+      })
+    );
+    const view = { ...base, engineSelection, observation };
+    const routes = await __testOnlyProjectsCommand.inspectProjectViewRoutes({
+      view,
+      runtimeOk: false,
+      caddyIp: null,
+      lookup: async () => ({ state: "no-answer" }),
+    });
+    const text = JSON.stringify(serializeProjectView({ ...view, routes }));
+    expect(text).not.toContain(input.direct.run.owner);
+    expect(text).not.toContain(request.runtime.binary);
+    return { state: observation.state, routes };
+  };
+  const absent = { state: "running", routes: [] } as const;
+  expect(await inspect(false)).toEqual(absent);
+  expect(proofs).toEqual([]);
+  expect(await inspect()).toMatchObject({
+    state: "running",
+    routes: [{ url: `https://${alias}`, service: "web", serving: true }],
+  });
+  expect(reads()).toBe(2);
+  expect(proofs).toEqual([proof]);
+  process.env.HACK_NATIVE_HTTPS_PORT = "19443";
+  expect(await inspect()).toEqual(absent);
+  process.env.HACK_NATIVE_HTTPS_PORT = "443";
+  await rename(lease, `${lease}.moved`);
+  expect(await inspect()).toEqual(absent);
+  live.ready = false;
+  expect(await inspect()).toEqual({ state: "degraded", routes: [] });
+  live.boot = "00000000-0000-0000-0000-000000000000";
+  expect(await inspect()).toEqual({ state: "unknown", routes: [] });
+  expect(reads()).toBe(6);
+  expect(proofs).toEqual([proof]);
+}, 30_000);
+
+test("Direct addresses require the observed boot, hostname, listener, service and HTTP upstream", async () => {
+  const { input, f, proofs, proof } = await addressFixture();
+  const before = f.providerCalls();
+  const wrong = new Map([
+    ["web", ["http://web.hack", "https://web.hack:8443", "https://other.hack"]],
+    ["other", ["https://web.hack"]],
+  ]);
+  const { direct } = input;
+  for (const change of [
+    { selection: undefined },
+    { addresses: wrong },
+    { composeYaml: input.composeYaml.replace("80", "81") },
+    { composeYaml: input.composeYaml.replace("80", "https 80") },
+    { composeYaml: input.composeYaml.replace("80", "h2c 80") },
+    { direct: { ...direct, view: { ...direct.view, boot: null } } },
+    { direct: { ...direct, view: { ...direct.view, ready: false } } },
+    { direct: { ...direct, view: { ...direct.view, containers: [] } } },
+  ]) {
+    expect((await observedDirectAddresses({ ...input, ...change })).size).toBe(
+      0
+    );
+  }
+  expect(f.providerCalls()).toBe(before);
+  expect(proofs).toEqual([]);
+  wrong.get("web")?.push("https://web.hack");
+  expect(await observedDirectAddresses({ ...input, addresses: wrong })).toEqual(
+    input.addresses
+  );
+  expect(proofs).toEqual([proof]);
+});
+
+test("Direct addresses require the runtime path that owns the HTTPS lease", async () => {
+  const { input, f, proofs, proof } = await addressFixture();
+  const { ctx } = input.direct;
+  // A second installation can read the same VM but cannot vouch for its listener.
+  const binary = join(f.root, "second-runtime");
+  await copyFile(ctx.runtime.binary, binary);
+  const other = { ...ctx, runtime: { ...ctx.runtime, binary } };
+  const before = f.providerCalls();
+  const routes = await observedDirectAddresses({
+    ...input,
+    direct: { ...input.direct, ctx: other },
+  });
+  expect(routes.size).toBe(0);
+  expect(f.providerCalls()).toBe(before);
+  expect(proofs).toEqual([]);
+  expect(await observedDirectAddresses(input)).toEqual(input.addresses);
+  expect(proofs).toEqual([proof]);
+});
+
+test("mixed status verifies the same boot once and never serializes private route evidence", async () => {
+  const { input, proofs, proof, lease } = await addressFixture();
+  const { ctx, run, view: live } = input.direct;
+  const { projectRoot, projectDir } = ctx.scope;
+  const project = {
+    id: "1".repeat(12),
+    name: "verified",
+    projectDirName: ".hack" as const,
+    projectDir,
+    repoRoot: projectRoot,
+    createdAt: "2026-01-01T00:00:00Z",
+  };
+  await writeFile(join(projectDir, "docker-compose.yml"), input.composeYaml);
+  await writeFile(
+    join(projectDir, "hack.config.json"),
+    JSON.stringify({
+      name: project.name,
+      runtime: { engine: "native" },
+    })
+  );
+  const [base] = await buildProjectViews({
+    registryProjects: [project],
+    runtime: [],
+    runtimeOk: false,
+    filter: null,
+    includeUnregistered: false,
+    muxSessions: [],
+  });
+  if (!base) {
+    throw new Error("missing registered project");
+  }
+  const engineSelection = {
+    engine: "native",
+    engine_source: "project",
+  } as const;
+  let reads = 0;
+  const observe = () =>
+    runtimeEngineScope.run(engineSelection, () =>
+      observeNativeProject({
+        view: base,
+        ps: (request) =>
+          directPs(
+            {
+              ...request,
+              invoke: async (call) => {
+                if (call.args[1] === "project") {
+                  reads++;
+                  return live;
+                }
+                return ctx.invoke(call);
+              },
+            },
+            run
+          ),
+      })
+    );
+  const env = {
+    HACK_NATIVE_BINARY: ctx.runtime.binary,
+    HACK_NATIVE_HOME: ctx.runtime.home,
+    HACK_NATIVE_CADDY_BINARY: input.selection.caddyBinary,
+    HACK_NATIVE_CADDY_SHA256: input.selection.caddySha256,
+    HACK_NATIVE_HTTPS_PORT: String(input.selection.httpsPort),
+    XDG_CONFIG_HOME: join(projectRoot, "config"),
+  };
+  const before = Object.keys(env).map(
+    (key) => [key, process.env[key]] as const
+  );
+  try {
+    Object.assign(process.env, env);
+    const observation = await observe();
+    expect(observation.state).toBe("running");
+    const view = { ...base, engineSelection, observation };
+    const inspect = () =>
+      __testOnlyProjectsCommand.inspectProjectViewRoutes({
+        view,
+        runtimeOk: false,
+        caddyIp: null,
+        lookup: async () => ({ state: "no-answer" }),
+      });
+    const routes = await inspect();
+    expect(routes).toMatchObject([
+      { url: "https://web.hack", service: "web", serving: true },
+    ]);
+    const json = JSON.stringify(serializeProjectView({ ...view, routes }));
+    expect(json).not.toContain(run.owner);
+    expect(json).not.toContain(ctx.runtime.binary);
+    expect(json).not.toContain(run.direct.boot);
+    process.env.HACK_NATIVE_HTTPS_PORT = "19443";
+    expect(await inspect()).toEqual([]);
+    process.env.HACK_NATIVE_HTTPS_PORT = env.HACK_NATIVE_HTTPS_PORT;
+    await rename(lease, `${lease}.moved`);
+    expect(await inspect()).toEqual([]);
+    expect(reads).toBe(1);
+    expect(proofs).toEqual([proof]);
+  } finally {
+    for (const [key, value] of before) {
+      restoreEnv(key, value);
+    }
+  }
+});
+
+test("Direct addresses disappear when the lease or saved run changes during verification", async () => {
+  const { input, state, proofs, proof, lease } = await addressFixture();
+  const { ctx, run } = input.direct;
+  state.afterProof = async () => rename(lease, `${lease}.moved`);
+  expect((await observedDirectAddresses(input)).size).toBe(0);
+  await rename(`${lease}.moved`, lease);
+  state.afterProof = () =>
+    saveNativeProjectRun({
+      ...ctx.scope,
+      expected: run,
+      run: { ...run, direct: { phase: "idle", boot: null } },
+    });
+  expect((await observedDirectAddresses(input)).size).toBe(0);
+  expect(proofs).toEqual([proof, proof]);
+});
+
+test("canceling Direct address inspection propagates the caller's reason", async () => {
+  const { input, state } = await addressFixture();
+  const controller = new AbortController();
+  const reason = new Error("stopped observing");
+  state.afterProof = async () => controller.abort(reason);
+  const ctx = { ...input.direct.ctx, signal: controller.signal };
+  await expect(
+    observedDirectAddresses({ ...input, direct: { ...input.direct, ctx } })
+  ).rejects.toBe(reason);
+});
+
+test("a different client can borrow the same Direct HTTPS owner without acquiring or releasing", async () => {
+  const { opts, proofs, proof, state, lease } = await borrowedFixture();
+  const before = await lstat(lease);
+  const borrowed = await borrowDirectHttps(opts);
+  expect(borrowed.httpsPort).toBe(443);
+  await borrowed.current();
+  expect(proofs).toEqual([proof, proof]);
+  expect((await lstat(lease)).ino).toBe(before.ino);
+  state.valid = false;
+  await expectClosedRefusal(borrowed.current(), "HTTPS");
+  expect(proofs).toEqual([proof, proof, proof]);
+});
+
+test("Direct HTTPS resume rejects changed selections and an already released lease before provider I/O", async () => {
+  const { opts, f, identity, configuration } = await borrowedFixture();
+  const before = f.providerCalls();
+  for (const selection of [
+    { httpsPort: 19_443 },
+    { caddyBinary: opts.ctx.runtime.binary },
+    { caddySha256: "f".repeat(64) },
+  ]) {
+    await expectClosedRefusal(
+      borrowDirectHttps({
+        ...opts,
+        selection: { ...opts.selection, ...selection },
+      }),
+      "HTTPS"
+    );
+  }
+  for (const changed of [
+    { run: "1".repeat(32) },
+    { owner: "2".repeat(32) },
+    { namespace: "3".repeat(64) },
+    { planId: "4".repeat(64) },
+  ]) {
+    await expectClosedRefusal(
+      borrowDirectHttps({
+        ...opts,
+        run: { ...opts.run, ...changed },
+      }),
+      "HTTPS"
+    );
+  }
+  await nativeHttpsRecordRelease({
+    version: 1,
+    identity,
+    binding: configuration.binding,
+    finalOwner: false,
+  });
+  await expectClosedRefusal(borrowDirectHttps(opts), "HTTPS");
+  expect(f.providerCalls()).toBe(before);
+});
+
+test.each([
+  "lease",
+  "config",
+  "original",
+] as const)("Direct HTTPS resume rejects even a byte-identical replacement of %s", async (name) => {
+  const f = await borrowedFixture();
+  const borrowed = await borrowDirectHttps(f.opts);
+  const path = f[name];
+  await rename(path, `${path}.old`);
+  await writeFile(path, await readFile(`${path}.old`), {
+    mode: name === "original" ? 0o700 : 0o600,
+    flag: "wx",
+  });
+  await expectClosedRefusal(borrowed.current(), "HTTPS");
+});
+
+test("Direct HTTPS resume rechecks the lease after the claim proof and refuses same-length owner edits", async () => {
+  const { lease, original, opts, state, proofs, proof } =
+    await borrowedFixture();
+  state.afterProof = async () => rename(lease, `${lease}.moved`);
+  await expectClosedRefusal(borrowDirectHttps(opts), "HTTPS");
+  expect(proofs).toEqual([proof]);
+  await rename(`${lease}.moved`, lease);
+  state.afterProof = async () => {};
+  const borrowed = await borrowDirectHttps(opts);
+  await writeFile(original, "replaced");
+  await expectClosedRefusal(borrowed.current(), "HTTPS");
+});
+
+test("Direct HTTPS resume requires the live authority and the exact lease contents", async () => {
+  const { f, opts, lease, identity, proofs } = await borrowedFixture();
+  f.setUnavailable(true);
+  await expectClosedRefusal(borrowDirectHttps(opts), "HTTPS");
+  f.setUnavailable(false);
+  for (const text of [
+    JSON.stringify({ ...identity, attempt: "9".repeat(32) }),
+    JSON.stringify({ ...identity, extra: true }),
+    JSON.stringify(identity).replace("{", '{"version":0,'),
+  ]) {
+    await writeFile(lease, `${text}\n`);
+    await expectClosedRefusal(borrowDirectHttps(opts), "HTTPS");
+  }
+  expect(proofs).toEqual([]);
+});
+
+test("Direct route verification covers the entire active review once", () => {
+  const service = {
+    active: true,
+    routing: { hostnames: ["web.hack"], port: 80 },
+  };
+  const routes = directHttpsRoutes({
+    services: {
+      web: service,
+      other: { ...service, active: false },
+      db: { active: true },
+    },
+  });
+  const web = { service: "web", hostname: "web.hack", target: 80, port: 8000 };
+  expect(routes.match({ routes: [web] })).toEqual(new Set(["web"]));
+  for (const rows of [
+    [],
+    [web, web],
+    [{ ...web, service: "db" }],
+    [{ ...web, target: 81 }],
+    [{ ...web, hostname: "other.hack" }],
+  ]) {
+    expect(() => routes.match({ routes: rows })).toThrow("HTTPS");
+  }
+  expect(() =>
+    directHttpsRoutes({ services: { web: service, other: service } })
+  ).toThrow("HTTPS");
+});
+
+test("an invalid shared owner binding stops inspection before either provider is queried", async () => {
+  const f = await fixture();
+  const running = await startNativeProjectHttps(f.opts);
+  cleanups.push(() => running.close());
+  const before = f.providerCalls();
+  const shared = join(f.root, "native-https/shared-owner");
+  mkdirSync(shared, { mode: 0o700 });
+  const config = join(shared, "configuration.json");
+  const inspect = () =>
+    inspectActiveNativeHttpsOwner({
+      runtime: f.opts.runtime,
+      invoke: f.opts.dependencies.invoke,
+    });
+  await expectClosedRefusal(inspect(), "ownership verification failed");
+  await writeFile(config, "{}", { flag: "wx", mode: 0o600 });
+  await expectClosedRefusal(inspect(), "ownership verification failed");
+  expect(f.providerCalls()).toBe(before);
 });
 test("owner receipt verifier refuses a replaced listener", async () => {
   const f = await fixture();

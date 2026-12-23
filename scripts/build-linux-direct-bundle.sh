@@ -31,6 +31,7 @@ case "$(uname -m)" in
   *) echo 'A Direct VM supports x86_64 and aarch64 Linux hosts' >&2; exit 69 ;;
 esac
 for file in "$libkrun" "$libkrunfw"; do
+  case "$file" in /*) ;; *) usage ;; esac
   [ -f "$file" ] || { echo "Missing library: $file" >&2; exit 66; }
 done
 if [ -e "$out" ] || [ -L "$out" ]; then
@@ -71,5 +72,14 @@ install -m 644 "$libkrunfw" "$out/lib/libkrunfw.so.5"
   sha256sum hack hack-native hack-vmm hack-image-store hack-vm-agent \
     lib/libkrun.so lib/libkrunfw.so.5 > SHA256SUMS
 )
-"$out/hack-vmm" inspect-abi --libkrun "$out/lib/libkrun.so" >/dev/null
+# Load both libraries exactly as a launch does. The exit status covers libkrun's
+# symbols, and the report says separately if its firmware can load.
+if ! report=$("$out/hack-vmm" inspect-abi --libkrun "$out/lib/libkrun.so"); then
+  echo "This libkrun cannot run on this host. Do not use $out" >&2
+  exit 65
+fi
+case "$report" in
+  *'"krunfw_loadable": true'*) ;;
+  *) echo "The firmware does not load with this libkrun. Do not use $out" >&2; exit 65 ;;
+esac
 printf '%s\n' "$out"

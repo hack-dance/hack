@@ -55,7 +55,7 @@ pub fn prepare_home(home: &std::path::Path) -> Result<(), CandidateError> {
     }
     let candidate = setup::create_home(home)?;
     let runtime = DirectVmmRuntime::resolve(&candidate)?;
-    runtime.check_host()?;
+    // Preparing a home starts no VM, and a pull may never need one.
     lifecycle::current_boot_agent(&candidate, runtime.vmm().binary())?;
     Ok(())
 }
@@ -205,9 +205,10 @@ fn preflight(
     if graph::has_pool_history(candidate, &req.scope.namespace)? {
         return Ok(false);
     }
+    let (_, https) = req.plan()?;
     Ok(req
         .compile_for(candidate, bytes, false)?
-        .is_some_and(|prepared| prepared.admitted(limits)))
+        .is_some_and(|prepared| prepared.admitted(limits, https)))
 }
 
 fn select(
@@ -218,7 +219,7 @@ fn select(
 ) -> Result<Value, CandidateError> {
     let eligible = preflight(candidate, req, bytes, limits)?;
     if !eligible
-        && limits.builds
+        && limits.builds()
         && let Some(input) = &req.input
         && plan::offers_builder(candidate, req.options(bytes)?, input)?
         && !graph::has_pool_history(candidate, &req.scope.namespace)?
@@ -270,7 +271,7 @@ fn launch(
     let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
     let (plan_id, https) = req.plan()?;
     let prepared = req.compile(candidate, bytes)?;
-    let mut prepared = prepared.filter(|p| p.admitted(Limits::current())).ok_or_else(|| {
+    let mut prepared = prepared.filter(|p| p.admitted(Limits::current(), https)).ok_or_else(|| {
         CandidateError::new("direct_project_unsupported", "This project owns direct VM data. Restore a compatible configuration before starting it.")
     })?;
     if graph::has_pool_history(candidate, &req.scope.namespace)? {

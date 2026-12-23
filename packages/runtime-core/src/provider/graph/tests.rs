@@ -624,10 +624,14 @@ fn declared_amd64_requires_the_explicit_emulation_opt_in() {
     let fixture = Fixture::new();
     let home = Fixture::new();
     let candidate = Candidate::discover(&home.0).unwrap();
+    // An amd64 host guest runs amd64 natively and never runs arm64. The pool,
+    // which owns translation, exists only where the guest is arm64.
+    let arm = crate::provider::direct_vmm::host::guest_platform().unwrap_or_default()
+        == crate::provider::image_platform::ImagePlatform::LinuxArm64;
     for (platform, opted, admitted) in [
         (None, false, true),
-        (Some("linux/arm64"), false, true),
-        (Some("linux/amd64"), false, false),
+        (Some("linux/arm64"), false, arm),
+        (Some("linux/amd64"), false, !arm),
         (Some("linux/amd64"), true, true),
         (None, true, true),
     ] {

@@ -23,6 +23,10 @@ fn receipt() -> Value {
     })
 }
 
+#[cfg_attr(
+    all(target_os = "macos", target_arch = "x86_64"),
+    ignore = "Intel Macs have no Direct VM guest"
+)]
 #[test]
 fn pull_refreshes_only_active_canonical_images_without_enrollment_or_pool() {
     const CHILD: &str = "HACK_TEST_DIRECT_REFRESH";
@@ -211,6 +215,10 @@ fn pull_refreshes_only_active_canonical_images_without_enrollment_or_pool() {
     }
 }
 
+#[cfg_attr(
+    all(target_os = "macos", target_arch = "x86_64"),
+    ignore = "Intel Macs have no Direct VM guest"
+)]
 #[test]
 fn retained_pull_reviews_images_without_requiring_a_new_launch() {
     let (_base, project, home) = fixture();
@@ -295,6 +303,10 @@ fn retained_pull_reviews_images_without_requiring_a_new_launch() {
     assert!(store.run() == Some(&kept));
 }
 
+#[cfg_attr(
+    all(target_os = "macos", target_arch = "x86_64"),
+    ignore = "Intel Macs have no Direct VM guest"
+)]
 #[test]
 fn disabling_builds_only_changes_selected_build_services() {
     const CHILD: &str = "HACK_TEST_DIRECT_NO_BUILDS";
@@ -385,6 +397,10 @@ fn disabling_builds_only_changes_selected_build_services() {
     assert!(Store::open(&project, &home, None, false).unwrap().run() == Some(&kept));
 }
 
+#[cfg_attr(
+    all(target_os = "macos", target_arch = "x86_64"),
+    ignore = "Intel Macs have no Direct VM guest"
+)]
 #[test]
 fn pull_scans_only_selected_build_targets_and_never_replays_a_changed_base() {
     for mode in [

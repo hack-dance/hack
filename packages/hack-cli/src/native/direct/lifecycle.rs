@@ -308,6 +308,16 @@ pub(super) fn run(
             ));
         }
         prepare::helpers(client.binary)?;
+        let running = existing
+            .as_ref()
+            .and_then(Store::run)
+            .is_some_and(|run| run.direct.phase == crate::saved::direct::Phase::Running);
+        if cmd.path == "up"
+            && !running
+            && let Some(reason) = super::host::boot_refusal(home)
+        {
+            return Some(super::host::refuse(cmd, &reason));
+        }
         if definition.fresh(client, build.as_ref()).is_none() {
             return (!vacant).then(|| super::closed(cmd, super::REFUSED));
         }

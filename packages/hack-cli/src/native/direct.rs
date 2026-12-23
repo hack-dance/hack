@@ -397,7 +397,7 @@ fn before_start(
             _ => return None,
         };
         Some(if before == "runtime_not_set_up" {
-            status::NOT_SET_UP
+            status::not_set_up()
         } else {
             missing
         })
@@ -578,9 +578,6 @@ fn selected(
     }
     if !host::available(exe) || host::selects_compose_project(cmd) != Some(true) {
         return unsupported_host(cmd);
-    }
-    if let Some(reason) = host::boot_refusal(cmd) {
-        return Some(host::refuse(cmd, &reason));
     }
     on_host(cmd, exe, dashboard, shell, request, delivery).or_else(|| host::refuse_pool(cmd))
 }

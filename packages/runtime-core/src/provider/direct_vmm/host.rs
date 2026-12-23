@@ -32,36 +32,54 @@ pub fn guest_platform() -> Result<ImagePlatform, CandidateError> {
 
 /// Features that still depend on one host or guest. A refused feature makes a
 /// new project ineligible before enrollment, so no VM or disk is created.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::provider) struct Limits {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::provider) struct Features {
     /// The pinned BuildKit archive and Dockerfile scan are arm64 only.
     pub builds: bool,
     /// Guest users own shared files through a macOS VirtioFS attribute.
     pub shares: bool,
+    /// The shared HTTPS owner identifies its processes through macOS.
+    pub https: bool,
+    /// Authored host processes need the macOS identity checks.
+    pub authored: bool,
 }
+
+/// The features that this host's guest has been shown to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::provider) struct Limits(Features);
 
 impl Limits {
     /// Tests of the shared planner run on every host.
     #[cfg(test)]
-    pub const ALL: Self = Self {
-        builds: true,
-        shares: true,
-    };
+    pub const ALL: Self = Self::every(true);
+
+    const fn every(allowed: bool) -> Self {
+        Self(Features {
+            builds: allowed,
+            shares: allowed,
+            https: allowed,
+            authored: allowed,
+        })
+    }
 
     fn for_target(os: &str, arch: &str) -> Self {
-        let mac = (os, arch) == ("macos", "aarch64");
-        Self {
-            builds: mac,
-            shares: mac,
-        }
+        Self::every((os, arch) == ("macos", "aarch64"))
     }
 
     pub fn current() -> Self {
         Self::for_target(std::env::consts::OS, std::env::consts::ARCH)
     }
 
-    pub fn admits(self, builds: bool, shares: bool) -> bool {
-        (self.builds || !builds) && (self.shares || !shares)
+    pub fn builds(self) -> bool {
+        self.0.builds
+    }
+
+    pub fn admits(self, needs: Features) -> bool {
+        let Self(allowed) = self;
+        (allowed.builds || !needs.builds)
+            && (allowed.shares || !needs.shares)
+            && (allowed.https || !needs.https)
+            && (allowed.authored || !needs.authored)
     }
 }
 
@@ -89,8 +107,8 @@ fn accept(report: &Report, expected: ImagePlatform) -> Result<(), CandidateError
 
 impl DirectVmmRuntime {
     /// Confirm that the paired VMM selects the same guest and can start it.
-    /// Only a new boot needs this. Status and shutdown must still work after
-    /// this user loses access to the hypervisor.
+    /// Only a new boot needs this. Status, shutdown and image pulls must still
+    /// work after this user loses access to the hypervisor.
     pub fn check_host(&self) -> Result<ImagePlatform, CandidateError> {
         let expected = guest_platform()?;
         let mut command = process::clean_command(self.vmm().binary());
@@ -137,17 +155,25 @@ mod tests {
 
     #[test]
     fn unproven_features_are_refused_outside_apple_silicon() {
+        let needs = |index: usize| Features {
+            builds: index == 0,
+            shares: index == 1,
+            https: index == 2,
+            authored: index == 3,
+        };
         let mac = Limits::for_target("macos", "aarch64");
-        assert!(mac.admits(true, true));
+        assert_eq!(mac, Limits::ALL);
+        assert!((0..4).all(|index| mac.admits(needs(index))));
         for (os, arch) in [
             ("linux", "x86_64"),
             ("linux", "aarch64"),
             ("macos", "x86_64"),
         ] {
             let limits = Limits::for_target(os, arch);
-            assert!(limits.admits(false, false));
-            assert!(!limits.admits(true, false));
-            assert!(!limits.admits(false, true));
+            assert!(limits.admits(Features::default()));
+            for index in 0..4 {
+                assert!(!limits.admits(needs(index)), "{os} {arch} {index}");
+            }
         }
     }
 

@@ -11,7 +11,7 @@ use crate::{
     },
     provider::direct_vmm::{
         PortForwardMapping, ServiceHealthTiming, ServiceMountSpec,
-        host::{Limits, guest_platform},
+        host::{Features, Limits, guest_platform},
         stack_plan::{
             StackHttpProbe, canonical_oci_stop_signal, user_spec_requests_root,
             validate_service_health_timing,
@@ -74,8 +74,13 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    pub(super) fn admitted(&self, limits: Limits) -> bool {
-        limits.admits(!self.builds.is_empty(), !self.shares.is_empty())
+    pub(super) fn admitted(&self, limits: Limits, https: bool) -> bool {
+        limits.admits(Features {
+            builds: !self.builds.is_empty(),
+            shares: !self.shares.is_empty(),
+            https,
+            authored: !matches!(self.review, Review::Compose(_)),
+        })
     }
 
     /// Source files behind a live bind can change. The guest can even create

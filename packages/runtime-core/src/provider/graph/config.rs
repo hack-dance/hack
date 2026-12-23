@@ -1,5 +1,6 @@
 use super::*;
 use crate::project::{execution::Graph, inputs::ExecutionInputs};
+use crate::provider::image_platform::ImagePlatform;
 use std::collections::BTreeSet;
 
 /// Common bounded container isolation. Input-family lowering owns all overrides;
@@ -537,10 +538,11 @@ fn declared_configuration(
                 "Remove logging or use json-file, local or none. Native retains bounded container logs; use hack logs.",
             );
         }
-        if service.platform.as_deref().is_some_and(|p| {
-            !(["linux/arm64", "linux/arm64/v8"].contains(&p)
-                || (p == "linux/amd64" && service.amd64_emulation.is_some()))
-        }) {
+        if service
+            .platform
+            .as_deref()
+            .is_some_and(|p| !admits_platform(host_guest(), p, service.amd64_emulation.is_some()))
+        {
             refuse(
                 "platform",
                 "The service platform is not admitted by this graph driver.",
@@ -1222,6 +1224,48 @@ pub(super) fn endpoint_aliases_present(service: &str, compiled: &Value, observed
                 .as_array()
                 .is_some_and(|compiled| compiled.iter().all(|alias| observed.contains(alias)))
     })
+}
+
+/// The guest this host runs. Hosts without one keep the arm64 rule, since the
+/// shared pool is the only engine whose plans they can still review.
+fn host_guest() -> ImagePlatform {
+    crate::provider::direct_vmm::host::guest_platform().unwrap_or_default()
+}
+
+/// Translation is an arm64 pool feature. An amd64 guest runs amd64 images on
+/// its own CPU and can never run an arm64 image.
+fn admits_platform(guest: ImagePlatform, declared: &str, emulation: bool) -> bool {
+    guest.matches_name(declared)
+        || (guest == ImagePlatform::LinuxArm64
+            && emulation
+            && ImagePlatform::LinuxAmd64.matches_name(declared))
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn a_declared_platform_must_suit_the_host_guest() {
+        let (arm, amd) = (ImagePlatform::LinuxArm64, ImagePlatform::LinuxAmd64);
+        for (guest, declared, emulation, admitted) in [
+            (arm, "linux/arm64", false, true),
+            (arm, "linux/arm64/v8", false, true),
+            (arm, "linux/amd64", false, false),
+            (arm, "linux/amd64", true, true),
+            (amd, "linux/amd64", false, true),
+            (amd, "linux/arm64", false, false),
+            (amd, "linux/arm64", true, false),
+            (amd, "linux/arm64/v8", false, false),
+        ] {
+            assert_eq!(
+                admits_platform(guest, declared, emulation),
+                admitted,
+                "{declared} on {}",
+                guest.name()
+            );
+        }
+    }
 }
 
 #[cfg(test)]

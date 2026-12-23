@@ -1485,18 +1485,32 @@ pub(crate) fn probe_process_start_token(pid: u32) -> ProcessTokenProbe {
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return ProcessTokenProbe::Unavailable;
     };
+    parse_process_stat(&stat)
+}
+
+/// Linux reports the thread group leader's state for the whole process. A VMM
+/// worker's leader can exit while a vCPU thread still tears down the guest and
+/// holds the worker's descriptors and socket locks. Only a zombie without other
+/// threads has released them.
+#[cfg(any(target_os = "linux", test))]
+fn parse_process_stat(stat: &str) -> ProcessTokenProbe {
     let Some((_, after_comm)) = stat.rsplit_once(") ") else {
         return ProcessTokenProbe::Unavailable;
     };
-    let mut fields = after_comm.split_whitespace();
-    let Some(state) = fields.next() else {
-        return ProcessTokenProbe::Unavailable;
+    // The first value is field 3, so field N has index N - 3.
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    let number = |field: usize| {
+        fields
+            .get(field - 3)
+            .and_then(|raw| raw.parse::<u64>().ok())
     };
-    if matches!(state, "Z" | "X" | "x") {
-        return ProcessTokenProbe::ZombieOrDead;
+    match fields.first() {
+        Some(&"Z") if number(20).is_some_and(|threads| threads > 1) => {}
+        Some(&("Z" | "X" | "x")) => return ProcessTokenProbe::ZombieOrDead,
+        Some(_) => {}
+        None => return ProcessTokenProbe::Unavailable,
     }
-    // Field 3 is `state` (consumed above), so field 22 (`starttime`) is index 18 remaining.
-    match fields.nth(18).and_then(|raw| raw.parse::<u64>().ok()) {
+    match number(22) {
         Some(starttime) if starttime != 0 => ProcessTokenProbe::Running(starttime),
         _ => ProcessTokenProbe::Unavailable,
     }
@@ -3984,6 +3998,32 @@ mod tests {
             allow_hosts: vec!["registry-1.docker.io".to_owned(), "*.github.com".to_owned()],
             allow_cidrs: vec!["10.0.0.0/8".to_owned(), "2001:db8::/32".to_owned()],
             rosetta: true,
+        }
+    }
+
+    #[test]
+    fn a_zombie_leader_is_alive_until_its_last_thread_exits() {
+        let stat = |state: &str, threads: u32| {
+            format!(
+                "42 (hack-vmm) x) {state} 1 42 42 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 {threads} 0 9876 0 0"
+            )
+        };
+        for (state, threads, expected) in [
+            ("S", 5, ProcessTokenProbe::Running(9876)),
+            ("R", 1, ProcessTokenProbe::Running(9876)),
+            ("Z", 2, ProcessTokenProbe::Running(9876)),
+            ("Z", 1, ProcessTokenProbe::ZombieOrDead),
+            ("Z", 0, ProcessTokenProbe::ZombieOrDead),
+            ("X", 2, ProcessTokenProbe::ZombieOrDead),
+        ] {
+            assert_eq!(
+                parse_process_stat(&stat(state, threads)),
+                expected,
+                "{state} {threads}"
+            );
+        }
+        for invalid in ["", "42 (hack-vmm) ", "42 (hack-vmm) S 1 2"] {
+            assert_eq!(parse_process_stat(invalid), ProcessTokenProbe::Unavailable);
         }
     }
 

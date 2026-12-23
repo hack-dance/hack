@@ -5,7 +5,7 @@ use super::{Engine, Invocation, Path, Project, config, definition, output};
 use hack_vmm::host::{DirectHost, Hypervisor};
 use std::{io, process::ExitCode};
 
-const POOL_ONLY: &str = "This project or option needs the shared Native VM, which requires Apple Silicon macOS. A Direct VM on Linux runs hack.config.json projects with registry images, without builds, volumes or bind mounts. No runtime was started. To use Docker instead, run with HACK_RUNTIME_BACKEND=compose.";
+const POOL_ONLY: &str = "This project or option needs the shared Native VM, which requires Apple Silicon macOS. A Direct VM on Linux runs hack.config.json projects with registry images, without builds, volumes, bind mounts or Hack HTTPS routes. No runtime was started. To use Docker instead, run with HACK_RUNTIME_BACKEND=compose.";
 
 /// Both Native engines are available. This is the only host with a fallback
 /// from a Direct VM to the shared pool.
@@ -23,15 +23,25 @@ pub(crate) fn available(exe: &Path) -> bool {
             || (!crate::settings::pending_candidate() && crate::native::bundled(exe).is_some()))
 }
 
-/// Only a new boot opens the hypervisor. Status, logs and shutdown of a
-/// running VM must not depend on access that the user has since lost.
-pub(super) fn boot_refusal(cmd: &Invocation) -> Option<String> {
-    if cmd.path != "up" {
-        return None;
-    }
+/// `hack-vmm` accepts Unix socket paths of at most 103 bytes, and each stack
+/// keeps its sockets in a directory below the runtime home.
+const SOCKET_SUFFIX: &str = "/.hack-local/run/hack-vmm/stacks/d0123456789abcdef/control.sock";
+const SOCKET_LIMIT: usize = 103;
+
+/// Explain a host that cannot start a new VM. A running VM needs none of this,
+/// so status, logs, shutdown and a repeated up never call it. The runtime
+/// checks the hypervisor again before it boots.
+pub(super) fn boot_refusal(home: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
     let host = DirectHost::current().ok()?;
     if host.hypervisor != Hypervisor::Kvm {
         return None;
+    }
+    if home.as_os_str().as_bytes().len() + SOCKET_SUFFIX.len() > SOCKET_LIMIT {
+        return Some(format!(
+            "The native home path is too long for the VM's Unix sockets. Set HACK_NATIVE_HOME to an absolute path of at most {} bytes. No VM was started.",
+            SOCKET_LIMIT - SOCKET_SUFFIX.len()
+        ));
     }
     host.check_access().err().map(|error| {
         format!(
@@ -53,18 +63,14 @@ pub(super) fn selects_compose_project(cmd: &Invocation) -> Option<bool> {
     )
 }
 
-/// Answer a Native project command that the Direct VM did not take. Other
-/// projects and commands keep their existing handler.
+/// Answer a project command that the Direct VM did not take. The caller has
+/// already selected Native for this invocation. Do not select an engine again,
+/// because an edited configuration could then start Compose instead.
 pub(super) fn refuse_pool(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
     if !matches!(
         cmd.path.as_str(),
         "up" | "down" | "restart" | "ps" | "logs" | "exec" | "run" | "pull" | "open" | "status"
     ) {
-        return None;
-    }
-    // An unreadable or changed selection keeps its own diagnostics. Every
-    // later handler selects the engine again and refuses Native on this host.
-    if selects_compose_project(cmd) != Some(true) {
         return None;
     }
     if let Some(message) = crate::project::lifecycle_options(cmd, true) {

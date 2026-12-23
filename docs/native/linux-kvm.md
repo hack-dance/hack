@@ -14,7 +14,7 @@ therefore selects the guest and the only image platform it can run:
 | Host | Hypervisor | Guest images | Project commands | Evidence |
 | --- | --- | --- | --- | --- |
 | macOS arm64 | Hypervisor.framework | `linux/arm64` | Direct VM and shared pool | Existing qualification |
-| Linux x86_64 | KVM | `linux/amd64` | Direct VM only | Component trials below. The project commands have automated tests but no recorded guest run yet. |
+| Linux x86_64 | KVM | `linux/amd64` | Direct VM only | Live project cycles and component trials below. |
 | Linux arm64 | KVM | `linux/arm64` | Direct VM only | Cross-compiled and linted. No guest has run. |
 | macOS x86_64 | None | None | Refused | libkrun has no Hypervisor.framework backend for Intel Macs |
 
@@ -26,7 +26,7 @@ Four checks protect a start. The runtime and `hack-vmm` must select the same gue
 The cached image must record that platform. The staged agent's ELF header must
 name that CPU. After boot, the agent must report the same architecture before any
 service starts. Checks that need the hypervisor apply only to a new boot, so
-`hack ps`, `hack logs` and `hack down` still work after access is lost.
+`hack ps`, `hack logs`, `hack pull` and `hack down` still work after access is lost.
 
 An Intel Mac needs a different VMM backend, not another entry in this table.
 Virtualization.framework can boot an x86_64 Linux guest with virtio block, VirtioFS
@@ -35,20 +35,42 @@ have to replace the `KrunApi` launch and control-socket operations.
 
 ## Run a project
 
-Build libkrun and its firmware as described below, then assemble a private bundle.
-The script installs nothing and starts no VM:
+Build libkrun, supply its firmware, then assemble a private bundle. Neither script
+installs anything or starts a VM:
 
 ```sh
+scripts/build-linux-libkrun.sh /absolute/new/libkrun
 scripts/build-linux-direct-bundle.sh /absolute/new/bundle \
-  --libkrun /absolute/path/to/libkrun.so --libkrunfw /absolute/path/to/libkrunfw.so.5
+  --libkrun /absolute/new/libkrun/libkrun.so \
+  --libkrunfw /absolute/path/to/libkrunfw.so.5.5.0
 ```
+
+The first script builds the libkrun commit that the macOS provider recipe pins, with
+Hack's patch and one later upstream fix, `39cd605e05e18541f23e153b339f5d184d0828f5`.
+**That fix is required on x86_64.** The firmware splits guest memory into regions that
+touch. Without the fix, libkrun drops a disk read that crosses such a boundary, and the
+service that needs it waits forever. Before the fix, 5 of 30 boots stalled in one
+baseline run.
+
+The qualified firmware is `lib/libkrunfw.so.5.5.0` (guest Linux 6.18.60) from the
+[smolvm v1.35.4](https://github.com/smol-machines/smolvm/releases/tag/v1.35.4) archive
+`smolvm-1.35.4-linux-x86_64.tar.gz`:
+
+| File | SHA-256 |
+| --- | --- |
+| Archive | `1099f272c1dedba1b02ebe4bed0ee29912e977e6715eb1f85dbe74d99fe33c71` |
+| `lib/libkrunfw.so.5.5.0` | `5623a0dcfb2c3184bd047ccf07750b2844f892ff1a4c5e3fc88bb9224891cfba` |
+
+Do not use that archive's own `libkrun.so`. It needs a virgl library that the archive
+does not contain, and the bundle script refuses it.
 
 Select Native for the project with `"runtime": {"engine": "native"}` in
 `.hack/hack.config.json`. The default on Linux is still Compose. Use private homes so
-that the trial cannot read or change your normal Hack state:
+that the trial cannot read or change your normal Hack state. `HACK_NATIVE_HOME` can be
+at most 40 bytes, because the VM's Unix sockets are stored below it:
 
 ```sh
-export HACK_HOME=/absolute/workspace/home HACK_NATIVE_HOME=/absolute/workspace/native
+export HACK_HOME=/var/tmp/hack-trial/home HACK_NATIVE_HOME=/var/tmp/hack-trial/native
 export HACK_NATIVE_SHARED_SOURCE=1
 /absolute/new/bundle/hack up --detach
 /absolute/new/bundle/hack ps
@@ -68,6 +90,29 @@ refused on Linux before anything is enrolled:
 - Authored `hack.project.json` projects. Their host processes need macOS identity
   checks.
 - Hack's HTTPS routes. Published ports on `127.0.0.1` do not need them.
+
+### December 23, 2026 project cycles
+
+Linux 7.3.6 x86_64, Intel i9-10850K, two vCPUs and 2 GiB of guest memory. The
+project had a Redis service with a health check and a Bun service that used it, both
+from `linux/amd64` registry images without shares. The guest had no dockerd.
+
+| Check | Result |
+| --- | --- |
+| `up --detach`, HTTP response, `down` | 30 of 30 cycles, then 20 of 20 on a bundle rebuilt with both scripts. No process or socket was left behind. |
+| `hack-vmm stack` boot and HTTP response | 200 of 200 boots, before the rebuild and with the same libkrun source |
+| `up --detach` with cached images | 1.9 s in one run |
+| `exec` as the image's unprivileged user, `logs`, in-place `restart` | Passed |
+
+These runs do not cover arm64, shares, builds, HTTPS routes or other hosts.
+
+One recovery case fails. If `hack up` is killed with `SIGKILL` while it holds the
+project lock, later `up` and `down` commands refuse and the VM keeps running. The lock
+for a `hack.config.json` project is an empty directory that does not record its owner,
+so no later command can prove that the owner has exited. The code is the same on every
+host. After confirming that no `hack` command still runs for the project, remove its
+empty `.hack/.internal/native-runs/*.restart.lock.operation` directory and run
+`hack down`. Data and later starts were intact after this in the trial.
 
 ## Prerequisites and build
 

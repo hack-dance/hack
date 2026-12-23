@@ -344,9 +344,9 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.compiler_hosts) }}
     runs-on: ${{ matrix.os }}
-    # The compiler, CLI tests and relocated bundle share a target, but the
-    # cold Intel CLI build alone can exceed 15 minutes before installation.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 60 || 40 }}
+    # Cold builds reached bundle verification after 38 minutes on Apple
+    # Silicon and were still running CLI tests after an hour on Intel.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 90 || matrix.platform == 'darwin' && 60 || 40 }}
     permissions:
       contents: read
     steps:

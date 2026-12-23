@@ -344,9 +344,9 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.compiler_hosts) }}
     runs-on: ${{ matrix.os }}
-    # The compiler, CLI tests and relocated bundle share a target, but the
-    # cold Intel CLI build alone can exceed 15 minutes before installation.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 60 || 40 }}
+    # Cold macOS runs spent up to 33 min (Intel 51) reaching test execution.
+    # Allow for tests, the separately versioned release CLI and installed plans.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 90 || matrix.platform == 'darwin' && 60 || 40 }}
     permissions:
       contents: read
     steps:
@@ -359,9 +359,11 @@ jobs:
           components: rustfmt, clippy
       - uses: ./.github/actions/ci-dependency-cache
       - uses: ./.github/actions/ci-dependency-cache
+        id: compiler-cache
         with:
           mode: rust
           kind: compiler-cli
+          save: ${{ runner.os == 'macOS' && 'manual' || 'post' }}
           target: |
             .hack-local/config-compiler-target
             .hack-local/cli-target
@@ -426,14 +428,27 @@ jobs:
           NODE_OPTIONS: ${{ runner.os == 'macOS' && '--max-old-space-size=4096' || '' }}
         run: bun run --cwd packages/cli typecheck
       - run: bash scripts/setup-cli-zig.sh
-      - name: Check the Rust CLI and terminal contracts
+      - name: Check the Rust CLI
         shell: bash
+        env:
+          SAVE_KEY: ${{ steps.compiler-cache.outputs.save-key }}
         run: |
           manifest=packages/hack-cli/Cargo.toml
           args=(--locked --release --manifest-path "$manifest" --target-dir .hack-local/cli-target --jobs 2)
           cargo fmt --manifest-path "$manifest" --check
           cargo clippy "${args[@]}" --all-targets -- -D warnings
-          cargo test "${args[@]}"
+          # Finish building before saving. A job timeout can prevent any post-job save.
+          if [[ -n "$SAVE_KEY" ]]; then
+            cargo test "${args[@]}" --no-run
+          fi
+      - name: Save compiled dependencies before running the contracts
+        if: steps.compiler-cache.outputs.save-key != ''
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.compiler-cache.outputs.save-key }}
+          path: ${{ steps.compiler-cache.outputs.paths }}
+      - name: Test the Rust CLI and terminal contracts
+        run: cargo test --locked --release --manifest-path packages/hack-cli/Cargo.toml --target-dir .hack-local/cli-target --jobs 2
       - name: Verify compiled bundle and native plans
         run: |
           bun test tests/release-download-installer.test.ts

@@ -10,6 +10,16 @@ inputs:
   target:
     description: Cargo target directory to retain
     default: .hack-local/config-compiler-target
+  save:
+    description: Save native data after success (post) or let the caller save after compilation (manual)
+    default: post
+outputs:
+  save-key:
+    description: Original key for a manual save on a trusted cache miss
+    value: ${{ steps.image.outputs.save == 'manual' && steps.restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-primary-key || '' }}
+  paths:
+    description: Native paths used for both restore and manual save
+    value: ${{ steps.image.outputs.paths }}
 runs:
   using: composite
   steps:
@@ -24,26 +34,30 @@ runs:
       if: inputs.mode == 'rust'
       id: image
       shell: bash
+      env:
+        SAVE: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main'))) && inputs.save || 'none' }}
+        CACHE_PATHS: |
+          ~/.cargo/registry
+          ~/.cargo/git/db
+          ${{ inputs.target }}
+          ${{ runner.temp }}/ci-zig-cache
       run: |
-        printf 'image=%s\n' "${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+        {
+          printf 'image=%s\n' "${ImageOS:-unknown}"
+          printf 'save=%s\n' "$SAVE"
+          printf 'paths<<EOF\n%s\nEOF\n' "$CACHE_PATHS"
+        } >> "$GITHUB_OUTPUT"
         printf 'CARGO_INCREMENTAL=0\nZIG_GLOBAL_CACHE_DIR=%s/ci-zig-cache\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-    - name: Restore Cargo and Zig build data on pull requests
-      if: inputs.mode == 'rust' && github.event_name == 'pull_request'
+    - name: Restore Cargo and Zig build data without a post-job save
+      if: inputs.mode == 'rust' && (github.event_name == 'pull_request' || steps.image.outputs.save == 'manual')
+      id: restore
       uses: actions/cache/restore@v4
       with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git/db
-          ${{ inputs.target }}
-          ${{ runner.temp }}/ci-zig-cache
+        path: ${{ steps.image.outputs.paths }}
         key: ci-native-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.image }}-${{ inputs.kind }}-rust1.97.1-zig0.15.2-${{ hashFiles('mise.toml', 'packages/**/Cargo.lock') }}
     - name: Cache Cargo and Zig build data on trusted events
-      if: inputs.mode == 'rust' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+      if: steps.image.outputs.save == 'post'
       uses: actions/cache@v4
       with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git/db
-          ${{ inputs.target }}
-          ${{ runner.temp }}/ci-zig-cache
+        path: ${{ steps.image.outputs.paths }}
         key: ci-native-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.image }}-${{ inputs.kind }}-rust1.97.1-zig0.15.2-${{ hashFiles('mise.toml', 'packages/**/Cargo.lock') }}

@@ -265,6 +265,12 @@ fn a_rewritten_branch_file_after_the_probe_never_runs_or_replays() {
 
 pub(super) fn linked(f: &Fixture) -> PathBuf {
     git(&f.path, &["init", "-q", "-b", "main"]);
+    // Git templates can omit the exclude file or install it as executable.
+    let info = f.path.join(".git/info");
+    fs::create_dir_all(&info).unwrap();
+    let exclude = info.join("exclude");
+    fs::write(&exclude, "# fixture\n").unwrap();
+    fs::set_permissions(&exclude, fs::Permissions::from_mode(0o644)).unwrap();
     git(
         &f.path,
         &["add", ".hack/hack.config.json", ".hack/docker-compose.yml"],
@@ -318,11 +324,20 @@ fn implicit_selection_updates_the_common_exclude_and_only_the_linked_checkout() 
 
 #[test]
 fn a_group_writable_git_exclude_is_handed_off_before_any_edit() {
+    assert_exclude_handoff(0o664);
+}
+
+#[test]
+fn an_executable_git_exclude_is_handed_off_before_any_edit() {
+    assert_exclude_handoff(0o755);
+}
+
+fn assert_exclude_handoff(mode: u32) {
     let f = routed();
     let root = linked(&f);
     let exclude = f.path.join(".git/info/exclude");
     let before = fs::read(&exclude).unwrap();
-    fs::set_permissions(&exclude, fs::Permissions::from_mode(0o664)).unwrap();
+    fs::set_permissions(&exclude, fs::Permissions::from_mode(mode)).unwrap();
     let out = cmd(&f, "0")
         .current_dir(&root)
         .env("HOME", &root)
@@ -330,8 +345,12 @@ fn a_group_writable_git_exclude_is_handed_off_before_any_edit() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(42), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("transfers")).unwrap(),
+        "transfer\n"
+    );
     assert_eq!(fs::read(&exclude).unwrap(), before);
-    assert_eq!(exclude.metadata().unwrap().mode() & 0o7777, 0o664);
+    assert_eq!(exclude.metadata().unwrap().mode() & 0o7777, mode);
     assert!(!root.join("calls").exists());
     assert!(!root.join(".hack/.branch").exists() && !root.join(".hack/.internal").exists());
 }

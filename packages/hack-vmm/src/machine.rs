@@ -1517,6 +1517,40 @@ pub(crate) fn host_boot_id() -> Result<Option<String>, VmmError> {
     Ok(None)
 }
 
+/// Whether a process shows that it is the named internal worker. It must have
+/// been started with exactly these consecutive arguments, and hold this file in
+/// the stack's private directory open. A reused PID can show neither. An
+/// unreadable process shows nothing.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_shows_role(pid: u32, role: &[&std::ffi::OsStr], owned: &Path) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+    let started = !role.is_empty()
+        && args.windows(role.len()).any(|window| {
+            window
+                .iter()
+                .zip(role)
+                .all(|(arg, want)| *arg == want.as_bytes())
+        });
+    let Ok(file) = fs::symlink_metadata(owned) else {
+        return false;
+    };
+    if !started || !file.is_file() {
+        return false;
+    }
+    let Ok(open) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    // Following a descriptor's link reports the open file itself.
+    open.flatten().any(|entry| {
+        fs::metadata(entry.path())
+            .is_ok_and(|held| held.dev() == file.dev() && held.ino() == file.ino())
+    })
+}
+
 /// Linux reports the thread group leader's state for the whole process. A VMM
 /// worker's leader can exit while a vCPU thread still tears down the guest and
 /// holds the worker's descriptors and socket locks. Only a zombie without other

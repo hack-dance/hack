@@ -24,6 +24,8 @@ mod private_input;
 pub use http_readiness::StackHttpProbe;
 mod startup_rollback;
 
+#[cfg(target_os = "linux")]
+use crate::machine::{inspect_verified_process_state, process_shows_role};
 use crate::{
     VmmError,
     config::{
@@ -682,9 +684,121 @@ impl StackState {
         }
     }
 
+    /// A Linux record without a host boot can predate a reboot. Its PID and start
+    /// time may then describe an unrelated process, so they prove nothing alone.
+    /// A process that is gone needs no proof. One that matches must also show
+    /// that it serves this stack, or the record stays as it is.
+    #[cfg(target_os = "linux")]
+    fn adopt_unbound_processes(
+        &mut self,
+        state_dir: &Path,
+        current: Option<&str>,
+    ) -> Result<(), VmmError> {
+        use std::ffi::OsStr;
+        if self.host_boot_id.is_some() {
+            return Ok(());
+        }
+        let spec = state_dir.join("proxy-spec.json");
+        let worker = [
+            OsStr::new("--internal-vmm-stack-worker"),
+            OsStr::new("--state-dir"),
+            state_dir.as_os_str(),
+        ];
+        let proxy = [
+            OsStr::new("--internal-vmm-port-proxy"),
+            OsStr::new("--spec"),
+            spec.as_os_str(),
+        ];
+        let settle = |pid: u32, token: u64, role: &[&OsStr], file: &str| {
+            // Only an unreadable identity can still settle. Do not delay a live one.
+            let state = match inspect_verified_process_state(pid, token) {
+                VerifiedProcessState::Unknown => settled_process_state(pid, token),
+                known => known,
+            };
+            classify_unbound(state, || {
+                // Read the evidence between two identity checks.
+                process_shows_role(pid, role, &state_dir.join(file))
+                    && verify_process_alive(pid, token)
+            })
+        };
+        let mut proven = false;
+        // A worker without a start token has its own path, which never signals.
+        if self.worker_start_token != 0 {
+            match settle(
+                self.worker_pid,
+                self.worker_start_token,
+                &worker,
+                ".agent.sock.lock",
+            ) {
+                Unbound::Gone => self.worker_start_token = FOREIGN_BOOT_TOKEN,
+                Unbound::Proven => proven = true,
+                Unbound::Uncertain => {
+                    return Err(uncertain_owner("VM worker", self.worker_pid, state_dir));
+                }
+            }
+        }
+        if let (Some(pid), Some(token)) = (self.proxy_pid, self.proxy_start_token)
+            && token != 0
+        {
+            match settle(pid, token, &proxy, "proxy.log") {
+                Unbound::Gone => self.proxy_start_token = Some(FOREIGN_BOOT_TOKEN),
+                Unbound::Proven => proven = true,
+                Unbound::Uncertain => {
+                    return Err(uncertain_owner("port-proxy", pid, state_dir));
+                }
+            }
+        }
+        // Proof belongs to this boot. A restart that rewrites the record keeps it.
+        if proven {
+            self.host_boot_id = current.map(str::to_owned);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn adopt_unbound_processes(
+        &mut self,
+        _state_dir: &Path,
+        _current: Option<&str>,
+    ) -> Result<(), VmmError> {
+        Ok(())
+    }
+
     pub(crate) fn is_provisional(&self) -> bool {
         self.provisional || self.boot_uuid.is_empty()
     }
+}
+
+/// What a record without a host boot says about one of its processes.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unbound {
+    Gone,
+    Proven,
+    Uncertain,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_unbound(state: VerifiedProcessState, proves: impl FnOnce() -> bool) -> Unbound {
+    match state {
+        VerifiedProcessState::ExitedOrReplaced => Unbound::Gone,
+        VerifiedProcessState::Alive if proves() => Unbound::Proven,
+        VerifiedProcessState::Alive | VerifiedProcessState::Unknown => Unbound::Uncertain,
+    }
+}
+
+/// Callers recognize this context and add their own recovery steps.
+pub const UNCERTAIN_OWNER: &str = "stack_owner_uncertain";
+
+#[cfg(target_os = "linux")]
+fn uncertain_owner(process: &str, pid: u32, state_dir: &Path) -> VmmError {
+    VmmError::supervisor(
+        UNCERTAIN_OWNER,
+        format!(
+            "an older development build recorded {process} pid={pid} without the host boot, and that process does not show that it belongs to this stack. Nothing was signalled or deleted. If 'ps -o lstart,args -p {pid}' shows hack-vmm for this stack, stop it with the build that started it. If it shows anything else, the VM is gone: move '{}' aside and retry",
+            state_dir.join("stack-state.json").display()
+        ),
+    )
 }
 
 /// Options for [`stack_up`].
@@ -5605,7 +5719,9 @@ fn load_stack_state_opt(state_dir: &Path) -> Result<Option<StackState>, VmmError
                 MAX_PERSISTED_JSON_BYTES,
                 "reading stack-state.json",
             )?;
-            state.disown_foreign_boot(host_boot_id()?.as_deref());
+            let boot = host_boot_id()?;
+            state.disown_foreign_boot(boot.as_deref());
+            state.adopt_unbound_processes(state_dir, boot.as_deref())?;
             Ok(Some(state))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -8644,7 +8760,7 @@ mod tests {
             forwards: forwards.clone(),
             provisional: false,
             admitted_manifest_sha256: None,
-            host_boot_id: None,
+            host_boot_id: host_boot_id().unwrap(),
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &state, 0o600).unwrap();
 
@@ -8775,7 +8891,7 @@ mod tests {
             }],
             provisional: true,
             admitted_manifest_sha256: None,
-            host_boot_id: None,
+            host_boot_id: host_boot_id().unwrap(),
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &provisional, 0o600).unwrap();
 
@@ -8868,7 +8984,7 @@ mod tests {
             }],
             provisional: true,
             admitted_manifest_sha256: None,
-            host_boot_id: None,
+            host_boot_id: host_boot_id().unwrap(),
         };
         write_atomic_json_file(
             &state_dir.join("stack-state.json"),
@@ -8925,7 +9041,7 @@ mod tests {
             forwards: Vec::new(),
             provisional: false,
             admitted_manifest_sha256: None,
-            host_boot_id: None,
+            host_boot_id: host_boot_id().unwrap(),
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &finalized, 0o600).unwrap();
 
@@ -8985,7 +9101,7 @@ mod tests {
             forwards: Vec::new(),
             provisional: false,
             admitted_manifest_sha256: None,
-            host_boot_id: None,
+            host_boot_id: host_boot_id().unwrap(),
         };
         write_atomic_json_file(
             &state_dir.join("stack-state.json"),
@@ -9801,7 +9917,7 @@ mod tests {
             forwards: Vec::new(),
             provisional: false,
             admitted_manifest_sha256: Some(digest),
-            host_boot_id: None,
+            host_boot_id: host_boot_id().unwrap(),
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &initial_state, 0o600).unwrap();
 
@@ -10127,7 +10243,7 @@ mod tests {
             forwards: Vec::new(),
             provisional: false,
             admitted_manifest_sha256: Some(digest),
-            host_boot_id: None,
+            host_boot_id: host_boot_id().unwrap(),
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &state, 0o600).unwrap();
 
@@ -10758,47 +10874,207 @@ mod tests {
     }
 
     #[test]
-    fn a_record_without_a_host_boot_stays_owned_and_a_foreign_boot_is_never_signalled() {
-        for foreign in [false, true] {
-            let state_dir = short_temp_dir("hvmm-stk-boot");
-            let mut worker = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-            let pid = worker.id();
-            let token = process_start_token(pid).unwrap();
-            // The first shape is what builds before this field wrote. It holds the
-            // same kernel start token, so an upgrade must still stop the worker.
-            let mut record = serde_json::json!({
-                "schema_version": 1, "name": "demo", "worker_pid": pid,
-                "worker_start_token": token, "proxy_pid": null, "proxy_start_token": null,
-                "boot_uuid": "00000000-0000-4000-8000-000000000601",
-                "incarnation_uuid": "00000000-0000-4000-8000-000000000602",
-                "started_unix_ms": 1, "agent_sock": state_dir.join("agent.sock"),
-                "control_sock": state_dir.join("control.sock"),
-                "libkrun_path": "/tmp/libkrun.so", "service_order": [], "services": [],
-                "forwards": [],
-            });
-            if foreign {
-                record["host_boot_id"] = serde_json::json!("00000000-0000-4000-8000-0000000000ff");
-            }
-            write_atomic_json_file(&state_dir.join("stack-state.json"), &record, 0o600).unwrap();
-            assert_eq!(stack_ps(&state_dir).unwrap().running, !foreign);
-            if foreign {
-                assert_eq!(
-                    settled_process_state(pid, FOREIGN_BOOT_TOKEN),
-                    VerifiedProcessState::ExitedOrReplaced
-                );
-            }
-            let down = stack_down(&StackDownOptions {
-                state_dir: state_dir.clone(),
-                timeout: Duration::from_millis(100),
-            })
-            .unwrap();
-            assert_eq!(down.was_running, !foreign);
-            assert!(!state_dir.join("stack-state.json").exists());
-            assert_eq!(verify_process_alive(pid, token), foreign);
-            let _ = worker.kill();
-            let _ = worker.wait();
-            fs::remove_dir_all(&state_dir).unwrap();
+    fn an_unbound_record_needs_more_than_a_matching_process() {
+        use VerifiedProcessState::{Alive, ExitedOrReplaced, Unknown};
+        for (state, proves, expected) in [
+            (ExitedOrReplaced, false, Unbound::Gone),
+            (Alive, true, Unbound::Proven),
+            (Alive, false, Unbound::Uncertain),
+            (Unknown, true, Unbound::Uncertain),
+            (Unknown, false, Unbound::Uncertain),
+        ] {
+            assert_eq!(
+                classify_unbound(state, || proves),
+                expected,
+                "{state:?} {proves}"
+            );
         }
+    }
+
+    /// A record as builds before the host boot field wrote it.
+    fn unbound_record(
+        state_dir: &Path,
+        worker: (u32, u64),
+        proxy: Option<(u32, u64)>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 1, "name": "demo",
+            "worker_pid": worker.0, "worker_start_token": worker.1,
+            "proxy_pid": proxy.map(|p| p.0), "proxy_start_token": proxy.map(|p| p.1),
+            "boot_uuid": "00000000-0000-4000-8000-000000000601",
+            "incarnation_uuid": "00000000-0000-4000-8000-000000000602",
+            "started_unix_ms": 1, "agent_sock": state_dir.join("agent.sock"),
+            "control_sock": state_dir.join("control.sock"),
+            "libkrun_path": "/tmp/libkrun.so", "service_order": [], "services": [],
+            "forwards": [],
+        })
+    }
+
+    fn down(state_dir: &Path) -> Result<StackDownReport, VmmError> {
+        stack_down(&StackDownOptions {
+            state_dir: state_dir.to_path_buf(),
+            timeout: Duration::from_millis(100),
+        })
+    }
+
+    #[test]
+    fn a_record_from_another_boot_never_signals_the_process_that_has_its_pid() {
+        let state_dir = short_temp_dir("hvmm-stk-boot");
+        let mut other = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let (pid, token) = (other.id(), process_start_token(other.id()).unwrap());
+        let mut record = unbound_record(&state_dir, (pid, token), None);
+        record["host_boot_id"] = serde_json::json!("00000000-0000-4000-8000-0000000000ff");
+        write_atomic_json_file(&state_dir.join("stack-state.json"), &record, 0o600).unwrap();
+        assert!(!stack_ps(&state_dir).unwrap().running);
+        assert_eq!(
+            settled_process_state(pid, FOREIGN_BOOT_TOKEN),
+            VerifiedProcessState::ExitedOrReplaced
+        );
+        assert!(!down(&state_dir).unwrap().was_running);
+        assert!(!state_dir.join("stack-state.json").exists());
+        assert!(verify_process_alive(pid, token));
+        let _ = other.kill();
+        let _ = other.wait();
+        fs::remove_dir_all(&state_dir).unwrap();
+    }
+
+    /// Every process here belongs to this test. Each stand-in shell stops itself,
+    /// so it has no child, and it holds the given file open as its input.
+    #[cfg(target_os = "linux")]
+    fn stand_in(args: &[&std::ffi::OsStr], held: &Path) -> std::process::Child {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(held)
+            .unwrap();
+        Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$", "hack-vmm"])
+            .args(args)
+            .stdin(Stdio::from(file))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_uncertain_unbound_process_keeps_its_record_and_is_never_signalled() {
+        use std::ffi::OsStr;
+        let state_dir = short_temp_dir("hvmm-stk-unb");
+        let other_dir = short_temp_dir("hvmm-stk-oth");
+        let lock = state_dir.join(".agent.sock.lock");
+        let role = OsStr::new("--internal-vmm-stack-worker");
+        let flag = OsStr::new("--state-dir");
+        let spec = state_dir.join("proxy-spec.json");
+        // Unrelated, right role without our file, our file without the role, and
+        // a worker of a different stack.
+        let mut cases = vec![
+            Command::new("/bin/sleep").arg("30").spawn().unwrap(),
+            stand_in(
+                &[role, flag, state_dir.as_os_str()],
+                &other_dir.join("file"),
+            ),
+            stand_in(&[OsStr::new("--other")], &lock),
+            stand_in(
+                &[role, flag, other_dir.as_os_str()],
+                &other_dir.join(".agent.sock.lock"),
+            ),
+        ];
+        let path = state_dir.join("stack-state.json");
+        let gone = {
+            let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let id = (child.id(), process_start_token(child.id()).unwrap());
+            child.kill().unwrap();
+            child.wait().unwrap();
+            id
+        };
+        for (index, process) in cases.iter_mut().enumerate() {
+            let id = (process.id(), process_start_token(process.id()).unwrap());
+            // The same process recorded as the worker, then as the proxy of a
+            // worker that has exited.
+            for (worker, proxy) in [(id, None), (gone, Some(id))] {
+                let record = unbound_record(&state_dir, worker, proxy);
+                write_atomic_json_file(&path, &record, 0o600).unwrap();
+                let before = fs::read(&path).unwrap();
+                let manifest = state_dir.join("m.json");
+                write_atomic_json_file(&manifest, &sample_manifest(), 0o600).unwrap();
+                let up = stack_up(&StackUpOptions {
+                    manifest_path: manifest,
+                    state_dir: state_dir.clone(),
+                    libkrun_path: PathBuf::from("/tmp/libkrun.so"),
+                    timeout: Duration::from_secs(1),
+                });
+                for error in [stack_ps(&state_dir).err(), down(&state_dir).err(), up.err()] {
+                    let text = error.expect("uncertain owner must refuse").to_string();
+                    assert!(text.contains(UNCERTAIN_OWNER), "case {index}: {text}");
+                    assert!(text.contains("Nothing was signalled or deleted"));
+                    assert!(text.contains(&format!("pid={}", id.0)));
+                }
+                assert_eq!(fs::read(&path).unwrap(), before, "case {index}");
+                assert!(verify_process_alive(id.0, id.1), "case {index}");
+            }
+        }
+        assert!(!spec.exists());
+        for mut process in cases {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+        // Once the process is gone, the same record is safe to clean up.
+        write_atomic_json_file(&path, &unbound_record(&state_dir, gone, Some(gone)), 0o600)
+            .unwrap();
+        assert!(!stack_ps(&state_dir).unwrap().running);
+        assert!(!down(&state_dir).unwrap().was_running);
+        assert!(!path.exists());
+        fs::remove_dir_all(&state_dir).unwrap();
+        fs::remove_dir_all(&other_dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_same_boot_upgrade_still_stops_a_worker_and_proxy_that_show_their_role() {
+        use std::ffi::OsStr;
+        let state_dir = short_temp_dir("hvmm-stk-upg");
+        let spec = state_dir.join("proxy-spec.json");
+        let mut worker = stand_in(
+            &[
+                OsStr::new("--internal-vmm-stack-worker"),
+                OsStr::new("--state-dir"),
+                state_dir.as_os_str(),
+            ],
+            &state_dir.join(".agent.sock.lock"),
+        );
+        let mut proxy = stand_in(
+            &[
+                OsStr::new("--internal-vmm-port-proxy"),
+                OsStr::new("--spec"),
+                spec.as_os_str(),
+            ],
+            &state_dir.join("proxy.log"),
+        );
+        let id = |pid| (pid, process_start_token(pid).unwrap());
+        let (first, second) = (id(worker.id()), id(proxy.id()));
+        let path = state_dir.join("stack-state.json");
+        write_atomic_json_file(
+            &path,
+            &unbound_record(&state_dir, first, Some(second)),
+            0o600,
+        )
+        .unwrap();
+        let adopted = load_stack_state_opt(&state_dir).unwrap().unwrap();
+        assert_eq!(adopted.host_boot_id, host_boot_id().unwrap());
+        assert_eq!(adopted.worker_start_token, first.1);
+        assert!(stack_ps(&state_dir).unwrap().running);
+        assert!(down(&state_dir).unwrap().was_running);
+        assert!(!path.exists());
+        for (pid, token) in [first, second] {
+            assert!(!verify_process_alive(pid, token));
+        }
+        let _ = worker.wait();
+        let _ = proxy.wait();
+        fs::remove_dir_all(&state_dir).unwrap();
     }
 
     #[test]
@@ -12053,7 +12329,7 @@ mod tests {
                 control_sock: admitted_dir.join("control.sock"),
                 libkrun_path: PathBuf::from("/usr/lib/libkrun.dylib"),
                 admitted_manifest_sha256: Some(digest.clone()),
-                host_boot_id: None,
+                host_boot_id: host_boot_id().unwrap(),
                 service_order: vec!["postgres".into(), "web".into()],
                 services: vec![], // postgres omitted after failed readiness during restart
                 forwards: vec![],
@@ -13205,7 +13481,7 @@ mod tests {
             control_sock,
             libkrun_path: PathBuf::from("/usr/lib/libkrun.dylib"),
             admitted_manifest_sha256: None,
-            host_boot_id: None,
+            host_boot_id: host_boot_id().unwrap(),
             service_order: vec!["db".to_owned()],
             services: vec![StackServiceState {
                 id: "db".to_owned(),
@@ -16290,7 +16566,7 @@ mod tests {
             control_sock: state_dir.join("control.sock"),
             libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
             admitted_manifest_sha256: None,
-            host_boot_id: None,
+            host_boot_id: host_boot_id().unwrap(),
             provisional: false,
             service_order: vec!["db".to_owned(), "migrate".to_owned()],
             services: boot.services,

@@ -375,6 +375,9 @@ impl DirectVmmRuntime {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = process::capture(cmd.args(&arg_refs), timeout)?;
         if !output.status.success() {
+            if owner_uncertain(&output.stderr) {
+                return Err(uncertain_owner());
+            }
             let stderr = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(8192)]);
             return Err(CandidateError::new(
                 "direct_vmm_command_failed",
@@ -392,6 +395,21 @@ impl DirectVmmRuntime {
             )
         })
     }
+}
+
+/// The VMM found a record from an older Linux development build whose process
+/// it cannot tie to this stack. It changed nothing.
+pub(super) const OWNER_UNCERTAIN: &str = "direct_owner_uncertain";
+
+pub(super) fn owner_uncertain(stderr: &[u8]) -> bool {
+    stderr.starts_with(b"error: VMM supervisor error while stack_owner_uncertain:")
+}
+
+pub(super) fn uncertain_owner() -> CandidateError {
+    CandidateError::new(
+        OWNER_UNCERTAIN,
+        "An older development build's VM record names a running process that cannot be confirmed as this project's VM. Nothing was signalled or deleted.",
+    )
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), CandidateError> {

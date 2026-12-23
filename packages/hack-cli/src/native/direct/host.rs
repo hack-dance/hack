@@ -58,6 +58,33 @@ pub(super) fn boot_refusal(home: &Path) -> Option<String> {
     })
 }
 
+/// Add recovery steps to a refusal that keeps an unproven VM record. Accept the
+/// runtime's closed code only, and never print its text.
+pub(super) fn explain_uncertain_owner(output: &std::process::Output, home: &Path, owner: &str) {
+    if let Some(message) = uncertain_owner(output, home, owner) {
+        output::diagnostic(&message);
+    }
+}
+
+fn uncertain_owner(output: &std::process::Output, home: &Path, owner: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Refusal {
+        code: String,
+    }
+    let refusal: Refusal = serde_json::from_slice(&output.stderr).ok()?;
+    if refusal.code != "direct_owner_uncertain" {
+        return None;
+    }
+    let record = home
+        .join(".hack-local/run/hack-vmm/stacks")
+        .join(format!("d{}", owner.get(..16)?))
+        .join("stack-state.json");
+    Some(format!(
+        "An older development build recorded this project's VM without the host boot. A running process has the recorded PID, but does not show that it is this VM. Hack kept the record and signalled nothing. If the process is this project's hack-vmm, run hack down with the build that started it. If it is anything else, the VM is gone: move {} aside, then run hack down again.",
+        record.display()
+    ))
+}
+
 /// Compose starts a service without profiles, and one with an active profile.
 fn starts(service: &Value, active: &[String]) -> bool {
     match service.get("profiles") {
@@ -152,6 +179,32 @@ pub(super) fn refuse(cmd: &Invocation, message: &str) -> io::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_closed_owner_refusal_explains_recovery() {
+        use std::os::unix::process::ExitStatusExt;
+        let owner = "0123456789abcdef0123456789abcdef";
+        let explain = |stderr: &str| {
+            let output = std::process::Output {
+                status: std::process::ExitStatus::from_raw(2 << 8),
+                stdout: vec![],
+                stderr: stderr.into(),
+            };
+            uncertain_owner(&output, Path::new("/native"), owner)
+        };
+        let text = explain(r#"{"code":"direct_owner_uncertain","message":"private"}"#).unwrap();
+        assert!(text.contains("signalled nothing") && !text.contains("private"));
+        assert!(text.contains(
+            "/native/.hack-local/run/hack-vmm/stacks/d0123456789abcdef/stack-state.json"
+        ));
+        for other in [
+            "",
+            "direct_owner_uncertain",
+            r#"{"code":"direct_stack_failed"}"#,
+        ] {
+            assert!(explain(other).is_none());
+        }
+    }
 
     #[test]
     fn platform_advice_covers_only_services_that_start() {

@@ -4,7 +4,10 @@ use super::{
     Candidate, CandidateError, DirectVmmRuntime, Enrollment, Phase, Request, changed, invalid,
 };
 use crate::provider::{
-    direct_vmm::{DirectVmmStackManifest, project_stack_dir},
+    direct_vmm::{
+        DirectVmmStackManifest, OWNER_UNCERTAIN, owner_uncertain, project_stack_dir,
+        uncertain_owner,
+    },
     process,
 };
 use serde::{Deserialize, Serialize};
@@ -75,12 +78,22 @@ fn failed() -> CandidateError {
     )
 }
 
+/// Only a closed ownership refusal has its own recovery. Never pass on another
+/// VMM diagnostic, which can contain guest output.
+fn closed(error: CandidateError) -> CandidateError {
+    if error.code == OWNER_UNCERTAIN {
+        error
+    } else {
+        failed()
+    }
+}
+
 pub(super) fn status(
     candidate: &Candidate,
     runtime: &DirectVmmRuntime,
     project: &Enrollment,
 ) -> Result<Status, CandidateError> {
-    let result = runtime.ps(candidate, &project.id).map_err(|_| failed())?;
+    let result = runtime.ps(candidate, &project.id).map_err(closed)?;
     let value: Status = serde_json::from_value(result).map_err(|_| failed())?;
     if value.state_dir != project_stack_dir(candidate, &project.id)?
         || value.name.as_ref().is_some_and(|id| id != &project.id)
@@ -178,6 +191,9 @@ fn invoke(
     // The guest's output can include managed values. It is only returned
     // through a successful, explicit exec/logs request, never as a diagnostic.
     if !result.status.success() {
+        if owner_uncertain(&result.stderr) {
+            return Err(uncertain_owner());
+        }
         if result
             .stderr
             .starts_with(b"error: guest session missing required v2 capabilities:")
@@ -295,7 +311,7 @@ pub(super) fn stop(
     super::routes::withdraw(candidate, &project)?;
     let result = runtime
         .down(candidate, &project.id, timeout_ms)
-        .map_err(|_| failed())?;
+        .map_err(closed)?;
     let after = status(candidate, runtime, &project)?;
     if !confirms_stop(
         &project.id,

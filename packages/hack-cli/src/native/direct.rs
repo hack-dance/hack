@@ -219,6 +219,7 @@ impl Client<'_> {
         let result = output?;
         self.check(store)?;
         if !result.status.success() {
+            host::explain_uncertain_owner(&result, self.home, &run.owner);
             return None;
         }
         serde_json::from_slice(&result.stdout).ok()

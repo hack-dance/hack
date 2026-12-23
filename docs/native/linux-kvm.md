@@ -123,6 +123,22 @@ VM, so do not stop it. Then remove the project's empty `<key>.restart.lock.opera
 trial needed only the first directory, and its data and later starts were intact. If a
 directory is not empty, stop and keep it.
 
+### Records from older development builds
+
+Some development builds recorded a VM without the host boot. After a reboot, an
+unrelated process can have the same PID and start time. This build therefore signals or
+forgets such a record only in two cases:
+
+- The recorded process is gone.
+- The process shows that it serves this stack. It must have the stack's exact worker or
+  proxy arguments, and hold a file in the stack's private directory open.
+
+In any other case `up`, `ps` and `down` refuse, keep the record and signal nothing. Check
+the reported process with `ps -o lstart,args -p PID`. If it is this project's `hack-vmm`,
+run `hack down` with the build that started it. If it is anything else, the VM is gone.
+Move `stack-state.json` out of
+`<native home>/.hack-local/run/hack-vmm/stacks/d<owner>/`, then run `hack down` again.
+
 ## Prerequisites and build
 
 Use the repository-pinned Rust, Zig and Bun versions. The host must provide a

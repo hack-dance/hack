@@ -448,7 +448,7 @@ impl Plan<'_> {
         revision: &mut mutation::Revision,
         command: &mut Command,
         mut progress: Option<&mut Progress>,
-        mut dependency: Option<&mut dependency::Feed>,
+        mut dependency: Option<&mut dependency::Feed<'_>>,
     ) -> Result<i32, Error> {
         self.verify()?;
         if let Some(job) = self.scope.login {
@@ -465,7 +465,15 @@ impl Plan<'_> {
             if let Some(result) = task.poll_stream(|_, _| Ok(())).map_err(|_| {
                 Error::compose("The Compose operation did not return a complete result.")
             })? {
-                return result.code().ok_or_else(conflict);
+                let code = result.code().ok_or_else(conflict)?;
+                if let (Some(progress), Some(feed)) = (&mut progress, &mut dependency) {
+                    // The Compose child has already exited. Collecting its final
+                    // diagnostic must not consume the remaining readiness budget.
+                    let drain = Instant::now();
+                    feed.finish(self.scope, code != 0)?;
+                    progress.last += drain.elapsed();
+                }
+                return Ok(code);
             }
             if let Some(feed) = &mut dependency {
                 feed.poll(self.scope)?;

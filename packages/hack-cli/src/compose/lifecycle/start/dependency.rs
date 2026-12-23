@@ -12,15 +12,17 @@ const INSPECT: &str =
 const LIMIT: usize = 1_048_576;
 const LINE: usize = 4096;
 
-pub(super) struct Feed {
+pub(super) struct Feed<'a> {
+    // Plain text and single-document JSON use the diagnostic channel.
+    // --progress already owns an ordered NDJSON stream on stdout.
+    diagnostics: Option<stream::Writer<'a>>,
     since: i128,
     events: Option<Reader>,
     services: BTreeMap<String, Watch>,
 }
 
-impl Feed {
-    pub(super) fn start(scope: &Scope, services: &[String]) -> Option<Self> {
-        scope.progress?;
+impl<'a> Feed<'a> {
+    pub(super) fn start(scope: &Scope<'a>, services: &[String]) -> Option<Self> {
         if !(1..=32).contains(&services.len())
             || !name(scope.project)
             || services.iter().any(|s| !name(s))
@@ -52,7 +54,13 @@ impl Feed {
             ],
             LIMIT,
         )?;
+        let diagnostics = if scope.progress.is_none() {
+            Some(stream::Writer::open(io::stderr(), scope.signal).ok()?)
+        } else {
+            None
+        };
         Some(Self {
+            diagnostics,
             since,
             events: Some(events),
             services: readers,
@@ -78,9 +86,28 @@ impl Feed {
             if interrupted_exit(scope.signal).is_some() {
                 return Err(conflict());
             }
-            watch.poll(scope, service, self.since)?;
+            watch.poll(scope, service, self.since, &mut self.diagnostics)?;
         }
         Ok(())
+    }
+
+    // Compose can exit before the last inspect/logs response, especially
+    // when an initializer fails immediately. Allow a single short drain
+    // across all readers. Never wait for an idle event stream on success.
+    pub(super) fn finish(&mut self, scope: &Scope, failed: bool) -> Result<(), Error> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            self.poll(scope)?;
+            if !self
+                .services
+                .values()
+                .any(|watch| watch.pending(failed && self.events.is_some()))
+                || Instant::now() >= deadline
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -144,7 +171,23 @@ struct Inspection {
 }
 
 impl Watch {
-    fn poll(&mut self, scope: &Scope, service: &str, since: i128) -> Result<(), Error> {
+    fn pending(&self, wait_for_event: bool) -> bool {
+        !self.reported.contains("failed")
+            && !self.reported.contains("ready")
+            && (self.logs.is_some()
+                || self.inspection.is_some()
+                || (!self.claimed
+                    && self.attempts < 2
+                    && (self.queued.is_some() || wait_for_event)))
+    }
+
+    fn poll(
+        &mut self,
+        scope: &Scope,
+        service: &str,
+        since: i128,
+        diagnostics: &mut Option<stream::Writer<'_>>,
+    ) -> Result<(), Error> {
         if !self.claimed
             && self.inspection.is_none()
             && self.attempts < 2
@@ -186,8 +229,18 @@ impl Watch {
                 let Some(phase) = phase(line) else {
                     return;
                 };
-                if sent.is_ok() && self.reported.insert(phase) {
+                if sent.is_err() || !self.reported.insert(phase) {
+                    return;
+                }
+                if scope.progress.is_some() {
                     sent = scope.phase_for(Some(service), phase);
+                } else if let Some(writer) = diagnostics {
+                    let text = format!("Dependency cache {service}: {phase}\n");
+                    let end = Instant::now() + Duration::from_millis(100);
+                    if writer.write_until(text.into_bytes(), Some(end)).is_err() {
+                        // Never enqueue a later line behind an unconfirmed write.
+                        *diagnostics = None;
+                    }
                 }
             });
             sent?;

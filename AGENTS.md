@@ -95,6 +95,9 @@ or unresolved concern. Do not skip a required gate or weaken an assertion to get
   compiled-bundle CLI checks from CI's macOS "Config compiler" job.
 - CLI interface changes: regenerate `docs/reference/cli.md` with
   `bun run docs:cli-reference`.
+- For optional CLI formatters, run the same command in a color-enabled PTY with
+  and without the helper. Capture stdout and stderr in both runs and compare all
+  visible content for omissions, even when the helper exits successfully.
 - Consumer agent guidance changes: regenerate the affected repository examples and plugin
   bundle (`bun run generate:agent-plugins`); verify consumer renderers stay aligned.
   Do not refresh the contributor's global configuration as a side effect.

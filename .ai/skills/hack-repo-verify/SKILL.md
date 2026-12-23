@@ -273,6 +273,9 @@ A required-check success notification or empty/successful `statusCheckRollup` do
 Match the `pull_request` CI workflow's `headSha` to the PR head and require `status: completed`, `conclusion: success`,
 alongside every visible check and review thread; a queued or absent workflow leaves exact-head CI unverified.
 
+For PRs touching `packages/hack-cli/`, apply `ci:mac` or `ci:full`. Before squashing,
+verify that `Config compiler (macos-latest)` passed on the final PR head.
+
 Hosted CI runs the `bun run test` file set on eight `test shard i/8` jobs;
 light PRs run the four Linux shards and report deferred macOS paths.
 Ready changes to `native-authored-*` in `src/backends/`, `src/lib/`, `tests/`,
@@ -335,6 +338,10 @@ For socket-shutdown tests under nextest, assert actual EOF and let the CI
 watchdog bound hangs. For process-group teardown, use the production census
 to distinguish retired zombies from live members and report the last usable
 process state on failure.
+
+For shutdown races, run the same reproducer on the failing SHA, the current base
+and the failing SHA with only the fix applied. On macOS, a missing start token
+while `kill(pid, 0)` succeeds can mean the child is exiting.
 
 Before an ignored native graph fixture, read its prerequisites in the
 [runtime README](../../../packages/runtime-core/README.md). Some fixtures require

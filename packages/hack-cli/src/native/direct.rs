@@ -7,6 +7,7 @@ mod directories;
 mod environment;
 mod exec;
 pub(crate) use exec::empty_selection;
+pub(crate) mod host;
 mod input;
 mod intent;
 pub(crate) use input::inventory_dotenv;
@@ -572,9 +573,26 @@ fn selected(
             return None;
         }
     }
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if host::pool() {
+        return on_host(cmd, exe, dashboard, shell, request, delivery);
+    }
+    if !host::available(exe) || host::selects_compose_project(cmd) != Some(true) {
         return unsupported_host(cmd);
     }
+    if let Some(reason) = host::boot_refusal(cmd) {
+        return Some(host::refuse(cmd, &reason));
+    }
+    on_host(cmd, exe, dashboard, shell, request, delivery).or_else(|| host::refuse_pool(cmd))
+}
+
+fn on_host(
+    cmd: &Invocation,
+    exe: &Path,
+    dashboard: Option<&str>,
+    shell: Option<&str>,
+    request: crate::tui::Request<'_>,
+    delivery: Option<&crate::background::direct::Delivery>,
+) -> Option<io::Result<ExitCode>> {
     let since = std::time::Instant::now();
     let refusal = exec::selection_refusal(cmd);
     let invalid = options::Refusal::select(cmd);

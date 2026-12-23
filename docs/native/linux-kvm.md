@@ -3,7 +3,71 @@
 The owned v5.1 `hack-vmm` and `hack-vm-agent` can run EROFS-backed containers on
 Linux x86_64 with KVM, without dockerd in the guest. This is a development
 component path, **not full Linux qualification of the native project CLI**.
-The installed preview workflow still targets Apple Silicon macOS.
+The installed preview workflow still targets Apple Silicon macOS, and released
+Linux packages contain no native runtime.
+
+## Host and guest selection
+
+libkrun runs the guest on the host's CPU and never emulates another one. The host
+therefore selects the guest and the only image platform it can run:
+
+| Host | Hypervisor | Guest images | Project commands | Evidence |
+| --- | --- | --- | --- | --- |
+| macOS arm64 | Hypervisor.framework | `linux/arm64` | Direct VM and shared pool | Existing qualification |
+| Linux x86_64 | KVM | `linux/amd64` | Direct VM only | Component trials below. The project commands have automated tests but no recorded guest run yet. |
+| Linux arm64 | KVM | `linux/arm64` | Direct VM only | Cross-compiled and linted. No guest has run. |
+| macOS x86_64 | None | None | Refused | libkrun has no Hypervisor.framework backend for Intel Macs |
+
+Every other host is refused. `packages/hack-vmm/src/host.rs` owns this table.
+Run `hack-vmm host-check --json` to see the selection and whether this user can
+open `/dev/kvm`. It exits 3 when no VM can start.
+
+Four checks protect a start. The runtime and `hack-vmm` must select the same guest.
+The cached image must record that platform. The staged agent's ELF header must
+name that CPU. After boot, the agent must report the same architecture before any
+service starts. Checks that need the hypervisor apply only to a new boot, so
+`hack ps`, `hack logs` and `hack down` still work after access is lost.
+
+An Intel Mac needs a different VMM backend, not another entry in this table.
+Virtualization.framework can boot an x86_64 Linux guest with virtio block, VirtioFS
+and vsock devices, so the agent and image store can stay the same. That backend would
+have to replace the `KrunApi` launch and control-socket operations.
+
+## Run a project
+
+Build libkrun and its firmware as described below, then assemble a private bundle.
+The script installs nothing and starts no VM:
+
+```sh
+scripts/build-linux-direct-bundle.sh /absolute/new/bundle \
+  --libkrun /absolute/path/to/libkrun.so --libkrunfw /absolute/path/to/libkrunfw.so.5
+```
+
+Select Native for the project with `"runtime": {"engine": "native"}` in
+`.hack/hack.config.json`. The default on Linux is still Compose. Use private homes so
+that the trial cannot read or change your normal Hack state:
+
+```sh
+export HACK_HOME=/absolute/workspace/home HACK_NATIVE_HOME=/absolute/workspace/native
+export HACK_NATIVE_SHARED_SOURCE=1
+/absolute/new/bundle/hack up --detach
+/absolute/new/bundle/hack ps
+/absolute/new/bundle/hack exec web -- uname -m
+/absolute/new/bundle/hack down
+```
+
+Linux has no shared pool, so a project that the Direct VM cannot run is refused with
+`E_UNSUPPORTED_PLATFORM`. Hack does not start Compose instead. These features are
+refused on Linux before anything is enrolled:
+
+- `build:` services. The BuildKit archive, Dockerfile scan and base images are
+  pinned to arm64.
+- Volumes and bind mounts. On macOS, VirtioFS stores guest ownership in an extended
+  attribute. Linux passes host ownership through, and no trial has shown that a
+  non-root service can use those files.
+- Authored `hack.project.json` projects. Their host processes need macOS identity
+  checks.
+- Hack's HTTPS routes. Published ports on `127.0.0.1` do not need them.
 
 ## Prerequisites and build
 
@@ -155,7 +219,7 @@ results. Cross-host M5 numbers are context, not a controlled hardware comparison
 ## Remaining integration work
 
 - Runtime-core can observe Linux process birth, executable, UID, RSS, zombies and
-  host memory telemetry. Its supported-host admission and graph execution remain
+  host memory telemetry. The shared pool's admission and its graph execution remain
   macOS-specific. Authoring fixture tests on Linux do not prove live project up.
   Linux birth uses monotonic start ticks plus a persisted boot UUID, never wall
   clock btime. Legacy Linux records without a boot UUID remain uncertain while
@@ -180,12 +244,13 @@ results. Cross-host M5 numbers are context, not a controlled hardware comparison
   credentials, event notifications and host boot identity implementations in
   place of libproc, getpeereid, kqueue and sysctl. Opening graph CLI cfg gates
   without those implementations is not a port.
-- Runtime-core's lifecycle drives `hack-vmm` through its VM backend interface,
-  while its graph layer still speaks the existing engine API. Replacing the guest
-  engine layer with direct `hack-vm-agent` protocol operations needs an adapter
-  and lifecycle integration, not removal of platform checks alone.
+- The shared pool's graph layer still speaks the existing engine API. The Direct
+  project path does not use it. A Linux pool would need its own adapter and
+  lifecycle integration, not removal of platform checks alone.
 - The TypeScript project platform policy still assumes native arm64, and installed
   Linux selection, routing, DNS and HTTPS trust are not qualified by these trials.
+- Hack has no pinned or published Linux libkrun and libkrunfw build. A release
+  needs one for each architecture before it can include this path.
 - The Linux PSI/meminfo sampler is observed by the live benchmark. This does not
   qualify an automatic pressure-driven resize loop. It samples host-wide signals,
   not a containing cgroup's memory.pressure/current/max; missing/malformed VMM

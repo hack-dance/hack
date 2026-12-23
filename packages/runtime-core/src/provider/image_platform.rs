@@ -50,6 +50,15 @@ impl ImagePlatform {
             }
     }
 
+    /// Whether a recorded `os/architecture[/variant]` name is exactly this platform.
+    pub fn matches_name(self, name: &str) -> bool {
+        let mut parts = name.splitn(3, '/');
+        match (parts.next(), parts.next()) {
+            (Some(os), Some(architecture)) => self.matches(os, architecture, parts.next()),
+            _ => false,
+        }
+    }
+
     /// Whether an image configuration document targets exactly this platform.
     pub fn matches_config(self, config: &Value) -> bool {
         let variant = match config.get("variant") {
@@ -134,6 +143,25 @@ mod tests {
         assert!(!arm.matches_config(&json!({"os":"linux","architecture":"amd64"})));
         assert_eq!(serde_json::to_value(amd).unwrap(), json!("linux/amd64"));
         assert!(amd.emulated() && !arm.emulated());
+        for (name, own, other) in [
+            ("linux/arm64", arm, amd),
+            ("linux/arm64/v8", arm, amd),
+            ("linux/amd64", amd, arm),
+        ] {
+            assert!(
+                own.matches_name(name) && !other.matches_name(name),
+                "{name}"
+            );
+        }
+        for name in [
+            "linux",
+            "",
+            "linux/amd64/v3",
+            "linux/arm64/v9",
+            "linux/arm64/v8/x",
+        ] {
+            assert!(!arm.matches_name(name) && !amd.matches_name(name), "{name}");
+        }
     }
 
     #[test]

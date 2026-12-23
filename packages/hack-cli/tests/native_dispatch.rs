@@ -941,3 +941,68 @@ echo '"fixture-engine"'
         "info\n".repeat(4)
     );
 }
+
+/// A Linux host has no shared Native pool. With a bundle present, a project
+/// that the Direct VM cannot take must stop there. The stub runtime records
+/// each request, and the fixture's Docker records any contact.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_direct_host_never_falls_through_to_the_pool_or_compose() {
+    let f = Fixture::new();
+    let dir = f.path.join(".hack");
+    fs::write(
+        dir.join("hack.config.json"),
+        br#"{"name":"preview","runtime":{"engine":"native"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("docker-compose.yml"),
+        "services:\n  web:\n    image: example/web:1\n    volumes: [data:/data]\nvolumes:\n  data: {}\n",
+    )
+    .unwrap();
+    f.script("docker", "touch touched; exit 75");
+    f.script("hack-cli-compat", "touch touched; exit 79");
+    let run = |args: &[&str]| {
+        let out = f.cmd().args(args).arg("--json").output().unwrap();
+        assert!(!f.path.join("touched").exists(), "{args:?}: {out:?}");
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["ok"], false);
+        reply["error"].clone()
+    };
+    // Without a runtime bundle, keep the ordinary platform refusal.
+    let error = run(&["up", "-d"]);
+    assert_eq!(error["code"], "E_UNSUPPORTED_PLATFORM");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("supports Apple Silicon macOS only")
+    );
+    f.script("hack-native", "echo \"$*\" >> native-calls; exit 2");
+    let error = run(&["up", "-d"]);
+    assert_eq!(error["code"], "E_UNSUPPORTED_PLATFORM");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("/dev/kvm") || message.contains("shared Native VM"),
+        "{message}"
+    );
+    let error = run(&["up", "--offline", "--refresh-images"]);
+    assert!(matches!(
+        error["code"].as_str(),
+        Some("E_USAGE" | "E_UNSUPPORTED_PLATFORM")
+    ));
+    // A helper is missing from this bundle, so no request can enroll or boot.
+    let calls = fs::read_to_string(f.path.join("native-calls")).unwrap_or_default();
+    for action in ["enroll", " up", "restart"] {
+        assert!(!calls.contains(action), "{calls}");
+    }
+    // An explicit Compose choice still reaches its own handler.
+    let out = f
+        .cmd()
+        .env("HACK_RUNTIME_BACKEND", "compose")
+        .args(["up", "-d", "--json"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("E_UNSUPPORTED_PLATFORM"));
+}

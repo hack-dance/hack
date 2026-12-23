@@ -5981,6 +5981,16 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
         }
     };
 
+    // Check the staged bytes, not the path they came from. Neither a host
+    // without KVM access nor another CPU's agent can report its own failure.
+    let host = crate::host::require_direct_host()?;
+    let init = effective_rootfs.join("init");
+    // A prepared rootfs can link /init to a guest path. Do not follow that
+    // link on the host. The booted agent still has to report its CPU below.
+    if fs::symlink_metadata(&init).is_ok_and(|meta| meta.is_file()) {
+        crate::host::verify_guest_binary(&init, host.guest)?;
+    }
+
     let (vm_cfg, forwards) =
         build_stack_vm_config(&manifest, &options.state_dir, &effective_rootfs)?;
     let fwd_socks: Vec<PathBuf> = forwards
@@ -6177,7 +6187,8 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             &mut worker_guard,
             options.timeout,
             "stack_up",
-            |session, _facts| {
+            |session, facts| {
+                crate::host::verify_guest_arch(&facts.arch, host.guest)?;
                 bootstrap_stack_session_until(
                     session,
                     Some(&agent_sock),

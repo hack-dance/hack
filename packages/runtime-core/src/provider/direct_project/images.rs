@@ -4,11 +4,12 @@
 use super::{Candidate, CandidateError, DirectVmmRuntime, DirectVmmServiceSpec, state};
 use crate::provider::{
     direct_vmm::{
-        ImageStoreCli, OciImageDefaults, PlannedErofsDisk, StackImagePlan,
+        ImageStoreCli, OciImageDefaults, PlannedErofsDisk, StackImagePlan, host::guest_platform,
         image_ingest::default_store_root,
     },
     image_build::direct,
     image_ensure,
+    image_platform::ImagePlatform,
     image_policy::ImagePolicy,
     registry_image,
 };
@@ -159,6 +160,7 @@ fn projections(
     store: &Path,
     refs: &[String],
     plan: &StackImagePlan,
+    guest: ImagePlatform,
 ) -> Result<Vec<Projection>, CandidateError> {
     if plan.block_size != "4k"
         || refs.len() != plan.images.len()
@@ -185,7 +187,14 @@ fn projections(
         };
         let disk = disks.get(device).ok_or_else(invalid)?;
         used.insert(device);
-        if reference != &image.image_ref {
+        // The config digest already names one platform. Recheck the store's own
+        // record so another CPU's rootfs can never reach this guest.
+        if reference != &image.image_ref
+            || !image
+                .platform
+                .as_deref()
+                .is_some_and(|name| guest.matches_name(name))
+        {
             return Err(invalid());
         }
         let defaults = image.defaults.as_ref().ok_or_else(invalid)?;
@@ -298,16 +307,15 @@ pub(in crate::provider) fn import_build(
     if imported["config_digest"] != id
         || imported["manifest_digest"] != manifest
         || imported["image_ref"] != id
-        || !matches!(
-            imported["platform"].as_str(),
-            Some("linux/arm64" | "linux/arm64/v8")
-        )
+        || !imported["platform"]
+            .as_str()
+            .is_some_and(|name| ImagePlatform::LinuxArm64.matches_name(name))
     {
         return Err(invalid());
     }
     let selected = [id.to_owned()];
     let plan = binary.plan_stack(&store, &selected)?;
-    let checked = projections(&store, &selected, &plan)?;
+    let checked = projections(&store, &selected, &plan, ImagePlatform::LinuxArm64)?;
     record(&path, &checked[0])
 }
 
@@ -341,6 +349,7 @@ pub(super) fn prepare(
     built: &direct::Resolved,
     live: bool,
 ) -> Result<StackImagePlan, CandidateError> {
+    let guest = guest_platform()?;
     let mut refs = Vec::new();
     let mut pinned = BTreeMap::new();
     for service in services.iter() {
@@ -376,6 +385,7 @@ pub(super) fn prepare(
             candidate,
             reference,
             policy,
+            guest,
             |id| cached(&proofs, &store, runtime.image_store(), id),
             Box::new(move |archive, id| {
                 let path = receipt(&imports, id)?;
@@ -390,10 +400,10 @@ pub(super) fn prepare(
                 if live {
                     return Err(invalid());
                 }
-                binary.ingest_oci_archive_squashed(&root, archive, id, "linux/arm64")?;
+                binary.ingest_oci_archive_squashed(&root, archive, id, guest.name())?;
                 let selected = [id.to_owned()];
                 let plan = binary.plan_stack(&root, &selected)?;
-                let checked = projections(&root, &selected, &plan)?;
+                let checked = projections(&root, &selected, &plan, guest)?;
                 record(&path, &checked[0])
             }),
         )?;
@@ -406,7 +416,7 @@ pub(super) fn prepare(
         .into_iter()
         .collect();
     let plan = runtime.image_store().plan_stack(&store, &images)?;
-    for checked in projections(&store, &images, &plan)? {
+    for checked in projections(&store, &images, &plan, guest)? {
         let original: Projection = state::read(&receipt(&proofs, &checked.image)?)?;
         if original != checked {
             return Err(invalid());

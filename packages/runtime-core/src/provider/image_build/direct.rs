@@ -152,6 +152,10 @@ impl Resolved {
 }
 
 impl Builds {
+    pub(in crate::provider) fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+
     pub(in crate::provider) fn admit(
         project: &Path,
         branch: Option<&str>,

@@ -52,6 +52,9 @@ enum Command {
     Version {
         json: bool,
     },
+    HostCheck {
+        json: bool,
+    },
     InspectAbi {
         libkrun: PathBuf,
     },
@@ -317,6 +320,16 @@ where
                 }
             }
             Ok(Command::Version { json })
+        }
+        "host-check" => {
+            let mut json = false;
+            for arg in iter {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'host-check': {other}")),
+                }
+            }
+            Ok(Command::HostCheck { json })
         }
         "inspect-abi" => {
             let mut libkrun: Option<PathBuf> = None;
@@ -1791,6 +1804,7 @@ fn load_and_validate_config(config_path: &Path) -> Result<VmConfig, VmmError> {
 fn usage() -> &'static str {
     "Usage:\n\
      \x20 hack-vmm version [--json]\n\
+     \x20 hack-vmm host-check [--json]\n\
      \x20 hack-vmm inspect-abi [--libkrun <path>]\n\
      \x20 hack-vmm validate-config --config <path>\n\
      \x20 hack-vmm build-initramfs --agent <path> --out <path> [--gzip] [--owner-token <tok>] [--json]\n\
@@ -1832,6 +1846,32 @@ fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
                     ExitCode::SUCCESS,
                 ))
             }
+        }
+        Command::HostCheck { json } => {
+            // An unusable host is an ordinary answer. The caller decides
+            // whether its command needs a new VM.
+            let report = hack_vmm::host::HostReport::observe();
+            let code = if report.ready {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(3)
+            };
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(|err| VmmError::Json {
+                    context: "serializing host check",
+                    reason: err.to_string(),
+                })?;
+                return Ok((format!("{text}\n"), code));
+            }
+            let guest = report.guest_platform.as_deref().unwrap_or("none");
+            let state = report.reason.as_deref().unwrap_or("ready");
+            Ok((
+                format!(
+                    "host {}/{}: guest {guest}: {state}\n",
+                    report.os, report.arch
+                ),
+                code,
+            ))
         }
         Command::InspectAbi { libkrun } => {
             let inspection = DlopenKrunApi::inspect_library(&libkrun)?;
@@ -2774,6 +2814,11 @@ mod tests {
                 console_log: Some(PathBuf::from("/tmp/c.log")),
             })
         );
+        assert_eq!(
+            parse_args(["host-check".to_owned(), "--json".to_owned()]),
+            Ok(Command::HostCheck { json: true })
+        );
+        assert!(parse_args(["host-check".to_owned(), "--kvm".to_owned()]).is_err());
         assert!(parse_args(["inspect-abi".to_owned()]).is_err());
         assert!(parse_args(["validate-config".to_owned()]).is_err());
         assert!(

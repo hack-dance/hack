@@ -392,11 +392,8 @@ fn run() -> ExitCode {
         };
     }
     if argv.len() == 1 && argv[0] == native::direct::owner::ARG {
-        return if cfg!(all(
-            target_os = "macos",
-            target_arch = "aarch64",
-            direct_project
-        )) && native::direct::owner::worker(&exe).is_some()
+        return if native::direct::host::available(&exe)
+            && native::direct::owner::worker(&exe).is_some()
         {
             ExitCode::SUCCESS
         } else {

@@ -1,5 +1,8 @@
 use super::*;
 use crate::native::direct::definition::Definition;
+use hack_runtime_core::provider::{
+    direct_vmm::host::guest_platform, image_platform::ImagePlatform,
+};
 use std::process::ExitCode;
 
 fn receipt() -> Value {
@@ -16,7 +19,7 @@ fn receipt() -> Value {
             "resolved_at_unix_seconds": 1,
             "source":"registry"
         },
-        "phase":"archive-verified", "platform":"linux/arm64"
+        "phase":"archive-verified", "platform":guest_platform().unwrap()
     })
 }
 
@@ -85,7 +88,10 @@ fn pull_refreshes_only_active_canonical_images_without_enrollment_or_pool() {
             echo '{"eligible":true}' ;;
           runtime/cache-image)
             test "$5" = --reference
-            test "$7" = --json
+            case "$(uname -m)" in
+              x86_64) test "$7 $8 $9" = '--emulation amd64 --json' ;;
+              *) test "$7" = --json ;;
+            esac
             test "$(cat | wc -c)" -eq 0
             printf '%s\n' "$6" >> "$2/calls"
             case " $* " in *" --image-tag-mode refresh "*) ;; *) exit 18;; esac
@@ -131,7 +137,13 @@ fn pull_refreshes_only_active_canonical_images_without_enrollment_or_pool() {
             }
             "stale" => reply["tag_resolution"]["source"] = json!("recorded"),
             "guest" => reply["phase"] = json!("content-id-verified"),
-            "platform" => reply["platform"] = json!("linux/amd64"),
+            // A receipt for another CPU never satisfies this host's guest.
+            "platform" => {
+                reply["platform"] = json!(match guest_platform().unwrap() {
+                    ImagePlatform::LinuxArm64 => "linux/amd64",
+                    ImagePlatform::LinuxAmd64 => "linux/arm64",
+                })
+            }
             "extra" => reply["unexpected"] = json!("never render"),
             _ => {}
         }
@@ -431,7 +443,11 @@ fn pull_scans_only_selected_build_targets_and_never_replays_a_changed_base() {
               if test "$(cat "$2/mode")" = old; then echo '{"eligible":false}'; else echo '{"eligible":false,"oci_builds":true}'; fi
             fi ;;
           runtime/cache-image)
-            test "$5" = --reference && test "$7" = --json
+            test "$5" = --reference
+            case "$(uname -m)" in
+              x86_64) test "$7 $8 $9" = '--emulation amd64 --json' ;;
+              *) test "$7" = --json ;;
+            esac
             case " $* " in *" --image-tag-mode refresh "*) ;; *) exit 18;; esac
             printf '%s\n' "$6" >> "$2/calls"
             if test "$(cat "$2/mode")" = late; then echo 'FROM alpine:3 AS production' > site/Dockerfile;fi

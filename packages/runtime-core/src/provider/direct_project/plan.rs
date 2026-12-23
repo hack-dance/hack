@@ -11,6 +11,7 @@ use crate::{
     },
     provider::direct_vmm::{
         PortForwardMapping, ServiceHealthTiming, ServiceMountSpec,
+        host::{Limits, guest_platform},
         stack_plan::{
             StackHttpProbe, canonical_oci_stop_signal, user_spec_requests_root,
             validate_service_health_timing,
@@ -73,6 +74,10 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    pub(super) fn admitted(&self, limits: Limits) -> bool {
+        limits.admits(!self.builds.is_empty(), !self.shares.is_empty())
+    }
+
     /// Source files behind a live bind can change. The guest can even create
     /// an excluded mount point such as node_modules. Keep the full execution
     /// plan, ignore policy and exact host directories pinned across restart.
@@ -164,7 +169,7 @@ fn eligible_service(name: &str, service: &ServicePlan, build: bool) -> bool {
         && service
             .platform
             .as_deref()
-            .is_none_or(|p| p == "linux/arm64")
+            .is_none_or(|p| guest_platform().is_ok_and(|guest| p == guest.name()))
         && service.restart == "no"
         && !service.read_only
         && service.capabilities.is_none()

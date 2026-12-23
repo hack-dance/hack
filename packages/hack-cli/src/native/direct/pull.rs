@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{inputs::absent, settings};
 use hack_runtime_core::provider::{
+    direct_vmm::host::guest_platform,
     image_platform::ImagePlatform,
     image_policy::ImagePolicy,
     image_reference::{ImageReference, NamedReference, normalize},
@@ -38,9 +39,9 @@ struct Image {
 }
 
 impl Image {
-    fn verified(&self, request: &NamedReference) -> bool {
+    fn verified(&self, request: &NamedReference, guest: ImagePlatform) -> bool {
         if self.phase != "archive-verified"
-            || self.platform != ImagePlatform::LinuxArm64
+            || self.platform != guest
             || !images::content_id(&self.image_id)
             || !images::content_id(&format!("sha256:{}", self.archive_sha256))
         {
@@ -67,6 +68,7 @@ pub(super) fn references(
     review: &super::review::Review,
     flags: &[String],
 ) -> Option<Vec<NamedReference>> {
+    let guest = guest_platform().ok()?;
     let policy =
         ImagePolicy::from_flags(&flags.iter().map(String::as_str).collect::<Vec<_>>()).ok()?;
     let mut references = Vec::new();
@@ -99,7 +101,7 @@ pub(super) fn references(
                 if service.get("build").is_some()
                     || service
                         .get("platform")
-                        .is_some_and(|v| v.as_str() != Some("linux/arm64"))
+                        .is_some_and(|v| v.as_str() != Some(guest.name()))
                 {
                     return None;
                 }
@@ -160,6 +162,13 @@ fn refresh(
     flags: &[String],
     current: impl Fn() -> Option<()>,
 ) -> Option<Refresh> {
+    let guest = guest_platform().ok()?;
+    // The runtime names arm64 its default. An amd64 guest runs amd64 images
+    // on its own CPU, so select that archive without a second choice.
+    let platform: &[&str] = match guest {
+        ImagePlatform::LinuxArm64 => &[],
+        ImagePlatform::LinuxAmd64 => &["--emulation", "amd64"],
+    };
     let mut results = Vec::new();
     if references.is_empty() {
         current()?;
@@ -168,12 +177,9 @@ fn refresh(
         let mut command = runtime_command(client.binary, client.home, &["runtime"]).ok()?;
         command
             .current_dir(&client.project.root)
-            .args([
-                "cache-image",
-                "--reference",
-                &reference.canonical(),
-                "--json",
-            ])
+            .args(["cache-image", "--reference", &reference.canonical()])
+            .args(platform)
+            .arg("--json")
             .args(flags);
         current()?;
         let output = Task::capture_bounded(
@@ -190,7 +196,7 @@ fn refresh(
             return rate_limited(&output).then_some(Refresh::RateLimited);
         }
         let image: Image = serde_json::from_slice(&output.stdout).ok()?;
-        if !image.verified(reference) {
+        if !image.verified(reference, guest) {
             return None;
         }
         results.push(image);

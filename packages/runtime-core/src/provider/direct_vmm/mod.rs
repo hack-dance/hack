@@ -5,9 +5,13 @@
 //! `~11 ms` `exec`, `~1.7 ms` freeze / `~0.1 ms` thaw) using content-addressed EROFS layers
 //! from `hack-image-store` and `AF_VSOCK` port forwarding into Hack's `.hack` HTTPS router.
 //!
+//! The shared pool requires Apple Silicon. A direct VM can also use KVM on Linux, where
+//! `host` selects the guest platform and refuses features that no guest has proved there.
+//!
 //! The project planner resolves supported Dockerfiles in a separate offline VM before
 //! compiling a service stack. Only a new project may select the pool on ineligibility.
 
+pub mod host;
 pub mod image_ingest;
 mod settle;
 pub use settle::wait_for_launch;

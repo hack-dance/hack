@@ -92,10 +92,19 @@ impl Directory {
     /// Create a new private child. An existing directory is a collision,
     /// even if it appears empty and has the expected owner.
     pub(crate) fn create_child(&self, name: &CStr) -> io::Result<()> {
+        self.mkdir(name, 0o700)
+    }
+
+    /// Git's shared metadata follows the caller's umask, unlike private state.
+    pub(crate) fn create_git_info(&self) -> io::Result<()> {
+        self.mkdir(c"info", 0o755)
+    }
+
+    fn mkdir(&self, name: &CStr, mode: libc::mode_t) -> io::Result<()> {
         component(name)?;
         self.check().ok_or_else(invalid)?;
         // SAFETY: the directory descriptor is held and name is one component.
-        if unsafe { libc::mkdirat(self.as_raw_fd(), name.as_ptr(), 0o700) } < 0 {
+        if unsafe { libc::mkdirat(self.as_raw_fd(), name.as_ptr(), mode) } < 0 {
             return Err(io::Error::last_os_error());
         }
         self.check().ok_or_else(invalid)

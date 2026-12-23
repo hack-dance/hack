@@ -18,6 +18,8 @@ pub(crate) fn login_boot(signal: &std::sync::atomic::AtomicUsize) -> Option<Stri
     lease::boot(signal)
 }
 mod notice;
+#[cfg(direct_authored)]
+pub(crate) mod recovery;
 pub(crate) use admission::Admission;
 pub(crate) use notice::RestartNotice;
 mod diagnostics;

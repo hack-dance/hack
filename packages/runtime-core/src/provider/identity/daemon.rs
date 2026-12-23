@@ -209,6 +209,17 @@ impl DaemonProcess {
         Ok(held)
     }
 
+    /// True only for an installation capture holding an unlinked image.
+    /// The procfs suffix alone cannot establish replacement.
+    #[cfg(target_os = "linux")]
+    pub fn holds_unlinked_image(&self) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let Some(image) = &self.executable else {
+            return Ok(false);
+        };
+        Ok(image.metadata()?.nlink() == 0)
+    }
+
     fn capture_inner(pid: i32, paths: &[PathBuf], installation: bool) -> io::Result<Option<Self>> {
         if pid <= 1 || pid as u32 == std::process::id() {
             return Err(refused());

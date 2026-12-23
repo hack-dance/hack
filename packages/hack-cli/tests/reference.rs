@@ -1,6 +1,8 @@
 //! Differential checks run explicitly against a compiled TypeScript reference.
 //! Run the Rust side in a separate directory containing no compatibility CLI.
 mod common;
+#[path = "reference/legacy_unset.rs"]
+mod legacy_unset;
 #[path = "reference/progress.rs"]
 mod progress;
 #[path = "common/pty.rs"]

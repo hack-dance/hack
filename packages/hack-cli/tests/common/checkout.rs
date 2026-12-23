@@ -21,17 +21,19 @@ pub fn init_with_exclude(root: &Path, text: &str, mode: u32) -> PathBuf {
     exclude
 }
 
-/// Neither a missing info directory nor an executable exclusion file is
+/// Neither a linked info directory nor an executable exclusion file is
 /// eligible for a Rust write. Check the transfer and the original Git state.
 pub fn check_handoff(setup: fn() -> Fixture, run: impl Fn(&Fixture)) {
     for executable in [false, true] {
         let f = setup();
         let info = f.path.join(".git/info");
+        let other = f.path.join("other");
         if executable {
             init_with_exclude(&f.path, "# custom\n", 0o755);
         } else {
             git(&f.path, &["init", "-q", "--template="]);
-            assert!(!info.exists());
+            fs::create_dir(&other).unwrap();
+            std::os::unix::fs::symlink(&other, &info).unwrap();
         }
         run(&f);
         assert_eq!(
@@ -43,7 +45,8 @@ pub fn check_handoff(setup: fn() -> Fixture, run: impl Fn(&Fixture)) {
             assert_eq!(fs::read_to_string(&file).unwrap(), "# custom\n");
             assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o755);
         } else {
-            assert!(!info.exists());
+            assert_eq!(fs::read_link(&info).unwrap(), other);
+            assert_eq!(fs::read_dir(other).unwrap().count(), 0);
         }
     }
 }

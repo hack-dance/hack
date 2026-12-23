@@ -215,6 +215,38 @@ fn both_launchers_mask_split_and_overlapping_values_before_publishing() {
 }
 
 #[test]
+fn a_delayed_publisher_keeps_one_receipt_for_a_keyed_run() {
+    let f = fixture();
+    // Change the generated file during the first service probe. The next
+    // contender publishes the canonical override after the short fallback
+    // wait has elapsed. Either caller can receive the original receipt.
+    f.script(
+        "docker",
+        &DRIVER.replace(
+            "    if test -e \"$HOME/change\"; then",
+            r#"    if ! test -e "$HOME/observed"; then
+      printf '\n# competing writer\n' >> .internal/compose.runtime.override.yml
+      touch "$HOME/observed"
+    fi
+    if test -e "$HOME/change"; then"#,
+        ),
+    );
+    let first = submit(&f, "run", "delayed", &[]).spawn().unwrap();
+    until(|| f.path.join("observed").exists());
+    std::thread::sleep(Duration::from_millis(1500));
+    let second = data(submit(&f, "run", "delayed", &[]).output().unwrap());
+    let first = data(first.wait_with_output().unwrap());
+    let id = first["commandId"].as_str().unwrap();
+    assert_eq!(second["commandId"], id);
+    assert_ne!(
+        first["reused"].as_bool().unwrap(),
+        second["reused"].as_bool().unwrap()
+    );
+    follow(&f, id);
+    single(&f);
+}
+
+#[test]
 fn racing_submissions_reuse_one_receipt_and_one_process() {
     for op in ["run", "exec"] {
         let f = fixture();

@@ -463,17 +463,38 @@ fn cancelling_a_generated_environment_wait_does_not_start_a_second_client() {
         let lock = f.path.join(".hack/.internal/compose.env.override.yml.lock");
         let owner = format!("{}\n", std::process::id());
         fs::write(&lock, &owner).unwrap();
+        // Wait for the contender to read our PID. On a cold launch the
+        // process may still be loading when a fixed delay expires.
+        let backdate = || {
+            let times = fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH);
+            fs::File::open(&lock).unwrap().set_times(times).unwrap();
+        };
+        let read = || lock.metadata().unwrap().accessed().unwrap() > std::time::UNIX_EPOCH;
+        backdate();
+        assert_eq!(fs::read_to_string(&lock).unwrap(), owner);
+        let tracks_reads = read();
+        backdate();
         let before = bytes(&f);
         let mut child = change(&f, command)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        thread::sleep(Duration::from_millis(500));
+        if tracks_reads {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !read() && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            // Mounts with noatime cannot expose the read.
+            thread::sleep(Duration::from_millis(500));
+        }
+        let waiting = !tracks_reads || read();
         assert!(child.try_wait().unwrap().is_none());
         // SAFETY: the contender is our own unreaped child.
         assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
         let out = child.wait_with_output().unwrap();
+        assert!(waiting, "{command} did not reach the environment lock");
         assert_eq!(out.status.code(), Some(130), "{command}: {out:?}");
         assert_eq!(fs::read_to_string(&lock).unwrap(), owner);
         assert_eq!(bytes(&f), before);

@@ -194,11 +194,13 @@ fn timeout_finishes_the_group_even_if_the_leader_exits_early() {
         "stubborn",
         r#"
 trap 'exit 7' TERM
-( trap '' TERM; echo here > ready; /bin/sleep 1; echo escaped > escaped ) &
+( trap '' TERM; echo here > ready; /bin/sleep 5; echo escaped > escaped ) &
 wait"#,
     );
+    // Budget for a cold shell to start its descendant before timeout.
+    // The descendant keeps stdout open until after the timeout and grace.
     let out = exec(&f, "host")
-        .args(["--timeout", "0.4", "--", "stubborn"])
+        .args(["--timeout", "2.4", "--", "stubborn"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(124), "{out:?}");
@@ -208,7 +210,7 @@ wait"#,
     assert!(!f.path.join("escaped").exists());
     let row = receipt(&f);
     assert_eq!(row["lifetime"], "bounded");
-    assert_eq!(row["timeoutMs"], 400);
+    assert_eq!(row["timeoutMs"], 2400);
     assert_eq!(row["status"], "timed_out");
     assert_eq!(row["exitCode"], 124);
 }

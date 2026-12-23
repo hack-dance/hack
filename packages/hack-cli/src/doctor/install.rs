@@ -210,10 +210,11 @@ impl Check<'_> {
         if !self.confirm(&preview)? {
             return Ok((preview, false));
         }
-        let launched = replacement.apply(state, &self.signal).is_ok();
-        let confirmed = launched
-            && Installation::observe(&self.home, &self.signal)
-                .is_some_and(|after| after.current && after.image.as_deref() == Some(self.exe));
+        if let Err(problem) = replacement.apply(state, &self.signal) {
+            return Ok((Finding::new(DAEMON, true, problem), true));
+        }
+        let confirmed = Installation::observe(&self.home, &self.signal)
+            .is_some_and(|after| after.current && after.image.as_deref() == Some(self.exe));
         if confirmed {
             Ok((
                 Finding::new(
@@ -224,14 +225,11 @@ impl Check<'_> {
                 false,
             ))
         } else {
-            let code = if launched { 0 } else { 1 };
             Ok((
                 Finding::new(
                     DAEMON,
                     true,
-                    format!(
-                        "Daemon restart exited {code}; the selected version and executable could not be confirmed. Check hack daemon status --json."
-                    ),
+                    "Daemon restart exited 0; the selected version and executable could not be confirmed. Check hack daemon status --json.",
                 ),
                 true,
             ))

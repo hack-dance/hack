@@ -512,6 +512,41 @@ fn local_git_exclusions_preserve_existing_lines_and_permissions_without_editing_
 }
 
 #[test]
+fn empty_git_template_creates_one_local_exclusion_block() {
+    let f = setup();
+    checkout::git(&f.path, &["init", "-q", "--template="]);
+    let info = f.path.join(".git/info");
+    assert!(!info.exists());
+    for _ in 0..2 {
+        let out = cmd(&f, "0").arg("api").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = fs::read_to_string(info.join("exclude")).unwrap();
+        assert_eq!(text.matches("/.hack/.internal/\n").count(), 1);
+        assert!(!f.path.join(".hack/.gitignore").exists());
+        checkout::git(&f.path, &["check-ignore", "-q", ".hack/.internal/test"]);
+    }
+    calls(&f, "ps\nrun\nps\nrun\n");
+}
+
+#[test]
+fn empty_git_template_with_read_only_git_still_runs_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = setup();
+    checkout::git(&f.path, &["init", "-q", "--template="]);
+    let git = f.path.join(".git");
+    let prior = git.metadata().unwrap().permissions();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = cmd(&f, "0").arg("api").output().unwrap();
+    fs::set_permissions(&git, prior).unwrap();
+    assert!(out.status.success(), "{out:?}");
+    // SAFETY: geteuid has no preconditions. Root can create info despite 0555.
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(!git.join("info").exists());
+    }
+    calls(&f, "ps\nrun\n");
+}
+
+#[test]
 fn unsupported_git_exclusions_defer_before_listing_or_launch() {
     checkout::check_handoff(setup, |f| {
         let out = cmd(f, "0").arg("api").output().unwrap();

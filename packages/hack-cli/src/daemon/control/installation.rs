@@ -3,7 +3,7 @@
 //! a later owner's PID, daemon or socket.
 use super::{
     Api, Paths, Plan, candidate, launch,
-    state::{CHANGED, Checked, State},
+    state::{CHANGED, State},
     status, terminate,
 };
 use crate::{cli::VERSION, process::interrupted_exit, saved};
@@ -41,6 +41,48 @@ pub(crate) struct Installation {
     pub version: Option<String>,
     pub current: bool,
     pub pid: Option<i64>,
+}
+
+fn older_than_cli(version: &str) -> bool {
+    match (Version::parse(version), Version::parse(VERSION)) {
+        (Ok(previous), Ok(current)) => previous.cmp_precedence(&current).is_lt(),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn matches_installation(api: &Api, pid: i32) -> bool {
+    api.ok
+        && api.pid == Some(pid.into())
+        && (api.compatible() || api.version.as_deref().is_some_and(older_than_cli))
+}
+
+/// A manual install can replace the executable without running the updater.
+/// Keep the original state and verify the peer before accepting its version.
+#[cfg(target_os = "linux")]
+pub(super) fn replaced_owner(
+    paths: &Paths,
+    state: &State,
+    pid: i32,
+    signal: &AtomicUsize,
+) -> super::state::Checked<(DaemonProcess, Api)> {
+    use crate::daemon::service::systemd::outside_unit;
+    if candidate::active() || !paths.can_probe() || !outside_unit(pid) {
+        return Err(CHANGED);
+    }
+    let owner = DaemonProcess::capture_installation(pid, &state.sockets)
+        .map_err(|_| CHANGED)?
+        .ok_or(CHANGED)?;
+    if !owner.holds_unlinked_image().map_err(|_| CHANGED)? {
+        return Err(CHANGED);
+    }
+    state.check(false)?;
+    let api = Api::owned(paths, pid as u32, signal);
+    if !matches_installation(&api, pid) || !outside_unit(pid) {
+        return Err(CHANGED);
+    }
+    state.check(false)?;
+    Ok((owner, api))
 }
 
 impl Installation {
@@ -86,12 +128,7 @@ impl Installation {
         if self.image.as_deref() != Some(cli) || candidate::active() {
             return None;
         }
-        let previous = self.version.as_deref()?;
-        if Version::parse(previous)
-            .ok()?
-            .cmp_precedence(&Version::parse(VERSION).ok()?)
-            .is_ge()
-        {
+        if !older_than_cli(self.version.as_deref()?) {
             return None;
         }
         let state = State::read(&self.paths).ok()?;
@@ -117,7 +154,7 @@ pub(crate) struct Replacement {
     state: State,
 }
 impl Replacement {
-    pub fn apply(self, observed: &Installation, signal: &Arc<AtomicUsize>) -> Checked<()> {
+    pub fn apply(self, observed: &Installation, signal: &Arc<AtomicUsize>) -> Result<(), String> {
         let paths = &observed.paths;
         let plan = Plan::resolve(paths.root.parent().ok_or(CHANGED)?).ok_or(CHANGED)?;
         let service = plan.observe(self.state.pid, true, signal);
@@ -126,20 +163,40 @@ impl Replacement {
             .as_ref()
             .is_some_and(|job| job.requires_manager())
         {
-            return Err(CHANGED);
+            return Err(CHANGED.into());
         }
         let peer = Api::owned(paths, self.pid as u32, signal);
         if !(peer.ok && peer.pid == self.state.pid && peer.version == observed.version)
             || display_image(self.pid) != observed.image
         {
-            return Err(CHANGED);
+            return Err(CHANGED.into());
         }
+        let service_path = launch::prepare(signal)?;
         self.state.check(false)?;
         terminate(paths, &self.state, &self.owner, self.pid, signal)?;
         self.state.cleanup(false)?;
         if interrupted_exit(signal).is_some() {
-            return Err(CHANGED);
+            return Err(CHANGED.into());
         }
-        launch::detached(paths, signal).map(|_| ())
+        launch::detached(paths, signal, Some(&service_path))?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn replaced_peer_must_report_its_pid_and_an_accepted_version() {
+    let mut api = Api::default();
+    api.pid = Some(43);
+    api.version = Some("0.1.0".into());
+    assert!(!matches_installation(&api, 43));
+    api.ok = true;
+    assert!(!matches_installation(&api, 44));
+    assert!(matches_installation(&api, 43));
+    api.version = Some(VERSION.into());
+    assert!(matches_installation(&api, 43));
+    for version in [None, Some(""), Some("invalid"), Some("9999.0.0")] {
+        api.version = version.map(str::to_owned);
+        assert!(!matches_installation(&api, 43));
     }
 }

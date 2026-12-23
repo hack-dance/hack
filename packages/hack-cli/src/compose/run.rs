@@ -348,7 +348,18 @@ impl<'a> Run<'a> {
             &self.selection.project,
             self.selection.instance.branch.as_deref(),
         )
-        .and_then(|pending| pending.receipt(self.cmd, self.signal))
+        .and_then(|pending| {
+            // A concurrent writer can publish generated files before it
+            // acquires the store lock. Wait only for its matching receipt.
+            let limit = if interrupted_exit(self.signal).is_none()
+                && self.selection.recheck(self.cmd, self.signal).is_some()
+            {
+                crate::background::ADMISSION_WAIT
+            } else {
+                Duration::from_secs(1)
+            };
+            pending.receipt(self.cmd, self.signal, limit)
+        })
         .unwrap_or_else(|| Error::compose(CHANGED).show(self.cmd.flag("json"), "run", self.signal))
     }
 
@@ -388,13 +399,14 @@ impl<'a> Run<'a> {
         {
             commands = plain;
         }
-        if let Some(exclude) = self.exclude.take() {
-            exclude.publish(signal);
-        }
+        let excluded = self
+            .exclude
+            .take()
+            .is_none_or(|entry| entry.publish(signal).is_ok());
         if let Some(code) = interrupted_exit(signal) {
             return Ok(code);
         }
-        if self.recheck().is_none() {
+        if !excluded || self.recheck().is_none() {
             return self.changed();
         }
         if self
@@ -572,7 +584,7 @@ pub fn one_off(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
                 }
                 Some(run.execute(events, commands, without_internal))
             }
-            None => pending?.receipt(cmd, &signals.status),
+            None => pending?.receipt(cmd, &signals.status, Duration::from_secs(1)),
         }
     })
 }

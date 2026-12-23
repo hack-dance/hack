@@ -20,7 +20,6 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::Path,
     sync::atomic::AtomicUsize,
-    time::Duration,
 };
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -229,7 +228,7 @@ impl Request {
         let (store, keys) = open_store(&self.root)?;
         super::store::prune(&self.root, recovery::now(), signal);
         let lock =
-            registry_lock::wait::acquire(&store, c"store.lock", signal, Duration::from_secs(10))
+            registry_lock::wait::acquire(&store, c"store.lock", signal, super::ADMISSION_WAIT)
                 .map_err(|_| {
                     Failure::new(
                         "E_UNEXPECTED",

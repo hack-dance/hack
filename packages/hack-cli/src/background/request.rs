@@ -379,6 +379,7 @@ impl Pending {
         &self,
         cmd: &Invocation,
         signal: &std::sync::atomic::AtomicUsize,
+        limit: std::time::Duration,
     ) -> Option<Reply> {
         use std::time::{Duration, Instant};
         let begin = Instant::now();
@@ -400,7 +401,7 @@ impl Pending {
                     Ok(None) => None,
                 };
             }
-            if begin.elapsed() >= Duration::from_secs(1) {
+            if begin.elapsed() >= limit {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(25));

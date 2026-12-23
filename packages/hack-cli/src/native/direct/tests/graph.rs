@@ -539,3 +539,4 @@ esac"#,
 mod hooks;
 #[cfg(direct_processes)]
 mod processes;
+mod recovery;

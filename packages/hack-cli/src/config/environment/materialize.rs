@@ -169,7 +169,7 @@ impl Export<'_> {
         };
         check()?;
         if let Some(exclude) = self.exclude.take() {
-            exclude.publish(signal);
+            exclude.publish(signal)?;
         }
         let changed = self.old.text.as_deref() != Some(&self.text);
         if changed || self.old.loose() {

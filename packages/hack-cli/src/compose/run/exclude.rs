@@ -10,9 +10,14 @@ use std::{
     sync::atomic::AtomicUsize,
 };
 
+enum Info {
+    Existing(Directory),
+    Missing { common: Directory },
+}
+
 pub(crate) struct Addition {
     repository: worktree::Repository,
-    info: Directory,
+    info: Info,
     path: PathBuf,
     prior: Option<String>,
     permissions: Option<(u32, u32)>,
@@ -69,8 +74,27 @@ impl Addition {
         };
         let block = block(project.dir.strip_prefix(&repository.root).ok()?.to_str()?)?;
         let parent = repository.common().join("info");
-        let info = Directory::hold(&parent, false)?;
         let path = parent.join("exclude");
+        // An empty Git template omits info/. Preparing a command must not
+        // create Git state or follow a replacement through the working tree.
+        if inputs::absent(&parent) {
+            let common = Directory::hold(repository.common(), false)?;
+            if block.len() > MAX_INPUT_BYTES
+                || !repository.still_bound()
+                || !inputs::absent(&parent)
+            {
+                return None;
+            }
+            return Some(Some(Self {
+                repository,
+                info: Info::Missing { common },
+                path,
+                prior: None,
+                permissions: None,
+                text: block,
+            }));
+        }
+        let info = Directory::hold(&parent, false)?;
         let prior = inputs::document(&path)?;
         let mut text = String::new();
         if let Some(current) = prior.as_deref() {
@@ -105,7 +129,7 @@ impl Addition {
         info.check()?;
         Some(Some(Self {
             repository,
-            info,
+            info: Info::Existing(info),
             path,
             prior,
             permissions,
@@ -113,23 +137,45 @@ impl Addition {
         }))
     }
 
-    /// Best effort, just like ensureHackGitInfoExclude. Never replace a
-    /// competing edit or a file the caller cannot write.
-    pub fn publish(self, signal: &AtomicUsize) {
-        let _ = self
-            .info
-            .replace_exclude(self.text.as_bytes(), self.permissions, || {
-                if !self.repository.unchanged(signal)
+    pub fn publish(self, signal: &AtomicUsize) -> io::Result<()> {
+        let info = match self.info {
+            Info::Existing(info) => info,
+            Info::Missing { common } => {
+                if !self.repository.unchanged(signal) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let path = self.repository.common().join("info");
+                let created = common.create_git_info().is_ok();
+                common.check().ok_or(io::ErrorKind::InvalidData)?;
+                if !self.repository.still_bound() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if !created {
+                    // Read-only checkout or another writer won. Never open
+                    // the winner for repair. A new link is a path conflict.
+                    if inputs::absent(&path) || path.symlink_metadata()?.is_dir() {
+                        return Ok(());
+                    }
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Directory::hold(&path, false).ok_or(io::ErrorKind::InvalidData)?
+            }
+        };
+        // Git repairs are best effort. Private dotenv edits independently
+        // require Git to confirm that the target is ignored before writing.
+        let _ = info.replace_exclude(self.text.as_bytes(), self.permissions, || {
+            if !self.repository.unchanged(signal)
                 || inputs::document(&self.path).as_ref() != Some(&self.prior)
                 || permission(&self.path, self.prior.is_some()) != Some(self.permissions)
                 // SAFETY: a single constant component relative to a held fd.
                 || (self.prior.is_some() && unsafe {
-                    libc::faccessat(self.info.as_raw_fd(), c"exclude".as_ptr(), libc::W_OK, 0)
+                    libc::faccessat(info.as_raw_fd(), c"exclude".as_ptr(), libc::W_OK, 0)
                 } != 0)
-                {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                Ok(())
-            });
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        });
+        Ok(())
     }
 }

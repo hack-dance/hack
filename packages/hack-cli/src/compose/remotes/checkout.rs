@@ -58,7 +58,7 @@ pub(super) fn save(ctx: &Context<'_>, defaults: &Choices, changes: &Choices) -> 
     };
     verify().ok_or(CHANGED)?;
     if let Some(entry) = exclude {
-        entry.publish(ctx.signal)
+        entry.publish(ctx.signal).map_err(|_| CHANGED)?;
     }
     dir.publish_secret(c"use.json", &bytes, previous.is_none(), || {
         verify().ok_or_else(|| io::ErrorKind::InvalidData.into())

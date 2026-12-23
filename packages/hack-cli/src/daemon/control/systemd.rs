@@ -37,7 +37,7 @@ fn disconnected(paths: &Paths, signal: &AtomicUsize, why: &str) -> Outcome {
     {
         return Err(problem);
     }
-    launch::detached(paths, signal).map_err(str::to_owned)?;
+    launch::detached(paths, signal, None).map_err(str::to_owned)?;
     Err(problem)
 }
 

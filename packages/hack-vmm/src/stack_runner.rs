@@ -38,12 +38,12 @@ use crate::{
         build_library_search_path, run_vmm_worker, sample_process_footprint, stage_minimal_rootfs,
     },
     machine::{
-        AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, MAX_MACHINE_MEMORY_MIB,
-        MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard, VerifiedProcessState,
-        connect_ready_agent, connect_ready_agent_until, inspect_verified_process_state,
+        AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, FOREIGN_BOOT_TOKEN,
+        MAX_MACHINE_MEMORY_MIB, MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard,
+        VerifiedProcessState, connect_ready_agent, connect_ready_agent_until, host_boot_id,
         is_worker_live, library_path_env_var, now_unix_ms, process_start_token,
-        read_bounded_json_file, remove_owned_stale_socket, spawn_detached_worker,
-        spawn_detached_worker_with_inherited_fds, startup_interrupted,
+        read_bounded_json_file, remove_owned_stale_socket, settled_process_state,
+        spawn_detached_worker, spawn_detached_worker_with_inherited_fds, startup_interrupted,
         validate_absolute_guest_path, validate_absolute_host_path, validate_machine_name,
         validate_unix_socket_path, verify_process_alive, wait_for_unverified_worker_exit,
         wait_or_terminate_verified_process, with_ready_agent_session, write_atomic_json_file,
@@ -665,9 +665,23 @@ pub struct StackState {
     /// `stdin-v1:` prefix denotes a stop-only record that cannot be replayed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admitted_manifest_sha256: Option<String>,
+    /// The host boot that the start tokens belong to, where they depend on it.
+    /// Records from before this field keep their tokens' original meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_boot_id: Option<String>,
 }
 
 impl StackState {
+    /// Processes from another boot are gone, even if a PID and start time recur.
+    fn disown_foreign_boot(&mut self, current: Option<&str>) {
+        if self.host_boot_id.is_some() && self.host_boot_id.as_deref() != current {
+            self.worker_start_token = FOREIGN_BOOT_TOKEN;
+            if self.proxy_pid.is_some() {
+                self.proxy_start_token = Some(FOREIGN_BOOT_TOKEN);
+            }
+        }
+    }
+
     pub(crate) fn is_provisional(&self) -> bool {
         self.provisional || self.boot_uuid.is_empty()
     }
@@ -5585,12 +5599,15 @@ fn query_memory_stats(session: &mut Session<'_>) -> Option<MemoryStatsSummary> {
 fn load_stack_state_opt(state_dir: &Path) -> Result<Option<StackState>, VmmError> {
     let state_path = state_dir.join("stack-state.json");
     match fs::symlink_metadata(&state_path) {
-        Ok(_) => read_bounded_json_file(
-            &state_path,
-            MAX_PERSISTED_JSON_BYTES,
-            "reading stack-state.json",
-        )
-        .map(Some),
+        Ok(_) => {
+            let mut state: StackState = read_bounded_json_file(
+                &state_path,
+                MAX_PERSISTED_JSON_BYTES,
+                "reading stack-state.json",
+            )?;
+            state.disown_foreign_boot(host_boot_id()?.as_deref());
+            Ok(Some(state))
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(VmmError::Io {
             context: "inspecting stack-state.json",
@@ -5987,6 +6004,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
     // Check the staged bytes, not the path they came from. Neither a host
     // without KVM access nor another CPU's agent can report its own failure.
     let host = crate::host::require_direct_host()?;
+    let host_boot = host_boot_id()?;
     // Only a staged agent is known to be an ELF file. A prepared rootfs can use
     // a script or a guest link for /init. Its booted agent still reports its CPU.
     if staged_agent {
@@ -6083,6 +6101,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             forwards: provisional_forwards,
             provisional: true,
             admitted_manifest_sha256: Some(admitted_manifest_sha256.clone()),
+            host_boot_id: host_boot.clone(),
         };
         write_atomic_json_file(
             &options.state_dir.join("stack-state.json"),
@@ -6253,6 +6272,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             forwards: bound_forwards.clone(),
             provisional: false,
             admitted_manifest_sha256: Some(admitted_manifest_sha256.clone()),
+            host_boot_id: host_boot.clone(),
         };
         write_atomic_json_file(&options.state_dir.join("stack-state.json"), &state, 0o600)?;
 
@@ -7572,15 +7592,16 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     // ownership is definitively exited/replaced (never Unknown or Alive) before deleting state.
     proxy_stop_guard.join()?;
     // The termination budget can expire while a worker is stuck in the kernel.
-    // Its record is the only proof of ownership that a later stop can use. An
-    // unverified worker without a start token was already handled above.
-    if worker_alive && state.worker_start_token != 0 {
+    // Its record is the only proof of ownership that a later stop can use. Check
+    // a worker that looked absent too, since its identity may be unreadable. One
+    // without a start token was already handled above.
+    if state.worker_start_token != 0 {
         confirm_recorded_exit(
             &state.name,
             "VM worker",
             Some(state.worker_pid),
             Some(state.worker_start_token),
-            inspect_verified_process_state,
+            settled_process_state,
         )?;
     }
     confirm_recorded_exit(
@@ -7588,7 +7609,7 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
         "port-proxy",
         state.proxy_pid,
         state.proxy_start_token,
-        inspect_verified_process_state,
+        settled_process_state,
     )?;
 
     let fwd_socks: Vec<PathBuf> = state
@@ -8623,6 +8644,7 @@ mod tests {
             forwards: forwards.clone(),
             provisional: false,
             admitted_manifest_sha256: None,
+            host_boot_id: None,
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &state, 0o600).unwrap();
 
@@ -8753,6 +8775,7 @@ mod tests {
             }],
             provisional: true,
             admitted_manifest_sha256: None,
+            host_boot_id: None,
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &provisional, 0o600).unwrap();
 
@@ -8845,6 +8868,7 @@ mod tests {
             }],
             provisional: true,
             admitted_manifest_sha256: None,
+            host_boot_id: None,
         };
         write_atomic_json_file(
             &state_dir.join("stack-state.json"),
@@ -8901,6 +8925,7 @@ mod tests {
             forwards: Vec::new(),
             provisional: false,
             admitted_manifest_sha256: None,
+            host_boot_id: None,
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &finalized, 0o600).unwrap();
 
@@ -8960,6 +8985,7 @@ mod tests {
             forwards: Vec::new(),
             provisional: false,
             admitted_manifest_sha256: None,
+            host_boot_id: None,
         };
         write_atomic_json_file(
             &state_dir.join("stack-state.json"),
@@ -9775,6 +9801,7 @@ mod tests {
             forwards: Vec::new(),
             provisional: false,
             admitted_manifest_sha256: Some(digest),
+            host_boot_id: None,
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &initial_state, 0o600).unwrap();
 
@@ -10100,6 +10127,7 @@ mod tests {
             forwards: Vec::new(),
             provisional: false,
             admitted_manifest_sha256: Some(digest),
+            host_boot_id: None,
         };
         write_atomic_json_file(&state_dir.join("stack-state.json"), &state, 0o600).unwrap();
 
@@ -10727,6 +10755,44 @@ mod tests {
         write_all_fd(rel_w3.as_raw_fd(), &[PROXY_OWNERSHIP_RELEASE_BYTE]).unwrap();
         drop(rel_w3);
         assert!(await_proxy_ownership_release(rel_r3).is_ok());
+    }
+
+    #[test]
+    fn a_record_without_a_host_boot_stays_owned_and_a_foreign_boot_is_never_signalled() {
+        for foreign in [false, true] {
+            let state_dir = short_temp_dir("hvmm-stk-boot");
+            let mut worker = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let pid = worker.id();
+            let token = process_start_token(pid).unwrap();
+            // The first shape is what builds before this field wrote. It holds the
+            // same kernel start token, so an upgrade must still stop the worker.
+            let mut record = serde_json::json!({
+                "schema_version": 1, "name": "demo", "worker_pid": pid,
+                "worker_start_token": token, "proxy_pid": null, "proxy_start_token": null,
+                "boot_uuid": "00000000-0000-4000-8000-000000000601",
+                "incarnation_uuid": "00000000-0000-4000-8000-000000000602",
+                "started_unix_ms": 1, "agent_sock": state_dir.join("agent.sock"),
+                "control_sock": state_dir.join("control.sock"),
+                "libkrun_path": "/tmp/libkrun.so", "service_order": [], "services": [],
+                "forwards": [],
+            });
+            if foreign {
+                record["host_boot_id"] = serde_json::json!("00000000-0000-4000-8000-0000000000ff");
+            }
+            write_atomic_json_file(&state_dir.join("stack-state.json"), &record, 0o600).unwrap();
+            assert_eq!(stack_ps(&state_dir).unwrap().running, !foreign);
+            let down = stack_down(&StackDownOptions {
+                state_dir: state_dir.clone(),
+                timeout: Duration::from_millis(100),
+            })
+            .unwrap();
+            assert_eq!(down.was_running, !foreign);
+            assert!(!state_dir.join("stack-state.json").exists());
+            assert_eq!(verify_process_alive(pid, token), foreign);
+            let _ = worker.kill();
+            let _ = worker.wait();
+            fs::remove_dir_all(&state_dir).unwrap();
+        }
     }
 
     #[test]
@@ -11981,6 +12047,7 @@ mod tests {
                 control_sock: admitted_dir.join("control.sock"),
                 libkrun_path: PathBuf::from("/usr/lib/libkrun.dylib"),
                 admitted_manifest_sha256: Some(digest.clone()),
+                host_boot_id: None,
                 service_order: vec!["postgres".into(), "web".into()],
                 services: vec![], // postgres omitted after failed readiness during restart
                 forwards: vec![],
@@ -13132,6 +13199,7 @@ mod tests {
             control_sock,
             libkrun_path: PathBuf::from("/usr/lib/libkrun.dylib"),
             admitted_manifest_sha256: None,
+            host_boot_id: None,
             service_order: vec!["db".to_owned()],
             services: vec![StackServiceState {
                 id: "db".to_owned(),
@@ -16216,6 +16284,7 @@ mod tests {
             control_sock: state_dir.join("control.sock"),
             libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
             admitted_manifest_sha256: None,
+            host_boot_id: None,
             provisional: false,
             service_order: vec!["db".to_owned(), "migrate".to_owned()],
             services: boot.services,

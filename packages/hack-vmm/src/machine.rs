@@ -1485,29 +1485,36 @@ pub(crate) fn probe_process_start_token(pid: u32) -> ProcessTokenProbe {
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return ProcessTokenProbe::Unavailable;
     };
-    match parse_process_stat(&stat) {
-        ProcessTokenProbe::Running(start) => fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
-            .and_then(|boot| bind_start_to_boot(start, &boot))
-            .map_or(ProcessTokenProbe::Unavailable, ProcessTokenProbe::Running),
-        other => other,
-    }
+    parse_process_stat(&stat)
 }
 
-/// Linux counts a process's start in ticks since boot, so a record kept across
-/// a reboot could match an unrelated process. Offset the ticks by the boot UUID.
-/// Within one boot, different start times still give different tokens.
-#[cfg(any(target_os = "linux", test))]
-fn bind_start_to_boot(start: u64, boot_id: &str) -> Option<u64> {
-    let digits: String = boot_id.trim().split('-').collect();
-    if digits.len() != 32 {
-        return None;
+/// A start token that no process has. Loading a record from another host boot
+/// installs it, because Linux start times are only unique within one boot.
+pub(crate) const FOREIGN_BOOT_TOKEN: u64 = u64::MAX;
+
+/// Identify the current host boot where start tokens depend on it. Records keep
+/// this beside the unchanged token, so older records stay readable. Other hosts
+/// use calendar start times and need no boot identity.
+#[cfg(target_os = "linux")]
+pub(crate) fn host_boot_id() -> Result<Option<String>, VmmError> {
+    let id =
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|source| VmmError::Io {
+            context: "reading the host boot identity",
+            source,
+        })?;
+    let id = id.trim();
+    if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err(VmmError::supervisor(
+            "host_boot",
+            "the host boot identity is not valid",
+        ));
     }
-    let boot = u128::from_str_radix(&digits, 16)
-        .ok()
-        .filter(|id| *id != 0)?;
-    let folded = (boot >> 64) as u64 ^ boot as u64;
-    Some(folded.wrapping_add(start)).filter(|token| *token != 0)
+    Ok(Some(id.to_owned()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn host_boot_id() -> Result<Option<String>, VmmError> {
+    Ok(None)
 }
 
 /// Linux reports the thread group leader's state for the whole process. A VMM
@@ -1802,6 +1809,14 @@ fn wait_after_signal(
         }
         thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
     }
+}
+
+/// Settle the final state before an ownership record is deleted. An exiting
+/// process can briefly hide its identity, so allow it a bounded time to finish.
+pub(crate) fn settled_process_state(pid: u32, expected_token: u64) -> VerifiedProcessState {
+    wait_after_signal(Duration::from_secs(1), || {
+        inspect_verified_process_state(pid, expected_token)
+    })
 }
 
 /// Wait up to `grace` for a verified process to exit naturally, then escalate to
@@ -3771,6 +3786,21 @@ fn stop_machine_locked(
         true
     };
 
+    // Linux can refuse every signal, for example without pidfd access. Keep the
+    // record until the worker is known to be gone.
+    #[cfg(target_os = "linux")]
+    if state.worker_start_token != 0
+        && settled_process_state(state.pid, state.worker_start_token)
+            != VerifiedProcessState::ExitedOrReplaced
+    {
+        return Err(VmmError::supervisor(
+            "machine_stop",
+            format!(
+                "machine '{}' worker (pid={}) could not be confirmed exited; preserving ownership state",
+                spec.name, state.pid
+            ),
+        ));
+    }
     let _ = fs::remove_file(machine_dir.join("state.json"));
     remove_agent_runtime_markers(&data_dir);
     clean_machine_owned_sockets(machine_dir, spec)?;
@@ -4056,24 +4086,6 @@ mod tests {
             allow_hosts: vec!["registry-1.docker.io".to_owned(), "*.github.com".to_owned()],
             allow_cidrs: vec!["10.0.0.0/8".to_owned(), "2001:db8::/32".to_owned()],
             rosetta: true,
-        }
-    }
-
-    #[test]
-    fn a_start_time_from_another_boot_never_matches() {
-        let first = "0a0b0c0d-1111-4222-8333-444455556666\n";
-        let second = "0a0b0c0d-1111-4222-8333-444455556667\n";
-        let token = |start, boot| bind_start_to_boot(start, boot).unwrap();
-        assert_eq!(token(9876, first), token(9876, first));
-        assert_ne!(token(9876, first), token(9877, first));
-        assert_ne!(token(9876, first), token(9876, second));
-        for invalid in [
-            "",
-            "not-a-uuid",
-            "00000000-0000-0000-0000-000000000000",
-            "0a0b0c0d-1111-4222-8333-44445555666",
-        ] {
-            assert_eq!(bind_start_to_boot(9876, invalid), None, "{invalid:?}");
         }
     }
 

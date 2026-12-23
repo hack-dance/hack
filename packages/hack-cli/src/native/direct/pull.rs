@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{inputs::absent, settings};
 use hack_runtime_core::provider::{
-    direct_vmm::host::guest_platform,
+    direct_vmm::host::{direct_platform, guest_platform},
     image_platform::ImagePlatform,
     image_policy::ImagePolicy,
     image_reference::{ImageReference, NamedReference, normalize},
@@ -100,7 +100,7 @@ pub(super) fn references(
                 if service.get("build").is_some()
                     || service
                         .get("platform")
-                        .is_some_and(|v| !guest_platform().is_ok_and(|g| v == g.name()))
+                        .is_some_and(|v| !v.as_str().is_some_and(direct_platform))
                 {
                     return None;
                 }

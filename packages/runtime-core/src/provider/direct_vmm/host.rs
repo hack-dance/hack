@@ -30,6 +30,14 @@ pub fn guest_platform() -> Result<ImagePlatform, CandidateError> {
     platform_for(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(unsupported)
 }
 
+/// arm64 v8 is the baseline of every arm64 guest. Apple Silicon keeps its
+/// original literal match, where the pool runs such a project.
+pub fn direct_platform(declared: &str) -> bool {
+    guest_platform().is_ok_and(|guest| {
+        declared == guest.name() || (cfg!(target_os = "linux") && guest.matches_name(declared))
+    })
+}
+
 /// Features that still depend on one host or guest. A refused feature makes a
 /// new project ineligible before enrollment, so no VM or disk is created.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

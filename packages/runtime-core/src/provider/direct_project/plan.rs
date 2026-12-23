@@ -11,7 +11,7 @@ use crate::{
     },
     provider::direct_vmm::{
         PortForwardMapping, ServiceHealthTiming, ServiceMountSpec,
-        host::{Features, Limits, guest_platform},
+        host::{Features, Limits, direct_platform},
         stack_plan::{
             StackHttpProbe, canonical_oci_stop_signal, user_spec_requests_root,
             validate_service_health_timing,
@@ -171,10 +171,7 @@ fn eligible_service(name: &str, service: &ServicePlan, build: bool) -> bool {
         })
         && service.build.is_none()
         && service.amd64_emulation.is_none()
-        && service
-            .platform
-            .as_deref()
-            .is_none_or(|p| guest_platform().is_ok_and(|guest| p == guest.name()))
+        && service.platform.as_deref().is_none_or(direct_platform)
         && service.restart == "no"
         && !service.read_only
         && service.capabilities.is_none()

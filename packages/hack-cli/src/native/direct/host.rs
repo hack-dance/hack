@@ -3,6 +3,7 @@
 //! is an error there. It never moves to the pool or to Compose.
 use super::{Engine, Invocation, Path, Project, config, definition, output};
 use hack_vmm::host::{DirectHost, Hypervisor};
+use serde_yaml_ng::Value;
 use std::{io, process::ExitCode};
 
 const POOL_ONLY: &str = "This project or option needs the shared Native VM, which requires Apple Silicon macOS. A Direct VM on Linux runs hack.config.json projects with registry images, without builds, volumes, bind mounts or Hack HTTPS routes. No runtime was started. To use Docker instead, run with HACK_RUNTIME_BACKEND=compose.";
@@ -57,9 +58,31 @@ pub(super) fn boot_refusal(home: &Path) -> Option<String> {
     })
 }
 
-/// Name the first service whose declared platform this guest cannot run. Hosts
-/// with a pool keep their existing reader, which can also offer translation.
-pub(super) fn platform_refusal(project: &Project, profile: Option<&str>) -> Option<String> {
+/// Compose starts a service without profiles, and one with a selected profile.
+/// A selection from elsewhere is left to the full review, which refuses with
+/// its own message.
+fn starts(service: &Value, selected: &[&str]) -> bool {
+    match service.get("profiles") {
+        None | Some(Value::Null) => true,
+        Some(Value::Sequence(list)) => {
+            list.is_empty()
+                || list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|name| selected.iter().any(|s| *s == "*" || *s == name))
+        }
+        Some(_) => false,
+    }
+}
+
+/// Name the first starting service whose declared platform this guest cannot
+/// run. Hosts with a pool keep their existing reader, which can also offer
+/// translation.
+pub(super) fn platform_refusal(
+    project: &Project,
+    profile: Option<&str>,
+    retained: Option<&super::Run>,
+) -> Option<String> {
     use crate::native::preflight::{Assessment, Issue, inspect_selected};
     if pool() {
         return None;
@@ -68,8 +91,16 @@ pub(super) fn platform_refusal(project: &Project, profile: Option<&str>) -> Opti
     else {
         return None;
     };
+    let selected: Vec<&str> = match (profile, retained) {
+        (Some(names), _) => names.split(',').map(crate::settings::trim).collect(),
+        (None, Some(run)) => run.profiles.iter().map(String::as_str).collect(),
+        (None, None) => Vec::new(),
+    };
+    let (_, document) = super::input::document(project)?;
     report.issues.iter().find_map(|issue| match issue {
-        Issue::ForeignPlatform(service, guest) => {
+        Issue::ForeignPlatform(service, guest)
+            if starts(&document["services"][service], &selected) =>
+        {
             let (message, fix) = guest.platform_advice();
             Some(format!(
                 "Service {service}: {message} {fix} No VM was started."
@@ -118,6 +149,27 @@ pub(super) fn refuse(cmd: &Invocation, message: &str) -> io::Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_advice_covers_only_services_that_start() {
+        use serde_json::json;
+        for (service, selected, expected) in [
+            (json!({}), &[][..], true),
+            (json!({"profiles":null}), &[], true),
+            (json!({"profiles":[]}), &[], true),
+            (json!({"profiles":["tools"]}), &[], false),
+            (json!({"profiles":["tools"]}), &["web"], false),
+            (json!({"profiles":["tools"]}), &["web", "tools"], true),
+            (json!({"profiles":["tools"]}), &["*"], true),
+            (json!({"profiles":"tools"}), &["tools"], false),
+        ] {
+            assert_eq!(
+                starts(&serde_yaml_ng::to_value(&service).unwrap(), selected),
+                expected,
+                "{service} {selected:?}"
+            );
+        }
+    }
 
     /// A Mac without the runtime must still report it as missing. Treating the
     /// pool's host as proof of a bundle made project listings fail there.

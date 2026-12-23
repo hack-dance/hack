@@ -287,8 +287,9 @@ results. Cross-host M5 numbers are context, not a controlled hardware comparison
   VM network-update `pid_start_time` and relay/dependency ancestor start
   selections likewise need explicit Linux monotonic/boot-UUID contracts before
   their macOS execution gates can open. Runtime-core and `hack-vmm` both stop a Linux
-  process through a pidfd. `hack-vmm` binds its recorded start time to the boot UUID and
-  sends nothing when it cannot verify that identity. Runtime-core opens a pidfd, then
+  process through a pidfd. For project stacks, `hack-vmm` records the
+  host boot UUID beside the start time and treats a record from another boot as exited. It
+  sends nothing when it cannot verify an identity. Runtime-core opens a pidfd, then
   revalidates the full retained identity before signalling that pinned target.
   Kernels or seccomp profiles without pidfd support fail with `stop_uncertain`;
   there is no fallback to a PID-only signal.

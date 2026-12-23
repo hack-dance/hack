@@ -1045,6 +1045,19 @@ esac"#
     assert!(message.contains("Service web") && message.contains(&format!("other than {own}")));
     assert!(!f.path.join("native-calls").exists());
 
+    // An inactive profile does not start, so it cannot refuse the others.
+    compose(&format!(
+        "  tools:\n    image: example/tools:1\n    platform: {other_cpu}\n    profiles: [tools]\n"
+    ));
+    let advice = |args: &[&str]| {
+        native(args)["message"]
+            .as_str()
+            .unwrap()
+            .contains("Service tools")
+    };
+    assert!(!advice(&["up", "-d"]));
+    assert!(advice(&["up", "-d", "--profile", "tools"]));
+
     // An explicit Compose choice still reaches its own handler.
     compose("");
     f.cmd()

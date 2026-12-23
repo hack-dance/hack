@@ -22,6 +22,8 @@ use std::time::Duration;
 use std::{io, path::Path, process::ExitCode};
 
 const SETUP: &str = "Select Native (preview) on an Apple Silicon Mac to check its runtime setup.";
+const DIRECT_SETUP: &str =
+    "Nothing to set up. A Direct VM prepares its own home on the first hack up.";
 const CONSENT: &str = "Native shares the whole project directory with its VM, including ignored files, and needs your consent first.";
 const GRANT: &str = r#"Set HACK_NATIVE_SHARED_SOURCE=1, or "sharedSource": true in the native machine settings for this project."#;
 
@@ -90,13 +92,16 @@ pub(super) fn run(
         .map(|notice| Finding::notice(notice, file))
         .collect::<Vec<_>>();
     let selection = engine == Engine::Native;
+    let direct = selection && native::direct::host::without_pool(exe);
     let mut setup = Setup {
         state: State::Unavailable,
         installation_state: None,
         code: "native_selection_unavailable",
-        fix: SETUP.into(),
+        fix: if direct { DIRECT_SETUP } else { SETUP }.into(),
     };
-    let mut review = if selection {
+    let mut review = if direct {
+        Review::Direct
+    } else if selection {
         Review::Incomplete
     } else {
         Review::Unselected
@@ -279,6 +284,7 @@ enum Review {
     Unavailable,
     NoStart,
     Incomplete,
+    Direct,
     Unselected,
     Setup,
 }
@@ -292,6 +298,7 @@ impl Review {
                 json!({"status":"unavailable","code":"native_start_review_unavailable"})
             }
             Self::Incomplete => json!({"status":"skipped","code":"native_selection_incomplete"}),
+            Self::Direct => json!({"status":"skipped","code":"direct_review_unavailable"}),
             Self::Setup => json!({"status":"skipped","code":"native_setup_incomplete"}),
             Self::Unselected => json!({"status":"skipped"}),
         }
@@ -307,6 +314,9 @@ impl Review {
             }
             Self::Incomplete => {
                 "Runtime review skipped. Install Hack with its bundled native runtime on Apple Silicon macOS for the full review."
+            }
+            Self::Direct => {
+                "Runtime review: skipped. A Direct VM on this host has no separate review yet. Only the CLI's own checks ran. hack up checks the rest, and refuses an unsupported project before it starts a VM."
             }
             Self::Setup => {
                 "Runtime review: skipped, because native setup is not complete. Only the CLI's own checks ran. Not checked: the runtime's review of each service (mount sources, healthchecks and route probes, restart policies, platforms, privileges, devices and capabilities), private environment delivery, and route admission. Finish setup and run the preflight again."

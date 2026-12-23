@@ -1057,6 +1057,37 @@ esac"#
     };
     assert!(!advice(&["up", "-d"]));
     assert!(advice(&["up", "-d", "--profile", "tools"]));
+    assert!(advice(&["up", "-d", "--profile", "*"]));
+    let out = f
+        .cmd()
+        .current_dir(&project)
+        .env("HACK_NATIVE_HOME", f.path.join("n"))
+        .env("COMPOSE_PROFILES", "tools")
+        .args(["up", "-d", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Service tools"),
+        "{out:?}"
+    );
+
+    // The bundled runtime can be named by path. It still has no pool to set up.
+    for binary in [None, Some(f.path.join("hack-native"))] {
+        let mut cmd = f.cmd();
+        cmd.current_dir(&project)
+            .env("HACK_NATIVE_HOME", f.path.join("n"))
+            .args(["doctor", "--native-preflight", "--json"]);
+        if let Some(path) = &binary {
+            cmd.env("HACK_NATIVE_BINARY", path);
+        }
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("direct_review_unavailable"),
+            "{binary:?}: {out:?}"
+        );
+        assert!(!text.contains("Apple Silicon"), "{binary:?}: {text}");
+    }
 
     // An explicit Compose choice still reaches its own handler.
     compose("");

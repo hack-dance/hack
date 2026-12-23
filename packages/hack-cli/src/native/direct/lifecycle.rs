@@ -313,11 +313,8 @@ pub(super) fn run(
             .and_then(Store::run)
             .is_some_and(|run| run.direct.phase == crate::saved::direct::Phase::Running);
         if !running
-            && let Some(reason) = super::host::platform_refusal(
-                project,
-                cmd.value("profile"),
-                existing.as_ref().and_then(Store::run),
-            )
+            && let Some(reason) =
+                super::host::platform_refusal(cmd, client, existing.as_ref().and_then(Store::run))
         {
             return Some(super::host::refuse(cmd, &reason));
         }

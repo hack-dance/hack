@@ -1631,6 +1631,11 @@ pub(crate) fn inspect_verified_process_state(
     if pid == 0 || expected_token == 0 {
         return VerifiedProcessState::Unknown;
     }
+    // The record's own boot is over. Whatever has this PID now, even another
+    // user's unreadable process, is not the recorded one.
+    if expected_token == FOREIGN_BOOT_TOKEN {
+        return VerifiedProcessState::ExitedOrReplaced;
+    }
     try_reap_direct_child(pid);
     inspect_verified_process_state_from_probe(
         pid,

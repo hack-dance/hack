@@ -58,10 +58,8 @@ pub(super) fn boot_refusal(home: &Path) -> Option<String> {
     })
 }
 
-/// Compose starts a service without profiles, and one with a selected profile.
-/// A selection from elsewhere is left to the full review, which refuses with
-/// its own message.
-fn starts(service: &Value, selected: &[&str]) -> bool {
+/// Compose starts a service without profiles, and one with an active profile.
+fn starts(service: &Value, active: &[String]) -> bool {
     match service.get("profiles") {
         None | Some(Value::Null) => true,
         Some(Value::Sequence(list)) => {
@@ -69,7 +67,7 @@ fn starts(service: &Value, selected: &[&str]) -> bool {
                 || list
                     .iter()
                     .filter_map(Value::as_str)
-                    .any(|name| selected.iter().any(|s| *s == "*" || *s == name))
+                    .any(|name| active.iter().any(|profile| profile == name))
         }
         Some(_) => false,
     }
@@ -77,37 +75,42 @@ fn starts(service: &Value, selected: &[&str]) -> bool {
 
 /// Name the first starting service whose declared platform this guest cannot
 /// run. Hosts with a pool keep their existing reader, which can also offer
-/// translation.
+/// translation. An unreadable selection is left to the full review.
 pub(super) fn platform_refusal(
-    project: &Project,
-    profile: Option<&str>,
+    cmd: &Invocation,
+    client: &super::Client<'_>,
     retained: Option<&super::Run>,
 ) -> Option<String> {
     use crate::native::preflight::{Assessment, Issue, inspect_selected};
     if pool() {
         return None;
     }
-    let Assessment::Compose(report) = inspect_selected(&project.root, &project.dir, profile)?
+    let project = client.project;
+    let Assessment::Compose(report) =
+        inspect_selected(&project.root, &project.dir, cmd.value("profile"))?
     else {
         return None;
     };
-    let selected: Vec<&str> = match (profile, retained) {
-        (Some(names), _) => names.split(',').map(crate::settings::trim).collect(),
-        (None, Some(run)) => run.profiles.iter().map(String::as_str).collect(),
-        (None, None) => Vec::new(),
-    };
+    let foreign: Vec<_> = report
+        .issues
+        .iter()
+        .filter_map(|issue| match issue {
+            Issue::ForeignPlatform(service, guest) => Some((service, guest)),
+            _ => None,
+        })
+        .collect();
+    if foreign.is_empty() {
+        return None;
+    }
+    let active = super::prepare::active_profiles(cmd, client, retained)?;
     let (_, document) = super::input::document(project)?;
-    report.issues.iter().find_map(|issue| match issue {
-        Issue::ForeignPlatform(service, guest)
-            if starts(&document["services"][service], &selected) =>
-        {
-            let (message, fix) = guest.platform_advice();
-            Some(format!(
-                "Service {service}: {message} {fix} No VM was started."
-            ))
-        }
-        _ => None,
-    })
+    let (service, guest) = foreign
+        .into_iter()
+        .find(|(service, _)| starts(&document["services"][service.as_str()], &active))?;
+    let (message, fix) = guest.platform_advice();
+    Some(format!(
+        "Service {service}: {message} {fix} No VM was started."
+    ))
 }
 
 /// The project selected Native in the reference format. Authored projects
@@ -153,20 +156,21 @@ mod tests {
     #[test]
     fn platform_advice_covers_only_services_that_start() {
         use serde_json::json;
-        for (service, selected, expected) in [
+        for (service, active, expected) in [
             (json!({}), &[][..], true),
             (json!({"profiles":null}), &[], true),
             (json!({"profiles":[]}), &[], true),
             (json!({"profiles":["tools"]}), &[], false),
             (json!({"profiles":["tools"]}), &["web"], false),
             (json!({"profiles":["tools"]}), &["web", "tools"], true),
-            (json!({"profiles":["tools"]}), &["*"], true),
             (json!({"profiles":"tools"}), &["tools"], false),
         ] {
+            let service = serde_yaml_ng::to_value(&service).unwrap();
+            let active: Vec<String> = active.iter().map(|&name| name.into()).collect();
             assert_eq!(
-                starts(&serde_yaml_ng::to_value(&service).unwrap(), selected),
+                starts(&service, &active),
                 expected,
-                "{service} {selected:?}"
+                "{service:?} {active:?}"
             );
         }
     }

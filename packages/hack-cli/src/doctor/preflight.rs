@@ -114,7 +114,12 @@ pub(super) fn run(
             "The project changed during Native preflight. Run the check again.",
         ))
     };
-    if selection && let Some(binary) = native::observation_binary(exe) {
+    // The runtime review inspects the pool's setup, which a Direct host lacks
+    // even when its own bundled runtime is selected by path.
+    if selection
+        && !direct
+        && let Some(binary) = native::observation_binary(exe)
+    {
         native::standard_transport()?;
         let quit = QuitSignals::listen().ok()?;
         if native::bundled(exe).as_ref() == Some(&binary) {

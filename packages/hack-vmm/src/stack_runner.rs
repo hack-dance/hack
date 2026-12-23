@@ -10781,6 +10781,12 @@ mod tests {
             }
             write_atomic_json_file(&state_dir.join("stack-state.json"), &record, 0o600).unwrap();
             assert_eq!(stack_ps(&state_dir).unwrap().running, !foreign);
+            if foreign {
+                assert_eq!(
+                    settled_process_state(pid, FOREIGN_BOOT_TOKEN),
+                    VerifiedProcessState::ExitedOrReplaced
+                );
+            }
             let down = stack_down(&StackDownOptions {
                 state_dir: state_dir.clone(),
                 timeout: Duration::from_millis(100),

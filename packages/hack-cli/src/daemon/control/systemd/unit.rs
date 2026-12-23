@@ -114,10 +114,9 @@ impl<'a> Unit<'a> {
         if (disk.dev(), disk.ino()) != (active.dev(), active.ino()) {
             return None;
         }
-        let mut search = vec![self.exe.parent()?.to_owned()];
-        search.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
-        search.extend([".local/bin", ".bun/bin", ".hack/bin"].map(|p| self.home.join(p)));
-        tree.programs(env::join_paths(search).ok()?.to_str()?)?;
+        tree.programs(&crate::daemon::service::systemd_path(
+            &self.home, &self.exe,
+        )?)?;
         load_paths(&mut tree, self.path, self.signal)?;
         for dir in self.path.parent()?.ancestors().take(3) {
             controlled_dir(&mut tree, dir)?;

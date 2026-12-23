@@ -188,10 +188,10 @@ registry and inspect ownership before removing abandoned files. This concurrency
 guarantee applies to cooperating v5 writers. Do not run an older Hack version
 against the same registry at the same time.
 
-Run `hack help` for the command list or `hack help --all` to include hidden
-unsupported experimental commands. `hack help` and `--help` print the same plain
-text in terminals and pipes. The generated [CLI reference](reference/cli.md)
-lists every command and flag on this page.
+Run `hack help` or `hack --help` for the command list. Add `--all` to either
+form to include hidden, unsupported experimental commands. Both forms print
+the same plain text in terminals and pipes. The generated
+[CLI reference](reference/cli.md) lists every command and flag on this page.
 
 To format an existing stream, pipe it into `hack log-pipe`. For example,
 `docker compose logs --no-color | hack log-pipe` keeps the service name

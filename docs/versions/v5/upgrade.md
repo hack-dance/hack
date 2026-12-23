@@ -177,11 +177,21 @@ Check that `running` and `api_compatible` are both `true` and that `version`
 matches `cli_version`.
 
 If the old daemon is still running, `hack daemon start` tries to replace it.
+On Linux, run it from the same install path that started the old daemon.
+After an in-place upgrade, Hack checks that the old process still owns
+the socket and that the running executable has no other links. A matching
+version keeps its existing process. If ownership is unclear, leave the
+files in place and check `hack daemon status --json` with the original
+installation.
+
 If you see `Keeping the running hackd` and an unsafe `PATH`, Hack left the
-old daemon in place. Check the ownership and permissions of the directory
-named in the error. The replacement uses the service's search path, so
+old daemon in place. Check the ownership and permissions of the executable,
+the directory named in the error and the programs in it. Hack checks again
+before launching the replacement. It uses the service's search path, so
 changing your shell's `PATH` alone won't fix it. After correcting the
-directory, run both commands again.
+directory, run both commands again. On macOS, a group-writable
+`/opt/homebrew/bin` can cause this refusal even when you restart the same
+version. Check who manages that directory before changing permissions.
 
 If Hack reports that the login service points at another executable, confirm
 which installation you want to use. Run `hack daemon install` from that

@@ -16,8 +16,9 @@ pub(in crate::config::environment) struct Policy {
 impl Policy {
     fn read(selected: &Selection) -> Option<Self> {
         let dir = &selected.project.dir;
+        // The linked checkout owns its dotenv. Write::check revalidates
+        // the primary and rejects newly inherited layers after stdin.
         if selected.authored
-            || selected.primary.is_some()
             || !settings::var("HACK_GLOBAL_CONFIG_PATH")?.is_empty()
             || !inputs::absent(&dir.join(".env.state.json"))
         {
@@ -97,6 +98,7 @@ pub(super) fn run(
     cmd: &Invocation,
     selected: Selection,
     overlay: Option<&str>,
+    interactive: bool,
     signal: &AtomicUsize,
 ) -> Option<io::Result<ExitCode>> {
     if cmd.flag("secret")
@@ -135,6 +137,22 @@ pub(super) fn run(
     }
     let mut values = prior(plan.before.text.as_deref())?;
     let removed = if unset {
+        if interactive {
+            let path = output::label(&plan.path.to_string_lossy());
+            let project = &plan.selected.name;
+            let scope = overlay.map_or_else(String::new, |name| format!(" (env {name})"));
+            let question = format!(
+                "Unset \"{key}\" from {path} and keychain @ hack-{project} (native){scope}?"
+            );
+            match prompt::ask(signal, |p| p.confirm(&question, true)) {
+                Ok(true) => {}
+                Ok(false) => return Some(Ok(ExitCode::SUCCESS)),
+                Err(e) => return Some(dialog::failed(cmd, e, false)),
+            }
+            if let Some(exit) = bundle::interrupted(signal) {
+                return Some(Ok(exit));
+            }
+        }
         values.shift_remove(key).is_some()
     } else {
         let value = if cmd.flag("value-stdin") {
@@ -148,8 +166,8 @@ pub(super) fn run(
         values.insert(key.to_owned(), Zeroizing::new(value));
         false
     };
-    // Stdin may have been consumed. From here, even a conflicting writer,
-    // a cancelled command or a refused Git exclusion must be final.
+    // Input or confirmation may have been consumed. From here, a conflict,
+    // cancellation or refused Git exclusion must be final.
     Some((|| {
         let conflict = || {
             output::failure(
@@ -164,8 +182,10 @@ pub(super) fn run(
         if legacy_env::parse(&next).as_ref() != Some(&values) || plan.check(signal).is_none() {
             return conflict();
         }
-        if let Some(exclusion) = exclusion {
-            exclusion.publish(signal);
+        if let Some(exclusion) = exclusion
+            && exclusion.publish(signal).is_err()
+        {
+            return conflict();
         }
         let changed = (!unset || removed) && plan.before.text.as_deref() != Some(next.as_str());
         if plan.private_destination(signal).is_none() || plan.check(signal).is_none() {

@@ -108,7 +108,7 @@ impl Startup {
             selection.record_usage(update, signal).ok()?;
         }
         if let Some(exclude) = self.exclude.take() {
-            exclude.publish(signal);
+            exclude.publish(signal).ok()?;
         }
         check()?;
         wait_environment(selection, signal)?;

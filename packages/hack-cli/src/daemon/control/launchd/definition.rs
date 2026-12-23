@@ -73,10 +73,7 @@ impl Program {
                 return None;
             }
         }
-        let home_text = home.to_str()?;
-        let search = format!(
-            "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:{home_text}/.bun/bin:{home_text}/.hack/bin"
-        );
+        let search = crate::daemon::service::launchd_path(&home)?;
         Some(Self { home, exe, search })
     }
 

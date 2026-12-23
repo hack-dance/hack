@@ -83,6 +83,23 @@ const CASES: [(&str, bool); 5] = [
 ];
 
 #[test]
+fn empty_git_template_ignores_both_materialized_files() {
+    let f = setup();
+    super::checkout::git(&f.path, &["init", "-q", "--template="]);
+    let out = f
+        .cmd()
+        .args(["env", "materialize", "--env", "qa", "--service", "web"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for file in [".hack/.env", ".hack/.env.state.json"] {
+        super::checkout::git(&f.path, &["check-ignore", "-q", file]);
+        assert_eq!(f.path.join(file).metadata().unwrap().mode() & 0o777, 0o600);
+    }
+    assert!(!f.path.join("replay").exists());
+}
+
+#[test]
 fn materialize_protects_only_values_delivered_by_the_base_global_layer() {
     let f = setup();
     for (source, success) in CASES {

@@ -3,6 +3,8 @@ mod checkout;
 mod common;
 #[path = "environment/hydrate_pipe.rs"]
 mod hydrate_pipe;
+#[path = "environment/linked_dotenv.rs"]
+mod linked_dotenv;
 #[path = "environment/materialize_legacy.rs"]
 mod materialize_legacy;
 
@@ -679,6 +681,89 @@ fn unsupported_git_exclusions_defer_legacy_edits_before_reading_stdin() {
         assert_eq!(fs::read(f.path.join("input")).unwrap(), bytes);
         assert!(!f.path.join(".hack/.env.qa").exists());
     });
+}
+
+#[test]
+fn empty_git_template_ignores_the_legacy_overlay_before_writing() {
+    let f = compose();
+    checkout::git(&f.path, &["init", "-q", "--template="]);
+    f.script("hack-cli-compat", "touch replay; exit 81");
+    let out = pipe(
+        &f,
+        &["set", "--env", "qa", "--value-stdin", "SHADE"],
+        b"blue\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    checkout::git(&f.path, &["check-ignore", "-q", ".hack/.env.qa"]);
+    let path = f.path.join(".hack/.env.qa");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "SHADE=blue\n");
+    assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+    assert!(!f.path.join("replay").exists());
+}
+
+#[test]
+fn empty_git_template_leaves_a_late_directory_alone_and_refuses_a_link_without_replay() {
+    for link in [false, true] {
+        let f = compose();
+        checkout::git(&f.path, &["init", "-q", "--template="]);
+        f.script("hack-cli-compat", "touch replay; exit 81");
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"blue").unwrap();
+        let mut child = f
+            .cmd()
+            .args(["env", "set", "--value-stdin", "SHADE"])
+            .stdin(reader.try_clone().unwrap())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_read(reader, &mut child);
+        let info = f.path.join(".git/info");
+        assert!(!info.exists());
+        if link {
+            let other = f.path.join("other");
+            fs::create_dir(&other).unwrap();
+            symlink(other, &info).unwrap();
+        } else {
+            fs::create_dir(&info).unwrap();
+        }
+        fs::write(info.join("exclude"), "/.hack/.env\n").unwrap();
+        drop(writer);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.success(), !link, "{out:?}");
+        assert!(!String::from_utf8(out.stdout).unwrap().contains("blue"));
+        assert!(!String::from_utf8(out.stderr).unwrap().contains("blue"));
+        assert_eq!(
+            fs::read_to_string(info.join("exclude")).unwrap(),
+            "/.hack/.env\n"
+        );
+        assert_eq!(f.path.join(".hack/.env").exists(), !link);
+        assert!(!f.path.join("replay").exists());
+    }
+}
+
+#[test]
+fn empty_git_template_keeps_a_read_only_unignored_dotenv_private() {
+    // SAFETY: geteuid has no preconditions. Root can write despite mode 0555.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = compose();
+    checkout::git(&f.path, &["init", "-q", "--template="]);
+    f.script("hack-cli-compat", "touch replay; exit 81");
+    let git = f.path.join(".git");
+    let prior = git.metadata().unwrap().permissions();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = pipe(
+        &f,
+        &["set", "--env", "qa", "--value-stdin", "SHADE"],
+        b"blue\n",
+    );
+    fs::set_permissions(&git, prior).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!git.join("info").exists());
+    assert!(!f.path.join(".hack/.env.qa").exists());
+    assert!(!f.path.join("replay").exists());
 }
 
 #[test]

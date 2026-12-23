@@ -46,6 +46,8 @@ use crate::{
 use format::{Meta, millis};
 use std::{io, path::PathBuf, process::ExitCode};
 
+pub(crate) const ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 struct Journal {
     store: Directory,
     path: PathBuf,

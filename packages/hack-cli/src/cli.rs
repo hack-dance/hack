@@ -564,6 +564,28 @@ mod tests {
     }
 
     #[test]
+    fn expanded_help_only_uses_all_on_the_root_command() {
+        let render = |args: &[&str]| {
+            let argv = args.iter().map(OsString::from).collect::<Vec<_>>();
+            let Some(Parsed::Command(cmd)) = CLI.interpret(&argv) else {
+                panic!("expected help for {args:?}");
+            };
+            CLI.help(&cmd, "hack").unwrap()
+        };
+        let expanded = render(&["help", "--all"]);
+        let ordinary = render(&["--help"]);
+        assert_ne!(expanded, ordinary);
+        for args in [["--help", "--all"], ["--all", "-h"]] {
+            assert_eq!(render(&args), expanded);
+        }
+        assert_eq!(render(&["--help", "--", "--all"]), ordinary);
+        assert_eq!(
+            render(&["--all", "exec", "--help"]),
+            render(&["help", "exec"])
+        );
+    }
+
+    #[test]
     fn help_does_not_need_arguments() {
         let cmd = parse(&["files", "cat", "--help"]);
         assert!(cmd.missing_required.is_some() && cmd.flag("help"));

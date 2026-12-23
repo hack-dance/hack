@@ -7,6 +7,8 @@ mod doctor;
 mod helper;
 #[path = "compose_project/intent.rs"]
 mod intent;
+#[path = "common/repository.rs"]
+mod repository;
 #[path = "compose_project/shared.rs"]
 mod shared;
 #[path = "compose_project/supervised.rs"]
@@ -168,6 +170,21 @@ fn local_defaults_launch_with_the_original_read_only_mount_and_stop_after_source
     }
     fs::rename(&modules, f.path.join("src/moved")).unwrap();
     assert!(cmd(&f, "down").output().unwrap().status.success());
+}
+
+#[test]
+fn empty_git_template_startup_keeps_runtime_state_out_of_git() {
+    let f = fixture();
+    repository::git(&f.path, &["init", "-q", "--template="]);
+    let out = cmd(&f, "up").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        decode(&out)["data"]["services"]["started"],
+        json!(["db", "web"])
+    );
+    assert!(f.path.join(STATE).is_file());
+    repository::git(&f.path, &["check-ignore", "-q", STATE]);
+    assert!(!f.path.join(".hack/.gitignore").exists());
 }
 
 #[test]

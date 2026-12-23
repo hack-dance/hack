@@ -140,3 +140,79 @@ fn a_reserved_start_cannot_authorize_exec_run_or_a_false_empty_stop() {
     );
     assert!(!f.path.join("invoked").exists());
 }
+
+// A matching Compose-era autostart marker must remain untouched until the
+// handler that owns this pool recovery accepts the request.
+#[test]
+fn a_named_recovery_selects_one_handler_before_changing_autostart() {
+    let f = Fixture::new();
+    let root = f.path.join("project");
+    project(&root);
+    let home = f.path.join("native");
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+    f.script("hack-native", "touch invoked; exit 88");
+    f.script("hack-cli-compat", "echo full >> handoffs; exit 74");
+    let registry = f.path.join(".hack/projects.json");
+    let start = pending(&root, &home, "topic");
+    let text = fs::read_to_string(&start).unwrap();
+    let scope = text
+        .strip_prefix(r#"{"scope":"#)
+        .unwrap()
+        .split_once(r#","record":"#)
+        .unwrap()
+        .0;
+    let journal = start
+        .with_extension("")
+        .with_extension("json.recovery.json");
+    let mut history = json!({"scope":scope,"record":{
+        "version":3,"kind":"native-authored-project-recovery","phase":"prepared",
+        "lease_releasing":false,"mutation_releasing":false,"next_lease":null,"next_mutation":null
+    }});
+    let request = |args: &[&str], transfer: bool, count: usize| {
+        let marker = json!({"paused":args[0]=="up","branch":"topic","lastResult":null,"lastAttemptBootId":null});
+        let store = json!({"version":1,"projects":[{
+            "id":"r","name":"example","repoRoot":root,"projectDir":root.join(".hack"),
+            "projectDirName":".hack","createdAt":"then","autostart":marker
+        }]});
+        let bytes = serde_json::to_vec(&store).unwrap();
+        fs::write(&registry, &bytes).unwrap();
+        let result = f
+            .cmd()
+            .env("HACK_RUNTIME_BACKEND", "native")
+            .env("HACK_NATIVE_HOME", &home)
+            .args(args)
+            .args(["--branch", "topic", "--path"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(if transfer { 74 } else { 1 }),
+            "{args:?} {result:?}"
+        );
+        assert_eq!(fs::read(&registry).unwrap(), bytes);
+        assert_eq!(
+            fs::read_to_string(f.path.join("handoffs")).unwrap(),
+            "full\n".repeat(count)
+        );
+        assert!(!f.path.join("invoked").exists());
+    };
+    request(&["down", "--recover"], true, 1);
+    fs::write(&journal, serde_json::to_vec(&history).unwrap()).unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    request(&["ps"], true, 2);
+    request(&["down", "--recover"], true, 3);
+    request(&["up", "-d"], false, 3);
+    request(&["restart"], false, 3);
+    fs::remove_file(&start).unwrap();
+    history["record"]["phase"] = json!("complete");
+    history["record"]["lease_releasing"] = json!(true);
+    history["record"]["mutation_releasing"] = json!(true);
+    fs::write(&journal, serde_json::to_vec(&history).unwrap()).unwrap();
+    request(&["up", "-d"], true, 4);
+    request(&["restart"], true, 5);
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        serde_json::to_vec(&history).unwrap()
+    );
+}

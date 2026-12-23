@@ -123,6 +123,12 @@ fn terminate(
             return Ok(());
         }
         candidate::require_current(paths, pid, signal)?;
+        #[cfg(target_os = "linux")]
+        if owner.holds_unlinked_image().map_err(|_| CHANGED)?
+            && !super::service::systemd::outside_unit(pid)
+        {
+            return Err(CHANGED);
+        }
         if owner.request_stop(force).is_err() && status::running(pid.into()) {
             return Err(STOP_FAILED);
         }
@@ -152,15 +158,21 @@ fn stop(paths: &Paths, trace: &mut Trace, signal: &AtomicUsize) -> Checked<Strin
         state.cleanup(false)?;
         return Ok("Removed stale hackd pid/socket files".into());
     }
-    let Some(owner) = DaemonProcess::capture(pid.try_into().map_err(|_| CHANGED)?, &state.sockets)
-        .map_err(|_| CHANGED)?
-    else {
+    let id = i32::try_from(pid).map_err(|_| CHANGED)?;
+    let owner = match DaemonProcess::capture(id, &state.sockets) {
+        Ok(owner) => owner,
+        #[cfg(target_os = "linux")]
+        Err(_) => Some(installation::replaced_owner(paths, &state, id, signal)?.0),
+        #[cfg(not(target_os = "linux"))]
+        Err(_) => return Err(CHANGED),
+    };
+    let Some(owner) = owner else {
         state.cleanup(true)?;
         return Ok(format!(
             "Removed a stale hackd pid file (pid {pid} is not hackd); that process was left running"
         ));
     };
-    terminate(paths, &state, &owner, pid as i32, signal)?;
+    terminate(paths, &state, &owner, id, signal)?;
     state.cleanup(false)?;
     trace.action = "stopped";
     Ok("hackd stopped".into())
@@ -250,7 +262,7 @@ pub(super) fn start_for_read(
     {
         return None;
     }
-    Some(launch::detached(paths, signal))
+    Some(launch::detached(paths, signal, None))
 }
 
 pub(crate) fn control(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
@@ -342,13 +354,14 @@ pub(crate) fn control(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
     }
     let mut trace = Trace::default();
     let result = match action {
-        "clear" => clear(&paths, signal),
-        "stop" => stop(&paths, &mut trace, signal),
+        "clear" => clear(&paths, signal).map_err(str::to_owned),
+        "stop" => stop(&paths, &mut trace, signal).map_err(str::to_owned),
         "start" | "restart" => {
             launch::start(&paths, &mut trace, signal, foreground, action == "restart")
         }
         _ => return None,
     };
+    let result = result.as_ref().cloned().map_err(String::as_str);
     if foreground && result.as_deref() == Ok("") {
         return Some(Ok(ExitCode::SUCCESS));
     }

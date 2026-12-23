@@ -580,6 +580,8 @@ fn restart_notice_is_advisory_private_bounded_and_specific_to_the_branch() {
 
 mod delivery;
 mod interactive;
+#[cfg(direct_authored)]
+mod recovery;
 mod routes;
 mod selection;
 

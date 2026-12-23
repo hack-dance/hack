@@ -125,12 +125,21 @@ overlay values before considering removal; committing an automatic index removal
   `git rev-parse --git-common-dir`, so one block covers every linked
   worktree). Env commands that write `.hack/.env` (`hack env set` without an
   env config, `hack env materialize`) do the same. That file is local to your
-  clone and never committed. The update
-  is best-effort: if git is unavailable, or `info/` or `info/exclude` is a
-  symlink or not writable, Hack leaves it alone and the command still runs.
+  clone and never committed. If an empty Git template left out `info/`,
+  Hack creates it in the common Git directory when saving the exclusions.
+  The update is best effort. Hack leaves an unwritable directory or file
+  alone and skips repairs through symlinks.
   "Not writable" follows the `.hack/.gitignore` rule above: an `info/exclude`
   with no write permission bit is left alone even for root or when an ACL
   grants write.
+- A legacy `hack env set` refuses to write a dotenv file that Git does
+  not ignore. `hack env materialize` can still create `.hack/.env` and
+  `.hack/.env.state.json` with mode `0600` when the local exclusion update
+  fails. Without another ignore rule, Git offers both files for commit.
+  In a checkout with read-only Git metadata,
+  run `git check-ignore .hack/.env .hack/.env.state.json` from the project
+  root before exporting values. If either path is missing from the output,
+  repair the project's ignore rules first.
 - never commit `.hack/.internal/`: it holds machine-local generated state that
   runtime commands rewrite. If it is tracked, `hack doctor --fix` untracks it.
 - the entries live inside a marked, hack-managed block; anything you add
@@ -2044,6 +2053,15 @@ itself, when the Compose file substitutes `${KEY}` from it or a service lists it
 `hack env migrate --json` shows whether the project can be moved to them. That migration
 refuses when it would change what a service receives, for example when a service does not
 list `.env` in `env_file`.
+
+In a terminal, `hack env unset KEY` asks before removing a legacy value. Check the
+file and environment in the prompt. Answer **No** or press Ctrl-C to keep the entry.
+Pressing Enter accepts removal. `--no-interactive` accepts the same default.
+
+In a linked checkout, a legacy edit targets that checkout's `.hack/.env` or the
+overlay selected by `--env`. A local YAML layer inherited from the primary checkout
+selects the YAML commands instead. If a layer appears while the Rust writer waits
+for input, it stops. Inspect the checkout before repeating the command.
 
 With `HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK=1` and the keychain as the secret store, a
 legacy `hack env unset KEY` still removes the key from `.hack/.env` and reports that the

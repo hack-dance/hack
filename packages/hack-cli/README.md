@@ -1406,8 +1406,16 @@ In a terminal, `env add` prompts for a value kind, a service or custom
 scope, a key and a value. For a named key, omit the value to enter it
 interactively. A secret prompt disables echo before asking. The terminal
 is restored on confirmation, cancellation and interruption. Interactive
-`env unset` asks for confirmation. With `--no-interactive` it accepts the
-default, which removes the entry.
+`env unset` asks for confirmation, including for legacy Compose files when
+the keychain is disabled. Declining or cancelling leaves the entry and Git
+exclusions alone. With `--no-interactive` it accepts the default and removes
+the entry.
+
+In a linked checkout, inherited local YAML layers affect format selection.
+A primary checkout with only a shared layer or a legacy dotenv file leaves
+the linked checkout's legacy target in place. The Rust writer checks the
+selected checkout, primary, layer set and prior file again after the prompt
+or piped input. A change that invalidates the edit ends the command.
 
 Legacy Compose projects without managed YAML can list or explain a
 version 1 contract, including a missing or empty contract. A service filter
@@ -1536,7 +1544,9 @@ inventory again before retrying.
 
 `env materialize` explicitly exports the selected Compose values to
 `.hack/.env` and records input digests in `.hack/.env.state.json`. Both
-outputs are private. A missing selected configuration fails with a short
+outputs use mode `0600`. In a Git checkout with read-only metadata,
+verify that both files are [ignored](../../docs/env.md#ignore-rules-committed-hackgitignore)
+before exporting values. A missing selected configuration fails with a short
 diagnostic. The Rust CLI omits the JavaScript stack trace. When an older
 `.env` has no state file or contract, Hack checks each value against the
 base global environment before replacing it. A value that only matches
@@ -2763,7 +2773,12 @@ Foreground Compose `run` handles literal names. It adds generated paths
 to the repository's local Git exclude file. Linked worktrees share that
 file. Hack keeps its group and permissions, including mode `0640`, and
 respects the process umask when creating it. It leaves read-only files
-alone. On an explicit branch or in a linked worktree, it records local usage and
+alone. With an empty Git template, Hack creates the missing `info`
+directory in the verified common Git directory when it writes the
+exclusion. If another process creates the directory first, Hack leaves
+that directory alone. A new symlink stops the command. Legacy dotenv
+edits still require Git to confirm that it ignores the file.
+On an explicit branch or in a linked worktree, it records local usage and
 prepares the branch's route labels before its runtime metadata. It keeps
 sites within the project's route namespaces and preserves environment
 keys declared by each service. A site label with only unrelated hosts
@@ -2841,7 +2856,10 @@ regenerated files still use the compatibility CLI.
 For eligible Compose projects, `exec --detach` and `run --detach` accept a
 request under the same store lock as the TypeScript launcher. An identical
 request key returns its previous command ID. A changed request with that
-key fails. The Rust writer publishes each new journal record with an
+key fails. If concurrent one-off runs change generated Compose files while
+the project inputs still match, a caller waits up to ten seconds for the
+matching receipt. It never launches a second command while waiting.
+The Rust writer publishes each new journal record with an
 exclusive rename. A reader can see the complete record as soon as it has
 a name, and still rejects files with another hard link. A detached worker
 reads the environment over a private socket.
@@ -3547,12 +3565,18 @@ Use `--json` without `--yes` for a read-only preview. The
 [installation comparison](../../tests/e2e/rust-cli-doctor-install.sh)
 uses disposable homes and private Unix listeners.
 
-On Linux an atomic update can leave a running daemon on an unlinked
-executable. The direct repair and post-update reconciliation verify its
-original installation, hold the old executable and process descriptors,
-and check the API peer and listeners again before stopping it. The new
-daemon must claim a vacant PID file and socket. A hard link to the old
-image or a competing owner blocks replacement. The
+On Linux an atomic install can leave a direct daemon running from an
+unlinked executable. Run `hack daemon start --json` from the same path.
+It replaces an older daemon and reuses a matching one. Explicit
+`restart` and `stop` can also act on that verified daemon. These commands
+hold the old process and executable descriptors, check the API peer and
+version, and verify the listeners before signalling. A different install
+path, a remaining hard link, a newer version, a service owner or uncertain
+identity blocks direct recovery. Before stopping the old daemon, Hack
+checks the executable and the directories and programs on the service
+search path. It checks again before launching the replacement with that
+path. A fresh start still uses the caller's environment. The new daemon
+must claim a vacant PID file and socket. The
 [update rehearsal](../../tests/e2e/rust-cli-daemon-update.sh) takes a
 current CLI, local Linux image and older CLI. It runs in a disposable
 container with a private home and no network.

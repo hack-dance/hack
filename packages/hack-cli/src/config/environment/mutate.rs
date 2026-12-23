@@ -14,9 +14,9 @@ pub(super) fn modern(selection: &Selection) -> Option<bool> {
     has_layers(selection, false)
 }
 
-// A legacy write must not create .env beside a case variant of a YAML
-// layer. Import and first-key checks inspect those siblings themselves.
-pub(super) fn has_layers(selection: &Selection, legacy_write: bool) -> Option<bool> {
+// Set and unset choose between dotenv and YAML. A case variant of a
+// layer must never make either operation silently choose dotenv.
+pub(super) fn has_layers(selection: &Selection, choosing_format: bool) -> Option<bool> {
     let mut found = false;
     for (dir, inherited) in std::iter::once((selection.project.dir.clone(), false))
         .chain(selection.primary.iter().map(|p| (p.join(".hack"), true)))
@@ -32,13 +32,21 @@ pub(super) fn has_layers(selection: &Selection, legacy_write: bool) -> Option<bo
             if lower.starts_with("hack.env.")
                 && lower.ends_with(".yaml")
                 && (!entry.file_type().ok()?.is_file()
-                    || legacy_write && (!name.starts_with("hack.env.") || !name.ends_with(".yaml")))
+                    || choosing_format
+                        && (!name.starts_with("hack.env.") || !name.ends_with(".yaml")))
             {
                 return None;
             }
+            // Like hasPrimaryLocalInputs, match the primary's local suffix
+            // case-insensitively for format selection, not for layer reads.
+            let suffix = if choosing_format {
+                lower.as_str()
+            } else {
+                name
+            };
             if name.starts_with("hack.env.")
                 && name.ends_with(".yaml")
-                && (!inherited || name.ends_with(".local.yaml"))
+                && (!inherited || suffix.ends_with(".local.yaml"))
             {
                 found = true;
             }
@@ -184,7 +192,7 @@ pub fn run(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
                         r#"--service needs env layers, but this project uses the legacy .hack/.env file, which has no per-service values. Migrate to env layers with `hack doctor --migrate-env-config` (see "Legacy repos and migration" in docs/env.md), or omit --service to change the global value."#,
                     ));
                 }
-                return dotenv::run(cmd, selected, layer.as_deref(), signal);
+                return dotenv::run(cmd, selected, layer.as_deref(), interactive, signal);
             }
             if inputs::present(&selected.project.dir.join("hack.env.json"))? {
                 return Some(output::closed(

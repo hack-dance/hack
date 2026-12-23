@@ -118,7 +118,8 @@ fn down_never_creates_a_home_or_discards_a_retained_owner() {
         );
         assert!(!home.exists() && !root.join(".hack/.internal").exists());
     }
-    fs::create_dir(&home).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
     let report = command()
         .env("HACK_COMPOSE_STARTUP_TIMEOUT_MS", "300000")
         .args(["--recover", "--json", "--branch", "feature/a"])
@@ -136,7 +137,11 @@ fn down_never_creates_a_home_or_discards_a_retained_owner() {
     );
     assert!(data["data"]["durationMs"].is_u64());
     let runs = root.join(".hack/.internal/native-authored-runs");
-    fs::create_dir_all(&runs).unwrap();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&runs)
+        .unwrap();
     fs::write(runs.join("generation.start.json"), b"retained").unwrap();
     f.script("hack-cli-compat", "exit 74");
     assert_eq!(command().status().unwrap().code(), Some(74));

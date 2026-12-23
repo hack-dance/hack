@@ -118,6 +118,23 @@ fn cancelling_git_selection_never_saves_or_transfers() {
 }
 
 #[test]
+fn empty_git_template_keeps_remote_selection_local() {
+    let f = setup();
+    checkout::git(&f.path, &["init", "-q", "--template="]);
+    f.script("hack-cli-compat", "echo transfer >> transfers; exit 81");
+    failed(
+        f.cmd().args(["use", "db=missing"]).output().unwrap(),
+        "E_UNKNOWN_REMOTE_TARGET",
+    );
+    assert!(!f.path.join(".git/info").exists());
+    assert!(
+        ok(f.cmd().args(["use", "db=other"]).output().unwrap()).contains("saved for this checkout")
+    );
+    checkout::git(&f.path, &["check-ignore", "-q", ".hack/.internal/use.json"]);
+    assert!(!f.path.join("transfers").exists());
+}
+
+#[test]
 fn normal_git_exclusions_keep_selection_in_rust() {
     let f = setup();
     let exclude = checkout::init_with_exclude(&f.path, "# local\n", 0o644);

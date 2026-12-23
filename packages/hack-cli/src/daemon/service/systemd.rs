@@ -107,6 +107,20 @@ pub(in crate::daemon) fn in_unit(pid: i64) -> bool {
     })
 }
 
+// A missing user manager does not prove that an old executable is unmanaged.
+pub(in crate::daemon) fn outside_unit(pid: i32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|s| outside_hackd_unit(&s))
+}
+
+fn outside_hackd_unit(groups: &str) -> bool {
+    !groups.is_empty()
+        && groups.lines().all(|line| {
+            line.splitn(3, ':')
+                .nth(2)
+                .is_some_and(|path| path.starts_with('/') && !path.contains("/hackd.service"))
+        })
+}
+
 impl Plan {
     pub fn observe(self, pid: Option<i64>, alive: bool, signal: &AtomicUsize) -> Observation {
         if !self.allowed {
@@ -246,6 +260,23 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replacement_requires_readable_cgroups_outside_the_daemon_unit() {
+        assert!(outside_hackd_unit("0::/\n"));
+        assert!(outside_hackd_unit(
+            "0::/user.slice/user@1000.service/app.slice/shell.scope\n"
+        ));
+        for groups in [
+            "",
+            "0::",
+            "malformed",
+            "0::/user.slice/user@1000.service/app.slice/hackd.service\n",
+            "4:cpu:/\n1:name=systemd:/system.slice/hackd.service/child\n",
+        ] {
+            assert!(!outside_hackd_unit(groups));
+        }
+    }
+
     #[test]
     fn compare_the_unit_without_evaluating_its_program() {
         for bin in [

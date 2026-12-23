@@ -269,6 +269,10 @@ fn a_rewritten_branch_file_after_the_probe_never_runs_or_replays() {
 
 pub(super) fn linked(f: &Fixture) -> PathBuf {
     checkout::init_with_exclude(&f.path, "# fixture\n", 0o644);
+    add_checkout(f)
+}
+
+fn add_checkout(f: &Fixture) -> PathBuf {
     git(
         &f.path,
         &["add", ".hack/hack.config.json", ".hack/docker-compose.yml"],
@@ -281,6 +285,42 @@ pub(super) fn linked(f: &Fixture) -> PathBuf {
     let root = f.path.join("linked");
     fs::copy(f.path.join("result"), root.join("result")).unwrap();
     root
+}
+
+#[test]
+fn empty_git_template_uses_the_common_directory_and_the_callers_umask() {
+    use std::os::unix::process::CommandExt;
+
+    let f = routed();
+    git(&f.path, &["init", "-q", "-b", "main", "--template="]);
+    let root = add_checkout(&f);
+    let info = f.path.join(".git/info");
+    assert!(!info.exists());
+    let mut run = cmd(&f, "0");
+    // SAFETY: umask is async-signal-safe and applies only to the child.
+    unsafe {
+        run.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
+    let out = run
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("RUN_BRANCH", "feature-copy")
+        .arg("api")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(info.metadata().unwrap().mode() & 0o777, 0o700);
+    assert_eq!(
+        info.join("exclude").metadata().unwrap().mode() & 0o777,
+        0o600
+    );
+    git(&root, &["check-ignore", "-q", ".hack/.branch/test"]);
+    assert!(!f.path.join(".hack/.internal").exists());
+    assert!(!root.join("transfers").exists());
+    assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "ps\nrun\n");
 }
 
 #[test]

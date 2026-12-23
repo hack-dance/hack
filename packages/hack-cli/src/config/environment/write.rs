@@ -175,15 +175,13 @@ impl<'a> Write<'a> {
         }
         // Git and project resolution may run child processes. Confirm the
         // layer family and the backend after both have settled.
-        let modern = super::mutate::has_layers(
-            &self.selected,
-            matches!(self.destination, Destination::Dotenv(_)),
-        )?;
+        let choosing_format = matches!(self.cmd.path.as_str(), "env set" | "env unset");
+        let modern = super::mutate::has_layers(&self.selected, choosing_format)?;
         if let Destination::Dotenv(policy) = &self.destination {
             (!modern).then_some(())?;
             policy.check(&self.selected)?;
         } else {
-            if matches!(self.cmd.path.as_str(), "env set" | "env unset") && !modern {
+            if choosing_format && !modern {
                 if !self.cmd.flag("ref") {
                     return None;
                 }

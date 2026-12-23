@@ -387,11 +387,15 @@ impl Registry<'static> {
         let path = &seen.resolved;
         let mut words = path.words(argv);
         if seen.version || seen.help {
-            words.push(OsString::from(if seen.version {
-                "--version"
+            if seen.version {
+                words.push("--version".into());
+            } else if path.spec.is_none() && seen.options.contains(&"all") {
+                // The root has no --all flag. Use the existing help command
+                // without making --all a global option on other commands.
+                words.extend(["help", "--all"].map(OsString::from));
             } else {
-                "--help"
-            }));
+                words.push("--help".into());
+            }
             return self.parse(&words).map(Parsed::Command);
         }
         let Some(cmd) = path.spec else {

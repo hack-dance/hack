@@ -401,12 +401,71 @@ pub(super) fn review(
 }
 
 // The authored pool and Direct VM use the same per-branch path. Only a
-// verified pool record, or a known unsupported fresh request, may transfer.
+// verified pool record, safe pool recovery or unsupported fresh request may transfer.
 pub(super) enum Decision {
     Direct,
     Fresh,
     InitialRestart(Box<crate::saved::EmptyStore>),
     Other,
+}
+
+// A failed pool start can leave a diagnostic, admission or HTTPS lease
+// without a run. Its owner must still be able to inspect and recover it.
+// Only committed pool history can send a new start through this path.
+fn pool_recovery(
+    cmd: &super::Invocation,
+    client: &super::Client<'_>,
+    missing: &std::path::Path,
+) -> Option<Decision> {
+    use crate::{
+        inputs::absent,
+        saved::{Directory, instance_key, recovery},
+    };
+    let starting = match cmd.path.as_str() {
+        "ps" | "status" => false,
+        "down" if super::prepare::supported(cmd) => false,
+        "up" | "restart" if super::prepare::supported(cmd) => true,
+        _ => return None,
+    };
+    (client.validate)()?;
+    let key = instance_key(client.branch)?;
+    let internal = client.project.dir.join(".internal");
+    let parent = Directory::hold(&internal, false)?;
+    for family in ["native-runs", "native-authored-runs"] {
+        let dir = internal.join(family);
+        if absent(&dir) {
+            if starting && family == "native-authored-runs" {
+                return None;
+            }
+            continue;
+        }
+        let runs = Directory::hold(&dir, true)?;
+        let prefix = dir.join(&key);
+        for suffix in [
+            "restart.lock.operation",
+            "down-hooks.lock",
+            "down-hooks.json",
+        ] {
+            if !absent(&prefix.with_extension(suffix)) {
+                return None;
+            }
+        }
+        if family == "native-authored-runs" {
+            recovery::pool(
+                client.project,
+                client.home,
+                client.branch,
+                &prefix,
+                starting,
+            )?;
+        } else if !absent(&prefix.with_extension("json")) || !absent(&prefix.with_extension("lock"))
+        {
+            return None;
+        }
+        runs.check()?;
+    }
+    parent.check()?;
+    absent(missing).then_some(Decision::Other)
 }
 
 pub(super) fn select(
@@ -431,15 +490,11 @@ pub(super) fn select(
     }
     let internal = project.dir.join(".internal");
     if absent(home) {
-        super::prepare::first(project)?;
+        if super::prepare::first(project).is_none() {
+            return pool_recovery(cmd, client, home);
+        }
     } else {
         let candidate = client.candidate()?;
-        let saved = Selection::inspect(project, home, branch, &candidate)?;
-        if saved.pending() || saved.run.is_some() {
-            saved.check()?;
-            return Some(Decision::Other);
-        }
-        saved.route_history_clear()?;
         let namespace = candidate
             .plan_with_branch(&project.root, branch)
             .ok()?
@@ -448,12 +503,21 @@ pub(super) fn select(
         if !absent(&retained) {
             return None;
         }
-        if let Some(store) = &existing {
-            store.vacant()?;
+        let Some(saved) = Selection::inspect(project, home, branch, &candidate) else {
+            return pool_recovery(cmd, client, &retained);
+        };
+        if saved.pending() || saved.run.is_some() {
+            saved.check()?;
+            return Some(Decision::Other);
         }
-    }
-    if !absent(&internal.join("native-runs")) {
-        return None;
+        if !absent(&internal.join("native-runs"))
+            || saved.route_history_clear().is_none()
+            || existing
+                .as_ref()
+                .is_some_and(|store| store.vacant().is_none())
+        {
+            return pool_recovery(cmd, client, &retained);
+        }
     }
     if !(matches!(cmd.path.as_str(), "up" | "restart") && super::prepare::supported(cmd)
         || super::pull::supported(cmd))

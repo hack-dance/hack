@@ -74,7 +74,19 @@ async function compare(args, expectedStatus) {
 
 // The empty invocation prints usage and fails. Explicit help must succeed.
 await compare([], 1);
-for (const args of [["--help"], ["help"], ["help", "--all"], ["--version"]])
+for (const args of [
+  ["--help"],
+  ["help"],
+  ["help", "--all"],
+  ["--help", "--all"],
+  ["--all", "-h"],
+  ["--help", "--all", "unknown-command"],
+  ["--help", "--", "--all"],
+  ["--help", "--all", "--", "exec"],
+  ["--path=--all", "--help"],
+  ["--version", "--help", "--all"],
+  ["--version"],
+])
   await compare(args, 0);
 
 for (const { parent, name, options, positionals } of commands) {

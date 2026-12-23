@@ -120,6 +120,13 @@ startup steps use the supervisor or tmux. An in-place restart keeps those
 processes running. Choosing Compose or Loki for log reads does not change how
 these projects start.
 
+After an interrupted pool start, `ps`, `status` and `down` can still reach the
+pool recovery code if only a startup record, lease or diagnostic remains.
+After `down --recover`, the next `up` or `restart` lets the pool archive its
+completed recovery. An interrupted recovery can resume with `down --recover`
+when the saved scope and any remaining run and lock still match. A Direct VM
+mapping, retained VM data or a Direct VM operation lock blocks this handoff.
+
 Finite shutdown hooks use the shared claim journal and the saved environment
 selection. Singleton commands can adopt external listeners. Shared helpers use the
 selected home and a conditional release after the VM and host session stop.

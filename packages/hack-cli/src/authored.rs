@@ -540,6 +540,24 @@ fn dispatch_selected(
         || project.unchanged() && Authored::selected_path(project, start).as_ref() == Some(&marker);
     let path = native::bundled(exe)?;
     let home = native::selected_home()?;
+    // A manual up/down may update a Compose-era autostart marker. Once
+    // published, that write prevents a handoff. Keep it with the handler
+    // that can actually resume or archive a pool recovery.
+    if up.is_some() || stop.as_ref().is_some_and(|s| !s.invalid_timeout()) {
+        let branch = cmd.value("branch");
+        let key = crate::saved::instance_key(branch)?;
+        let journal = project
+            .dir
+            .join(".internal/native-authored-runs")
+            .join(format!("{key}.json.recovery.json"));
+        if !absent(&journal)
+            || (cmd.path == "down"
+                && cmd.flag("recover")
+                && crate::saved::EmptyStore::for_branch(project, &home, branch).is_none())
+        {
+            return None;
+        }
+    }
     if let Some(up) = up {
         return up.answer(project, &home, exe, &path, unchanged);
     }

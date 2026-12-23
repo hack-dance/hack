@@ -16,6 +16,24 @@ mod launchd;
 #[cfg(target_os = "linux")]
 pub(super) mod systemd;
 
+// A direct replacement must search the same directories as the service.
+#[cfg(target_os = "linux")]
+pub(super) fn systemd_path(home: &Path, exe: &Path) -> Option<String> {
+    let mut dirs = vec![exe.parent()?.to_owned()];
+    dirs.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    dirs.extend([".local/bin", ".bun/bin", ".hack/bin"].map(|p| home.join(p)));
+    std::env::join_paths(dirs).ok()?.into_string().ok()
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn launchd_path(home: &Path) -> Option<String> {
+    let mut dirs = ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"]
+        .map(PathBuf::from)
+        .to_vec();
+    dirs.extend([".bun/bin", ".hack/bin"].map(|p| home.join(p)));
+    std::env::join_paths(dirs).ok()?.into_string().ok()
+}
+
 #[derive(Serialize)]
 pub(super) struct Service {
     pub manager: &'static str,

@@ -55,6 +55,7 @@ test("only existing public CA inputs receive the exact generated read-only mount
   ]);
   const bundle = join(pki, "caddy-host-trust-bundle.pem");
   await writeFile(bundle, `${certificate}\n${certificate}\n`, { mode: 0o644 });
+  await chmod(bundle, 0o644);
   expect(await resolveAutostartTrustedTlsBinds({ hackHome: root })).toEqual([
     {
       source: ca,

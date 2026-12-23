@@ -74,6 +74,8 @@ pub(super) struct Bounds {
     pub entries: usize,
     /// Total size of the included regular files, cached or read.
     pub bytes: u64,
+    /// Distinguish a Direct-only selection limit from a shared refusal.
+    byte_limit_code: &'static str,
     /// Every listed entry, excluded ones too: an ignored directory that a `!`
     /// pattern could re-include from is still walked, and this bounds that walk.
     pub visited: usize,
@@ -88,10 +90,25 @@ impl Bounds {
     pub(super) const DEFAULT: Self = Self {
         entries: 200_000,
         bytes: 4 * super::GIB,
+        byte_limit_code: "native_build_context_bounds",
         visited: 1_000_000,
         depth: MAX_DEPTH,
         path_bytes: MAX_PATH_BYTES,
     };
+
+    pub(super) const DIRECT: Self = Self {
+        bytes: 512 * 1024 * 1024,
+        byte_limit_code: "direct_build_context_limit",
+        ..Self::DEFAULT
+    };
+
+    fn content_limit(&self) -> String {
+        match self.bytes {
+            size if size == Self::DEFAULT.bytes => "4 GiB".into(),
+            size if size == Self::DIRECT.bytes => "512 MiB".into(),
+            size => format!("{size} bytes"),
+        }
+    }
 }
 
 /// Path components an included or examined entry may have.
@@ -350,8 +367,11 @@ impl Walk<'_> {
         self.bytes = self.bytes.saturating_add(listed.size);
         if self.bytes > self.bounds.bytes {
             return Err(refusal(
-                "native_build_context_bounds",
-                "The build context has more than 4 GiB of file content the ignore file does not exclude; exclude large or generated files.",
+                self.bounds.byte_limit_code,
+                format!(
+                    "The build context exceeds {}. Exclude large or generated files with .dockerignore.",
+                    self.bounds.content_limit()
+                ),
             ));
         }
         let stat = Stat::of(listed);

@@ -33,7 +33,7 @@ COMPILER_PAYLOAD = LEGACY_COMPILER_PAYLOAD | {"hack.local.schema.json"}
 # manifest. The CLI resolves both as siblings of hack-native; older bundles omit both.
 STORAGE_TOOL = "hack-storage-root-witness"
 STORAGE_TOOL_MANIFEST = "native-storage-tool.json"
-SUPERVISOR_PAYLOAD = frozenset(("hack-lifecycle-supervisor",))
+HELPER_PAYLOAD = frozenset(("hack-lifecycle-supervisor", "hack-cli-compat"))
 VMM_PAYLOAD = frozenset(("hack-vmm", "hack-image-store", "hack-vm-agent",
                          "libkrun.dylib", "libkrunfw.5.dylib",
                          "storage-template.ext4.zst", "overlay-template.ext4.zst",
@@ -43,7 +43,7 @@ STORAGE_TOOL_PAYLOAD = frozenset((STORAGE_TOOL, STORAGE_TOOL_MANIFEST))
 STORAGE_TOOL_KEYS = {"version", "kind", "platform", "architecture", "file", "sha256", "bytes",
                      "sourceRevision"}
 EXECUTABLES = frozenset(("hack-native", "hack-relay-guest", "hack-cli", "hack-v5",
-                         "hack-config-compiler", "hack-lifecycle-supervisor",
+                         "hack-config-compiler", "hack-lifecycle-supervisor", "hack-cli-compat",
                          "hack-vmm", "hack-image-store", "hack-vm-agent"))
 BUNDLE_FILES = PAYLOAD | {"SHA256SUMS"}
 MCP_FILES = {"adapter": "hack-mcp-adapter", "owner": "hack-mcp-owner",
@@ -219,7 +219,7 @@ def payload_inventory(names):
     require(not storage or storage == STORAGE_TOOL_PAYLOAD, "Incomplete storage tool payload.")
     vmm = names & VMM_PAYLOAD
     require(not vmm or vmm == VMM_PAYLOAD, "Incomplete VMM payload.")
-    extra = names - BUNDLE_FILES - COMPILER_PAYLOAD - STORAGE_TOOL_PAYLOAD - SUPERVISOR_PAYLOAD - VMM_PAYLOAD
+    extra = names - BUNDLE_FILES - COMPILER_PAYLOAD - STORAGE_TOOL_PAYLOAD - HELPER_PAYLOAD - VMM_PAYLOAD
     if extra:
         matches = [MCP_MEMBER.fullmatch(name) for name in extra]
         require(all(matches), "Foreign candidate MCP payload.")
@@ -344,6 +344,8 @@ def verify_signatures(bundle):
     payload = bundle_inventory(bundle)
     if "hack-config-compiler" in payload:
         names.append("hack-config-compiler")
+    if "hack-cli-compat" in payload:
+        names.append("hack-cli-compat")
     if "hack-lifecycle-supervisor" in payload:
         names.append("hack-lifecycle-supervisor")
     for name in VMM_SIGNED:
@@ -377,7 +379,7 @@ def extract_archive(archive, checksum, destination, version, release_metadata=No
             total = 0
             for entry in source:
                 require(len(entries) < MAX_ARCHIVE_MEMBERS, "Too many archive entries.")
-                require((entry.name in BUNDLE_FILES | COMPILER_PAYLOAD | STORAGE_TOOL_PAYLOAD | SUPERVISOR_PAYLOAD | VMM_PAYLOAD
+                require((entry.name in BUNDLE_FILES | COMPILER_PAYLOAD | STORAGE_TOOL_PAYLOAD | HELPER_PAYLOAD | VMM_PAYLOAD
                          or MCP_MEMBER.fullmatch(entry.name)) and entry.name not in seen,
                         "Foreign, duplicate or traversing archive entry.")
                 require(entry.isfile() and not entry.issparse() and entry.size > 0

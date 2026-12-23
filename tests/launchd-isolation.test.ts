@@ -1729,7 +1729,12 @@ for (const mode of ["client", "offer", "tls"] as const) {
           [LAUNCHD_DISABLE_ENV]: accessCase === "disabled" ? "1" : undefined,
         }),
       });
-      expect(run.stderr).toBe("");
+      // The fixture's security stub exports no system roots. Keep that
+      // warning on stderr and the result on stdout in all four access modes.
+      const missingRoots =
+        "No macOS system trust roots were exported for the host trust bundle; falling back to NODE_EXTRA_CA_CERTS only.";
+      expect(run.stderr).toBe(mode === "tls" ? `WARN: ${missingRoots}\n` : "");
+      expect(run.stdout).not.toContain(missingRoots);
       expect(run.code).toBe(0);
       const output = JSON.parse(run.stdout.trim().split("\n").at(-1) ?? "") as {
         readonly statusCalls: number;

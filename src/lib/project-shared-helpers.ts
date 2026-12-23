@@ -1,9 +1,25 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { join, resolve } from "node:path";
 
+import { HackCliError } from "./cli-result.ts";
 import { resolveGlobalHackDir } from "./config-paths.ts";
 import { isRecord } from "./guards.ts";
+import {
+  hasCode,
+  holdDirectory,
+  readPrivate,
+  recheckDirectories,
+  sameFile,
+} from "./native-compose-private-state.ts";
 import { withProjectsRegistryLock } from "./projects-registry-lock.ts";
 import {
   ensureSharedHostHelper,
@@ -834,6 +850,10 @@ async function readAcquired(
     }
     throw error;
   }
+  return parseAcquired(text);
+}
+
+function parseAcquired(text: string): readonly HelperIdentity[] {
   const value: unknown = JSON.parse(text);
   if (
     !Array.isArray(value) ||
@@ -914,6 +934,264 @@ async function instanceHasState(instance: InstancePaths): Promise<boolean> {
   } catch {
     return (await readOperation(instance)) !== null;
   }
+}
+
+// Direct VM stops outlive their initiating CLI. Both frontends bind the stop
+// to the same generation, session epoch and ordered list of acquired claims.
+type DirectOwner = { readonly run: string; readonly owner: string };
+type DirectInstance = {
+  readonly operation: string | null;
+  readonly generation: string | null;
+  readonly epoch: string | null;
+  readonly acquired: readonly HelperIdentity[];
+  readonly pins: Readonly<
+    Record<"operation" | "generation" | "epoch" | "acquired", string | null>
+  >;
+};
+
+export function directStopMarker(
+  opts: DirectOwner & {
+    readonly holder: string;
+    readonly generation: string;
+    readonly epoch: string | null;
+    readonly acquired: readonly HelperIdentity[];
+  }
+): string {
+  const bytes = JSON.stringify([
+    opts.run,
+    opts.owner,
+    opts.holder,
+    opts.generation,
+    opts.epoch,
+    opts.acquired.map(({ name, port }) => [name, port]),
+  ]);
+  return `stopping:direct-v1:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+function changedDirectHelper(): never {
+  throw new HackCliError({
+    code: "E_LIFECYCLE_FAILED",
+    message:
+      "Shared helper ownership changed. Keep the original project and retry hack down.",
+  });
+}
+
+async function directSlot(path: string, limit = 128) {
+  try {
+    const { info, text } = await readPrivate(path, limit);
+    return {
+      text: text.trim(),
+      pin: `${info.dev}:${info.ino}:${info.ctimeMs}`,
+    };
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) {
+      return null;
+    }
+    return changedDirectHelper();
+  }
+}
+
+async function directInstance(
+  instance: InstancePaths
+): Promise<DirectInstance> {
+  const [operation, generation, epoch, ledger] = await Promise.all([
+    directSlot(instance.operationPath),
+    directSlot(instance.generationPath),
+    directSlot(instance.sessionEpochPath),
+    directSlot(instance.acquiredPath, 65_536),
+  ]);
+  return {
+    operation: operation?.text ?? null,
+    generation: generation?.text ?? null,
+    epoch: epoch?.text ?? null,
+    acquired: ledger === null ? [] : parseAcquired(ledger.text),
+    pins: {
+      operation: operation?.pin ?? null,
+      generation: generation?.pin ?? null,
+      epoch: epoch?.pin ?? null,
+      acquired: ledger?.pin ?? null,
+    },
+  };
+}
+
+/** Capture before running hooks. Recheck after waiting for either lock.
+ * An interrupted release keeps the entire ledger, including already released
+ * entries. Retrying those is idempotent and never adds newly configured helpers. */
+export async function selectDirectHelperStop(
+  opts: DirectOwner & {
+    readonly composeProject: string;
+    readonly helpers?: readonly ProjectSharedHelperConfig[];
+    readonly hackDir?: string;
+  }
+) {
+  const holder = holderIfValid(opts.composeProject);
+  if (holder === null) {
+    if (opts.helpers?.length) {
+      return changedDirectHelper();
+    }
+    return;
+  }
+  const home = opts.hackDir ?? resolveGlobalHackDir();
+  const paths = instancePaths({ holder, hackDir: home });
+  if (
+    !opts.helpers?.length &&
+    (await directSlot(paths.operationPath)) === null &&
+    (await directSlot(paths.acquiredPath, 65_536)) === null
+  ) {
+    return;
+  }
+  // Start may have used a symlinked HOME. Resolve only that prefix. Never
+  // follow an alias within the instance ledger or individual claim store.
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  const hackDir = await realpath(home);
+  const instance = instancePaths({ holder, hackDir });
+  const store = join(hackDir, "shared-helpers");
+  await mkdir(store, { recursive: true, mode: 0o700 });
+  if ((await realpath(store)) !== store) {
+    return changedDirectHelper();
+  }
+  await mkdir(instance.dir, { recursive: true, mode: 0o700 });
+  const timeoutMs =
+    INSTANCE_LOCK_TIMEOUT_MS +
+    (opts.helpers ?? []).reduce((sum, h) => sum + h.readyTimeoutMs, 0);
+  const locked = async <T>(
+    action: (check: () => Promise<void>) => Promise<T>
+  ) => {
+    const dir = await holdDirectory(instance.dir, true).catch(
+      changedDirectHelper
+    );
+    try {
+      return await withInstanceLock({
+        instance,
+        timeoutMs,
+        run: async () => {
+          const owner = await readPrivate(instance.lockPath, 128);
+          const check = async () => {
+            await recheckDirectories([dir]);
+            const current = await readPrivate(instance.lockPath, 128);
+            if (
+              (await realpath(home).catch(changedDirectHelper)) !== hackDir ||
+              !sameFile(current.info, owner.info) ||
+              current.text !== owner.text
+            ) {
+              return changedDirectHelper();
+            }
+          };
+          await check();
+          return await action(check);
+        },
+      });
+    } finally {
+      await dir.file.close();
+    }
+  };
+  let expected = await locked(async (check) => {
+    const current = await directInstance(instance);
+    await check();
+    return current;
+  });
+  const marker = (generation: string) =>
+    directStopMarker({
+      run: opts.run,
+      owner: opts.owner,
+      holder,
+      generation,
+      epoch: expected.epoch,
+      acquired: expected.acquired,
+    });
+  const current = async (check: () => Promise<void>) => {
+    await check();
+    if (
+      JSON.stringify(await directInstance(instance)) !==
+      JSON.stringify(expected)
+    ) {
+      return changedDirectHelper();
+    }
+    await check();
+  };
+  const published = async <K extends keyof DirectInstance["pins"]>(
+    slot: K,
+    value: DirectInstance[K],
+    check: () => Promise<void>
+  ) => {
+    const observed = await directInstance(instance);
+    const pins = { ...expected.pins, [slot]: observed.pins[slot] };
+    expected = { ...expected, [slot]: value, pins };
+    await current(check);
+  };
+  const marked = () =>
+    expected.generation !== null &&
+    expected.operation === marker(expected.generation);
+  return {
+    pending: () => {
+      if (expected.operation === null && !expected.acquired.length) {
+        return false;
+      }
+      if (!marked()) {
+        return changedDirectHelper();
+      }
+      return true;
+    },
+    mark: (validate: () => Promise<void>) =>
+      locked(async (check) => {
+        await validate();
+        await current(check);
+        if (marked()) {
+          return;
+        }
+        if (expected.operation?.startsWith("stopping:direct-v1:")) {
+          return changedDirectHelper();
+        }
+        const generation = randomUUID();
+        const operation = marker(generation);
+        await writeFileAtomic(instance.generationPath, `${generation}\n`);
+        await published("generation", generation, check);
+        await writeOperation(instance, operation);
+        await published("operation", operation, check);
+      }),
+    withCurrent: (action: (owned: () => Promise<void>) => Promise<void>) =>
+      locked(async (check) => {
+        await current(check);
+        return action(() => current(check));
+      }),
+    release: (validate: (session: boolean) => Promise<void>) =>
+      locked(async (check) => {
+        if (!marked()) {
+          return changedDirectHelper();
+        }
+        const assertCurrent = async () => {
+          await validate(expected.epoch !== null);
+          await current(check);
+        };
+        const releases: SharedHelperRelease[] = [];
+        for (const { name, port } of [...expected.acquired].reverse()) {
+          await assertCurrent();
+          const spec = {
+            name,
+            stateDir: resolveSharedHelperStateDir({ hackDir, name, port }),
+          };
+          const result = await releaseSharedHostHelper({
+            spec,
+            holder,
+            assertCurrent,
+            expectedPort: port,
+          });
+          releases.push({ name, result });
+        }
+        await assertCurrent();
+        if (releases.some(isSharedHelperReleaseProblem)) {
+          throw new HackCliError({
+            code: "E_LIFECYCLE_FAILED",
+            message:
+              "Shared helper release incomplete. Its claim was kept. Retry hack down.",
+          });
+        }
+        await writeAcquired(instance, []);
+        await published("acquired", [], check);
+        await rm(instance.operationPath);
+        return releases;
+      }),
+  };
 }
 
 /**

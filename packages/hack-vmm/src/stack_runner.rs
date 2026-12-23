@@ -18,7 +18,11 @@
 //!   forwards, shut down the guest VM, terminate verified worker + proxy processes, and
 //!   clean owned sockets and state files.
 
+pub mod attach;
+mod http_readiness;
 mod private_input;
+pub use http_readiness::StackHttpProbe;
+mod startup_rollback;
 
 use crate::{
     VmmError,
@@ -109,8 +113,6 @@ pub const DEFAULT_STACK_LOGS_TAIL_LINES: u32 = 200;
 pub const DEFAULT_STACK_LOGS_MAX_BYTES: u32 = DEFAULT_CONTAINER_MAX_OUTPUT_BYTES;
 /// Default `stack logs` timeout in milliseconds.
 pub const DEFAULT_STACK_LOGS_TIMEOUT_MS: u32 = 10_000;
-/// Upper bound on HTTP readiness probe response header bytes.
-const MAX_HEALTH_RESPONSE_BYTES: usize = 4096;
 /// Dedicated state-dir filename for the admitted manifest written by `stack up` under `.stack.lock`.
 /// Separate from any caller-supplied request manifest path so a refused `up` cannot mutate restart input.
 const ADMITTED_MANIFEST_FILE: &str = "stack-admitted-manifest.json";
@@ -358,7 +360,7 @@ pub struct StackServiceSpec {
     pub ports: Vec<StackServicePort>,
     /// Optional HTTP GET path (e.g. `"/healthz"`) probed on the first forwarded host port.
     #[serde(default)]
-    pub health_http_path: Option<String>,
+    pub health_http_path: Option<StackHttpProbe>,
     /// Optional in-container readiness command (e.g. `["pg_isready", "-U", "postgres"]`)
     /// executed via `CAP_CONTAINER` `ContainerExec` until exit code 0.
     #[serde(default)]
@@ -376,6 +378,10 @@ pub struct StackServiceSpec {
     /// `SIGUSR2`/`USR2`). Defaults to `SIGTERM` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_signal: Option<String>,
+    /// Milliseconds before escalation. A missing value retains the legacy default,
+    /// zero explicitly requests no graceful wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_grace_ms: Option<u32>,
     /// When `true`, run a minimal built-in PID 1 init shim inside the container PID namespace
     /// that forwards graceful stop signals to the workload (PID 2) and reaps orphan zombies
     /// (`CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_INIT`).
@@ -395,9 +401,34 @@ pub struct StackServiceSpec {
     pub hosts: Vec<String>,
 }
 
+const STOP_RPC_HEADROOM: Duration = Duration::from_secs(2);
+
+fn bounded_stop_grace(requested: u32, remaining: Duration) -> u32 {
+    // After grace expires the guest must still kill, reap and reply. Reserve
+    // up to two seconds without using more than a third of a short RPC.
+    let reserve = STOP_RPC_HEADROOM.min(remaining / 3);
+    (remaining - reserve).as_millis().min(u128::from(requested)) as u32
+}
+
 impl StackServiceSpec {
+    fn stop_grace(&self, remaining: Duration) -> u32 {
+        let requested = self
+            .stop_grace_ms
+            .unwrap_or(DEFAULT_CONTAINER_STOP_GRACE_MS);
+        bounded_stop_grace(requested, remaining)
+    }
+
     /// Resolve and strictly validate the configured OCI stop signal (defaulting to `SIGTERM`).
     pub fn resolved_stop_signal(&self) -> Result<ContainerStopSignal, VmmError> {
+        if self
+            .stop_grace_ms
+            .is_some_and(|ms| ms > hack_vm_protocol::MAX_CONTAINER_GRACE_MS)
+        {
+            return Err(VmmError::invalid_input(
+                "services.stop_grace_ms",
+                format!("service '{}' exceeds the guest stop grace limit", self.id),
+            ));
+        }
         let Some(raw) = self.stop_signal.as_deref() else {
             return Ok(ContainerStopSignal::Term);
         };
@@ -514,6 +545,10 @@ impl StackServiceSpec {
 pub struct StackManifest {
     /// Stack name (`[a-zA-Z0-9._-]+`, length 1..=64).
     pub name: String,
+    /// Match an ordinary outbound project network. Legacy manifests stay
+    /// isolated. No outbound network mode permits host loopback or metadata.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internet: bool,
     /// vCPU count (`1..=64`, defaults to 2).
     #[serde(default = "default_stack_cpus")]
     pub cpus: u8,
@@ -1161,13 +1196,24 @@ impl StackManifest {
             }
             validate_absolute_guest_path("services.workdir", &svc.workdir, true)?;
             if let Some(ref health) = svc.health_http_path {
-                validate_health_http_path(health)?;
+                validate_health_http_path(health.path())?;
+                if matches!(health, StackHttpProbe::Route(_))
+                    && (health.path() != "/"
+                        || svc.health_timing.is_some()
+                        || svc.health_exec_argv.is_some())
+                {
+                    return Err(VmmError::invalid_input(
+                        "services.health_http_path",
+                        "inferred route requires GET / without an explicit health check",
+                    ));
+                }
                 if svc.ports.is_empty() {
                     return Err(VmmError::invalid_input(
                         "services.health_http_path",
                         format!(
                             "service '{}' specifies health_http_path '{}' but declares no ports",
-                            svc.id, health
+                            svc.id,
+                            health.path()
                         ),
                     ));
                 }
@@ -1378,6 +1424,17 @@ pub fn build_stack_vm_config(
         root_dir: Some(effective_rootfs_dir.to_path_buf()),
         disks,
         shares,
+        read_only_share_tags: manifest
+            .shares
+            .iter()
+            .filter(|s| s.readonly)
+            .map(|s| s.tag.clone())
+            .collect(),
+        tsi_features: if manifest.internet {
+            crate::krun::KRUN_TSI_HIJACK_INET
+        } else {
+            0
+        },
         share_umask: DEFAULT_SHARE_UMASK,
         vsock_bridges,
         agent_launch: AgentLaunchSpec {
@@ -2368,26 +2425,34 @@ pub fn wait_for_http_health(
     path: &str,
     timeout: Duration,
 ) -> Result<u16, VmmError> {
-    wait_for_http_health_while(host_port, path, timeout, None, Instant::now(), None, || {
-        Ok(())
-    })
+    wait_for_http_health_while(
+        host_port,
+        &StackHttpProbe::Legacy(path.to_owned()),
+        timeout,
+        None,
+        Instant::now(),
+        None,
+        || Ok(()),
+    )
 }
 
 fn wait_for_http_health_while(
     host_port: u16,
-    path: &str,
+    probe: &StackHttpProbe,
     timeout: Duration,
     timing: Option<ResolvedHealthTiming>,
     container_started_at: Instant,
     interrupted: Option<&AtomicBool>,
     mut on_poll: impl FnMut() -> Result<(), VmmError>,
 ) -> Result<u16, VmmError> {
+    let path = probe.path();
     validate_health_http_path(path)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], host_port));
     let deadline = Instant::now() + timeout;
     let request =
         format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{host_port}\r\nConnection: close\r\n\r\n");
     let mut last_err = String::from("no response received");
+    let mut delay = DEFAULT_POLL_INTERVAL;
     let mut consecutive_failures: u32 = 0;
 
     loop {
@@ -2491,11 +2556,12 @@ fn wait_for_http_health_while(
                 if let Err(err) = stream.write_all(request.as_bytes()) {
                     last_err = format!("write failed: {err}");
                 } else {
-                    let mut buf = Vec::new();
+                    let mut response = http_readiness::Response::default();
+                    let mut status = None;
                     let mut timed_out_reading = false;
-                    // Read only the status line: a streaming body must not delay
-                    // readiness or starve the bootstrap session's keepalive.
-                    while buf.len() < MAX_HEALTH_RESPONSE_BYTES && !buf.ends_with(b"\n") {
+                    // Read complete Native headers in bounded chunks. Do not wait for
+                    // a streaming body or starve the bootstrap session's keepalive.
+                    loop {
                         if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                             return Err(VmmError::supervisor(
                                 "stack_health_probe",
@@ -2512,9 +2578,17 @@ fn wait_for_http_health_while(
                         };
                         let slice = read_rem.min(Duration::from_millis(500));
                         let _ = stream.set_read_timeout(Some(slice));
-                        let mut byte = [0];
-                        match stream.read_exact(&mut byte) {
-                            Ok(()) => buf.push(byte[0]),
+                        let mut chunk = [0; 1024];
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => match response.feed(probe, &chunk[..n]) {
+                                http_readiness::Progress::More => continue,
+                                http_readiness::Progress::Invalid => break,
+                                http_readiness::Progress::Status(code) => {
+                                    status = Some(code);
+                                    break;
+                                }
+                            },
                             Err(err)
                                 if matches!(
                                     err.kind(),
@@ -2526,10 +2600,8 @@ fn wait_for_http_health_while(
                             Err(_) => break,
                         }
                     }
-                    if buf.ends_with(b"\n")
-                        && let Some(status) = parse_http_status_code(&buf)
-                    {
-                        if (200..400).contains(&status) {
+                    if let Some(status) = status {
+                        if probe.accepts(status) {
                             if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                                 return Err(VmmError::supervisor(
                                     "stack_health_probe",
@@ -2555,7 +2627,8 @@ fn wait_for_http_health_while(
                             last_err = format!("unhealthy HTTP status {status}");
                         }
                     } else if timed_out_reading {
-                        last_err = "HTTP health probe timed out waiting for status line".to_owned();
+                        last_err =
+                            "HTTP health probe timed out waiting for response headers".to_owned();
                     } else {
                         last_err = "malformed or empty HTTP response".to_owned();
                     }
@@ -2595,10 +2668,10 @@ fn wait_for_http_health_while(
                 }
             }
         } else {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                continue;
-            };
-            thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
+            // A responding application may do real work on every probe (including
+            // opening a DB pool). Keep the quick first retry and bound steady load.
+            thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+            delay = (delay * 2).min(Duration::from_millis(250));
         }
     }
 }
@@ -4044,6 +4117,7 @@ fn start_and_verify_one_service(
     start_context: &'static str,
     deadline: Instant,
     cancel_flag: Option<&AtomicBool>,
+    cancel_readiness: Option<&AtomicBool>,
 ) -> Result<StackServiceState, VmmError> {
     if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Err(VmmError::supervisor(
@@ -4064,6 +4138,11 @@ fn start_and_verify_one_service(
     if start_forwards {
         for fwd in forwards.iter().filter(|f| f.service_id == svc.id) {
             if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                // A writer that has already started can finish its in-guest
+                // probe without opening another TCP forward during rollback.
+                if cancel_readiness.is_some_and(|flag| !flag.load(Ordering::SeqCst)) {
+                    break;
+                }
                 return Err(VmmError::supervisor(
                     stage,
                     format!(
@@ -4106,7 +4185,7 @@ fn start_and_verify_one_service(
         container_started_at,
         forwards,
         deadline,
-        cancel_flag,
+        cancel_readiness,
     )?;
     service_state.completed_init = svc.wait_for_exit;
     Ok(service_state)
@@ -4292,6 +4371,7 @@ fn run_dag_start(
                 start_context,
                 deadline,
                 interrupted,
+                interrupted,
             )?);
         }
         // The worker loop observes cancellation and expiry after its final reply too.
@@ -4317,6 +4397,8 @@ fn run_dag_start(
     let mut completed: Vec<Option<StackServiceState>> = vec![None; n];
     let mut completion_seen = vec![false; n];
     let cancel_flag = AtomicBool::new(false);
+    let mut rollback = startup_rollback::Drain::default();
+    let cancel_probes = AtomicBool::new(false);
     let mut first_err: Option<VmmError> = None;
     let expected_boot = session.boot.clone();
     let expected_incarnation = session.incarnation.clone();
@@ -4329,24 +4411,38 @@ fn run_dag_start(
         let mut last_keepalive = Instant::now();
 
         loop {
-            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst))
-                && !cancel_flag.swap(true, Ordering::SeqCst)
-                && first_err.is_none()
-            {
+            let interrupted_now = interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst));
+            if interrupted_now && !cancel_flag.swap(true, Ordering::SeqCst) && first_err.is_none() {
                 first_err = Some(VmmError::supervisor(
                     stage,
                     format!("interrupted during {stage}"),
                 ));
             }
-            if Instant::now() >= deadline
-                && !cancel_flag.swap(true, Ordering::SeqCst)
-                && first_err.is_none()
-            {
+            let now = Instant::now();
+            if now >= deadline && !cancel_flag.swap(true, Ordering::SeqCst) && first_err.is_none() {
                 first_err = Some(VmmError::supervisor(
                     stage,
                     format!("{stage} timed out while starting services"),
                 ));
             }
+            let keepalive_until = if cancel_flag.load(Ordering::SeqCst) {
+                let until = rollback.limit(now, deadline);
+                if interrupted_now
+                    || now >= until
+                    || !start_forwards
+                    || !active_handles.iter().any(|&(pos, _)| {
+                        !completion_seen[pos]
+                            && startup_rollback::initializing(
+                                &manifest.services[target_indices[pos]],
+                            )
+                    })
+                {
+                    cancel_probes.store(true, Ordering::SeqCst);
+                }
+                until
+            } else {
+                deadline
+            };
 
             while !cancel_flag.load(Ordering::SeqCst)
                 && in_flight < MAX_DAG_CONCURRENCY
@@ -4355,6 +4451,13 @@ fn run_dag_start(
                 let svc = &manifest.services[target_indices[pos]];
                 let tx_worker = tx.clone();
                 let cancel_ref = &cancel_flag;
+                // Only cold bootstrap owns the VM it will discard on failure.
+                // Restart reuses a live guest and retains immediate cancellation.
+                let readiness_cancel = if start_forwards && startup_rollback::initializing(svc) {
+                    &cancel_probes
+                } else {
+                    cancel_ref
+                };
                 let boot_ref = expected_boot.as_str();
                 let inc_ref = expected_incarnation.as_str();
                 match spawn_dag_worker(scope, format!("dag-start-{}", svc.id), move || {
@@ -4423,6 +4526,7 @@ fn run_dag_start(
                             start_context,
                             deadline,
                             Some(cancel_ref),
+                            Some(readiness_cancel),
                         )?;
                         peers.recycle(reuse_until, peer_session);
                         Ok(state)
@@ -4534,10 +4638,10 @@ fn run_dag_start(
                         }
                     }
 
-                    if !cancel_flag.load(Ordering::SeqCst)
+                    if !cancel_probes.load(Ordering::SeqCst)
                         && session.is_idle()
                         && last_keepalive.elapsed() >= Duration::from_secs(1)
-                        && let Some(rem) = deadline.checked_duration_since(Instant::now())
+                        && let Some(rem) = keepalive_until.checked_duration_since(Instant::now())
                         && rem >= MIN_KEEPALIVE_BUDGET
                     {
                         session.set_timeout(rem.min(Duration::from_secs(2)));
@@ -4620,9 +4724,9 @@ fn run_dag_stop_keep_state(
                     "interrupted while stopping stack services for restart",
                 ));
             }
-            let id = &manifest.services[idx].id;
-            stop_if_present(session, id, target_signals[pos], deadline)?;
-            stopped_ids.push(id.clone());
+            let service = &manifest.services[idx];
+            stop_if_present(session, service, target_signals[pos], deadline)?;
+            stopped_ids.push(service.id.clone());
         }
         if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             return Err(VmmError::supervisor(
@@ -4677,7 +4781,8 @@ fn run_dag_stop_keep_state(
                 && in_flight < MAX_DAG_CONCURRENCY
                 && let Some(pos) = ready_queue.pop_front()
             {
-                let id = manifest.services[target_indices[pos]].id.as_str();
+                let service = &manifest.services[target_indices[pos]];
+                let id = service.id.as_str();
                 let stop_signal = target_signals[pos];
                 let tx_worker = tx.clone();
                 let cancel_ref = &cancel_flag;
@@ -4739,7 +4844,7 @@ fn run_dag_stop_keep_state(
                                 format!("cancelled before stopping service '{id}'"),
                             ));
                         }
-                        stop_if_present(&mut peer_session, id, stop_signal, deadline)?;
+                        stop_if_present(&mut peer_session, service, stop_signal, deadline)?;
                         peers.recycle(reuse_until, peer_session);
                         Ok(())
                     })();
@@ -4956,14 +5061,6 @@ fn run_dag_stop_down_with_keepalive(
             .or_else(|| svc.resolved_stop_signal().ok())
             .unwrap_or(ContainerStopSignal::Term)
     };
-    let grace_for_step = |step_timeout: Duration| -> u32 {
-        u32::try_from(
-            step_timeout
-                .as_millis()
-                .min(u128::from(DEFAULT_CONTAINER_STOP_GRACE_MS)),
-        )
-        .unwrap_or(DEFAULT_CONTAINER_STOP_GRACE_MS)
-    };
     let deadline = Instant::now() + total_timeout;
     let mut outcome = DagDownOutcome::default();
 
@@ -4980,8 +5077,12 @@ fn run_dag_stop_down_with_keepalive(
             let step_timeout = rem.min(per_rpc_timeout);
             let id = manifest.services[idx].id.as_str();
             session.set_timeout(step_timeout);
-            if stop_container_for_down(session, id, resolve_sig(idx), grace_for_step(step_timeout))
-            {
+            if stop_container_for_down(
+                session,
+                id,
+                resolve_sig(idx),
+                manifest.services[idx].stop_grace(step_timeout),
+            ) {
                 containers_stopped.push(id.to_owned());
                 outcome.stopped_count += 1;
             }
@@ -5063,7 +5164,7 @@ fn run_dag_stop_down_with_keepalive(
                                                     &mut ps,
                                                     id,
                                                     sig,
-                                                    grace_for_step(rpc_rem),
+                                                    manifest.services[idx].stop_grace(rpc_rem),
                                                 ) {
                                                     DownStep::Stopped
                                                 } else {
@@ -5251,8 +5352,12 @@ fn run_dag_stop_down_with_keepalive(
             let idx = target_indices[pos];
             let id = manifest.services[idx].id.as_str();
             session.set_timeout(step_timeout);
-            if stop_container_for_down(session, id, resolve_sig(idx), grace_for_step(step_timeout))
-            {
+            if stop_container_for_down(
+                session,
+                id,
+                resolve_sig(idx),
+                manifest.services[idx].stop_grace(step_timeout),
+            ) {
                 stopped_flags[pos] = true;
             }
             for &dep in &dag.dependencies[pos] {
@@ -5413,7 +5518,7 @@ fn bootstrap_stack_session_until(
         .collect();
     let mut started_services = Vec::with_capacity(manifest.services.len());
     let peers = agent_sock.map(DagPeers::new);
-    run_dag_start(
+    let result = run_dag_start(
         session,
         peers.as_ref(),
         manifest,
@@ -5425,7 +5530,21 @@ fn bootstrap_stack_session_until(
         deadline,
         interrupted,
         &mut started_services,
-    )?;
+    );
+    if let Err(error) = result {
+        drop(peers);
+        if agent_sock.is_some() {
+            startup_rollback::stop_ready(
+                session,
+                manifest,
+                &target_indices,
+                &started_services,
+                deadline,
+                interrupted,
+            );
+        }
+        return Err(error);
+    }
 
     let memory = deadline
         .checked_duration_since(Instant::now())
@@ -5885,6 +6004,9 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
         .arg("--libkrun")
         .arg(&options.libkrun_path);
 
+    if manifest.internet {
+        worker_cmd.env("SMOLVM_EGRESS_FLOOR", "strict");
+    }
     let env_key = library_path_env_var();
     let existing_env = env::var_os(env_key);
     if let Some(lib_path_val) =
@@ -6384,8 +6506,7 @@ pub fn stack_ps(state_dir: &Path) -> Result<StackPsReport, VmmError> {
     })
 }
 
-/// Execute a command inside a running service container via `ContainerExec` (`setns`).
-pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmError> {
+fn validate_exec(options: &StackExecOptions) -> Result<(), VmmError> {
     validate_service_id(&options.service)?;
     if options.argv.is_empty() || options.argv.len() > MAX_SERVICE_ARGV {
         return Err(VmmError::invalid_input(
@@ -6412,7 +6533,20 @@ pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmErro
         ));
     }
 
+    Ok(())
+}
+
+fn exec_bytes(
+    options: &StackExecOptions,
+    expected_boot: Option<&str>,
+) -> Result<hack_vm_protocol::client::ContainerExecResult, VmmError> {
     let state = require_live_stack_state(&options.state_dir)?;
+    if expected_boot.is_some_and(|boot| state.boot_uuid != boot || state.provisional) {
+        return Err(VmmError::invalid_input(
+            "boot",
+            "the direct VM boot changed",
+        ));
+    }
     let rpc_timeout = Duration::from_millis(u64::from(options.timeout_ms)) + Duration::from_secs(5);
     let stream = connect_ready_agent(&state.agent_sock, rpc_timeout)?;
     let mut session =
@@ -6420,6 +6554,14 @@ pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmErro
             context: "connecting to stack agent for exec",
             source,
         })?;
+    if expected_boot.is_some()
+        && (session.boot != state.boot_uuid || session.incarnation != state.incarnation_uuid)
+    {
+        return Err(VmmError::invalid_input(
+            "boot",
+            "the live guest identity changed",
+        ));
+    }
     if !session.has_capability(CAP_CONTAINER) {
         return Err(VmmError::MissingCapability {
             required: CAP_CONTAINER,
@@ -6434,7 +6576,7 @@ pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmErro
     } else {
         DEFAULT_CONTAINER_WORKDIR.to_owned()
     };
-    let res = session
+    session
         .container_exec(ContainerExecSpec {
             id: options.service.clone(),
             argv: options.argv.clone(),
@@ -6446,7 +6588,13 @@ pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmErro
         .map_err(|source| VmmError::Protocol {
             context: "executing command in stack service container",
             source,
-        })?;
+        })
+}
+
+/// Execute a command inside a running service container via `ContainerExec` (`setns`).
+pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmError> {
+    validate_exec(options)?;
+    let res = exec_bytes(options, None)?;
 
     Ok(StackExecReport {
         service: options.service.clone(),
@@ -6455,6 +6603,23 @@ pub fn stack_exec(options: &StackExecOptions) -> Result<StackExecReport, VmmErro
         stderr: String::from_utf8_lossy(&res.stderr).into_owned(),
         exec_us: res.exec_us,
     })
+}
+
+/// Private installed-CLI transport. No command arguments or environment values
+/// in child process listings. Return the exact bytes, including invalid UTF-8.
+pub fn stack_exec_from_stdin(options: StackExecOptions) -> Result<serde_json::Value, VmmError> {
+    let (options, boot) = private_input::exec_request(options, std::io::stdin().lock())?;
+    let res = exec_bytes(&options, Some(&boot))?;
+    // Reserve a one-byte lookahead within the agent's combined reply budget.
+    // This makes truncation unambiguous even for exact-length binary output.
+    let bound = (MAX_CONTAINER_OUTPUT_BYTES - 1024) / 2 - 1;
+    let stdout = &res.stdout[..res.stdout.len().min(bound)];
+    let stderr = &res.stderr[..res.stderr.len().min(bound)];
+    Ok(
+        serde_json::json!({"service":options.service,"exit_code":res.exit_code,
+        "stdout_bytes":stdout,"stderr_bytes":stderr,"exec_us":res.exec_us,
+        "truncated": stdout.len() < res.stdout.len() || stderr.len() < res.stderr.len()}),
+    )
 }
 
 /// Query bounded recent stdout/stderr logs for one service or all services in a running stack
@@ -6685,21 +6850,17 @@ fn remaining_budget(
 
 fn stop_if_present(
     session: &mut Session<'_>,
-    service_id: &str,
+    service: &StackServiceSpec,
     stop_signal: ContainerStopSignal,
     deadline: Instant,
 ) -> Result<(), VmmError> {
+    let service_id = service.id.as_str();
     let remaining = remaining_budget(
         deadline,
         "stack_restart",
         &format!("restart timed out before stopping service '{service_id}'"),
     )?;
-    let grace_ms = u32::try_from(
-        remaining
-            .as_millis()
-            .min(u128::from(DEFAULT_CONTAINER_STOP_GRACE_MS)),
-    )
-    .unwrap_or(DEFAULT_CONTAINER_STOP_GRACE_MS);
+    let grace_ms = service.stop_grace(remaining);
     session.set_timeout(remaining);
     let result = if stop_signal != ContainerStopSignal::Term
         && session.has_capability(CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL)
@@ -6728,18 +6889,49 @@ fn stop_if_present(
     }
 }
 
-fn resolve_down_stop_plan(
-    state_dir: &Path,
-    state: &StackState,
-) -> (Vec<String>, BTreeMap<String, ContainerStopSignal>) {
+struct DownStopPlan {
+    order: Vec<String>,
+    signals: BTreeMap<String, ContainerStopSignal>,
+    manifest: Option<StackManifest>,
+}
+
+impl DownStopPlan {
+    fn dag(&self) -> Option<(&StackManifest, Vec<usize>)> {
+        let manifest = self.manifest.as_ref()?;
+        let known: BTreeSet<&str> = self.order.iter().map(String::as_str).collect();
+        let targets: Vec<_> = topological_service_waves(&manifest.services)
+            .ok()?
+            .into_iter()
+            .flatten()
+            .filter(|&idx| known.contains(manifest.services[idx].id.as_str()))
+            .collect();
+        (targets.len() == known.len()).then_some((manifest, targets))
+    }
+
+    fn rpc_timeout(&self, remaining: Duration) -> Duration {
+        // Give an explicit long stop window the same two seconds of RPC
+        // headroom as the default. Never extend the caller's total budget.
+        let longest = self
+            .manifest
+            .iter()
+            .flat_map(|m| &m.services)
+            .filter_map(|s| s.stop_grace_ms)
+            .max()
+            .unwrap_or(0)
+            .max(DEFAULT_CONTAINER_STOP_GRACE_MS);
+        remaining.min(Duration::from_millis(u64::from(longest)) + STOP_RPC_HEADROOM)
+    }
+}
+
+fn resolve_down_stop_plan(state_dir: &Path, state: &StackState) -> DownStopPlan {
     let mut signals = BTreeMap::new();
     let mut order = state.service_order.clone();
     // Recover configured signals (and topological service order for provisional startup states
     // where `service_order` has not been published yet) from the digest-verified admitted
     // manifest first so even interrupted bootstrap or partial restart preserves OCI stop signals.
-    if let Ok(manifest) =
-        private_input::stop_plan(state_dir, state.admitted_manifest_sha256.as_deref())
-    {
+    let manifest =
+        private_input::stop_plan(state_dir, state.admitted_manifest_sha256.as_deref()).ok();
+    if let Some(manifest) = &manifest {
         if order.is_empty() {
             order = topological_service_order(&manifest.services)
                 .map(|idxs| {
@@ -6766,19 +6958,36 @@ fn resolve_down_stop_plan(
             signals.insert(svc.id.clone(), sig);
         }
     }
-    (order, signals)
+    DownStopPlan {
+        order,
+        signals,
+        manifest,
+    }
 }
 
 fn stop_services_for_down(
     session: &mut Session<'_>,
-    state_dir: &Path,
-    state: &StackState,
-    grace_ms: u32,
+    plan: &DownStopPlan,
+    timeout: Duration,
 ) -> Vec<String> {
-    let (service_order, stop_signals) = resolve_down_stop_plan(state_dir, state);
+    let deadline = Instant::now() + timeout;
     let mut stopped = Vec::new();
-    for id in service_order.iter().rev() {
-        let sig = stop_signals
+    for id in plan.order.iter().rev() {
+        let remaining = plan.rpc_timeout(deadline.saturating_duration_since(Instant::now()));
+        if remaining.as_millis() == 0 {
+            break;
+        }
+        session.set_timeout(remaining);
+        let grace_ms = plan
+            .manifest
+            .as_ref()
+            .and_then(|m| m.services.iter().find(|s| &s.id == id))
+            .map_or_else(
+                || bounded_stop_grace(DEFAULT_CONTAINER_STOP_GRACE_MS, remaining),
+                |s| s.stop_grace(remaining),
+            );
+        let sig = plan
+            .signals
             .get(id.as_str())
             .copied()
             .unwrap_or(ContainerStopSignal::Term);
@@ -7273,51 +7482,24 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
             && let Ok(mut session) = Session::ready_owned(stream, rpc_timeout)
         {
             if session.has_capability(CAP_CONTAINER) {
-                let (service_order, stop_signals) = resolve_down_stop_plan(state_dir, &state);
+                let plan = resolve_down_stop_plan(state_dir, &state);
                 // Stop services in reverse dependency order concurrently without coarse wave
                 // barriers when the digest-verified admitted manifest covers every recorded
                 // service; strict chains stay on the primary session, and missing/unverified
                 // manifests fall back to sequential reverse-order stops.
-                let dag_down: Option<(StackManifest, Vec<usize>)> = if service_order.len() > 1 {
-                    private_input::stop_plan(state_dir, state.admitted_manifest_sha256.as_deref())
-                        .ok()
-                        .and_then(|manifest| {
-                            let known: BTreeSet<&str> =
-                                service_order.iter().map(String::as_str).collect();
-                            let target_indices: Vec<usize> =
-                                topological_service_waves(&manifest.services)
-                                    .ok()?
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|&idx| {
-                                        known.contains(manifest.services[idx].id.as_str())
-                                    })
-                                    .collect();
-                            (target_indices.len() == known.len())
-                                .then_some((manifest, target_indices))
-                        })
-                } else {
-                    None
-                };
-
-                if let Some((manifest, target_indices)) = dag_down {
+                if let Some((manifest, target_indices)) = plan.dag() {
                     let _down_outcome = run_dag_stop_down(
                         &mut session,
                         &state.agent_sock,
-                        &manifest,
+                        manifest,
                         &target_indices,
-                        &stop_signals,
+                        &plan.signals,
                         timeout,
-                        rpc_timeout,
+                        plan.rpc_timeout(timeout),
                         &mut containers_stopped,
                     );
                 } else {
-                    containers_stopped.extend(stop_services_for_down(
-                        &mut session,
-                        state_dir,
-                        &state,
-                        DEFAULT_CONTAINER_STOP_GRACE_MS,
-                    ));
+                    containers_stopped.extend(stop_services_for_down(&mut session, &plan, timeout));
                 }
             }
             if recover_down_session_if_needed(&mut session, &state.agent_sock, rpc_timeout) {
@@ -7411,6 +7593,8 @@ pub const DEFAULT_STACK_EXEC_MAX_OUTPUT_BYTES: u32 = DEFAULT_CONTAINER_MAX_OUTPU
 
 #[cfg(test)]
 mod tests {
+    mod startup_rollback;
+
     use super::*;
     use hack_vm_agent::{
         Agent,
@@ -7446,6 +7630,7 @@ mod tests {
     fn sample_manifest() -> StackManifest {
         StackManifest {
             name: "demo-stack".to_owned(),
+            internet: false,
             cpus: 2,
             memory_mib: 512,
             rootfs: Some(PathBuf::from("/tmp/rootfs")),
@@ -7489,11 +7674,12 @@ mod tests {
                         guest_port: 8080,
                         vsock_port: None,
                     }],
-                    health_http_path: Some("/healthz".to_owned()),
+                    health_http_path: Some(StackHttpProbe::Legacy("/healthz".to_owned())),
                     health_exec_argv: None,
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -7517,6 +7703,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -7527,12 +7714,72 @@ mod tests {
     }
 
     #[test]
+    fn private_restart_binds_stop_grace_and_accepts_legacy_records() {
+        let dir = short_temp_dir("hv-grace");
+        let mut manifest = sample_manifest();
+        let raw = serde_json::to_string(&manifest).unwrap();
+        assert!(!raw.contains("stop_grace_ms"));
+        for ms in [None, Some(0), Some(10_000), Some(60_000)] {
+            manifest.services[0].stop_grace_ms = ms;
+            manifest.validate(&dir).unwrap();
+            let digest = private_input::persist(&dir, &manifest).unwrap();
+            let restart = |m| private_input::restart_plan(&dir, Some(&digest), Some(m));
+            assert_eq!(restart(manifest.clone()).unwrap(), manifest);
+            let verified = private_input::stop_plan(&dir, Some(&digest)).unwrap();
+            assert_eq!(verified.services[0].stop_grace_ms, ms);
+            let id = verified.services[0].id.clone();
+            let plan = DownStopPlan {
+                order: vec![id],
+                signals: BTreeMap::new(),
+                manifest: Some(verified),
+            };
+            assert_eq!(plan.dag().unwrap().1, [0]);
+            assert_eq!(
+                plan.rpc_timeout(Duration::from_secs(1)),
+                Duration::from_secs(1)
+            );
+            assert_eq!(
+                plan.rpc_timeout(Duration::from_secs(80)).as_millis(),
+                u128::from(ms.unwrap_or(0).max(DEFAULT_CONTAINER_STOP_GRACE_MS) + 2_000)
+            );
+            let mut changed = manifest.clone();
+            changed.services[0].stop_grace_ms = Some(1_500);
+            assert!(restart(changed).is_err());
+        }
+        manifest.services[0].stop_grace_ms = Some(60_001);
+        assert!(manifest.validate(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn private_restart_binds_the_http_policy_even_on_the_same_path() {
+        let dir = short_temp_dir("hv-route");
+        let mut manifest = sample_manifest();
+        manifest.services[0].health_http_path = Some(StackHttpProbe::Route("/".into()));
+        manifest.validate(&dir).unwrap();
+        let digest = private_input::persist(&dir, &manifest).unwrap();
+        let restart = |m| private_input::restart_plan(&dir, Some(&digest), Some(m));
+        assert_eq!(restart(manifest.clone()).unwrap(), manifest);
+        for changed in [
+            StackHttpProbe::Legacy("/".into()),
+            StackHttpProbe::Health("/".into()),
+        ] {
+            manifest.services[0].health_http_path = Some(changed);
+            assert!(restart(manifest.clone()).is_err());
+        }
+        manifest.services[0].health_http_path = Some(StackHttpProbe::Route("/other".into()));
+        assert!(manifest.validate(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn private_stack_admission_keeps_stop_order_without_replaying_inputs() {
         let dir = short_temp_dir("hv-private");
         let mut manifest = sample_manifest();
         manifest.services[0].env = vec!["TEST=env-canary".into()];
         manifest.services[0].argv.push("arg-canary".into());
-        manifest.services[0].health_http_path = Some("/ready?probe=http-canary".into());
+        manifest.services[0].health_http_path =
+            Some(StackHttpProbe::Legacy("/ready?probe=http-canary".into()));
         manifest.services[0].hosts = vec!["db.internal".into()];
         manifest.services[1].health_exec_argv = Some(vec!["health-canary".into()]);
         manifest.services[1].stop_signal = Some("SIGINT".into());
@@ -7563,7 +7810,7 @@ mod tests {
         changed.services[0].argv.push("changed".into());
         assert!(restart(changed).is_err());
         let mut changed = input.clone();
-        changed.services[0].health_http_path = Some("/changed".into());
+        changed.services[0].health_http_path = Some(StackHttpProbe::Legacy("/changed".into()));
         assert!(restart(changed).is_err());
         let mut changed = input.clone();
         changed.services[1].health_timing.as_mut().unwrap().retries = Some(2);
@@ -7590,7 +7837,7 @@ mod tests {
         // 3-element admission digest so upgrading does not break private restarts.
         let mut legacy_private = sample_manifest();
         legacy_private.services[0].env = vec!["SECRET=old".into()];
-        legacy_private.services[0].health_http_path = Some("/ready".into());
+        legacy_private.services[0].health_http_path = Some(StackHttpProbe::Legacy("/ready".into()));
         legacy_private.services[1].health_exec_argv = Some(vec!["pg_isready".into()]);
         assert!(
             legacy_private
@@ -8163,7 +8410,7 @@ mod tests {
         let state_dir = short_temp_dir("hvm-se2e");
         let mut manifest = sample_manifest();
         manifest.services[0].health_http_path = None;
-        manifest.services[1].health_http_path = Some("/healthz".to_owned());
+        manifest.services[1].health_http_path = Some(StackHttpProbe::Legacy("/healthz".to_owned()));
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let dependency_port = listener.local_addr().unwrap().port();
@@ -8755,6 +9002,7 @@ mod tests {
             health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
+            stop_grace_ms: None,
             init: false,
             mounts: Vec::new(),
             user: None,
@@ -9072,6 +9320,7 @@ mod tests {
 
         let manifest = StackManifest {
             name: "wave-demo".to_owned(),
+            internet: false,
             cpus: 2,
             memory_mib: 512,
             rootfs: Some(PathBuf::from("/tmp/rootfs")),
@@ -9102,6 +9351,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -9121,6 +9371,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: Some(0),
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -9140,6 +9391,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: true,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -9159,6 +9411,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: Some(725),
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -9206,6 +9459,15 @@ mod tests {
             restart_stack_session(&mut session, &manifest, &[], None, Duration::from_secs(5))
                 .expect("full stack restart succeeds");
         assert_eq!(restarted.len(), 4);
+        assert_eq!(
+            *containers.stop_graces.lock().unwrap(),
+            [
+                725,
+                DEFAULT_CONTAINER_STOP_GRACE_MS,
+                0,
+                DEFAULT_CONTAINER_STOP_GRACE_MS
+            ]
+        );
         let rev_events = containers.events.lock().unwrap().clone();
         assert_eq!(
             &rev_events[..4],
@@ -9229,6 +9491,7 @@ mod tests {
         )
         .expect("single service restart succeeds");
         assert_eq!(single.len(), 1);
+        assert_eq!(containers.stop_graces.lock().unwrap().last(), Some(&725));
         assert_eq!(single[0].id, "web");
         assert_eq!(
             containers.events.lock().unwrap().as_slice(),
@@ -9298,7 +9561,7 @@ mod tests {
             "only first stop should run before deadline"
         );
         assert!(
-            graces[0] <= 60,
+            graces[0] <= 40,
             "stop grace_ms must be bounded by remaining restart timeout, got {}",
             graces[0]
         );
@@ -9706,6 +9969,7 @@ mod tests {
 
         let manifest = StackManifest {
             name: "init-freeze-stack".to_owned(),
+            internet: false,
             cpus: 2,
             memory_mib: 512,
             rootfs: None,
@@ -9728,6 +9992,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -9747,6 +10012,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: true,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -9766,6 +10032,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -10789,6 +11056,7 @@ mod tests {
 
         let manifest = StackManifest {
             name: "wait-cap-demo".to_owned(),
+            internet: false,
             cpus: 2,
             memory_mib: 512,
             rootfs: None,
@@ -10811,6 +11079,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: true,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -10830,6 +11099,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -11004,6 +11274,7 @@ mod tests {
 
         let manifest = StackManifest {
             name: "wait-fail-demo".to_owned(),
+            internet: false,
             cpus: 2,
             memory_mib: 512,
             rootfs: None,
@@ -11026,6 +11297,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: true,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -11045,6 +11317,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -11149,6 +11422,7 @@ mod tests {
         // Single final-wave init service so no subsequent wave could hide an expired deadline.
         let final_wave_manifest = StackManifest {
             name: "final-wave-init".to_owned(),
+            internet: false,
             cpus: 2,
             memory_mib: 512,
             rootfs: None,
@@ -11170,6 +11444,7 @@ mod tests {
                 health_timing: None,
                 wait_for_exit: true,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 user: None,
@@ -11360,6 +11635,7 @@ mod tests {
         let dir = short_temp_dir("hvm-stopsig");
         let make_manifest = |pg_sig: Option<&str>| StackManifest {
             name: "stop-sig".into(),
+            internet: false,
             cpus: 2,
             memory_mib: 256,
             rootfs: Some(dir.join("rootfs")),
@@ -11382,6 +11658,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: pg_sig.map(str::to_owned),
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -11401,6 +11678,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -11678,7 +11956,11 @@ mod tests {
                 forwards: vec![],
                 provisional: false,
             };
-            let (order, recovered) = resolve_down_stop_plan(&admitted_dir, &partial_state);
+            let DownStopPlan {
+                order,
+                signals: recovered,
+                ..
+            } = resolve_down_stop_plan(&admitted_dir, &partial_state);
             assert_eq!(order, vec!["postgres", "web"]);
             assert_eq!(recovered.get("postgres"), Some(&ContainerStopSignal::Int));
             assert_eq!(recovered.get("web"), None);
@@ -11707,8 +11989,9 @@ mod tests {
             });
             let prov_stream = connect_ready_agent(&prov_sock, Duration::from_secs(2)).unwrap();
             let mut prov_sess = Session::ready(&prov_stream, Duration::from_secs(2)).unwrap();
-            let stopped =
-                stop_services_for_down(&mut prov_sess, &admitted_dir, &provisional_state, 1_000);
+            let plan = resolve_down_stop_plan(&admitted_dir, &provisional_state);
+            assert_eq!(plan.dag().unwrap().1.len(), 2);
+            let stopped = stop_services_for_down(&mut prov_sess, &plan, Duration::from_secs(1));
             assert_eq!(stopped, vec!["web", "postgres"]);
             assert_eq!(
                 *containers.stops.lock().unwrap(),
@@ -11725,10 +12008,10 @@ mod tests {
             // Tampered admitted manifest digest must NOT be trusted.
             let mut tampered_state = provisional_state;
             tampered_state.admitted_manifest_sha256 = Some("0".repeat(64));
-            let (tampered_order, tampered_sigs) =
-                resolve_down_stop_plan(&admitted_dir, &tampered_state);
-            assert!(tampered_order.is_empty());
-            assert!(tampered_sigs.is_empty());
+            let tampered = resolve_down_stop_plan(&admitted_dir, &tampered_state);
+            assert!(tampered.order.is_empty());
+            assert!(tampered.signals.is_empty());
+            assert!(tampered.dag().is_none());
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -11886,6 +12169,7 @@ mod tests {
         let dir = short_temp_dir("hvm-cwr");
         let manifest = StackManifest {
             name: "wait-ready".into(),
+            internet: false,
             cpus: 2,
             memory_mib: 256,
             rootfs: Some(dir.join("rootfs")),
@@ -11908,6 +12192,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -11927,6 +12212,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -13020,6 +13306,7 @@ mod tests {
                 health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 user: None,
@@ -13039,6 +13326,7 @@ mod tests {
                 health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 user: None,
@@ -13058,6 +13346,7 @@ mod tests {
                 health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 user: None,
@@ -13401,6 +13690,7 @@ mod tests {
             health_timing: None,
             wait_for_exit: false,
             stop_signal: stop_signal.map(ToOwned::to_owned),
+            stop_grace_ms: None,
         };
         let mut manifest = sample_manifest();
         manifest.shares.clear();
@@ -13606,6 +13896,7 @@ mod tests {
                 health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 user: None,
@@ -13625,6 +13916,7 @@ mod tests {
                 health_timing: None,
                 wait_for_exit: true,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 user: None,
@@ -13644,6 +13936,7 @@ mod tests {
                 health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 user: None,
@@ -13767,6 +14060,7 @@ mod tests {
                 health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 user: None,
@@ -13887,6 +14181,7 @@ mod tests {
             health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
+            stop_grace_ms: None,
             init: false,
             mounts: Vec::new(),
             user: None,
@@ -13963,7 +14258,8 @@ mod tests {
             fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
                 Err(io::Error::from(io::ErrorKind::Unsupported))
             }
-            fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+            fn stop_container(&self, id: &str, grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+                assert_eq!(grace_ms, if id == "db" { 0 } else { 175 });
                 thread::sleep(Duration::from_millis(15));
                 self.down_stopped.lock().unwrap().push(id.to_owned());
                 Ok(ContainerStopOutcome {
@@ -13974,8 +14270,9 @@ mod tests {
             fn stop_container_keep_state(
                 &self,
                 id: &str,
-                _grace_ms: u32,
+                grace_ms: u32,
             ) -> io::Result<ContainerStopOutcome> {
+                assert_eq!(grace_ms, if id == "db" { 0 } else { 175 });
                 thread::sleep(Duration::from_millis(15));
                 self.keep_stopped.lock().unwrap().push(id.to_owned());
                 Ok(ContainerStopOutcome {
@@ -14023,6 +14320,7 @@ mod tests {
             health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
+            stop_grace_ms: Some(if id == "db" { 0 } else { 175 }),
             init: false,
             mounts: Vec::new(),
             user: None,
@@ -14331,6 +14629,7 @@ mod tests {
             health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
+            stop_grace_ms: None,
             init: false,
             mounts: Vec::new(),
             user: None,
@@ -14466,6 +14765,25 @@ mod tests {
     }
 
     #[test]
+    fn stop_grace_reserves_time_for_escalation_and_reply() {
+        for (requested, budget_ms, expected) in [
+            (10_000, 5_000, 3_333),
+            (10_000, 10_000, 8_000),
+            (10_000, 12_000, 10_000),
+            (3_000, 5_000, 3_000),
+            (3_000, 900, 600),
+            (0, 5_000, 0),
+            (3_000, 1, 0),
+            (3_000, 0, 0),
+        ] {
+            assert_eq!(
+                bounded_stop_grace(requested, Duration::from_millis(budget_ms)),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn dag_stop_down_uses_caller_total_timeout_beyond_single_rpc_cap_and_delivers_stop_signals() {
         const RPC: Duration = Duration::from_secs(1);
         const DELAY: Duration = Duration::from_millis(600);
@@ -14481,7 +14799,7 @@ mod tests {
             ) -> io::Result<ContainerStopOutcome> {
                 // A caller that silently uses the whole operation budget for
                 // each RPC must also fail this test.
-                assert_eq!(u128::from(grace_ms), RPC.as_millis());
+                assert_eq!(u128::from(grace_ms), if id == "db" { 275 } else { 666 });
                 thread::sleep(DELAY);
                 self.stops.lock().unwrap().push((id.to_owned(), signal));
                 Ok(ContainerStopOutcome {
@@ -14544,6 +14862,7 @@ mod tests {
             health_timing: None,
             wait_for_exit: false,
             stop_signal: sig.map(ToOwned::to_owned),
+            stop_grace_ms: Some(if id == "db" { 275 } else { 3_500 }),
             init: false,
             mounts: Vec::new(),
             user: None,
@@ -14766,6 +15085,7 @@ mod tests {
             health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
+            stop_grace_ms: None,
             init: false,
             mounts: Vec::new(),
             user: None,
@@ -15054,6 +15374,7 @@ mod tests {
         let dir = short_temp_dir("hvm-init");
         let manifest = StackManifest {
             name: "init-demo".to_owned(),
+            internet: false,
             cpus: 2,
             memory_mib: 512,
             rootfs: Some(dir.join("rootfs")),
@@ -15076,6 +15397,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -15095,6 +15417,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: true,
                     mounts: Vec::new(),
                     user: None,
@@ -15308,6 +15631,7 @@ mod tests {
         fs::create_dir_all(&data_host).unwrap();
         let make_manifest = |mounts: Vec<StackServiceMount>| StackManifest {
             name: "mount-demo".to_owned(),
+            internet: false,
             cpus: 2,
             memory_mib: 512,
             rootfs: Some(dir.join("rootfs")),
@@ -15343,6 +15667,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -15362,6 +15687,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: true,
                     mounts,
                     user: None,
@@ -15672,6 +15998,7 @@ mod tests {
 
         let make_manifest = |user: Option<&str>, hosts: Vec<String>| StackManifest {
             name: "cfg-stack".to_owned(),
+            internet: false,
             cpus: 2,
             memory_mib: 512,
             rootfs: Some(dir.clone()),
@@ -15699,6 +16026,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: Some("SIGINT".to_owned()),
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: user.map(ToOwned::to_owned),
@@ -15718,6 +16046,7 @@ mod tests {
                     health_timing: None,
                     wait_for_exit: false,
                     stop_signal: None,
+                    stop_grace_ms: None,
                     init: false,
                     mounts: Vec::new(),
                     user: None,
@@ -16203,6 +16532,7 @@ mod tests {
 
         let manifest = StackManifest {
             name: "slow-health".to_owned(),
+            internet: false,
             cpus: 2,
             memory_mib: 512,
             rootfs: Some(dir.clone()),
@@ -16230,6 +16560,7 @@ mod tests {
                 }),
                 wait_for_exit: false,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 user: None,
@@ -16583,6 +16914,7 @@ mod tests {
                              timing: Option<StackHealthTiming>,
                              wait_for_exit: bool| StackManifest {
             name: "timing-test".to_owned(),
+            internet: false,
             cpus: 2,
             memory_mib: 512,
             rootfs: Some(dir.clone()),
@@ -16604,6 +16936,7 @@ mod tests {
                 health_timing: timing,
                 wait_for_exit,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 user: None,
@@ -17073,7 +17406,7 @@ mod tests {
         let t_http = Instant::now();
         let status = wait_for_http_health_while(
             http_port,
-            "/healthz",
+            &StackHttpProbe::Legacy("/healthz".into()),
             Duration::from_secs(5),
             Some(http_timing),
             t_http,
@@ -17089,7 +17422,7 @@ mod tests {
         );
         let http_err = wait_for_http_health_while(
             http_port,
-            "/healthz?token=SECRET_HTTP_QUERY_CANARY",
+            &StackHttpProbe::Legacy("/healthz?token=SECRET_HTTP_QUERY_CANARY".into()),
             Duration::from_secs(5),
             Some(http_timing),
             Instant::now(),
@@ -17108,7 +17441,7 @@ mod tests {
         let mut poll_count = 0usize;
         let late_http_err = wait_for_http_health_while(
             http_port,
-            "/healthz",
+            &StackHttpProbe::Legacy("/healthz".into()),
             Duration::from_secs(5),
             Some(ResolvedHealthTiming {
                 timeout_ms: 80,

@@ -23,7 +23,6 @@ import {
   GLOBAL_LOGGING_DIR_NAME,
 } from "../src/constants.ts";
 import { resetNoInteractiveFlagForTests } from "../src/lib/interactivity.ts";
-import { resetGumPathCacheForTests } from "../src/ui/gum.ts";
 import { CURRENT_CA_PEM, OLD_CA_PEM } from "./helpers/ca-certificates.ts";
 import { restoreEnv } from "./helpers/env.ts";
 import { machineData, machineError } from "./helpers/machine-output.ts";
@@ -346,7 +345,6 @@ afterEach(async () => {
   } else {
     process.env.HACK_NO_INTERACTIVE = originalNoInteractive;
   }
-  resetGumPathCacheForTests();
 });
 
 afterAll(() => {

@@ -33,11 +33,6 @@ const CLASSIFIED: Readonly<Record<string, Reason>> = {
     what: "stdio MCP session and each tool call",
   },
   "src/daemon/server.ts": { kind: "held", what: "foreground daemon" },
-  "src/tui/hack-tui.ts": {
-    kind: "held",
-    what: "TUI renderer close and action children",
-  },
-  "src/commands/remote.ts": { kind: "held", what: "remote monitor renderer" },
   "src/daemon/request-target-proxy.ts": {
     kind: "owned-elsewhere",
     what: "proxy servers started by the daemon, whose lifetime src/daemon/server.ts holds",
@@ -49,6 +44,10 @@ const CLASSIFIED: Readonly<Record<string, Reason>> = {
   "src/backends/native-authored-hook-stop.ts": {
     kind: "scoped",
     what: "loopback stop listener closed before the hook stop resolves",
+  },
+  "src/backends/native-direct-start.ts": {
+    kind: "scoped",
+    what: "waitForStop clears the reconciliation interval and closes its watcher before the Direct VM owner returns",
   },
   "src/backends/native-graph-start-budget.ts": {
     kind: "scoped",

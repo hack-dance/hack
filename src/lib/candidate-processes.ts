@@ -21,7 +21,12 @@ export type CandidateProcessReport = {
 
 const VERSION = /^5\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-next\.[1-9]\d*$/;
 const PROCESS_LINE = /^\s*(\d+)\s+(.+)$/;
-const EXECUTABLES = ["hack-cli", "hack-native", "hack-lifecycle-supervisor"];
+const EXECUTABLES = [
+  "hack-cli",
+  "hack-cli-compat",
+  "hack-native",
+  "hack-lifecycle-supervisor",
+];
 const INTERPRETERS = ["", "/bin/sh ", "/bin/bash "];
 
 function processLine(

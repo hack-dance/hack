@@ -33,13 +33,14 @@ try {
   await run([
     "tar",
     "--no-same-owner",
-    "-xzf",
+    // Check the modes in the archive even under a private build umask.
+    "-pxzf",
     join(release, archive),
     "-C",
     root,
   ]);
   const bundle = join(root, `hack-${version}-release`);
-  for (const binary of ["hack", "hack-config-compiler", name]) {
+  for (const binary of ["hack", "hack-rust", "hack-config-compiler", name]) {
     const info = await lstat(join(bundle, binary));
     assert(
       info.isFile() && (info.mode & 0o777) === 0o755,
@@ -109,7 +110,8 @@ try {
     if (kind === "local-bin") {
       for (const binary of ["hack", name]) {
         assert(
-          (await readlink(join(bin, binary))) === join(bundle, binary),
+          (await readlink(join(bin, binary))) ===
+            join(bundle, binary === "hack" ? "hack-rust" : binary),
           `${kind}: archive symlink for ${binary}`
         );
       }
@@ -118,6 +120,24 @@ try {
       Buffer.from(await Bun.file(installed).bytes()).equals(Buffer.from(bytes)),
       `${kind}: installed bytes`
     );
+    const frontend = kind === "slim" ? "hack-real" : "hack";
+    const compat =
+      kind === "local-bin"
+        ? join(bundle, "hack")
+        : join(bin, "hack-cli-compat");
+    for (const [path, original] of [
+      [join(bin, frontend), "hack-rust"],
+      [compat, "hack"],
+    ] as const) {
+      const digest = async (file: string) =>
+        createHash("sha256")
+          .update(await Bun.file(file).bytes())
+          .digest("hex");
+      assert(
+        (await digest(path)) === (await digest(join(bundle, original))),
+        `${kind} installed ${original}`
+      );
+    }
     // The installed CLI must declare the same handshake its sibling answers;
     // its supervisor preflight refuses any other reply.
     assert(
@@ -127,6 +147,20 @@ try {
       )) === LIFECYCLE_SUPERVISOR_VERSION,
       "installed CLI handshake"
     );
+    // A staged Rust CLI must answer without delegating to an adjacent
+    // handler. Check the handler separately for the legacy archive layout.
+    const standalone = join(fixture, "frontend");
+    await copyFile(join(bin, frontend), standalone);
+    await chmod(standalone, 0o755);
+    for (const cli of [standalone, compat]) {
+      assert(
+        (await stdoutOf(
+          [cli, LIFECYCLE_SUPERVISOR_HANDSHAKE_ARGUMENT],
+          env
+        )) === LIFECYCLE_SUPERVISOR_VERSION,
+        "independent CLI handshake"
+      );
+    }
     const relocated = join(fixture, name);
     await copyFile(installed, relocated);
     await chmod(relocated, 0o755);

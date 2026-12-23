@@ -81,19 +81,22 @@ if [ "$SKIP_CLI" = false ]; then
   CLI_BUILD_DIR="$BUILD_DIR/cli"
   mkdir -p "$CLI_BUILD_DIR"
 
-  # Build binary
-  bun build index.ts --compile --define 'process.env.OPENTUI_LIBC="glibc"' --outfile "$CLI_BUILD_DIR/hack"
-
-  # Sign CLI binary with hardened runtime (required for notarization)
-  log "Signing CLI binary with certificate: $SIGNING_IDENTITY"
+  # Use the same Rust launcher and isolated compatibility process as the
+  # command-line build. Only the latter needs JavaScript runtime entitlements.
+  bun run --cwd packages/cli build
+  cp "$REPO_ROOT/dist/hack-lifecycle-supervisor" "$REPO_ROOT/dist/hack" "$REPO_ROOT/dist/hack-cli-compat" "$CLI_BUILD_DIR/"
+  log "Signing CLI binaries with certificate: $SIGNING_IDENTITY"
   codesign --force --options runtime --timestamp \
     --entitlements "$SCRIPT_DIR/cli.entitlements" \
-    --sign "$SIGNING_IDENTITY" \
-    "$CLI_BUILD_DIR/hack"
-
-  # Verify signature
-  codesign -vvv --deep --strict "$CLI_BUILD_DIR/hack"
-  success "CLI binary signed and verified"
+    --sign "$SIGNING_IDENTITY" "$CLI_BUILD_DIR/hack-cli-compat"
+  for cli_file in hack-lifecycle-supervisor hack; do
+    codesign --force --options runtime --timestamp \
+      --sign "$SIGNING_IDENTITY" "$CLI_BUILD_DIR/$cli_file"
+  done
+  for cli_file in hack-lifecycle-supervisor hack-cli-compat hack; do
+    codesign -vvv --deep --strict "$CLI_BUILD_DIR/$cli_file"
+  done
+  success "CLI binaries signed and verified"
 
   # Copy assets
   ASSETS_DIR="$CLI_BUILD_DIR/assets"
@@ -101,21 +104,6 @@ if [ "$SKIP_CLI" = false ]; then
 
   [ -f "$REPO_ROOT/assets/cut.gif" ] && cp "$REPO_ROOT/assets/cut.gif" "$ASSETS_DIR/gifs/"
   [ -f "$REPO_ROOT/assets/hacker-mash.gif" ] && cp "$REPO_ROOT/assets/hacker-mash.gif" "$ASSETS_DIR/gifs/"
-
-  # Copy and sign gum binaries if present
-  if [ -d "$REPO_ROOT/binaries/gum" ]; then
-    mkdir -p "$CLI_BUILD_DIR/binaries/gum"
-    cp -R "$REPO_ROOT/binaries/gum/." "$CLI_BUILD_DIR/binaries/gum/"
-
-    # Sign gum binaries with hardened runtime
-    log "Signing gum binaries..."
-    find "$CLI_BUILD_DIR/binaries/gum" -type f -perm +111 | while read -r binary; do
-      codesign --force --options runtime --timestamp \
-        --sign "$SIGNING_IDENTITY" \
-        "$binary" 2>/dev/null || true
-    done
-    success "Gum binaries signed"
-  fi
 
   success "CLI built"
 else
@@ -230,9 +218,8 @@ cp -R "$BUILD_DIR/export/$APP_NAME.app" "$DMG_CONTENTS/"
 # Copy CLI and create installer script
 if [ "$SKIP_CLI" = false ]; then
   mkdir -p "$DMG_CONTENTS/.hack-cli"
-  cp "$CLI_BUILD_DIR/hack" "$DMG_CONTENTS/.hack-cli/"
+  cp "$CLI_BUILD_DIR/hack-lifecycle-supervisor" "$CLI_BUILD_DIR/hack-cli-compat" "$CLI_BUILD_DIR/hack" "$DMG_CONTENTS/.hack-cli/"
   [ -d "$CLI_BUILD_DIR/assets" ] && cp -R "$CLI_BUILD_DIR/assets" "$DMG_CONTENTS/.hack-cli/"
-  [ -d "$CLI_BUILD_DIR/binaries" ] && cp -R "$CLI_BUILD_DIR/binaries" "$DMG_CONTENTS/.hack-cli/"
 
   # Create clickable installer
   cat > "$DMG_CONTENTS/Install Hack CLI.command" << 'INSTALLER_EOF'
@@ -249,19 +236,57 @@ echo
 
 mkdir -p "$INSTALL_BIN" "$INSTALL_ASSETS"
 
-# Copy binary
-cp "$CLI_DIR/hack" "$INSTALL_BIN/hack"
-chmod +x "$INSTALL_BIN/hack"
+# Verify every executable on the destination volume, then publish the
+# launcher last. Keep the old helpers until the launcher has been replaced.
+stage="$(mktemp -d "$INSTALL_BIN/.hack-cli.XXXXXXXX")"
+files=(hack-lifecycle-supervisor hack-cli-compat hack)
+rollback=0
+finish_install() {
+  local file
+  if [ "$rollback" = 1 ]; then
+    for file in hack hack-cli-compat hack-lifecycle-supervisor; do
+      # A successful rename consumes the staged file, even if a signal
+      # arrives before the shell can record the result.
+      if [ ! -f "$stage/$file" ]; then
+        if [ -f "$stage/old-$file" ] || [ -L "$stage/old-$file" ]; then
+          mv -f "$stage/old-$file" "$INSTALL_BIN/$file" || {
+            echo "Could not roll back $file. Backup retained in $stage." >&2
+            return 1
+          }
+        else
+          rm -f "$INSTALL_BIN/$file"
+        fi
+      fi
+    done
+  fi
+  for file in "${files[@]}"; do
+    rm -f "$stage/$file" "$stage/old-$file"
+  done
+  rmdir "$stage"
+}
+trap finish_install EXIT
+for cli_file in "${files[@]}"; do
+  dest="$INSTALL_BIN/$cli_file"
+  if [ -d "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
+    echo "Cannot replace $dest." >&2
+    exit 1
+  fi
+  cp "$CLI_DIR/$cli_file" "$stage/$cli_file"
+  chmod +x "$stage/$cli_file"
+  codesign --verify --strict "$stage/$cli_file"
+  if [ -f "$dest" ] || [ -L "$dest" ]; then
+    cp -pP "$dest" "$stage/old-$cli_file"
+  fi
+done
+rollback=1
+for cli_file in "${files[@]}"; do
+  mv -f "$stage/$cli_file" "$INSTALL_BIN/$cli_file"
+done
+rollback=0
 
 # Copy assets
 if [ -d "$CLI_DIR/assets" ]; then
   cp -R "$CLI_DIR/assets/." "$INSTALL_ASSETS/"
-fi
-
-# Copy binaries
-if [ -d "$CLI_DIR/binaries" ]; then
-  mkdir -p "$INSTALL_ASSETS/binaries"
-  cp -R "$CLI_DIR/binaries/." "$INSTALL_ASSETS/binaries/"
 fi
 
 echo "✓ Installed hack to $INSTALL_BIN/hack"

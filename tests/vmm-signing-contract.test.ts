@@ -21,6 +21,7 @@ type HypervisorLeakTarget =
   | "native"
   | "config-compiler"
   | "lifecycle-supervisor"
+  | "cli-compat"
   | "image-store";
 
 async function writeStub(
@@ -55,9 +56,11 @@ async function createSigningFixture(opts: {
   await mkdir(join(release, "assets/native"), { recursive: true });
   await mkdir(stubBin, { recursive: true });
 
-  const cliName = opts.layout === "stable" ? "hack" : "hack-cli";
+  const cliName = opts.layout === "stable" ? "hack-rust" : "hack-cli";
+  const compatName = opts.layout === "stable" ? "hack" : "hack-cli-compat";
   const nativeName =
     opts.layout === "stable" ? "assets/native/hack-native" : "hack-native";
+  await writeFile(join(release, compatName), "fake-compat-bytes\n");
   await writeFile(join(release, cliName), "fake-cli-bytes\n");
   await writeFile(join(release, nativeName), "fake-native-bytes\n");
   await writeFile(
@@ -117,8 +120,15 @@ if [ "$1" = "--display" ]; then
     */hack-vmm)
       cat "${vmmEntitlements}"
       ;;
-    */hack|*/hack-cli)
+    */hack-rust|*/hack-cli)
       if [ "${opts.leakHypervisorOn === "cli" ? "1" : "0"}" = "1" ]; then
+        cat "${vmmEntitlements}"
+      else
+        cat "${cliEntitlements}"
+      fi
+      ;;
+    */hack|*/hack-cli-compat)
+      if [ "${opts.leakHypervisorOn === "cli-compat" ? "1" : "0"}" = "1" ]; then
         cat "${vmmEntitlements}"
       else
         cat "${cliEntitlements}"
@@ -346,12 +356,26 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
           join(fixture.release, "notarized-binaries.sha256")
         ).text();
 
+        const compatName =
+          scenario.layout === "stable" ? "hack" : "hack-cli-compat";
         expect(codesignLog).toContain(
-          `--entitlements ${join(repoRoot, "scripts/cli.entitlements")}`
+          `--entitlements ${join(repoRoot, "scripts/cli.entitlements")} ${join(fixture.release, compatName)}`
         );
         expect(codesignLog).toContain(
           `--entitlements ${join(repoRoot, "scripts/vmm.entitlements")} ${join(fixture.release, "assets/native/hack-vmm")}`
         );
+        expect(shaFile).toContain(`  ${compatName}\n`);
+        const main = join(
+          fixture.release,
+          scenario.layout === "stable" ? "hack-rust" : "hack-cli"
+        );
+        const rustSignature = codesignLog
+          .split("\n")
+          .filter(
+            (line) => line.includes("--options runtime") && line.endsWith(main)
+          );
+        expect(rustSignature).toHaveLength(1);
+        expect(rustSignature[0]).not.toContain("--entitlements");
         // hack-image-store receives Hardened Runtime signing WITHOUT vmm.entitlements.
         const imageStorePath = join(
           fixture.release,
@@ -449,6 +473,7 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     "native",
     "config-compiler",
     "lifecycle-supervisor",
+    "cli-compat",
     "image-store",
   ] as const) {
     test(`sign-stable-native.sh refuses if ${target} ever carries the hypervisor entitlement`, async () => {

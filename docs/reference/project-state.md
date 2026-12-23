@@ -96,6 +96,12 @@ which can start a socket-activated engine. Both bypass hackd and registration
 writes. Ordinary JSON listing and daemon listing use live native reads when
 native runtime selection is configured; those reads do not start a VM or graph.
 
+Offline observation can still read local project files and list tmux sessions.
+For an ordinary checkout, the Rust CLI checks the registry again after that
+listing. If the registrations changed, repeat the command to get a fresh view.
+`hack autostart list --json` reports saved policy without listing sessions.
+Neither command includes private login run IDs or boot IDs.
+
 ![Shared state projection](./project-state.svg)
 
 ## Waiting for changes

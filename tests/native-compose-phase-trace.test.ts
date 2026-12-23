@@ -1,11 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { join, resolve } from "node:path";
+import { daemonSocketsFitInDir } from "../src/daemon/paths.ts";
 import {
   createNativeComposePhaseTrace,
   NATIVE_COMPOSE_PHASE_TRACE,
 } from "../src/lib/native-compose-phase-trace.ts";
 import { captureCompletedJobFixtureCommand } from "./e2e/scenarios/native-compose-adoption-job-worktrees.ts";
 import { fixture } from "./helpers/native-compose-command.ts";
+import { privateCliEnv, privateCliHome } from "./helpers/private-cli-env.ts";
 
 const rowKeys =
   "boundary,diagnostic,durationMs,elapsedMs,phase,sequence,span,version";
@@ -258,6 +260,17 @@ async function ownedCase(
         let result: Awaited<
           ReturnType<typeof captureCompletedJobFixtureCommand>
         >;
+        for (const home of [
+          join(root, "home"),
+          join(privateCliHome(root), ".hack"),
+        ]) {
+          expect(
+            daemonSocketsFitInDir({
+              dir: join(home, "daemon"),
+              platform: "darwin",
+            })
+          ).toBe(true);
+        }
         try {
           result = await captureCompletedJobFixtureCommand({
             argv: [
@@ -268,20 +281,24 @@ async function ownedCase(
               ...args,
             ],
             cwd: root,
-            env: {
-              HOME: root,
-              LANG: "C",
-              PATH: `${root}:/usr/bin:/bin`,
-              HACK_HOME: join(root, "home"),
-              HACK_GLOBAL_CONFIG_PATH: join(root, "global.json"),
-              HACK_CONFIG_COMPILER_BINARY: join(root, "compiler"),
-              HACK_RUNTIME_BACKEND: "compose",
-              HACK_LOGGER: "console",
-              HACK_COMPOSE_STARTUP_TIMEOUT_MS: "1000",
-              HACK_NATIVE_COMPOSE_PHASE_TRACE: "1",
-              CI: "1",
-              HACK_EXECUTION_MODE: "non_interactive",
-            },
+            // Keep the fake CLI and socket on the same selection even when
+            // the host has a live default Docker endpoint.
+            env: privateCliEnv({
+              root,
+              env: {
+                LANG: "C",
+                PATH: `${root}:/usr/bin:/bin`,
+                HACK_HOME: join(root, "home"),
+                HACK_GLOBAL_CONFIG_PATH: join(root, "global.json"),
+                HACK_CONFIG_COMPILER_BINARY: join(root, "compiler"),
+                HACK_RUNTIME_BACKEND: "compose",
+                HACK_LOGGER: "console",
+                HACK_COMPOSE_STARTUP_TIMEOUT_MS: "1000",
+                HACK_NATIVE_COMPOSE_PHASE_TRACE: "1",
+                CI: "1",
+                HACK_EXECUTION_MODE: "non_interactive",
+              },
+            }),
             captures: join(root, `trace-capture-${capture++}`),
             timeoutMs: 15_000,
             onUnconfirmed: retain,
@@ -316,6 +333,10 @@ test(
       });
       const result = await owner.invoke(root, ["run", "web", "--", "true"]);
       expect(result.code).toBe(0);
+      const requests = await Bun.file(join(root, "requests")).text();
+      expect(requests.split("\n")).toContain(
+        JSON.stringify(["info", "--format", "{{json .ID}}"])
+      );
       const rows = records(result.stderr);
       const phases = rows
         .filter((row) => row.boundary === "begin")

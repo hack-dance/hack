@@ -12,7 +12,6 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { CLI_COMPILE_DEFINE_ARGS } from "../scripts/lib/cli-compile-define.ts";
 import { beginNativeProjectFinalization } from "../src/backends/native-project-finalization.ts";
 import {
   beginNativeProjectStartupObservation,
@@ -58,7 +57,6 @@ beforeAll(async () => {
       "build",
       resolve(import.meta.dir, "..", "index.ts"),
       "--compile",
-      ...CLI_COMPILE_DEFINE_ARGS,
       "--no-compile-autoload-dotenv",
       "--no-compile-autoload-bunfig",
       "--no-compile-autoload-tsconfig",
@@ -2736,7 +2734,7 @@ const DISK_REFUSAL = {
   existing_pool_required_bytes: 16 * GIB,
 };
 const DISK_SENTENCE =
-  "Free disk is 55.5 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB.";
+  "Free disk is 55.5 GiB. The first pool start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB.";
 /** Each reason the runtime can send, its sentence and its next step. */
 const ADMISSION_REFUSALS: readonly (readonly [
   Record<string, unknown>,
@@ -2755,12 +2753,12 @@ const ADMISSION_REFUSALS: readonly (readonly [
       required_bytes: 10 * GIB,
       basis: "free-plus-file-cache-estimate",
     },
-    "Available memory is 6.2 GiB (free plus file cache); a native start needs 10 GiB.",
+    "Available memory is 6.2 GiB (free plus file cache). The pool needs 10 GiB.",
     "Close applications to free memory",
   ],
   [
     { kind: "memory_pressure", state: "critical" },
-    "macOS reports critical memory pressure; a native start needs it to ease first.",
+    "macOS reports critical memory pressure.",
     "Close applications to free memory",
   ],
   [
@@ -2771,12 +2769,12 @@ const ADMISSION_REFUSALS: readonly (readonly [
   [DISK_REFUSAL, DISK_SENTENCE, "Free disk space"],
   [
     { kind: "thermal" },
-    "macOS reports a thermal or performance warning; a native start needs none.",
+    "macOS reports a thermal or performance warning.",
     "Let the machine settle",
   ],
   [
     { kind: "swap" },
-    "macOS swapped memory out while the start was being checked; a native start needs a host that is not swapping.",
+    "macOS swapped memory out during the startup check.",
     "Close applications to free memory",
   ],
 ];

@@ -726,6 +726,40 @@ export async function captureNativeProjectFinalization(opts: {
   }
   return active;
 }
+
+/** Revalidate an already captured lifetime without waiting while a helper or
+ * controller lock is held. A replaced attempt never authorizes the old stop. */
+export async function assertNativeProjectFinalization(opts: {
+  readonly scope: NativeProjectRunScope;
+  readonly run: NativeProjectRun;
+  readonly token: NativeProjectFinalizationToken;
+  readonly acknowledged: boolean;
+}) {
+  const { root, hash } = await selected(opts.scope, opts.run, false);
+  if (!matches(opts.token, hash, opts.run)) {
+    throw refused();
+  }
+  const active = await read(join(root, "active.json"));
+  if (!(active && same(active, opts.token))) {
+    throw refused();
+  }
+  if (opts.acknowledged && !(await completedOrRecovered(root, opts.token))) {
+    throw refused();
+  }
+}
+
+async function completedOrRecovered(
+  root: string,
+  token: NativeProjectFinalizationToken,
+  hooks?: NativeFinalizationReadTestHooks
+): Promise<boolean> {
+  const completed = await read(join(root, "completed.json"), hooks);
+  const recovered = await read(join(root, "recovered.json"), hooks);
+  return Boolean(
+    (completed && same(completed, token)) ||
+      (recovered && same(recovered, token))
+  );
+}
 /** Completion attests only this exact frontend attempt's successful finalizers.
  * Missing/stale completion never proves shutdown. Polling has a bounded deadline.
  */
@@ -758,15 +792,7 @@ export async function waitNativeProjectFinalization(opts: {
     if (!(active && same(active, opts.token))) {
       throw refused();
     }
-    const completed = await read(join(root, "completed.json"), opts.readHooks);
-    const recovered = await read(join(root, "recovered.json"), opts.readHooks);
-    if (
-      (completed && same(completed, opts.token)) ||
-      (recovered && same(recovered, opts.token))
-    ) {
-      return true;
-    }
-    return false;
+    return completedOrRecovered(root, opts.token, opts.readHooks);
   };
   const pollScheduleMs = [5, 10, 20, 50, 100] as const;
   let pollStep = 0;

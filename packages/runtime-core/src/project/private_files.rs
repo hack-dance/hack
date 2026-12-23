@@ -6,7 +6,7 @@ use std::{ffi::OsStr, sync::LazyLock};
 pub(crate) struct Policy {
     pub(crate) env_key: String,
     pub(crate) private_staging_dir: String,
-    generated_state_dirs: Vec<String>,
+    pub(super) generated_state_dirs: Vec<String>,
     pub(crate) hack_dir_ignore: Vec<String>,
 }
 

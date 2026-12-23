@@ -856,6 +856,10 @@ describe("PR matrix policy", () => {
       true
     );
     expect(touchesRustInput("packages/hack-vm-agent/src/jobs.rs")).toBe(true);
+    expect(touchesRustInput("packages/hack-cli/src/main.rs")).toBe(true);
+    expect(touchesCandidate("packages/hack-cli/src/main.rs")).toBe(true);
+    expect(touchesCompilerHost("packages/hack-cli/src/main.rs")).toBe(true);
+    expect(touchesCompilerHost("scripts/setup-cli-zig.sh")).toBe(true);
     expect(touchesRustInput("packages/hack-vmm/src/lib.rs")).toBe(true);
     expect(touchesCandidate("packages/hack-vmm/src/lib.rs")).toBe(true);
     expect(touchesRustInput("packages/hack-image-store/src/lib.rs")).toBe(true);

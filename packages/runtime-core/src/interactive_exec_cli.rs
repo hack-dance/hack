@@ -138,12 +138,13 @@ pub fn sessions(candidate: &Candidate, args: &[&str]) -> Result<(), CandidateErr
             _ => return Err(invalid()),
         }
     }
+    use hack_runtime_core::provider::interactive_evidence::{valid_run, valid_service};
     let run = values.get("--run-id").copied();
     let service = values.get("--service").copied();
     let session = values.get("--session").copied();
     if !json
-        || run.is_some_and(|v| v.len() != 32 || !v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-        || service.is_some_and(|v| v.is_empty() || v.len() > 128 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))
+        || run.is_some_and(|v| !valid_run(v))
+        || service.is_some_and(|v| !valid_service(v))
         // Reconciliation is native-home wide; filters are presentation only.
         || (reconcile && !values.is_empty())
     {
@@ -161,24 +162,15 @@ pub fn sessions(candidate: &Candidate, args: &[&str]) -> Result<(), CandidateErr
         } else {
             None
         };
-        let records: Vec<_> = interactive_session::retained(candidate)?
-            .into_iter()
-            .filter(|r| {
-                run.is_none_or(|v| r.binding.run == v)
-                    && service.is_none_or(|v| r.binding.service == v)
-                    && session.is_none_or(|v| r.session == v)
-            })
-            .map(|r| {
-                serde_json::json!({
-                    "session":r.session, "run":r.binding.run,
-                    "service":r.binding.service, "has_exec":r.exec.is_some()
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::json!({"version":1,"sessions":records,"reconciled":reconciled})
-        );
+        let mut listing = hack_runtime_core::provider::interactive_evidence::Listing::read(
+            candidate, reconciled,
+        )?;
+        listing.sessions.retain(|r| {
+            run.is_none_or(|v| r.run == v)
+                && service.is_none_or(|v| r.service == v)
+                && session.is_none_or(|v| r.session == v)
+        });
+        println!("{}", serde_json::json!(listing));
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]

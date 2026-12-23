@@ -211,6 +211,7 @@ export function nativeLeftOutNotice(opts: {
  * environment now selects other profiles, say so instead of refusing.
  */
 export function nativeRetainedProfilesNotice(opts: {
+  readonly direct?: true;
   /** Declared names only; see {@link nativeDeclaredProfileNames}. */
   readonly retained: readonly string[];
   readonly hiddenRetained?: number;
@@ -218,6 +219,9 @@ export function nativeRetainedProfilesNotice(opts: {
   readonly hiddenSelected?: number;
   readonly source: "managed-env" | "shell";
 }): string {
+  if (opts.direct) {
+    return `${SOURCE_LABEL[opts.source]} selects ${profileList(opts.selected, opts.hiddenSelected)}, but this instance's retained run uses ${profileList(opts.retained, opts.hiddenRetained)}. Direct VM projects keep their saved profiles after hack down.`;
+  }
   return `${SOURCE_LABEL[opts.source]} selects profiles ${profileList(opts.selected, opts.hiddenSelected)}, but this instance's retained run uses ${profileList(opts.retained, opts.hiddenRetained)}; it keeps those. To start it with the new profiles, stop it with hack down --remove-data (this deletes its data volumes) and run hack up again.`;
 }
 
@@ -235,6 +239,7 @@ export type NativeProfileNotice =
     }
   | {
       readonly kind: "retained";
+      readonly direct?: true;
       readonly retained: readonly string[];
       readonly hiddenRetained?: number;
       readonly selected: readonly string[];
@@ -304,6 +309,7 @@ export function parseNativeProfileNotice(
   }
   if (
     value.kind === "retained" &&
+    (value.direct === undefined || value.direct === true) &&
     names(value.retained) &&
     names(value.selected) &&
     count(value.hiddenRetained) &&
@@ -312,6 +318,7 @@ export function parseNativeProfileNotice(
   ) {
     return {
       kind: "retained",
+      ...(value.direct ? { direct: true } : {}),
       retained: value.retained,
       ...(value.hiddenRetained ? { hiddenRetained: value.hiddenRetained } : {}),
       selected: value.selected,

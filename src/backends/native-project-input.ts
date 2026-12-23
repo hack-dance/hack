@@ -501,6 +501,8 @@ export function selectActiveNativeProjectInput(opts: {
  */
 export async function prepareNativeProjectInput(opts: {
   readonly projectRoot: string;
+  /** Preserve both spellings for secret-source checks when the caller resolved a root alias. */
+  readonly callerProjectRoot?: string;
   readonly projectDir: string;
   readonly composeFile: string;
   readonly envName?: string | null;

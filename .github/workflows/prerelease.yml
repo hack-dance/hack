@@ -13,6 +13,9 @@ on:
       publish:
         type: boolean
         default: false
+      accept_compat_manager_step:
+        type: boolean
+        default: false
 
     secrets:
       APPLE_CERTIFICATE_P12:
@@ -113,8 +116,20 @@ jobs:
           bun-version: "1.4.4"
       - uses: dtolnay/rust-toolchain@1.97.1
       - run: bun install --frozen-lockfile
+      - name: Link Linux releases against glibc 2.34
+        run: bash scripts/setup-linux-release.sh
       - name: Build the Compose-only bundle for this architecture
         run: scripts/build-compose-candidate.sh "$HACK_PRERELEASE_BUNDLE" "--version=$HACK_PRERELEASE_VERSION"
+      - name: Exercise the packaged CLI on an older glibc
+        run: |
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" -v "$HACK_PRERELEASE_BUNDLE:/bundle:ro" ubuntu:22.04 \
+            sh -ec '
+              test "$(/bundle/hack-cli --version)" = "hack v$1"
+              /bundle/hack-cli --help >/dev/null
+              /bundle/hack-lifecycle-supervisor --version
+              /bundle/hack-config-compiler --protocol >/dev/null
+            ' sh "$HACK_PRERELEASE_VERSION"
       - name: Check the candidate starts its own hackd with the release version
         run: bun scripts/check-candidate-daemon-identity.ts "$HACK_PRERELEASE_BUNDLE" "$HACK_PRERELEASE_VERSION"
       - name: Package the verified archive and build this architecture's manager
@@ -130,6 +145,7 @@ jobs:
       - name: Gate the Linux channel (upgrade, or fresh install for the first Linux release)
         env:
           GH_TOKEN: ${{ github.token }}
+          HACK_PRERELEASE_ACCEPT_MANAGER_STEP: ${{ inputs.accept_compat_manager_step && '1' || '0' }}
         run: bun scripts/check-prerelease-upgrade.ts
       # Installs through the installer into a clean HOME with no sudo, then
       # runs the Linux first-run steps through the installed hack-next.
@@ -276,6 +292,7 @@ jobs:
           chmod 700 "$sign_stage"
           mkdir -m 700 "$sign_stage/assets" "$sign_stage/assets/native"
           cp -p "$HACK_PRERELEASE_BUNDLE/hack-cli" "$sign_stage/hack-cli"
+          cp -p "$HACK_PRERELEASE_BUNDLE/hack-cli-compat" "$sign_stage/hack-cli-compat"
           cp -p "$HACK_PRERELEASE_BUNDLE/hack-native" "$sign_stage/hack-native"
           cp -p "$HACK_PRERELEASE_BUNDLE/hack-config-compiler" "$sign_stage/hack-config-compiler"
           cp -p "$HACK_PRERELEASE_BUNDLE/hack-lifecycle-supervisor" "$sign_stage/hack-lifecycle-supervisor"
@@ -285,6 +302,7 @@ jobs:
           cp -p "$vmm_bundle/assets/native/libkrunfw.5.dylib" "$sign_stage/assets/native/libkrunfw.5.dylib"
           bash scripts/sign-stable-native.sh "$sign_stage"
           cp -p "$sign_stage/hack-cli" "$HACK_PRERELEASE_BUNDLE/hack-cli"
+          cp -p "$sign_stage/hack-cli-compat" "$HACK_PRERELEASE_BUNDLE/hack-cli-compat"
           cp -p "$sign_stage/hack-native" "$HACK_PRERELEASE_BUNDLE/hack-native"
           cp -p "$sign_stage/hack-config-compiler" "$HACK_PRERELEASE_BUNDLE/hack-config-compiler"
           cp -p "$sign_stage/hack-lifecycle-supervisor" "$HACK_PRERELEASE_BUNDLE/hack-lifecycle-supervisor"
@@ -309,7 +327,7 @@ jobs:
           bash scripts/check-pinned-agent-rootfs.sh "$HACK_PRERELEASE_BUNDLE/agent-rootfs.tar.gz"
           (
             cd "$HACK_PRERELEASE_BUNDLE"
-            shasum -a 256 hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json hack-cli hack-v5 provider-pins.json README.md prerelease.json > SHA256SUMS
+            shasum -a 256 hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json hack-cli hack-cli-compat hack-v5 provider-pins.json README.md prerelease.json > SHA256SUMS
             shasum -a 256 hack-lifecycle-supervisor hack-config-compiler hack.project.schema.json hack.local.schema.json >> SHA256SUMS
             shasum -a 256 hack-vmm hack-image-store hack-vm-agent libkrun.dylib libkrunfw.5.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz >> SHA256SUMS
             shasum -a 256 mcp/*/manifest.json mcp/*/hack-mcp-adapter mcp/*/hack-mcp-owner mcp/*/hack-mcp-backend >> SHA256SUMS
@@ -351,6 +369,7 @@ jobs:
       - name: Upgrade the previous prerelease to this candidate with its retained manager
         env:
           GH_TOKEN: ${{ github.token }}
+          HACK_PRERELEASE_ACCEPT_MANAGER_STEP: ${{ inputs.accept_compat_manager_step && '1' || '0' }}
         run: bun scripts/check-prerelease-upgrade.ts
       - name: Retain reviewable artifacts
         uses: actions/upload-artifact@v4

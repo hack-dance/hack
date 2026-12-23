@@ -1,0 +1,1559 @@
+{
+  "protocol": "2025-11-25",
+  "supported": [
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+    "2024-10-07"
+  ],
+  "capabilities": {
+    "prompts": {
+      "listChanged": true
+    },
+    "tools": {
+      "listChanged": true
+    }
+  },
+  "name": "hack-cli",
+  "prompts": [
+    {
+      "name": "hack-init",
+      "title": "hack project onboarding",
+      "description": "Agent-assisted onboarding prompt: stand up or adopt hack in a project (repo inventory, compose + env setup, deps/ops container patterns, verification loop).",
+      "arguments": [
+        {
+          "name": "repoRoot",
+          "required": false
+        },
+        {
+          "name": "mode",
+          "required": false
+        },
+        {
+          "name": "projectName",
+          "required": false
+        },
+        {
+          "name": "devHost",
+          "required": false
+        }
+      ]
+    }
+  ],
+  "gap": "- Not run: this `hack-init` MCP prompt request named no `repoRoot`. Inventory the repo yourself in Phase 1 and report that no pre-computed inventory was available.",
+  "fields": [
+    ["filter", "includeGlobal", "includeUnregistered"],
+    ["projectName", "repoRoot", "path", "branch", "profiles"],
+    ["projectName", "repoRoot", "path", "branch", "profiles"],
+    ["projectName", "repoRoot", "path", "branch", "profiles"],
+    ["projectName", "repoRoot", "path", "branch", "profiles"],
+    [
+      "projectName",
+      "repoRoot",
+      "path",
+      "branch",
+      "profiles",
+      "service",
+      "cmd",
+      "workdir",
+      "timeoutMs"
+    ],
+    [
+      "projectName",
+      "repoRoot",
+      "path",
+      "branch",
+      "profiles",
+      "service",
+      "services",
+      "query",
+      "loki",
+      "compose",
+      "tail",
+      "since",
+      "until"
+    ],
+    [
+      "projectName",
+      "repoRoot",
+      "path",
+      "branch",
+      "profiles",
+      "service",
+      "services",
+      "query",
+      "loki",
+      "compose",
+      "tail",
+      "since",
+      "until",
+      "maxEvents",
+      "maxMs"
+    ],
+    ["projectName", "repoRoot", "path", "branch", "target"],
+    [
+      "projectName",
+      "repoRoot",
+      "path",
+      "name",
+      "devHost",
+      "oauth",
+      "oauthTld",
+      "manual",
+      "noDiscovery"
+    ],
+    [
+      "projectName",
+      "repoRoot",
+      "path",
+      "branch",
+      "profiles",
+      "service",
+      "cmd",
+      "workdir",
+      "timeoutMs"
+    ],
+    ["projectName", "repoRoot", "path", "branch"],
+    ["projectName", "repoRoot", "path", "env", "service", "key", "target"],
+    ["projectName", "repoRoot", "path", "env", "service"],
+    ["projectName", "repoRoot", "path"],
+    ["projectName", "path", "branch", "service", "env", "expectGeneration"],
+    ["projectName", "path", "branch", "env", "expectGeneration"],
+    ["task", "projectName", "path", "branch", "env", "expectGeneration"],
+    [
+      "projectName",
+      "repoRoot",
+      "path",
+      "branch",
+      "operation",
+      "service",
+      "cmd",
+      "workdir",
+      "timeoutMs",
+      "stallAfterMs",
+      "capture",
+      "requestKey"
+    ],
+    [
+      "projectName",
+      "repoRoot",
+      "path",
+      "branch",
+      "commandId",
+      "after",
+      "waitMs",
+      "maxBytes"
+    ],
+    ["projectName", "repoRoot", "path", "branch", "commandId"],
+    ["projectName", "repoRoot", "path", "branch", "commandId"]
+  ],
+  "tools": [
+    {
+      "name": "hack.projects.list",
+      "title": "List hack projects",
+      "description": "List registered hack projects and runtime status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "filter": {
+            "type": "string",
+            "description": "Filter by project name"
+          },
+          "includeGlobal": {
+            "type": "boolean",
+            "description": "Include global infra projects"
+          },
+          "includeUnregistered": {
+            "type": "boolean",
+            "description": "Include unregistered compose projects"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "List hack projects",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.status",
+      "title": "Project status",
+      "description": "Get service status for a project.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "description": "Compose profile name"
+            },
+            "description": "Compose profile names"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Project status",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.up",
+      "title": "Start project",
+      "description": "Start project services in detached mode.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "description": "Compose profile name"
+            },
+            "description": "Compose profile names"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Start project",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.down",
+      "title": "Stop project",
+      "description": "Stop project services.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "description": "Compose profile name"
+            },
+            "description": "Compose profile names"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Stop project",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.restart",
+      "title": "Restart project",
+      "description": "Restart project services.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "description": "Compose profile name"
+            },
+            "description": "Compose profile names"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Restart project",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.run",
+      "title": "Run command in service container",
+      "description": "Run a one-off command inside a service container. Command arguments are passed to the child after `--` and are never parsed as hack options.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "description": "Compose profile name"
+            },
+            "description": "Compose profile names"
+          },
+          "service": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Compose service name"
+          },
+          "cmd": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Command arguments"
+          },
+          "workdir": {
+            "type": "string",
+            "description": "Working directory inside the container (default: the container's own working directory)"
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 600000,
+            "description": "Command timeout in ms (default 120000). When it runs out Hack stops the command and the result has timedOut: true; for anything longer than a few minutes use hack.project.command.start (1-600000)"
+          }
+        },
+        "required": ["service"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Run command in service container",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.logs.snapshot",
+      "title": "Snapshot logs",
+      "description": "Fetch a log snapshot and return structured log events.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "description": "Compose profile name"
+            },
+            "description": "Compose profile names"
+          },
+          "service": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Single service name"
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "description": "Service name"
+            },
+            "description": "Multiple service names"
+          },
+          "query": {
+            "type": "string",
+            "description": "Raw LogQL selector/query"
+          },
+          "loki": {
+            "type": "boolean",
+            "description": "Force Loki backend"
+          },
+          "compose": {
+            "type": "boolean",
+            "description": "Force docker compose backend"
+          },
+          "tail": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 10000,
+            "description": "Tail last N log lines (1-10000)"
+          },
+          "since": {
+            "type": "string",
+            "description": "Start time (RFC3339 or duration)"
+          },
+          "until": {
+            "type": "string",
+            "description": "End time (RFC3339 or duration)"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Snapshot logs",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.logs.tail",
+      "title": "Tail logs",
+      "description": "Stream logs briefly and return the collected events.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "description": "Compose profile name"
+            },
+            "description": "Compose profile names"
+          },
+          "service": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Single service name"
+          },
+          "services": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "description": "Service name"
+            },
+            "description": "Multiple service names"
+          },
+          "query": {
+            "type": "string",
+            "description": "Raw LogQL selector/query"
+          },
+          "loki": {
+            "type": "boolean",
+            "description": "Force Loki backend"
+          },
+          "compose": {
+            "type": "boolean",
+            "description": "Force docker compose backend"
+          },
+          "tail": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 10000,
+            "description": "Tail last N log lines (1-10000)"
+          },
+          "since": {
+            "type": "string",
+            "description": "Start time (RFC3339 or duration)"
+          },
+          "until": {
+            "type": "string",
+            "description": "End time (RFC3339 or duration)"
+          },
+          "maxEvents": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 10000,
+            "description": "Max type:log events to collect; start, heartbeat, error and end events do not count (1-10000)"
+          },
+          "maxMs": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 60000,
+            "description": "Max duration in ms (1-60000)"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Tail logs",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.open",
+      "title": "Resolve project URL",
+      "description": "Return a URL for the project without launching a browser.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "target": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Target host or subdomain"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Resolve project URL",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.init",
+      "title": "Initialize project",
+      "description": "Initialize a repo using non-interactive defaults.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "name": {
+            "type": "string",
+            "description": "Project slug"
+          },
+          "devHost": {
+            "type": "string",
+            "description": "DEV_HOST override"
+          },
+          "oauth": {
+            "type": "boolean",
+            "description": "Enable OAuth alias host"
+          },
+          "oauthTld": {
+            "type": "string",
+            "description": "OAuth alias TLD"
+          },
+          "manual": {
+            "type": "boolean",
+            "description": "Skip discovery and generate a minimal compose"
+          },
+          "noDiscovery": {
+            "type": "boolean",
+            "description": "Skip discovery even if available"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Initialize project",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.exec",
+      "title": "Exec command in running service",
+      "description": "Run a command inside an already-running service container (hack exec). Unlike hack.project.run it never starts a new container. Command arguments are passed to the child after `--` and are never parsed as hack options. Output is bounded by the shared 8 MiB capture limit and timeoutMs.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+              "description": "Compose profile name"
+            },
+            "description": "Compose profile names"
+          },
+          "service": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Running compose service name"
+          },
+          "cmd": {
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Command and arguments (at least one entry)"
+          },
+          "workdir": {
+            "type": "string",
+            "description": "Working directory inside the container (default: the container's own working directory)"
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 600000,
+            "description": "Command timeout in ms (default 120000). When it runs out Hack stops the command and the result has timedOut: true; for anything longer than a few minutes use hack.project.command.start (1-600000)"
+          }
+        },
+        "required": ["service", "cmd"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Exec command in running service",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.doctor",
+      "title": "Diagnose project setup",
+      "description": "Run read-only setup diagnostics (hack doctor --json). Never applies repairs: --fix and the migration or recovery modes are not reachable from MCP.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Diagnose project setup",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.env.explain",
+      "title": "Explain env key",
+      "description": "Explain where one env key comes from: availability, secret flag, scope, source and precedence. Never returns the value; child stdout and stderr are withheld.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "env": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Env overlay name; 'base' or 'default' selects base layers only"
+          },
+          "service": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Env scope: 'global' or a compose service name"
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "description": "Env key name (letters, digits and _)"
+          },
+          "target": {
+            "type": "string",
+            "enum": ["host", "compose"],
+            "description": "Env view: host (default) or compose"
+          }
+        },
+        "required": ["key"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Explain env key",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.env.keys",
+      "title": "List env keys",
+      "description": "List env key names with secret flag, source and scope metadata. Never returns values (never --show-secrets); child stdout and stderr are withheld.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "env": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Env overlay name; 'base' or 'default' selects base layers only"
+          },
+          "service": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Env scope: 'global' or a compose service name"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "List env keys",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.instances",
+      "title": "List project instances",
+      "description": "List a registered project's runtime instances from `hack projects --json`: only the default and branch instances that currently have containers (running or stopped); a branch that was never started is not listed. Per-service `containers` and `running` counts include lifecycle-process containers.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "List project instances",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.target",
+      "title": "Inspect project target",
+      "description": "Resolve the exact project, checkout, runtime instance, optional service, env overlay and config generation that a command would target (hack project target --json). Read-only: no engine probe, registry write or repository change. Selection is resolved by the CLI, so refusals match the CLI exactly; data is the validated CLI envelope. Names and fields are provisional.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "maxLength": 253,
+            "description": "Registered project name (exclusive with path)"
+          },
+          "path": {
+            "type": "string",
+            "maxLength": 4096,
+            "description": "Checkout path, absolute or relative (exclusive with projectName)"
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "service": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Compose service to resolve"
+          },
+          "env": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Env overlay name; 'base' or 'default' selects base layers only"
+          },
+          "expectGeneration": {
+            "type": "string",
+            "pattern": "^cfg-v0:[0-9a-f]{32}$",
+            "description": "Refuse unless the config generation still equals this id"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Inspect project target",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.task.list",
+      "title": "List reviewed tasks",
+      "description": "List the reviewed task recipes in the target project's .hack/tasks.json catalog, with closed refusals for stale, ambiguous, untrusted, out-of-scope or capability-missing recipes (hack project task list --json). Read-only: nothing is executed, there is no execution path, and results grant no authority. Refused recipes never echo their argv. Names and fields are provisional.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "maxLength": 253,
+            "description": "Registered project name (exclusive with path)"
+          },
+          "path": {
+            "type": "string",
+            "maxLength": 4096,
+            "description": "Checkout path, absolute or relative (exclusive with projectName)"
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "env": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Env overlay name; 'base' or 'default' selects base layers only"
+          },
+          "expectGeneration": {
+            "type": "string",
+            "pattern": "^cfg-v0:[0-9a-f]{32}$",
+            "description": "Refuse unless the config generation still equals this id"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "List reviewed tasks",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.task.inspect",
+      "title": "Inspect a reviewed task",
+      "description": "Show one reviewed task recipe: exact argv, Compose service, workdir, env scope, required capabilities, effects, prerequisites, checks, cleanup and pinned provenance (hack project task inspect --json). A refused recipe returns its closed refusal without echoing its argv. Read-only: nothing is executed and the result grants no authority. Names and fields are provisional.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "description": "Task id from hack.project.task.list"
+          },
+          "projectName": {
+            "type": "string",
+            "maxLength": 253,
+            "description": "Registered project name (exclusive with path)"
+          },
+          "path": {
+            "type": "string",
+            "maxLength": 4096,
+            "description": "Checkout path, absolute or relative (exclusive with projectName)"
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree name"
+          },
+          "env": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Env overlay name; 'base' or 'default' selects base layers only"
+          },
+          "expectGeneration": {
+            "type": "string",
+            "pattern": "^cfg-v0:[0-9a-f]{32}$",
+            "description": "Refuse unless the config generation still equals this id"
+          }
+        },
+        "required": ["task"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Inspect a reviewed task",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.command.start",
+      "title": "Start a background command",
+      "description": "Start `exec` (in a running service container) or `run` (one-off container) in the background and return a commandId and cursor at once; then call hack.project.command.read with the cursor until it reports ended. Uses the same validation and argv handling as hack.project.exec/run. Output is stored in private files under the Hack home and is not readable after its retention time (at most 24 hours after the end; expiresAt is the planned expiry for a command that runs to its timeout, and storage limits can expire a result earlier; files are removed at a later sweep, not on a timer; capture: \"metadata\" stores none); redaction of values Hack injected is partial, not a safety guarantee. Unlike the foreground tools, reaching the 8 MiB capture limit stops capture but the command keeps running. requestKey makes retries safe: the same key with the same inputs returns the existing command and does not run it again while the key is remembered (see requestKey).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree instance to start the command on"
+          },
+          "operation": {
+            "type": "string",
+            "enum": ["exec", "run"],
+            "description": "exec or run"
+          },
+          "service": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+            "description": "Compose service name"
+          },
+          "cmd": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Command and arguments (exec needs at least one entry)"
+          },
+          "workdir": {
+            "type": "string",
+            "description": "Working directory inside the container (default: the container's own working directory)"
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 21600000,
+            "description": "Stop the command after this long (default 1800000)"
+          },
+          "stallAfterMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 21600000,
+            "description": "Advisory stall after this long without output (default 120000, 0 off)"
+          },
+          "capture": {
+            "type": "string",
+            "enum": ["full", "metadata"],
+            "description": "Store output (full) or only events and outcome (metadata)"
+          },
+          "requestKey": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+            "description": "Caller-chosen idempotency key, scoped to the project: the same key with the same inputs returns the existing command (reused: true) while its result is kept; after the result expires the key is refused (E_RESULT_EXPIRED) for 7 days, then forgotten. The same key with different inputs is refused (E_REQUEST_CONFLICT)"
+          }
+        },
+        "required": ["operation", "service", "cmd", "requestKey"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Start a background command",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.command.read",
+      "title": "Read a background command",
+      "description": "Wait for events of a background command after a cursor: output (as text, cut on UTF-8 boundaries; non-UTF-8 output is withheld with its size), stalls (advisory) and the end with its outcome and exit code. Returns early when the command ends, a stall starts or maxBytes of output is reached; otherwise after waitMs (default 25000, at most 30000). New output alone does not end the wait: pass a smaller waitMs to see output sooner. A wait that elapses is not an error: it returns timedOut: true with reason wait_elapsed. For the first read pass the cursor from hack.project.command.start as after, then each nextCursor. An expired or unknown cursor returns gap: true with the earliest cursor. Read-only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree instance the command was started on"
+          },
+          "commandId": {
+            "type": "string",
+            "pattern": "^cmd_[a-z0-9]{26}$",
+            "description": "Background command id from hack.project.command.start"
+          },
+          "after": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "Cursor from a previous result (default: from the start)"
+          },
+          "waitMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 30000,
+            "description": "Longest wait in ms (0-30000)"
+          },
+          "maxBytes": {
+            "type": "integer",
+            "minimum": 16384,
+            "maximum": 262144,
+            "description": "Output text budget in bytes (16384-262144, default 32768)"
+          }
+        },
+        "required": ["commandId"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Read a background command",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.command.inspect",
+      "title": "Inspect a background command",
+      "description": "Show a background command's state, stored argv, limits, capture and redaction settings (redaction.values: how many values were set up to be redacted; partial: redaction is not a guarantee), output sizes, supervisor and child identity, cursors and final outcome (hack commands show --json). Automatic env maps are omitted, but caller-supplied argv can contain sensitive expanded values and is not redacted. Read-only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree instance the command was started on"
+          },
+          "commandId": {
+            "type": "string",
+            "pattern": "^cmd_[a-z0-9]{26}$",
+            "description": "Background command id from hack.project.command.start"
+          }
+        },
+        "required": ["commandId"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Inspect a background command",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "hack.project.command.cancel",
+      "title": "Cancel a background command",
+      "description": "Cancel a background command. The supervisor and the command's process group are signalled only after their pid, birth time and group are verified. The result says what was confirmed: supervisorSignalled and childGroupSignalled (who Hack signalled; a live supervisor stops the group itself), childExited, containerProcess ('stopped' only when what ran in the container is confirmed gone; stopping a docker compose exec or run client alone does not prove it) and descendants. alreadyEnded: true means the command had ended before this call; outcome is then its recorded outcome, not this call's doing. Read the end event for the outcome and exit code (exitCode is null and signal is set when the client died of the signal; a client that handles SIGTERM may exit 143).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "projectName": {
+            "type": "string",
+            "description": "Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path; with none, the project at the server's working directory is used, so check it is the one you mean."
+          },
+          "repoRoot": {
+            "type": "string",
+            "description": "Root of a registered project (absolute, or relative to the server's working directory). Check hack.projects.list for registered roots."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path inside a registered project (absolute, or relative to the server's working directory)."
+          },
+          "branch": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_./-]*$",
+            "description": "Branch/worktree instance the command was started on"
+          },
+          "commandId": {
+            "type": "string",
+            "pattern": "^cmd_[a-z0-9]{26}$",
+            "description": "Background command id from hack.project.command.start"
+          }
+        },
+        "required": ["commandId"],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "annotations": {
+        "title": "Cancel a background command",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    }
+  ],
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "ok": {
+        "type": "boolean"
+      },
+      "outputTruncated": {
+        "type": "boolean"
+      },
+      "command": {
+        "type": "string"
+      },
+      "exitCode": {
+        "type": "number"
+      },
+      "stdout": {
+        "type": "string"
+      },
+      "stderr": {
+        "type": "string"
+      },
+      "data": {},
+      "spawned": {
+        "type": "boolean",
+        "const": false
+      },
+      "error": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "E_DOCKER_UNAVAILABLE",
+              "E_GLOBAL_INFRA_DOWN",
+              "E_LOGGING_OFF",
+              "E_GLOBAL_NOT_READY",
+              "E_GLOBAL_STOPPED",
+              "E_CONFIG_PARSE",
+              "E_CONFIG_INVALID",
+              "E_CONFLICT",
+              "E_LAYER_READ_ONLY",
+              "E_MIN_CLI_VERSION_REQUIRED",
+              "E_INVALID_MIN_CLI_VERSION",
+              "E_CLI_VERSION_TOO_OLD",
+              "E_INVALID_PREREQUISITE",
+              "E_UNKNOWN_PREREQUISITE",
+              "E_INVALID_HOST_TOOL",
+              "E_UNKNOWN_HOST_TOOL",
+              "E_INVALID_REMOTE",
+              "E_REMOTE_START_UNSUPPORTED",
+              "E_UNKNOWN_REMOTE_TARGET",
+              "E_PREREQUISITE_TOOL_MISSING",
+              "E_PREREQUISITE_CHECK_TIMEOUT",
+              "E_PREREQUISITE_CHECK_FAILED",
+              "E_PROJECT_NOT_FOUND",
+              "E_NATIVE_PROJECT_CONFLICT",
+              "E_NATIVE_PROJECT_UNSUPPORTED",
+              "E_NATIVE_COMPOSE_PROXY_ACCESS",
+              "E_NATIVE_RUN_MAPPING_FOREIGN_HOME",
+              "E_SERVICE_NOT_FOUND",
+              "E_COMPOSE_FAILED",
+              "E_COMPOSE_OUTPUT_INVALID",
+              "E_STARTUP_INCOMPLETE",
+              "E_SERVICE_EXITED",
+              "E_NATIVE_STILL_STARTING",
+              "E_NATIVE_START_OUTCOME_UNKNOWN",
+              "E_DOWN_INCOMPLETE",
+              "E_PROJECT_RUNNING",
+              "E_BACKUP_INVALID",
+              "E_DATA_TARGET_CONFLICT",
+              "E_RECOVERY_REQUIRED",
+              "E_PLAN_REFUSED",
+              "E_PLAN_INCOMPLETE",
+              "E_NATIVE_SETUP_REQUIRED",
+              "E_UNSUPPORTED_PLATFORM",
+              "E_DEPENDENCY_BOOTSTRAP_FAILED",
+              "E_STARTUP_TIMEOUT",
+              "E_CANCELLED",
+              "E_LIFECYCLE_FAILED",
+              "E_LIFECYCLE_HUMAN_REQUIRED",
+              "E_ENV_KEY_MISSING",
+              "E_ENV_SOURCE_UNAVAILABLE",
+              "E_ENV_TOO_LARGE",
+              "E_PERMISSION",
+              "E_NO_SPACE",
+              "E_PATH_CONFLICT",
+              "E_DATA_CLEANUP_RECORD",
+              "E_PROJECT_EXISTS",
+              "E_LOCKED",
+              "E_INTERACTIVE_REQUIRED",
+              "E_COMMAND_NOT_FOUND",
+              "E_RESULT_EXPIRED",
+              "E_CURSOR_EXPIRED",
+              "E_CAPTURE_DISABLED",
+              "E_ADMISSION_LIMIT",
+              "E_REQUEST_CONFLICT",
+              "E_JOURNAL_VERSION",
+              "E_DAEMON_SERVICE",
+              "E_USAGE",
+              "E_UNEXPECTED"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "invalid_arguments",
+              "conflicting_project_selection",
+              "invalid_project_name",
+              "ambiguous_project",
+              "project_not_found",
+              "project_input_conflict",
+              "project_inspection_failed",
+              "path_not_found",
+              "path_not_registered",
+              "no_project_context",
+              "init_path_required",
+              "backend_error",
+              "command_error"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": ["code", "reason", "message"],
+        "additionalProperties": false
+      }
+    },
+    "required": ["ok", "command", "exitCode", "stdout", "stderr"],
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "additionalProperties": false
+  },
+  "envWithheld": "hack env command failed. Its output is withheld because it may contain env values; run the same hack env command in a terminal for details.",
+  "refusals": {
+    "invalid_arguments": {
+      "code": "E_USAGE",
+      "message": "Invalid arguments."
+    },
+    "conflicting_project_selection": {
+      "code": "E_USAGE",
+      "message": "Use only one of projectName, repoRoot, or path."
+    },
+    "invalid_project_name": {
+      "code": "E_USAGE",
+      "message": "Invalid projectName: use a name containing letters or digits."
+    },
+    "ambiguous_project": {
+      "code": "E_USAGE",
+      "message": "Ambiguous project selection: multiple registrations match. Select by path and inspect 'hack projects' before renaming or pruning an entry."
+    },
+    "project_not_found": {
+      "code": "E_PROJECT_NOT_FOUND",
+      "message": "No usable project registration. Check hack.projects.list and the files at the registered root. Run 'hack projects' for a running project or 'hack init' for a new one. Only tools that support unregistered projects can use the server directory without selectors. hack.project.instances requires registration."
+    },
+    "project_input_conflict": {
+      "code": "E_USAGE",
+      "message": "Conflicting Hack project files. Reconcile the project inputs before retrying. Run 'hack config validate' to check the native file."
+    },
+    "project_inspection_failed": {
+      "code": "E_CONFIG_INVALID",
+      "message": "Cannot select the project. Check access to the project files and registry, and check for an interrupted adoption before retrying."
+    },
+    "path_not_found": {
+      "code": "E_PROJECT_NOT_FOUND",
+      "message": "Path not found."
+    },
+    "path_not_registered": {
+      "code": "E_PROJECT_NOT_FOUND",
+      "message": "Path is outside registered Hack projects. Check hack.projects.list. Run 'hack projects' for a running project or 'hack init' for a new one. Only tools that support unregistered projects can use the server directory without selectors. hack.project.instances requires registration."
+    },
+    "no_project_context": {
+      "code": "E_PROJECT_NOT_FOUND",
+      "message": "No project context found. Provide a registered projectName or path from hack.projects.list."
+    },
+    "init_path_required": {
+      "code": "E_USAGE",
+      "message": "Provide repoRoot or path for initialization."
+    }
+  },
+  "unknownTool": "MCP error -32602: Tool not found",
+  "resultCut": "MCP tool result exceeded its size limit; use the CLI for full output.",
+  "logCut": "MCP tool result exceeded its size limit; narrow the request with tail, since, until or service, or use the CLI for full output."
+}

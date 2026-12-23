@@ -73,6 +73,9 @@ const RUNTIME_CORE_PATHS = [
 
 /** Other Rust, toolchain pins and CI definitions: they can change any job. */
 const RUST_PATHS = [
+  /^packages\/hack-cli\//,
+  /^scripts\/(?:build-rust-cli|export-cli-spec)\.ts$/,
+  /^scripts\/setup-cli-zig\.sh$/,
   /^packages\/config-compiler\//,
   /(^|\/)Cargo\.(toml|lock)$/,
   /(^|\/)rust-toolchain(\.toml)?$/,
@@ -140,7 +143,7 @@ export function touchesClaudePlugins(path: string): boolean {
  * Keep this independent of the unit-test import graph and compiler Rust inputs.
  */
 export function touchesRelocatedCli(path: string): boolean {
-  return /^(?:src\/|index\.ts$|packages\/cli\/|scripts\/check-(?:.+-cli|native-plan-clis)\.ts$)/.test(
+  return /^(?:src\/|index\.ts$|packages\/(?:cli|hack-cli)\/|scripts\/check-(?:.+-cli|native-plan-clis)\.ts$)/.test(
     path
   );
 }

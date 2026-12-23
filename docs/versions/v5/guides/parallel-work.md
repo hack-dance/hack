@@ -21,7 +21,8 @@ hack ps
 ```
 
 The branch instance has its own hostnames such as
-`api.review-work.<project>.hack.local`.
+`api.review-work.<project>.hack.local`. Compose `hack ps` uses the enclosing
+worktree even when the project lives in a subdirectory such as `apps/api`.
 
 In a detached linked worktree with a Compose file and no `--branch`,
 `hack ps` (Compose and native) and native

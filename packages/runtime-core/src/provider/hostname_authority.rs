@@ -182,13 +182,21 @@ fn answer(
     budget: &mut Option<certificates::Budget>,
     cache: &mut publication::PublicationLookupCache,
 ) -> (Vec<u8>, bool) {
+    let direct = budget.as_ref().is_some_and(|b| b.direct(candidate));
+    let mut lookup = |name: &str| {
+        if direct {
+            super::direct_project::routes::lookup(candidate, name)
+        } else {
+            publication::lookup_hostname_cached(candidate, name, cache)
+        }
+    };
     if let Some(budget) = budget
         && let Ok(req) = parse_request_full(bytes, RequestMode::Certificate)
     {
         let admitted = (|| -> Result<(), CandidateError> {
-            let before = publication::lookup_hostname_cached(candidate, &req.target, cache)?;
+            let before = lookup(&req.target)?;
             budget.admit(&req.target)?;
-            let after = publication::lookup_hostname_cached(candidate, &req.target, cache)?;
+            let after = lookup(&req.target)?;
             if before != after {
                 return Err(error());
             }
@@ -208,7 +216,7 @@ fn answer(
     let Ok(req) = parse_request_full(bytes, RequestMode::Read) else {
         return (response(400, b"{}", None, false), false);
     };
-    let found = match publication::lookup_hostname_cached(candidate, &req.target, cache) {
+    let found = match lookup(&req.target) {
         Ok(found) => found,
         Err(error) if matches!(error.code, "provider_busy" | "publication_changed") => {
             return (response(503, b"{}", None, req.keep_alive), req.keep_alive);
@@ -238,6 +246,24 @@ fn answer(
         )
     }
 }
+/// Use the normal private authority protocol and owner pipe. Direct projects
+/// share the host boot and CA without needing a running pool VM.
+pub fn serve_direct(
+    candidate: &Candidate,
+    limit: usize,
+    admin: &Path,
+) -> Result<(), CandidateError> {
+    let (owner, _) = super::direct_project::routes::binding(candidate)?;
+    let socket = super::direct_project::routes::authority_socket(candidate)?;
+    state::private_directory(socket.parent().ok_or_else(error)?)?;
+    let budget = certificates::Budget::open(
+        &candidate.state_root.join("direct/certificate-admission"),
+        &owner,
+        limit,
+    )?;
+    serve_locked(candidate, &socket, None, Some(budget), 0, Some(admin))
+}
+
 /// No background daemon or implicit socket adoption. End of file on the owner
 /// pipe revokes this service.
 pub fn serve(candidate: &Candidate, socket: &Path) -> Result<(), CandidateError> {

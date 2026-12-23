@@ -39,6 +39,7 @@ const COMPILER = [
   "hack.project.schema.json",
   "hack.local.schema.json",
 ];
+const COMPAT = "hack-cli-compat";
 const SUPERVISOR = ["hack-lifecycle-supervisor"];
 const VMM = [
   "hack-vmm",
@@ -102,13 +103,12 @@ export function managerAssetName(
   return `hack-next-manager-${platform}`;
 }
 /**
- * The exact Compose-only Linux payload, in the order
- * `scripts/build-compose-candidate.sh` checksums it. Unlike the native bundle
- * it has no optional group: every member is required and nothing else is
- * accepted.
+ * Current Compose payload, in the checksum order used by the builder.
+ * The manager also admits the previous exact layout for installed versions.
  */
 export const COMPOSE_PAYLOAD = [
   "hack-cli",
+  COMPAT,
   "hack-v5",
   "README.md",
   "prerelease.json",
@@ -131,6 +131,7 @@ export function newerReleaseMemberMessage(
 export const MCP =
   /^mcp\/([0-9a-f]{64})\/(manifest\.json|hack-mcp-adapter|hack-mcp-owner|hack-mcp-backend)$(?![\s\S])/;
 const EXECUTABLES = new Set([
+  COMPAT,
   ...SUPERVISOR,
   "hack-native",
   "hack-relay-guest",
@@ -467,9 +468,12 @@ export function inventory(
     "Duplicate or excessive payload inventory."
   );
   if (composeOnly(platform)) {
+    const payload = names.includes(COMPAT)
+      ? COMPOSE_PAYLOAD
+      : COMPOSE_PAYLOAD.filter((name) => name !== COMPAT);
     requireThat(
       JSON.stringify([...names].sort()) ===
-        JSON.stringify([...COMPOSE_PAYLOAD, "SHA256SUMS"].sort()),
+        JSON.stringify([...payload, "SHA256SUMS"].sort()),
       "Incomplete or foreign Compose candidate bundle."
     );
     return names.filter((name) => name !== "SHA256SUMS");
@@ -497,9 +501,14 @@ export function inventory(
   );
   const extras = names.filter(
     (name) =>
-      ![...required, ...COMPILER, ...STORAGE, ...SUPERVISOR, ...VMM].includes(
-        name
-      )
+      ![
+        ...required,
+        COMPAT,
+        ...COMPILER,
+        ...STORAGE,
+        ...SUPERVISOR,
+        ...VMM,
+      ].includes(name)
   );
   if (extras.length) {
     const identity = MCP.exec(extras[0] ?? "")?.[1];
@@ -604,6 +613,7 @@ export function archiveEntries(
       ? [...COMPOSE_PAYLOAD, "SHA256SUMS"].includes(name)
       : [
           ...CORE,
+          COMPAT,
           ...COMPILER,
           ...STORAGE,
           ...SUPERVISOR,

@@ -16,14 +16,18 @@ use std::{
     time::Instant,
 };
 
+mod direct;
+pub(in crate::provider) use direct::DirectRun;
 mod hooks;
+mod linked;
+pub use linked::DirectLocal;
 
 const LIMIT: usize = 1024 * 1024;
 
 fn refused() -> CandidateError {
     CandidateError::new(
         "native_graph_selection",
-        "Native execution requires an exact unchanged native input family in unredirected directories; linked-worktree local inheritance is not yet qualified. Values omitted.",
+        "Native execution requires an exact unchanged native input family in unredirected directories and verified worktree links for primary inheritance. Values omitted.",
     )
 }
 
@@ -372,8 +376,7 @@ pub struct Options<'a> {
     /// Original ingress deadline, before authored selection and private preparation.
     pub deadline: Instant,
     /// Admit the project's one supported route; the caller's owner publishes it
-    /// before reporting ready. With a frontend hook permit only when the
-    /// permit names no host processes.
+    /// before reporting ready. A pool process permit cannot publish it.
     pub publish_route: bool,
     /// The global routing domain for the compiler request; the compiler
     /// validates it. `None` leaves the project's own domain or the default.
@@ -382,6 +385,8 @@ pub struct Options<'a> {
 
 /// Opaque, ephemeral authored selection. No Debug/Serialize or raw request getter.
 pub struct Selected {
+    direct_hooks: Option<direct::Pin>,
+    processes: Option<direct::Ready>,
     pub(super) project_source: Option<super::source::Selection>,
     publish_route: bool,
     source: Option<(PathBuf, Document)>,
@@ -395,6 +400,7 @@ pub struct Selected {
     project: Document,
     local: Option<Document>,
     git: GitMarker,
+    primary: Option<linked::Pin>,
     request: Vec<u8>,
     profiles: Vec<String>,
     review: native_input::Review,
@@ -419,6 +425,7 @@ pub(super) struct ReadPin {
     project: Document,
     local: Option<Document>,
     git: GitMarker,
+    primary: Option<linked::Pin>,
     review: native_input::Review,
 }
 impl ReadPin {
@@ -463,6 +470,9 @@ impl ReadPin {
         {
             return Err(refused());
         }
+        if let Some(primary) = &self.primary {
+            primary.verify(&self.root)?;
+        }
         if let Some(hooks) = &self.hooks {
             hooks.verify()?;
         }
@@ -483,6 +493,7 @@ impl Selected {
             project: self.project.clone(),
             local: self.local.clone(),
             git: self.git.clone(),
+            primary: self.primary.clone(),
             review: self.review.clone(),
         }
     }
@@ -506,6 +517,14 @@ impl Selected {
         self.remaining()?;
         if let Some(source) = &self.project_source {
             source.verify()?;
+        }
+        if let Some(processes) = &self.processes {
+            processes.check()?;
+        }
+        if let Some(expected) = &self.direct_hooks
+            && &direct::Pin::capture(&self.root, self.branch.as_deref())? != expected
+        {
+            return Err(refused());
         }
         self.read_pin().verify(candidate)?;
         self.remaining()?;
@@ -594,6 +613,204 @@ fn select_frontend(
     hooks: Option<hooks::Permit>,
     image_pins: &native::ImagePins,
 ) -> Result<Selected, CandidateError> {
+    preview_frontend(candidate, options, hooks, None)?.resolve(candidate, image_pins)
+}
+
+/// An authored graph whose references have been admitted but not yet
+/// resolved. It cannot prepare private values, reserve a run or start it.
+/// Both the launcher and its detached worker bind the returned image IDs
+/// to this same review before the worker publishes any startup intent.
+pub struct Preview {
+    direct: bool,
+    selected: Selected,
+    inputs: native::NativeInputs,
+}
+impl Preview {
+    pub fn authored_review(&self) -> &native_input::Review {
+        &self.selected.authored_review
+    }
+    pub fn assert_fresh(&self, candidate: &Candidate) -> Result<(), CandidateError> {
+        self.selected.assert_fresh(candidate)
+    }
+    /// Direct VM resolves OCI tags itself. Keep the reviewed checkout and
+    /// compiler identity pinned without admitting pool image IDs as tags.
+    pub(in crate::provider) fn compile_direct(
+        self,
+        candidate: &Candidate,
+        values: &native::ManagedValues,
+        launch: Option<DirectRun<'_>>,
+    ) -> Result<(Selected, native::NativeInputs), CandidateError> {
+        let mut selected = self.selected;
+        selected.assert_fresh(candidate)?;
+        if !self.direct || selected.hooks.is_some() || !selected.image_pins.is_empty() {
+            return Err(refused());
+        }
+        let hook = if self.inputs.host.is_some() {
+            selected.direct_hooks = Some(direct::Pin::capture(
+                &selected.root,
+                selected.branch.as_deref(),
+            )?);
+            let names = self
+                .inputs
+                .host
+                .as_ref()
+                .filter(|host| !host.processes.is_empty())
+                .map(|host| host.processes.keys().cloned().collect::<Vec<_>>());
+            if names.is_some()
+                && let Some(launch) = launch
+            {
+                selected.processes = Some(direct::Ready::capture(
+                    candidate,
+                    &selected.root,
+                    selected.branch.as_deref(),
+                    launch,
+                )?);
+            }
+            Some(native::FrontendHooks::direct(
+                &selected.review.compiler_identity().semantic_hash,
+                names,
+            ))
+        } else {
+            None
+        };
+        let inputs = native::direct_inputs(
+            &selected.request,
+            &selected.profiles,
+            Some(values),
+            hook.as_ref(),
+            selected.publish_route,
+        )?;
+        if inputs.review_identity() != *selected.review.compiler_identity() {
+            return Err(refused());
+        }
+        selected.assert_fresh(candidate)?;
+        Ok((selected, inputs))
+    }
+
+    pub fn resolve(
+        mut self,
+        candidate: &Candidate,
+        image_pins: &native::ImagePins,
+    ) -> Result<Selected, CandidateError> {
+        // Never turn a Direct VM review into a pool image resolution.
+        if self.direct || (self.inputs.host.is_some() && self.selected.hooks.is_none()) {
+            return Err(refused());
+        }
+        if matches!(self.selected.git, GitMarker::Linked(_))
+            && self.inputs.local_resolution.inherit_local
+        {
+            return Err(refused());
+        }
+        self.inputs.pin_images(image_pins)?;
+        if self
+            .inputs
+            .workloads
+            .values()
+            .any(|workload| !super::image_id(&workload.image))
+        {
+            return Err(super::refused());
+        }
+        if !image_pins.is_empty() {
+            self.selected.review = native_input::Review::new(
+                self.selected.authored_review.scope(),
+                self.inputs.review_identity(),
+            )?;
+            self.selected.image_pins = image_pins.clone();
+        }
+        self.selected.assert_fresh(candidate)?;
+        Ok(self.selected)
+    }
+}
+
+/// Compile without executing or contacting a registry. Only a complete
+/// immutable resolution can turn the result into an executable selection.
+pub fn preview(candidate: &Candidate, options: Options<'_>) -> Result<Preview, CandidateError> {
+    preview_frontend(candidate, options, None, None)
+}
+
+/// Review the frontend's exact worktree selection for Direct VM only.
+pub fn preview_direct(
+    candidate: &Candidate,
+    options: Options<'_>,
+    local: &DirectLocal,
+) -> Result<Preview, CandidateError> {
+    preview_frontend(
+        candidate,
+        options,
+        None,
+        Some(DirectRequest { local, host: None }),
+    )
+}
+
+/// Read-only review of an explicitly frontend-owned finite hook plan.
+/// No pool resolution is allowed. The runtime needs its live parent lease
+/// to turn this particular review into a direct launch.
+pub fn preview_direct_finite(
+    candidate: &Candidate,
+    options: Options<'_>,
+    local: &DirectLocal,
+    semantic: &str,
+) -> Result<Preview, CandidateError> {
+    preview_frontend(
+        candidate,
+        options,
+        None,
+        Some(DirectRequest {
+            local,
+            host: Some(DirectHost {
+                semantic,
+                names: None,
+            }),
+        }),
+    )
+}
+
+/// Preview only. The normalized host names must match exactly. A process
+/// request cannot acquire a pool image selection or a guest launch here.
+/// Any route must be the one selected by the publishing owner.
+pub fn preview_direct_processes(
+    candidate: &Candidate,
+    options: Options<'_>,
+    local: &DirectLocal,
+    semantic: &str,
+    names: &[String],
+) -> Result<Preview, CandidateError> {
+    if names.is_empty() {
+        return Err(refused());
+    }
+    preview_frontend(
+        candidate,
+        options,
+        None,
+        Some(DirectRequest {
+            local,
+            host: Some(DirectHost {
+                semantic,
+                names: Some(names),
+            }),
+        }),
+    )
+}
+
+struct DirectRequest<'a> {
+    local: &'a DirectLocal,
+    host: Option<DirectHost<'a>>,
+}
+
+struct DirectHost<'a> {
+    semantic: &'a str,
+    names: Option<&'a [String]>,
+}
+
+fn preview_frontend(
+    candidate: &Candidate,
+    options: Options<'_>,
+    hooks: Option<hooks::Permit>,
+    direct: Option<DirectRequest<'_>>,
+) -> Result<Preview, CandidateError> {
+    let worktree = direct
+        .as_ref()
+        .map_or(&DirectLocal::Unspecified, |request| request.local);
     let deadline = Deadline::from_instant(options.deadline)?;
     if !super::hex(options.run, 32)
         || options.profiles.len() > 64
@@ -623,13 +840,29 @@ fn select_frontend(
     let (project, text) = document(&root.join(project_file), true)?;
     let (local, checkout_local) = document(&root.join(".hack/hack.local.json"), false)?;
     let git = git_marker(root)?;
+    let project_text = text.ok_or_else(refused)?;
+    let (primary, primary_local) = if let DirectLocal::Primary(primary) = worktree {
+        // Validate authored opt-in before reading *any* primary files.
+        if !matches!(git, GitMarker::Linked(_))
+            || !matches!(
+                hack_config_compiler::compile(project_text.as_bytes(), options.profiles),
+                hack_config_compiler::CompileResult::Success {plan, ..} if plan.worktree.inherit_local
+            )
+        {
+            return Err(refused());
+        }
+        let (pin, local) = linked::Pin::read(root, primary)?;
+        (Some(pin), local)
+    } else {
+        (None, None)
+    };
     let mut writer = Bounded(Vec::new());
     serde_json::to_writer(
         &mut writer,
         &EnvPlanRequest {
             request_version: 1,
-            project: text.ok_or_else(refused)?,
-            primary_local: None,
+            project: project_text,
+            primary_local,
             checkout_local,
             explicit_overlay: options.explicit_overlay,
             global_domain: options.global_domain.map(str::to_owned),
@@ -639,7 +872,29 @@ fn select_frontend(
         },
     )
     .map_err(|_| refused())?;
-    let mut inputs = if let Some(hooks) = &hooks {
+    let inputs = if let Some(request) = &direct {
+        if hooks.is_some() {
+            return Err(refused());
+        }
+        let host = if let Some(DirectHost { semantic, names }) = request.host.as_ref() {
+            if !super::hex(semantic, 64) {
+                return Err(refused());
+            }
+            Some(native::FrontendHooks::direct(
+                semantic,
+                names.map(<[String]>::to_vec),
+            ))
+        } else {
+            None
+        };
+        native::direct_inputs(
+            &writer.0,
+            options.profiles,
+            None,
+            host.as_ref(),
+            options.publish_route,
+        )?
+    } else if let Some(hooks) = &hooks {
         hooks.verify()?;
         if options.publish_route {
             // HACK-2947: a hook owner publishes the route like the plain graph
@@ -662,7 +917,10 @@ fn select_frontend(
     } else {
         native::review_inputs(&writer.0, options.profiles)?
     };
-    if matches!(git, GitMarker::Linked(_)) && inputs.local_resolution.inherit_local {
+    if matches!(git, GitMarker::Linked(_))
+        && inputs.local_resolution.inherit_local
+        && matches!(worktree, DirectLocal::Unspecified)
+    {
         return Err(refused());
     }
     let scope = native_input::Scope {
@@ -670,27 +928,9 @@ fn select_frontend(
         run: options.run,
     };
     let authored_review = native_input::Review::new(scope, inputs.review_identity())?;
-    // HACK-3008: a caller that resolved a tag or a `repository@sha256:` digest
-    // hands over the content ID it found or pulled; that ID runs, and the
-    // review binds it.
-    inputs.pin_images(image_pins)?;
-    // The consumer runs only immutable `sha256:` content IDs. A tag or a
-    // `repository@sha256:` digest that no pin resolved is not one, so
-    // plan/frontend-plan refuse it with the lowering's own closed code, before
-    // startup reserves any intent or source.
-    if inputs
-        .workloads
-        .values()
-        .any(|workload| !super::image_id(&workload.image))
-    {
-        return Err(super::refused());
-    }
-    let review = if image_pins.is_empty() {
-        authored_review.clone()
-    } else {
-        native_input::Review::new(scope, inputs.review_identity())?
-    };
     let selected = Selected {
+        direct_hooks: None,
+        processes: None,
         project_source: super::source::Selection::new(root, &inputs)?,
         publish_route: options.publish_route,
         hooks,
@@ -704,15 +944,20 @@ fn select_frontend(
         project: project.ok_or_else(refused)?,
         local,
         git,
+        primary,
         request: writer.0,
         profiles: options.profiles.to_owned(),
-        review,
+        review: authored_review.clone(),
         authored_review,
-        image_pins: image_pins.clone(),
+        image_pins: native::ImagePins::new(),
         deadline,
     };
     selected.assert_fresh(candidate)?;
-    Ok(selected)
+    Ok(Preview {
+        direct: direct.is_some(),
+        selected,
+        inputs,
+    })
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { Duplex } from "node:stream";
 import { ClosedCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
+import { canPrompt } from "../lib/interactivity.ts";
 import { keys } from "../lib/native-compose-private-state.ts";
 import { openTerminalControl } from "../lib/tty-process-group.ts";
 import { withPinnedRuntimeBinary } from "./native-authored-runtime-binary.ts";
@@ -30,10 +31,7 @@ function refused(): never {
 
 /** Match Compose's terminal-driven exec selection; pipes retain finite exec. */
 export function nativeInteractiveRequested(): boolean {
-  if (
-    !(process.stdin.isTTY && process.stdout.isTTY) ||
-    process.env.HACK_NO_INTERACTIVE === "1"
-  ) {
+  if (!canPrompt()) {
     return false;
   }
   try {

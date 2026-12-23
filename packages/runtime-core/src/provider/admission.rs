@@ -1295,6 +1295,9 @@ fn sample_checked(
 }
 
 pub(super) mod opening;
+// The CLI checks the same bound before a restart as the provider does
+// before accepting a sample. Reading and updating samples stay private.
+pub use opening::{Reuse as SampleReuse, SETTING as REUSE_SETTING};
 #[cfg(test)]
 mod pressure_tests;
 

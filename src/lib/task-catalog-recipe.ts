@@ -895,6 +895,30 @@ const SHELL_SYNTAX_TOKENS: ReadonlySet<string> = new Set([
   "2>&1",
 ]);
 
+/** The Rust catalog reader handles plain argv. Programs that need option
+ * parsing stay with this classifier unless an exact inline flag suffices. */
+export function taskProgramRules() {
+  return {
+    always: [...ALWAYS_EVALUATES],
+    shell: [...SHELL_SYNTAX_TOKENS],
+    evaluators: Object.fromEntries(
+      Object.entries(EVALUATORS).map(([name, spec]) => [
+        name,
+        {
+          flags: [...spec.inline, ...spec.stdin].filter((arg) =>
+            matchesFlag({ arg, flags: [...spec.inline, ...spec.stdin], spec })
+          ),
+          words: spec.words,
+          subcommands: spec.subcommands,
+          needsOperand: spec.needsOperand,
+          evaluatesOperands: spec.evaluatesOperands,
+          codeOperandsAfter: spec.codeOperandsAfter,
+        },
+      ])
+    ),
+  };
+}
+
 const EXE_SUFFIX = /\.exe$/;
 /**
  * Build-variant suffixes that come after the version: Debian's debug

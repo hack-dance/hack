@@ -318,7 +318,7 @@ async function runSmoke(args: SmokeArgs): Promise<void> {
         args.image,
         "sh",
         "-c",
-        "command -v hack >/dev/null && command -v docker >/dev/null && command -v git >/dev/null && command -v curl >/dev/null && command -v tmux >/dev/null && test -x /usr/local/bin/hack-lifecycle-supervisor && test -x /usr/local/bin/hack-config-compiler",
+        "command -v hack >/dev/null && command -v docker >/dev/null && command -v git >/dev/null && command -v curl >/dev/null && command -v tmux >/dev/null && test -x /usr/local/bin/hack-cli-compat && test -x /usr/local/bin/hack-lifecycle-supervisor && test -x /usr/local/bin/hack-config-compiler",
       ])
     );
     if (toolsRun.exitCode !== 0) {
@@ -335,7 +335,7 @@ async function runSmoke(args: SmokeArgs): Promise<void> {
         args.image,
         "sh",
         "-c",
-        'command -v bun >/dev/null && command -v hack >/dev/null && ! command -v docker >/dev/null && test -x /usr/local/bin/hack-lifecycle-supervisor && test -x /usr/local/bin/hack-config-compiler && test "${HACK_EXECUTION_MODE}" = "codex" && test "${HACK_DAEMON_DISABLE_DOCKER_EVENTS}" = "1"',
+        'command -v bun >/dev/null && command -v hack >/dev/null && ! command -v docker >/dev/null && test -x /usr/local/bin/hack-cli-compat && test -x /usr/local/bin/hack-lifecycle-supervisor && test -x /usr/local/bin/hack-config-compiler && test "${HACK_EXECUTION_MODE}" = "codex" && test "${HACK_DAEMON_DISABLE_DOCKER_EVENTS}" = "1"',
       ])
     );
     if (slimRun.exitCode !== 0) {

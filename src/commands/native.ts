@@ -1,4 +1,3 @@
-import pins from "../../packages/runtime-core/provider-pins.json";
 import { nativePlatformRefusal } from "../backends/native-beta.ts";
 import {
   invokeNativeRuntime,
@@ -8,7 +7,6 @@ import {
   inspectNativeSetup,
   nativeSetupCanResume,
   nativeSetupGuidance,
-  nativeSetupLacksBuilder,
   previewNativeSetup,
   runNativeSetupChild,
 } from "../backends/native-runtime-setup.ts";
@@ -102,18 +100,11 @@ const setup = withHandler(setupSpec, async ({ ctx, args }) => {
     });
   }
   // A prepared home adds missing tools only with explicit download consent.
-  const lacksBuilder = nativeSetupLacksBuilder(inspection);
-  if (inspection.state !== "ready") {
+  if (
+    !hasOffline &&
+    (inspection.state !== "ready" || args.options.acceptDownloads)
+  ) {
     previewNativeSetup({ runtime, inspection });
-  } else if (args.options.acceptDownloads) {
-    const extra = inspection.pins.filter(
-      (pin) =>
-        pin.url === pins.caddy.url ||
-        (lacksBuilder && pin === inspection.builder?.pin)
-    );
-    if (extra.length) {
-      previewNativeSetup({ runtime, inspection, pins: extra });
-    }
   }
   let accepted = args.options.acceptDownloads === true;
   if (

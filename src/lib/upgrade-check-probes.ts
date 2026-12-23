@@ -16,6 +16,7 @@ import {
   type CandidateProcessReport,
   inspectCandidateProcesses,
 } from "./candidate-processes.ts";
+import { cliExecutable } from "./cli-executable.ts";
 import { resolveGlobalHackDir } from "./config-paths.ts";
 import { pathExists } from "./fs.ts";
 import { resolveUserHomeDir } from "./home-dir.ts";
@@ -141,7 +142,7 @@ export function defaultUpgradeCheckProbes(
     (env.HACK_CANDIDATE_ENTRYPOINT ?? "").trim() === ""
       ? {
           companions: () =>
-            inspectInstallCompanions({ binaryPath: process.execPath }),
+            inspectInstallCompanions({ binaryPath: cliExecutable() }),
         }
       : {}),
     pathHack: probePathHack,

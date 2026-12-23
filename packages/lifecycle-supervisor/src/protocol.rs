@@ -16,6 +16,43 @@ pub fn stdout_started() -> bool {
     STDOUT_STARTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct State {
+    pub version: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub owner_token: String,
+    pub guard_pid: i32,
+    pub process_group_id: i32,
+    pub guard_start_time: u64,
+    pub boot_id: String,
+    pub uid: u32,
+    pub command_pid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_start_time: Option<u64>,
+    pub phase: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<i32>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Receipt {
+    pub version: u32,
+    pub supervisor_pid: u32,
+    pub outcome: String,
+    pub processes: Vec<State>,
+    pub live_process_names: Vec<String>,
+    pub unknown_process_names: Vec<String>,
+    /// Why a stop or status request did not complete; absent on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Launch {
@@ -34,6 +71,13 @@ pub struct Process {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// Names only. The values already travel in the private launch frame.
+    #[serde(
+        rename = "maskEnvironment",
+        default,
+        skip_serializing_if = "std::collections::BTreeSet::is_empty"
+    )]
+    pub mask_environment: std::collections::BTreeSet<String>,
     #[serde(
         rename = "displayName",
         default,
@@ -98,6 +142,10 @@ impl Process {
             || self.argv.is_empty()
             || self.argv[0].is_empty()
             || self.argv.iter().any(|v| v.contains('\0'))
+            || self
+                .mask_environment
+                .iter()
+                .any(|key| !self.env.contains_key(key))
             || self.env.iter().any(|(key, value)| {
                 key.is_empty() || key.contains(['\0', '=']) || value.contains('\0')
             })

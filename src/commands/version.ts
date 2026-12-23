@@ -1,6 +1,7 @@
 import type { CommandHandlerFor } from "../cli/command.ts";
 import { defineCommand, withHandler } from "../cli/command.ts";
 import { optJson } from "../cli/options.ts";
+import { cliExecutable } from "../lib/cli-executable.ts";
 import { emitCliResult } from "../lib/cli-result.ts";
 import { MACHINE_SCHEMAS, machineSuccess } from "../lib/machine-output.ts";
 import { buildVersionReport } from "../lib/version-report.ts";
@@ -21,7 +22,7 @@ const handleVersion: CommandHandlerFor<typeof versionSpec> = async ({
   if (args.options.json) {
     const report = await buildVersionReport({
       version: ctx.cli.version,
-      executable: process.execPath,
+      executable: cliExecutable(),
       compiled: Bun.main.startsWith("/$bunfs/"),
     });
     emitCliResult({

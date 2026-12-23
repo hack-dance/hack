@@ -63,6 +63,15 @@ fn alias_creation_cause(error: &std::io::Error) -> String {
     cause
 }
 
+/// A private staging name. The caller still creates the entry exclusively.
+pub(super) fn scratch_id() -> Result<String, CandidateError> {
+    let mut bytes = [0_u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(io)?;
+    Ok(format!("{:x}", crate::Hex(bytes)))
+}
+
 pub fn private_directory(path: &Path) -> Result<(), CandidateError> {
     reject_aliased_state(path)?;
     fs::DirBuilder::new()

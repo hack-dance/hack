@@ -200,7 +200,7 @@ impl Leash {
             return Err(refused());
         }
         let mut leash = Self { file };
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + super::managed_environment::TERMINAL_INPUT_TIMEOUT;
         let mut length = [0; 4];
         leash.read_until(&mut length, deadline)?;
         let length = u32::from_be_bytes(length) as usize;

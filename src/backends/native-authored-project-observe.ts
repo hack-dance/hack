@@ -6,9 +6,11 @@ import {
 import {
   type NativeAuthoredProjectRunScope,
   nativeAuthoredProjectNamespace,
+  withAuthoredDirectStatus,
   withNativeAuthoredProjectStatus,
 } from "./native-authored-project-run.ts";
 import { withPinnedRuntimeBinary } from "./native-authored-runtime-binary.ts";
+import { type DirectPsObservation, directPs } from "./native-direct-observe.ts";
 import { isNativeStoppedPoolPhase } from "./native-https-pool-boot.ts";
 import {
   invokeNativeRuntime,
@@ -30,7 +32,7 @@ function active(signal?: AbortSignal) {
 }
 type Item = {
   readonly service: string;
-  readonly container: string;
+  readonly container: string | null;
   readonly state: string;
   readonly health: string | null;
   readonly exitCode: number | null;
@@ -55,6 +57,7 @@ export type NativeAuthoredProjectStatus = {
     | "pending"
     | "runtime_busy"
     | "runtime_not_running"
+    | "runtime_degraded"
     | "observed";
   readonly recovery_pending?: true;
   readonly run: string | null;
@@ -114,6 +117,12 @@ export async function nativeAuthoredProjectPs(input: {
    * shows it when the run serves it, and the route's first host otherwise.
    */
   readonly preferredHostname?: string;
+  /** Inspect this boot while the authored record and runtime executable are
+   * held. Neither the record nor the runtime belongs in the public result. */
+  readonly onDirectStatus?: (status: DirectPsObservation) => Promise<void>;
+  /** A repeated detached start can inspect an enrolled Direct VM even if
+   * shared pool setup is incomplete. Never ask a pool owner in that case. */
+  readonly directOnly?: true;
   readonly invoke?: typeof invokeNativeRuntime;
   /** Control seam; production always uses the held saved-status owner. */
   readonly withStatus?: typeof withNativeAuthoredProjectStatus;
@@ -145,6 +154,47 @@ export async function nativeAuthoredProjectPs(input: {
       phase: null,
       items: [],
     };
+  }
+  // A Direct refusal is final. Pool recovery cannot prove that a different
+  // provider's retained enrollment was removed.
+  if (!input.withStatus) {
+    const direct = await withAuthoredDirectStatus(scope, (run, check) =>
+      withPinnedRuntimeBinary(
+        { binary: runtime.binary, signal, refused },
+        async (pin) => {
+          await check();
+          await pin.check();
+          let snapshot: DirectPsObservation | undefined;
+          const observed = await directPs(
+            {
+              runtime,
+              scope,
+              signal,
+              invoke,
+              includeReadiness: input.includeReadiness,
+              onDirectStatus: (status) => {
+                snapshot = status;
+              },
+            },
+            run
+          );
+          await pin.check();
+          if (snapshot && input.onDirectStatus) {
+            await check();
+            await input.onDirectStatus(snapshot);
+            await pin.check();
+          }
+          return observed;
+        }
+      )
+    );
+    if (direct) {
+      active(signal);
+      return direct;
+    }
+  }
+  if (input.directOnly) {
+    return refused();
   }
   let result: NativeAuthoredProjectStatus;
   try {

@@ -227,11 +227,12 @@ for mode in ("normal", "child-kill", "frontend-kill", "cancel", "refused", "old-
             print(f"session cleanup also failed ({mode}): {type(cleanup_error).__name__}",
                   file=sys.stderr)
 for selection, expected in (("foreground", True), ("disabled", False),
+                            ("flag", False), ("truthy", False),
                             ("redirected", False), ("piped", False), ("background", False)):
     master, slave = pty.openpty()
     control, holder_control = socket.socketpair()
     env = dict(os.environ)
-    env["HACK_NO_INTERACTIVE"] = "1" if selection == "disabled" else "0"
+    env["HACK_NO_INTERACTIVE"] = {"disabled": "1", "truthy": " YeS "}.get(selection, "0")
     process = subprocess.Popen(
         [sys.executable, os.path.abspath(__file__), "--hold-session", str(holder_control.fileno()),
          *(["--background"] if selection == "background" else []), *command, root, "selection-" + selection],
@@ -254,4 +255,4 @@ for selection, expected in (("foreground", True), ("disabled", False),
         control.close()
         os.close(master)
         os.close(slave)
-print("Frontend PTY: eleven lifetime and five selection cases passed")
+print("Frontend PTY: eleven lifetime and seven selection cases passed")

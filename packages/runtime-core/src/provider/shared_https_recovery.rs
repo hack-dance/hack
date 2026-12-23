@@ -1,6 +1,7 @@
 //! Explicit no-signal archival of one dead, prior-boot shared HTTPS owner.
 //! The endpoint v1 record has no PID/birth; complete executable absence and a
 //! refused exact socket are quiescence observations, never process adoption.
+use super::shared_https::{Configuration, Endpoint, Lease, OWNER_ARGUMENT};
 use super::{graph::HttpsArchiveGuard, https_recovery, identity, state};
 use crate::{Candidate, CandidateError};
 use serde::{Deserialize, Serialize};
@@ -135,64 +136,6 @@ fn pinned_file(path: &Path, expected: &FilePin, private: bool) -> Result<Vec<u8>
         return Err(refused());
     }
     Ok(bytes)
-}
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Runtime {
-    binary: PathBuf,
-    home: PathBuf,
-}
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Binary {
-    binary: PathBuf,
-    sha256: String,
-}
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Pool {
-    owner: String,
-    boot_id: String,
-}
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Binding {
-    runtime: Runtime,
-    frontend: Binary,
-    runtime_sha256: String,
-    pool: Pool,
-    caddy_binary: PathBuf,
-    caddy_sha256: String,
-    https_port: u16,
-    certificate_name_limit: u16,
-}
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Configuration {
-    version: u8,
-    owner_generation: String,
-    binding: Binding,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Lease {
-    version: u8,
-    owner_generation: String,
-    lease_id: String,
-    owner: String,
-    run: String,
-    attempt: String,
-    namespace: String,
-    plan_id: String,
-}
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Endpoint {
-    version: u8,
-    owner_generation: String,
-    socket: PathBuf,
-    dev: u64,
-    ino: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -350,19 +293,6 @@ fn write_new(path: &Path, value: &impl Serialize, parent: Inode) -> Result<(), C
         .map_err(|_| refused())?;
     sync_dir(path.parent().ok_or_else(refused)?, parent)
 }
-fn lease_id(config: &Configuration, lease: &Lease) -> Result<String, CandidateError> {
-    let parts = serde_json::json!([
-        "native-https-lease-v1",
-        config.owner_generation,
-        config.binding.pool.owner,
-        lease.run,
-        lease.attempt,
-        lease.namespace,
-        lease.plan_id,
-    ]);
-    let bytes = serde_json::to_vec(&parts).map_err(|_| refused())?;
-    Ok(digest(&bytes)[..32].into())
-}
 fn validate_config(
     config: &Configuration,
     lease: &Lease,
@@ -371,33 +301,12 @@ fn validate_config(
     generation: &str,
     expected_lease: &str,
 ) -> Result<(), CandidateError> {
-    if config.version != 1
-        || lease.version != 1
-        || endpoint.version != 1
+    if config.binding.pool.direct()
+        || !config.owns(lease)
+        || !endpoint.matches(generation)
         || config.owner_generation != generation
-        || lease.owner_generation != generation
-        || endpoint.owner_generation != generation
         || lease.lease_id != expected_lease
-        || lease_id(config, lease)? != expected_lease
         || config.binding.runtime.home != home
-        || config.binding.pool.owner != lease.owner
-        || config.binding.https_port == 0
-        || !(1..=4096).contains(&config.binding.certificate_name_limit)
-        || !hex(&lease.run, HEX32)
-        || !hex(&lease.attempt, HEX32)
-        || !hex(&lease.owner, HEX32)
-        || !hex(&lease.namespace, 64)
-        || !hex(&lease.plan_id, 64)
-        || !hex(&config.binding.runtime_sha256, 64)
-        || !hex(&config.binding.frontend.sha256, 64)
-        || !hex(&config.binding.caddy_sha256, 64)
-        || [
-            &config.binding.runtime.binary,
-            &config.binding.frontend.binary,
-            &config.binding.caddy_binary,
-        ]
-        .iter()
-        .any(|p| !p.is_absolute())
     {
         return Err(refused());
     }
@@ -415,17 +324,7 @@ fn lease_names(lease_id: &str, others: &BTreeMap<String, FilePin>) -> Vec<String
 /// to this owner generation and pool owner, and its id must be the one its own
 /// fields derive. Its run is proven only when that instance recovers.
 fn validate_other(config: &Configuration, id: &str, lease: &Lease) -> Result<(), CandidateError> {
-    if lease.version != 1
-        || lease.lease_id != id
-        || lease.owner_generation != config.owner_generation
-        || lease.owner != config.binding.pool.owner
-        || lease_id(config, lease)? != id
-        || !hex(&lease.run, HEX32)
-        || !hex(&lease.attempt, HEX32)
-        || !hex(&lease.owner, HEX32)
-        || !hex(&lease.namespace, 64)
-        || !hex(&lease.plan_id, 64)
-    {
+    if lease.lease_id != id || !config.owns(lease) {
         return Err(refused());
     }
     Ok(())
@@ -563,9 +462,6 @@ fn selected_evidence(
     pinned_file(&ca, &journal.ca, false)?;
     Ok((config, lease, endpoint, selected_socket))
 }
-/// The frontend argument that runs the shared owner; the same value as
-/// `NATIVE_HTTPS_OWNER_ARGUMENT` in `src/backends/native-https-owner-protocol.ts`.
-const OWNER_ARGUMENT: &str = "--internal-native-https-owner";
 /// How long an archive waits for an owner that is retiring itself (it checks its pool
 /// boot every few seconds; `native-https-owner-server.ts`) before refusing.
 const OWNER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);

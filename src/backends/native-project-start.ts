@@ -167,10 +167,9 @@ import {
   nativeForegroundStopSignals,
 } from "./native-project-foreground-stop.ts";
 import {
+  activeNativeHttpsFrontend,
   inspectActiveNativeHttpsOwner,
   isNativeHttpsProbePath,
-  verifyActiveNativeHttpsConnection,
-  verifyNativeHttpsHostname,
 } from "./native-project-https.ts";
 import { admitNativeProjectImages } from "./native-project-image-admission.ts";
 import {
@@ -536,6 +535,7 @@ type Hooks = {
   readonly listenerHooks?: readonly string[];
 };
 type Dependencies = {
+  directAvailable: (runtime: NativeRuntimeSelection) => Promise<boolean>;
   prepare: typeof prepareNativeProjectInput;
   prepareStorage: typeof prepareNativeProjectRunStorage;
   adaptAws: typeof adaptNativeAwsEnvironment;
@@ -587,6 +587,15 @@ type Dependencies = {
   publishedPortReached: typeof nativePublishedPortReached;
 };
 const DEFAULTS: Dependencies = {
+  directAvailable: async (runtime) => {
+    if (process.platform !== "darwin" || process.arch !== "arm64") {
+      return false;
+    }
+    const { directProjectAvailable } = await import(
+      "./native-direct-project.ts"
+    );
+    return directProjectAvailable(runtime);
+  },
   prepare: prepareNativeProjectInput,
   prepareStorage: prepareNativeProjectRunStorage,
   adaptAws: adaptNativeAwsEnvironment,
@@ -756,23 +765,11 @@ async function nativeInPlaceHttpsFrontend(opts: {
   if (owner.httpsPort !== opts.httpsPort) {
     throw httpsVerificationFailed("OWNER_PORT");
   }
-  return {
-    httpsPort: owner.httpsPort,
-    verifyHostname: (hostname: string, path: string) =>
-      verifyNativeHttpsHostname(
-        hostname,
-        owner.httpsPort,
-        owner.caPath,
-        path,
-        (peerPort) =>
-          verifyActiveNativeHttpsConnection({
-            runtime: opts.runtime,
-            owner,
-            peerPort,
-            invoke: opts.invoke,
-          })
-      ),
-  };
+  return activeNativeHttpsFrontend({
+    runtime: opts.runtime,
+    owner,
+    invoke: opts.invoke,
+  });
 }
 
 export function nativeInPlaceRestartFailure(
@@ -2375,6 +2372,16 @@ async function selectNativeStartup(opts: {
           aws: opts.aws,
           gcloud: opts.gcloud,
         };
+  if (retained?.direct) {
+    return {
+      retained,
+      selection,
+      retainedFlags: [],
+      restore: undefined,
+      extension: undefined,
+      wakeSleeping: undefined,
+    };
+  }
   const extend = async (
     run: NativeProjectRun,
     onSleeping?: (sleeping: {
@@ -3311,7 +3318,11 @@ function reportStopped(opts: {
   }
 }
 
-type NativeProjectStartOptions = {
+export type NativeProjectStartOptions = {
+  /** A direct restart keeps the enrolled VM, shares and port bindings. */
+  readonly directRestart?: boolean;
+  /** Complete any deferred provider setup before starting pool work. */
+  readonly requirePoolSetup?: () => Promise<number>;
   /**
    * Experimental (HACK-3478): restart exactly this live run in place through
    * its owner instead of starting a new one. Refusals before any effect throw
@@ -3640,6 +3651,7 @@ async function chooseNativeStartupProfiles(opts: {
       });
       opts.notify({
         kind: "retained",
+        ...((opts.restore ?? opts.retained)?.direct ? { direct: true } : {}),
         retained: shownRetained.shown,
         hiddenRetained: shownRetained.hidden,
         selected: shownSelected.shown,
@@ -4299,7 +4311,7 @@ async function startNativeProjectAttempt(
     selection: opts.runtimeMetadata,
     restore,
   });
-  if (retained && !extension) {
+  if (retained && !extension && !retained.direct) {
     await requireAcknowledgedRetainedFinalization({
       scope: opts.scope,
       run: retained,
@@ -4342,7 +4354,7 @@ async function startNativeProjectAttempt(
   });
   // A down hook of an earlier generation with unknown completion blocks this
   // one before any hook runs; any other leftover record is superseded.
-  if (!extension) {
+  if (!extension && retained?.direct?.phase !== "running") {
     await deps.admitDownHooks(opts.scope);
   }
   // Digest the selection now: later steps adapt the delivered values.
@@ -4443,6 +4455,63 @@ async function startNativeProjectAttempt(
     invoke: deps.invoke,
     signal: opts.signal,
   });
+  if (
+    retained?.direct ||
+    (!(
+      retained ||
+      restore ||
+      extension ||
+      opts.inPlaceRestart ||
+      opts.restore
+    ) &&
+      (await deps.directAvailable(opts.runtime)))
+  ) {
+    const { tryDirectStart } = await import("./native-direct-start.ts");
+    const services = composeServices(input);
+    const activeBuilds = new Map(
+      [...builds].filter(([name]) => {
+        const spec = services[name];
+        return spec && nativeServiceActive(spec, profiles);
+      })
+    );
+    const direct = await tryDirectStart({
+      opts,
+      retained,
+      profiles,
+      input,
+      environmentMarkers,
+      runtimeMetadata,
+      selection: staticSelection,
+      builds: activeBuilds,
+      review: deps.review,
+      invoke: deps.invoke,
+      supported: !(
+        selection.aws ||
+        selection.gcloud ||
+        selectedDependencyFile ||
+        selectedAdaptationFile ||
+        opts.targets?.length ||
+        allowedHosts.length ||
+        [...activeBuilds.values()].some(
+          (build) => Object.keys(build.args).length > 0
+        ) ||
+        Object.keys(input.managedFiles ?? {}).length
+      ),
+      finishInput: () => preflightTiming?.(),
+      finishObservation: async () => {
+        await startupObservation?.();
+      },
+      environment: selectedEnvironment,
+      verifyHttps: verifyHttpsRoutes,
+    });
+    if (direct !== undefined) {
+      return direct;
+    }
+  }
+  const setupExit = await opts.requirePoolSetup?.();
+  if (setupExit) {
+    return setupExit;
+  }
   // Size a new pool for all declared profiles. On an existing pool only the
   // active selection needs free slots, including when appending to a live owner.
   const bridgeCapacity = nativeBridgeSocketCount({

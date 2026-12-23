@@ -1,4 +1,5 @@
-import { readdir } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { buildStaleNativeEnvWarning } from "../lib/compose-env-fingerprint.ts";
 import {
   evaluateNativeServiceEnvFreshness,
@@ -6,6 +7,10 @@ import {
   type NativeEnvSelection,
 } from "../lib/native-env-fingerprint-state.ts";
 import { acquireNativeExecutionInputs } from "../lib/native-execution-inputs.ts";
+import {
+  hasPrimaryLocalInputs,
+  shouldInheritPrimaryLocalInputs,
+} from "../lib/worktree-local-config.ts";
 import {
   loadNativeAuthoredProjectRun,
   type NativeAuthoredProjectRunScope,
@@ -210,15 +215,42 @@ export class NativeAuthoredExecSelectionUnknownError extends Error {
   }
 }
 
-const ENV_LAYER = /^hack\.env\..+\.yaml$/;
+const ENV_LAYER = /^hack\.env\..+\.yaml$/i;
 
 /**
  * Whether the project has any env layer (`.hack/hack.env.*.yaml`), the only
  * source of managed values. Unreadable counts as present (fail closed).
  */
-async function hasEnvLayers(projectDir: string): Promise<boolean> {
+async function hasEnvLayers(
+  scope: NativeAuthoredProjectRunScope
+): Promise<boolean> {
   try {
-    return (await readdir(projectDir)).some((name) => ENV_LAYER.test(name));
+    if (
+      (await readdir(scope.projectDir)).some((name) => ENV_LAYER.test(name))
+    ) {
+      return true;
+    }
+    // An opted-in linked checkout may have only a primary local layer.
+    // Inspect names without opening any layer or resolving its providers.
+    if (!shouldInheritPrimaryLocalInputs({ inheritLocal: true })) {
+      return false;
+    }
+    const marker = await lstat(join(scope.projectRoot, ".git")).catch(
+      (error: unknown) => {
+        if (
+          error instanceof Error &&
+          "code" in error &&
+          error.code === "ENOENT"
+        ) {
+          return null;
+        }
+        throw error;
+      }
+    );
+    if (!marker || marker.isDirectory()) {
+      return false;
+    }
+    return !marker.isFile() || (await hasPrimaryLocalInputs(scope));
   } catch {
     return true;
   }
@@ -266,7 +298,7 @@ export async function resolveNativeAuthoredExecEnvironment(opts: {
     return;
   }
   if (entry?.run !== current.run) {
-    if (await hasEnvLayers(opts.scope.projectDir)) {
+    if (await hasEnvLayers(opts.scope)) {
       throw new NativeAuthoredExecSelectionUnknownError(opts.command);
     }
     return;

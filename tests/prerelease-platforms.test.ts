@@ -172,6 +172,9 @@ async function nativeBundle(root: string, sourceRevision = revision) {
           )
         : `fixture ${name}\n`
     );
+    if (name === "hack-cli" || name === "hack-cli-compat") {
+      chmodSync(join(bundle, name), 0o755);
+    }
   }
   const witness = Buffer.alloc(64);
   witness.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);

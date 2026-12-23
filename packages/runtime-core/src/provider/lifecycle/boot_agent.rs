@@ -21,7 +21,10 @@ fn invalid() -> CandidateError {
     )
 }
 
-fn current(candidate: &Candidate, vmm: &Path) -> Result<(PathBuf, String), CandidateError> {
+pub(in crate::provider) fn current(
+    candidate: &Candidate,
+    vmm: &Path,
+) -> Result<(PathBuf, String), CandidateError> {
     let agent = resolve_agent_binary(candidate, vmm).ok_or_else(invalid)?;
     let digest = retained_vmm::current_agent(candidate, vmm, &agent).ok_or_else(invalid)?;
     Ok((agent, digest))

@@ -161,6 +161,7 @@ enum StackCommand {
         state_dir: PathBuf,
     },
     Exec(StackExecOptions),
+    PrivateExec(StackExecOptions),
     Logs(StackLogsOptions),
     Freeze(StackServiceToggleOptions),
     Thaw(StackServiceToggleOptions),
@@ -1471,9 +1472,9 @@ where
         "exec" => {
             let mut state_dir: Option<PathBuf> = None;
             let mut service: Option<String> = None;
-            // Empty workdir inherits the running container's configured working directory on
-            // CAP_CONTAINER_CONFIG agents (falling back to "/" on legacy agents).
-            let mut workdir = String::new();
+            let mut workdir = None;
+            let mut private = false;
+            let mut separator = false;
             let mut env: Vec<String> = Vec::new();
             let mut timeout_ms = DEFAULT_STACK_EXEC_TIMEOUT_MS;
             let mut max_output_bytes = DEFAULT_STACK_EXEC_MAX_OUTPUT_BYTES;
@@ -1482,7 +1483,9 @@ where
 
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
+                    "--request-stdin" if !private => private = true,
                     "--" => {
+                        separator = true;
                         argv.extend(iter);
                         break;
                     }
@@ -1502,7 +1505,7 @@ where
                         let val = iter
                             .next()
                             .ok_or_else(|| "missing directory after '--workdir'".to_owned())?;
-                        workdir = val;
+                        workdir = Some(val);
                     }
                     "--env" => {
                         let val = iter
@@ -1545,19 +1548,30 @@ where
                 .ok_or_else(|| "required flag '--state-dir <dir>' was not provided".to_owned())?;
             let service = service
                 .ok_or_else(|| "required flag '--service <id>' was not provided".to_owned())?;
-            if argv.is_empty() {
+            if private && (!json || separator || !env.is_empty() || workdir.is_some()) {
+                return Err(
+                    "private exec requires --json and accepts command input only on stdin"
+                        .to_owned(),
+                );
+            }
+            if !private && argv.is_empty() {
                 return Err("missing exec command after '--'".to_owned());
             }
+            let options = StackExecOptions {
+                state_dir,
+                service,
+                argv,
+                env,
+                workdir: workdir.unwrap_or_default(),
+                timeout_ms,
+                max_output_bytes,
+            };
             Ok(Command::Stack {
-                subcommand: StackCommand::Exec(StackExecOptions {
-                    state_dir,
-                    service,
-                    argv,
-                    env,
-                    workdir,
-                    timeout_ms,
-                    max_output_bytes,
-                }),
+                subcommand: if private {
+                    StackCommand::PrivateExec(options)
+                } else {
+                    StackCommand::Exec(options)
+                },
                 json,
             })
         }
@@ -2464,6 +2478,10 @@ fn run_stack_command(cmd: StackCommand, json: bool) -> Result<(String, ExitCode)
                 ),
                 ExitCode::SUCCESS,
             ))
+        }
+        StackCommand::PrivateExec(opts) => {
+            let report = hack_vmm::stack_runner::stack_exec_from_stdin(opts)?;
+            Ok((report.to_string(), ExitCode::SUCCESS))
         }
         StackCommand::Exec(opts) => {
             let report = stack_exec(&opts)?;

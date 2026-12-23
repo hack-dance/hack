@@ -20,7 +20,6 @@ import { join } from "node:path";
 import packageJson from "../package.json";
 import { writeReleaseArchive } from "../scripts/build-release.ts";
 import { download } from "../scripts/installer/download.ts";
-import { CLI_COMPILE_DEFINE_ARGS } from "../scripts/lib/cli-compile-define.ts";
 import {
   LIFECYCLE_SUPERVISOR_HANDSHAKE_ARGUMENT,
   LIFECYCLE_SUPERVISOR_VERSION,
@@ -537,6 +536,68 @@ for (const phase of [
     ).toBe(false);
   });
 }
+test("the Rust frontend and compatibility executable upgrade and roll back as one release", async () => {
+  const root = await scratch();
+  const { release } = await releaseFixture(root);
+  await requireCompanion(release, LIFECYCLE_SUPERVISOR_VERSION);
+  const rust = join(release, "hack-rust");
+  await writeFile(rust, await readFile(join(release, "hack")));
+  const bin = join(root, "bin");
+  const binary = join(bin, "hack");
+  const compatibility = join(bin, "hack-cli-compat");
+  const options = {
+    version: "4.3.1",
+    extractedReleaseDir: release,
+    binaryPath: binary,
+    assetsDir: join(root, "assets"),
+  };
+  await mkdir(bin);
+  await writeFile(binary, "previous frontend");
+  await writeFile(compatibility, "previous handler", { mode: 0o700 });
+  const backend = (version: string, handshake = LIFECYCLE_SUPERVISOR_VERSION) =>
+    `#!/bin/sh\nif [ "$1" = '${LIFECYCLE_SUPERVISOR_HANDSHAKE_ARGUMENT}' ]; then printf '%s\\n' '${handshake}'; exit 0; fi\nprintf '%s\\n' 'hack v${version}'\n`;
+  await writeFile(join(release, "hack"), backend("4.3.0"));
+  await expect(publishRelease(options)).rejects.toThrow(
+    "version does not match"
+  );
+  await writeFile(
+    join(release, "hack"),
+    backend("4.3.1", "hack-lifecycle-supervisor 0.1.0 protocol=2 incremental=1")
+  );
+  await expect(publishRelease(options)).rejects.toThrow(
+    "Compatibility CLI does not match"
+  );
+  expect(await readFile(binary, "utf8")).toBe("previous frontend");
+  expect(await readFile(compatibility, "utf8")).toBe("previous handler");
+  await writeFile(join(release, "hack"), backend("4.3.1"));
+  for (const phase of ["compat-published", "binary-published"]) {
+    await expect(
+      publishRelease({
+        ...options,
+        checkpoint: (point) => {
+          if (point === phase) {
+            throw new Error("split release fault");
+          }
+        },
+      })
+    ).rejects.toThrow("split release fault");
+    expect(await readFile(binary, "utf8")).toBe("previous frontend");
+    expect(await readFile(compatibility, "utf8")).toBe("previous handler");
+    expect((await stat(compatibility)).mode & 0o777).toBe(0o700);
+  }
+  const final = await publishRelease(options);
+  expect(await readFile(binary, "utf8")).toBe(await readFile(rust, "utf8"));
+  expect(await readFile(compatibility, "utf8")).toBe(backend("4.3.1"));
+  expect((await stat(compatibility)).mode & 0o777).toBe(0o755);
+  const manifest = JSON.parse(await readFile(final.backupManifest, "utf8"));
+  expect(await readFile(manifest.previousCompat, "utf8")).toBe(
+    "previous handler"
+  );
+  expect(manifest.installedCompatSha256).toBe(
+    createHash("sha256").update(backend("4.3.1")).digest("hex")
+  );
+});
+
 /** A release CLI that declares a companion handshake, as current builds do. */
 async function requireCompanion(
   release: string,
@@ -768,7 +829,6 @@ for (const phase of [
         "build",
         join(import.meta.dir, "fixtures/update-recovery-cli.ts"),
         "--compile",
-        ...CLI_COMPILE_DEFINE_ARGS,
         "--no-compile-autoload-dotenv",
         "--no-compile-autoload-bunfig",
         "--no-compile-autoload-tsconfig",

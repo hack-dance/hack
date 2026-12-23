@@ -4,6 +4,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { childEnvironment } from "./child-environment.ts";
 import { isRecord } from "./guards.ts";
 import {
+  type HeldDirectory,
+  holdDirectory,
+  readPrivate,
+  recheckDirectories,
+  sameFile,
+} from "./native-compose-private-state.ts";
+import {
   readReplaceablePrivateFile,
   replacePrivateFileAtomic,
 } from "./private-file.ts";
@@ -740,6 +747,7 @@ export async function stopVerifiedSharedHostProcess(opts: {
   readonly birth: string;
   readonly graceMs: number;
   readonly processes?: SharedHostProcesses;
+  readonly assertCurrent?: () => Promise<void>;
 }): Promise<"stopped" | "absent" | "unconfirmed" | "census-unavailable"> {
   const processes = opts.processes ?? systemProcesses;
   const census = await readCensus(processes);
@@ -766,11 +774,13 @@ export async function stopVerifiedSharedHostProcess(opts: {
     }
     return left;
   };
+  await opts.assertCurrent?.();
   await processes.signalTree(tree, "SIGTERM");
   const afterTerm = await awaitExit(opts.graceMs);
   if (afterTerm !== null && afterTerm.length === 0) {
     return "stopped";
   }
+  await opts.assertCurrent?.();
   await processes.signalTree(afterTerm ?? tree, "SIGKILL");
   const afterKill = await awaitExit(SHARED_HOST_KILL_CONFIRM_MS);
   return afterKill !== null && afterKill.length === 0
@@ -1277,6 +1287,9 @@ export async function ensureSharedHostHelper(opts: {
 export async function releaseSharedHostHelper(opts: {
   readonly spec: Pick<SharedHostHelperSpec, "name" | "stateDir">;
   readonly holder: string;
+  /** Direct VM cleanup revalidates the exact shutdown after waiting for the claim lock. */
+  readonly assertCurrent?: () => Promise<void>;
+  readonly expectedPort?: number;
   readonly graceMs?: number;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -1292,22 +1305,54 @@ export async function releaseSharedHostHelper(opts: {
   } catch {
     return releaseFailed("state-unavailable");
   }
+  let dir: HeldDirectory | undefined;
   try {
+    if (opts.assertCurrent) {
+      // Pin the claim directory before publishing even a temporary lock.
+      dir = await holdDirectory(opts.spec.stateDir, true);
+    }
     return await withProjectsRegistryLock({
       lockPath: lockPath(opts.spec),
       label: "shared host helper",
       timeoutMs: opts.timeoutMs ?? 10_000,
       signal: opts.signal,
-      run: () => runLocked(() => releaseLocked(opts)),
+      run: () =>
+        runLocked(() =>
+          opts.assertCurrent && dir
+            ? releaseSelected(opts, opts.assertCurrent, dir)
+            : releaseLocked(opts)
+        ),
     });
   } catch (error: unknown) {
     return releaseFailed(classifyFailure(error, opts.signal));
+  } finally {
+    await dir?.file.close();
   }
+}
+
+async function releaseSelected(
+  opts: Parameters<typeof releaseSharedHostHelper>[0],
+  assertCurrent: () => Promise<void>,
+  dir: HeldDirectory
+): Promise<SharedHostReleaseResult> {
+  const owner = await readPrivate(lockPath(opts.spec), 128);
+  const check = async () => {
+    await assertCurrent();
+    await recheckDirectories([dir]);
+    const fresh = await readPrivate(lockPath(opts.spec), 128);
+    if (!sameFile(owner.info, fresh.info) || owner.text !== fresh.text) {
+      throw new ClaimRefusal();
+    }
+  };
+  await check();
+  return await releaseLocked({ ...opts, assertCurrent: check });
 }
 
 async function releaseLocked(opts: {
   readonly spec: Pick<SharedHostHelperSpec, "name" | "stateDir">;
   readonly holder: string;
+  readonly assertCurrent?: () => Promise<void>;
+  readonly expectedPort?: number;
   readonly graceMs?: number;
   readonly processes?: SharedHostProcesses;
 }): Promise<SharedHostReleaseResult> {
@@ -1319,6 +1364,33 @@ async function releaseLocked(opts: {
     return releaseFailed("claim-invalid");
   }
   const claim = read.claim;
+  let verify: (() => Promise<void>) | undefined;
+  if (opts.assertCurrent) {
+    const path = claimPath(opts.spec);
+    const pinned = await readPrivate(path, MAX_CLAIM_BYTES);
+    if (
+      claim.port !== opts.expectedPort ||
+      JSON.stringify(parseSharedHostClaim(pinned.text)) !==
+        JSON.stringify(claim)
+    ) {
+      return releaseFailed("claim-invalid");
+    }
+    verify = async () => {
+      await opts.assertCurrent?.();
+      const fresh = await readPrivate(path, MAX_CLAIM_BYTES);
+      if (
+        !sameFile(pinned.info, fresh.info) ||
+        fresh.text !== pinned.text ||
+        pinned.info.ctimeMs !== fresh.info.ctimeMs
+      ) {
+        throw new ClaimRefusal();
+      }
+    };
+    await verify();
+    if (claim.holders.length > 0 && !claim.holders.includes(opts.holder)) {
+      return { state: "retained" };
+    }
+  }
   const holders = claim.holders.filter((entry) => entry !== opts.holder);
   if (holders.length > 0) {
     await writeClaim(opts.spec, { ...claim, holders });
@@ -1333,7 +1405,9 @@ async function releaseLocked(opts: {
     birth: claim.birth,
     graceMs: opts.graceMs ?? SHARED_HOST_RELEASE_GRACE_MS,
     processes: opts.processes,
+    assertCurrent: verify,
   });
+  await verify?.();
   switch (stopped) {
     case "census-unavailable":
       return releaseFailed("census-unavailable");

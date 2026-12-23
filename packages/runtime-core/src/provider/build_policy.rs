@@ -7,12 +7,9 @@
 //! configuration, which may add remote sources or name other images.
 //!
 //! [`document`] is the policy meant to close that gap independent of parsing: the
-//! solver checks every source operation of a build against it, including ones a
-//! base image's triggers add, and fails the build on a denied source. **Nothing
-//! applies it yet.** Until the build step writes it to a private file and passes
-//! that path in `EXPERIMENTAL_BUILDKIT_SOURCE_POLICY` to the pinned `buildx`
-//! client (which reads it for `build` and `bake`), `ONBUILD` triggers in base
-//! images are not enforced.
+//! solver checks every source operation of a build against it. Buildx reads a
+//! private policy file and the isolated worker uses buildctl's source policy.
+//! The latter can read only exact local OCI layouts, never registry images.
 //!
 //! The document is the JSON form of BuildKit's `sourcepolicy` `Policy` message, with
 //! string enum names. A rule matches when the source identifier equals its selector
@@ -85,6 +82,32 @@ fn document_for<'a>(
             }
         }
     }
+    Ok(rules_for(allowed))
+}
+
+pub(super) fn local_layouts(sources: &[String]) -> Result<Value, CandidateError> {
+    let mut allowed = BTreeSet::new();
+    for reference in sources {
+        match normalize(reference) {
+            Ok(ImageReference::Named(named))
+                if named.digest.is_some()
+                    && named.docker_hub_repository().is_some()
+                    && named.canonical() == *reference =>
+            {
+                allowed.insert(format!("oci-layout://{reference}"));
+            }
+            _ => {
+                return Err(CandidateError::new(
+                    "native_build_base_image",
+                    "Invalid pinned local build source.",
+                ));
+            }
+        }
+    }
+    Ok(rules_for(allowed))
+}
+
+fn rules_for(allowed: BTreeSet<String>) -> Value {
     let mut rules: Vec<Value> = IMAGE_SCHEMES
         .iter()
         .map(|scheme| rule("DENY", format!("{scheme}://*"), "WILDCARD"))
@@ -99,7 +122,7 @@ fn document_for<'a>(
             .iter()
             .map(|scheme| rule("DENY", format!("{scheme}://*"), "WILDCARD")),
     );
-    Ok(json!({ "version": 1, "rules": rules }))
+    json!({ "version": 1, "rules": rules })
 }
 
 #[cfg(test)]
@@ -145,6 +168,35 @@ mod tests {
             }
         }
         !deny
+    }
+
+    #[test]
+    fn direct_oci_sources_require_exact_local_layouts() {
+        let source = format!("docker.io/library/alpine:3.20@{A}");
+        let policy = local_layouts(&[source.clone(), source.clone()]).unwrap();
+        assert!(allowed(&policy, &format!("oci-layout://{source}")));
+        assert!(allowed(&policy, "local://context"));
+        assert!(allowed(&policy, "local://dockerfile"));
+        for other in [
+            format!("docker-image://{source}"),
+            format!("oci-layout://docker.io/library/alpine:3.20@{B}"),
+            format!("oci-layout://docker.io/library/alpine@{A}"),
+            format!("oci-layout://docker.io/library/busybox:3.20@{A}"),
+            format!("oci-layout://{source}/extra"),
+            "oci-layout://docker.io/library/alpine:3.20".into(),
+            "https://example.invalid/context".into(),
+            "git://example.invalid/repo".into(),
+            format!("docker-image+blob://{source}"),
+        ] {
+            assert!(!allowed(&policy, &other), "{other}");
+        }
+        for invalid in [
+            format!("alpine:3.20@{A}"),
+            format!("example.invalid/library/alpine@{A}"),
+            "docker.io/library/alpine:3.20".into(),
+        ] {
+            assert!(local_layouts(&[invalid]).is_err());
+        }
     }
 
     #[test]

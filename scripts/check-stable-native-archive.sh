@@ -10,7 +10,7 @@ test "${#archives[@]}" = 1
 release=${archives[0]}
 (cd "$release" && shasum -a 256 --check notarized-binaries.sha256)
 test "$(plutil -extract status raw "$release/notarization.json")" = Accepted
-for name in hack assets/native/hack-native assets/native/hack-vmm assets/native/hack-image-store assets/native/libkrun.dylib assets/native/libkrunfw.5.dylib hack-config-compiler hack-lifecycle-supervisor; do
+for name in hack hack-rust assets/native/hack-native assets/native/hack-vmm assets/native/hack-image-store assets/native/libkrun.dylib assets/native/libkrunfw.5.dylib hack-config-compiler hack-lifecycle-supervisor; do
   codesign --verify --strict "$release/$name"
 done
 codesign --display --entitlements - --xml "$release/assets/native/hack-vmm" > "$work/vmm-entitlements.plist"

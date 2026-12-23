@@ -26,7 +26,11 @@ export interface NativeHttpsOwnerBinding {
   readonly runtime: NativeRuntimeSelection;
   readonly frontend: { readonly binary: string; readonly sha256: string };
   readonly runtimeSha256: string;
-  readonly pool: { readonly owner: string; readonly bootId: string };
+  readonly pool: {
+    readonly kind?: "direct";
+    readonly owner: string;
+    readonly bootId: string;
+  };
   readonly caddyBinary: string;
   readonly caddySha256: string;
   readonly httpsPort: number;
@@ -196,7 +200,8 @@ export function isNativeHttpsOwnerConfiguration(
     isRecord(b.frontend) &&
     keys(b.frontend, "binary,sha256") &&
     isRecord(b.pool) &&
-    keys(b.pool, "bootId,owner") &&
+    (keys(b.pool, "bootId,owner") ||
+      (keys(b.pool, "bootId,kind,owner") && b.pool.kind === "direct")) &&
     [b.runtime.binary, b.runtime.home, b.frontend.binary, b.caddyBinary].every(
       (v) => typeof v === "string" && v.length < 4096 && isAbsolute(v)
     ) &&

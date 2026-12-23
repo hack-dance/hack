@@ -1,0 +1,70 @@
+# hack local dev
+
+This repo is configured for the `hack` local-dev platform.
+
+`.hack/hack.config.json` is the project file, in the native format
+(`"schema_version": 1`). It holds the project name, the dev host, the services
+and their HTTP routes. There is no Compose file.
+
+## Commands
+
+```bash
+hack config validate   # check the project file; starts nothing
+hack up                # start every service and follow logs (Ctrl-C stops)
+hack up --detach       # start every service in the background
+hack open              # open the primary route
+hack ps                # list the services
+hack logs              # read service output
+hack down              # stop the project
+```
+
+@RUNTIME@
+
+## Hostnames
+
+@UNROUTED@- Primary app: https://@DEV_HOST@
+- Other routes: https://<hostname>.@DEV_HOST@ (e.g. api.@DEV_HOST@)
+@OAUTH@
+A route with `"hostname": "project"` is served at the dev host itself. Any other
+hostname is a subdomain of the dev host.
+
+## Adding a service
+
+Add an entry under `services`, and one under `routes.http` when it serves HTTP:
+
+```json
+{
+  "services": {
+    "api": {
+      "image": "imbios/bun-node:latest",
+      "working_directory": "/app",
+      "command": {
+        "shell": "bun run dev -- --port 4000 --host 0.0.0.0"
+      },
+      "mounts": [
+        {
+          "source": ".",
+          "target": "/app",
+          "access": "@ACCESS@"
+        }
+      ]
+    }
+  },
+  "routes": {
+    "http": {
+      "api": {
+        "service": "api",
+        "port": 4000,
+        "hostname": "api"
+      }
+    }
+  }
+}
+```
+
+Run `hack config validate` after each edit.
+
+## Not in this format
+
+Compose `ports`, `env_file` and build `args` have no equivalent in this format.
+HTTP services are reached through `routes.http`.

@@ -37,6 +37,11 @@ platform in the `prerelease.json` inside it.
 - `linux-x86_64`: the Compose prerelease archive for Linux on x86_64 with glibc.
 - `linux-arm64`: the Compose prerelease archive for Linux on arm64 with glibc.
 
+Starting with `5.0.0-next.39`, the Rust executables target glibc 2.34 on
+both architectures. The release workflow starts the CLI, lifecycle supervisor
+and config compiler on Ubuntu 22.04. Building the CLI requires Zig 0.15.2 for
+the embedded guest helpers. Installed CLIs do not require Zig.
+
 A Linux archive holds the CLI, the launcher, the config compiler and its schemas,
 the lifecycle supervisor, the install guide, checksums and provenance. It has no
 native executor, guest relay, storage witness, provider pins or MCP bundle, and
@@ -305,6 +310,13 @@ that run to review the archive, provenance and checksum. The reusable candidate
 workflow resolves from the same commit as its caller; no new default-branch
 workflow registration is needed for this entry point.
 
+When the previous published version is `5.0.0-next.38`, its manager rejects
+the new `hack-cli-compat` executable. The release owner can accept the
+[manager replacement step](candidate-install.md#rollback-recovery-and-replacing-the-manager)
+by adding `-f accept_compat_manager_step=true` to the dispatch. The option
+defaults to false. Use the same choice for preparation and publication.
+The generated notes explain how to verify the replacement for each platform.
+
 A local versioned build uses the same native bundle builder and requires a clean,
 committed source checkout:
 
@@ -316,11 +328,12 @@ mise exec -- scripts/build-native-candidate.sh /absolute/new/candidate-bundle \
 This builds software and provenance only; it does not reserve the version number,
 create a tag, or publish a release.
 
-On Linux x86_64 or arm64, the Compose bundle builds the same way with the pinned
-Bun and Rust and a clean, committed checkout:
+On Linux x86_64 or arm64, use the pinned Bun, Rust and Zig 0.15.2 in a clean,
+committed checkout. The wrapper links against the release glibc version even
+when your host has a newer one.
 
 ```sh
-scripts/build-compose-candidate.sh /absolute/new/compose-bundle \
+bash scripts/setup-linux-release.sh scripts/build-compose-candidate.sh /absolute/new/compose-bundle \
   --version=5.0.0-next.1
 ```
 
@@ -335,15 +348,17 @@ Before anything is published, the build job also checks that an existing channel
 can take the new prerelease. It installs the previous published prerelease into a fresh
 root with that release's own standalone manager, then upgrades it to the new prerelease
 with the documented `hack-next --manager upgrade` command, which runs the retained
-older manager. If that fails, the job fails. Release assets can be replaced after
+older manager. By default, a failed upgrade fails the job. Release assets can be replaced after
 publication, so the gate runs the previous release only when its manager digest is
 a reviewed predecessor in `scripts/installer/channel.ts` and both its manager and
 archive digests are pinned for that release in `scripts/check-prerelease-upgrade.ts`.
 Add them for each release when it publishes. The managers run without the workflow token, and the job fails if the
-packaged candidate changed while the gate ran. It also reports whether the documented
-`upgrade-manager` step would work. A release can pass on that step only with
-`HACK_PRERELEASE_ACCEPT_MANAGER_STEP=1` and release notes that tell existing users to
-run it.
+packaged candidate changed while the gate ran. After a refusal, the job tries
+`upgrade-manager` and repeats the upgrade. The dispatch option sets
+`HACK_PRERELEASE_ACCEPT_MANAGER_STEP=1` only for these upgrade checks. It
+accepts only the exact next.38 diagnostic naming `hack-cli-compat` on that
+platform. A failed manager replacement, a failed second attempt or any other
+original error still fails the release.
 
 The Linux jobs run the same gate for their platform, with pins in
 `PUBLISHED_LINUX_RELEASES` in the same file. Those reviewed pins, not a release's

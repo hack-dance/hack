@@ -265,7 +265,7 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
         ]);
         expect(code, err + out).toBe(0);
         expect(out).toBe(
-          "Frontend PTY: eleven lifetime and five selection cases passed\n"
+          "Frontend PTY: eleven lifetime and seven selection cases passed\n"
         );
       }
     } finally {

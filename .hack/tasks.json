@@ -34,7 +34,7 @@
         "inputs": [
           {
             "path": ".hack/toolchain/run.sh",
-            "sha256": "16ccf13400ea98545ac08dd867c64cae7161886c6cfe0a66cd948d35b20a146f"
+            "sha256": "c9b1baaa9a4fef1bd9929d2decd3a13133d078b9c3b0f6daa03f3aee782bc941"
           },
           {
             "path": ".hack/toolchain/Dockerfile",
@@ -101,7 +101,7 @@
         "inputs": [
           {
             "path": ".hack/toolchain/run.sh",
-            "sha256": "16ccf13400ea98545ac08dd867c64cae7161886c6cfe0a66cd948d35b20a146f"
+            "sha256": "c9b1baaa9a4fef1bd9929d2decd3a13133d078b9c3b0f6daa03f3aee782bc941"
           },
           {
             "path": ".hack/toolchain/Dockerfile",
@@ -162,7 +162,7 @@
         "inputs": [
           {
             "path": ".hack/toolchain/run.sh",
-            "sha256": "16ccf13400ea98545ac08dd867c64cae7161886c6cfe0a66cd948d35b20a146f"
+            "sha256": "c9b1baaa9a4fef1bd9929d2decd3a13133d078b9c3b0f6daa03f3aee782bc941"
           },
           {
             "path": ".hack/toolchain/Dockerfile",

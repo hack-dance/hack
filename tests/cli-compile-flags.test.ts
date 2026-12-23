@@ -1,5 +1,13 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import cliPackage from "../packages/cli/package.json";
@@ -22,8 +30,8 @@ const NO_AUTOLOAD_FLAGS = [
 /**
  * Files whose `bun build ... --compile` lines produce a shipped executable:
  * the candidate's `hack-cli` and `hack-mcp-backend`, the Linux candidate's
- * `hack-cli`, and the runtime images' `hack`. `scripts/build-macos-release.sh` (the retained, unsupported app) is
- * not held to this.
+ * `hack-cli`, and the runtime images' compatibility executable. The macOS
+ * app's CLI payload uses the shared packages/cli build checked below.
  */
 const LINE_COMPILE_SITES = [
   "scripts/build-native-candidate.sh",
@@ -176,6 +184,84 @@ test("the dev, release and candidate builds keep the bytecode cache", async () =
     for (const line of candidate) {
       expect(line.split(" ")).toEqual(
         expect.arrayContaining([...BYTECODE_FLAGS])
+      );
+    }
+  }
+});
+
+test("DMG CLI verifies the full bundle and rolls back a failed launcher replacement", async () => {
+  const builder = await readFile(
+    join(repository, "scripts/build-macos-release.sh"),
+    "utf8"
+  );
+  expect(builder).toContain("bun run --cwd packages/cli build");
+  const script = builder
+    .split("<< 'INSTALLER_EOF'\n")[1]
+    ?.split("\nINSTALLER_EOF\n")[0];
+  if (!script) {
+    throw new Error("Missing CLI installer");
+  }
+  const work = await mkdtemp(join(root, "fake dmg "));
+  const destination = join(work, "install bin");
+  const payload = join(work, ".hack-cli");
+  const stubs = join(work, "stubs");
+  const installer = join(work, "Install Hack CLI.command");
+  const files = ["hack", "hack-cli-compat", "hack-lifecycle-supervisor"];
+  for (const dir of [destination, payload, stubs]) {
+    await mkdir(dir);
+  }
+  await Bun.write(installer, script);
+  for (const name of files) {
+    await Bun.write(join(payload, name), `new ${name}`);
+    await Bun.write(join(destination, name), `old ${name}`);
+  }
+  for (const [cmd, body] of [
+    ["codesign", 'echo "${3##*/}" >> "$CHECKED"\n[ "${3##*/}" != "$REJECT" ]'],
+    ["mv", 'if [ "${2##*/}" = "$FAIL" ]; then exit 9; fi\nexec /bin/mv "$@"'],
+  ] as const) {
+    const stub = join(stubs, cmd);
+    await Bun.write(stub, `#!/bin/sh\nset -eu\n${body}\n`);
+    await chmod(stub, 0o755);
+  }
+  for (const [reject, fail] of [
+    ["hack", ""],
+    ["", "hack"],
+    ["", ""],
+  ] as const) {
+    const checked = join(work, "checked");
+    await Bun.write(checked, "");
+    const child = Bun.spawn(["/bin/bash", installer], {
+      cwd: work,
+      env: privateCliEnv({
+        root: work,
+        env: {
+          CHECKED: checked,
+          FAIL: fail,
+          REJECT: reject,
+          HACK_INSTALL_BIN: destination,
+          PATH: `${stubs}:${destination}:/bin:/usr/bin`,
+        },
+      }),
+      stdin: new TextEncoder().encode("\n"),
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 5000,
+    });
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    const success = !(reject || fail);
+    expect({ code: code === 0, stderr }).toEqual({ code: success, stderr: "" });
+    expect(stdout.includes("Installation complete!")).toBe(success);
+    expect((await readFile(checked, "utf8")).trim().split("\n")).toEqual(
+      [...files].reverse()
+    );
+    expect((await readdir(destination)).sort()).toEqual(files);
+    for (const file of files) {
+      expect(await readFile(join(destination, file), "utf8")).toBe(
+        `${success ? "new" : "old"} ${file}`
       );
     }
   }

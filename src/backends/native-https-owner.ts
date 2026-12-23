@@ -42,6 +42,7 @@ import {
   nativeHttpsRecordRelease,
   nativeHttpsRecordRetiredOwner,
   nativeHttpsWriteNew,
+  readNativeHttpsOwnerConfigurationAtHome,
 } from "./native-https-owner-storage.ts";
 import { nativeHttpsReleaseReplyError } from "./native-https-release-failure.ts";
 import {
@@ -49,11 +50,11 @@ import {
   readNativeHttpsStartupFailure,
 } from "./native-https-startup-failure.ts";
 import {
+  activeNativeHttpsFrontend,
   inspectActiveNativeHttpsOwner,
   NATIVE_HTTPS_CHILD_STARTUP_MS,
   retireExitedNativeHttpsChildren,
-  verifyActiveNativeHttpsConnection,
-  verifyNativeHttpsHostname,
+  type verifyNativeHttpsHostname,
 } from "./native-project-https.ts";
 import {
   invokeNativeRuntime,
@@ -89,7 +90,7 @@ export interface NativeHttpsAcquireOptions {
   readonly caddySha256: string;
   readonly httpsPort: number;
   readonly certificateNameLimit?: number;
-  readonly pool: { readonly owner: string; readonly bootId: string };
+  readonly pool: NativeHttpsOwnerBinding["pool"];
   readonly lease: NativeHttpsLeaseRequest;
   /** Persist finalization ownership before any lease request can be delivered. */
   readonly onIntent?: (identity: NativeHttpsLeaseIdentity) => Promise<void>;
@@ -165,6 +166,7 @@ function sameBinding(
     a.frontend.binary === b.frontend.binary &&
     a.frontend.sha256 === b.frontend.sha256 &&
     a.runtimeSha256 === b.runtimeSha256 &&
+    a.pool.kind === b.pool.kind &&
     a.pool.owner === b.pool.owner &&
     a.pool.bootId === b.pool.bootId &&
     a.caddyBinary === b.caddyBinary &&
@@ -180,32 +182,6 @@ export async function readNativeHttpsOwnerConfiguration(
     runtime.home
   );
   if (configuration.binding.runtime.binary !== runtime.binary) {
-    throw nativeHttpsOwnerRefused();
-  }
-  return configuration;
-}
-
-async function readNativeHttpsOwnerConfigurationAtHome(
-  home: string
-): Promise<NativeHttpsOwnerConfiguration> {
-  if ((await realpath(home)) !== home) {
-    throw nativeHttpsOwnerRefused();
-  }
-  for (const directory of [
-    home,
-    join(home, "native-https"),
-    nativeHttpsOwnerRoot(home),
-  ]) {
-    await nativeHttpsPrivateDirectory(directory);
-  }
-  const { bytes } = await nativeHttpsReadFile(
-    join(nativeHttpsOwnerRoot(home), "configuration.json")
-  );
-  const configuration: unknown = JSON.parse(bytes.toString("utf8"));
-  if (
-    !isNativeHttpsOwnerConfiguration(configuration) ||
-    configuration.binding.runtime.home !== home
-  ) {
     throw nativeHttpsOwnerRefused();
   }
   return configuration;
@@ -570,6 +546,7 @@ export async function acquireNativeHttpsLease(
     }
     const owner = await inspectActiveNativeHttpsOwner({
       runtime: opts.runtime,
+      direct: binding.pool.kind === "direct",
     });
     if (
       owner.httpsPort !== binding.httpsPort ||
@@ -581,21 +558,8 @@ export async function acquireNativeHttpsLease(
     return {
       identity: selected,
       caPath: owner.caPath,
-      httpsPort: binding.httpsPort,
+      ...activeNativeHttpsFrontend({ runtime: opts.runtime, owner }),
       exited: connection.exited,
-      verifyHostname: (hostname, path) =>
-        verifyNativeHttpsHostname(
-          hostname,
-          binding.httpsPort,
-          owner.caPath,
-          path,
-          (peerPort) =>
-            verifyActiveNativeHttpsConnection({
-              runtime: opts.runtime,
-              owner,
-              peerPort,
-            })
-        ),
       releaseAfterCleanup: () => connection.releaseAfterCleanup(selected),
     };
   } catch {

@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Managed by hack: written by hack daemon install; local changes are replaced on the next install. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dance.hack.hackd</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/template/bin/hack</string>
+    <string>daemon</string>
+    <string>start</string>
+    <string>--foreground</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+
+  <key>StandardErrorPath</key>
+  <string>/dev/null</string>
+
+  <key>WorkingDirectory</key>
+  <string>/template/user</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HACK_DAEMON_LOGIN_SERVICE</key>
+    <string>1</string>
+    <key>HACK_NO_INTERACTIVE</key>
+    <string>1</string>
+    <key>HOME</key>
+    <string>/template/user</string>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/template/user/.bun/bin:/template/user/.hack/bin</string>
+  </dict>
+
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+</dict>
+</plist>

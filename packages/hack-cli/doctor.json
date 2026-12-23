@@ -1,0 +1,927 @@
+{
+  "brew": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "dnsmasq": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "mkcert": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "fzf": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "tmux": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "go": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "caddy": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "asdf": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "prerequisites": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "lifecycle supervisor": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native temporary aliases": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "browser local network": {
+    "area": "routing_dns",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native https route": {
+    "area": "native",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native host dns": {
+    "area": "routing_dns",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "project": {
+    "area": "project_files",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "sessions mux": {
+    "area": "project_files",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "generated files": {
+    "area": "project_files",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native config": {
+    "area": "project_files",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "hack gitignore": {
+    "area": "project_files",
+    "scope": "project",
+    "fix": {
+      "kind": "safe",
+      "args": [
+        "doctor",
+        "--fix",
+        "--only",
+        "hack gitignore",
+        "--yes",
+        "--json"
+      ],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "root-owned checkout files": {
+    "area": "project_files",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "runtime hygiene": {
+    "area": "engine",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "lifecycle hygiene": {
+    "area": "engine",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "worktree instances": {
+    "area": "engine",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "compose networks": {
+    "area": "routing_dns",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "caddy hosts": {
+    "area": "routing_dns",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "DEV_HOST": {
+    "area": "routing_dns",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "env mode": {
+    "area": "env_secrets",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "env materialization": {
+    "area": "env_secrets",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "env overlay warnings": {
+    "area": "env_secrets",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "worktree keys": {
+    "area": "env_secrets",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "env key": {
+    "area": "env_secrets",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "secret integrity": {
+    "area": "env_secrets",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "secrets hygiene": {
+    "area": "env_secrets",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "compose env at rest": {
+    "area": "env_secrets",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "env override coverage": {
+    "area": "env_secrets",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "env freshness": {
+    "area": "env_secrets",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "compose backend features": {
+    "area": "native",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native data services": {
+    "area": "native",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "amd64 emulation": {
+    "area": "native",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native settings": {
+    "area": "native",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native process wrappers": {
+    "area": "native",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native source size": {
+    "area": "native",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native image builder": {
+    "area": "native",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "emulated services": {
+    "area": "engine",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/guides/development-runtime-safety.md#check-an-existing-project"
+    }
+  },
+  "polling watchers": {
+    "area": "engine",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": ["doctor", "--fix", "--only", "polling watchers", "--json"],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/guides/development-runtime-safety.md#check-an-existing-project"
+    }
+  },
+  "shared volume architectures": {
+    "area": "engine",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/guides/development-runtime-safety.md#check-an-existing-project"
+    }
+  },
+  "dev image tags": {
+    "area": "project_files",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/guides/development-runtime-safety.md#check-an-existing-project"
+    }
+  },
+  "shared source installs": {
+    "area": "project_files",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/guides/development-runtime-safety.md#check-an-existing-project"
+    }
+  },
+  "install-path": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": ["doctor", "--fix", "--only", "install-path", "--json"],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "install-capabilities": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": ["update", "--check", "--json", "--observe"],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "install-daemon-version": {
+    "area": "daemon",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": ["doctor", "--fix", "--only", "install-daemon-version", "--json"],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "install-shared-home": {
+    "area": "daemon",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": ["doctor", "--fix", "--only", "install-shared-home", "--json"],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "install-home-version": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": ["upgrade", "check", "--json"],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "install-global-stack": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": ["global", "install", "--plan", "--json"],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "install-leftovers": {
+    "area": "daemon",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": ["doctor", "--fix", "--only", "install-leftovers", "--json"],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "hack binaries": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "mcp config": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "bun": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "docker": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "docker compose": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "docker daemon": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "brew (optional)": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "dnsmasq (optional)": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "mkcert (optional)": {
+    "area": "certificates",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "fzf (optional)": {
+    "area": "other",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "tmux (sessions)": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "mutagen": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "go (optional)": {
+    "area": "engine",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "caddy (optional)": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "asdf (optional)": {
+    "area": "other",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "project registry": {
+    "area": "project_files",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": ["projects", "prune", "--dry-run"],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "global files": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "daemon": {
+    "area": "daemon",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "daemon service": {
+    "area": "daemon",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "autostart login service": {
+    "area": "daemon",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "gateway config": {
+    "area": "other",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "gateway tokens": {
+    "area": "other",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "linux dns route": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "grafana": {
+    "area": "other",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "proxy ports": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "proxy network": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "coredns forwarding": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "caddy local ca": {
+    "area": "certificates",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "local ca trust": {
+    "area": "certificates",
+    "scope": "machine",
+    "fix": {
+      "kind": "admin",
+      "args": ["global", "trust"],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "host tls trust": {
+    "area": "certificates",
+    "scope": "machine",
+    "fix": {
+      "kind": "admin",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "host ca bundle": {
+    "area": "certificates",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "superseded caddy roots": {
+    "area": "certificates",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native runtime setup": {
+    "area": "native",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native https owner": {
+    "area": "native",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native root trust": {
+    "area": "certificates",
+    "scope": "machine",
+    "fix": {
+      "kind": "admin",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native ca repair": {
+    "area": "certificates",
+    "scope": "machine",
+    "fix": {
+      "kind": "admin",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native hack.local route": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native hack.local repair": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native pool idle": {
+    "area": "native",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native start capacity": {
+    "area": "native",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "native disk usage": {
+    "area": "native",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "network:*": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "resolver:*": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "dnsmasq.conf:*": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "dnsmasq:*": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "dns:*": {
+    "area": "routing_dns",
+    "scope": "machine",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  },
+  "prerequisite *": {
+    "area": "other",
+    "scope": "project",
+    "fix": {
+      "kind": "manual",
+      "args": [],
+      "doc_url": "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md"
+    }
+  }
+}

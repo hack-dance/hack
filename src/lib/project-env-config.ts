@@ -10744,8 +10744,10 @@ export function describeUnmigratedLegacyDotenv(
     parts.push(`sets ${unmigrated.keys.join(", ")}`);
   }
   if (unmigrated.malformedCount > 0) {
+    const count = unmigrated.malformedCount;
+    const noun = count === 1 ? "entry" : "entries";
     parts.push(
-      `has ${countLabel({ count: unmigrated.malformedCount, noun: "malformed entry" })} (not shown, because a malformed line may contain a value)`
+      `has ${count} malformed ${noun} (not shown, because a malformed line may contain a value)`
     );
   }
   if (unmigrated.unreadableFiles.length > 0) {

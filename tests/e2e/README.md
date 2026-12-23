@@ -59,7 +59,10 @@ qualification runs as three parts (`native-config-networks-lifecycle`,
 `-policy`, `-ingress`), each with its own three-checkout startup and cleanup, so
 the parts land on separate shards; `native-config-compose` and `-routing` share
 the fourth. Shard 4 also runs `lifecycle-host-process` and
-`lifecycle-session-recovery` a second time with the supervisor. The
+`lifecycle-session-recovery` a second time with the supervisor. The recovery
+test isolates the CLI and its configuration and compatibility helpers, leaving
+out only the supervisor. It checks the supervisor error, absence of ownership
+and a successful `down` before exercising recovery with the complete install. The
 `docker-e2e` aggregate requires all four shards when the suite is selected.
 An out-of-scope skip is valid on a ready pull request or a scoped push
 to `next`. The prerelease check requires each shard by name. To reproduce

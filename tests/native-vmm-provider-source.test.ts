@@ -203,9 +203,15 @@ describe("native VMM provider source builds", () => {
       expect(cargoCall?.env?.RUSTFLAGS).toBeUndefined();
       expect(cargoCall?.env?.CARGO_ENCODED_RUSTFLAGS).toBeUndefined();
       expect(cargoCall?.env?.CARGO_BUILD_TARGET).toBeUndefined();
-      expect(
-        cargoCall?.env?.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS
-      ).toContain("=/build");
+      const darwinFlags =
+        cargoCall?.env?.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS;
+      const guestFlags =
+        cargoCall?.env?.CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS;
+      expect(darwinFlags).toContain("=/build");
+      expect(darwinFlags).toContain("-Cstrip=none");
+      expect(darwinFlags).toContain("-C link-arg=-Wl,-S");
+      expect(guestFlags).toContain("-Wl,-strip-debug");
+      expect(guestFlags).not.toContain("-Wl,-S");
 
       // Wrong rustc version fails closed.
       expect(() =>

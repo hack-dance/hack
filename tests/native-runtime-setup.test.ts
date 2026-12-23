@@ -10,7 +10,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
+import pins from "../packages/runtime-core/provider-pins.json";
 import { resolveNativeHome } from "../src/backends/native-runtime-client.ts";
 import {
   nativeSetupCanResume,
@@ -68,6 +69,9 @@ if (args.includes("inspect")) {
   const reply = ${JSON.stringify(nativeSetupInspection())};
   reply.state = reply.installation_state = existsSync(join(home, "installed")) ? "ready" : existsSync(${JSON.stringify(join(root, "upgrade"))}) ? "upgrade_available" : existsSync(home) ? "partial_resumable" : "not_set_up";
   reply.pins.push(...(existsSync(${JSON.stringify(join(root, "upgrade"))}) ? [${JSON.stringify(ENGINE_PIN)}] : []));
+  if (existsSync(${JSON.stringify(join(root, "report-tools"))})) {
+    reply.pins.push(...${JSON.stringify([pins.caddy, pins.buildkit])});
+  }
   reply.code = reply.state === "ready" ? "native_setup_ready" : "E_NATIVE_SETUP_REQUIRED";
   if (existsSync(${JSON.stringify(join(root, "report-builder"))})) {
     reply.pins.push(${JSON.stringify(BUILDER_PIN)});
@@ -522,6 +526,42 @@ test("a fresh home is shown the image builder with the other pinned downloads", 
   expect(installed.stdout).toBe("Native runtime is set up.\n");
 }, 30_000);
 
+test("online setup previews pinned tools on fresh, upgrading and prepared homes", async () => {
+  for (const state of ["fresh", "upgrade", "ready"]) {
+    const f = await fixture();
+    await writeFile(join(f.root, "report-tools"), "pinned tools");
+    await writeFile(join(f.root, "report-builder"), "Buildx");
+    if (state !== "fresh") {
+      await mkdir(f.home, { mode: 0o700 });
+      if (state === "upgrade") {
+        await writeFile(join(f.root, "upgrade"), "predecessor");
+      } else {
+        await writeFile(join(f.home, "installed"), "fixture");
+        const plain = await f.cli(["native", "setup", "--json"]);
+        expect(plain.exitCode).toBe(0);
+        expect(plain.stderr).toBe("");
+        expect(existsSync(join(f.home, "builder"))).toBe(false);
+      }
+    }
+    const run = await f.cli([
+      "native",
+      "setup",
+      "--accept-downloads",
+      "--json",
+    ]);
+    expect(run.exitCode).toBe(0);
+    expect(JSON.parse(run.stdout).builder).toBe("installed");
+    expect(run.stderr.includes("provider.tgz")).toBe(state !== "ready");
+    expect(run.stderr).not.toContain("engine.tgz");
+    expect(run.stderr).toContain("builder.bin: 7 bytes");
+    for (const pin of [pins.caddy, pins.buildkit]) {
+      const url = new URL(pin.url);
+      const line = `${basename(url.pathname)}: ${pin.size_bytes} bytes; source ${url.hostname}; SHA-256 ${pin.archive_sha256}`;
+      expect(run.stderr.split(line)).toHaveLength(2);
+    }
+  }
+}, 30_000);
+
 test("the offline builder file joins the offline inputs and is refused alone", async () => {
   const f = await fixture();
   const alone = await f.cli(["native", "setup", "--builder", "/input/builder"]);
@@ -540,6 +580,7 @@ test("the offline builder file joins the offline inputs and is refused alone", a
   // Without the builder file the request is the one offline setup always sent,
   // and the summary says that the home has no image builder.
   const without = await f.cli(["native", "setup", ...offline]);
+  expect(without.stderr).not.toContain("Pinned downloads");
   expect(without.exitCode).toBe(0);
   expect(without.stdout).toBe(`Native runtime is set up.\n${BUILDER_HINT}`);
   expect(existsSync(join(f.home, "builder"))).toBe(false);

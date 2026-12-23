@@ -31,7 +31,7 @@ import {
 import { pathExists, readTextFile } from "../lib/fs.ts";
 import { getString, isRecord } from "../lib/guards.ts";
 import { resolveHackInvocation } from "../lib/hack-cli.ts";
-import { holdProcessUntil } from "../lib/process-exit.ts";
+import { canPrompt } from "../lib/interactivity.ts";
 import type { ProjectContext } from "../lib/project.ts";
 import {
   defaultProjectSlugFromPath,
@@ -44,14 +44,13 @@ import {
   upsertProjectRegistration,
 } from "../lib/projects-registry.ts";
 import { display } from "../ui/display.ts";
-import { gumConfirm, isGumAvailable } from "../ui/gum.ts";
 import { logger } from "../ui/logger.ts";
+import { confirmPrompt } from "../ui/prompts.ts";
 import {
   buildGatewayQrPayload,
   buildSshQrPayload,
   renderQrPayload,
 } from "../ui/qr.ts";
-import { isTty } from "../ui/terminal.ts";
 
 const remoteOptions = [optPath, optProject] as const;
 
@@ -215,7 +214,7 @@ async function handleRemoteDefault({
   const status = await renderRemoteStatus({ project: resolved });
 
   if (!status.projectGatewayEnabled) {
-    if (!(isTty() && isGumAvailable())) {
+    if (!canPrompt()) {
       logger.info({
         message:
           "Run `hack remote setup` to enable the gateway for this project.",
@@ -223,7 +222,7 @@ async function handleRemoteDefault({
       return 1;
     }
 
-    const confirmed = await gumConfirm({
+    const confirmed = await confirmPrompt({
       prompt: "Gateway not enabled for this project. Run setup now?",
       default: true,
     });
@@ -833,251 +832,23 @@ type AuditTailState = {
   buffer: string;
 };
 
-type AuditLine = {
-  readonly raw: string;
-  readonly formatted: string;
-};
-
 async function runRemoteMonitor(opts: {
   readonly project: ResolvedProject;
 }): Promise<number> {
-  const {
-    BoxRenderable,
-    createCliRenderer,
-    dim,
-    fg,
-    ScrollBoxRenderable,
-    TextRenderable,
-    t,
-  } = await import("@opentui/core");
-
-  let statusTimer: ReturnType<typeof setInterval> | null = null;
-  let auditTimer: ReturnType<typeof setInterval> | null = null;
-  let isActive = true;
-
-  const daemonPaths = resolveDaemonPaths({});
-  const auditPath = resolve(daemonPaths.root, "gateway", "audit.jsonl");
-  const auditState: AuditTailState = { offset: 0, buffer: "" };
-  const auditLines: AuditLine[] = [];
-  const maxAuditLines = 400;
-
-  const activeRenderer = await createCliRenderer({
-    targetFps: 30,
-    exitOnCtrlC: false,
-    consoleMode: "disabled",
-    screenMode: "alternate-screen",
-    useMouse: false,
-  });
-  activeRenderer.setBackgroundColor("#0f111a");
-
-  const root = new BoxRenderable(activeRenderer, {
-    id: "hack-remote-root",
-    width: "100%",
-    height: "100%",
-    flexDirection: "column",
-    backgroundColor: "#0f111a",
-    padding: 1,
-    gap: 1,
-  });
-
-  const header = new BoxRenderable(activeRenderer, {
-    id: "hack-remote-header",
-    width: "100%",
-    height: 2,
-    border: false,
-    backgroundColor: "#141828",
-    paddingLeft: 1,
-    paddingRight: 1,
-    paddingTop: 0,
-    paddingBottom: 0,
-  });
-
-  const headerText = new TextRenderable(activeRenderer, {
-    id: "hack-remote-header-text",
-    content: "",
-  });
-
-  header.add(headerText);
-
-  const statusBox = new BoxRenderable(activeRenderer, {
-    id: "hack-remote-status",
-    width: "100%",
-    minHeight: 7,
-    border: true,
-    borderColor: "#2f344a",
-    backgroundColor: "#0f111a",
-    title: "Status",
-    titleAlignment: "left",
-    padding: 1,
-  });
-
-  const statusText = new TextRenderable(activeRenderer, {
-    id: "hack-remote-status-text",
-    content: "Loading status...",
-  });
-
-  statusBox.add(statusText);
-
-  const logsBox = new BoxRenderable(activeRenderer, {
-    id: "hack-remote-logs",
-    width: "100%",
-    flexGrow: 1,
-    border: true,
-    borderColor: "#2f344a",
-    backgroundColor: "#0f111a",
-    title: "Gateway audit log",
-    titleAlignment: "left",
-  });
-
-  const logsScroll = new ScrollBoxRenderable(activeRenderer, {
-    id: "hack-remote-logs-scroll",
-    flexGrow: 1,
-    stickyScroll: true,
-    stickyStart: "bottom",
-    rootOptions: {
-      backgroundColor: "#0f111a",
-    },
-    wrapperOptions: {
-      backgroundColor: "#0f111a",
-    },
-    viewportOptions: {
-      backgroundColor: "#0f111a",
-    },
-    contentOptions: {
-      backgroundColor: "#0f111a",
-      minHeight: "100%",
-    },
-    scrollbarOptions: {
-      trackOptions: {
-        foregroundColor: "#3b4160",
-        backgroundColor: "#151a2a",
-      },
-    },
-  });
-
-  const logsText = new TextRenderable(activeRenderer, {
-    id: "hack-remote-logs-text",
-    width: "100%",
-    content: "Waiting for gateway activity...",
-    wrapMode: "char",
-  });
-
-  logsScroll.add(logsText);
-  logsBox.add(logsScroll);
-
-  const footer = new BoxRenderable(activeRenderer, {
-    id: "hack-remote-footer",
-    width: "100%",
-    border: false,
-    backgroundColor: "#141828",
-    paddingLeft: 1,
-    paddingRight: 1,
-    paddingTop: 0,
-    paddingBottom: 0,
-  });
-
-  const footerText = new TextRenderable(activeRenderer, {
-    id: "hack-remote-footer-text",
-    content: t`${dim("[")}${fg("#9ad7ff")("q")}${dim("]")} quit  ${dim("[")}${fg(
-      "#9ad7ff"
-    )("↑/↓")}${dim("]")} scroll`,
-  });
-
-  footer.add(footerText);
-
-  root.add(header);
-  root.add(statusBox);
-  root.add(logsBox);
-  root.add(footer);
-  activeRenderer.root.add(root);
-
-  const shutdown = () => {
-    if (!isActive) {
-      return;
-    }
-    isActive = false;
-    if (statusTimer) {
-      clearInterval(statusTimer);
-      statusTimer = null;
-    }
-    if (auditTimer) {
-      clearInterval(auditTimer);
-      auditTimer = null;
-    }
-    activeRenderer.stop();
-    activeRenderer.destroy();
-    // Terminal restore finishes asynchronously; the CLI exits after it.
-    holdProcessUntil(activeRenderer.closed);
-    process.off("SIGINT", handleSignal);
-    process.off("SIGTERM", handleSignal);
-  };
-
-  const handleSignal = () => {
-    void shutdown();
-  };
-
-  process.on("SIGINT", handleSignal);
-  process.on("SIGTERM", handleSignal);
-
-  activeRenderer.keyInput.on("keypress", (key) => {
-    if (key.name === "q" || (key.ctrl && key.name === "c")) {
-      key.preventDefault();
-      void shutdown();
-    }
-  });
-
-  logsScroll.focus();
-
-  const renderHeader = () => {
-    const label = "hack remote monitor";
-    const projectLabel = opts.project.projectName;
-    headerText.content = `${label} — ${projectLabel}`;
-  };
-
-  const renderStatus = async () => {
-    const snapshot = await collectRemoteStatusSnapshot({
-      project: opts.project,
-    });
-    statusText.content = buildStatusLines({ snapshot }).join("\n");
-  };
-
-  const updateAuditLines = async () => {
-    const nextLines = await readAuditLines({
-      path: auditPath,
-      state: auditState,
-    });
-    if (nextLines.length === 0) {
-      return;
-    }
-
-    for (const line of nextLines) {
-      const formatted = formatAuditLine({ raw: line });
-      auditLines.push({ raw: line, formatted });
-    }
-
-    if (auditLines.length > maxAuditLines) {
-      auditLines.splice(0, auditLines.length - maxAuditLines);
-    }
-
-    const rendered = auditLines.map((entry) => entry.formatted).join("\n");
-    logsText.content =
-      rendered.length > 0 ? rendered : "Waiting for gateway activity...";
-  };
-
-  renderHeader();
-  await renderStatus();
-  statusTimer = setInterval(() => void renderStatus(), 2000);
-
-  await initializeAuditOffset({ path: auditPath, state: auditState });
-  auditTimer = setInterval(() => void updateAuditLines(), 800);
-
-  return await new Promise<number>((resolve) => {
-    const poll = setInterval(() => {
-      if (!isActive) {
-        clearInterval(poll);
-        resolve(0);
-      }
-    }, 250);
+  const { runTextMonitor } = await import("../ui/terminal-view.ts");
+  const path = resolve(resolveDaemonPaths({}).root, "gateway", "audit.jsonl");
+  const state: AuditTailState = { offset: 0, buffer: "" };
+  await initializeAuditOffset({ path, state });
+  return await runTextMonitor({
+    title: `hack remote monitor \u2014 ${opts.project.projectName}`,
+    status: async () =>
+      buildStatusLines({
+        snapshot: await collectRemoteStatusSnapshot({ project: opts.project }),
+      }),
+    tail: async () =>
+      (await readAuditLines({ path, state })).map((raw) =>
+        formatAuditLine({ raw })
+      ),
   });
 }
 

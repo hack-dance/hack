@@ -1,5 +1,4 @@
-import { gumJoin, gumStyle, gumTable, isGumAvailable } from "./gum.ts";
-import { isColorEnabled, isTty } from "./terminal.ts";
+import { isColorEnabled } from "./terminal.ts";
 import { createTextOutput, type StepStatus } from "./text-output.ts";
 
 export type DisplayCell = string | number | boolean | null | undefined;
@@ -18,7 +17,7 @@ export interface Display {
   section(title: string): Promise<void>;
 
   /**
-   * Render a table. When available, uses `gum table` for a polished view.
+   * Render a table with consistent spacing in terminals and pipes.
    */
   table(input: {
     readonly columns: readonly string[];
@@ -165,28 +164,6 @@ function sanitizeCell(value: string): string {
   return value.replaceAll("\t", " ").replaceAll("\n", " ");
 }
 
-async function sectionWithGum(title: string): Promise<boolean> {
-  if (!isTty()) {
-    return false;
-  }
-  if (!isGumAvailable()) {
-    return false;
-  }
-
-  const res = await gumStyle({
-    text: [title],
-    bold: true,
-    foreground: "212",
-    margin: "1 0 0 0",
-  });
-
-  if (!res.ok) {
-    return false;
-  }
-  writeLine(res.value.trimEnd());
-  return true;
-}
-
 function sectionWithAnsi(title: string): void {
   const enableColor = isColorEnabled();
   const RESET = "\x1b[0m";
@@ -196,47 +173,6 @@ function sectionWithAnsi(title: string): void {
   const line = enableColor ? `${BOLD}${MAGENTA}${title}${RESET}` : title;
   writeLine("");
   writeLine(line);
-}
-
-async function tableWithGum(input: {
-  readonly columns: readonly string[];
-  readonly rows: readonly (readonly DisplayCell[])[];
-}): Promise<boolean> {
-  if (!isTty()) {
-    return false;
-  }
-  if (!isGumAvailable()) {
-    return false;
-  }
-
-  const sep = "\t";
-  const body = input.rows
-    .map((row) =>
-      row
-        .map((cell) =>
-          sanitizeCell(cell === null || cell === undefined ? "" : String(cell))
-        )
-        .join(sep)
-    )
-    .join("\n");
-
-  const res = await gumTable({
-    columns: [...input.columns],
-    separator: sep,
-    input: body,
-    // `gum table` is interactive by default; `--print` forces a static render.
-    print: true,
-    // Looks great for status output; can revisit per-command if it feels too heavy.
-    border: "rounded",
-    // Keep output compact (gum will otherwise show a row count line).
-    hideCount: true,
-  });
-
-  if (!res.ok) {
-    return false;
-  }
-  writeLine(res.value);
-  return true;
 }
 
 function tableWithAnsi(input: {
@@ -270,54 +206,6 @@ function tableWithAnsi(input: {
   }
 }
 
-async function panelWithGum(input: {
-  readonly title?: string;
-  readonly lines: readonly string[];
-  readonly tone?: "info" | "success" | "warn" | "error";
-}): Promise<boolean> {
-  if (!isTty()) {
-    return false;
-  }
-  if (!isGumAvailable()) {
-    return false;
-  }
-
-  const titleRaw = (input.title ?? "").trim();
-  const tone = input.tone ?? "info";
-  const borderForeground =
-    {
-      info: "212",
-      success: "42",
-      warn: "214",
-      error: "196",
-    }[tone] ?? "212";
-
-  const readingWidth = resolveReadingWidth();
-  const contentWidth = readingWidth - 4;
-  const panelLines = buildPanelLines({
-    lines: input.lines,
-    width: contentWidth,
-  });
-  const text =
-    titleRaw.length > 0 ? [titleRaw, ...panelLines] : [...panelLines];
-  const needsWidthConstraint = input.lines.some(
-    (line) => line.length > contentWidth
-  );
-  const res = await gumStyle({
-    text,
-    border: "rounded",
-    borderForeground,
-    padding: "0 1",
-    margin: "1 0 0 0",
-    width: needsWidthConstraint ? readingWidth : undefined,
-  });
-  if (!res.ok) {
-    return false;
-  }
-  writeLine(res.value);
-  return true;
-}
-
 function panelWithAnsi(input: {
   readonly title?: string;
   readonly lines: readonly string[];
@@ -333,40 +221,6 @@ function panelWithAnsi(input: {
   })) {
     writeLine(`  ${line}`);
   }
-}
-
-async function kvWithGum(input: {
-  readonly title?: string;
-  readonly entries: readonly (readonly [key: string, value: DisplayCell])[];
-}): Promise<boolean> {
-  if (!isTty()) {
-    return false;
-  }
-  if (!isGumAvailable()) {
-    return false;
-  }
-
-  const titleRaw = (input.title ?? "").trim();
-  const keyWidth = Math.max(0, ...input.entries.map(([k]) => k.length));
-  const pad = (s: string, w: number) =>
-    s.length >= w ? s : s + " ".repeat(w - s.length);
-  const lines = input.entries.map(([key, value]) => {
-    const v = value === null || value === undefined ? "" : String(value);
-    return `${pad(key, keyWidth)}  ${sanitizeCell(v)}`;
-  });
-
-  const res = await gumStyle({
-    text: titleRaw.length > 0 ? [titleRaw, ...lines] : lines,
-    border: "rounded",
-    borderForeground: "240",
-    padding: "0 1",
-    margin: "1 0 0 0",
-  });
-  if (!res.ok) {
-    return false;
-  }
-  writeLine(res.value);
-  return true;
 }
 
 function kvWithAnsi(input: {
@@ -387,55 +241,22 @@ function kvWithAnsi(input: {
   }
 }
 
-async function columnsWithGum(input: {
-  readonly blocks: readonly string[];
-}): Promise<boolean> {
-  if (!isTty()) {
-    return false;
-  }
-  if (!isGumAvailable()) {
-    return false;
-  }
-  if (input.blocks.length === 0) {
-    return true;
-  }
-
-  const res = await gumJoin({
-    text: [...input.blocks],
-    horizontal: true,
-    align: "left",
-  });
-  if (!res.ok) {
-    return false;
-  }
-  writeLine(res.value.trimEnd());
-  return true;
-}
-
 export const display: Display = {
-  section: async (title) => {
-    if (await sectionWithGum(title)) {
-      return;
-    }
+  section: (title) => {
     sectionWithAnsi(title);
+    return Promise.resolve();
   },
-  table: async (input) => {
-    if (await tableWithGum(input)) {
-      return;
-    }
+  table: (input) => {
     tableWithAnsi(input);
+    return Promise.resolve();
   },
-  kv: async (input) => {
-    if (await kvWithGum(input)) {
-      return;
-    }
+  kv: (input) => {
     kvWithAnsi(input);
+    return Promise.resolve();
   },
-  panel: async (input) => {
-    if (await panelWithGum(input)) {
-      return;
-    }
+  panel: (input) => {
     panelWithAnsi(input);
+    return Promise.resolve();
   },
   statusList: (input) => {
     renderStatusList({
@@ -445,13 +266,11 @@ export const display: Display = {
     });
     return Promise.resolve();
   },
-  columns: async (input) => {
-    if (await columnsWithGum(input)) {
-      return;
-    }
+  columns: (input) => {
     for (const block of input.blocks) {
       writeLine(block.trimEnd());
       writeLine("");
     }
+    return Promise.resolve();
   },
 };

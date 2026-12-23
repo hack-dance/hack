@@ -278,62 +278,67 @@ esac
   15_000
 );
 
-test.skipIf(process.platform !== "linux")(
-  "terminating the check stops its detached command group",
-  async () => {
-    const dir = await mkdtemp(join(tmpdir(), "first-run-interrupt-"));
-    const hack = join(dir, "hack-stub");
-    const scratch = join(dir, "check");
-    const marker = join(scratch, "home", "child.pid");
-    try {
-      await writeFile(
-        hack,
-        '#!/bin/sh\ntrap "" TERM\necho "$$" > "$HOME/.child.pid"\nmv "$HOME/.child.pid" "$HOME/child.pid"\nexec sleep 5\n',
-        { mode: 0o700 }
-      );
-      const check = Bun.spawn(
-        [
-          process.execPath,
-          join(import.meta.dir, "../scripts/linux-first-run-check.ts"),
-          "--hack",
-          hack,
-          "--scratch",
-          scratch,
-        ],
-        {
-          env: { PATH: "/usr/bin:/bin" },
-          stdout: "ignore",
-          stderr: "ignore",
-          timeout: 4500,
-        }
-      );
+for (const [signal, code] of [
+  ["SIGTERM", 143],
+  ["SIGINT", 130],
+] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `terminating the check with ${signal} reaps its detached command`,
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "first-run-interrupt-"));
+      const hack = join(dir, "hack-stub");
+      const scratch = join(dir, "check");
+      const marker = join(scratch, "home", "child.pid");
       try {
-        let pid = 0;
-        for (let attempt = 0; attempt < 100 && !(pid > 1); attempt++) {
-          pid = Number.parseInt(
-            await readFile(marker, "utf8").catch(() => ""),
-            10
-          );
-          if (!(pid > 1)) {
-            await Bun.sleep(10);
+        await writeFile(
+          hack,
+          '#!/bin/sh\ntrap "" INT TERM\necho "$$" > "$HOME/.child.pid"\nmv "$HOME/.child.pid" "$HOME/child.pid"\nexec sleep 5\n',
+          { mode: 0o700 }
+        );
+        const check = Bun.spawn(
+          [
+            process.execPath,
+            join(import.meta.dir, "../scripts/linux-first-run-check.ts"),
+            "--hack",
+            hack,
+            "--scratch",
+            scratch,
+          ],
+          {
+            env: { PATH: "/usr/bin:/bin" },
+            stdout: "ignore",
+            stderr: "ignore",
+            timeout: 4500,
+          }
+        );
+        try {
+          let pid = 0;
+          for (let attempt = 0; attempt < 100 && !(pid > 1); attempt++) {
+            pid = Number.parseInt(
+              await readFile(marker, "utf8").catch(() => ""),
+              10
+            );
+            if (!(pid > 1)) {
+              await Bun.sleep(10);
+            }
+          }
+          expect(pid).toBeGreaterThan(1);
+          check.kill(signal);
+          expect(await check.exited).toBe(code);
+          expect(() => process.kill(pid, 0)).toThrow();
+        } finally {
+          if (check.exitCode === null && check.signalCode === null) {
+            check.kill("SIGTERM");
+            await check.exited;
           }
         }
-        expect(pid).toBeGreaterThan(1);
-        check.kill("SIGTERM");
-        expect(await check.exited).toBe(143);
-        expect(() => process.kill(pid, 0)).toThrow();
       } finally {
-        if (check.exitCode === null && check.signalCode === null) {
-          check.kill("SIGTERM");
-          await check.exited;
-        }
+        await rm(dir, { recursive: true, force: true });
       }
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  },
-  6000
-);
+    },
+    6000
+  );
+}
 
 test("the no-Compose docker wrapper rejects only compose and runs the real CLI otherwise (HACK-2673)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "first-run-no-compose-"));

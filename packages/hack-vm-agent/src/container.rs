@@ -388,6 +388,18 @@ pub struct ContainerLogsOutcome {
     pub stderr_dropped_bytes: u64,
 }
 
+/// Validated, private command for a single dedicated connection.
+pub struct AttachedCommand {
+    /// Service command and fresh environment.
+    pub command: ContainerExecInput,
+    /// Boot-scoped generation, checked again at launch.
+    pub generation: u64,
+    /// Allocate a separate writable layer for a one-off command.
+    pub one_off: bool,
+    /// Initial PTY dimensions (columns, rows), or ordinary pipes.
+    pub terminal: Option<(u16, u16)>,
+}
+
 /// Operating-system boundary for direct guest container execution (`CAP_CONTAINER`).
 ///
 /// Production uses [`OsContainerRuntime`] backed by Linux mount/namespace/cgroup syscalls;
@@ -428,6 +440,20 @@ pub trait ContainerOps: Send + Sync {
         &self,
         _input: &ContainerWaitReadyInput,
     ) -> io::Result<ContainerWaitReadyOutcome> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// Resolve the live service before accepting an attached command.
+    fn attachment_generation(&self, _id: &str, _pid: u32, _one_off: bool) -> io::Result<u64> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    /// Run exactly one command and relay I/O until it exits or the peer goes away.
+    fn attach(
+        &self,
+        _request: &AttachedCommand,
+        _peer: std::os::fd::BorrowedFd<'_>,
+    ) -> io::Result<i32> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
@@ -3128,6 +3154,7 @@ impl ContainerOps for OsContainerRuntime {
 
 #[cfg(target_os = "linux")]
 mod linux_runtime {
+    mod stream;
     use super::unix_helpers::{
         FdPollOutcome, LogRegistrationGuard, PipeReadOutcome, child_exited_without_reap,
         drain_fd_bounded, ensure_pinned_subdir, open_dir_nofollow_cloexec, parse_proc_ppid,
@@ -3667,7 +3694,10 @@ mod linux_runtime {
     pub(super) enum ContainerSlot {
         Starting,
         Active(Box<PersistentContainer>),
-        Stopping { active_execs: usize },
+        Stopping {
+            active_execs: usize,
+            generation: u64,
+        },
     }
 
     /// Authoritative lifecycle state of a persistent container's monitor child.
@@ -3698,6 +3728,7 @@ mod linux_runtime {
 
     #[derive(Debug)]
     pub(super) struct PersistentContainer {
+        template: Option<stream::Template>,
         generation: u64,
         monitor_pid: libc::pid_t,
         monitor_pidfd: Option<OwnedFd>,
@@ -3742,6 +3773,7 @@ mod linux_runtime {
                 mounts: Vec::new(),
                 cgroup_dir: None,
                 privilege_policy: WorkloadPrivilegePolicy::default_unprivileged(),
+                template: None,
                 env: Vec::new(),
                 workdir: "/".to_owned(),
                 log_buffers: Arc::new(Mutex::new(ContainerLogBuffers::new(
@@ -3777,6 +3809,7 @@ mod linux_runtime {
                 mounts: Vec::new(),
                 cgroup_dir: None,
                 privilege_policy: WorkloadPrivilegePolicy::default_unprivileged(),
+                template: None,
                 env: Vec::new(),
                 workdir: "/".to_owned(),
                 log_buffers: Arc::new(Mutex::new(ContainerLogBuffers::new(
@@ -3842,6 +3875,7 @@ mod linux_runtime {
                 mounts: Vec::new(),
                 cgroup_dir: None,
                 privilege_policy: WorkloadPrivilegePolicy::default_unprivileged(),
+                template: None,
                 env: Vec::new(),
                 workdir: "/".to_owned(),
                 log_buffers: Arc::new(Mutex::new(ContainerLogBuffers::new(
@@ -4361,6 +4395,7 @@ mod linux_runtime {
     /// RAII guard tracking an active `ContainerExec` against a persistent container so stop and
     /// mount cleanup wait for exec admission/completion before unmounting `merged_dir`.
     struct ExecAdmissionGuard<'a> {
+        generation: u64,
         state: &'a Mutex<ContainerRegistryState>,
         changed: &'a Condvar,
         id: String,
@@ -4373,10 +4408,13 @@ mod linux_runtime {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match guard.slots.get_mut(&self.id) {
-                Some(ContainerSlot::Active(ctr)) => {
+                Some(ContainerSlot::Active(ctr)) if ctr.generation == self.generation => {
                     ctr.active_execs = ctr.active_execs.saturating_sub(1);
                 }
-                Some(ContainerSlot::Stopping { active_execs }) => {
+                Some(ContainerSlot::Stopping {
+                    active_execs,
+                    generation,
+                }) if *generation == self.generation => {
                     *active_execs = active_execs.saturating_sub(1);
                 }
                 _ => {}
@@ -6337,7 +6375,7 @@ mod linux_runtime {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while let Some(ContainerSlot::Stopping { active_execs }) = state.slots.get(id) {
+                while let Some(ContainerSlot::Stopping { active_execs, .. }) = state.slots.get(id) {
                     if *active_execs == 0 {
                         break;
                     }
@@ -6913,6 +6951,7 @@ mod linux_runtime {
             input: &ContainerExecInput,
             expected_generation: Option<u64>,
             cancel_peer_fd: Option<libc::c_int>,
+            link: Option<stream::Link<'_>>,
         ) -> io::Result<(ContainerExecOutcome, bool)> {
             let (
                 ipc_fd,
@@ -6922,6 +6961,7 @@ mod linux_runtime {
                 root_fd,
                 container_cgroup,
                 privilege_policy,
+                generation,
                 ctr_env,
                 ctr_workdir,
             ) = {
@@ -7005,11 +7045,13 @@ mod linux_runtime {
                     root_fd,
                     ctr.cgroup_dir.clone(),
                     ctr.privilege_policy,
+                    ctr.generation,
                     ctr.env.clone(),
                     ctr.workdir.clone(),
                 )
             };
             let _exec_guard = ExecAdmissionGuard {
+                generation,
                 state: &self.state,
                 changed: &self.changed,
                 id: input.id.clone(),
@@ -7113,22 +7155,26 @@ mod linux_runtime {
                             report_err_and_exit(err_pipe_w_fd, STAGE_WORKDIR);
                         }
 
-                        let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-                        if devnull_fd > 0 {
-                            let _ = libc::dup2(devnull_fd, 0);
-                            let _ = libc::close(devnull_fd);
-                        }
-                        if out_w_fd != 1 {
-                            let _ = libc::dup2(out_w_fd, 1);
-                            let _ = libc::close(out_w_fd);
+                        if let Some(link) = &link {
+                            link.child(out_w_fd, err_stream_w_fd, err_pipe_w_fd);
                         } else {
-                            clear_cloexec(1);
-                        }
-                        if err_stream_w_fd != 2 {
-                            let _ = libc::dup2(err_stream_w_fd, 2);
-                            let _ = libc::close(err_stream_w_fd);
-                        } else {
-                            clear_cloexec(2);
+                            let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                            if devnull_fd > 0 {
+                                let _ = libc::dup2(devnull_fd, 0);
+                                let _ = libc::close(devnull_fd);
+                            }
+                            if out_w_fd != 1 {
+                                let _ = libc::dup2(out_w_fd, 1);
+                                let _ = libc::close(out_w_fd);
+                            } else {
+                                clear_cloexec(1);
+                            }
+                            if err_stream_w_fd != 2 {
+                                let _ = libc::dup2(err_stream_w_fd, 2);
+                                let _ = libc::close(err_stream_w_fd);
+                            } else {
+                                clear_cloexec(2);
+                            }
                         }
 
                         let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -7175,7 +7221,7 @@ mod linux_runtime {
                 stdout,
                 stderr,
                 exec_us,
-            } = collect_child_io_and_wait(
+            } = stream::collect(
                 child_pid,
                 ChildPipes {
                     stdout_r,
@@ -7190,6 +7236,7 @@ mod linux_runtime {
                     timeout_ms: input.timeout_ms,
                     max_output_bytes: input.max_output_bytes,
                 },
+                link,
             )?;
 
             Ok((
@@ -7204,8 +7251,13 @@ mod linux_runtime {
         }
     }
 
-    impl ContainerOps for OsContainerRuntime {
-        fn run_container(&self, input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+    impl OsContainerRuntime {
+        fn run_container_inner(
+            &self,
+            input: &ContainerRunInput,
+            template: Option<&stream::Template>,
+            link: Option<stream::Link<'_>>,
+        ) -> io::Result<ContainerRunOutcome> {
             let total_start = Instant::now();
             {
                 let mut state = self
@@ -7232,9 +7284,9 @@ mod linux_runtime {
 
             // Optional cgroup v2 memory.max leaf — fail closed if a memory limit was requested
             // and cannot be configured.
-            let cgroup_procs_cstr = if let Some(max_bytes) = input.memory_max_bytes {
+            let cgroup_procs_cstr = if input.memory_max_bytes.is_some() || template.is_some() {
                 if let Some((leaf, procs_cstr)) =
-                    setup_cgroup_leaf("hack", &input.id, seq, Some(max_bytes))?
+                    setup_cgroup_leaf("hack", &input.id, seq, input.memory_max_bytes)?
                 {
                     guard.set_cgroup_dir(leaf);
                     Some(procs_cstr)
@@ -7270,7 +7322,10 @@ mod linux_runtime {
             let id_len = input.id.len();
             let workdir_cstr = CString::new(input.workdir.as_str())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            let privilege_policy = WorkloadPrivilegePolicy::default_unprivileged();
+            let privilege_policy =
+                template.map_or_else(WorkloadPrivilegePolicy::default_unprivileged, |t| t.policy);
+            let mounts = template.map_or(&[][..], |t| t.mounts.as_slice());
+            let prepared_mounts = prepare_bind_mounts(mounts)?;
 
             let (stdout_r, stdout_w) = create_cloexec_pipe()?;
             let (stderr_r, stderr_w) = create_cloexec_pipe()?;
@@ -7297,6 +7352,18 @@ mod linux_runtime {
                 }
             };
             register_live_mounts(&mut live_mounts, &guard.mounts, None);
+            if let Some(service) = template
+                && !service.hosts.is_empty()
+                && let Err(err) = write_container_etc_hosts(
+                    pinned_root.merged_fd(),
+                    &input.id,
+                    &service.hosts,
+                    seq,
+                )
+            {
+                guard.cleanup_with_locked_mounts(&mut live_mounts);
+                return Err(err);
+            }
             let exec_candidates = match prepare_exec_candidates(&input.argv[0], &input.env) {
                 Ok(c) => c,
                 Err(_) => {
@@ -7364,6 +7431,13 @@ mod linux_runtime {
                         err_pipe_w_fd,
                     );
                     mount_and_populate_pinned_dev(child_merged_fd, err_pipe_w_fd);
+                    if !prepared_mounts.is_empty() {
+                        apply_container_bind_mounts(
+                            child_merged_fd,
+                            &prepared_mounts,
+                            err_pipe_w_fd,
+                        );
+                    }
 
                     let monitor_self_pidfd = open_self_pidfd_for_child(err_pipe_w_fd);
                     let gpid = libc::fork();
@@ -7394,22 +7468,26 @@ mod linux_runtime {
                             report_err_and_exit(err_pipe_w_fd, STAGE_WORKDIR);
                         }
 
-                        let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-                        if devnull_fd > 0 {
-                            let _ = libc::dup2(devnull_fd, 0);
-                            let _ = libc::close(devnull_fd);
-                        }
-                        if out_w_fd != 1 {
-                            let _ = libc::dup2(out_w_fd, 1);
-                            let _ = libc::close(out_w_fd);
+                        if let Some(link) = &link {
+                            link.child(out_w_fd, err_stream_w_fd, err_pipe_w_fd);
                         } else {
-                            clear_cloexec(1);
-                        }
-                        if err_stream_w_fd != 2 {
-                            let _ = libc::dup2(err_stream_w_fd, 2);
-                            let _ = libc::close(err_stream_w_fd);
-                        } else {
-                            clear_cloexec(2);
+                            let devnull_fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                            if devnull_fd > 0 {
+                                let _ = libc::dup2(devnull_fd, 0);
+                                let _ = libc::close(devnull_fd);
+                            }
+                            if out_w_fd != 1 {
+                                let _ = libc::dup2(out_w_fd, 1);
+                                let _ = libc::close(out_w_fd);
+                            } else {
+                                clear_cloexec(1);
+                            }
+                            if err_stream_w_fd != 2 {
+                                let _ = libc::dup2(err_stream_w_fd, 2);
+                                let _ = libc::close(err_stream_w_fd);
+                            } else {
+                                clear_cloexec(2);
+                            }
                         }
 
                         let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
@@ -7422,6 +7500,15 @@ mod linux_runtime {
                             Some(monitor_self_pidfd),
                             err_pipe_w_fd,
                         );
+                        if template.is_some_and(|service| service.init) {
+                            run_container_pid1_init(
+                                err_pipe_w_fd,
+                                Some(monitor_self_pidfd),
+                                &exec_candidates,
+                                &argv_ptrs,
+                                &env_ptrs,
+                            );
+                        }
                         let _ = libc::close(monitor_self_pidfd);
 
                         exec_container_candidates(
@@ -7454,7 +7541,7 @@ mod linux_runtime {
                 stderr: stderr_buf,
                 exec_us,
                 ..
-            } = collect_child_io_and_wait(
+            } = stream::collect(
                 child_pid,
                 ChildPipes {
                     stdout_r,
@@ -7469,6 +7556,7 @@ mod linux_runtime {
                     timeout_ms: input.timeout_ms,
                     max_output_bytes: input.max_output_bytes,
                 },
+                link,
             )?;
 
             guard.cleanup();
@@ -7483,6 +7571,21 @@ mod linux_runtime {
                 exec_us,
                 total_us,
             })
+        }
+    }
+    impl ContainerOps for OsContainerRuntime {
+        fn attachment_generation(&self, id: &str, pid: u32, one_off: bool) -> io::Result<u64> {
+            stream::admit(self, id, pid, one_off)
+        }
+        fn attach(
+            &self,
+            request: &AttachedCommand,
+            peer: std::os::fd::BorrowedFd<'_>,
+        ) -> io::Result<i32> {
+            stream::launch(self, request, peer)
+        }
+        fn run_container(&self, input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+            self.run_container_inner(input, None, None)
         }
 
         fn start_container(
@@ -7931,6 +8034,7 @@ mod linux_runtime {
                 let log_reg_id = log_reg_guard.disarm();
                 let (mounts, disarmed_base, cgroup_dir) = guard.disarm();
                 let slot = PersistentContainer {
+                    template: Some(stream::Template::from_service(input, privilege_policy)),
                     generation,
                     monitor_pid,
                     monitor_pidfd,
@@ -8216,13 +8320,14 @@ mod linux_runtime {
                     },
                     Some(input.generation),
                     None,
+                    None,
                 )
                 .map(|(outcome, _timed_out)| outcome)
             })
         }
 
         fn exec_container(&self, input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
-            self.exec_container_inner(input, None, None)
+            self.exec_container_inner(input, None, None, None)
                 .map(|(outcome, _timed_out)| outcome)
         }
 
@@ -8427,7 +8532,12 @@ mod linux_runtime {
                 timeout_ms: input.timeout_ms,
                 max_output_bytes: 0,
             };
-            match self.exec_container_inner(&exec_input, Some(input.generation), cancel_peer_fd) {
+            match self.exec_container_inner(
+                &exec_input,
+                Some(input.generation),
+                cancel_peer_fd,
+                None,
+            ) {
                 Ok((outcome, timed_out)) => {
                     if let Some(exited) = inspect_after(true)? {
                         return Ok(exited);
@@ -8567,6 +8677,7 @@ mod linux_runtime {
                                 id.to_owned(),
                                 ContainerSlot::Stopping {
                                     active_execs: ctr.active_execs,
+                                    generation: ctr.generation,
                                 },
                             );
                             true
@@ -8647,6 +8758,7 @@ mod linux_runtime {
                             id.to_owned(),
                             ContainerSlot::Stopping {
                                 active_execs: ctr.active_execs,
+                                generation: ctr.generation,
                             },
                         );
                         *ctr
@@ -8695,6 +8807,7 @@ mod linux_runtime {
                                     key.clone(),
                                     ContainerSlot::Stopping {
                                         active_execs: ctr.active_execs,
+                                        generation: ctr.generation,
                                     },
                                 );
                                 true
@@ -9849,7 +9962,10 @@ mod tests {
             let mut state = runtime.state.lock().unwrap();
             state.slots.insert(
                 "db".to_owned(),
-                linux_runtime::ContainerSlot::Stopping { active_execs: 0 },
+                linux_runtime::ContainerSlot::Stopping {
+                    active_execs: 0,
+                    generation: 1,
+                },
             );
             let discard = state.record_keep_state_stop("db", rw_dir.clone(), false);
             assert!(discard.is_none());

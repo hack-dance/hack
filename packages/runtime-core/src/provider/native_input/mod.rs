@@ -110,7 +110,8 @@ impl Review {
         review.validate(scope)?;
         Ok(review)
     }
-    pub(crate) fn validate(&self, scope: Scope<'_>) -> Result<(), CandidateError> {
+    /// Check the complete reviewed provenance against an independently selected run.
+    pub fn validate(&self, scope: Scope<'_>) -> Result<(), CandidateError> {
         let provenance = &self.provenance;
         let input = &provenance.input;
         if !valid_scope(scope)
@@ -135,6 +136,15 @@ impl Review {
             return Err(refused());
         }
         Ok(())
+    }
+    /// Validate a saved startup intent against a selected workspace. The
+    /// embedded run belongs to the review. This grants no control or cleanup
+    /// authority and does not imply that a runtime ever accepted the intent.
+    pub fn validate_for_namespace(&self, namespace: &str) -> Result<(), CandidateError> {
+        self.validate(Scope {
+            namespace,
+            run: self.scope().run,
+        })
     }
     pub fn review_id(&self) -> &str {
         &self.review_id

@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { chmod, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import {
   NATIVE_AUTHORED_EXEC_VALUES_LIFETIME_SECONDS,
@@ -10,7 +17,10 @@ import {
   nativeAuthoredCommandNotRunRefusal,
   nativeOwnerPreEffectMessage,
 } from "../src/backends/native-command-lease.ts";
-import { NativeAuthoredExecSelectionUnknownError } from "../src/backends/native-exec-stale-env.ts";
+import {
+  NativeAuthoredExecSelectionUnknownError,
+  resolveNativeAuthoredExecEnvironment,
+} from "../src/backends/native-exec-stale-env.ts";
 import {
   NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE,
   NativeRuntimeRequestError,
@@ -21,6 +31,7 @@ import {
   createNativeEnvFingerprintEntry,
   saveNativeEnvFingerprint,
 } from "../src/lib/native-env-fingerprint-state.ts";
+import { runFixtureGit } from "./helpers/fixture-git.ts";
 import {
   CANARIES,
   COMMAND,
@@ -318,4 +329,58 @@ test("refusals that the values could not be passed say nothing ran and name the 
       "hack exec"
     )
   ).toBe(NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE);
+});
+
+test("missing run selection checks eligible primary-only layers by name", async () => {
+  const primary = join(parentDir(), "primary");
+  const dir = join(primary, ".hack");
+  await mkdir(dir, { recursive: true });
+  await writeFile(
+    join(dir, "hack.project.json"),
+    JSON.stringify({
+      schema_version: 1,
+      name: "fixture",
+      services: { web: { image: "web:1" } },
+    })
+  );
+  for (const args of [
+    ["init", "-b", "main"],
+    ["add", ".hack/hack.project.json"],
+    ["commit", "-m", "fixture"],
+    ["worktree", "add", "-b", "topic", "../linked"],
+  ]) {
+    expect((await runFixtureGit({ cwd: primary, args })).exitCode).toBe(0);
+  }
+  const projectRoot = join(parentDir(), "linked");
+  const scope = {
+    projectRoot,
+    projectDir: join(projectRoot, ".hack"),
+    nativeHome: join(parentDir(), "runtime"),
+    branch: "topic",
+  };
+  const resolve = () =>
+    resolveNativeAuthoredExecEnvironment({
+      scope,
+      service: "web",
+      currentReview: async () => ({ run: RUN, review: "b".repeat(64) }),
+    });
+  await writeFile(join(dir, "hack.env.qa.yaml"), "never inherited");
+  expect(await resolve()).toBeUndefined();
+  for (const name of [
+    "hack.env.Local.yaml",
+    "hack.env.qa.Local.yaml",
+    "HACK.ENV.LOCAL.YAML",
+  ]) {
+    await writeFile(join(dir, name), "invalid");
+    await expect(resolve()).rejects.toBeInstanceOf(
+      NativeAuthoredExecSelectionUnknownError
+    );
+    await rm(join(dir, name));
+  }
+  await writeFile(join(dir, "hack.env.qa.local.yaml"), "invalid");
+  await expect(resolve()).rejects.toBeInstanceOf(
+    NativeAuthoredExecSelectionUnknownError
+  );
+  process.env.CI = "true";
+  expect(await resolve()).toBeUndefined();
 });

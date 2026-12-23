@@ -678,7 +678,8 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
             | CAP_CONTAINER_MOUNTS
             | CAP_CONTAINER_LOGS
             | CAP_CONTAINER_CONFIG
-            | CAP_CONTAINER_HEALTH_TIMING,
+            | CAP_CONTAINER_HEALTH_TIMING
+            | hack_vm_protocol::CAP_CONTAINER_ATTACH,
         ALL_CAPABILITIES
     );
 

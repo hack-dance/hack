@@ -44,8 +44,8 @@ async function handleTui({
     projectOpt: args.options.project,
   });
 
-  const { runHackTui } = await import("../tui/hack-tui.ts");
-  return await runHackTui({ project });
+  const { runProjectDashboard } = await import("../ui/terminal-view.ts");
+  return await runProjectDashboard({ project });
 }
 
 async function resolveProjectForArgs(opts: {

@@ -2124,7 +2124,8 @@ linuxTest("start runs only a unit file this user controls", async () => {
       })
     ).ok
   ).toBe(true);
-  expect((await stat(unitPath)).mode & 0o777).toBe(0o644);
+  // Atomic creation honors the user's umask, including a private 0077.
+  expect((await stat(unitPath)).mode & 0o777).toBe(0o644 & ~process.umask());
   expect(await readFile(unitPath, "utf8")).toBe(unitText());
 
   // This user's unit directory, writable by the group: an automatic start

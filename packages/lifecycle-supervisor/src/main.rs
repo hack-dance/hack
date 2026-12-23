@@ -24,13 +24,13 @@
 
 mod incremental;
 mod os;
-mod protocol;
+use hack_lifecycle_supervisor::{Result, protocol, refused};
 mod storage;
 mod supervisor;
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("hack-lifecycle-supervisor 0.1.0 protocol=1 incremental=1");
+        println!("{}", hack_lifecycle_supervisor::VERSION);
         return;
     }
     if supervisor::main().is_err() {
@@ -38,10 +38,4 @@ fn main() {
         eprintln!("Lifecycle supervisor refused or failed; values omitted.");
         std::process::exit(1);
     }
-}
-
-type Result<T> = std::result::Result<T, std::io::Error>;
-
-fn refused() -> std::io::Error {
-    std::io::Error::other("Lifecycle operation refused; values omitted")
 }

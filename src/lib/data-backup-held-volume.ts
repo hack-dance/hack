@@ -37,6 +37,7 @@ import { isRecord } from "./guards.ts";
 const NO_SUCH_CONTAINER = /no such (container|object)/i;
 /** A full container ID, as `docker create` prints it. */
 const CONTAINER_ID = /^[0-9a-f]{64}$/;
+const HELPER_NONCE = /^[0-9a-f]{32}$/;
 /**
  * A random per-container label. It lets a create whose outcome is unknown
  * (the client timed out or was interrupted) find the container this run
@@ -624,8 +625,19 @@ async function findOwnCreated(opts: {
       ? { kind: "absent" }
       : { kind: "unknown" };
   }
-  const [id, nonce] = found.stdout.trim().split(" ");
-  if (id !== undefined && CONTAINER_ID.test(id) && nonce === opts.nonce) {
+  const [id, nonce, extra] = found.stdout.trim().split(" ");
+  // An empty or partial inspection cannot establish who took the name.
+  // Keep the cleanup record until we have a complete identity.
+  if (
+    id === undefined ||
+    nonce === undefined ||
+    extra !== undefined ||
+    !CONTAINER_ID.test(id) ||
+    !HELPER_NONCE.test(nonce)
+  ) {
+    return { kind: "unknown" };
+  }
+  if (nonce === opts.nonce) {
     return { kind: "found", id };
   }
   // The name is someone else's: our create under it cannot have succeeded.

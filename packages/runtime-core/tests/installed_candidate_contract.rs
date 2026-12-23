@@ -35,19 +35,28 @@ impl Drop for Fixture {
     }
 }
 
+// Runtime recovery scans the caller's process namespace. A sibling
+// fixture spawning or reaping a process during that scan can correctly
+// trigger stop_uncertain, even with a different candidate directory.
+fn run_installed(command: &mut Command) -> Output {
+    static PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+    command.output().unwrap()
+}
+
 fn invoke(binary: &Path, home: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(binary)
-        .arg("--candidate-root")
-        .arg(home)
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .env("PATH", "/nonexistent")
-        .env("HOME", cwd)
-        .env("HACK_HOME", "/must-not-be-used")
-        .env("DOCKER_HOST", "unix:///must-not-be-contacted")
-        .output()
-        .unwrap()
+    run_installed(
+        Command::new(binary)
+            .arg("--candidate-root")
+            .arg(home)
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/nonexistent")
+            .env("HOME", cwd)
+            .env("HACK_HOME", "/must-not-be-used")
+            .env("DOCKER_HOST", "unix:///must-not-be-contacted"),
+    )
 }
 
 #[test]
@@ -264,23 +273,23 @@ fn project_plan_reports_shared_start_refusals_without_runtime_effects() {
             serde_json::to_vec(&document).unwrap(),
         )
         .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_hack-native"))
-            .arg("--candidate-root")
-            .arg(&candidate)
-            .args(["project", "plan", "--project"])
-            .arg(&project)
-            .args(["--file", "compose.json", "--json"])
-            .env_clear()
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &config)
-            .env("XDG_STATE_HOME", &state)
-            .env("XDG_CACHE_HOME", &cache)
-            .env("XDG_DATA_HOME", &data)
-            .env("HACK_DAEMON_AUTOSTART_DISABLE", "1")
-            .env("HACK_NO_INTERACTIVE", "1")
-            .env("PATH", &empty_path)
-            .output()
-            .unwrap();
+        let output = run_installed(
+            Command::new(env!("CARGO_BIN_EXE_hack-native"))
+                .arg("--candidate-root")
+                .arg(&candidate)
+                .args(["project", "plan", "--project"])
+                .arg(&project)
+                .args(["--file", "compose.json", "--json"])
+                .env_clear()
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &config)
+                .env("XDG_STATE_HOME", &state)
+                .env("XDG_CACHE_HOME", &cache)
+                .env("XDG_DATA_HOME", &data)
+                .env("HACK_DAEMON_AUTOSTART_DISABLE", "1")
+                .env("HACK_NO_INTERACTIVE", "1")
+                .env("PATH", &empty_path),
+        );
         assert!(
             output.status.success(),
             "{}",

@@ -13,6 +13,7 @@ import { OMITTED_ENCRYPTED_PLACEHOLDER } from "../src/lib/project-env-config.ts"
  * `docker compose config --variables` (no engine) and skip without it.
  */
 const hasCompose =
+  Bun.which("docker") !== null &&
   Bun.spawnSync(["docker", "compose", "version"], {
     stdout: "ignore",
     stderr: "ignore",

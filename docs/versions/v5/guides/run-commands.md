@@ -19,40 +19,132 @@ Replace `web` and the command with your project's actual service and tool.
 for the same scope. The three examples report the installed Node version in three execution contexts; they
 install nothing. The host path needs Node on the host.
 
+To work in the project directory with those values, run `hack host shell --scope web`
+or `hack env shell --service web`. Both open your login shell on the host.
+The default host view converts service addresses in host and URL variables
+to loopback. Add `--target compose` to keep the container addresses and
+skip the host overrides. Exit the shell to return to your previous environment.
+
+In a terminal, press Ctrl-C to cancel the command or Ctrl-Z to suspend
+it. Run `fg` in the same shell to resume. A program can still read a
+prompt from the terminal when its standard input comes from a pipe.
+
+For a finite task with piped input, use `hack host exec --timeout 60 -- <command>`.
+The timeout is in seconds. Hack stops the command's process group and exits
+with status 124 on timeout. Without `--timeout`, there is no deadline.
+`--lifetime persistent` labels a long-running command for inspection and
+keeps it attached.
+
+Use `hack host ps` to check a host command's lifetime, CPU time and exit
+status. If the wrapper disappeared while the command is still running,
+review the process before starting a second copy. Listing commands never
+stops them.
+
 Hack options go before the command tail. After the service name or `--`, everything
 is passed through unchanged, so a child's `--json` or `--help` is never read as a
 Hack flag.
 
-On the Compose backend, `hack exec` starts `docker compose exec` with no other
-Docker call first. If the service is not running, Compose refuses, and Hack then
-adds a hint to start the stack with `hack up -d` or use `hack run`.
+For a running Compose service, foreground `hack exec` reuses the files from
+`hack up`. An ordinary request skips the initial status check. When you pin
+the copy with `--expect-compose-project`, Hack first checks that every
+matching replica belongs to this checkout, including stopped replicas.
+You can pipe data in and capture the command's output. If the service's
+environment changed since startup, Hack warns on stderr. Run
+`hack restart web` to apply the new values to `web`.
 
-`hack run` gives its new container the proxy and DNS addresses that `hack up` or
-`hack global up` recorded, with no Docker call for them. If the command fails,
-Hack checks those addresses with one `docker inspect`. If they changed (the proxy
-or DNS container was recreated outside Hack), Hack updates the setting and says
-so on stderr. It does not run your command again, because the command may have
-done some of its work before it failed. Run it again yourself if the failure
-was a name or connection error.
+Use `hack exec --branch review-work web pwd` to run a command in a
+specific Compose copy. In a linked worktree, Hack reports the selected
+branch on stderr. It updates the checkout's local usage time and leaves
+the tracked branch registry unchanged.
+
+If the command exits with status 1, Hack checks whether the service is
+running. For a stopped service, Hack suggests `hack up -d` or `hack run`.
+If the service is running, you get the command's own error. Hack never
+retries the command.
+
+For a foreground Compose task, `hack run` checks whether the selected
+service is running. If it can reuse the service's dependencies, it adds
+`--no-deps`. When the check fails or you select a different environment,
+Compose handles the dependencies. You can pipe input to the task and
+capture its output. Hack returns the task's exit code.
+
+Use `hack run --branch review-work web pwd` to run a one-off task in
+the same Compose copy. Hack prepares that branch's hostnames and records
+usage in the checkout. In a linked worktree, you can omit `--branch`.
+Hack reports the selected branch on stderr so you can pipe the task's
+output to another command.
+
+When your task uses managed environment variables, `hack run` prepares
+references for the other services too. Compose can then start a dependency
+with its own values. The generated file contains only variable names and
+references. Use `hack env explain api.PORT` to see which layer supplied `PORT`
+for the `api` service. For an encrypted layer, Hack rechecks the key
+source before launch. If you change the layer or its key while a command
+is starting, check the running service before retrying. Hack never replays
+a command after handing it to the runtime.
+
+To give a Compose task a name for a service on your host, run
+`hack internal extra-hosts set api.test host-gateway`. Check the file
+that supplied each managed alias with `hack internal extra-hosts list --origins`.
+Run `hack restart` to apply changes to containers that are already running.
+
+A one-off `hack run` uses the checkout's aliases immediately. A local value
+overrides `internal.extra_hosts` in project settings. Both take precedence
+over inherited values. The list command shows only managed files.
+In a linked checkout that
+inherits from a primary, `hack internal extra-hosts unset api.test` hides
+the managed alias here and leaves the primary file unchanged.
+
+Only services on the `hack-dev` network get the internal DNS server.
+Hack mounts your local CA read-only when available. If the combined
+trust bundle is missing, run `hack global trust` to make internal TLS
+work for tools that use the system's public roots.
+
+With internal DNS enabled and the global stack installed, `hack run`
+can use the proxy and DNS addresses that Hack recorded for the current
+Docker engine. If the record is missing or the stack has changed,
+Hack looks up both containers once before starting the task.
+
+If a task that used recorded addresses fails, Hack checks those addresses
+once. If they changed, Hack updates the override for the next invocation
+and tells you on stderr. The task keeps its original exit code. Hack never
+repeats it automatically because it may already have done some work.
+Retry it yourself if the failure was a name or connection error.
 
 ```mermaid
 ---
-title: hack exec and hack run · Docker reads before the command
+title: Compose commands with internal DNS and an installed proxy
 ---
 flowchart TD
-  E[hack exec] --> F[files up left on disk]
+  E[hack exec] --> F[Reuse stored files]
   F --> X[docker compose exec]
-  R[hack run] --> Q{trusted record?}
-  Q -- yes --> O[render override in memory]
-  Q -- no --> I[one docker inspect]
+  R[hack run] --> Q{Trusted address record?}
+  Q -- yes --> O[Prepare the override]
+  Q -- no --> I[Look up both containers]
   I --> O
   O --> RUN[docker compose run]
-  RUN -- exit 0 --> D[return exit code]
-  RUN -- fails --> C[one docker inspect]
-  C -- addresses same --> D
-  C -- addresses changed --> U[refresh override, tell user]
+  RUN -- succeeded --> D[Return task exit code]
+  RUN -- failed --> A{Used the record?}
+  A -- no --> D
+  A -- yes --> C[Check both addresses]
+  C -- unchanged --> D
+  C -- check failed --> D
+  C -- changed --> U[Update the next run]
   U --> D
 ```
+
+## Manage services in the terminal
+
+Run `hack tui`. Use the arrow keys to select a Compose service. Press
+`U` to start it detached, `D` to stop it, or `R` to restart it. The
+dashboard checks the project and service again before running the local
+command. If the selection disappears or the project changes, it cancels
+that request. Service actions are unavailable for Native and host processes.
+
+Lowercase `u`, `d` and `r` still apply to the entire project. Press `?`
+for shortcuts. Pressing `q` while the dashboard checks a service cancels
+the request. Once a command has started, `q` restores the terminal and
+waits for that command to finish.
 
 ## Browse a service's files
 
@@ -64,15 +156,25 @@ hack files cat --json --branch feature-search api /app/search.config.ts
 `files` reads the lowest-numbered running Compose replica owned by the
 selected checkout. Relative paths start in the container's working
 directory. A linked worktree selects its branch instance the same way as
-`hack exec`. To choose another checkout, pass `--path <checkout>`.
+`hack exec`. To choose another checkout, pass `--path <checkout>`. A saved
+launch keeps its environment selection if you change the project default.
+If you pass `--expect-compose-project` and the project name or recorded
+Docker connection has changed, refresh the listing before reading files.
 
-Both commands return a `hack.files.v1` success envelope. The `entry` describes
-the resolved target. For directory listings, `entries` includes direct
+Without `--json`, `ls` prints each source and a quoted name, separated by
+a tab. `cat` writes text exactly as stored, including the final newline if
+present. Use `--json` for binary files and files larger than 64 KiB.
+
+With `--json`, both commands return a `hack.files.v1` success envelope.
+The `entry` describes the resolved target. For directory listings,
+`entries` includes direct
 children, including dotfiles. Each entry has a `source` of `worktree`,
 `volume` or `container`. The deepest actual mount determines the source.
 Worktree entries also carry `hostPath` for the corresponding checkout path.
 Files read through an SSH or TCP Docker endpoint stay in the container or
-its named volumes.
+its named volumes. Listings are limited to 2,000 children. If the listing
+exceeds the limit, the command fails without returning a partial list.
+
 `cat` returns the first 64 KiB with an `encoding` of `utf8` or `base64` and sets
 `truncated` if there are more bytes. These commands use `sh`, `readlink`,
 `stat`, `timeout` and `head` in the container.
@@ -183,16 +285,29 @@ commands such as migrations, which need their own project-specific checks.
 
 ## Native backend (beta)
 
+For native-format projects, check `hack ps` for the same project and branch.
+If startup is pending, `hack exec` and `hack run` refuse the command before
+it starts. Wait for the project to reach Ready before trying again.
+
+If your project has env files and Hack cannot find the startup selection
+for this run, the command did not run. Retry in a moment if the
+project just started. Otherwise, run `hack restart` and retry your command.
+
 On the native backend, `hack exec <service> -- /bin/sh` opens an interactive
 session when stdin and stdout are terminals. Otherwise, or with
 `HACK_NO_INTERACTIVE=1`, it runs the command once with closed stdin. Name the
-shell yourself; Hack never adds one. Native `exec` refuses
-`--env`. Native `run` accepts only the overlay the project started with and
-refuses any other. Both use that overlay. For a project with a native project
-document, `exec` and `run` also get the service's env values and secrets, as the
-service process does, and never another service's. A one-off `run` has
-closed stdin and no terminal. It refuses a service with source or data mounts or
-env files, and says nothing ran. If the service's env values changed since
-`hack up`, or the project was started by an earlier Hack, `exec` and `run` refuse
-and ask you to run `hack down`, then `hack up`. See
+shell yourself; Hack never adds one. Native `exec` refuses `--env`. With a native project
+document, `exec` and `run` use the overlay and profiles recorded for the
+running service. Omit `--env`. A native Compose-file `run` accepts only
+the overlay used at startup.
+
+For a native project document, each new command gets the current values
+and secrets selected for that service. Changing a value leaves the
+running process unchanged. After `exec`, Hack warns if the values differ
+from those at startup. Run `hack restart` to update the service.
+
+A one-off `run` has closed stdin and no terminal. It refuses a service
+with source or data mounts or env files. If the service now needs managed
+values but started without an env launcher, or the launcher is incompatible,
+run `hack down` and then `hack up` before retrying. See
 [Native authored commands](../../reference/native-authored-commands.md).

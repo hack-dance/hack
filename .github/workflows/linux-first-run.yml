@@ -17,6 +17,10 @@ on:
       - 'tests/linux-v4-upgrade-qualification.test.ts'
       - 'docs/qualification/v4-upgrade.md'
       - 'scripts/build-release.ts'
+      - 'scripts/build-rust-cli.ts'
+      - 'scripts/setup-cli-zig.sh'
+      - 'packages/hack-cli/**'
+      - 'src/lib/cli-executable.ts'
       - 'scripts/build-*-candidate.sh'
       - 'scripts/build-config-compiler.ts'
       - 'scripts/build-lifecycle-supervisor.ts'
@@ -77,6 +81,7 @@ jobs:
         with:
           bun-version: "1.4.4"
       - uses: dtolnay/rust-toolchain@1.97.1
+      - run: bash scripts/setup-cli-zig.sh
       - run: bun install --frozen-lockfile
       - name: Build CLI and helpers
         run: |
@@ -152,6 +157,10 @@ jobs:
                   src/lib/install-companions.ts | \
                   src/lib/upgrade-*.ts | \
                   scripts/build-release.ts | \
+                  scripts/build-rust-cli.ts | \
+                  scripts/setup-cli-zig.sh | \
+                  packages/hack-cli/* | \
+                  src/lib/cli-executable.ts | \
                   scripts/build-config-compiler.ts | \
                   scripts/build-lifecycle-supervisor.ts | \
                   scripts/install* | \

@@ -49,6 +49,33 @@ pub(super) fn load_inspection(
     Ok((receipt, root))
 }
 
+/// A checkout can lose its run mapping without releasing the pool's data.
+/// Use the same bounded, private inventory and journal validation as recovery.
+pub(in crate::provider::graph) fn has_history(
+    candidate: &Candidate,
+    namespace: &str,
+) -> Result<bool, CandidateError> {
+    for (root, limit) in [
+        (
+            candidate.state_root.join("run/native-graphs"),
+            storage_inventory::RUN_LIMIT,
+        ),
+        (parent(candidate), LIMIT),
+    ] {
+        if journal::directory_absent(candidate, &root)? {
+            continue;
+        }
+        state::check_private_directory(&root)?;
+        for run in storage_inventory::bounded_runs(&root, limit)? {
+            let (receipt, _) = journal::load_at(candidate, &run, None, root.join(&run))?;
+            if receipt.review.scope().namespace == namespace {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn eligible(receipt: &Receipt) -> bool {
     // Persistent confirmation reopens a verifier pinned to the active path.
     // Its journal also fences later data enrollment.

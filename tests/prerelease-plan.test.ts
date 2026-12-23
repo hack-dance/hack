@@ -13,7 +13,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractArchive } from "../scripts/installer/bundle.ts";
 import { digest } from "../scripts/installer/integrity.ts";
-import { CLI_COMPILE_DEFINE_ARGS } from "../scripts/lib/cli-compile-define.ts";
 import { packageNativeStorageTool } from "../scripts/package-native-storage-tool.ts";
 import {
   CONFIG_COMPILER_PAYLOAD,
@@ -1045,6 +1044,9 @@ async function fixture(root: string) {
         ? JSON.stringify(prereleaseMetadata(input))
         : `fixture ${name}\n`;
     await Bun.write(join(bundle, name), value);
+    if (name === "hack-cli" || name === "hack-cli-compat") {
+      await chmod(join(bundle, name), 0o755);
+    }
   }
   // Mirror scripts/build-native-candidate.sh: chmod 500, then the real manifest writer.
   await writeFile(join(bundle, NATIVE_STORAGE_TOOL_FILE), storageToolBytes(), {
@@ -1130,6 +1132,7 @@ test("packages and extracts the supervisor extension with executable mode", asyn
       "synthetic supervisor\n",
       { mode: 0o755 }
     );
+    await chmod(join(bundle, "hack-lifecycle-supervisor"), 0o755);
     await Bun.write(
       join(bundle, "SHA256SUMS"),
       await renderChecksums({
@@ -1183,6 +1186,7 @@ test("packages and extracts the complete VMM payload with exact modes and refuse
       "synthetic supervisor\n",
       { mode: 0o755 }
     );
+    await chmod(join(bundle, "hack-lifecycle-supervisor"), 0o755);
     const allNames = [
       ...PRERELEASE_PAYLOAD,
       "hack-lifecycle-supervisor",
@@ -1865,6 +1869,7 @@ test("registered Release routes explicit prerelease to the same-commit reusable 
       {
         if?: string;
         uses?: string;
+        with?: Record<string, string>;
         secrets?: Record<string, string>;
         steps?: Array<{ run?: string }>;
       }
@@ -1873,6 +1878,15 @@ test("registered Release routes explicit prerelease to the same-commit reusable 
   expect(release.on.workflow_dispatch.inputs.channel?.default).toBe("stable");
   expect(release.on.workflow_dispatch.inputs.publish_prerelease?.default).toBe(
     false
+  );
+  expect(
+    release.on.workflow_dispatch.inputs.accept_compat_manager_step
+  ).toMatchObject({
+    type: "boolean",
+    default: false,
+  });
+  expect(release.jobs.prerelease?.with?.accept_compat_manager_step).toBe(
+    "${{ inputs.accept_compat_manager_step }}"
   );
   expect(release.on.push.tags).toEqual(["v*", "!v*-*", "!v*\\+*"]);
   expect(release.jobs.prerelease?.uses).toBe(
@@ -1911,6 +1925,21 @@ test("registered Release routes explicit prerelease to the same-commit reusable 
     >;
   };
   expect(prerelease.on.workflow_call.inputs.publish?.default).toBe(false);
+  expect(
+    prerelease.on.workflow_call.inputs.accept_compat_manager_step
+  ).toMatchObject({
+    type: "boolean",
+    default: false,
+  });
+  for (const id of ["build-linux", "build"]) {
+    const steps = prerelease.jobs[id]?.steps.filter(
+      (step) => step.run === "bun scripts/check-prerelease-upgrade.ts"
+    );
+    expect(steps).toHaveLength(1);
+    expect(steps?.[0]?.env?.HACK_PRERELEASE_ACCEPT_MANAGER_STEP).toBe(
+      "${{ inputs.accept_compat_manager_step && '1' || '0' }}"
+    );
+  }
   expect(prerelease.jobs.plan?.permissions.contents).toBe("read");
   expect(prerelease.jobs.build?.permissions.contents).toBe("read");
   expect(prerelease.jobs.publish?.environment).toBe("v5-prerelease");
@@ -2023,7 +2052,6 @@ test("compiled CLI reports the embedded candidate version and ordinary source re
         "build",
         join(import.meta.dir, "..", "index.ts"),
         "--compile",
-        ...CLI_COMPILE_DEFINE_ARGS,
         "--define",
         '__HACK_BUILD_VERSION__="5.0.0-next.22"',
         "--outfile",
@@ -2227,7 +2255,7 @@ test("installer accepts exactly the versioned bundle contract with the packaged 
         "    return False",
         "print(json.dumps({",
         "    'accepted': sorted(m.payload_inventory(names | {'SHA256SUMS'})),",
-        "    'top_level': sorted(m.PAYLOAD | m.COMPILER_PAYLOAD | m.STORAGE_TOOL_PAYLOAD | m.SUPERVISOR_PAYLOAD | m.VMM_PAYLOAD),",
+        "    'top_level': sorted(m.PAYLOAD | m.COMPILER_PAYLOAD | m.STORAGE_TOOL_PAYLOAD | m.HELPER_PAYLOAD | m.VMM_PAYLOAD),",
         "    'member_ceiling': m.MAX_ARCHIVE_MEMBERS,",
         "    'modes': {name: m.payload_mode(name) for name in sorted(names)},",
         "    'foreign_refused': refused(names | {'SHA256SUMS', 'native-storage-tool.sig'}),",
@@ -2302,6 +2330,31 @@ function prereleaseGuide() {
 }
 
 describe("published support list", () => {
+  test("the Rust bundle tells older channels how to replace the manager safely", () => {
+    const notes = (n: number) =>
+      prereleaseNotes(
+        createPrereleasePlan({
+          ...input,
+          version: `5.0.0-next.${n}`,
+          publish: "true",
+        })
+      );
+    expect(notes(38)).not.toContain("hack-cli-compat");
+    for (const n of [39, 40]) {
+      const text = notes(n);
+      for (const term of [
+        "hack-cli-compat",
+        "5.0.0-next.38 manager or an earlier one",
+        "upgrade-manager",
+        "INSTALLER-SHA256SUMS",
+        "SHA256SUMS-linux",
+        `/blob/v5.0.0-next.${n}/docs/guides/candidate-install.md#rollback-recovery-and-replacing-the-manager`,
+      ]) {
+        expect(text).toContain(term);
+      }
+    }
+  });
+
   test("next.17 release notes include the env breaking change, migration commands and preserved-key fix", () => {
     const notes = prereleaseNotes(
       createPrereleasePlan({

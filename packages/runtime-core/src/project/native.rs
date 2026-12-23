@@ -1,4 +1,5 @@
 //! Pure native compiler output to dependency IR. No provider, filesystem or receipt effects.
+pub mod builds;
 use super::execution::{Condition, Graph, Service};
 use crate::CandidateError;
 use hack_config_compiler::{
@@ -58,7 +59,7 @@ pub struct NativeInputs {
     pub storage: BTreeSet<String>,
     /// Closed authored two-bridge topology. Omission retains the implicit outbound bridge.
     pub topology: Option<NetworkTopology>,
-    /// Ephemeral finite host intent retained for the frontend owner; never serialized.
+    /// Frontend-owned host intent. Never serialized or lowered to the guest.
     pub host: Option<hack_config_compiler::host::HostConfig>,
     /// Destination keys only; values cannot enter public engine configuration or receipts.
     pub managed_environment: ManagedValues,
@@ -196,6 +197,9 @@ fn policy_hash(plan: &Plan, bindings: &EnvironmentPlan) -> Result<String, Candid
 /// Authored process and public environment, not a provider create request or durable plan.
 /// Omitted image defaults and explicitly empty entrypoints remain distinguishable.
 pub struct WorkloadInputs {
+    /// Only the direct adapter can receive an unresolved build. No registry
+    /// reference is available until its checked build selects an image.
+    pub(crate) direct_build: Option<builds::DirectBuild>,
     pub kind: WorkloadKind,
     pub image: String,
     pub command: Option<Vec<String>>,
@@ -206,6 +210,8 @@ pub struct WorkloadInputs {
     pub working_directory: Option<String>,
     pub source_mount: Option<SourceMount>,
     pub environment: BTreeMap<String, String>,
+    /// Aliases required by this workload's compiler-selected service URLs.
+    pub service_hosts: BTreeSet<String>,
     pub readiness: Option<ExecReadiness>,
     pub mounts: Vec<StorageMount>,
 }
@@ -481,7 +487,16 @@ fn entrypoint(value: Entrypoint) -> Result<Vec<String>, CandidateError> {
     })
 }
 
-fn workload(value: Workload, kind: WorkloadKind) -> Result<WorkloadInputs, CandidateError> {
+fn workload(
+    mut value: Workload,
+    kind: WorkloadKind,
+    direct: bool,
+) -> Result<WorkloadInputs, CandidateError> {
+    let direct_build = if direct {
+        builds::take(&mut value)?
+    } else {
+        None
+    };
     if value.build.is_some()
         || value.pull_policy.is_some()
         || (value.entrypoint.is_some() && value.command.is_none())
@@ -560,7 +575,12 @@ fn workload(value: Workload, kind: WorkloadKind) -> Result<WorkloadInputs, Candi
         .transpose()?;
     Ok(WorkloadInputs {
         kind,
-        image: value.image.ok_or_else(refused)?,
+        image: if direct_build.is_some() {
+            String::new()
+        } else {
+            value.image.ok_or_else(refused)?
+        },
+        direct_build,
         command: value.command.map(command).transpose()?,
         entrypoint: value.entrypoint.map(entrypoint).transpose()?,
         init: value.init,
@@ -569,6 +589,7 @@ fn workload(value: Workload, kind: WorkloadKind) -> Result<WorkloadInputs, Candi
         working_directory: value.working_directory,
         source_mount,
         environment: BTreeMap::new(),
+        service_hosts: BTreeSet::new(),
         readiness,
         mounts,
     })
@@ -585,7 +606,7 @@ pub fn compile(options: CompileOptions<'_>) -> Result<NativeInputs, CandidateErr
             options.request,
             options.profiles,
             Some(options.managed_values),
-            None,
+            Consumer::Pool(None),
             None,
         )
     })
@@ -601,7 +622,7 @@ pub(crate) fn review_inputs(
     request: &[u8],
     profiles: &[String],
 ) -> Result<NativeInputs, CandidateError> {
-    compile_inputs(request, profiles, None, None, None)
+    compile_inputs(request, profiles, None, Consumer::Pool(None), None)
 }
 
 /// Admits the one supported route shape (see [`route_intent`]) into
@@ -625,7 +646,7 @@ pub(crate) fn compile_routed(
             options.request,
             options.profiles,
             Some(options.managed_values),
-            None,
+            Consumer::Pool(None),
             Some(permit),
         )
     })
@@ -636,7 +657,7 @@ pub(crate) fn review_routed(
     profiles: &[String],
     permit: &RoutePermit,
 ) -> Result<NativeInputs, CandidateError> {
-    compile_inputs(request, profiles, None, None, Some(permit))
+    compile_inputs(request, profiles, None, Consumer::Pool(None), Some(permit))
 }
 
 /// Issued only after the tagged frontend source permit has been verified.
@@ -661,7 +682,40 @@ impl FrontendHooks {
             processes,
         }
     }
+
+    pub(crate) fn direct(semantic: &str, processes: Option<Vec<String>>) -> Self {
+        Self {
+            semantic_hash: semantic.into(),
+            processes,
+        }
+    }
 }
+/// The Direct VM installs service aliases in the guest. A pool request
+/// cannot use that address space, even with the same set of hooks.
+enum Consumer<'a> {
+    Pool(Option<&'a FrontendHooks>),
+    Direct(Option<&'a FrontendHooks>),
+}
+
+/// Pure review passes no managed values. Launch recompiles under the
+/// selected lease and the process receipt for this run.
+pub(crate) fn direct_inputs(
+    request: &[u8],
+    profiles: &[String],
+    managed: Option<&ManagedValues>,
+    hooks: Option<&FrontendHooks>,
+    publish: bool,
+) -> Result<NativeInputs, CandidateError> {
+    let permit = publish.then(RoutePermit::publishing_owner);
+    compile_inputs(
+        request,
+        profiles,
+        managed,
+        Consumer::Direct(hooks),
+        permit.as_ref(),
+    )
+}
+
 pub(crate) fn compile_frontend(
     options: CompileOptions<'_>,
     hooks: &FrontendHooks,
@@ -670,7 +724,7 @@ pub(crate) fn compile_frontend(
         options.request,
         options.profiles,
         Some(options.managed_values),
-        Some(hooks),
+        Consumer::Pool(Some(hooks)),
         None,
     )
 }
@@ -679,11 +733,11 @@ pub(crate) fn review_frontend(
     profiles: &[String],
     hooks: &FrontendHooks,
 ) -> Result<NativeInputs, CandidateError> {
-    compile_inputs(request, profiles, None, Some(hooks), None)
+    compile_inputs(request, profiles, None, Consumer::Pool(Some(hooks)), None)
 }
 /// [`compile_frontend`] for a hook owner that also publishes the project's
 /// one route (HACK-2947). The hook capability and the route permit are
-/// checked independently; a capability with host processes refuses.
+/// checked independently. A pool process permit cannot publish a route.
 pub(crate) fn compile_frontend_routed(
     options: CompileOptions<'_>,
     hooks: &FrontendHooks,
@@ -693,7 +747,7 @@ pub(crate) fn compile_frontend_routed(
         options.request,
         options.profiles,
         Some(options.managed_values),
-        Some(hooks),
+        Consumer::Pool(Some(hooks)),
         Some(permit),
     )
 }
@@ -704,7 +758,13 @@ pub(crate) fn review_frontend_routed(
     hooks: &FrontendHooks,
     permit: &RoutePermit,
 ) -> Result<NativeInputs, CandidateError> {
-    compile_inputs(request, profiles, None, Some(hooks), Some(permit))
+    compile_inputs(
+        request,
+        profiles,
+        None,
+        Consumer::Pool(Some(hooks)),
+        Some(permit),
+    )
 }
 
 #[cfg(test)]
@@ -723,9 +783,13 @@ fn compile_inputs(
     request: &[u8],
     profiles: &[String],
     managed_values: Option<&ManagedValues>,
-    frontend: Option<&FrontendHooks>,
+    consumer: Consumer<'_>,
     publishing: Option<&RoutePermit>,
 ) -> Result<NativeInputs, CandidateError> {
+    let (frontend, direct) = match consumer {
+        Consumer::Pool(hooks) => (hooks, false),
+        Consumer::Direct(hooks) => (hooks, true),
+    };
     let PlanResult::Success {
         plan,
         semantic_hash,
@@ -774,7 +838,7 @@ fn compile_inputs(
         });
     if source_bearing
         && (!matches!(&plan.source.mode, SourceMode::HostMounted)
-            || !plan.storage.is_empty()
+            || (!direct && !plan.storage.is_empty())
             || topology.is_some())
     {
         return Err(refused());
@@ -782,12 +846,14 @@ fn compile_inputs(
     if topology.is_some() && !plan.storage.is_empty() {
         return Err(refused());
     }
-    // Only a publishing owner admits a route, and only the one supported shape;
-    // any other routing refuses here before a private copy is made. A hook
-    // owner may publish too (HACK-2947); an owner with host processes may not.
-    if publishing.is_some() && frontend.is_some_and(|owner| owner.processes.is_some()) {
-        return Err(refused());
-    }
+    // The Direct VM owner holds the branch lease through process startup
+    // and publishes the guest route after checking the matching run.
+    // Direct installs read-only host shares and per-worktree volumes
+    // separately. The per-workload check still rejects mixing them on
+    // one service. Pool process permits cover none of those resources.
+    // Host bindings are local to host commands, never guest endpoints.
+    let host_lifecycle = frontend
+        .is_some_and(|owner| owner.processes.is_some() || (direct && plan.host_bindings.is_some()));
     let route = match publishing {
         Some(_) => route_intent(&plan, routing_resolution.as_deref())?,
         None => None,
@@ -797,7 +863,7 @@ fn compile_inputs(
         || !plan.secrets.is_empty()
         || plan.routes.is_some() != route.is_some()
         || plan.open.is_some()
-        || (plan.host_bindings.is_some() && frontend.is_none_or(|owner| owner.processes.is_none()))
+        || (plan.host_bindings.is_some() && !host_lifecycle)
         || (plan.host.is_some() && frontend.is_none())
     {
         return Err(refused());
@@ -814,8 +880,10 @@ fn compile_inputs(
                             != names.iter().collect::<Vec<_>>()
                     }
                 })
-            || (frontend.processes.is_some()
-                && (source_bearing || !plan.storage.is_empty() || topology.is_some()))
+            || (host_lifecycle
+                && (topology.is_some()
+                    || (!direct && (source_bearing || !plan.storage.is_empty()))
+                    || (publishing.is_some() && (!direct || route.is_none()))))
             || environment_plan
                 .host
                 .iter()
@@ -823,7 +891,7 @@ fn compile_inputs(
                 .any(|hook| {
                     hook.bindings.values().any(|binding| match binding {
                         EnvironmentBinding::Endpoint { reference, target } => {
-                            frontend.processes.is_none() || !host_endpoint(reference, target)
+                            !host_lifecycle || !host_endpoint(reference, target)
                         }
                         _ => false,
                     })
@@ -836,6 +904,7 @@ fn compile_inputs(
         return Err(refused());
     }
     let mut graph = BTreeMap::new();
+    let services = direct.then(|| plan.services.keys().cloned().collect::<Vec<_>>());
     let mut workloads = BTreeMap::new();
     // Validate every fallible workload/binding/graph condition before copying any
     // private value. A later refusal must not leave partially accumulated copies.
@@ -867,7 +936,7 @@ fn compile_inputs(
                 WorkloadKind::Service if value.readiness.is_some() => Condition::Healthy,
                 WorkloadKind::Service => Condition::Started,
             };
-            let mut inputs = workload(value, kind.clone())?;
+            let mut inputs = workload(value, kind.clone(), direct)?;
             let bindings = environment_plan
                 .workloads
                 .get(&name)
@@ -909,7 +978,12 @@ fn compile_inputs(
                             .environment
                             .insert(destination.clone(), value.clone());
                     }
-                    EnvironmentBinding::Endpoint { .. } => return Err(refused()),
+                    EnvironmentBinding::Endpoint { target, .. } => {
+                        let names = services.as_deref().ok_or_else(refused)?;
+                        let (alias, url) = service_url(target, names)?;
+                        inputs.service_hosts.insert(alias);
+                        inputs.environment.insert(destination.clone(), url);
+                    }
                 }
             }
             if private.is_some_and(|values| values.keys().collect::<BTreeSet<_>>() != source_keys) {
@@ -969,6 +1043,43 @@ fn compile_inputs(
         route,
         image_pins_hash: None,
     })
+}
+
+/// Only the selected service names are installed as loopback aliases by
+/// the Direct guest. A numeric URL host may be parsed as an IP literal.
+fn service_url(
+    target: &hack_config_compiler::endpoint::EndpointTarget,
+    services: &[String],
+) -> Result<(String, String), CandidateError> {
+    use hack_config_compiler::endpoint::{EndpointProtocol, EndpointTarget};
+    let EndpointTarget::Service {
+        name,
+        port,
+        protocol,
+    } = target
+    else {
+        return Err(refused());
+    };
+    let scheme = match protocol {
+        EndpointProtocol::Http => "http",
+        EndpointProtocol::Https => "https",
+        EndpointProtocol::Tcp => return Err(refused()),
+    };
+    if *port == 0
+        || !hack_vm_protocol::is_valid_container_host(name)
+        || name.contains('.')
+        || name.eq_ignore_ascii_case("localhost")
+        || name.bytes().all(|c| c.is_ascii_digit())
+        || (name.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("0x"))
+            && name[2..].bytes().all(|c| c.is_ascii_hexdigit()))
+        || !services.contains(name)
+        || services
+            .iter()
+            .any(|other| other != name && other.eq_ignore_ascii_case(name))
+    {
+        return Err(refused());
+    }
+    Ok((name.clone(), format!("{scheme}://{name}:{port}")))
 }
 
 fn host_endpoint(

@@ -155,6 +155,40 @@ impl TryFrom<ReceiptWire> for Receipt {
     }
 }
 impl Receipt {
+    /// Select a saved Ready run for an observation. This validates the full
+    /// journal and compiler binding, then independently checks the caller's
+    /// checkout and branch namespace. It conveys no recovery or stop authority.
+    pub fn ready_run(&self, namespace: &str) -> Result<&str, CandidateError> {
+        let scope = self.review.scope();
+        self.validate(scope.run, &self.owner)?;
+        if scope.namespace != namespace
+            || self.phase != Phase::ReadyObserved
+            || self.failure.is_some()
+            || self
+                .resources
+                .values()
+                .any(|resource| resource.id.is_none())
+        {
+            return Err(refused());
+        }
+        Ok(scope.run)
+    }
+
+    /// Bind an authenticated live read to the project receipt selected by the
+    /// CLI. Routing, like membership, cannot change during an observation.
+    pub fn verify_observation(&self, saved: &Self) -> Result<(), CandidateError> {
+        saved.ready_run(self.review.scope().namespace)?;
+        self.check_binding(saved)?;
+        if self
+            .resources
+            .iter()
+            .any(|(key, resource)| resource.routing != saved.resources[key].routing)
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
     /// Mutable phases and terminal evidence may advance; admitted identity cannot.
     pub(super) fn check_binding(&self, expected: &Self) -> Result<(), CandidateError> {
         self.validate(expected.review.scope().run, &expected.owner)?;
@@ -195,9 +229,14 @@ impl Receipt {
     pub fn owner(&self) -> &str {
         &self.owner
     }
-    #[cfg(target_os = "macos")]
-    pub(in crate::provider) fn boot(&self) -> &str {
+    /// Boot of this journal, including after the foreground owner exits.
+    pub fn boot(&self) -> &str {
         &self.boot
+    }
+    /// The service goals admitted with this run. These are historical
+    /// requirements, never evidence that any service is still running.
+    pub fn readiness(&self) -> &BTreeMap<String, Condition> {
+        &self.readiness
     }
     pub fn resources(&self) -> &BTreeMap<String, Resource> {
         &self.resources

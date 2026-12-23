@@ -263,27 +263,26 @@ function diskSentence(
     return `Free disk is ${free}; the research profile needs ${required} free.`;
   }
   if (reason.basis !== NATIVE_ADMISSION_NEW_POOL) {
-    return `Free disk is ${free}; a native start with the VM in place needs ${required} free.`;
+    return `Free disk is ${free}. Starting the existing pool needs ${required} free.`;
   }
   const later = reason.existingPoolRequiredBytes;
   if (later === undefined) {
-    return `Free disk is ${free}; the first native start needs ${required} free.`;
+    return `Free disk is ${free}. The first pool start needs ${required} free.`;
   }
-  return `Free disk is ${free}; the first native start needs ${required} free (${nativeAdmissionRequired(reason.requiredBytes - later)} for the VM's disks plus a ${nativeAdmissionRequired(later)} reserve), and later starts with the VM in place need ${nativeAdmissionRequired(later)}.`;
+  return `Free disk is ${free}. The first pool start needs ${required} free (${nativeAdmissionRequired(reason.requiredBytes - later)} for the VM's disks plus a ${nativeAdmissionRequired(later)} reserve), and later starts with the VM in place need ${nativeAdmissionRequired(later)}.`;
 }
 
 const PRESSURE_SENTENCES: Readonly<
   Record<NativeAdmissionPressureState, string>
 > = {
-  critical:
-    "macOS reports critical memory pressure; a native start needs it to ease first.",
+  critical: "macOS reports critical memory pressure.",
   warning:
-    "macOS reports memory pressure at the warning level; this profile needs normal pressure.",
+    "macOS reports elevated memory pressure. This profile requires normal pressure.",
   unknown:
-    "macOS memory pressure could not be read; a native start needs a known level.",
+    "Hack could not read the memory pressure level required by this profile.",
 };
 
-/** One sentence for one reason, with its numbers. */
+/** Describe one refusal using only its known fields and byte counts. */
 export function nativeAdmissionReasonSentence(
   reason: NativeAdmissionReason
 ): string {
@@ -293,7 +292,7 @@ export function nativeAdmissionReasonSentence(
     case "memory":
       return reason.basis === "raw-free-pages"
         ? `Free memory is ${nativeAdmissionObserved(reason.availableBytes)}; the research profile needs ${nativeAdmissionRequired(reason.requiredBytes)}.`
-        : `Available memory is ${nativeAdmissionObserved(reason.availableBytes)} (free plus file cache); a native start needs ${nativeAdmissionRequired(reason.requiredBytes)}.`;
+        : `Available memory is ${nativeAdmissionObserved(reason.availableBytes)} (free plus file cache). The pool needs ${nativeAdmissionRequired(reason.requiredBytes)}.`;
     case "memory_pressure":
       return PRESSURE_SENTENCES[reason.state];
     case "load":
@@ -301,15 +300,15 @@ export function nativeAdmissionReasonSentence(
     case "disk":
       return diskSentence(reason);
     case "thermal":
-      return "macOS reports a thermal or performance warning; a native start needs none.";
+      return "macOS reports a thermal or performance warning.";
     case "swap":
-      return "macOS swapped memory out while the start was being checked; a native start needs a host that is not swapping.";
+      return "macOS swapped memory out during the startup check.";
     default:
       return reason satisfies never;
   }
 }
 
-/** Every reason of a refusal, one sentence each, in the runtime's order. */
+/** Describe each reason in the runtime's order. */
 export function nativeAdmissionRefusalText(
   refusal: NativeAdmissionRefusal
 ): string {

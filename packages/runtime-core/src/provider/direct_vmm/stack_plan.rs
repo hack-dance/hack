@@ -80,6 +80,20 @@ pub struct ServiceHealthTiming {
     pub start_interval_ms: Option<u64>,
 }
 
+/// Native plans distinguish route availability from an explicit health check.
+/// Keep the original bare path representation for standalone stack manifests.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StackHttpProbe {
+    /// GET / for a routed service with no authored HTTP health check.
+    Route(String),
+    /// The project's explicit HTTP health endpoint.
+    Health(String),
+    /// A pre-policy or standalone stack probe with its original semantics.
+    #[serde(untagged)]
+    Legacy(String),
+}
+
 /// High-level Compose service specification evaluated for direct `hack-vmm` execution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DirectVmmServiceSpec {
@@ -118,7 +132,7 @@ pub struct DirectVmmServiceSpec {
     #[serde(default)]
     pub ports: Vec<PortForwardMapping>,
     #[serde(default)]
-    pub health_http_path: Option<String>,
+    pub health_http_path: Option<StackHttpProbe>,
     #[serde(default)]
     pub health_exec_argv: Option<Vec<String>>,
     /// Optional Compose healthcheck timing (`timeout_ms`, `interval_ms`, `retries`,
@@ -129,6 +143,9 @@ pub struct DirectVmmServiceSpec {
     pub wait_for_exit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_signal: Option<String>,
+    /// Explicit graceful stop interval. Omitted services use the VMM default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_grace_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub init: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -164,7 +181,7 @@ pub struct CompiledStackService {
     pub depends_on: Vec<String>,
     pub ports: Vec<PortForwardMapping>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub health_http_path: Option<String>,
+    pub health_http_path: Option<StackHttpProbe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_exec_argv: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +190,9 @@ pub struct CompiledStackService {
     pub wait_for_exit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_signal: Option<String>,
+    /// Explicit graceful stop interval. Omitted services use the VMM default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_grace_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub init: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -491,13 +511,20 @@ fn resolve_service_workdir(
     "/".to_owned()
 }
 
-fn validate_service_health_timing(svc: &DirectVmmServiceSpec) -> Result<(), String> {
+pub(crate) fn validate_service_health_timing(svc: &DirectVmmServiceSpec) -> Result<(), String> {
     const MIN_TIMEOUT_MS: u64 = 50;
     const MIN_INTERVAL_MS: u64 = 10;
     const MAX_DURATION_MS: u64 = 600_000;
     const MIN_RETRIES: u32 = 1;
     const MAX_RETRIES: u32 = 100;
 
+    if matches!(&svc.health_http_path, Some(StackHttpProbe::Route(path)) if path != "/" || svc.health_timing.is_some() || svc.health_exec_argv.is_some())
+    {
+        return Err(format!(
+            "service '{}' needs GET / without an explicit health check for inferred route readiness",
+            svc.id
+        ));
+    }
     let Some(timing) = svc.health_timing.as_ref() else {
         return Ok(());
     };
@@ -566,6 +593,15 @@ fn resolve_service_stop_signal(
     svc: &DirectVmmServiceSpec,
     defaults: Option<&OciImageDefaults>,
 ) -> Result<Option<String>, String> {
+    if svc
+        .stop_grace_ms
+        .is_some_and(|ms| ms > hack_vm_protocol::MAX_CONTAINER_GRACE_MS)
+    {
+        return Err(format!(
+            "service '{}' exceeds the container stop grace limit",
+            svc.id
+        ));
+    }
     if let Some(raw) = svc.stop_signal.as_deref() {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -809,6 +845,7 @@ fn compile_stack_manifest_inner(
             health_timing: svc.health_timing.clone(),
             wait_for_exit: svc.wait_for_exit,
             stop_signal,
+            stop_grace_ms: svc.stop_grace_ms,
             init: svc.init,
             mounts: svc.mounts.clone(),
             user,
@@ -983,11 +1020,12 @@ mod tests {
                     host_port: 18080,
                     guest_port: 3000,
                 }],
-                health_http_path: Some("/health".to_owned()),
+                health_http_path: Some(StackHttpProbe::Health("/health".into())),
                 health_exec_argv: None,
                 health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: true,
                 mounts: vec![ServiceMountSpec {
                     source: "/src".to_owned(),
@@ -1021,6 +1059,7 @@ mod tests {
                 }),
                 wait_for_exit: false,
                 stop_signal: Some("SIGINT".to_owned()),
+                stop_grace_ms: Some(1_250),
                 init: false,
                 mounts: Vec::new(),
                 extra_hosts: Vec::new(),
@@ -1065,12 +1104,33 @@ mod tests {
             })
         );
         assert_eq!(consumed.services[0].stop_signal.as_deref(), Some("SIGINT"));
+        assert_eq!(consumed.services[0].stop_grace_ms, Some(1_250));
+        assert_eq!(consumed.services[1].stop_grace_ms, None);
         assert!(!consumed.services[0].init);
         assert_eq!(consumed.services[0].user, None);
         // Only explicit `extra_hosts` are serialized so manifests without overrides stay legacy-compatible;
         // `hack-vmm` automatically injects sibling service names after negotiating `CAP_CONTAINER_CONFIG`.
         assert!(consumed.services[0].hosts.is_empty());
         assert_eq!(consumed.services[1].id, "web");
+        use hack_vmm::stack_runner::StackHttpProbe as RunnerProbe;
+        assert_eq!(
+            consumed.services[1].health_http_path,
+            Some(RunnerProbe::Health("/health".into()))
+        );
+        let mut routed = services.clone();
+        routed[0].health_http_path = Some(StackHttpProbe::Route("/".into()));
+        let mut routed_manifest = manifest.clone();
+        routed_manifest.services[1].health_http_path = routed[0].health_http_path.clone();
+        let routed_wire = serde_json::to_vec(&routed_manifest).unwrap();
+        let checked: hack_vmm::stack_runner::StackManifest =
+            serde_json::from_slice(&routed_wire).unwrap();
+        checked.validate(Path::new("/tmp/stack")).unwrap();
+        assert_eq!(
+            checked.services[1].health_http_path,
+            Some(RunnerProbe::Route("/".into()))
+        );
+        routed[0].health_http_path = Some(StackHttpProbe::Route("/other".into()));
+        assert!(validate_service_health_timing(&routed[0]).is_err());
         assert!(consumed.services[1].init);
         assert_eq!(consumed.services[1].hosts, vec!["app.internal"]);
         assert_eq!(consumed.services[1].mounts.len(), 1);
@@ -1119,6 +1179,7 @@ mod tests {
             health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
+            stop_grace_ms: None,
             init: false,
             mounts: Vec::new(),
             extra_hosts: Vec::new(),
@@ -1148,6 +1209,7 @@ mod tests {
                 health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 extra_hosts: Vec::new(),
@@ -1171,6 +1233,7 @@ mod tests {
                 health_timing: None,
                 wait_for_exit: false,
                 stop_signal: None,
+                stop_grace_ms: None,
                 init: false,
                 mounts: Vec::new(),
                 extra_hosts: Vec::new(),
@@ -1217,6 +1280,7 @@ mod tests {
             health_timing: None,
             wait_for_exit: false,
             stop_signal: None,
+            stop_grace_ms: None,
             init: false,
             mounts: Vec::new(),
             extra_hosts: Vec::new(),

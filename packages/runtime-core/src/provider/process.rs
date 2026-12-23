@@ -193,14 +193,23 @@ fn supervise(
     observe_exit: fn(u32) -> bool,
     helper: Helper,
 ) -> Result<Running, CandidateError> {
-    fn drain(mut pipe: impl Read) -> Vec<u8> {
+    supervise_bounded(child, observe_exit, helper, 65536)
+}
+
+fn supervise_bounded(
+    child: std::process::Child,
+    observe_exit: fn(u32) -> bool,
+    helper: Helper,
+    stdout_limit: usize,
+) -> Result<Running, CandidateError> {
+    fn drain(mut pipe: impl Read, limit: usize) -> Vec<u8> {
         let mut output = Vec::new();
         let mut buffer = [0; 4096];
         while let Ok(count) = pipe.read(&mut buffer) {
             if count == 0 {
                 break;
             }
-            let keep = count.min(65536_usize.saturating_sub(output.len()));
+            let keep = count.min(limit.saturating_sub(output.len()));
             output.extend_from_slice(&buffer[..keep]);
         }
         output
@@ -222,10 +231,10 @@ fn supervise(
     // A send fails only when the owner dropped the child's handle; nobody is waiting then.
     let (out, err) = (report.clone(), report.clone());
     thread(Box::new(move || {
-        let _ = out.send(Progress::Stdout(drain(stdout)));
+        let _ = out.send(Progress::Stdout(drain(stdout, stdout_limit)));
     }))?;
     thread(Box::new(move || {
-        let _ = err.send(Progress::Stderr(drain(stderr)));
+        let _ = err.send(Progress::Stderr(drain(stderr, 65536)));
     }))?;
     let watcher = thread(Box::new(move || {
         let _ = report.send(if observe_exit(pid) {
@@ -405,6 +414,62 @@ fn completed_late() -> CandidateError {
 pub fn capture(command: &mut Command, timeout: Duration) -> Result<Captured, CandidateError> {
     let mut running = spawn(command)?;
     wait_within(&mut running, timeout, &MonotonicClock::new())
+}
+
+/// Deliver bounded input without a temporary file, argv or inherited env.
+/// The socket write and output drain share the child's deadline. A stalled
+/// reader must not strand a writer thread or an unsupervised child.
+pub(super) fn capture_private(
+    mut command: Command,
+    input: &[u8],
+    timeout: Duration,
+) -> Result<Captured, CandidateError> {
+    use std::{
+        io::Write,
+        os::{fd::OwnedFd, unix::net::UnixStream},
+    };
+    const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
+    let failed = || {
+        CandidateError::new(
+            "direct_vmm_transport",
+            "The direct VM request did not complete. Inspect its state before retrying.",
+        )
+    };
+    if input.len() > 1024 * 1024 || timeout.is_zero() {
+        return Err(failed());
+    }
+    let deadline = Instant::now() + timeout;
+    let (mut sender, receiver) = UnixStream::pair().map_err(|_| failed())?;
+    let child = spawn_child(
+        command
+            .stdin(Stdio::from(OwnedFd::from(receiver)))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|_| failed())?;
+    drop(command);
+    let mut running = supervise_bounded(child, exited, helper, OUTPUT_LIMIT + 1)?;
+    let mut rest = input;
+    while !rest.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || sender.set_write_timeout(Some(left)).is_err() {
+            return Err(running.expire());
+        }
+        match sender.write(rest) {
+            Ok(0) | Err(_) => return Err(running.expire()),
+            Ok(n) => rest = &rest[n..],
+        }
+    }
+    drop(sender);
+    let result = wait_within(
+        &mut running,
+        deadline.saturating_duration_since(Instant::now()),
+        &MonotonicClock::new(),
+    )?;
+    if result.stdout.len() > OUTPUT_LIMIT {
+        return Err(failed());
+    }
+    Ok(result)
 }
 
 pub fn run(command: &mut Command, timeout: Duration) -> Result<String, CandidateError> {

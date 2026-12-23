@@ -22,6 +22,7 @@ import {
   renderHackGitInfoExcludeBlock,
   resetHackGitInfoExcludeCacheForTests,
 } from "../src/lib/git-info-exclude.ts";
+import { restoreEnv } from "./helpers/env.ts";
 import { fixtureGitEnv } from "./helpers/fixture-git.ts";
 
 let root: string;
@@ -55,7 +56,8 @@ beforeEach(async () => {
   root = await realpath(await mkdtemp(join(tmpdir(), "hack-info-exclude-")));
   repo = join(root, "repo");
   await mkdir(join(repo, ".hack"), { recursive: true });
-  await git(["init", "-q", "-b", "main"], repo);
+  await git(["init", "-q", "-b", "main", "--template="], repo);
+  await mkdir(join(repo, ".git", "info"), { recursive: true });
 });
 
 afterEach(async () => {
@@ -92,6 +94,26 @@ test("adds one block per project dir, keeps user lines and is idempotent", async
     projectDir: join(repo, "apps", "api", ".hack"),
   });
   expect(await readFile(exclude, "utf8")).toBe(first);
+});
+
+test("caller Git settings cannot redirect the exclude update", async () => {
+  const other = join(root, "other");
+  await mkdir(other);
+  await git(["init", "-q", "--template="], other);
+  const foreign = join(other, ".git", "info", "exclude");
+  await mkdir(join(other, ".git", "info"), { recursive: true });
+  await writeFile(foreign, "# unrelated\n");
+  const previous = process.env.GIT_COMMON_DIR;
+  try {
+    process.env.GIT_COMMON_DIR = join(other, ".git");
+    await ensureHackGitInfoExclude({ projectDir: join(repo, ".hack") });
+  } finally {
+    restoreEnv("GIT_COMMON_DIR", previous);
+  }
+  expect(await readFile(foreign, "utf8")).toBe("# unrelated\n");
+  expect(
+    await readFile(join(repo, ".git", "info", "exclude"), "utf8")
+  ).toContain("\n/.hack/.internal/\n");
 });
 
 test("leaves a symlinked exclude file and its target alone", async () => {

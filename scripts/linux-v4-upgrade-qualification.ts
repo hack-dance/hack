@@ -103,6 +103,9 @@ export const V4_UPGRADE_QUALIFICATION_PATH_PATTERNS: readonly RegExp[] = [
   /^src\/lib\/install-companions\.ts$/,
   /^src\/lib\/upgrade-.*\.ts$/,
   /^scripts\/build-release\.ts$/,
+  /^scripts\/build-rust-cli\.ts$/,
+  /^packages\/hack-cli\//,
+  /^src\/lib\/cli-executable\.ts$/,
   /^scripts\/build-config-compiler\.ts$/,
   /^scripts\/build-lifecycle-supervisor\.ts$/,
   /^scripts\/install/,
@@ -1002,6 +1005,7 @@ async function preparePublishedV4Archive(
 
 const DIST_BINARIES = [
   "hack",
+  "hack-cli-compat",
   "hack-config-compiler",
   "hack-lifecycle-supervisor",
 ] as const;
@@ -1258,7 +1262,7 @@ export function formatQualificationSummary(opts: {
 }
 
 /**
- * Snapshots any pre-existing `dist/{hack,hack-config-compiler,hack-lifecycle-supervisor}`
+ * Snapshots any pre-existing `dist/{hack,hack-cli-compat,hack-config-compiler,hack-lifecycle-supervisor}`
  * files before running `scripts/build-release.ts` and restores them (or removes
  * newly created files that did not exist before) in `finally`, verifying exact
  * SHA-256 preservation.
@@ -1373,7 +1377,7 @@ async function prepareStagedV5Release(
     run.record({
       step: "2 preserve dist/ binaries across staged build",
       command:
-        "verify dist/{hack,hack-config-compiler,hack-lifecycle-supervisor} sha256",
+        "verify dist/{hack,hack-cli-compat,hack-config-compiler,hack-lifecycle-supervisor} sha256",
       exit: preserved ? 0 : 1,
       result: preserved ? "pass" : "fail",
       note: preserved
@@ -1901,6 +1905,9 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
   const binaryReplaced = (await readFile(ctx.binaryPath)).equals(
     await readFile(join(ctx.staged.releaseDir, "hack"))
   );
+  const compatAbsent =
+    (await lstat(join(ctx.binDir, "hack-cli-compat")).catch(() => null)) ===
+    null;
   const compilerAbsent =
     (await lstat(join(ctx.binDir, "hack-config-compiler")).catch(
       () => null
@@ -1919,6 +1926,7 @@ async function runPublishedV4Updater(ctx: TrialContext): Promise<boolean> {
     assetFetches === 1 &&
     unrecognized.length === 0 &&
     binaryReplaced &&
+    compatAbsent &&
     compilerAbsent &&
     supervisorAbsent;
   if (
@@ -2014,15 +2022,20 @@ async function verifyRepairedInstallation(opts: {
   ]);
   const manifest = safeJsonParse(manifestRaw);
   const binChecks = await Promise.all(
-    ["hack", "hack-config-compiler", "hack-lifecycle-supervisor"].map(
-      async (name) => ({
-        name,
-        result: await assertExactInstalledBinary({
-          installedPath: join(ctx.binDir, name),
-          stagedPath: join(ctx.staged.releaseDir, name),
-        }),
-      })
-    )
+    (
+      [
+        ["hack", "hack-rust"],
+        ["hack-cli-compat", "hack"],
+        ["hack-config-compiler", "hack-config-compiler"],
+        ["hack-lifecycle-supervisor", "hack-lifecycle-supervisor"],
+      ] as const
+    ).map(async ([name, source]) => ({
+      name,
+      result: await assertExactInstalledBinary({
+        installedPath: join(ctx.binDir, name),
+        stagedPath: join(ctx.staged.releaseDir, source),
+      }),
+    }))
   );
   const stagedSchemas = (
     await readdir(join(ctx.staged.releaseDir, "assets", "schemas"))
@@ -2052,6 +2065,8 @@ async function verifyRepairedInstallation(opts: {
     manifest.status === "complete" &&
     manifest.version === STAGED_V5_VERSION &&
     manifest.installedSha256 === hackSha &&
+    manifest.installedCompatSha256 ===
+      binChecks.find((c) => c.name === "hack-cli-compat")?.result.sha256 &&
     manifest.installedCompilerSha256 === compilerSha &&
     manifest.installedSupervisorSha256 === supervisorSha;
   const allBinsOk = binChecks.every((entry) => entry.result.ok);
@@ -2059,7 +2074,7 @@ async function verifyRepairedInstallation(opts: {
   return {
     ok,
     note: ok
-      ? `manifest=complete (0700/0600), 3/3 binaries + ${stagedSchemas.length} schemas exact`
+      ? `manifest=complete (0700/0600), 4/4 binaries + ${stagedSchemas.length} schemas exact`
       : `manifestValid=${manifestValid} allBinsOk=${allBinsOk} schemasMatch=${schemasMatch}`,
   };
 }

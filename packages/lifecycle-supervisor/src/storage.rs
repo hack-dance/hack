@@ -1,5 +1,5 @@
+pub use crate::protocol::State;
 use crate::{Result, refused};
-use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
@@ -9,29 +9,6 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-
-#[derive(Deserialize, Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct State {
-    pub version: u32,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    pub owner_token: String,
-    pub guard_pid: i32,
-    pub process_group_id: i32,
-    pub guard_start_time: u64,
-    pub boot_id: String,
-    pub uid: u32,
-    pub command_pid: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command_start_time: Option<u64>,
-    pub phase: String,
-    #[serde(default)]
-    pub exit_code: Option<i32>,
-    #[serde(default)]
-    pub signal: Option<i32>,
-}
 
 /// Operations use an opened O_NOFOLLOW directory and relative openat/renameat;
 /// changing a pathname after admission cannot redirect state/log writes.

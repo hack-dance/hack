@@ -613,6 +613,62 @@ pub(super) fn observe_incarnation(
 
 #[cfg(target_os = "linux")]
 fn observe_in_view(pid: i32, view: &ProcfsView) -> Result<ProcessIdentity, CandidateError> {
+    observe_bound(pid, view, None)
+}
+
+/// During an in-place upgrade only the old daemon may still be executing
+/// an unlinked file. Keep the descriptor in the requesting process. This
+/// exception must never turn a persisted provider record into authority.
+#[cfg(target_os = "linux")]
+pub(super) fn observe_installation_daemon(
+    pid: i32,
+    image: &fs::File,
+) -> Result<ProcessIdentity, CandidateError> {
+    observe_bound(pid, &current_procfs_view()?, Some(image))
+}
+
+#[cfg(target_os = "linux")]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.is_file() && b.is_file() && (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(target_os = "linux")]
+fn installation_executable(
+    image: &fs::File,
+    proc_exe: &Path,
+    reported: &Path,
+) -> Result<PathBuf, CandidateError> {
+    let pinned = image.metadata().map_err(io)?;
+    if !same_file(&pinned, &fs::metadata(proc_exe).map_err(io)?) {
+        return Err(unavailable());
+    }
+    let selected = std::env::current_exe().map_err(io)?;
+    let active = fs::metadata("/proc/self/exe").map_err(io)?;
+    if !same_file(&active, &fs::symlink_metadata(&selected).map_err(io)?) {
+        return Err(unavailable());
+    }
+    let name = reported.as_os_str().as_bytes();
+    if let Some(original) = name.strip_suffix(b" (deleted)") {
+        // The suffix alone is not evidence. A live file may have that
+        // literal name, and a hard link can still refer to the old image.
+        if pinned.nlink() != 0
+            || original != selected.as_os_str().as_bytes()
+            || same_file(&pinned, &active)
+        {
+            return Err(unavailable());
+        }
+    } else if reported != selected || !same_file(&active, &pinned) {
+        return Err(unavailable());
+    }
+    Ok(selected)
+}
+
+#[cfg(target_os = "linux")]
+fn observe_bound(
+    pid: i32,
+    view: &ProcfsView,
+    daemon: Option<&fs::File>,
+) -> Result<ProcessIdentity, CandidateError> {
     let pidfd = open_pidfd(pid).map_err(|_| unavailable())?;
     verify_pidfd_target(pidfd.as_raw_fd(), pid)?;
     let pidfs_ino = pidfs_inode(pidfd.as_raw_fd())?;
@@ -620,9 +676,14 @@ fn observe_in_view(pid: i32, view: &ProcfsView) -> Result<ProcessIdentity, Candi
         return Err(unavailable());
     }
     let first = record_in_view(pid, view)?;
-    let executable = fs::read_link(format!("/proc/{pid}/exe")).map_err(io)?;
+    let path = PathBuf::from(format!("/proc/{pid}/exe"));
+    let mut executable = fs::read_link(&path).map_err(io)?;
+    if let Some(image) = daemon {
+        executable = installation_executable(image, &path, &executable)?;
+    } else if executable.as_os_str().as_bytes().ends_with(b" (deleted)") {
+        return Err(unavailable());
+    }
     if !executable.is_absolute()
-        || executable.as_os_str().as_bytes().ends_with(b" (deleted)")
         || first != record_in_view(pid, view)?
         || process_pidfd_exited(pidfd.as_raw_fd()).map_err(io)?
     {
@@ -872,6 +933,34 @@ pub fn memory_usage(pid: i32) -> Result<MemoryUsage, CandidateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_replacement_requires_a_held_inode_and_the_running_installation() {
+        let own = std::env::current_exe().unwrap();
+        let proc = Path::new("/proc/self/exe");
+        let current = fs::File::open(proc).unwrap();
+        assert_eq!(installation_executable(&current, proc, &own).unwrap(), own);
+        let mut suffix = own.as_os_str().to_os_string();
+        suffix.push(" (deleted)");
+        let deleted = PathBuf::from(suffix);
+        // A suffix on its own cannot relabel a live executable.
+        assert!(installation_executable(&current, proc, &deleted).is_err());
+        let dir = std::env::temp_dir().join(format!("detached-daemon-file-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("hack");
+        let old = fs::File::create_new(&path).unwrap();
+        let held = PathBuf::from(format!("/proc/self/fd/{}", old.as_raw_fd()));
+        assert!(installation_executable(&old, &held, &deleted).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(installation_executable(&current, &held, &deleted).is_err());
+        assert!(
+            installation_executable(&old, &held, Path::new("/elsewhere/hack (deleted)")).is_err()
+        );
+        assert_eq!(installation_executable(&old, &held, &deleted).unwrap(), own);
+        fs::remove_dir(&dir).unwrap();
+    }
+
     use std::path::PathBuf;
 
     fn sample_linux_identity(pidfs_ino: Option<u64>) -> ProcessIdentity {

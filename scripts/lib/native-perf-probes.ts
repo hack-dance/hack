@@ -1,6 +1,115 @@
 import { connect } from "node:net";
 import { isRecord } from "../../src/lib/guards.ts";
 
+/** Keep the project selector on the host even when exec has a -- separator. */
+export function hackComposeArgs(project: string, args: readonly string[]) {
+  const [command, ...rest] = args;
+  if (!command) {
+    throw new Error("Missing benchmark command");
+  }
+  return [command, "--path", project, ...rest];
+}
+
+const COLUMNS = / {2,}|\t+/;
+const LINES = /\r?\n/;
+// Compose quotes the command column. Its arguments can themselves contain
+// the spaces Docker uses to align columns, or even look like another row.
+const QUOTED_COMMAND = /^(\S+\s+\S+\s+)"(?:[^"\\]|\\.)*"(?= {2,}|\t)/;
+const UP =
+  /^Up (?:Less than a second|About a minute|About an hour|\d+ (?:second|minute|hour|day|week|month|year)s?)(?: \(healthy\))?$/;
+const LOG_RECORD = /^(\S+)[ \t]+\| (.*)$/;
+const BOOT_ID =
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const COMPOSE_TIMESTAMP =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2}) /;
+
+// Both Hack frontends request timestamps. Compose may keep the project
+// prefix when reading by name alone. Only the selected replica qualifies.
+function matchesWebBoot(line: string, boot: string, project?: string) {
+  const record = LOG_RECORD.exec(line);
+  if (!record) {
+    return false;
+  }
+  const [, name, message] = record;
+  if (
+    name !== "web" &&
+    name !== "web-1" &&
+    !(project && name === `${project}-web-1`)
+  ) {
+    return false;
+  }
+  const payload = project ? message?.replace(COMPOSE_TIMESTAMP, "") : message;
+  return payload === `hack-bench-boot ${boot}`;
+}
+
+// Read the same unstyled tables the timed commands display. Names inside a
+// container name, address or quoted command cannot attest to a service.
+function runningServices(opts: {
+  readonly stdout: string;
+  readonly services: readonly string[];
+  readonly docker: boolean;
+}): boolean {
+  const rows = opts.stdout.split(LINES).map((row) => {
+    const line = row.trim();
+    return (
+      opts.docker ? line.replace(QUOTED_COMMAND, "$1command") : line
+    ).split(COLUMNS);
+  });
+  const header = rows.findIndex((cells) =>
+    opts.docker
+      ? cells.join("|") === "NAME|IMAGE|COMMAND|SERVICE|CREATED|STATUS|PORTS"
+      : cells.join("|") === "SERVICE|ADDRESS|STATE"
+  );
+  const columns = rows[header];
+  if (!(columns && opts.services.length)) {
+    return false;
+  }
+  const name = columns.indexOf("SERVICE");
+  const state = columns.indexOf(opts.docker ? "STATUS" : "STATE");
+  const items = rows.slice(header + 1);
+  return opts.services.every((service) => {
+    const matches = items.filter((row) => row[name] === service);
+    const row = matches[0];
+    if (!row || matches.length !== 1) {
+      return false;
+    }
+    const status = row[state] ?? "";
+    return opts.docker
+      ? (row.length === 6 || row.length === 7) && UP.test(status)
+      : row.length === 3 && (status === "running" || status === "healthy");
+  });
+}
+
+/** Only the verdict goes into a sample. Never persist command output. */
+export function benchmarkOutputVerified(opts: {
+  readonly command: string;
+  readonly stdout: string;
+  readonly services: readonly string[];
+  readonly identity: string;
+  readonly boot?: string;
+  readonly docker: boolean;
+  readonly hackComposeProject?: string;
+}): boolean | undefined {
+  switch (opts.command) {
+    case "ps":
+      return runningServices(opts);
+    case "exec":
+      return opts.stdout === `${opts.identity}\n`;
+    case "logs": {
+      const { boot, hackComposeProject } = opts;
+      return (
+        boot !== undefined &&
+        BOOT_ID.test(boot) &&
+        opts.stdout
+          .split(LINES)
+          .some((line) => matchesWebBoot(line, boot, hackComposeProject))
+      );
+    }
+    default:
+      return undefined;
+  }
+}
+
 /** Independent ps readback must observe the same live containers transition to paused. */
 export function verifiedSleep(opts: {
   readonly before: string;

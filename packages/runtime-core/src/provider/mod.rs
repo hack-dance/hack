@@ -4,6 +4,7 @@ mod agent;
 mod agent_v2;
 mod artifact;
 mod boot_budget;
+pub mod direct_project;
 pub mod direct_vmm;
 mod pool_layout;
 use pool_layout::PoolLayout;
@@ -44,6 +45,8 @@ pub mod hostname_authority;
 pub mod http_probe;
 pub mod https_recovery;
 mod identity;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use identity::daemon::DaemonProcess;
 pub mod image_build;
 pub mod image_ensure;
 mod image_load;
@@ -51,6 +54,7 @@ pub mod image_platform;
 pub mod image_policy;
 pub mod image_reference;
 mod image_tag_store;
+pub mod interactive_evidence;
 #[cfg(any(all(target_os = "macos", feature = "native-config-plan"), test))]
 mod interactive_handoff;
 #[cfg(any(target_os = "macos", test))]
@@ -76,6 +80,7 @@ pub mod relay_loop;
 #[cfg(target_os = "macos")]
 pub mod relay_owner;
 pub mod resources;
+pub mod shared_https;
 #[cfg(target_os = "macos")]
 pub mod shared_https_recovery;
 #[cfg(any(

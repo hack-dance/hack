@@ -78,28 +78,46 @@ mount line: native reads the file after lifecycle hooks and delivers it to each
 such service as a private read-only file. An empty `HACK_NATIVE_GCLOUD_ADC=`
 withholds the consent for one command.
 
-**Image builds.** Services with `build:` build on native by default
-(`HACK_NATIVE_BUILDS=0` turns builds off). They need the image builder, which
-`native setup` installs with the rest of
-the runtime. A home that an earlier build set up does not have it yet: `up` and
-`hack doctor` say so, and `native setup --accept-downloads` adds it
-([the image builder](setup.md#the-image-builder)). Each distinct build runs once
-and is shared by the services that use it. A build may use `context`, `dockerfile`,
-`target` and literal `args`. Any other build field, such as `additional_contexts`,
-`ssh` or `dockerfile_inline`, keeps the project on the Compose backend: `up` names
-the service and the field, and prints the command that runs it there.
+**Image builds.** Native builds services with `build:` by default.
+`HACK_NATIVE_BUILDS=0` turns builds off. Services with identical inputs
+share one build. Keep projects that use `additional_contexts`, `ssh` or
+`dockerfile_inline` on the Compose backend.
 
 On the Compose backend, Hack warns before a build if its context can send Hack's
 machine-local files to Docker. Add the suggested lines to the effective ignore
 file, which is `<Dockerfile>.dockerignore` if present or the context's
 `.dockerignore` otherwise. With `--json`, the warning is a JSON line on stderr.
 
-An image is reused while its build inputs are unchanged: the Dockerfile, the ignore
-file, the target, the args, and every file in the build context the ignore file lets
-the build read. Native always leaves Hack's machine-local files out of its build
-context, including `.hack/.internal/`, `.hack/.branch/`, `.hack/.env` and the
-checkout's `.hack.secret.key`. Explicitly copying one of these paths in the
-Dockerfile fails. Change any included input and the next `up` builds again, also after
+Native leaves Hack's machine-local files out of the build context, including
+`.hack/.internal/`, `.hack/.branch/`, `.hack/.env` and the checkout's
+`.hack.secret.key`. Explicitly copying one of these paths in the Dockerfile
+fails. Keep other private files out with the effective ignore file.
+
+### Direct VM builds
+
+On `next`, run `hack native setup --accept-downloads` to prepare the
+[pinned tools](setup.md#the-image-builder) before the first start. A new
+[Direct VM project](limits.md#direct-vm-projects) can use a local `context`,
+`dockerfile` and `target`. Leave `args` empty. Keep `RUN` steps offline.
+For example, copy dependencies into the context before building or use a
+base image that already contains them. The host resolves the base images
+and passes verified copies to the temporary build VM.
+
+Hack reuses a verified image while its inputs and selected bases match.
+After editing a Dockerfile or a file included in its context, run
+`hack down` and then `hack up -d`. To force a fresh build after stopping,
+run `HACK_NATIVE_REBUILD=1 hack up -d`. A running project refuses a changed
+build on restart and keeps its services running. A build failure leaves
+the project on the same engine with its named volumes intact.
+
+### Shared pool builds
+
+The .38 preview and existing pool projects use the pool's
+[image builder](setup.md#the-image-builder). If it is missing, run
+`hack native setup --accept-downloads`. The pool supports `context`,
+`dockerfile`, `target` and literal `args`. The Dockerfile, ignore file,
+target, arguments and included context files identify a build.
+Change any included input and the next `up` builds again, also after
 `hack down`; the run's containers are then recreated from the new image and named
 volumes are kept. `hack restart` checks the same inputs before it stops anything: a
 build that fails leaves the current project running, and a rebuilt image is what the
@@ -122,7 +140,9 @@ build. An edited build also needs its verified base loaded in the guest. After a
 `up` that built, native removes superseded build images while keeping the current
 and previous image and any image a run still uses.
 
-**Host aliases** (`extra_hosts` with `host-gateway`, or `internal.extra_hosts`).
+### Host aliases
+
+Use `extra_hosts` with `host-gateway`, or `internal.extra_hosts`.
 Native's VM has no route to your machine except through a binding to one host
 listener, so there is no setup-free form. Add a dependency file:
 
@@ -156,7 +176,9 @@ others.
 If an alias is not used, remove it from the Compose file, or run
 `hack internal extra-hosts unset <alias>` for one set by a hook.
 
-**An old `.hack/.env`.** If preflight reports that an `env_file` names possible
+### Migrating an old `.hack/.env`
+
+If preflight reports that an `env_file` names possible
 `hack env materialize` output, first check whether `.hack/.env` holds any value of
 your own, and move such values with `hack env set --local`. Then remove `.hack/.env`
 and `.hack/.env.state.json`, and remove the `env_file` entry or mark it

@@ -74,6 +74,13 @@ bun scripts/build-vmm-provider-archive.ts \
   --verify /absolute/path/to/hack-vmm-provider-0.1.0-darwin-arm64.tar.gz
 ```
 
+The Apple Silicon library keeps the linker's symbol table layout. Stripping
+the linked library can remove alignment padding when the indirect symbol
+count is odd. Affected libraries can pass signature verification and still
+fail to load on macOS 27. Use the staged `hack-vmm inspect-abi --libkrun PATH`
+probe to verify both loading and firmware resolution. The embedded Linux
+init binary keeps its existing strip settings.
+
 In source build mode, `scripts/build-vmm-provider-archive.ts` fetches `libkrun` at
 the commit pinned in [`hack-vmm.json`](hack-vmm.json)
 (`477593c9e2cc4aaac3effa228244aaf4ab6f6970`), verifies every listed patch is a
@@ -102,6 +109,12 @@ source mode so `libkrun.dylib` is always compiled from pinned source plus the
 committed patch. Pass `--libkrun-repository` (or `HACK_VMM_LIBKRUN_REPOSITORY`)
 for an offline git mirror and `--source-archive` (or
 `HACK_VMM_PROVIDER_SOURCE_ARCHIVE`) for a local copy of the pinned base archive.
+
+On macOS the linker omits the debug map with `-Wl,-S`. Otherwise the map
+can record absolute paths to Rust libraries even in a release build.
+Keep `-Cstrip=none` because stripping the linked library can break the
+alignment that the macOS loader requires. The host path check still runs
+on the finished library.
 
 ## Firmware provenance and remaining gap
 

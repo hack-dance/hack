@@ -123,3 +123,41 @@ test("keeps existing volume definitions and unrelated lines out of the diff", ()
     })
   ).toThrow("volume name already exists");
 });
+
+test.each([
+  "volumes:\n  existing: {}",
+  "volumes:\n",
+  "volumes: # local\n",
+])("creates a separate services section after %s", (text) => {
+  const plan = planCatalogEdit({ text, file, id: "redis" });
+  const result = YAML.parse(plan.updated) as {
+    services: Record<string, unknown>;
+    volumes: Record<string, unknown>;
+  };
+  expect(Object.keys(result.services)).toEqual(["redis"]);
+  expect(result.volumes["redis-data"]).toEqual({});
+  if (text.includes("existing")) {
+    expect(result.volumes.existing).toEqual({});
+  }
+});
+test("inserting a volume after empty services keeps both keys at the top level", () => {
+  const plan = planCatalogEdit({ text: "services:\n", file, id: "redis" });
+  expect(Object.keys(YAML.parse(plan.updated) as object)).toEqual([
+    "services",
+    "volumes",
+  ]);
+});
+test.each([
+  "|",
+  ">",
+  "|+ # preserve",
+])("does not add a newline to an unterminated %s scalar", (style) => {
+  const text =
+    "services:\n  app:\n    image: example/web\n    environment:\n      MESSAGE: " +
+    style +
+    "\n        hello";
+  const plan = planCatalogEdit({ text, file, id: "redis" });
+  expect(plan.updated.endsWith("\n        hello")).toBe(true);
+  expect(plan.updated).toContain("\n  redis:\n");
+  expect(plan.updated).toContain("volumes:\n  redis-data: {}\n");
+});

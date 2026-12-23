@@ -1,9 +1,15 @@
 import { realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { withAuthoredDirectStatus } from "../backends/native-authored-project-run.ts";
+import { resolveNativeRuntimeSelection } from "../backends/native-runtime-client.ts";
 import { CliUsageError } from "../cli/command.ts";
 import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { HackCliError } from "./cli-result.ts";
 import { nativeAuthoredCommandEnvironment } from "./native-authored-command.ts";
-import { nativeAuthoredOpenTarget } from "./native-authored-open.ts";
+import {
+  type NativeAuthoredOpenTarget,
+  nativeAuthoredOpenTarget,
+} from "./native-authored-open.ts";
 import { selectLegacyComposeAdoptedRoot } from "./native-compose-adoption-command.ts";
 import {
   LegacyComposeAdoptedGenerationError,
@@ -174,16 +180,30 @@ export type NativeComposeOpenResult =
       readonly kind: "saved";
       readonly url: string;
     }
-  | {
+  | (NativeAuthoredOpenTarget & {
       readonly kind: "authored";
-      readonly url: string;
       readonly projectRoot: string;
-      readonly service: string;
-      readonly devHost: string;
       readonly instance?: string;
-      readonly httpsPort?: number;
-      readonly preferredHostname: string;
-    };
+    });
+
+/** A profiled service may not exist in the default plan. Select it from
+ * the authenticated Direct record before resolving the user's open target.
+ * The separate live read must still confirm the exact run and boot. */
+async function openRun(projectRoot: string, instance?: string) {
+  const runtime = resolveNativeRuntimeSelection();
+  if (!runtime) {
+    return;
+  }
+  return await withAuthoredDirectStatus(
+    {
+      projectRoot,
+      projectDir: join(projectRoot, ".hack"),
+      nativeHome: runtime.home,
+      branch: instance ?? null,
+    },
+    async (run) => run
+  );
+}
 
 /**
  * Select native inputs before legacy context/registration. On the Compose
@@ -252,18 +272,13 @@ export async function tryNativeComposeOpenResult(
       target: opts.target,
       prefer: opts.prefer,
       env: nativeAuthoredCommandEnvironment(),
+      run: await openRun(projectRoot, opts.instance).catch(() => undefined),
     });
     return {
       kind: "authored",
-      url: target.url,
+      ...target,
       projectRoot,
-      service: target.service,
-      devHost: target.devHost,
       ...(opts.instance === undefined ? {} : { instance: opts.instance }),
-      ...(target.httpsPort === undefined
-        ? {}
-        : { httpsPort: target.httpsPort }),
-      preferredHostname: target.preferredHostname,
     };
   }
   requireNativeComposeBackend({ backend: activeRuntimeEngine().engine });

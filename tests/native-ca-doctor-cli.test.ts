@@ -153,7 +153,7 @@ test("native Doctor reports unknown owner without consulting Docker-era CA state
     id: "native start capacity",
     status: "warn",
     detail:
-      "Native start capacity could not be checked: the runtime probe gave no answer.",
+      "Hack could not check shared pool capacity. The runtime probe gave no answer.",
     scope: "machine",
     nativeStartCapacity: {
       state: "unknown",
@@ -273,7 +273,7 @@ function startCapacity(stdout: string): unknown {
   );
 }
 
-test("native doctor says what a refused start would, with the same numbers", async () => {
+test("native doctor limits the 58 GiB refusal to the shared pool in JSON and text", async () => {
   const probe = probeReply({
     disk_free_bytes: 55.5 * GIB,
     admitted: false,
@@ -292,7 +292,7 @@ test("native doctor says what a refused start would, with the same numbers", asy
     },
   });
   const detail =
-    "A native start would be refused now. Free disk is 55.5 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run hack up.";
+    "The shared pool cannot start now. This check does not cover Direct VMs. Free disk is 55.5 GiB. The first pool start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run hack up.";
   const json = await invoke(
     ["doctor", "--json"],
     undefined,
@@ -339,9 +339,11 @@ test("native doctor says what a refused start would, with the same numbers", asy
   // The sentence is its own summary row, whole, however many other warnings
   // there are; the terminal may wrap it.
   const text = output.replace(/[│\s]+/g, " ");
-  expect(text).toContain("A native start would be refused now.");
+  expect(text).toContain("The shared pool cannot start now.");
+  expect(text).toContain("This check does not cover Direct VMs.");
+  expect(text).not.toContain("native start would be refused");
   expect(text).toContain("Free disk is 55.5 GiB");
-  expect(text).toContain("the first native start needs 58 GiB free");
+  expect(text).toContain("The first pool start needs 58 GiB free");
   expect(text).toContain("Free disk space, then run hack up.");
   expect(output).not.toContain("synthetic-secret-diagnostic");
 }, 30_000);
@@ -358,7 +360,7 @@ test("native doctor reports room to start, and skips the probe while the VM runs
   expect(startCapacity(admitted.stdout)).toMatchObject({
     status: "ok",
     detail:
-      "This Mac has room to start the native VM. Free disk is 200 GiB (a first start needs 58 GiB). Available memory is 24 GiB (a start needs 10 GiB).",
+      "This Mac has room to start the shared pool. Free disk is 200 GiB (a first start needs 58 GiB). Available memory is 24 GiB (a start needs 10 GiB).",
     nativeStartCapacity: { state: "admitted", firstStart: true, reasons: [] },
   });
 
@@ -374,7 +376,7 @@ test("native doctor reports room to start, and skips the probe while the VM runs
   expect(startCapacity(running.stdout)).toMatchObject({
     status: "ok",
     detail:
-      "The native VM is running; a start joins it and needs no new disk or memory.",
+      "The shared pool is running. Projects that join it skip the pool startup check.",
     nativeStartCapacity: { state: "running", reasons: [] },
   });
 }, 30_000);

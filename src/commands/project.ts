@@ -1,4 +1,3 @@
-import type { Writable } from "node:stream";
 import { resolveNativeStartTimeoutSeconds } from "../backends/native-graph-start-budget.ts";
 import { assertAutostartHostCommandsAllowed } from "../lib/autostart-refusal.ts";
 import { resolveAutostartTrustedTlsBinds } from "../lib/autostart-trust-mounts.ts";
@@ -116,15 +115,13 @@ import { composeLogBackend, lokiLogBackend } from "../backends/log-backend.ts";
 import { nativeAdmissionReuseEnvironment } from "../backends/native-admission-reuse.ts";
 import { nativeAuthoredProjectPs } from "../backends/native-authored-project-observe.ts";
 import { createNativeDependencyOwnerResolver } from "../backends/native-dependency-owners.ts";
+import type { DirectPsObservation } from "../backends/native-direct-observe.ts";
 import { nativeHotReloadEnvironment } from "../backends/native-hot-reload-notice.ts";
 import {
   nativeImageTagStatuses,
   pullNativeProjectImages,
 } from "../backends/native-image-tags.ts";
-import {
-  followAllNativeServices,
-  nativeLogPrefix,
-} from "../backends/native-log-all.ts";
+import { nativeLogPrefix } from "../backends/native-log-all.ts";
 import { assertNativeLogFlags } from "../backends/native-log-follow.ts";
 import {
   declaredComposeProfiles,
@@ -154,10 +151,11 @@ import { adoptNativeLifecycleCleanup } from "../backends/native-project-lifecycl
 import {
   followNativeProjectLogs,
   nativeProjectAllLogs,
-  nativeProjectLogServices,
   nativeProjectLogs,
-  nativeProjectPs,
+  type nativeProjectPs,
+  nativeServiceRoutes,
   nativeStartupProjectPs,
+  observeNativeProjectPs,
   requireComposeOperationAvailable,
 } from "../backends/native-project-observe.ts";
 import {
@@ -187,6 +185,8 @@ import {
   requireNativeRestartNetwork,
 } from "../backends/native-project-restart-preflight.ts";
 import {
+  loadNativeProjectRun,
+  type NativeProjectRun,
   type NativeProjectRunScope,
   nativeForeignHomeRefusal,
   nativeProjectStartupPending,
@@ -197,7 +197,6 @@ import {
   nativeShareGrantGuidance,
   resolveNativeAdaptationSelection,
   resolveNativeHostSettings,
-  resolveNativeStatusHttpsPort,
 } from "../backends/native-project-settings.ts";
 import { preflightNativeProjectSource } from "../backends/native-project-source-preflight.ts";
 import {
@@ -593,6 +592,7 @@ import {
 import { resolveLogsFollow } from "../lib/logs-follow.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
 import { nativeAppendRollbackMessage } from "../lib/native-append-cancellation.ts";
+import { observeNativeAuthoredRoutes } from "../lib/native-authored-open.ts";
 import { assertNativeAuthoredStartTimeoutWithinCap } from "../lib/native-authored-start-timeout.ts";
 import { nativeCommandTruncatedMessage } from "../lib/native-command-output.ts";
 import { withNativeCommandTimings } from "../lib/native-command-timings.ts";
@@ -808,6 +808,7 @@ import { withActivity } from "./lifecycle-activity.ts";
 import { noteNativeBackendBeta } from "./native-beta-notice.ts";
 import { displayNativePs } from "./native-ps-display.ts";
 import {
+  answerAuthoredAlreadyRunning,
   answerNativeAlreadyRunning,
   explainUnconfirmedNativeDetachedStart,
   refuseAuthoredTargetedUp,
@@ -4230,6 +4231,7 @@ async function stopLifecycleProcesses(opts: {
   readonly projectName: string;
   readonly branch: string | null;
   readonly composeProject: string;
+  readonly assertFresh?: () => Promise<void>;
 }): Promise<void> {
   const outcome = await stopSessionBeforeReleasingHelpers({
     stopSession: () => stopLifecycleSession(opts),
@@ -8109,10 +8111,7 @@ function reportNativeStartupProgress(event: NativeStartupProgress): void {
  */
 async function nativeRetainedProfilesDrift(opts: {
   readonly project: Awaited<ReturnType<typeof resolveProjectForArgs>>;
-  readonly saved: {
-    readonly profiles?: readonly string[];
-    readonly effectiveEnvName?: string | null;
-  };
+  readonly saved: NativeProjectRun;
 }): Promise<string | null> {
   const fromEnv = await resolveNativeProfileSelectionForProject({
     project: opts.project,
@@ -8140,6 +8139,7 @@ async function nativeRetainedProfilesDrift(opts: {
     source: fromEnv.source,
   });
   return nativeRetainedProfilesNotice({
+    ...(opts.saved.direct ? { direct: true } : {}),
     retained: shownRetained.shown,
     hiddenRetained: shownRetained.hidden,
     selected: shownSelected.shown,
@@ -8329,6 +8329,21 @@ async function handleNativeUp({
   composeTiming?.();
   const startup: Parameters<typeof startNativeProject>[0] = {
     runtime: native,
+    requirePoolSetup: async () => {
+      const { directProjectAvailable } = await import(
+        "../backends/native-direct-project.ts"
+      );
+      if (!(await directProjectAvailable(native))) {
+        return 0;
+      }
+      return await requireNativeSetup({
+        runtime: native,
+        cwd: ctx.cwd,
+        json: args.options.json === true || isNativeDetachedOwnerProcess(),
+        detachedOwner: false,
+        action: restart ? "restart" : "up",
+      });
+    },
     scope: {
       projectRoot: project.projectRoot,
       projectDir: project.projectDir,
@@ -8579,9 +8594,15 @@ async function handleNativeUp({
       };
     },
   };
-  if (!restart) {
+  const directRestart =
+    restart &&
+    (await loadNativeProjectRun(startup.scope))?.direct !== undefined;
+  if (!restart || directRestart) {
     try {
-      const code = await startNativeProject(startup).catch((error: unknown) => {
+      const code = await startNativeProject({
+        ...startup,
+        directRestart,
+      }).catch((error: unknown) => {
         if (error instanceof NativeStartupCanceledError) {
           return error.interruptedExit;
         }
@@ -9095,6 +9116,45 @@ async function handlePull({
   const native = resolveNativeRuntimeSelection();
   const envName = resolveRequestedEnvName({ envOption: args.options.env });
   if (native) {
+    const { tryDirectPull } = await import("../backends/native-direct-pull.ts");
+    const direct = await tryDirectPull({
+      project: { ...project, envName },
+      runtime: native,
+      select: async () => {
+        const { branch } = await resolveEffectiveBranchIdentityForCommand({
+          project,
+          branchOption: undefined,
+          quiet: true,
+        });
+        const { profiles } = await resolveNativeProfileSelectionForProject({
+          project,
+          envName,
+          cliProfile: args.options.profile,
+        });
+        const cfg = await readProjectConfig(project);
+        if (cfg.parseError) {
+          throw new CliUsageError(
+            "Native pull requires valid project configuration."
+          );
+        }
+        const devHost = await resolveRuntimeDevHost({ project, branch });
+        return {
+          profiles,
+          branch,
+          metadata: {
+            devHost,
+            aliasHost: resolveBranchAliasHost({ devHost, cfg }),
+            projectName: await resolveComposeProjectName({ project, cfg }),
+          },
+        };
+      },
+    });
+    if (direct !== undefined) {
+      if (json) {
+        emitCliResult({ result: okResult({ data: { images: direct } }) });
+      }
+      return 0;
+    }
     const setup = await requireNativeSetup({
       runtime: native,
       cwd: ctx.cwd,
@@ -9385,17 +9445,112 @@ async function handleUpUnlocked({
   if (native && args.options.use !== undefined) {
     throw new CliUsageError("--use requires the Compose backend.");
   }
+  let authoredScope: NativeOwnerDiagnosticScope | undefined;
+  const resolveAuthored = async () => {
+    // Interactive setup can run between the first probe and a fresh selection.
+    authoredScope = undefined;
+    const authored = await selectNativeAuthoredUp({
+      cwd: ctx.cwd,
+      path: args.options.path,
+      project: args.options.project,
+      branch: args.options.branch,
+      profiles:
+        args.options.profile === undefined
+          ? undefined
+          : parseCsvList(args.options.profile),
+    });
+    if (authored && native) {
+      authoredScope = {
+        authored: true,
+        projectRoot: authored.projectRoot,
+        projectDir: resolve(authored.projectRoot, ".hack"),
+        nativeHome: native.home,
+        branch: authored.branch,
+      };
+    }
+    return authored;
+  };
+  const requestedSelection = () => ({
+    path: args.options.path,
+    project: args.options.project,
+    branch: args.options.branch,
+    env: resolveRequestedEnvName({ envOption: args.options.env }),
+    profiles:
+      nativeProfileOption(args.options.profile) === undefined
+        ? undefined
+        : parseCsvList(args.options.profile),
+  });
+  const validateRunning = (projectRoot: string, branch: string | null) => {
+    if (args.options.refreshImages) {
+      const selection = [
+        `--path=${quoteShellWord(projectRoot)}`,
+        ...(branch ? [`--branch=${quoteShellWord(branch)}`] : []),
+      ].join(" ");
+      throw new CliUsageError(
+        `Stop the running project with hack down ${selection}, then run hack up ${selection} --refresh-images.`
+      );
+    }
+  };
   if (native) {
     refuseUnsupportedNativeUpOptions({
       restart: false,
       target: args.options.target,
       services: args.positionals.services,
     });
+    let answered = false;
     const setupExit = await requireNativeSetup({
       runtime: native,
       cwd: ctx.cwd,
       json: args.options.json === true,
+      prepareDirect: async () => {
+        const { directProjectAvailable, prepareDirectHome } = await import(
+          "../backends/native-direct-project.ts"
+        );
+        if (
+          !(await directProjectAvailable(native)) ||
+          args.positionals.services?.length
+        ) {
+          return false;
+        }
+        const authored = await resolveAuthored();
+        if (authored) {
+          if (!(args.options.detach || args.options.json)) {
+            return false;
+          }
+          // No setup exemption for a new launch. Complete the read-only
+          // answer here, while a miss still takes the ordinary setup path.
+          answered =
+            (await answerAuthoredAlreadyRunning({
+              native,
+              json: args.options.json === true,
+              selection: requestedSelection(),
+              authored,
+              startedAtMs: Date.now(),
+              directOnly: true,
+              validateRunning,
+            })) === 0;
+          return answered;
+        }
+        const project = await resolveProjectForArgs({
+          ctx,
+          pathOpt: args.options.path,
+          projectOpt: args.options.project,
+          touchRegistration: false,
+        });
+        return await prepareDirectHome({
+          runtime: native,
+          projectRoot: project.projectRoot,
+          projectDir: project.projectDir,
+        });
+      },
     });
+    if (answered) {
+      await reportAuthoredSettingsNotApplied({
+        scope: authoredScope,
+        json: args.options.json === true,
+      });
+      return 0;
+    }
     if (setupExit !== 0) {
       return setupExit;
     }
@@ -9443,44 +9598,13 @@ async function handleUpUnlocked({
     let launchScope: Parameters<
       typeof explainUnconfirmedNativeDetachedStart
     >[0]["scope"] = null;
-    let authoredScope: NativeOwnerDiagnosticScope | undefined;
     let launchBranch: string | null = null;
     const alreadyRunning = await answerNativeAlreadyRunning({
       native,
       json: args.options.json === true,
       wait: args.options.wait === true,
-      resolveAuthored: async () => {
-        const authored = await selectNativeAuthoredUp({
-          cwd: ctx.cwd,
-          path: args.options.path,
-          project: args.options.project,
-          branch: args.options.branch,
-          profiles:
-            args.options.profile === undefined
-              ? undefined
-              : parseCsvList(args.options.profile),
-        });
-        if (authored) {
-          authoredScope = {
-            authored: true,
-            projectRoot: authored.projectRoot,
-            projectDir: resolve(authored.projectRoot, ".hack"),
-            nativeHome: native.home,
-            branch: authored.branch,
-          };
-        }
-        return authored;
-      },
-      selection: {
-        path: args.options.path,
-        project: args.options.project,
-        branch: args.options.branch,
-        env: resolveRequestedEnvName({ envOption: args.options.env }),
-        profiles:
-          nativeProfileOption(args.options.profile) === undefined
-            ? undefined
-            : parseCsvList(args.options.profile),
-      },
+      resolveAuthored,
+      selection: requestedSelection(),
       resolveProject: () =>
         resolveProjectForArgs({
           ctx,
@@ -9515,18 +9639,8 @@ async function handleUpUnlocked({
           childArgs.push(`--branch=${branch}`);
         }
       },
+      validateRunning,
       notifyRunning: async (saved, project) => {
-        if (args.options.refreshImages) {
-          const selection = [
-            `--path=${quoteShellWord(project.projectRoot)}`,
-            ...(launchBranch
-              ? [`--branch=${quoteShellWord(launchBranch)}`]
-              : []),
-          ].join(" ");
-          throw new CliUsageError(
-            `Stop the running project with hack down ${selection}, then run hack up ${selection} --refresh-images.`
-          );
-        }
         await trackNativeLocalDirectories({
           project,
           branch: launchBranch ?? args.options.branch ?? null,
@@ -11394,7 +11508,12 @@ async function nativeDownRequest(opts: {
 }): Promise<
   Pick<
     Parameters<typeof nativeProjectDown>[0],
-    "runtime" | "scope" | "retireHostProcesses" | "hooks" | "beforeCleanup"
+    | "runtime"
+    | "scope"
+    | "retireHostProcesses"
+    | "hooks"
+    | "beforeCleanup"
+    | "directLifecycle"
   >
 > {
   const { project, scope, branch } = opts;
@@ -11434,6 +11553,20 @@ async function nativeDownRequest(opts: {
   return {
     runtime: opts.native,
     scope,
+    directLifecycle: {
+      projectName,
+      composeProject,
+      helpers: cfg.lifecycle?.sharedHelpers,
+      stopSession: (assertFresh) =>
+        stopLifecycleSession({
+          project,
+          cfg,
+          projectName,
+          branch,
+          composeProject,
+          assertFresh,
+        }),
+    },
     retireHostProcesses: async () => {
       await stopLifecycleProcesses({
         project,
@@ -16002,12 +16135,13 @@ async function handlePsSelected({
           projectOpt: args.options.project,
           touchRegistration: false,
         }),
-      addresses: async (project, branch, native) =>
+      addresses: async (project, branch, native, direct) =>
         readProjectServiceAddresses({
           project,
           cfg: await readProjectConfig(project),
           branch,
           native,
+          direct,
         }),
     });
   }
@@ -16051,7 +16185,8 @@ async function handlePsSelected({
         target?: {
           readonly project: typeof project;
           readonly cfg?: typeof cfg;
-        }
+        },
+        direct?: DirectPsObservation
       ) => {
         const targetProject = target?.project ?? project;
         const targetCfg =
@@ -16064,6 +16199,7 @@ async function handlePsSelected({
           cfg: targetCfg,
           branch,
           native: native !== null,
+          direct,
         }).catch(() => new Map<string, readonly string[]>());
       };
       if (native) {
@@ -16106,31 +16242,34 @@ async function handlePsSelected({
     noticeToStderr: json,
   });
   let addressUnavailable = false;
-  const addresses = json
-    ? new Map<string, readonly string[]>()
-    : await readProjectServiceAddresses({
-        project,
-        cfg,
-        branch,
-        native: native !== null,
-      }).catch((error: unknown) => {
-        if (
-          !(
-            native &&
-            error instanceof HackCliError &&
-            (error.code === "E_CONFIG_INVALID" || error.code === "E_PERMISSION")
-          )
-        ) {
-          throw error;
-        }
-        addressUnavailable = true;
-        return new Map<string, readonly string[]>();
-      });
+  const readAddresses = (direct?: DirectPsObservation) =>
+    json
+      ? new Map<string, readonly string[]>()
+      : readProjectServiceAddresses({
+          project,
+          cfg,
+          branch,
+          native: native !== null,
+          direct,
+        }).catch((error: unknown) => {
+          if (
+            !(
+              native &&
+              error instanceof HackCliError &&
+              (error.code === "E_CONFIG_INVALID" ||
+                error.code === "E_PERMISSION")
+            )
+          ) {
+            throw error;
+          }
+          addressUnavailable = true;
+          return new Map<string, readonly string[]>();
+        });
   if (native) {
     if (args.options.profile) {
       throw new CliUsageError("Native ps does not support profile filtering.");
     }
-    const result = await nativeProjectPs({
+    const { result, direct } = await observeNativeProjectPs({
       runtime: native,
       scope: {
         projectRoot: project.projectRoot,
@@ -16181,7 +16320,7 @@ async function handlePsSelected({
       },
       json,
       {
-        addresses,
+        addresses: await readAddresses(direct),
         wide: args.options.wide,
         envFreshness: nativeEnvFreshness,
         recoveryCommand: scopedHackCommand("down", {
@@ -16309,7 +16448,7 @@ async function handlePsSelected({
   }
   displayComposePs({
     entries,
-    addresses,
+    addresses: await readAddresses(),
     waiting,
     remotes,
     wide: args.options.wide === true,
@@ -16323,32 +16462,47 @@ async function handlePsSelected({
   return 0;
 }
 
-async function readProjectServiceAddresses(opts: {
+type ProjectRouteOptions = {
   readonly project: Awaited<ReturnType<typeof resolveProjectForArgs>>;
   readonly cfg: Awaited<ReturnType<typeof readProjectConfig>>;
   readonly branch: string | null;
   readonly native: boolean;
-}): Promise<ReadonlyMap<string, readonly string[]>> {
+};
+
+async function readProjectServiceAddresses(
+  opts: ProjectRouteOptions & { readonly direct?: DirectPsObservation }
+): Promise<ReadonlyMap<string, readonly string[]>> {
+  const routes = await readProjectServiceRoutes(opts);
+  return routes.observed ? routes.observed(opts.direct) : routes.addresses;
+}
+
+async function readProjectServiceRoutes(opts: ProjectRouteOptions) {
   const { project, cfg, branch } = opts;
   const devHost = await readProjectDevHost(project);
   const aliasHost = devHost ? resolveBranchAliasHost({ devHost, cfg }) : null;
   const composeYaml = await Bun.file(project.composeFile)
     .text()
     .catch(() => "");
-  return composeServiceAddresses({
+  const input = {
     composeYaml,
     branch,
     baseHosts: devHost
       ? resolveProjectRouteBaseHosts({ devHost, aliasHost })
       : [],
-    httpsPort: opts.native
-      ? await resolveNativeStatusHttpsPort({
-          env: process.env,
-          projectName: await resolveComposeProjectName({ project, cfg }),
-          projectRoot: project.projectRoot,
-        })
-      : null,
+  };
+  if (!opts.native) {
+    return {
+      composeYaml,
+      addresses: composeServiceAddresses(input),
+      observed: undefined,
+    };
+  }
+  const routes = await nativeServiceRoutes({
+    ...input,
+    projectName: await resolveComposeProjectName({ project, cfg }),
+    projectRoot: project.projectRoot,
   });
+  return { composeYaml, ...routes };
 }
 
 /**
@@ -17909,31 +18063,15 @@ async function handleNativeLogs({
     branch,
   };
   if (follow) {
-    const followService = (input: {
-      readonly service: string;
-      readonly stdout?: Writable;
-      readonly stderr?: Writable;
-    }) =>
-      followNativeProjectLogs({
-        runtime: native,
-        scope,
-        service: input.service,
-        tail,
-        since: args.options.since,
-        timestamps: args.options.timestamps,
-        json,
-        project: args.options.project,
-        stdout: input.stdout,
-        stderr: input.stderr,
-      });
-    if (service) {
-      return await followService({ service });
-    }
-    // No service: follow every service, as Compose does.
-    return await followAllNativeServices({
-      services: await nativeProjectLogServices({ runtime: native, scope }),
+    return await followNativeProjectLogs({
+      runtime: native,
+      scope,
+      service,
+      tail,
+      since: args.options.since,
+      timestamps: args.options.timestamps,
       json,
-      follow: followService,
+      project: args.options.project,
     });
   }
   if (!service) {
@@ -18521,26 +18659,33 @@ async function inspectNativeAuthoredOpenRoute(
   target: Extract<NativeComposeOpenResult, { readonly kind: "authored" }>
 ): Promise<RouteStatus> {
   const runtime = tryResolveNativeRuntimeSelection();
-  const ps = runtime
-    ? await nativeAuthoredProjectPs({
-        runtime,
-        scope: {
-          projectRoot: target.projectRoot,
-          projectDir: resolve(target.projectRoot, ".hack"),
-          nativeHome: runtime.home,
-          branch: target.instance ?? null,
+  const observed = runtime
+    ? await observeNativeAuthoredRoutes(
+        {
+          runtime,
+          scope: {
+            projectRoot: target.projectRoot,
+            projectDir: resolve(target.projectRoot, ".hack"),
+            nativeHome: runtime.home,
+            branch: target.instance ?? null,
+          },
+          ...(target.httpsPort === undefined
+            ? {}
+            : { httpsPort: target.httpsPort }),
+          preferredHostname: target.preferredHostname,
         },
-        ...(target.httpsPort === undefined
-          ? {}
-          : { httpsPort: target.httpsPort }),
-        preferredHostname: target.preferredHostname,
-      }).catch(() => null)
+        { ps: nativeAuthoredProjectPs, open: target }
+      ).catch(() => null)
     : null;
   let serving: RouteServingState = "unknown";
-  if (ps !== null) {
+  if (observed !== null) {
+    const { result: ps, direct } = observed;
     if (ps.status === "observed") {
       serving = ps.items.some(
-        (item) => item.service === target.service && item.state === "running"
+        (item) =>
+          item.service === target.service &&
+          item.state === "running" &&
+          (direct ? item.address === target.url : !target.selectedDirect)
       );
     } else if (isNativePsDefinitelyStopped(ps.status)) {
       serving = false;
@@ -18730,15 +18875,17 @@ async function inspectOpenRoute(opts: {
   readonly devHost: string;
   readonly baseHosts: readonly string[];
 }): Promise<RouteStatus | null> {
-  const addresses =
+  const routes =
     opts.targetRaw === "logs"
-      ? new Map<string, readonly string[]>()
-      : await readProjectServiceAddresses({
+      ? null
+      : await readProjectServiceRoutes({
           project: opts.project,
           cfg: opts.cfg,
           branch: opts.branch,
           native: opts.origin === "native",
-        }).catch(() => new Map<string, readonly string[]>());
+        }).catch(() => null);
+  const addresses = routes?.addresses ?? new Map<string, readonly string[]>();
+  const composeYaml = routes?.composeYaml ?? "";
 
   if (
     !openTargetMatchesProjectHost({
@@ -18752,16 +18899,9 @@ async function inspectOpenRoute(opts: {
   }
 
   if (opts.origin === "native") {
-    const [composeYaml, ps] = await Promise.all([
-      Bun.file(opts.project.composeFile)
-        .text()
-        .catch(() => ""),
-      (async () => {
-        const runtime = tryResolveNativeRuntimeSelection();
-        if (!runtime) {
-          return null;
-        }
-        return await nativeProjectPs({
+    const runtime = tryResolveNativeRuntimeSelection();
+    const observation = runtime
+      ? await observeNativeProjectPs({
           runtime,
           scope: {
             projectRoot: opts.project.projectRoot,
@@ -18769,9 +18909,9 @@ async function inspectOpenRoute(opts: {
             nativeHome: runtime.home,
             branch: opts.branch,
           },
-        }).catch(() => null);
-      })(),
-    ]);
+        }).catch(() => null)
+      : null;
+    const ps = observation?.result ?? null;
     const requestedService =
       opts.targetRaw &&
       opts.targetRaw !== "www" &&
@@ -18820,6 +18960,19 @@ async function inspectOpenRoute(opts: {
       service: matchedService,
       url: opts.url,
     });
+    if (observation?.direct && serving === true) {
+      const published = await routes
+        ?.observed?.(observation.direct)
+        .catch(() => null);
+      const origin = URL.parse(opts.url)?.origin;
+      serving = Boolean(
+        matchedService &&
+          origin &&
+          published
+            ?.get(matchedService)
+            ?.some((url) => URL.parse(url)?.origin === origin)
+      );
+    }
     const nativePubs =
       serving === true
         ? (ps?.ports ?? [])
@@ -18957,9 +19110,6 @@ async function inspectOpenRoute(opts: {
     : "unknown";
   let directLoopback: DirectLoopbackEndpoint | null = null;
   if (serving === true) {
-    const composeYaml = await Bun.file(opts.project.composeFile)
-      .text()
-      .catch(() => "");
     const upstreams = extractComposeServiceRouteUpstreams(composeYaml);
     const upstream = resolveRouteUpstream({
       upstreams,

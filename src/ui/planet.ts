@@ -2,7 +2,6 @@
 import { resolve } from "node:path";
 import { childEnvironment } from "../lib/child-environment.ts";
 import { pathExists } from "../lib/fs.ts";
-import { loadLipgloss } from "./lipgloss.ts";
 import type { PlanetAnimation } from "./planet-animations.ts";
 import { isTty } from "./terminal.ts";
 
@@ -12,7 +11,6 @@ const ANSI_ESCAPE_REGEX = /^\x1b\[[0-9;]*m/;
 /** Matches all ANSI escape sequences globally for stripping */
 const ANSI_STRIP_REGEX = /\u001b\[[0-9;]*m/g;
 
-type LipglossModule = NonNullable<Awaited<ReturnType<typeof loadLipgloss>>>;
 type PlanetStyle = {
   readonly open: string;
   readonly close: string;
@@ -69,13 +67,12 @@ export async function playPlanetAnimation(opts: {
     return true;
   }
 
-  const lipgloss = await loadLipgloss();
   const prepared = animations.map((anim) => ({
     anim,
     metrics: computeFrameMetrics(anim.frames),
   }));
 
-  const banner = lipgloss ? buildPlanetBanner(lipgloss) : null;
+  const banner = buildPlanetBanner();
   const renderFrame = (opts: RenderFrameOptions) =>
     renderPlanetFrame({ ...opts, banner });
 
@@ -208,7 +205,7 @@ async function playCompositedAnimations(opts: {
   const restore = enterAltScreen();
   const stop = installExitHandlers(restore);
   const seed = Math.floor(Math.random() * 100_000);
-  const theme = buildPlanetTheme({ lipgloss: null });
+  const theme = buildPlanetTheme();
   const videoBox = buildVideoBox({ layout: opts.layout });
   let tick = 0;
 
@@ -490,9 +487,7 @@ function buildVideoBox(opts: { readonly layout: ChafaLayout }): VideoBox {
   };
 }
 
-function buildPlanetTheme(_: {
-  readonly lipgloss: LipglossModule | null;
-}): PlanetTheme {
+function buildPlanetTheme(): PlanetTheme {
   return {
     border: makeAnsiStyle({ fg: "#46ffb4", bg: "#0a1511", bold: true }),
     title: makeAnsiStyle({ fg: "#bdfcf0", bg: "#0a1511", bold: true }),
@@ -564,14 +559,13 @@ function renderTickerLine(
   process.stdout.write("\x1b[u");
 }
 
-function _startPanelTicker(opts: {
-  readonly layout: ChafaLayout;
-  readonly lipgloss: NonNullable<Awaited<ReturnType<typeof loadLipgloss>>>;
-}): { readonly dispose: () => void } {
+function _startPanelTicker(opts: { readonly layout: ChafaLayout }): {
+  readonly dispose: () => void;
+} {
   const panel = opts.layout.panel;
   const seed = Math.floor(Math.random() * 100_000);
   let tick = 0;
-  const theme = buildPlanetTheme({ lipgloss: opts.lipgloss });
+  const theme = buildPlanetTheme();
 
   const timer = setInterval(() => {
     renderTickerLine(opts.layout, theme, tick);
@@ -1087,29 +1081,21 @@ type PlanetBanner = {
   readonly footer: string;
 };
 
-function buildPlanetBanner(
-  lipgloss: NonNullable<Awaited<ReturnType<typeof loadLipgloss>>>
-): PlanetBanner {
-  const { Style, Color } = lipgloss;
-  const title = new Style()
-    .bold(true)
-    .foreground(Color("#bdfcf0"))
-    .background(Color("#0b1713"))
-    .render("HACK THE PLANET");
-  const footer = new Style()
-    .foreground(Color("#7bd7c4"))
-    .background(Color("#0b1411"))
-    .render("CTRL+C TO EXIT");
-  return { title, footer };
+function buildPlanetBanner(): PlanetBanner {
+  return {
+    title: makeAnsiStyle({ fg: "#bdfcf0", bg: "#0b1713", bold: true }).render(
+      "HACK THE PLANET"
+    ),
+    footer: makeAnsiStyle({ fg: "#7bd7c4", bg: "#0b1411" }).render(
+      "CTRL+C TO EXIT"
+    ),
+  };
 }
 
 function renderPlanetFrame(
-  opts: RenderFrameOptions & { readonly banner: PlanetBanner | null }
+  opts: RenderFrameOptions & { readonly banner: PlanetBanner }
 ): string {
   const body = renderTvFrameLegacy(opts);
-  if (!opts.banner) {
-    return body;
-  }
 
   const lines = splitLines(body);
   const width = measureLines(lines).width;

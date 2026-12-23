@@ -229,6 +229,35 @@ describe("Dockerfiles and image/feature workflows", () => {
     expect(runtimeDockerfile).toContain("hack-lifecycle-supervisor");
     expect(runtimeDockerfile).toContain("hack-config-compiler");
     expect(runtimeDockerfile).toContain("ARG HACK_VERSION");
+    for (const variant of ["runtime", "slim-runtime", "node-runtime"]) {
+      const recipe = await Bun.file(
+        path.join(repoRoot, "docker", variant, "Dockerfile")
+      ).text();
+      const native = recipe.split(" AS cli-build\n")[1]?.split("\nFROM ")[0];
+      expect(native).toContain("packages/hack-cli/Cargo.toml");
+      expect(native).toContain("bash scripts/setup-cli-zig.sh /opt/zig");
+      expect(native).toContain('ENV PATH="/opt/zig:$PATH"');
+      expect(native).toContain("COPY src/project-private-files.json ./src/");
+      // Cargo embeds these non-crate inputs, including the published agent guides.
+      for (const input of [
+        "src/ui/planet-animations.data.ts",
+        "src/lib/service-catalog.json",
+        "src/lib/dependency-cache.sh.in",
+        ".codex/skills/hack-cli/SKILL.md",
+        ".codex/skills/hack-init/SKILL.md",
+        ".cursor/rules/hack.mdc",
+      ]) {
+        expect(native).toContain(input);
+      }
+      expect(native).not.toContain("bun");
+      expect(native).not.toContain("node_modules");
+      expect(recipe).toContain(
+        "COPY --from=hack-build /out/hack /usr/local/bin/hack-cli-compat"
+      );
+      expect(recipe).toContain(
+        "COPY --from=cli-build /build/cli/release/hack /usr/local/bin/hack"
+      );
+    }
 
     const legacyDockerfile = Bun.file(
       path.join(repoRoot, "docker/node-runtime/Dockerfile")

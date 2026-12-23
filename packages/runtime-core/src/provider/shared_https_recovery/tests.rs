@@ -122,7 +122,7 @@ fn fixture_leases(present_socket: bool, binaries: Binaries, extra: usize) -> Fix
         }
     });
     let config: Configuration = serde_json::from_value(config_value.clone()).unwrap();
-    lease.lease_id = lease_id(&config, &lease).unwrap();
+    lease = config.identify(&lease.request()).unwrap();
     private_file(
         &source.join("configuration.json"),
         serde_json::to_string(&config_value).unwrap().as_bytes(),
@@ -141,7 +141,7 @@ fn fixture_leases(present_socket: bool, binaries: Binaries, extra: usize) -> Fix
             namespace: format!("{:064x}", 0x7000 + index),
             ..lease.clone()
         };
-        other.lease_id = lease_id(&config, &other).unwrap();
+        other = config.identify(&other.request()).unwrap();
         let path = source
             .join("leases")
             .join(format!("{}.json", other.lease_id));

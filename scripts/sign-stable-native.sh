@@ -66,10 +66,12 @@ fi
 cli_bin=
 if [ -e "$release/hack" ] || [ -L "$release/hack" ]; then
   require_regular_single_link_file "$release/hack" "CLI executable"
-  cli_bin=hack
+  cli_bin=hack-rust
+  compat_bin=hack
 elif [ -e "$release/hack-cli" ] || [ -L "$release/hack-cli" ]; then
   require_regular_single_link_file "$release/hack-cli" "CLI executable"
   cli_bin=hack-cli
+  compat_bin=hack-cli-compat
 else
   echo "Missing CLI executable ($release/hack or $release/hack-cli)" >&2
   exit 1
@@ -89,6 +91,8 @@ else
   exit 1
 fi
 
+require_regular_single_link_file "$release/$cli_bin" "Rust CLI executable"
+require_regular_single_link_file "$release/$compat_bin" "compatibility CLI executable"
 for helper in hack-config-compiler hack-lifecycle-supervisor; do
   require_regular_single_link_file "$release/$helper" "helper binary $helper"
 done
@@ -164,13 +168,14 @@ fi
 sign=(--force --timestamp --options runtime --sign "$identity" --keychain "$keychain")
 sign_dylib=(--force --timestamp --sign "$identity" --keychain "$keychain")
 
-codesign "${sign[@]}" --entitlements "$scripts/cli.entitlements" "$release/$cli_bin"
+codesign "${sign[@]}" --entitlements "$scripts/cli.entitlements" "$release/$compat_bin"
+codesign "${sign[@]}" "$release/$cli_bin"
 for name in "$native_bin" hack-config-compiler hack-lifecycle-supervisor; do
   codesign "${sign[@]}" --preserve-metadata=entitlements "$release/$name"
 done
 
-notarized_bins=("$cli_bin" "$native_bin" hack-config-compiler hack-lifecycle-supervisor)
-plain_bins=("$cli_bin" "$native_bin" hack-config-compiler hack-lifecycle-supervisor)
+notarized_bins=("$cli_bin" "$compat_bin" "$native_bin" hack-config-compiler hack-lifecycle-supervisor)
+plain_bins=("$cli_bin" "$compat_bin" "$native_bin" hack-config-compiler hack-lifecycle-supervisor)
 if [ "$has_vmm" = true ]; then
   codesign "${sign[@]}" "$release/assets/native/hack-image-store"
   codesign "${sign[@]}" --entitlements "$scripts/vmm.entitlements" "$release/assets/native/hack-vmm"

@@ -105,7 +105,7 @@ test("local-bin installer links both binaries from the extracted release", async
     const home = join(root, "home");
     await mkdir(bundle);
     await mkdir(home);
-    const files = ["hack", "hack-lifecycle-supervisor"];
+    const files = ["hack", "hack-rust", "hack-lifecycle-supervisor"];
     for (const file of files) {
       const source = join(bundle, file);
       await Bun.write(source, `staged release bytes for ${file}\n`);
@@ -129,8 +129,8 @@ test("local-bin installer links both binaries from the extracted release", async
       },
     });
 
-    for (const file of files) {
-      const installed = join(bin, file);
+    for (const file of ["hack-rust", "hack-lifecycle-supervisor"]) {
+      const installed = join(bin, file === "hack-rust" ? "hack" : file);
       expect(await readlink(installed)).toBe(join(bundle, file));
       expect(await Bun.file(installed).text()).toBe(
         `staged release bytes for ${file}\n`
@@ -264,6 +264,7 @@ function runningStandInArgv(opts: {
 for (const [kind, render, running] of [
   ["standard", renderInstallScript, "hack"],
   ["standard", renderInstallScript, "hack-lifecycle-supervisor"],
+  ["standard", renderInstallScript, "hack-cli-compat"],
   ["slim", renderCodexSlimInstallScript, "hack-real"],
   // A slim install over a standard one replaces the running `hack` with the wrapper.
   ["slim over standard", renderCodexSlimInstallScript, "hack"],
@@ -296,7 +297,8 @@ for (const [kind, render, running] of [
       await Bun.sleep(200);
       expect(daemon.exitCode).toBeNull();
       // The new release bundle.
-      await Bun.write(join(bundle, "hack"), "#!/bin/sh\necho new hack\n");
+      await Bun.write(join(bundle, "hack"), "#!/bin/sh\necho compatible\n");
+      await Bun.write(join(bundle, "hack-rust"), "#!/bin/sh\necho new hack\n");
       await Bun.write(
         join(bundle, "hack-config-compiler"),
         "#!/bin/sh\necho new compiler\n"
@@ -337,6 +339,9 @@ for (const [kind, render, running] of [
       expect(await Bun.file(installedReal).text()).toBe(
         "#!/bin/sh\necho new hack\n"
       );
+      expect(await Bun.file(join(bin, "hack-cli-compat")).text()).toBe(
+        "#!/bin/sh\necho compatible\n"
+      );
       expect(await Bun.file(join(bin, "hack-config-compiler")).text()).toBe(
         "#!/bin/sh\necho new compiler\n"
       );
@@ -354,9 +359,15 @@ for (const [kind, render, running] of [
       // Nothing staged is left behind.
       expect((await readdir(bin)).sort()).toEqual(
         kind === "standard"
-          ? ["hack", "hack-config-compiler", "hack-lifecycle-supervisor"]
+          ? [
+              "hack",
+              "hack-cli-compat",
+              "hack-config-compiler",
+              "hack-lifecycle-supervisor",
+            ]
           : [
               "hack",
+              "hack-cli-compat",
               "hack-config-compiler",
               "hack-lifecycle-supervisor",
               "hack-real",
@@ -389,7 +400,7 @@ test("the standard installer checks proxy packages only for Compose", async () =
       await Bun.write(join(root, name), "#!/bin/sh\nexit 1\n");
     }
     await Bun.write(
-      join(root, "hack"),
+      join(root, "hack-rust"),
       `#!/bin/sh
 echo "hack $*" >> "$HOME/calls"
 case "$*" in
@@ -400,6 +411,7 @@ esac
 `
     );
     // Even unattended installs probe installed packages before offering them.
+    await Bun.write(join(root, "hack"), "#!/bin/sh\nexit 1\n");
     await Bun.write(
       join(bin, "brew"),
       '#!/bin/sh\necho "brew $*" >> "$HOME/calls"\n'
@@ -454,6 +466,7 @@ for (const [kind, render] of [
       );
       for (const name of [
         "hack",
+        "hack-rust",
         "hack-config-compiler",
         "hack-lifecycle-supervisor",
       ]) {
@@ -462,7 +475,7 @@ for (const [kind, render] of [
       // The normal installer asks this exact CLI for its machine engine.
       // Unattended native setup must not call the Compose proxy installer.
       await Bun.write(
-        join(bundle, "hack"),
+        join(bundle, "hack-rust"),
         `#!/bin/sh
 if [ "$*" = "config get --global runtime.engine" ]; then
   echo native

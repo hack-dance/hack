@@ -1,5 +1,5 @@
-import { gumConfirm, isGumAvailable } from "../../ui/gum.ts";
-import { isTty } from "../../ui/terminal.ts";
+import { canPrompt } from "../../lib/interactivity.ts";
+import { confirmPrompt } from "../../ui/prompts.ts";
 import type { RiskLevel } from "./risk.ts";
 
 export type PolicyDecision =
@@ -50,14 +50,14 @@ export async function resolvePolicyDecision(input: {
     };
   }
 
-  if (isTty() && isGumAvailable()) {
+  if (canPrompt()) {
     const summary =
       input.reasons.length > 0
         ? input.reasons.join("; ")
         : "high-risk write operation";
     const label = input.promptLabel ? `${input.promptLabel}: ` : "";
     const prompt = `Approve ${label}${input.level}-risk dispatch? ${summary}`;
-    const confirmed = await gumConfirm({ prompt, default: false });
+    const confirmed = await confirmPrompt({ prompt, default: false });
     if (confirmed.ok && confirmed.value) {
       return {
         approved: true,

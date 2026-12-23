@@ -1,16 +1,11 @@
 import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
-import { OPENTUI_LIBC_DEFINE } from "../scripts/lib/cli-compile-define.ts";
 import { runFixtureGitSync } from "./helpers/fixture-git.ts";
 
 const REPO = resolve(import.meta.dir, "..");
 
-/**
- * Entry points that import the CLI, so their compile bundles @opentui/core.
- * Others (the prerelease manager, the MCP socket backend, the interactive
- * frontend fixture) compile without the definition.
- */
+// Cover the shipped CLI and the compatibility and upgrade fixtures that import it.
 const CLI_ENTRIES = ["index.ts", "update-recovery-cli.ts", "v4-upgrade-cli.ts"];
 
 /**
@@ -55,7 +50,7 @@ function continuedLines(lines: readonly string[], index: number): string {
 
 /**
  * The lines of the one command a `--compile` belongs to, so a neighbouring
- * compile's definition cannot stand in for a missing one. A TypeScript argv
+ * compile's definition cannot stand in for a obsolete one. A TypeScript argv
  * array runs from its `"build"` element to its closing `]`; a shell,
  * Dockerfile or package.json command is its line plus `\`-continued lines, before and after.
  */
@@ -95,22 +90,14 @@ function commandAt(opts: {
     .join("\n");
 }
 
-function hasDefinition(command: string): boolean {
-  return (
-    command.includes("CLI_COMPILE_DEFINE_ARGS") ||
-    command.includes('OPENTUI_LIBC="glibc"') ||
-    command.includes('OPENTUI_LIBC=\\\\\\"glibc\\\\\\"')
-  );
-}
-
-/** `path:line` of each CLI compile in `text` without the definition. */
-function missingDefinitions(opts: {
+/** No executable may need to choose a platform-specific OpenTUI library. */
+function rendererDefinitions(opts: {
   readonly path: string;
   readonly text: string;
-}): { readonly checked: number; readonly missing: readonly string[] } {
+}): { readonly checked: number; readonly obsolete: readonly string[] } {
   const lines = opts.text.split("\n");
   const typescript = opts.path.endsWith(".ts");
-  const missing: string[] = [];
+  const obsolete: string[] = [];
   let checked = 0;
   for (const [index, line] of lines.entries()) {
     if (!line.includes("--compile") || isComment(line)) {
@@ -121,11 +108,14 @@ function missingDefinitions(opts: {
       continue;
     }
     checked += 1;
-    if (!hasDefinition(command)) {
-      missing.push(`${opts.path}:${index + 1}`);
+    if (
+      command.includes("OPENTUI_LIBC") ||
+      command.includes("CLI_COMPILE_DEFINE_ARGS")
+    ) {
+      obsolete.push(`${opts.path}:${index + 1}`);
     }
   }
-  return { checked, missing };
+  return { checked, obsolete };
 }
 
 function trackedFiles(): string[] {
@@ -147,24 +137,24 @@ function trackedFiles(): string[] {
   });
 }
 
-test("every compile of the CLI defines OPENTUI_LIBC (opentui 0.8 musl branch)", async () => {
-  const missing: string[] = [];
+test("CLI builds no longer embed a terminal renderer library selector", async () => {
+  const obsolete: string[] = [];
   let checked = 0;
   for (const path of trackedFiles()) {
     if (DESCRIPTIONS_ONLY.has(path)) {
       continue;
     }
     const text = await readFile(resolve(REPO, path), "utf8");
-    const result = missingDefinitions({ path, text });
+    const result = rendererDefinitions({ path, text });
     checked += result.checked;
-    missing.push(...result.missing);
+    obsolete.push(...result.obsolete);
   }
-  expect(missing).toEqual([]);
+  expect(obsolete).toEqual([]);
   // The scan found the known build sites (scripts, Dockerfiles, toolchain, tests).
   expect(checked).toBeGreaterThanOrEqual(15);
 });
 
-test("one compile's definition does not cover its neighbour", () => {
+test("only the builds with a legacy definition are flagged", () => {
   const shell = [
     'if [ -n "$version" ]; then',
     "  bun build index.ts --compile --define 'process.env.OPENTUI_LIBC=\"glibc\"' --outfile a",
@@ -172,9 +162,9 @@ test("one compile's definition does not cover its neighbour", () => {
     "  bun build index.ts --compile --outfile b",
     "fi",
   ].join("\n");
-  expect(missingDefinitions({ path: "build.sh", text: shell })).toEqual({
+  expect(rendererDefinitions({ path: "build.sh", text: shell })).toEqual({
     checked: 2,
-    missing: ["build.sh:4"],
+    obsolete: ["build.sh:2"],
   });
 
   const typescript = [
@@ -191,9 +181,9 @@ test("one compile's definition does not cover its neighbour", () => {
     '  "--outfile",',
     "];",
   ].join("\n");
-  expect(missingDefinitions({ path: "build.ts", text: typescript })).toEqual({
+  expect(rendererDefinitions({ path: "build.ts", text: typescript })).toEqual({
     checked: 2,
-    missing: ["build.ts:10"],
+    obsolete: ["build.ts:4"],
   });
 
   const continued = [
@@ -201,9 +191,9 @@ test("one compile's definition does not cover its neighbour", () => {
     "  --define 'process.env.OPENTUI_LIBC=\"glibc\"' \\",
     "  --outfile /out/hack",
   ].join("\n");
-  expect(missingDefinitions({ path: "Dockerfile", text: continued })).toEqual({
+  expect(rendererDefinitions({ path: "Dockerfile", text: continued })).toEqual({
     checked: 1,
-    missing: [],
+    obsolete: ["Dockerfile:1"],
   });
 
   // The entry on the line before `--compile`, joined by a continuation.
@@ -211,9 +201,9 @@ test("one compile's definition does not cover its neighbour", () => {
     "  bun build index.ts \\",
     "    --compile --outfile out/hack",
   ].join("\n");
-  expect(missingDefinitions({ path: "build.sh", text: split })).toEqual({
+  expect(rendererDefinitions({ path: "build.sh", text: split })).toEqual({
     checked: 1,
-    missing: ["build.sh:2"],
+    obsolete: [],
   });
 
   // A TypeScript command string is judged by its own line.
@@ -221,12 +211,14 @@ test("one compile's definition does not cover its neighbour", () => {
     "await $`bun build index.ts --compile --define 'process.env.OPENTUI_LIBC=\"glibc\"' --outfile a`;",
     "await $`bun build index.ts --compile --outfile b`;",
   ].join("\n");
-  expect(missingDefinitions({ path: "build.ts", text: template })).toEqual({
+  expect(rendererDefinitions({ path: "build.ts", text: template })).toEqual({
     checked: 2,
-    missing: ["build.ts:2"],
+    obsolete: ["build.ts:1"],
   });
 });
 
-test("the shared definition is the glibc libc opentui documents", () => {
-  expect(OPENTUI_LIBC_DEFINE).toBe('process.env.OPENTUI_LIBC="glibc"');
+test("Bun ships no Charm or OpenTUI renderer", async () => {
+  const lock = await readFile(resolve(REPO, "bun.lock"), "utf8");
+  expect(lock).not.toContain("@charmland/");
+  expect(lock).not.toContain("@opentui/");
 });

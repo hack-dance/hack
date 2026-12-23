@@ -21,6 +21,7 @@ const RELEASE_HOST_TARGETS: Record<string, string> = {
 };
 
 interface Step {
+  readonly if?: string;
   readonly name?: string;
   readonly uses?: string;
   readonly run?: string;
@@ -109,6 +110,39 @@ test("CI and the release build use the same pins, build and installed-archive ac
   expect(ci.permissions).toEqual({ contents: "read" });
 });
 
+test("jobs install Zig before compiling the CLI and its guest helpers", async () => {
+  for (const [workflow, name] of [
+    ["ci.yml", "config-compiler"],
+    ["ci.yml", "test-shard"],
+    ["ci.yml", "docker-e2e-shard"],
+    ["ci.yml", "compose-upgrade-trial"],
+    ["ci.yml", "resource-e2e"],
+    ["linux-first-run.yml", "first-run"],
+    ["release-rehearsal.yml", "build"],
+    ["release.yml", "build"],
+  ] as const) {
+    const { steps } = await job(workflow, name);
+    const commands = runs(steps);
+    const setup = commands.indexOf("bash scripts/setup-cli-zig.sh");
+    expect(setup).toBeGreaterThanOrEqual(0);
+    expect(
+      commands.search(/bun run build(?:\s|:release)|cargo clippy/)
+    ).toBeGreaterThan(setup);
+    if (name === "build") {
+      // Both Intel and Apple Silicon need Zig in the CLI build step.
+      for (const [os, script] of [
+        ["Linux", "setup-linux-release.sh"],
+        ["macOS", "setup-cli-zig.sh"],
+      ]) {
+        const install = steps.find(
+          (step) => step.run === `bash scripts/${script}`
+        );
+        expect(install?.if).toBe(`runner.os == '${os}'`);
+      }
+    }
+  }
+});
+
 test("the rehearsal qualifies all publishing hosts and retains packages without release access", async () => {
   const workflow = Bun.YAML.parse(
     await Bun.file(".github/workflows/release-rehearsal.yml").text()
@@ -118,6 +152,12 @@ test("the rehearsal qualifies all publishing hosts and retains packages without 
     jobs: Record<string, Job>;
   };
   expect(workflow.on.pull_request.paths).toContain("scripts/build-release.ts");
+  expect(workflow.on.pull_request.paths).toContain("scripts/build-rust-cli.ts");
+  expect(workflow.on.pull_request.paths).toContain("scripts/setup-cli-zig.sh");
+  expect(workflow.on.pull_request.paths).toContain(
+    "scripts/setup-linux-release.sh"
+  );
+  expect(workflow.on.pull_request.paths).toContain("scripts/zig-linux-cc");
   expect(workflow.on.pull_request.paths).toContain(
     "scripts/update-homebrew-tap.ts"
   );

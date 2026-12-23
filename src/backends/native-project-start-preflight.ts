@@ -81,7 +81,7 @@ export interface NativeVerifiedStaticStartReview {
   readonly selection?: NativeProjectReviewSelection;
 }
 
-function sentinelStaticReviewComposeJson(opts: {
+export function sentinelStaticReviewComposeJson(opts: {
   readonly normalizedComposeJson: string;
   readonly buildServices: ReadonlySet<string>;
 }): string {

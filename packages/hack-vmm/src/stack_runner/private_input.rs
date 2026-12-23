@@ -9,6 +9,58 @@ use std::{io::Read, path::Path};
 
 const PREFIX: &str = "stdin-v1:";
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Exec {
+    boot: String,
+    argv: Vec<String>,
+    env: Vec<String>,
+    workdir: Option<String>,
+}
+
+pub(super) fn exec_request(
+    mut options: super::StackExecOptions,
+    reader: impl Read,
+) -> Result<(super::StackExecOptions, String), VmmError> {
+    let refused = || VmmError::invalid_input("request", "invalid private exec request");
+    super::validate_absolute_host_path("state_dir", &options.state_dir)?;
+    super::validate_service_id(&options.service)?;
+    let mut bytes = Vec::new();
+    const LIMIT: u64 = 256 * 1024;
+    reader
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| refused())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(refused());
+    }
+    let req: Exec = serde_json::from_slice(&bytes).map_err(|_| refused())?;
+    if req.boot.is_empty() || req.boot.len() > 64 || req.env.len() > super::MAX_SERVICE_ENV {
+        return Err(refused());
+    }
+    options.argv = req.argv;
+    options.env = req.env;
+    options.workdir = match req.workdir {
+        Some(path) => path,
+        None => {
+            let state = super::require_live_stack_state(&options.state_dir)?;
+            let digest = state
+                .admitted_manifest_sha256
+                .as_deref()
+                .filter(|d| d.starts_with(PREFIX))
+                .ok_or_else(refused)?;
+            let plan = stop_plan(&options.state_dir, Some(digest))?;
+            plan.services
+                .into_iter()
+                .find(|s| s.id == options.service)
+                .ok_or_else(refused)?
+                .workdir
+        }
+    };
+    super::validate_exec(&options).map_err(|_| refused())?;
+    Ok((options, req.boot))
+}
+
 fn invalid() -> VmmError {
     VmmError::invalid_input(
         "manifest",

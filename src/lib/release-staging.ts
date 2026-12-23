@@ -18,7 +18,9 @@ const ENTRIES = new Set([
   "hack",
   "hack-config-compiler",
   "hack-lifecycle-supervisor",
+  "hack-cli-compat",
   "rollback-supervisor",
+  "rollback-compat",
   "rollback",
   "rollback-compiler",
 ]);
@@ -27,6 +29,7 @@ const BACKUP_ENTRIES = new Set([
   "hack",
   "hack-config-compiler",
   "hack-lifecycle-supervisor",
+  "hack-cli-compat",
   "assets",
   "new-assets",
 ]);

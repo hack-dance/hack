@@ -160,7 +160,10 @@ async function noOtherHackFrontends(): Promise<void> {
     }
     const pid = Number(match[1]);
     const executable = basename(match[2] ?? "");
-    if (executable === "hack-cli" && pid !== process.pid) {
+    if (
+      (executable === "hack-cli" || executable === "hack-cli-compat") &&
+      pid !== process.pid
+    ) {
       throw refused();
     }
   }

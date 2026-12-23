@@ -1,6 +1,5 @@
 import { access, rm } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
-
 import { confirm, isCancel } from "@clack/prompts";
 import type { CommandHandlerFor } from "../cli/command.ts";
 import {
@@ -10,6 +9,7 @@ import {
   withHandler,
 } from "../cli/command.ts";
 import { optJson } from "../cli/options.ts";
+import { archiveEntry } from "../lib/archive-entry.ts";
 import {
   type CandidateLauncher,
   currentCandidateLauncher,
@@ -111,7 +111,7 @@ const spec = defineCommand({
     "- Safety limits: never adopts or deletes legacy backups created before phase/identity tracking, `rollback-uncertain` backups, `assets-displaced` backups holding displaced assets, unrecognized/non-private/symlinked directories, or any backup holding `assets/` while the live assets directory is absent.",
     "",
     "Notes:",
-    "- Updates the installed binary (`hack` or the slim launcher's `hack-real`), companion helpers (`hack-config-compiler`, `hack-lifecycle-supervisor`), and assets. Renamed copies cannot self-update.",
+    "- Updates the installed CLI, its companions and assets. A local-bin link to an extracted release updates that archive in place. Renamed copies cannot self-update.",
     "- `--repair` reinstalls the current (or `--tag`) release from verified archive bytes to restore missing or mismatched helpers and asset modes (v5 standalone installs only).",
     "- `--check --json --observe` only reports: current, latest, availability, install kind and the upgrade command for this install.",
   ].join("\n"),
@@ -134,6 +134,18 @@ export function candidateUpdateRefusal(launcher: CandidateLauncher): string {
   return "Refusing to self-update the opt-in native candidate. Install a separately reviewed candidate bundle to update it.";
 }
 
+// The Rust front end sets only its own basename for this invocation.
+function updateExecutable(): string {
+  if (basename(process.execPath) !== "hack-cli-compat") {
+    return archiveEntry(process.execPath) ?? process.execPath;
+  }
+  const name = process.env.HACK_CLI_UPDATE_ENTRY;
+  if (name === "hack" || name === "hack-real" || name === "hack-cli") {
+    return resolve(dirname(process.execPath), name);
+  }
+  return process.execPath;
+}
+
 /** A compiled CLI must never search PATH for another install to replace.
  * Only source runs need discovery, and legacy native candidates must refuse
  * before that lookup even when they lack a launcher marker. */
@@ -143,7 +155,8 @@ function updateInvocation(
   | { readonly ok: true; readonly executable: string }
   | { readonly ok: false; readonly error: string } {
   const compiled = Bun.main.startsWith("/$bunfs/");
-  const name = basename(process.execPath);
+  const executable = updateExecutable();
+  const name = basename(executable);
   if (
     process.env.HACK_CANDIDATE_ENTRYPOINT ||
     (compiled
@@ -158,13 +171,25 @@ function updateInvocation(
   if (!compiled) {
     return { ok: true, executable: resolveSourceUpdateTarget() };
   }
+  // A v4 updater can install hack alone. In a split archive that same
+  // executable is the companion and must never replace itself as the CLI.
+  if (
+    basename(process.execPath) === "hack" &&
+    (process.env.HACK_CLI_UPDATE_ENTRY === "hack-rust" || name === "hack-rust")
+  ) {
+    return {
+      ok: false,
+      error:
+        "Run the archive's hack-rust entry point to update or repair this installation. If it is missing, reinstall the archive.",
+    };
+  }
   if (name !== "hack" && name !== "hack-real") {
     return {
       ok: false,
-      error: `Refusing to self-update a renamed executable: ${escapeTerminalControls(process.execPath)}. Run the installed hack command instead.`,
+      error: `Refusing to self-update a renamed executable: ${escapeTerminalControls(executable)}. Run the installed hack command instead.`,
     };
   }
-  return { ok: true, executable: process.execPath };
+  return { ok: true, executable };
 }
 
 const handleUpdate: CommandHandlerFor<Spec> = async ({
@@ -493,7 +518,7 @@ const handleObserve: CommandHandlerFor<Spec> = async ({ ctx, args }) => {
   }
   const report = await observeUpdate({
     version: ctx.cli.version,
-    executable: process.execPath,
+    executable: updateExecutable(),
     compiled: Bun.main.startsWith("/$bunfs/"),
     env: process.env,
   });

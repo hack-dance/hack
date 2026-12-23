@@ -1,16 +1,9 @@
 /**
- * Doctor machine check: whether the native runtime would boot its VM now
- * (HACK-3001).
+ * Doctor machine check for the shared native pool (HACK-3001).
  *
- * A native start that has to boot the VM is refused when the host is short of
- * free disk or memory, under memory pressure or thermally throttled. This
- * check asks the runtime the same question before the user tries a start
- * (`runtime probe --profile development --json`) and reports the same numbers
- * a refused `hack up` prints. The probe reads host counters only: it starts
- * nothing and changes nothing.
- *
- * A VM that is already running is not probed: a start joins it and takes no
- * new disk or memory, so the runtime does not check for it either.
+ * `runtime probe --profile development --json` reads host counters and the
+ * pool's disk budget. It cannot predict whether a project will use Direct VM
+ * or whether that VM can start. A running pool skips this startup probe.
  */
 
 import {
@@ -28,7 +21,7 @@ export const NATIVE_START_CAPACITY_CHECK = "native start capacity";
 /** The `nativeStartCapacity` JSON field: host numbers and closed reasons only. */
 export type NativeStartCapacityReport = {
   /**
-   * `running`: the VM is up, so a start needs nothing more. `admitted` and
+   * `running`: the pool is up and skips the startup probe. `admitted` and
    * `refused`: what the runtime answered. `unknown`: it could not be asked.
    */
   readonly state: "running" | "admitted" | "refused" | "unknown";
@@ -120,7 +113,7 @@ function admittedMessage(report: NativeStartCapacityReport): string {
       `Available memory is ${nativeAdmissionObserved(report.memoryAvailableBytes)} (a start needs ${nativeAdmissionRequired(report.memoryRequiredBytes)}).`
     );
   }
-  return ["This Mac has room to start the native VM.", ...parts].join(" ");
+  return ["This Mac has room to start the shared pool.", ...parts].join(" ");
 }
 
 export function nativeStartCapacityCheck(opts: {
@@ -142,7 +135,7 @@ export function nativeStartCapacityCheck(opts: {
       name,
       status: "ok",
       message:
-        "The native VM is running; a start joins it and needs no new disk or memory.",
+        "The shared pool is running. Projects that join it skip the pool startup check.",
       nativeStartCapacity: { state: "running", ...NOTHING },
     };
   }
@@ -161,7 +154,7 @@ export function nativeStartCapacityCheck(opts: {
       name,
       status: "warn",
       standaloneSummary: true,
-      message: `A native start would be refused now. ${nativeAdmissionRefusalText(refusal)} ${nativeAdmissionRemedy(refusal)}, then run hack up.`,
+      message: `The shared pool cannot start now. This check does not cover Direct VMs. ${nativeAdmissionRefusalText(refusal)} ${nativeAdmissionRemedy(refusal)}, then run hack up.`,
       nativeStartCapacity: report,
     };
   }
@@ -170,8 +163,8 @@ export function nativeStartCapacityCheck(opts: {
     status: "warn",
     message:
       report.state === "refused"
-        ? "A native start would be refused now; the runtime gave no reason this version can read."
-        : "Native start capacity could not be checked: the runtime probe gave no answer.",
+        ? "The shared pool cannot start now. The runtime gave no reason this version can read."
+        : "Hack could not check shared pool capacity. The runtime probe gave no answer.",
     nativeStartCapacity: report,
   };
 }

@@ -31,6 +31,7 @@ import {
   selectDirectLoopbackEndpoint,
 } from "../src/lib/route-status.ts";
 import { HOST_LOOPBACK } from "../src/lib/vetted-env.ts";
+import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const PROJECT_HOST = `route-demo.${DEFAULT_NEW_PROJECT_TLD}`;
 const COPY_HOST = `feat.${PROJECT_HOST}`;
@@ -1383,12 +1384,16 @@ test("HACK-3261: hack status inspects routes for native-format projects on the n
     readonly dnsMode: "resolves" | "unconfigured";
     readonly args: readonly string[];
   }) => {
-    const root = await realpath(
-      await mkdtemp(join(tmpdir(), "hack-native-authored-status-"))
-    );
+    const root = await realpath(await mkdtemp("/tmp/hack-routes-"));
     tempRoots.push(root);
     const home = join(root, "home");
     const hackHome = join(home, ".hack");
+    expect(
+      daemonSocketsFitInDir({
+        dir: join(hackHome, "daemon"),
+        platform: "darwin",
+      })
+    ).toBe(true);
     const projectRoot = join(root, "project");
     await mkdir(hackHome, { recursive: true });
     await mkdir(join(projectRoot, ".hack"), { recursive: true });
@@ -1453,7 +1458,7 @@ mock.module(${JSON.stringify(NATIVE_CLIENT_MODULE)}, () => ({
 const nativeAuthoredObserve = { ...await import(${JSON.stringify(NATIVE_AUTHORED_OBSERVE_MODULE)}) };
 mock.module(${JSON.stringify(NATIVE_AUTHORED_OBSERVE_MODULE)}, () => ({
   ...nativeAuthoredObserve,
-  nativeAuthoredProjectPs: async () => (${JSON.stringify(authoredPsBody)}),
+  nativeAuthoredProjectPs: async () => { await Bun.write(${JSON.stringify(join(root, "observed"))}, "ps"); return (${JSON.stringify(authoredPsBody)}); },
 }));
 const nativeAuthoredOpen = { ...await import(${JSON.stringify(NATIVE_AUTHORED_OPEN_MODULE)}) };
 mock.module(${JSON.stringify(NATIVE_AUTHORED_OPEN_MODULE)}, () => ({
@@ -1470,17 +1475,32 @@ mock.module(${JSON.stringify(NATIVE_AUTHORED_OPEN_MODULE)}, () => ({
     );
 
     const child = Bun.spawn(
-      [process.execPath, "--preload", preload, CLI, "status", ...opts.args],
+      // The observed graph and DNS are fakes. Enter the same macOS dispatch
+      // on Linux, where a production native request is correctly refused.
+      [
+        process.execPath,
+        "--preload",
+        resolve(import.meta.dir, "helpers/darwin-platform-preload.ts"),
+        "--preload",
+        preload,
+        CLI,
+        "status",
+        ...opts.args,
+      ],
       {
         cwd: projectRoot,
-        env: {
-          HOME: home,
-          HACK_HOME: hackHome,
-          HACK_DAEMON_AUTOSTART_DISABLE: "1",
-          HACK_RUNTIME_BACKEND: "native",
-          NO_COLOR: "1",
-          PATH: process.env.PATH ?? "/usr/bin:/bin",
-        },
+        env: privateCliEnv({
+          root,
+          home,
+          env: {
+            HACK_HOME: hackHome,
+            HACK_DAEMON_AUTOSTART_DISABLE: "1",
+            HACK_RUNTIME_BACKEND: "native",
+            NO_COLOR: "1",
+            PATH: "/usr/bin:/bin",
+          },
+        }),
+        timeout: 15_000,
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
@@ -1491,6 +1511,7 @@ mock.module(${JSON.stringify(NATIVE_AUTHORED_OPEN_MODULE)}, () => ({
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
     ]);
+    expect(await Bun.file(join(root, "observed")).text()).toBe("ps");
     return { code, stdout, stderr };
   };
 

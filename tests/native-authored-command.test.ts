@@ -1540,7 +1540,7 @@ const diskAdmission = {
   ],
 } as const;
 const diskAdmissionSentence =
-  "Native start refused (admission_rejected): the native VM was not started. Free disk is 56.5 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run the command again.";
+  "Native start refused (admission_rejected): the native VM was not started. Free disk is 56.5 GiB. The first pool start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run the command again.";
 
 function admissionRefused(): NativeRuntimeRequestError {
   return new NativeRuntimeRequestError({

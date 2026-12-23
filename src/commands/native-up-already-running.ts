@@ -1,5 +1,6 @@
 import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   type NativeAuthoredProjectStatus,
   nativeAuthoredProjectPs,
@@ -9,7 +10,9 @@ import { nativeServiceActive } from "../backends/native-project-builds.ts";
 import {
   type NativeProjectPsResult,
   nativeProjectPs,
+  observeNativeProjectPs,
 } from "../backends/native-project-observe.ts";
+import { needsNativeRouteReview } from "../backends/native-project-routing.ts";
 import {
   isNativeForeignHomeRefusal,
   loadNativeProjectRun,
@@ -35,6 +38,7 @@ import { getString, isRecord } from "../lib/guards.ts";
 import { resolveLifecycleComposeProjectName } from "../lib/lifecycle-runtime.ts";
 import { quoteShellWord } from "../lib/logs.ts";
 import { nativeAuthoredFormRefusalMessage } from "../lib/native-authored-form-refusal.ts";
+import { authoredDirectRoutesReady } from "../lib/native-authored-open.ts";
 import { readNativeComposeDocument } from "../lib/native-compose-backend-features.ts";
 import { selectNativeComposeProject } from "../lib/native-compose-selection.ts";
 import {
@@ -394,6 +398,8 @@ export type NativeUpSelection = {
   readonly profiles?: readonly string[];
 };
 
+type ValidateRunning = (projectRoot: string, branch: string | null) => void;
+
 /** One shell-safe command targeting the same instance, without changing its env/profiles. */
 export function nativeScopedCommand(opts: {
   readonly action: "restart" | "down";
@@ -477,6 +483,8 @@ export async function answerNativeAlreadyRunning(opts: {
   readonly resolveProject: () => Promise<ProjectContext>;
   readonly resolveBranch: (project: ProjectContext) => Promise<string | null>;
   readonly onBranchResolved?: (branch: string | null) => void;
+  /** Reject flags that require a stopped project, even if resume must check TLS. */
+  readonly validateRunning?: ValidateRunning;
   /**
    * Called before reporting an already-running graph, with its saved run:
    * for example to say that the environment now selects other profiles
@@ -520,6 +528,7 @@ export async function answerNativeAlreadyRunning(opts: {
     projectName: string;
     branch: string | null;
     matches: boolean;
+    requiresRouteCheck: boolean;
     saved: NativeProjectRun;
     project: ProjectContext;
     scope: NativeProjectRunScope;
@@ -536,37 +545,55 @@ export async function answerNativeAlreadyRunning(opts: {
       branch,
     };
     selectionTiming?.();
-    const result = await observePs({
-      runtime: opts.native,
-      scope,
-      includeReadiness: true,
-    });
+    const { result, direct } = await observeNativeProjectPs(
+      {
+        runtime: opts.native,
+        scope,
+        includeReadiness: true,
+      },
+      observePs
+    );
     const state = classifyNativeAlreadyRunning(result);
     if (state.kind === "launch") {
       return null;
     }
     const saved = await loadRun(scope);
-    if (!saved || saved.run !== result.run) {
+    if (
+      !saved ||
+      saved.run !== result.run ||
+      (direct && !isDeepStrictEqual(saved, direct.run))
+    ) {
       return null;
     }
     const compose = await readNativeComposeDocument(project.composeFile);
     const names = new Set(result.items.map((item) => item.service));
+    const active =
+      isRecord(compose) && isRecord(compose.services)
+        ? Object.entries(compose.services).flatMap(([name, service]) =>
+            isRecord(service) &&
+            nativeServiceActive(service, saved.profiles ?? [])
+              ? [{ name, labels: service.labels }]
+              : []
+          )
+        : null;
     if (
       (result.phase === "ready-observed" ||
         isSleepingReceiptPhase(result.phase)) &&
-      isRecord(compose) &&
-      isRecord(compose.services) &&
-      Object.entries(compose.services).some(
-        ([name, service]) =>
-          !names.has(name) &&
-          isRecord(service) &&
-          nativeServiceActive(service, saved.profiles ?? [])
-      )
+      active?.some(({ name }) => !names.has(name))
     ) {
       return null;
     }
     observed = {
       state,
+      // Both the live boot and today's active services must be unrouted.
+      // Only resume can check a new or changed route against the lease.
+      requiresRouteCheck: Boolean(
+        saved.direct &&
+          (!direct?.view ||
+            direct.view.routes.length > 0 ||
+            !active ||
+            active.some(({ labels }) => needsNativeRouteReview(labels)))
+      ),
       sleepingContainers:
         state.kind === "sleeping"
           ? extractWokenContainerIdentity(result.items)
@@ -726,6 +753,7 @@ export async function answerNativeAlreadyRunning(opts: {
       }
       postState = waited;
     }
+    opts.validateRunning?.(observed.project.projectRoot, observed.branch);
     await opts.notifyRunning?.(observed.saved, observed.project);
     reportNativeWoken({
       json: opts.json,
@@ -752,6 +780,10 @@ export async function answerNativeAlreadyRunning(opts: {
     throw nativePartiallyRunningRefusal(observed.state.down, selection);
   }
   if (observed.state.kind === "running") {
+    opts.validateRunning?.(observed.project.projectRoot, observed.branch);
+    if (observed.requiresRouteCheck) {
+      return null;
+    }
     await opts.notifyRunning?.(observed.saved, observed.project);
     const state = observed.state;
     reportNativeAlreadyRunning({
@@ -919,12 +951,14 @@ function authoredPsResult(
  * selection is answered, and a different or unknown one is refused, as on the
  * Compose-file path, because the child would refuse the live run anyway.
  */
-async function answerAuthoredAlreadyRunning(opts: {
+export async function answerAuthoredAlreadyRunning(opts: {
   readonly native: NativeRuntimeSelection;
   readonly json: boolean;
   readonly selection: NativeUpSelection;
   readonly authored: NativeAuthoredUpSelection;
   readonly startedAtMs: number;
+  readonly directOnly?: true;
+  readonly validateRunning?: ValidateRunning;
   readonly authoredPs?: typeof nativeAuthoredProjectPs;
   readonly authoredSelection?: typeof savedAuthoredSelection;
 }): Promise<number | null> {
@@ -936,6 +970,7 @@ async function answerAuthoredAlreadyRunning(opts: {
   const projectDir = join(projectRoot, ".hack");
   let state: NativeAlreadyRunning;
   let run: string | null;
+  let directRoutesReady: boolean | undefined;
   try {
     const status = await (opts.authoredPs ?? nativeAuthoredProjectPs)({
       runtime: opts.native,
@@ -946,6 +981,15 @@ async function answerAuthoredAlreadyRunning(opts: {
         branch,
       },
       includeReadiness: true,
+      directOnly: opts.directOnly,
+      onDirectStatus: async (direct) => {
+        if (direct.view?.running) {
+          directRoutesReady = await authoredDirectRoutesReady(
+            direct,
+            process.env
+          ).catch(() => false);
+        }
+      },
     });
     run = status.run;
     state = classifyNativeAlreadyRunning(authoredPsResult(status));
@@ -977,6 +1021,16 @@ async function answerAuthoredAlreadyRunning(opts: {
   if (state.kind === "partial") {
     // Unlike a Compose-file run, the authored owner never resumes in place.
     throw nativePartiallyRunningRefusal(state.down, selection);
+  }
+  if (directRoutesReady !== undefined) {
+    opts.validateRunning?.(projectRoot, branch);
+  }
+  if (directRoutesReady === false) {
+    throw new HackCliError({
+      code: "E_STARTUP_INCOMPLETE",
+      message:
+        "The Direct VM is running, but Hack could not confirm its HTTPS routes. Check the original installation, project routes and HTTPS settings. Nothing was started or stopped.",
+    });
   }
   reportNativeAlreadyRunning({
     json: opts.json,

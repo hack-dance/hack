@@ -2157,6 +2157,23 @@ fn retry_registry_permanent_failure_names_host_and_attempts() {
 }
 
 #[test]
+fn explicit_refresh_reports_a_typed_rate_limit_once_without_the_response_body() {
+    let registry = Registry::serve(Box::new(|_, _| {
+        Reply::new(429, "private registry response")
+    }));
+    let docker = empty_docker();
+    let mut policy = registry.policy(&docker);
+    policy.tag_mode = crate::provider::image_policy::ImageTagMode::Refresh;
+    let tagged = format!("{}/{REPOSITORY}:latest", registry.domain());
+    let failure = resolve(&tagged, &policy).unwrap_err();
+    let json = serde_json::to_value(failure).unwrap();
+    assert_eq!(json["code"], "registry_image");
+    assert_eq!(json["cause_code"], "registry_http_429");
+    assert!(!json.to_string().contains("private registry response"));
+    assert_eq!(registry.requests().len(), 1);
+}
+
+#[test]
 fn retry_does_not_replay_http_refusals_or_invalid_token_bodies() {
     for (status, body) in [
         (403, "refused"),
@@ -3112,6 +3129,93 @@ fn flip_one_byte_in_place(path: &Path) {
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(&byte).unwrap();
     file.sync_all().unwrap();
+}
+
+#[test]
+fn tagged_cache_pull_publishes_only_verified_archives_for_offline_use() {
+    use crate::provider::{image_ensure, image_policy::ImageTagMode, image_tag_store::TagSource};
+
+    let root = Output::new();
+    let candidate = crate::Candidate::discover(&root.0).unwrap();
+    let original = content();
+    let original_id = original.config_digest.clone();
+    let mut replacement = six_layer_content(None);
+    replacement.tag.clone_from(&original.tag);
+    let new_id = replacement.config_digest.clone();
+    let changed = Arc::new(AtomicBool::new(false));
+    let switch = changed.clone();
+    let registry = Registry::serve(Box::new(move |request, port| {
+        let current = if switch.load(AtomicOrdering::SeqCst) {
+            &replacement
+        } else {
+            &original
+        };
+        respond(current, Auth::None, false, port, request)
+    }));
+    let docker = empty_docker();
+    let mut refresh = registry.policy(&docker);
+    refresh.tag_mode = ImageTagMode::Refresh;
+    let mut offline = refresh.clone();
+    offline.tag_mode = ImageTagMode::Offline;
+    let reference = format!("{}/{REPOSITORY}:v1", registry.domain());
+    let pull = || image_ensure::cache(&candidate, &reference, &refresh, PlatformPolicy::Native);
+    let replay = || {
+        let reopened = crate::Candidate::discover(&root.0).unwrap();
+        let before = registry.requests().len();
+        let result = image_ensure::cache(&reopened, &reference, &offline, PlatformPolicy::Native);
+        assert_eq!(registry.requests().len(), before);
+        result
+    };
+
+    // Interrupt publication after writing the new record, before rename. A
+    // complete pending file is never a selection, even with a verified archive.
+    let pending = candidate
+        .state_root
+        .join("artifacts/image-tags")
+        .join(format!(
+            "{:x}",
+            crate::Hex(Sha256::digest(reference.as_bytes()))
+        ))
+        .join("resolution.pending");
+    let interrupted = |id: &str| {
+        let error = crate::provider::state::with_pending_write_failure(
+            pending.clone(),
+            id,
+            CandidateError::new("fixture_interrupted", "Interrupted tag publication."),
+            pull,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "fixture_interrupted");
+        assert!(pending.is_file());
+    };
+
+    assert_eq!(replay().unwrap_err().code, "image_tag_offline_missing");
+    interrupted(&original_id);
+    assert_eq!(replay().unwrap_err().code, "image_tag_offline_missing");
+    let first = pull().unwrap();
+    assert!(!pending.try_exists().unwrap());
+    assert_eq!(first.phase, "archive-verified");
+    assert_eq!(first.image_id, original_id);
+    let cached = replay().unwrap();
+    assert_eq!(cached.tag_resolution.unwrap().source, TagSource::Offline);
+    assert!(cached.archive_reused);
+    assert_eq!(cached.pinned_reference, first.pinned_reference);
+    assert_eq!(cached.archive_sha256, first.archive_sha256);
+
+    // The registry now serves a different manifest for the same tag. Even
+    // after resolution, a damaged download must leave the old pin usable.
+    changed.store(true, AtomicOrdering::SeqCst);
+    let error = with_after_assembly_fault(flip_one_byte_in_place, pull).unwrap_err();
+    assert_eq!(error.code, "image_archive");
+    assert_eq!(replay().unwrap().image_id, original_id);
+
+    interrupted(&new_id);
+    assert_eq!(replay().unwrap().image_id, original_id);
+    let second = pull().unwrap();
+    assert!(!pending.try_exists().unwrap());
+    assert_eq!(second.image_id, new_id);
+    assert_ne!(first.pinned_reference, second.pinned_reference);
+    assert_eq!(replay().unwrap().image_id, new_id);
 }
 
 #[test]

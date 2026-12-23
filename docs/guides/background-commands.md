@@ -394,23 +394,31 @@ arguments, never the arguments. New audit files are created mode 0600.
 
 ## Native backend
 
-On the native backend the same commands work, but output arrives in one batch
-when the command ends, so `liveOutput` and `stallDetection` are reported
-`unavailable`; nothing is simulated. Hack resolves no values in the launcher
-there, so nothing is redacted: the stored output is exactly what the command
-printed, at rest and in reads. Use `--capture metadata` for a native command
-that may print secrets. Cancelling or timing out stops the host-side
-`hack` process only; the native engine does not stop the command in the guest
-when its client goes away, and nothing confirms that it ended. A native end
-that Hack stopped (cancel, timeout) or whose client was killed by a signal
-therefore records `containerProcess: "not_confirmed"` and keeps its admission
-slot until the command's timeout window closes. A native nonzero exit holds
-nothing only when the `hack` client received the guest command's exit code
-from the engine (it records that privately in the journal). Otherwise (the
-engine reported the exec uncertain, for example after its 30-second
-observation limit, or the client lost the engine) the end is `not_confirmed`
-and holds its slot too. Native `exec` therefore suits commands that finish
-within that limit.
+Native commands report `liveOutput` and `stallDetection` as `unavailable`.
+Read the result after the command ends. The supervisor does not resolve the
+managed environment, so full capture stores what the command prints without
+redaction. Use `--capture metadata` for commands that may print secrets.
+
+In the Rust CLI, a Compose-file project already using a Direct VM can
+detach an explicit command for `exec` or `run`. The supervisor starts the
+same CLI with closed guest input. It binds the command to the observed
+Direct run. If that record changes, the child cannot dispatch into its
+replacement, a pool or Compose. The foreground child resolves managed
+values for the selected service. The launcher never puts that environment
+in the command journal. Authored and adopted projects still require
+foreground commands.
+
+A cancellation or timeout stops the host client. Treat the guest process
+as unconfirmed. Hack records `containerProcess: "not_confirmed"` and holds
+the admission slot until the timeout window closes. This also applies if
+the client loses the engine or dies before it can confirm the guest exit.
+A confirmed nonzero guest exit releases the slot. Direct VM clients confirm
+the exit over a private socket. Older clients use a private journal marker.
+
+Use bounded Native `exec` for short commands. The engine can report an
+uncertain result after its 30-second observation window. Check the journal
+before starting more work. Reuse the same request key to retrieve the
+existing command.
 
 ## Errors
 

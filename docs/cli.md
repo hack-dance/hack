@@ -190,8 +190,26 @@ against the same registry at the same time.
 
 Run `hack help` for the command list or `hack help --all` to include hidden
 unsupported experimental commands. `hack help` and `--help` print the same plain
-text in terminals and pipes, with or without Gum. The generated
-[CLI reference](reference/cli.md) lists every command and flag on this page.
+text in terminals and pipes. The generated [CLI reference](reference/cli.md)
+lists every command and flag on this page.
+
+To format an existing stream, pipe it into `hack log-pipe`. For example,
+`docker compose logs --no-color | hack log-pipe` keeps the service name
+beside each message. Use `--format plain` if a vertical bar belongs to the
+message. `--stream stderr` marks every line as an error and writes it to stderr.
+
+### Watch a project in a terminal
+
+Run `hack tui` in the project or use `hack tui --path <checkout>`. Use Tab to
+switch panes, the arrow keys to select a service or scroll, and `/` to search
+the logs. Press `f` to resume following the latest lines, `s` to change the
+service filter, and `g` to refresh. Press `?` for the full key list.
+
+The service selection filters the logs. The `u`, `d`, and `r` keys start,
+stop, and restart the **project**. The dashboard waits for a successful
+status check before enabling actions. It runs one action at a time.
+Press `q` to leave. For a pipe or a script, use `hack ps --json` and
+`hack logs` instead.
 
 Hosted auth/account/org/team, built-in GitHub and Linear workflows, and Hack Tickets are outside the
 CLI surface. Use native `git` and `gh` for repository collaboration.
@@ -209,6 +227,14 @@ hidden from default `hack --help` (see `hack help --all`) and print a warning wh
 
 ## Agent/scripted ergonomics
 
+For a Compose checkout, `hack project owner show --json` returns local
+ownership metadata. Use [`hack project target --json`](reference/ax-target-result-contract.md)
+to identify the checkout and instance without starting a runtime. Pass
+the returned `generation.id` as `--expect-generation` on a later inspection
+to detect configuration changes. The [task catalog](reference/ax-task-catalog.md)
+checks its own digest separately. Its list and inspect commands run no tasks
+and omit the arguments of refused recipes.
+
 - `--json` on `hack up`/`down`/`restart`/`doctor` emits a `{ok, data | error: {code, message}}`
   envelope with stable `E_*` error codes. `--json` on `hack up` implies `--detach`.
 - A `--path` (or working directory) without a `.hack/` project reports `E_PROJECT_NOT_FOUND`
@@ -219,10 +245,7 @@ hidden from default `hack --help` (see `hack help --all`) and print a warning wh
   example `hack ps -p <dir> --json` and `hack branch list -p <dir>`. Under `--json` it is one
   error envelope. In text mode `up` shows a project blocker with the next command. Other commands print
   a closed error message, `E_PROJECT_NOT_FOUND: <message>`,
-  and no stack trace. The logger decides how it looks: the console logger (`HACK_LOGGER=console`)
-  prints one line, `ERROR: E_PROJECT_NOT_FOUND: ...`, on stderr; gum prints one line with a styled
-  `ERROR` level on stderr; and clack prints two lines on stdout, its `│` guide line and then the
-  message after a `■` marker. `project target` and
+  and no stack trace. Warnings and errors go to stderr. `project target` and
   `project task` use their own message, and `target` adds a
   `detail`. These commands report something else:
   - `tui` without a terminal refuses for that reason first.
@@ -353,6 +376,14 @@ that Hack also defines: `hack run web bun --version` runs `bun --version` in the
 rather than printing Hack's version, and a child `--json` does not switch Hack's own error output
 to JSON. A `--` before the child command is optional and is not passed on; a later `--` (as in
 `hack run web npm test -- --watch`) reaches the child unchanged.
+
+With a foreground terminal on Apple Silicon, native `hack exec` attaches
+to the running service. Use `--no-interactive` or `HACK_NO_INTERACTIVE=1`
+for a finite command. A pipe on stdin or stdout also selects finite exec.
+If the terminal session ends without a confirmed result, Hack checks for a
+receipt for that invocation and never repeats the command. A missing
+receipt cannot tell you whether the command ran. Inspect the service before
+retrying a command that changes data.
 
 ### Option parsing
 

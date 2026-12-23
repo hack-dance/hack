@@ -18,7 +18,7 @@ test("buildDoctorJsonData maps checks to id/status/detail and counts", () => {
         durationMs: 12,
       },
       {
-        name: "gum (optional)",
+        name: "fzf (optional)",
         status: "warn",
         message: "Not found (optional)",
         durationMs: 1,
@@ -41,7 +41,7 @@ test("buildDoctorJsonData maps checks to id/status/detail and counts", () => {
       durationMs: 12,
     },
     {
-      id: "gum (optional)",
+      id: "fzf (optional)",
       status: "warn",
       detail: "Not found (optional)",
       durationMs: 1,

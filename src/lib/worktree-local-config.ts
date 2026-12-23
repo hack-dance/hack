@@ -722,10 +722,10 @@ export async function hasPrimaryLocalInputs(opts: {
   const entries = await readdir(primaryDir, { withFileTypes: true });
   // Match by name only: a symlinked or non-regular overlay must still route to
   // the YAML commands so resolution can reject it instead of falling back to .env.
-  return entries.some(
-    (entry) =>
-      entry.name.startsWith("hack.env.") && entry.name.endsWith(".local.yaml")
-  );
+  return entries.some((entry) => {
+    const name = entry.name.toLowerCase();
+    return name.startsWith("hack.env.") && name.endsWith(".local.yaml");
+  });
 }
 
 /** Read an inherited file; only a missing file is skipped, other errors fail closed. */

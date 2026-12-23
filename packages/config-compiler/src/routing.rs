@@ -362,6 +362,21 @@ fn oauth_tld(raw: Option<&str>) -> String {
     }
 }
 
+/// The runtime also exposes an alias for projects without explicit
+/// routes. Use the same suffix and hostname rules as routed projects.
+pub fn runtime_oauth_alias_host(
+    host: &str,
+    tld: Option<&str>,
+    branch: Option<&str>,
+) -> Option<String> {
+    let alias = oauth_alias_host(host, &oauth_tld(tld))?;
+    let effective = match branch {
+        Some(label) => format!("{label}.{alias}"),
+        None => alias,
+    };
+    (dns_labels(&effective) && !numeric_last_label(&effective)).then_some(effective)
+}
+
 struct DerivedOauthAlias {
     origin: String,
     /// The alias host without a branch prefix.

@@ -53,7 +53,8 @@ mkdir -m 700 "$out"
 # package.json.
 # The bytecode cache spares each start a parse of the whole bundle; ESM output
 # keeps top-level await working.
-bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --bytecode --format=esm --define 'process.env.OPENTUI_LIBC="glibc"' --define "__HACK_BUILD_VERSION__=\"$version\"" --outfile "$out/hack-cli"
+bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --bytecode --format=esm --define "__HACK_BUILD_VERSION__=\"$version\"" --outfile "$out/hack-cli-compat"
+bun scripts/build-rust-cli.ts "$out/hack-cli" "$version"
 bun scripts/build-lifecycle-supervisor.ts
 cp dist/hack-lifecycle-supervisor "$out/hack-lifecycle-supervisor"
 bun scripts/build-config-compiler.ts
@@ -63,19 +64,19 @@ cp packages/config-compiler/generated/hack.local.schema.json "$out/hack.local.sc
 cp scripts/hack-v5.sh "$out/hack-v5"
 cp docs/guides/candidate-install.md "$out/README.md"
 printf '%s\n' "$metadata" > "$out/prerelease.json"
-chmod 755 "$out/hack-cli" "$out/hack-v5" "$out/hack-lifecycle-supervisor" "$out/hack-config-compiler"
+chmod 755 "$out/hack-cli" "$out/hack-cli-compat" "$out/hack-v5" "$out/hack-lifecycle-supervisor" "$out/hack-config-compiler"
 chmod 600 "$out/README.md" "$out/prerelease.json" "$out/hack.project.schema.json" "$out/hack.local.schema.json"
 if [ "$(git -C "$repo" rev-parse HEAD)" != "$source_revision" ] || [ -n "$(git -C "$repo" status --porcelain --untracked-files=normal)" ]; then
   echo "Candidate source changed during build; retaining incomplete output" >&2
   exit 73
 fi
-if [ "$("$out/hack-cli" --version)" != "hack v$version" ]; then
+if [ "$("$out/hack-cli" --version)" != "hack v$version" ] || [ "$("$out/hack-cli-compat" --version)" != "hack v$version" ]; then
   echo "Compiled CLI did not report the prerelease version" >&2
   exit 65
 fi
 (
   cd "$out"
-  sha256sum hack-cli hack-v5 README.md prerelease.json hack-lifecycle-supervisor hack-config-compiler hack.project.schema.json hack.local.schema.json > SHA256SUMS
+  sha256sum hack-cli hack-cli-compat hack-v5 README.md prerelease.json hack-lifecycle-supervisor hack-config-compiler hack.project.schema.json hack.local.schema.json > SHA256SUMS
 )
 echo "Compose candidate bundle ($platform): $out"
 echo "Verify SHA256SUMS before copying. Run: $out/hack-v5 --version"

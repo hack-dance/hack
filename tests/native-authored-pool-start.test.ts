@@ -446,7 +446,7 @@ test("HACK-3001: a start the runtime refused before booting the VM is reported w
   );
   // The sentence of a Compose-format start, both numbers included.
   expect(refused).toBe(
-    "Native start refused (admission_rejected): the native VM was not started. Free disk is 56.5 GiB; the first native start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run the command again."
+    "Native start refused (admission_rejected): the native VM was not started. Free disk is 56.5 GiB. The first pool start needs 58 GiB free (42 GiB for the VM's disks plus a 16 GiB reserve), and later starts with the VM in place need 16 GiB. Free disk space, then run the command again."
   );
   expect(refused).not.toContain("could not be started");
 

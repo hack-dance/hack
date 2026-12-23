@@ -253,10 +253,11 @@ fi
 # The bytecode cache spares each start a parse of the whole bundle (about
 # 250 ms); ESM output keeps top-level await working.
 if [ -n "$version" ]; then
-  bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --bytecode --format=esm --define 'process.env.OPENTUI_LIBC="glibc"' --define "__HACK_BUILD_VERSION__=\"$version\"" --outfile "$out/hack-cli"
+  bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --bytecode --format=esm --define "__HACK_BUILD_VERSION__=\"$version\"" --outfile "$out/hack-cli-compat"
 else
-  bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --bytecode --format=esm --define 'process.env.OPENTUI_LIBC="glibc"' --outfile "$out/hack-cli"
+  bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --bytecode --format=esm --outfile "$out/hack-cli-compat"
 fi
+bun scripts/build-rust-cli.ts "$out/hack-cli" "$version"
 bun scripts/build-lifecycle-supervisor.ts
 cp dist/hack-lifecycle-supervisor "$out/hack-lifecycle-supervisor"
 chmod 755 "$out/hack-lifecycle-supervisor"
@@ -272,7 +273,8 @@ chmod 600 "$out/hack.project.schema.json" "$out/hack.local.schema.json"
 /usr/bin/codesign --verify --strict "$out/hack-config-compiler"
 # Bun appends the compiled program to its runtime. Re-sign those final bytes;
 # preserve runtime metadata rather than trusting the embedded runtime's signature.
-/usr/bin/codesign --force --sign - --preserve-metadata=entitlements,flags,runtime "$out/hack-cli"
+/usr/bin/codesign --force --sign - --preserve-metadata=entitlements,flags,runtime "$out/hack-cli-compat"
+/usr/bin/codesign --verify --strict "$out/hack-cli-compat"
 /usr/bin/codesign --verify --strict "$out/hack-cli"
 # Same flags: the MCP backend is a compiled Bun program too. Its owner starts it
 # in a private directory, so this is defence in depth.
@@ -286,11 +288,11 @@ bun scripts/package-mcp-bundle.ts --output "$out/mcp" \
   --owner .hack-local/native-candidate-target/release/hack-mcp-owner \
   --backend .hack-local/native-candidate-target/release/hack-mcp-backend >/dev/null
 cp scripts/hack-v5.sh "$out/hack-v5"
-chmod 755 "$out/hack-cli" "$out/hack-v5"
+chmod 755 "$out/hack-cli" "$out/hack-cli-compat" "$out/hack-v5"
 cp docs/guides/native-candidate.md "$out/README.md"
 if [ -n "$version" ]; then
   printf '%s\n' "$metadata" > "$out/prerelease.json"
-  if [ "$("$out/hack-cli" --version)" != "hack v$version" ]; then
+  if [ "$("$out/hack-cli" --version)" != "hack v$version" ] || [ "$("$out/hack-cli-compat" --version)" != "hack v$version" ]; then
     echo "Compiled CLI did not report the prerelease version" >&2
     exit 65
   fi
@@ -310,9 +312,9 @@ fi
 (
   cd "$out"
   if [ -n "$version" ]; then
-    shasum -a 256 hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json hack-cli hack-v5 provider-pins.json README.md prerelease.json > SHA256SUMS
+    shasum -a 256 hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json hack-cli hack-cli-compat hack-v5 provider-pins.json README.md prerelease.json > SHA256SUMS
   else
-    shasum -a 256 hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json hack-cli hack-v5 provider-pins.json README.md > SHA256SUMS
+    shasum -a 256 hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json hack-cli hack-cli-compat hack-v5 provider-pins.json README.md > SHA256SUMS
   fi
   shasum -a 256 hack-lifecycle-supervisor hack-config-compiler hack.project.schema.json hack.local.schema.json >> SHA256SUMS
   if [ "$with_vmm" = true ]; then

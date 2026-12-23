@@ -1437,13 +1437,11 @@ for (const failure of AUTHORED_OWNER_FAILURES) {
       FIXTURE_TEXT_OUTPUT: "1",
     });
     expect(text.code).toBe(1);
-    expect(text.stderr).toBe("Pool: ready\n");
-    const [first, ...rest] = error.message.split("\n");
-    expect(text.stdout).toContain(`E_STARTUP_INCOMPLETE: ${first}`);
-    for (const line of rest) {
-      expect(text.stdout).toContain(line);
-    }
-    expect(text.stdout).not.toContain("was not confirmed");
+    expect(text.stdout).toBe("");
+    expect(text.stderr).toBe(
+      `Pool: ready\nERROR: E_STARTUP_INCOMPLETE: ${error.message}\n`
+    );
+    expect(text.stderr).not.toContain("was not confirmed");
     expect(text.stdout + text.stderr).not.toMatch(/^\s+at /m);
     expect(text.stdout + text.stderr).not.toContain("synthetic hook output");
   }, 30_000);
@@ -1483,7 +1481,10 @@ test("HACK-3054: a detached prestart refusal is printed once, with no stack unle
     });
     const all = text.stdout + text.stderr;
     expect(text.code).toBe(1);
-    expect(text.stderr).toBe("Pool: ready\n");
+    expect(text.stdout).toBe("");
+    expect(
+      text.stderr.startsWith("Pool: ready\nERROR: E_STARTUP_INCOMPLETE: ")
+    ).toBe(true);
     expect(count(all, `E_STARTUP_INCOMPLETE: ${head}`)).toBe(1);
     expect(count(all, head ?? "")).toBe(1);
     expect(count(all, runtime ?? "")).toBe(1);

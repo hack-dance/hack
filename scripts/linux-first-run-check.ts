@@ -241,7 +241,7 @@ type Ran = {
   readonly killedAtLimitMs: number | null;
 };
 
-const commandGroups = new Set<number>();
+const commandGroups = new Map<number, Promise<number>>();
 let interrupted = false;
 
 function signalGroup(pid: number, signal: NodeJS.Signals): boolean {
@@ -258,13 +258,19 @@ function interruptCheck(signal: "SIGINT" | "SIGTERM"): void {
     return;
   }
   interrupted = true;
-  for (const pid of commandGroups) {
+  for (const pid of commandGroups.keys()) {
     signalGroup(pid, signal);
   }
-  setTimeout(() => {
-    for (const pid of commandGroups) {
+  setTimeout(async () => {
+    for (const pid of commandGroups.keys()) {
       signalGroup(pid, "SIGKILL");
     }
+    // Sending SIGKILL does not reap the child. Give Bun time to observe each
+    // exit before reporting interruption, without waiting for inherited pipes.
+    await Promise.race([
+      Promise.allSettled(commandGroups.values()),
+      Bun.sleep(1000),
+    ]);
     process.exit(signal === "SIGINT" ? 130 : 143);
   }, 1000);
 }
@@ -291,7 +297,7 @@ export async function runProcess(opts: {
     stderr: "pipe",
     detached: true,
   });
-  commandGroups.add(proc.pid);
+  commandGroups.set(proc.pid, proc.exited);
   let killedAtLimitMs: number | null = null;
   const timer = setTimeout(() => {
     // Descendants may still hold the output pipes after the direct child exits.
@@ -1038,8 +1044,7 @@ export function noComposeInstallVerdict(ran: {
  * (see {@link noComposeDockerScript}). It refuses once the engine answers,
  * before it creates networks or writes global files (HACK-2673). It runs
  * after the real install, so that install still starts from a fresh HOME:
- * before the refusal, install also sets up its bundled tools (gum,
- * mutagen) and checks DNS, which the real install must be seen doing.
+ * before the refusal, install also sets up Mutagen and checks DNS, which the real install must be seen doing.
  */
 async function composePluginMissingStep(run: FirstRun): Promise<void> {
   const name = "2 global install again (no Compose plugin)";
@@ -1520,6 +1525,9 @@ async function runForeground(
   run: FirstRun,
   script: string
 ): Promise<{ state: string; ran: Ran }> {
+  if (interrupted) {
+    throw new Error("check interrupted");
+  }
   const started = performance.now();
   const proc = Bun.spawn(
     [script, "-qfec", `${run.opts.hack} up`, "/dev/null"],
@@ -1532,7 +1540,7 @@ async function runForeground(
       detached: true,
     }
   );
-  commandGroups.add(proc.pid);
+  commandGroups.set(proc.pid, proc.exited);
   const output = Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),

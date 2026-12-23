@@ -1072,7 +1072,10 @@ export function buildLibkrunFromSource(opts: {
       "-C link-arg=-fuse-ld=lld -C link-arg=-Wl,-strip-debug",
       remap,
     ].join(" "),
-    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: remap,
+    // Darwin's linker can record absolute Rust toolchain paths in its OSO
+    // debug map even without debug info. Omit it at link time. Stripping
+    // afterward can drop the padding dyld needs before the string table.
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: `${remap} -Cstrip=none -C link-arg=-Wl,-S`,
     CARGO_INCREMENTAL: "0",
   });
   for (const key of [

@@ -1,6 +1,6 @@
 {
   "id": "hack",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "name": "Hack CLI",
   "description": "Installs the Hack CLI using the official checksum-verified installer (next prerelease, latest stable, or a pinned 5.x release).",
   "documentationURL": "https://hack.foo/docs/v5/guides/cloud-dev-containers",

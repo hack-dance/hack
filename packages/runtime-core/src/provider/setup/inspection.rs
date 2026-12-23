@@ -5,7 +5,7 @@ use crate::{
     Candidate, CandidateError,
     provider::{artifact, network_tools, state},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::ErrorKind,
@@ -13,7 +13,7 @@ use std::{
     path::{Component, Path},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallationState {
     NotSetUp,
@@ -30,7 +30,8 @@ pub enum InstallationState {
 }
 
 impl InstallationState {
-    fn code(self) -> &'static str {
+    /// Stable setup inspection code for the runtime and its clients.
+    pub fn code(self) -> &'static str {
         match self {
             Self::NotSetUp | Self::PartialResumable | Self::UpgradeAvailable => {
                 "E_NATIVE_SETUP_REQUIRED"
@@ -48,6 +49,9 @@ impl InstallationState {
 #[derive(Debug, Serialize)]
 pub struct Inspection {
     pub protocol_version: u32,
+    /// Installed helper supports project stacks without the pool provider.
+    /// The CLI still checks its bundle and the selected project separately.
+    pub direct_projects: bool,
     pub state: InstallationState,
     pub installation_state: InstallationState,
     pub supported_host: bool,
@@ -59,6 +63,43 @@ pub struct Inspection {
     /// without it and only image builds need it. Absent when it could not be observed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub builder: Option<BuilderInspection>,
+}
+
+impl Inspection {
+    /// Pins to display before setup. Reuse adds missing tools only on
+    /// explicit consent. An in-place upgrade also needs the provider archive.
+    pub fn download_pins(&self, accepted: bool) -> Result<Vec<&FilePin>, CandidateError> {
+        use InstallationState::{Ready, UpgradeAvailable};
+        if self.state == Ready && !accepted {
+            return Ok(Vec::new());
+        }
+        if !matches!(self.state, Ready | UpgradeAvailable) {
+            return Ok(self.pins.iter().collect());
+        }
+        // Reuse can fetch the separately installed tools (Caddy and, on
+        // runtimes that include it, BuildKit). The provider and its guest
+        // packages are published together. Only an upgrade needs its archive.
+        let (provider, builder) = super::pin_set()?;
+        let missing = self
+            .builder
+            .as_ref()
+            .is_some_and(|b| b.state == artifact::BuilderState::NotPrepared);
+        Ok(self
+            .pins
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pin)| {
+                let fetch = if pin.url == builder.url {
+                    missing
+                } else if provider.iter().any(|asset| asset.url == pin.url) {
+                    self.state == UpgradeAvailable && index == 0
+                } else {
+                    true
+                };
+                fetch.then_some(pin)
+            })
+            .collect())
+    }
 }
 
 /// Record-level observation of the image builder; no lease and no hashing.
@@ -193,6 +234,7 @@ fn result(
     let code = state.code();
     Ok(Inspection {
         protocol_version: 1,
+        direct_projects: supported_host && cfg!(feature = "installed-candidate"),
         state,
         installation_state,
         supported_host,
@@ -437,8 +479,12 @@ pub(super) mod tests {
             assert_eq!(inspection.state, InstallationState::Ready);
             assert_eq!(inspection.installation_state, InstallationState::Ready);
             assert_eq!(inspection.code, "native_setup_ready");
-            assert_eq!(inspection.pins.len(), 7);
-            assert_eq!(inspection.pins[6].name().unwrap(), builder_file);
+            assert_eq!(inspection.pins.len(), 8);
+            assert_eq!(
+                inspection.pins[6].name().unwrap(),
+                "buildkit-v0.35.2.linux-arm64.tar.gz"
+            );
+            assert_eq!(inspection.pins[7].name().unwrap(), builder_file);
             assert_eq!(
                 serde_json::to_value(&inspection).unwrap()["builder"],
                 serde_json::json!({

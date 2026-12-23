@@ -6,6 +6,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { HACK_DIR_GITIGNORE_ENTRIES } from "../templates.ts";
 import { logger } from "../ui/logger.ts";
 import { mergeManagedGitignoreBlock } from "./fs.ts";
+import { inheritedGitEnvKeys } from "./git-env.ts";
 import { exec } from "./shell.ts";
 
 /**
@@ -210,7 +211,13 @@ async function resolveExcludeLocation(opts: {
       "--git-common-dir",
       "--show-prefix",
     ],
-    { stdin: "ignore", timeoutMs: 5000 }
+    {
+      stdin: "ignore",
+      timeoutMs: 5000,
+      // Resolve the selected checkout even when invoked by a Git hook.
+      // Keep the user's configured safe.directory entries for bind mounts.
+      unsetEnvKeys: inheritedGitEnvKeys(),
+    }
   );
   if (result.exitCode !== 0) {
     return null;

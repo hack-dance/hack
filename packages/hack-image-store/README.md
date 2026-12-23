@@ -113,6 +113,19 @@ $HACK_STATE_ROOT/shared/erofs/
 - **4× parallel worker pool (`MAX_LAYER_CONCURRENCY = 4`)**: Parallelizes gzip/zstd/plain decompression, dual-stream hashing, and 4 KiB / 16 KiB EROFS blob staging across up to 4 threads while serializing only the final atomic blob rename and `index.json` commit—preserving exact deterministic OCI base-to-top layer order.
 - **Extracted container defaults**: Returns `IngestedOciImage` containing `PreparedImage`, `ImageLayerSpec`, and `OciImageDefaults` (`env`, `cmd`, `entrypoint`, `working_dir`, `user`, `exposed_ports`, `labels`).
 
+For a Direct VM build, `ingest-oci-archive --expected-config <digest> --manifest <digest> --squash`
+checks the image config and the selected leaf manifest against the worker's
+export before storing a layer or updating an image reference. The checked
+config digest also names the image in the store. A mismatched export leaves
+an earlier import under that name intact.
+
+`inspect --store <dir> --direct-image <config_digest> --json` checks whether
+the Linux arm64 image has a 4 KiB index entry, launch defaults and a single
+squashed disk of the recorded length. It returns `{"present":false}` on a
+cache miss without creating a store. A malformed index or a mismatched disk
+length is an error. The runtime still verifies the disk hash and launch
+defaults against its private import receipt before starting a VM.
+
 ---
 
 ## 5. `ContainerdErofsRuntime` & `GuestRuntimeTransport` (`src/containerd_runtime.rs`)

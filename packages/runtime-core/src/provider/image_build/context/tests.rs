@@ -304,10 +304,23 @@ fn bounds_refuse_without_naming_paths() {
         ..Bounds::DEFAULT
     });
     assert_eq!(error.code, "native_build_context_bounds");
-    assert!(error.message.contains("4 GiB"));
+    assert!(error.message.contains("4 bytes") && !error.message.contains("notes"));
     assert_eq!(Bounds::DEFAULT.entries, 200_000);
     assert_eq!(Bounds::DEFAULT.bytes, 4 * GIB);
     assert_eq!(Bounds::DEFAULT.visited, 1_000_000);
+    assert_eq!(Bounds::DIRECT.bytes, GIB / 2);
+    // Sparse files exceed the real limits before the walker opens them.
+    let large = fs::File::create(tree.context().join("private-name")).unwrap();
+    for (bounds, expected, code) in [
+        (Bounds::DEFAULT, "4 GiB", "native_build_context_bounds"),
+        (Bounds::DIRECT, "512 MiB", "direct_build_context_limit"),
+    ] {
+        large.set_len(bounds.bytes + 1).unwrap();
+        let error = refuse(bounds);
+        assert_eq!(error.code, code);
+        assert!(error.message.contains(expected));
+        assert!(!error.message.contains("private-name"));
+    }
 }
 
 #[test]

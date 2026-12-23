@@ -93,7 +93,25 @@ fn registry_environment(
     }
     Ok(Some(value))
 }
+/// Static diagnostics for a declaration with no supplied values. Project
+/// identity is unknown until review, so even a default for that name cannot
+/// be selected. This never consults the environment, dotenv or a provider.
+pub fn preview_compose_text(text: &str) -> Option<String> {
+    if text.encode_utf16().take(65537).count() > 65536 {
+        return None;
+    }
+    Resolver {
+        values: &BTreeMap::new(),
+        remaining: MAX_EXPANDED,
+        managed: Default::default(),
+        unbound_project: true,
+    }
+    .resolve(text)
+    .ok()
+}
+
 struct Resolver<'a> {
+    unbound_project: bool,
     values: &'a BTreeMap<String, String>,
     remaining: usize,
     /// Names Hack delivers privately to the service being compiled. A reference
@@ -210,7 +228,10 @@ impl Resolver<'_> {
             }
             return self.lookup(expression).map(str::to_owned);
         };
-        if !variable(name) || suffix.is_empty() {
+        if !variable(name)
+            || suffix.is_empty()
+            || (live && self.unbound_project && name == super::compose::COMPOSE_PROJECT_NAME)
+        {
             return Err(unsupported_interpolation());
         }
         self.owned(name)?;
@@ -683,6 +704,7 @@ fn compile_inner(
         values: supplied,
         remaining: MAX_EXPANDED,
         managed: Default::default(),
+        unbound_project: false,
     };
     if let Some(managed) = managed {
         for (name, values) in managed {
@@ -815,6 +837,29 @@ fn compile_inner(
         },
         managed_environment,
     })
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::preview_compose_text;
+    #[test]
+    fn only_static_compose_values_are_known_before_selection() {
+        for (text, expected) in [
+            ("$UNSET", None),
+            ("${BAD:?unknown}", None),
+            ("${COMPOSE_PROJECT_NAME:-fallback}", None),
+            (
+                "${MISSING:+${COMPOSE_PROJECT_NAME:-ignored}}name",
+                Some("name"),
+            ),
+            ("${PREFIX:-${INNER:-host}}.test", Some("host.test")),
+            ("$$HOST", Some("$HOST")),
+            ("${EMPTY:+${BROKEN!}}", None),
+        ] {
+            assert_eq!(preview_compose_text(text).as_deref(), expected);
+        }
+        assert!(preview_compose_text(&"x".repeat(65537)).is_none());
+    }
 }
 
 #[cfg(test)]

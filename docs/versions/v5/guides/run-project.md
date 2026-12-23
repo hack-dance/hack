@@ -14,6 +14,56 @@ hack open
 hack restart web
 ```
 
+To follow Compose logs as the project starts, run `hack up` without
+`--detach`. Press Ctrl-C once and wait for Compose to stop the services.
+Services can use their configured shutdown periods. Hack forwards a
+second Ctrl-C to the Docker client. Afterward, run `hack ps` to check
+the project. Use `hack down` to remove the stopped containers.
+
+On the native engine, repeating `hack up --detach` for a running native-format
+project checks the live services and any environment or profiles you asked
+for. A successful repeat leaves the existing run in place. Use `hack restart`
+to apply edits. To change the environment or profiles, run `hack down` first
+and start again with the new selection. Keep the same `--path` and `--branch`
+on each command.
+
+On the native engine, `hack ps --json` can report `pending` with an empty
+service list. Hack recorded the start but hasn't confirmed that it reached
+Ready. Check the terminal where you ran `hack up`. If it's still starting,
+wait or stop it there. If it exited, use `hack down` with the same project
+and branch to check for state left by the attempt.
+
+For a routed native service, `hack ps` shows the HTTPS address on this
+machine. With OAuth enabled, it prefers the host that `hack open` would
+use if the current run serves it. Otherwise it shows the first host the
+run published. If Hack can't confirm a port, the table shows `no address`
+and the JSON service entry omits `address`.
+
+If native setup is incomplete, a noninteractive start prints the setup
+command for your installation. Review the [native setup steps](../install.md#turn-on-the-native-engine-preview)
+before accepting downloads. With `--json`, read the setup state in
+`error.detail.runtime_setup`. Warnings about project settings go to stderr.
+
+For a native startup timeline, run `hack up --detach --timings`.
+The timeline goes to stderr. On a repeat start, a milestone can say
+`not observed` because the services started during an earlier command.
+Use `--timings-file startup.jsonl` to save the records in a new file.
+Choose a new name for each run. With `--json`, a successful start includes
+timing records in its result when collection is available.
+
+To time a native status check, run `hack ps --json --timings`.
+The timeline goes to stderr and stdout still contains the usual JSON.
+Use `hack down --timings` when you're ready to stop the project. Both
+commands also accept `--timings-file`. If the file exists, Hack leaves
+it alone and runs the command without collecting timings.
+
+A native-format project can set `native.startTimeoutSeconds` up to 300
+seconds on the native engine. `HACK_COMPOSE_STARTUP_TIMEOUT_MS` overrides
+the project value for one invocation. The launcher checks the project cap
+before a fresh start. An existing run can keep running after a deadline edit.
+Save any failed-start diagnostics you need before running `hack up` or
+`hack down` again, even for a different branch of the project.
+
 For a native-format project on Compose, keep using the same Docker context
 and daemon. If Hack reports a change, restore the original Docker settings
 and daemon, then run `hack ps --json` for the same project and branch.
@@ -25,6 +75,11 @@ private files or routes can start on a new daemon. If an older project reports
 Replace `web` with a declared service. Restarting one service skips the project
 lifecycle; read the [command reference](../../reference/cli.md) before relying on
 hooks or implicit dependencies. Check the app after a restart.
+
+After editing environment files, run `hack ps` for the same Compose project
+and branch. If the running environment is stale, review the suggested
+`hack env apply` command. It can target a single service or restart the
+whole instance. In JSON, look for `env.stale` and `env.applyCommand`.
 
 A Compose container can be running while its health check is still starting.
 Use `hack projects --json` to see each service's `state`, `health` and `ready`.
@@ -82,15 +137,28 @@ hack logs web
 hack logs --loki --since 2h --pretty
 ```
 
-The first command is a finite snapshot. The second follows live output until
-Ctrl-C. Both read container logs, and so do `--since` and `--until`. Loki
-history and queries (`--loki`, `--query`) need the global logging stack, which
-is opt-in: turn it on once with `hack global up --logging`. Without it they
-fail with `E_LOGGING_OFF`; they are unavailable in slim environments.
+The first command prints a snapshot. The second follows live output in an
+interactive terminal. When you pipe the output or use `--no-interactive`,
+it prints a snapshot unless you add `--follow`.
 
-`--services api,worker` reads several services at once. For scripts,
+With global logging off, `hack logs web --since 2d --until 1h` reads
+container logs from two days ago through one hour ago. Use `--compose`
+to bypass Loki for a snapshot without a time range. Loki history and queries
+(`--loki`, `--query`) need the optional logging stack or a configured Loki
+URL. Turn on the local stack with `hack global up --logging`. Without
+either, those requests fail with `E_LOGGING_OFF`. Slim environments omit Loki.
+
+If you pin a Compose copy with `--expect-compose-project`, Hack checks
+the saved Docker connection and the checkout that owns each selected
+container before showing logs. If the project name changed, refresh
+the listing and select the copy again.
+
+On Compose, `hack logs --services api,worker` can show a container and
+a persistent lifecycle process together. To wait for the first output
+of a persistent process, run `hack logs worker --follow`. Use Ctrl-C to
+stop following it. For scripts,
 `hack logs --json` is a stable line-per-event stream; `--max-line-bytes <n>`
-bounds each line. The stream's fields are in the "Logs JSON stream" reference
+bounds each entry's message and raw text separately in UTF-8 bytes. The stream's fields are in the "Logs JSON stream" reference
 page of the current source. A native-format project on the Compose backend
 writes the same stream for `hack logs --json`, with its service argument,
 `--follow`, `--no-follow` and `--tail`; `--services`, `--since`, `--until` and

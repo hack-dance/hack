@@ -118,6 +118,7 @@ Usage:
   hack-local runtime setup --engine-archive <pinned-docker.tgz> --network-tools-directory <private-pinned-apks> [--builder <pinned-docker-buildx>] [--json]
   hack-local runtime prepare-engine --archive <pinned-docker.tgz>
   hack-local runtime prepare-builder --archive <pinned-docker-buildx>
+  hack-local runtime prepare-oci-builder --archive <pinned-buildkit-tar-gz> --json
   hack-local runtime prepare-network-tools --directory <private-pinned-apk-directory>
   hack-local runtime up --profile research|development --prepared-base prefer|require [--prepared-base-store <absolute-private-store>] [--json]
   hack-local runtime prepared-base build --profile research|development [--base-id <id>] [--store <absolute-private-store>] [--json]
@@ -443,6 +444,10 @@ fn run() -> Result<(), CandidateError> {
             ["runtime", "setup", "inspect", "--json"] => {
                 return print_json(&hack_runtime_core::provider::setup::inspect_home(home)?);
             }
+            ["direct-vmm", "prepare-home", "--json"] => {
+                hack_runtime_core::provider::direct_project::prepare_home(home)?;
+                return print_json(&serde_json::json!({"prepared": true}));
+            }
             ["runtime", "setup", arguments @ ..] => {
                 runtime_setup_cli::run_home(home, arguments)?;
                 hack_runtime_core::provider::temp_aliases::sweep(true, false);
@@ -590,6 +595,47 @@ fn run() -> Result<(), CandidateError> {
                 other => other,
             };
             print_json(&answer?)?;
+        }
+        [
+            "direct-vmm",
+            "https",
+            "serve",
+            "--certificate-name-limit",
+            limit,
+            "--caddy-admin-socket",
+            admin,
+        ] => {
+            hack_runtime_core::provider::hostname_authority::serve_direct(
+                &discover_candidate(&requested)?,
+                limit.parse().map_err(|_| {
+                    CandidateError::new("certificate_admission", "Invalid certificate name limit.")
+                })?,
+                Path::new(admin),
+            )?;
+        }
+        ["direct-vmm", "https", args @ ..] => {
+            print_json(&hack_runtime_core::provider::direct_project::https(
+                &discover_candidate(&requested)?,
+                args,
+            )?)?;
+        }
+        ["direct-vmm", "project", action, "--json", flags @ ..] => {
+            use hack_runtime_core::provider::direct_project;
+            disable_core_dumps()?;
+            let candidate = discover_candidate(&requested)?;
+            let request = direct_project::Request::read(std::io::stdin().lock(), action)?;
+            let bytes = request
+                .normalized_file()
+                .map(normalized_cli::load_file)
+                .transpose()?
+                .unwrap_or_default();
+            print_json(&direct_project::dispatch(
+                &candidate,
+                action,
+                &request,
+                &bytes,
+                &image_policy(flags)?,
+            )?)?;
         }
         ["direct-vmm", arguments @ ..] => {
             let candidate = discover_candidate(&requested)?;
@@ -1375,6 +1421,20 @@ fn run() -> Result<(), CandidateError> {
                 &discover_candidate(&requested)?,
                 Path::new(archive),
             )?)?;
+        }
+        [
+            "runtime",
+            "prepare-oci-builder",
+            "--archive",
+            archive,
+            "--json",
+        ] => {
+            let candidate = discover_candidate(&requested)?;
+            hack_runtime_core::provider::setup::prepare_oci_builder(
+                &candidate,
+                Path::new(archive),
+            )?;
+            print_json(&serde_json::json!({"prepared":true}))?;
         }
         ["runtime", "prepare-builder", "--archive", archive] => {
             print_json(&hack_runtime_core::provider::prepare_builder(

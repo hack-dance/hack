@@ -61,7 +61,7 @@ try {
     mkdir(home),
     mkdir(join(primary, ".hack"), { recursive: true }),
   ]);
-  for (const name of ["hack", "hack-config-compiler"]) {
+  for (const name of ["hack", "hack-cli-compat", "hack-config-compiler"]) {
     await copyFile(join(root, "dist", name), join(bundle, name));
   }
   const authored = join(primary, ".hack/hack.project.json");

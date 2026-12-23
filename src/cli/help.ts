@@ -560,6 +560,14 @@ function groupHeading(group: CliGroup): string {
   return summary ? `${groupLabel(group)}: ${summary}` : `${groupLabel(group)}:`;
 }
 
+/** Shared labels and display order for the native and source help renderers. */
+export function helpGroups() {
+  return groupsInOrder().map((group) => ({
+    group,
+    heading: groupHeading(group),
+  }));
+}
+
 function capitalize(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }

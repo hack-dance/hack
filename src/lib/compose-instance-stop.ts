@@ -9,7 +9,7 @@ import type { exec } from "./shell.ts";
 const STOP_EXECUTION_INSPECT_FORMAT =
   '{"Id":{{json .Id}},"State":{"Status":{{json .State.Status}},"StartedAt":{{json .State.StartedAt}}}}';
 
-const STOP_CONTAINER_LIST_FORMAT =
+export const STOP_CONTAINER_LIST_FORMAT =
   '{"ID":{{json .ID}},"Service":{{json (.Label "com.docker.compose.service")}},"State":{{json .State}},"Labels":{"com.docker.compose.project.working_dir":{{json (.Label "com.docker.compose.project.working_dir")}},"com.docker.compose.oneoff":{{json (.Label "com.docker.compose.oneoff")}}}}';
 
 /** Read the named project's container labels without loading its Compose model. */

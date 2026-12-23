@@ -192,6 +192,44 @@ async function nativeProjectExecAttempt(opts: {
       "Native exec requires one service and bounded command arguments with an optional absolute workdir."
     );
   }
+  const directRun = await loadNativeProjectRun(opts.scope);
+  if (directRun?.direct) {
+    const { directExec, directRefused } = await import(
+      "./native-direct-project.ts"
+    );
+    if (directRun.direct.phase !== "running") {
+      throw directRefused();
+    }
+    const environment = opts.composeFile
+      ? await prepareNativeExecEnvironment({
+          scope: opts.scope,
+          run: directRun,
+          service: opts.service,
+          composeFile: opts.composeFile,
+        })
+      : undefined;
+    if (
+      JSON.stringify(await loadNativeProjectRun(opts.scope)) !==
+      JSON.stringify(directRun)
+    ) {
+      throw directRefused();
+    }
+    const result = await directExec(opts, {
+      run: directRun,
+      service: opts.service,
+      argv: opts.argv,
+      workdir: opts.workdir,
+      environment,
+    });
+    await noteNativeExitConfirmed();
+    if (
+      JSON.stringify(await loadNativeProjectRun(opts.scope)) !==
+      JSON.stringify(directRun)
+    ) {
+      throw refused();
+    }
+    return result;
+  }
   // `up` may have returned at started: wait for ready first, as scripts
   // written for `up -d && hack exec` expect (bounded by the start budget).
   let readyPs: NativeProjectPsResult | undefined;

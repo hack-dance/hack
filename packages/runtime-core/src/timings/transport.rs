@@ -81,7 +81,8 @@ fn datagram_limit(fd: i32) -> Option<usize> {
     }
 }
 
-pub(crate) fn host_time() -> Arc<dyn TimeSource> {
+/// Use the same host-wide monotonic origin for the CLI and its runtime.
+pub fn host_time() -> Arc<dyn TimeSource> {
     Arc::new(HostTime)
 }
 

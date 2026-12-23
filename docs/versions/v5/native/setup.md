@@ -51,9 +51,15 @@ Setup lists the pinned files, exact compressed sizes, source hosts, hashes and
 destinations before asking once for consent. It verifies the bundled VM provider and downloads and verifies the engine,
 guest network tools, [image builder](#the-image-builder) and Caddy.
 It prepares the first three in staging and publishes them together, then adds
-the image builder and Caddy, and ends with the development-profile probe. Noninteractive
-`up` refuses until setup is complete. Interactive `up` can offer the same
-consent and continue after success.
+the image builder and Caddy, and ends with the development-profile probe.
+For the shared pool, noninteractive `up` refuses until setup is complete.
+Interactive `up` can offer the same consent and continue after success.
+On `next`, [Direct VM projects](limits.md#direct-vm-projects) can skip
+pool preparation. They still need source access and the configured HTTPS
+frontend for routes. If a native-format project is already running in a
+Direct VM, `hack up -d` and `hack up --json` can verify it without
+downloading the pool. This check cannot start a stopped project or repair
+an incomplete installation.
 Setup needs no administrator password or keychain access and ignores proxy
 settings; use the offline form below on networks that require a proxy.
 
@@ -81,11 +87,22 @@ Native Compose-file projects use it on port 18443 unless their machine settings
 or environment select a different HTTPS frontend. Offline setup keeps its
 existing input set. Run `native setup --accept-downloads` to add Caddy later.
 
+For a [Direct VM project](limits.md#direct-vm-projects), Hack verifies HTTPS
+routes against the Direct VM hostname authority. The shared pool can stay
+stopped. A repeated `hack up` (including `hack up -d`) or `hack restart`
+uses the project's existing HTTPS lease. Hack checks the port and owner
+before sending the request and probes each route over TLS before reporting
+readiness. Run `hack down` before adding the first route or changing
+the port or Caddy settings. A detached start checks for new routes on
+active services even if the running VM has no HTTPS listener.
+If a probe fails after a restart, check `hack ps` and `hack logs` before
+retrying. The services may already have restarted.
+
 Run setup from a Compose project in a terminal to grant its directory to the VM.
 Setup asks separately before creating the first machine settings file. A source
 share includes ignored files.
 
-To run several granted checkouts together, prepare their folders before the next
+To run several granted checkouts together in the shared pool, prepare their folders before the next
 boot. Once the first project has created the development pool, run ordinary
 `down` in each running project to keep its data. Then, for each additional root:
 
@@ -107,7 +124,33 @@ published ports, or a fresh native home with its own volumes.
 
 ## The image builder
 
-Native `up` builds a Compose `build:` service with a pinned build client, the
+### Direct VM builds
+
+On a release with the isolated builder, `native setup --accept-downloads`
+can fetch the pinned Linux arm64 BuildKit archive, Caddy and missing
+Buildx. This applies even if the home is already ready. A provider upgrade
+also lists the provider archive. To reuse a ready installation without
+adding tools, omit `--accept-downloads`. Starting a project never downloads
+the builder. The host can still fetch base images under the image policy.
+
+For a manually installed bundle, first prepare the home using the
+[offline inputs](#offline-inputs). Then use the matching runtime to verify
+and stage the exact BuildKit archive named in its `provider-pins.json`.
+Set `NATIVE_ASSETS` to the bundle's `assets/native` directory, `NATIVE_HOME`
+to this same private home and `ARCHIVE` to the absolute archive path.
+
+```sh
+"$NATIVE_ASSETS/hack-native" --candidate-root "$NATIVE_HOME" \
+  runtime prepare-oci-builder --archive "$ARCHIVE" --json
+```
+
+The setup flag `--builder` and the JSON field `builder` refer only to
+Buildx. See [Direct VM build limits](limits.md#local-dockerfile-builds)
+for the supported Dockerfile inputs.
+
+### Shared pool builds
+
+In the shared pool, native `up` builds a Compose `build:` service with a pinned build client, the
 image builder. Setup installs it with the rest of the runtime. It is in the list
 you consent to, and the JSON result reports it in `builder`: `installed`,
 `reused`, `not_prepared` or `changed`.
@@ -121,12 +164,12 @@ add it, give the download consent:
 "$HOME/.hack-next/bin/hack-next" native setup --accept-downloads
 ```
 
-On such a home this adds the pinned builder and Caddy if missing. The provider, engine and
-network tools are verified and left in place, so a running native runtime is not
-disturbed. Offline, use `--builder` as shown below.
+On a matching home this adds missing tools and leaves the provider,
+engine and network tools in place. For offline Buildx setup, use
+`--builder` as shown below.
 
-Until the image builder is there, everything except image builds works. A
-project that builds an image is refused with "the image builder is not installed
+Until Buildx is installed, a shared pool project that builds an image
+is refused with "the image builder is not installed
 in this native home" and the command above. `hack doctor` on the native backend
 reports the same thing first, as a `native image builder` warning, for a project
 with a `build:` service, unless `HACK_NATIVE_BUILDS=0` turns native builds off.

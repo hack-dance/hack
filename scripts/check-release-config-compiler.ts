@@ -76,6 +76,7 @@ try {
   );
   for (const name of [
     "hack",
+    "hack-rust",
     "hack-config-compiler",
     ...SCHEMAS.map((schema) => `assets/schemas/${schema}`),
   ]) {
@@ -150,6 +151,8 @@ async function checkUpdateTarget(opts: {
   const managed = join(cellar, opts.executable);
   const renamed = join(opts.fixture, "hack-backup");
   const bundle = join(opts.fixture, "hack-cli");
+  const candidateMessage =
+    "Refusing to self-update the opt-in native candidate";
   await copyFile(join(opts.bin, opts.executable), managed);
   let current = managed;
   for (const [path, args, message] of [
@@ -159,16 +162,15 @@ async function checkUpdateTarget(opts: {
       ["--repair", "--yes"],
       "Refusing to self-update a renamed executable",
     ],
-    [
-      bundle,
-      ["--check"],
-      "Refusing to self-update the opt-in native candidate",
-    ],
+    [bundle, ["--check"], candidateMessage],
   ] as const) {
     if (current !== path) {
       await rename(current, path);
       current = path;
     }
+    // Prerelease versions always use the channel manager, even after a rename.
+    const candidate = path === bundle || opts.version.includes("-");
+    const expected = candidate ? candidateMessage : message;
     for (const backend of ["compose", "native"]) {
       const update = await run({
         command: [path, "update", ...args, "--json"],
@@ -180,11 +182,11 @@ async function checkUpdateTarget(opts: {
       const refusal = record(update.stdout);
       require(refusal.ok === false &&
         typeof refusal.error === "string" &&
-        refusal.error.includes(message) &&
-        (path === bundle ||
+        refusal.error.includes(expected) &&
+        (candidate ||
           refusal.error.includes(
             path
-          )), `${opts.executable} on ${backend}: ${message}`);
+          )), `${opts.executable} on ${backend}: ${expected}`);
     }
   }
 }
@@ -248,7 +250,8 @@ async function checkInstallation(opts: {
     0, "download extraction cleanup");
   const executable = opts.kind === "slim" ? "hack-real" : "hack";
   for (const [path, source] of [
-    [join(bin, executable), "hack"],
+    [join(bin, executable), "hack-rust"],
+    [join(bin, "hack-cli-compat"), "hack"],
     [join(bin, "hack-config-compiler"), "hack-config-compiler"],
     ...SCHEMAS.map((name) => [
       join(assets, "schemas", name),
@@ -265,7 +268,11 @@ async function checkInstallation(opts: {
         process.getuid?.(), `independent user-owned installed file: ${source}`);
     require((await sha256(path)) ===
       opts.sums.get(source), `installed bytes match release: ${source}`);
-    if (source === "hack" || source === "hack-config-compiler") {
+    if (
+      source === "hack" ||
+      source === "hack-rust" ||
+      source === "hack-config-compiler"
+    ) {
       require((info.mode & 0o111) !==
         0, `installed executable permission: ${source}`);
     }
@@ -339,6 +346,7 @@ async function checkInstallation(opts: {
   });
   for (const [from, to] of [
     [join(bin, executable), join(relocated, "hack")],
+    [join(bin, "hack-cli-compat"), join(relocated, "hack-cli-compat")],
     [
       join(bin, "hack-config-compiler"),
       join(relocated, "hack-config-compiler"),
@@ -642,13 +650,22 @@ async function run(opts: {
 }
 
 async function readOutput(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = stream.getReader();
   const decoder = new TextDecoder();
   let size = 0;
   let output = "";
-  for await (const chunk of stream) {
-    size += chunk.byteLength;
-    require(size <= 1024 * 1024, "release acceptance subprocess output budget");
-    output += decoder.decode(chunk, { stream: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        return output + decoder.decode();
+      }
+      size += value.byteLength;
+      require(size <=
+        1024 * 1024, "release acceptance subprocess output budget");
+      output += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
   }
-  return output + decoder.decode();
 }

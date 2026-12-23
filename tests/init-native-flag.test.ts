@@ -945,6 +945,31 @@ test("the next steps use the launcher the user ran", () => {
   );
 });
 
+test("Native starters explain sharing and use the Native frontend", () => {
+  for (const routed of [false, true]) {
+    const opts = {
+      backend: "native",
+      devHost: "acme-web.hack.local",
+      oauthAliasHost: null,
+      routed,
+    } as const;
+    const next = initNativeNextSteps({
+      ...opts,
+      command: (args) => ["hack-next", ...args].join(" "),
+    });
+    expect(next.routing).toContain("including ignored files");
+    expect(next.routing).toContain(
+      "HACK_NATIVE_SHARED_SOURCE=1 hack-next up --detach"
+    );
+    expect(next.autoCommand).not.toContain("HACK_NATIVE_SHARED_SOURCE");
+    expect(next.routing).not.toContain("global install");
+    const readme = renderNativeHackFolderReadme(opts);
+    expect(readme).toContain("Native HTTPS frontend");
+    expect(readme).toContain("HACK_NATIVE_SHARED_SOURCE=1 hack up --detach");
+    expect(readme).not.toContain("global install");
+  }
+});
+
 test("the service example in the README is accepted by the config compiler", async () => {
   const readme = renderNativeHackFolderReadme({
     devHost: "acme-web.hack.local",

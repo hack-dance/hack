@@ -1,4 +1,3 @@
-import { cancel } from "@clack/prompts";
 import {
   ClosedCliError,
   emitCliResult,
@@ -32,7 +31,7 @@ import {
   STANDARD_REASONS,
   standardNativeIdentity,
 } from "../lib/runtime-engine.ts";
-import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
+import { logger } from "../ui/logger.ts";
 import {
   startRefusalBlocker,
   writeStartBlocker,
@@ -482,10 +481,7 @@ function closeProgressStreamOnError(error: unknown): boolean {
  * arguments themselves were wrong. Once a command handler owns the request
  * (`handlerPath` is set), a {@link CliUsageError} it throws is a refusal of a
  * well-formed request: it prints the message and a one-line pointer to the
- * command's help, never the full help. The message is written to stderr
- * directly: the default clack logger would otherwise put it on stdout, so
- * hosts without gum (hosted macOS CI) would show only the generic help hint
- * on stderr.
+ * command's help, never the full help. The message and hint share stderr.
  */
 export async function handleRunCliError(opts: {
   readonly error: unknown;
@@ -536,8 +532,7 @@ export async function handleRunCliError(opts: {
       });
       return 1;
     }
-    // Do not use the UI logger here: clack writes errors to stdout.
-    process.stderr.write(`ERROR: ${error.message}\n`);
+    logger.error({ message: error.message });
     if (opts.handlerPath === undefined) {
       // The arguments were wrong: show the help of the command they named
       // (HACK-2938), and the root help only when they named none.
@@ -553,15 +548,7 @@ export async function handleRunCliError(opts: {
     return 1;
   }
 
-  // HACK-2759: `hack exec` and `hack run` write the command's own output to
-  // stdout, so their errors go to stderr. The UI logger cannot be used as is:
-  // clack writes errors to stdout.
-  const commandOutput =
-    opts.handlerPath?.[0] === "exec" || opts.handlerPath?.[0] === "run";
-  if (commandOutput) {
-    setLoggerBackendOverride({ backend: "console" });
-  }
-
+  // The shared logger sends failures to stderr, including child-command refusals.
   if (error instanceof HackCliError) {
     writeCodedRefusal(error, opts.handlerPath, opts.startSelector);
     if (error.detail !== undefined) {
@@ -591,11 +578,7 @@ export async function handleRunCliError(opts: {
 
   // Unexpected exceptions keep their stack: it is the only lead to the bug.
   const message = error instanceof Error ? error.message : "Unknown error";
-  if (commandOutput) {
-    process.stderr.write(`ERROR: ${message}\n`);
-  } else {
-    cancel(message);
-  }
+  logger.error({ message });
   if (error instanceof Error && error.stack) {
     logger.error({ message: error.stack });
   }

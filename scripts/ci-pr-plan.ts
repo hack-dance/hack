@@ -89,14 +89,17 @@ export function fullPushPlan(
 
 /** Inputs copied/compiled by the candidate job, including its qualification scripts. */
 export function touchesCandidate(path: string): boolean {
-  return /^(?:tests\/models\/tla\/guest-execution\/|packages\/(?:runtime-core|hack-vm-(?:agent|protocol)|hack-vmm|hack-image-store|config-compiler|relay-guest)\/|hack-local$|scripts\/(?:build-hack-local|native-|.*candidate|.*provider)|mise\.toml$|\.github\/|(?:.*\/)?(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?)$)/.test(
+  return /^(?:tests\/models\/tla\/guest-execution\/|packages\/(?:runtime-core|hack-vm-(?:agent|protocol)|hack-vmm|hack-image-store|hack-cli|config-compiler|relay-guest)\/|hack-local$|scripts\/(?:build-hack-local|native-|.*candidate|.*provider)|mise\.toml$|\.github\/|(?:.*\/)?(?:Cargo\.(?:toml|lock)|rust-toolchain(?:\.toml)?)$)/.test(
     path
   );
 }
 
 /** Rust compiler/host inputs require its native host matrix, not just Linux. */
 export function touchesCompilerHost(path: string): boolean {
-  return /^(?:packages\/config-compiler\/|scripts\/build-config-compiler\.ts$|mise\.toml$|\.github\/|(?:.*\/)?rust-toolchain(?:\.toml)?$)/.test(
+  if (path === "scripts/setup-cli-zig.sh") {
+    return true;
+  }
+  return /^(?:packages\/(?:config-compiler|hack-cli)\/|scripts\/(?:build-config-compiler|build-rust-cli|export-cli-spec)\.ts$|mise\.toml$|\.github\/|(?:.*\/)?rust-toolchain(?:\.toml)?$)/.test(
     path
   );
 }
@@ -136,7 +139,7 @@ export function touchesRustInput(path: string): boolean {
   return (
     /^tests\/models\/tla\/guest-execution\//.test(path) ||
     /^packages\/relay-guest\//.test(path) ||
-    (/^packages\/(?:runtime-core|config-compiler|hack-vm-(?:agent|protocol)|hack-vmm|hack-image-store)\//.test(
+    (/^packages\/(?:runtime-core|hack-cli|config-compiler|hack-vm-(?:agent|protocol)|hack-vmm|hack-image-store)\//.test(
       path
     ) &&
       !path.endsWith(".md"))

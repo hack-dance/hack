@@ -38,6 +38,10 @@ import { ClosedCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
 import { listenPublishedUnixSocket } from "../lib/unix-socket-publish.ts";
 import { nativeExecutableDigests } from "./native-executable-hash.ts";
+import {
+  nativeHttpsOwnerRoot,
+  readNativeHttpsOwnerConfigurationAtHome,
+} from "./native-https-owner-storage.ts";
 import { checkNativeHttpsPort } from "./native-https-port.ts";
 import { NativeHttpsStartupError } from "./native-https-startup-failure.ts";
 import {
@@ -931,10 +935,32 @@ async function retireOwnerReceipt(opts: {
   await unlink(opts.path);
 }
 
+function authorityInspectionArgs(direct: boolean) {
+  return direct
+    ? ["direct-vmm", "https", "inspect", "--json"]
+    : ["runtime", "managed-hostname-authority", "--json"];
+}
+
+// Doctor and route checks have no lease. Select from the private binding,
+// never by probing both engines. A standalone pool owner has no shared root.
+async function usesDirectAuthority(home: string): Promise<boolean> {
+  try {
+    await lstat(nativeHttpsOwnerRoot(home));
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+  const { binding } = await readNativeHttpsOwnerConfigurationAtHome(home);
+  return binding.pool.kind === "direct";
+}
+
 /** Verify the exact active native HTTPS owner using private receipt, live Rust listener identity, authority, executable bytes and CA DER. */
 export async function inspectActiveNativeHttpsOwner(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly invoke?: typeof invokeNativeRuntime;
+  readonly direct?: boolean;
 }): Promise<ActiveNativeHttpsOwner> {
   try {
     const home = await realpath(opts.runtime.home);
@@ -972,6 +998,7 @@ export async function inspectActiveNativeHttpsOwner(opts: {
     }
     const caPath = join(data, "caddy/pki/authorities/local/root.crt");
     const invoke = opts.invoke ?? invokeNativeRuntime;
+    const direct = opts.direct ?? (await usesDirectAuthority(home));
     const [, caddyDigest, live, authority, caPem] = await Promise.all([
       challengeOwner({
         path: ownerSocket,
@@ -991,7 +1018,7 @@ export async function inspectActiveNativeHttpsOwner(opts: {
       invoke({
         runtime: opts.runtime,
         cwd: home,
-        args: ["runtime", "managed-hostname-authority", "--json"],
+        args: authorityInspectionArgs(direct),
         timeoutMs: 5000,
       }),
       validCa(caPath),
@@ -1028,6 +1055,7 @@ export async function inspectActiveNativeHttpsOwner(opts: {
       throw refused();
     }
     return {
+      direct,
       caPath,
       caSha256: receipt.caSha256,
       httpsPort: receipt.listener.port,
@@ -1537,6 +1565,7 @@ export async function retireExitedNativeHttpsChildren(opts: {
 }
 
 export interface ActiveNativeHttpsOwner {
+  readonly direct?: boolean;
   readonly caPath: string;
   readonly caSha256: string;
   readonly httpsPort: number;
@@ -1544,6 +1573,26 @@ export interface ActiveNativeHttpsOwner {
   readonly caddyPid: number;
   readonly caddyBinary: string;
   readonly listenerIdentity: NativeListenerIdentity;
+}
+
+/** Bind every route probe to the listener and CA inspected before dispatch. */
+export function activeNativeHttpsFrontend(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly owner: ActiveNativeHttpsOwner;
+  readonly invoke?: typeof invokeNativeRuntime;
+}) {
+  const { owner } = opts;
+  return {
+    httpsPort: owner.httpsPort,
+    verifyHostname: (hostname: string, path: string) =>
+      verifyNativeHttpsHostname(
+        hostname,
+        owner.httpsPort,
+        owner.caPath,
+        path,
+        (peerPort) => verifyActiveNativeHttpsConnection({ ...opts, peerPort })
+      ),
+  };
 }
 
 /** Prove that the current TLS socket was accepted by the exact receipted Caddy listener. */
@@ -1560,6 +1609,7 @@ export async function verifyActiveNativeHttpsConnection(opts: {
     const current = await inspectActiveNativeHttpsOwner({
       runtime: opts.runtime,
       invoke: opts.invoke,
+      direct: opts.owner.direct,
     });
     if (
       current.caPath !== opts.owner.caPath ||
@@ -1858,6 +1908,7 @@ async function waitReady<T>(
 }
 /** Owns only newly spawned children; preserves CA data and never installs host trust. */
 export async function startNativeProjectHttps(opts: {
+  readonly direct?: boolean;
   readonly runtime: NativeRuntimeSelection;
   readonly caddyBinary: string;
   readonly caddySha256: string;
@@ -1930,7 +1981,7 @@ export async function startNativeProjectHttps(opts: {
     deps.invoke({
       runtime: opts.runtime,
       cwd: home,
-      args: ["runtime", "managed-hostname-authority", "--json"],
+      args: authorityInspectionArgs(opts.direct === true),
       timeoutMs: 5000,
     });
   const closeOwner = async () => {
@@ -2024,8 +2075,9 @@ export async function startNativeProjectHttps(opts: {
         opts.runtime.binary,
         "--candidate-root",
         home,
-        "runtime",
-        "serve-managed-hostnames",
+        ...(opts.direct
+          ? ["direct-vmm", "https", "serve"]
+          : ["runtime", "serve-managed-hostnames"]),
         "--certificate-name-limit",
         String(limit),
         "--caddy-admin-socket",
@@ -2148,6 +2200,7 @@ export async function startNativeProjectHttps(opts: {
     const activeOwner = await inspectActiveNativeHttpsOwner({
       runtime: opts.runtime,
       invoke: deps.invoke,
+      direct: opts.direct === true,
     });
     const exited = Promise.race([
       authority.exited.then((code) => ({ component: "authority", code })),

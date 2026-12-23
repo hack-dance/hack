@@ -23,6 +23,15 @@ fn project() -> Value {
 fn request(project: &Value, metadata: Value) -> Vec<u8> {
     serde_json::to_vec(&json!({"request_version":1,"project":project.to_string(),"env_metadata":{"metadata_version":1,"overlay":null,"overlay_exists":false,"workloads":metadata,"inactive_scopes":[]}})).unwrap()
 }
+#[test]
+fn a_saved_start_must_bind_the_namespace_and_retain_the_original_review() {
+    let mut saved = review(&request(&project(), json!({"web":{}})), &[], scope()).unwrap();
+    saved.validate_for_namespace(NAMESPACE).unwrap();
+    assert!(saved.validate_for_namespace(&"c".repeat(64)).is_err());
+    saved.provenance.run = "d".repeat(32);
+    assert!(saved.validate_for_namespace(NAMESPACE).is_err());
+}
+
 fn prepare_request(bytes: &[u8], values: &ManagedValues) -> Prepared {
     let expected = review(bytes, &[], scope()).unwrap();
     prepare(PrepareOptions {

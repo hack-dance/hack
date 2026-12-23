@@ -2,6 +2,7 @@ import { realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { YAML } from "bun";
+import { loadNativeProjectRun } from "../backends/native-project-run.ts";
 import { readAuthoredProjectEngine } from "../cli/runtime-engine-selection.ts";
 import {
   PROJECT_COMPOSE_FILENAME,
@@ -45,6 +46,7 @@ import {
   parseRuntimeEngine,
   runtimeEngineScope,
   selectRuntimeEngine,
+  standardNativeBinding,
 } from "./runtime-engine.ts";
 
 // biome-ignore lint/performance/noBarrelFile: Preserve the existing project policy serializer import contract.
@@ -249,6 +251,7 @@ export type ProjectRuntimeStatus =
 
 type BuildProjectViewsOptions = {
   readonly observeNative?: boolean;
+  readonly inspectNativeRoutes?: boolean;
   readonly registryProjects: readonly RegisteredProject[];
   readonly runtime: readonly RuntimeProject[];
   readonly runtimeOk: boolean;
@@ -256,6 +259,53 @@ type BuildProjectViewsOptions = {
   readonly includeUnregistered: boolean;
   readonly muxSessions?: readonly MuxSession[];
 };
+
+/** A verified machine bundle does not establish a project's engine. Only
+ * a saved Direct mapping for this exact base checkout and Native home
+ * can supply a default for an unfiltered live listing. */
+export async function savedDirectSelection(opts: {
+  readonly repoRoot: string;
+  readonly projectDir: string;
+}): Promise<EngineSelection | undefined> {
+  const machine = runtimeEngineScope.getStore();
+  const binding = standardNativeBinding();
+  if (!(machine && binding) || inspectedProjectRoots.has(machine)) {
+    return;
+  }
+  const run = await loadNativeProjectRun({
+    projectRoot: opts.repoRoot,
+    projectDir: opts.projectDir,
+    nativeHome: binding.home,
+    branch: null,
+  }).catch(() => null);
+  return run?.direct ? machine : undefined;
+}
+
+async function listedEngine(
+  view: ProjectView,
+  fallback: EngineSelection,
+  unfilteredLive: boolean
+): Promise<EngineSelection> {
+  if (
+    !unfilteredLive ||
+    fallback.engine_source !== "default" ||
+    view.kind !== "registered" ||
+    view.status === "missing" ||
+    view.projectFormat ||
+    view.inputDiagnostic ||
+    view.runtime ||
+    !view.repoRoot ||
+    !view.projectDir
+  ) {
+    return fallback;
+  }
+  return (
+    (await savedDirectSelection({
+      repoRoot: view.repoRoot,
+      projectDir: view.projectDir,
+    })) ?? fallback
+  );
+}
 
 // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: Project views aggregate many optional runtime signals into one read model.
 export async function buildProjectViews(
@@ -429,10 +479,13 @@ export async function buildProjectViews(
         visible
           .slice(offset, offset + NATIVE_OBSERVATION_CONCURRENCY)
           .map(async (view) => {
-            const selection =
+            const selection = await listedEngine(
+              view,
               view.kind === "registered"
                 ? selectEngine(view.configuredEngine, view.repoRoot)
-                : selectRuntimeEngine({});
+                : selectRuntimeEngine({}),
+              !!opts.observeNative && !opts.filter
+            );
             const base = projectObservation({
               view,
               // An unverified native-format instance reports no state.
@@ -442,12 +495,19 @@ export async function buildProjectViews(
             const observation =
               opts.observeNative && base.backend === "native"
                 ? await runtimeEngineScope.run(selection, () =>
-                    observeNativeProject({ view })
+                    observeNativeProject({
+                      view,
+                      inspectRoutes: opts.inspectNativeRoutes,
+                    })
                   )
                 : base;
             return {
               ...view,
-              ...nativeFormatObservedStatus({ view, observation }),
+              ...nativeObservedStatus({
+                view,
+                observation,
+                live: !!opts.observeNative,
+              }),
               observation,
               engineSelection: selection,
             };
@@ -1473,16 +1533,16 @@ function withoutJobs(
 }
 
 /**
- * A native-format project on the native engine has no Compose runtime; its
- * listed status follows the native observation, which the listing reads only
- * when asked to (`observeNative`). Other rows keep their status.
+ * A live Native observation owns both state and the legacy status fields.
+ * Offline Compose-format rows still describe the registry alone.
  */
-function nativeFormatObservedStatus(opts: {
+function nativeObservedStatus(opts: {
+  readonly live: boolean;
   readonly view: ProjectView;
   readonly observation: ProjectObservation;
 }): Pick<ProjectView, "status" | "runtimeStatus"> | Record<string, never> {
   if (
-    opts.view.projectFormat !== "native" ||
+    (!opts.live && opts.view.projectFormat !== "native") ||
     opts.observation.backend !== "native" ||
     opts.view.status === "missing"
   ) {

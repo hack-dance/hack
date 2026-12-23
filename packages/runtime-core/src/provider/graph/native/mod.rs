@@ -3,6 +3,7 @@ use super::*;
 
 mod archive;
 use crate::{project::native::NativeInputs, provider::native_input};
+pub(super) use archive::has_history;
 pub mod endpoints;
 #[cfg(target_os = "macos")]
 pub mod foreground;
@@ -38,6 +39,32 @@ pub(in crate::provider) fn retired(
     let (receipt, root) = journal::load_owned(candidate, run, owner)?;
     persistent_data::tool::require_idle(&root)?;
     Ok(receipt.phase == Phase::Removed)
+}
+
+/// Re-read the exact terminal journal before an authored frontend removes
+/// its start and Ready records. A child reply alone cannot authorize removal.
+pub fn confirm_removal(
+    candidate: &Candidate,
+    review: &native_input::Review,
+    ready: Option<&Receipt>,
+    reported: &Receipt,
+) -> Result<(), CandidateError> {
+    let scope = review.scope();
+    review.validate(scope)?;
+    if reported.review() != review || reported.phase() != &Phase::Removed {
+        return Err(refused());
+    }
+    reported.validate(scope.run, reported.owner())?;
+    if let Some(saved) = ready {
+        saved.ready_run(scope.namespace)?;
+        reported.check_binding(saved)?;
+    }
+    let (actual, root) = journal::load_owned(candidate, scope.run, reported.owner())?;
+    persistent_data::tool::require_idle(&root)?;
+    if actual.phase() != &Phase::Removed {
+        return Err(refused());
+    }
+    actual.check_binding(reported)
 }
 
 pub(in crate::provider) fn environment_binding(

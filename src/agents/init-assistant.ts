@@ -839,3 +839,22 @@ function buildSuggestedQuestions(opts: {
 
   return questions;
 }
+
+/** Keep the native inventory scanner's file families and limits aligned. */
+export function initInventoryRules() {
+  return {
+    managers: LOCKFILE_MANAGERS,
+    manifests: RUNTIME_MANIFEST_FILES,
+    extensions: RUNTIME_MANIFEST_EXTENSIONS,
+    pins: RUNTIME_PIN_FILES,
+    pinKeys: PACKAGE_JSON_PIN_KEYS,
+    envFiles: ENV_FILES,
+    ignore: IGNORE_PREFIXES,
+    docker: DOCKERFILE_PATTERNS,
+    db: DB_PATTERNS,
+    compose: COMPOSE_PATTERNS,
+    runtime: RUNTIME_MANIFEST_PATTERNS,
+    limit: SCAN_LIMIT,
+    runtimeLimit: RUNTIME_MANIFEST_LIMIT,
+  };
+}

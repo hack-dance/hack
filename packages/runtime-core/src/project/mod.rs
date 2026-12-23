@@ -30,6 +30,29 @@ pub use enrollment::{EnrollmentReceipt, enroll, status, status_with_branch};
 pub(crate) use source::resolve as resolve_source;
 pub use source::{SourceEntry, SourceSelection};
 
+/// Use the same normalization and case folding for CLI path exclusions
+/// and the runtime's project source inventory.
+pub fn source_name_key(name: &str) -> String {
+    source::folded_name(name)
+}
+
+/// Filename used for project environment key metadata. Reading the name
+/// consults only the embedded private-file policy and never opens a key.
+pub fn env_key_filename() -> &'static str {
+    &private_files::POLICY.env_key
+}
+
+/// Patterns local to a project's Hack directory, in managed-block order.
+/// The CLI anchors them in Git's info/exclude for the selected checkout.
+pub fn project_ignore_patterns() -> impl Iterator<Item = String> {
+    let policy = &private_files::POLICY;
+    policy
+        .generated_state_dirs
+        .iter()
+        .map(|dir| format!("{dir}/"))
+        .chain(policy.hack_dir_ignore.iter().cloned())
+}
+
 pub struct PlanOptions<'a> {
     pub project: &'a Path,
     pub branch: Option<&'a str>,
@@ -191,6 +214,21 @@ pub struct ExtraHostPlan {
     pub target: RedactedText,
 }
 
+/// Find the delimiter of a Compose extra_hosts list entry. A colon in an
+/// interpolation word is part of the name until its closing brace.
+pub fn split_extra_host(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    for (offset, c) in text.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ':' | '=' if depth == 0 => return Some((&text[..offset], &text[offset + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Parse declarations without interpolation or ambient host resolution.
 fn extra_host_entries(
     value: Option<&serde_json::Value>,
@@ -217,23 +255,8 @@ fn extra_host_entries(
             .iter()
             .map(|value| {
                 let text = value.as_str().ok_or_else(invalid)?;
-                let mut depth = 0usize;
-                let separator = text
-                    .char_indices()
-                    .find_map(|(offset, c)| {
-                        match c {
-                            '{' => depth += 1,
-                            '}' => depth = depth.saturating_sub(1),
-                            ':' | '=' if depth == 0 => return Some(offset),
-                            _ => {}
-                        }
-                        None
-                    })
-                    .ok_or_else(invalid)?;
-                Ok((
-                    text[..separator].to_owned(),
-                    text[separator + 1..].to_owned(),
-                ))
+                let (name, target) = split_extra_host(text).ok_or_else(invalid)?;
+                Ok((name.to_owned(), target.to_owned()))
             })
             .collect::<Result<_, CandidateError>>()?,
         _ => return Err(invalid()),

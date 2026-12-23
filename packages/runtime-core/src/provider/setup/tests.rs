@@ -119,6 +119,43 @@ fn install(
 }
 
 #[test]
+fn offline_builder_copy_is_private_reusable_and_preserves_untrusted_cache_entries() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    let root = Fixture::new();
+    let (pin, responder) = server(vec![]);
+    responder.join().unwrap();
+    let input = root.0.join("source");
+    let cached = root.0.join(pin.name().unwrap());
+    fs::write(&input, "wrong").unwrap();
+    assert!(download::cache_offline(&input, &root.0, &pin).is_err());
+    assert!(!cached.exists());
+    fs::write(&input, "hello").unwrap();
+    download::cache_offline(&input, &root.0, &pin).unwrap();
+    let original = fs::metadata(&cached).unwrap();
+    assert_eq!(original.mode() & 0o777, 0o600);
+    assert_ne!(original.ino(), fs::metadata(&input).unwrap().ino());
+    download::cache_offline(&input, &root.0, &pin).unwrap();
+    assert_eq!(fs::metadata(&cached).unwrap().ino(), original.ino());
+    let mut held = download::verified_archive(&cached, &pin).unwrap();
+    fs::rename(&cached, root.0.join("old")).unwrap();
+    fs::write(&cached, "other").unwrap();
+    let mut contents = Vec::new();
+    held.read_to_end(&mut contents).unwrap();
+    assert_eq!(contents, b"hello");
+    assert!(download::cache_offline(&input, &root.0, &pin).is_err());
+    assert_eq!(fs::read(&cached).unwrap(), b"other");
+    fs::remove_file(&cached).unwrap();
+    symlink(&input, &cached).unwrap();
+    assert!(download::cache_offline(&input, &root.0, &pin).is_err());
+    assert_eq!(fs::read_link(&cached).unwrap(), input);
+    fs::remove_file(&cached).unwrap();
+    fs::hard_link(&input, &cached).unwrap();
+    assert!(download::verified_archive(&cached, &pin).is_err());
+    assert_eq!(fs::read(&input).unwrap(), b"hello");
+}
+
+#[test]
 fn download_verifies_and_second_run_makes_no_request() {
     let root = Fixture::new();
     let (pin, server) = server(vec![(
@@ -250,8 +287,12 @@ fn consent_refuses_without_effects_and_calls_confirmation_once() {
 #[test]
 fn compiled_pins_match_manual_preparation_and_use_https() {
     let pins = pins().unwrap();
-    assert_eq!(pins.len(), 7);
+    assert_eq!(pins.len(), 8);
     assert_eq!(pins[5].name().unwrap(), "caddy_2.11.9_mac_arm64.tar.gz");
+    assert_eq!(
+        pins[6].name().unwrap(),
+        "buildkit-v0.35.2.linux-arm64.tar.gz"
+    );
     for pin in &pins {
         assert!(pin.url.starts_with("https://"));
     }

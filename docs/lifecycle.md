@@ -512,8 +512,8 @@ Behavior:
 
 Lifecycle output appears in these views:
 
-- `hack logs` includes lifecycle hook/process output alongside compose logs.
-- `hack logs <service>` supports lifecycle service names, including persistent process names.
+- `hack logs` includes lifecycle hook and process output alongside Compose logs.
+- `hack logs <name> --follow` can wait for the first output of a persistent process. A request for that process alone reads the project log without starting Docker.
 - `hack projects --details` includes a `Startup & lifecycle` section with hooks + persistent processes.
 - Runtime inventories include persistent lifecycle processes as synthetic services.
 - The macOS project detail view includes a `Startup & Lifecycle` section in the main project overview.

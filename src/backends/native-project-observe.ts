@@ -2,6 +2,9 @@ import type { Writable } from "node:stream";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
 import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
+import { composeServiceAddresses } from "../lib/runtime-host-metadata.ts";
+import type { DirectPsObservation } from "./native-direct-observe.ts";
+import { followAllNativeServices } from "./native-log-all.ts";
 import {
   followNativeLogs,
   nativeLogFollowOptions,
@@ -28,6 +31,7 @@ import {
   type NativeStartupRun,
   nativeProjectStartupPending,
 } from "./native-project-run.ts";
+import { resolveNativeHttpsSelection } from "./native-project-settings.ts";
 import { isSleepingReceiptPhase } from "./native-project-sleep.ts";
 import {
   invokeNativeRuntime,
@@ -63,6 +67,7 @@ type Options = {
   readonly includeReadiness?: boolean;
   /** Internal exec caller hook for verified owner-status proof; never added to ps output. */
   readonly onOwnerExecProof?: (proof: NativeOwnerExecProof) => void;
+  readonly onDirectStatus?: (observation: DirectPsObservation) => void;
 };
 function refused(): Error {
   return new ClosedCliError(
@@ -500,6 +505,61 @@ async function nativeRuntimeNotSetUpPs(
   };
 }
 
+/** Keep the declared URLs and their upstreams on one Compose snapshot. Open
+ * uses the names to select a service before it checks the live listener. */
+export async function nativeServiceRoutes(opts: {
+  readonly projectName: string;
+  readonly projectRoot: string;
+  readonly composeYaml: string;
+  readonly branch: string | null;
+  readonly baseHosts: readonly string[];
+}) {
+  const selection = await resolveNativeHttpsSelection({
+    env: process.env,
+    projectName: opts.projectName,
+    projectRoot: opts.projectRoot,
+  });
+  const addresses = composeServiceAddresses({
+    composeYaml: opts.composeYaml,
+    branch: opts.branch,
+    baseHosts: opts.baseHosts,
+    httpsPort: selection?.httpsPort,
+  });
+  return {
+    addresses,
+    async observed(direct?: DirectPsObservation) {
+      if (!direct) {
+        return addresses;
+      }
+      const { observedDirectAddresses } = await import(
+        "./native-direct-https.ts"
+      );
+      return observedDirectAddresses({
+        direct,
+        selection,
+        addresses,
+        composeYaml: opts.composeYaml,
+      });
+    },
+  };
+}
+
+/** Bind the address and readiness decision to the same observation as the
+ * service rows. Do not issue a second ps or serialize the private evidence. */
+export async function observeNativeProjectPs(
+  opts: Options,
+  ps = nativeProjectPs
+): Promise<{ result: NativeProjectPsResult; direct?: DirectPsObservation }> {
+  let direct: DirectPsObservation | undefined;
+  const result = await ps({
+    ...opts,
+    onDirectStatus: (observation) => {
+      direct = observation;
+    },
+  });
+  return { result, direct };
+}
+
 export async function nativeProjectPs(
   opts: Options
 ): Promise<NativeProjectPsResult> {
@@ -508,6 +568,10 @@ export async function nativeProjectPs(
     return early;
   }
   const run = await loadNativeProjectRun(opts.scope);
+  if (run?.direct) {
+    const { directPs } = await import("./native-direct-observe.ts");
+    return directPs(opts, run);
+  }
   if (!run) {
     return {
       backend: "native",
@@ -654,27 +718,57 @@ export async function nativeStartupProjectPs(
     return null;
   }
 }
-/** Read only the saved mapping, then let the lease-free runtime select its exact container. */
+export type ProjectFollowOptions = Options & {
+  readonly service?: string;
+  readonly tail?: number;
+  readonly since?: string;
+  readonly timestamps?: boolean;
+  readonly json?: boolean;
+  readonly project?: string;
+  /** Injected per service when several services share one output. */
+  readonly stdout?: Writable;
+  readonly stderr?: Writable;
+};
+
+/** A Direct project shares one boot and one stream across its services. */
 export async function followNativeProjectLogs(
-  opts: Options & {
-    readonly service?: string;
-    readonly tail?: number;
-    readonly since?: string;
-    readonly timestamps?: boolean;
-    readonly json?: boolean;
-    readonly project?: string;
-    /** Injected per service when several services share one output. */
-    readonly stdout?: Writable;
-    readonly stderr?: Writable;
-  }
+  opts: ProjectFollowOptions
 ): Promise<number> {
+  // On first use a named stream validates flags and reports missing ownership
+  // inside the session. A missing home with saved state still needs its reader.
+  if (
+    opts.service !== undefined &&
+    (await nativeRuntimeFirstRun({
+      ...opts.scope,
+      home: opts.scope.nativeHome,
+    }))
+  ) {
+    return await followPoolLogs(opts);
+  }
+  const run = await loadNativeProjectRun(opts.scope);
+  if (run?.direct) {
+    const { followDirectLogs } = await import("./native-direct-log-follow.ts");
+    return await followDirectLogs(opts, run);
+  }
+  if (opts.service !== undefined) {
+    return await followPoolLogs(opts);
+  }
+  return await followAllNativeServices({
+    services: await nativeProjectLogServices(opts),
+    json: opts.json === true,
+    stdout: opts.stdout,
+    stderr: opts.stderr,
+    follow: (input) => followPoolLogs({ ...opts, ...input }),
+  });
+}
+
+/** Re-select the owned graph on restart. Never switch engines mid-stream. */
+async function followPoolLogs(opts: ProjectFollowOptions) {
   const selected = nativeLogFollowOptions(opts);
   const select = async () => {
-    const run = await loadNativeProjectRun(opts.scope);
-    if (!run) {
-      throw new ClosedCliError(
-        "Native project has not been started; no owned graph mapping exists."
-      );
+    const run = await requireLogRun(opts);
+    if (run.direct) {
+      throw refused();
     }
     return {
       run: run.run,
@@ -723,6 +817,15 @@ export async function nativeProjectLogs(
     );
   }
   const run = await requireLogRun(opts);
+  if (run.direct) {
+    const { directSnapshot } = await import("./native-direct-observe.ts");
+    const result = await directSnapshot(opts, run);
+    const row = result.services[0];
+    if (!row) {
+      throw refused();
+    }
+    return { backend: result.backend, run: run.run, ...row };
+  }
   const before = await inspectForLogs(opts, run);
   const service = before.items.find((item) => item.service === opts.service);
   if (!service?.container) {
@@ -761,6 +864,10 @@ export async function nativeProjectAllLogs(
 ) {
   assertFiniteLogBounds({ ...opts, follow: false });
   const run = await requireLogRun(opts);
+  if (run.direct) {
+    const { directSnapshot } = await import("./native-direct-observe.ts");
+    return directSnapshot(opts, run);
+  }
   const before = await inspectForLogs(opts, run);
   const items = [...before.items].sort((a, b) =>
     a.service.localeCompare(b.service)
@@ -820,6 +927,20 @@ export async function nativeProjectLogServices(
   opts: Options
 ): Promise<readonly string[]> {
   const run = await requireLogRun(opts);
+  if (run.direct) {
+    const { directStatus } = await import("./native-direct-project.ts");
+    const view = await directStatus(opts, "ps", { run });
+    if (
+      run.direct.phase !== "running" ||
+      view.phase !== "running" ||
+      !view.running ||
+      !view.containers.length ||
+      view.containers.length !== view.services.length
+    ) {
+      throw refused();
+    }
+    return view.containers.map((c) => c.id).sort();
+  }
   const observed = await inspectForLogs(opts, run);
   return observed.items
     .filter((item) => item.container !== null)

@@ -52,6 +52,7 @@ import {
   hostBundlePlatform,
   jsonBytes,
   managerAssetName,
+  newerReleaseMemberMessage,
   UNSUPPORTED_HOST,
 } from "../scripts/installer/integrity.ts";
 import { packageNativeStorageTool } from "../scripts/package-native-storage-tool.ts";
@@ -188,6 +189,7 @@ async function composeBundle(
   mkdirSync(bundle, { mode: 0o700 });
   const files: Record<string, [string, number]> = {
     "hack-cli": [FIXTURE_CLI, 0o755],
+    "hack-cli-compat": ["#!/bin/sh\nexit 99\n", 0o755],
     "hack-v5": [readFileSync("scripts/hack-v5.sh", "utf8"), 0o755],
     "README.md": ["fixture guide\n", 0o600],
     "prerelease.json": [
@@ -284,6 +286,9 @@ async function nativeBundle(root: string) {
           )
         : `fixture ${name}\n`
     );
+    if (name === "hack-cli" || name === "hack-cli-compat") {
+      chmodSync(join(bundle, name), 0o755);
+    }
   }
   writeFileSync(join(bundle, NATIVE_STORAGE_TOOL_FILE), storageToolBytes(), {
     mode: 0o500,
@@ -1899,7 +1904,11 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
   ]);
   const runs = linux.steps.map((step) => step.run ?? "");
   const order = [
+    "bash scripts/setup-linux-release.sh",
     'scripts/build-compose-candidate.sh "$HACK_PRERELEASE_BUNDLE" "--version=$HACK_PRERELEASE_VERSION"',
+    "/bundle/hack-cli --version",
+    "/bundle/hack-lifecycle-supervisor --version",
+    "/bundle/hack-config-compiler --protocol",
     'bun scripts/check-candidate-daemon-identity.ts "$HACK_PRERELEASE_BUNDLE" "$HACK_PRERELEASE_VERSION"',
     "bun scripts/prerelease-plan.ts package-linux",
     "bun scripts/prerelease-plan.ts rehearsal-installer",
@@ -2197,6 +2206,7 @@ test.skipIf(linuxHost === null || linuxHost === "darwin-arm64")(
       chmodSync(join(legWork, "files/previous-manager"), 0o700);
       return {
         work: legWork,
+        platform,
         previous: VERSION,
         previousManager: join(legWork, "files/previous-manager"),
         previousArchive: join(legWork, "files/previous.tar.gz"),
@@ -2429,7 +2439,18 @@ fixtureTest(
     // Stand-in managers isolate the gate's own control flow: the previous
     // manager's channel refuses the documented upgrade until the candidate's
     // standalone manager has run upgrade-manager on it.
-    const leg = (accept: boolean, takeoverWorks: boolean) => {
+    const refusal = (platform: BundlePlatform) =>
+      `hack-next: ${newerReleaseMemberMessage("hack-cli-compat", platform)}`;
+    const refused = refusal("darwin-arm64");
+    const leg = (
+      accept: boolean,
+      takeoverWorks: boolean,
+      error = refused,
+      previous = "5.0.0-next.38",
+      retryWorks = true,
+      platform: BundlePlatform = "darwin-arm64",
+      failAt = ""
+    ) => {
       const work = scratch();
       const previousManager = join(work, "previous-manager");
       writeFileSync(
@@ -2441,8 +2462,31 @@ mkdir -p "$2/bin"
 cat > "$2/bin/hack-next" <<'LAUNCHER'
 #!/bin/sh
 root=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd -P)
-[ "$1" = --manager ] && [ "$2" = upgrade ] || exit 64
-[ -f "$root/taken-over" ] || { echo "retained manager refuses this bundle" >&2; exit 1; }
+[ "$1" = --manager ] || exit 64
+old=${previous}
+new=5.0.0-next.39
+state() {
+  printf '{"selected":"%s","previous":"%s","installed":["%s","%s"]}\\n' "$1" "$2" "$old" "$new"
+}
+case "$2" in
+  status)
+    [ -f "$root/upgraded" ] || exit 1
+    if [ "${failAt}" = status ]; then echo '{"selected":"5.0.0-next.39"}'; else state "$new" "$old"; fi
+    exit 0 ;;
+  rollback)
+    if [ "${failAt}" = rollback ]; then state "$new" "$old"; exit 0; fi
+    : > "$root/rolled-back"
+    state "$old" "$new"
+    exit 0 ;;
+  select)
+    [ -f "$root/rolled-back" ] && [ "$3" = --version ] && [ "$4" = "$new" ] || exit 1
+    if [ "${failAt}" = select ]; then state "$old" "$new"; else state "$new" "$old"; fi
+    exit 0 ;;
+  upgrade) ;;
+  *) exit 64 ;;
+esac
+[ -f "$root/taken-over" ] || { echo "${error}" >&2; exit 1; }
+${retryWorks ? "" : "exit 1"}
 : > "$root/upgraded"
 LAUNCHER
 chmod 755 "$2/bin/hack-next"
@@ -2461,11 +2505,12 @@ ${takeoverWorks ? ': > "$2/taken-over"' : 'echo "unknown predecessor" >&2; exit 
       let checks = 0;
       const exit = upgradeLeg({
         work,
-        previous: "5.0.0-next.23",
+        platform,
+        previous,
         previousManager,
         previousArchive: join(work, "previous.tar.gz"),
         previousSum: "a".repeat(64),
-        candidate: "5.0.0-next.24",
+        candidate: "5.0.0-next.39",
         candidateManager,
         candidateArchive: join(work, "candidate.tar.gz"),
         candidateSum: "b".repeat(64),
@@ -2503,6 +2548,23 @@ ${takeoverWorks ? ': > "$2/taken-over"' : 'echo "unknown predecessor" >&2; exit 
       tookOver: false,
       upgraded: false,
     });
+    expect(leg(true, true, "digest mismatch").exit).toBe(1);
+    expect(
+      leg(true, true, refused.replace("hack-cli-compat", "other")).exit
+    ).toBe(1);
+    expect(leg(true, true, refused, "5.0.0-next.37").exit).toBe(1);
+    expect(leg(true, true, refused, "5.0.0-next.38", false).exit).toBe(1);
+    for (const platform of ["linux-x86_64", "linux-arm64"] as const) {
+      const run = (error: string) =>
+        leg(true, true, error, "5.0.0-next.38", true, platform);
+      expect(run(refusal(platform)).exit).toBe(0);
+      expect(run(refused).exit).toBe(1);
+    }
+    for (const failAt of ["status", "rollback", "select"]) {
+      expect(() =>
+        leg(true, true, refused, "5.0.0-next.38", true, "darwin-arm64", failAt)
+      ).toThrow(`Expected ${failAt} to select`);
+    }
   }
 );
 

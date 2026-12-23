@@ -1,5 +1,6 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { cliExecutable } from "../lib/cli-executable.ts";
 
 /**
  * The executable of the CLI running now, for deciding whether a service
@@ -10,7 +11,7 @@ import { dirname, join } from "node:path";
  * service running that older one is not this CLI.
  *
  * A compiled Hack binary (its entry is inside the binary's virtual
- * filesystem) is `process.execPath`. A source invocation (`bun index.ts`)
+ * filesystem) uses the public executable in its own install. A source invocation (`bun index.ts`)
  * has no executable a unit or plist could name, so it is null: unknown,
  * which never makes a service eligible for an automatic restart or
  * refresh.
@@ -21,7 +22,7 @@ export function resolveExecutingCliPath(
   const main = opts.main ?? Bun.main;
   // A compiled Bun binary's entry lives in its virtual filesystem.
   const compiled = main.startsWith("/$bunfs/") || main.includes("~BUN");
-  return compiled ? (opts.execPath ?? process.execPath) : null;
+  return compiled ? cliExecutable(opts.execPath) : null;
 }
 
 /**

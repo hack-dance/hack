@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIMIT: usize = 1024;
+use super::interactive_evidence::{LIMIT, valid_run, valid_service};
 pub fn valid_session(value: &str) -> bool {
     environment_recovery::uuid(value)
 }
@@ -59,17 +59,12 @@ pub struct Binding {
 impl Binding {
     pub fn valid(&self) -> bool {
         hex(&self.namespace, 64)
-            && hex(&self.run, 32)
+            && valid_run(&self.run)
             && hex(&self.owner, 32)
             && environment_recovery::uuid(&self.boot)
             && hex(&self.container, 64)
             && valid_timestamp(&self.generation)
-            && !self.service.is_empty()
-            && self.service.len() <= 128
-            && self
-                .service
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            && valid_service(&self.service)
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   NATIVE_RUN_SELECTION_REFUSAL,
   nativeProjectOneOff,
+  requireNativeRunSelection,
 } from "../src/backends/native-project-one-off.ts";
 import {
   removeNativeProjectRun,
@@ -19,6 +20,7 @@ import { CLI_SPEC } from "../src/cli/spec.ts";
 import {
   expectClosedRefusal,
   expectCodedRefusal,
+  expectCodedThrow,
 } from "./helpers/closed-refusal.ts";
 
 const roots: string[] = [];
@@ -78,6 +80,22 @@ async function fixture(saved = true, recorded: Record<string, unknown> = {}) {
     environment: async () => ({ TOKEN: "synthetic-private-value" }),
   };
 }
+
+test("a direct project never selects a pool job, even while stopped", () => {
+  for (const direct of [
+    { phase: "reserving", boot: null },
+    { phase: "starting", boot: null },
+    { phase: "running", boot: "00000000-0000-4000-8000-000000000001" },
+    { phase: "idle", boot: null },
+  ] as const) {
+    const mapping = { ...run, aws: null, direct };
+    expectCodedThrow(
+      () => requireNativeRunSelection({ run: mapping }),
+      "E_USAGE",
+      "No command ran."
+    );
+  }
+});
 
 test("one-off preserves default command or literal argv and fresh private delivery", async () => {
   const opts = await fixture();

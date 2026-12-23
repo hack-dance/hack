@@ -164,14 +164,17 @@ const changedBirth = {
   "proxy birth": { proxyCreated: "2026-03-01T01:02:03Z" },
   "network birth": { networkCreated: "2026-03-02T01:02:03Z" },
 };
-test("an anchored observation reads once and compares every field with the caller's read", async () => {
+test("an anchored observation reads each resource once", async () => {
   await resetCommandLog();
   expect(await observeNativeComposeIngress({ expected: binding })).toEqual(
     binding
   );
   // One engine, network, proxy selection and proxy read: half an unanchored observation.
   expect(await commandLog()).toHaveLength(4);
-  for (const changed of Object.values(changedIdentity)) {
+  expect(await Bun.file(join(root, "mutated")).exists()).toBe(false);
+});
+for (const [field, changed] of Object.entries(changedIdentity)) {
+  test(`an anchored observation refuses a changed ${field}`, async () => {
     await prepare(changed);
     expect(await observeNativeComposeIngress()).not.toEqual(binding);
     await prepare(changed);
@@ -181,9 +184,9 @@ test("an anchored observation reads once and compares every field with the calle
     // The same change between the two reads of an unanchored observation.
     await prepare({ second: changed });
     await refusal();
-  }
-  expect(await Bun.file(join(root, "mutated")).exists()).toBe(false);
-});
+    expect(await Bun.file(join(root, "mutated")).exists()).toBe(false);
+  });
+}
 test("the folded read returns each identity with its creation time from one inspect", async () => {
   await resetCommandLog();
   const observed = await observeNativeComposeIngressBirths();
@@ -224,11 +227,13 @@ test("the folded read returns each identity with its creation time from one insp
   expect(await commandLog()).toHaveLength(4);
   expect(await Bun.file(join(root, "mutated")).exists()).toBe(false);
 });
-test("a difference in each folded field is refused against the anchor and between two reads", async () => {
-  for (const changed of [
-    ...Object.values(changedIdentity),
-    ...Object.values(changedBirth),
-  ]) {
+// Give each field its own fixture and deadline. Each case starts several
+// Docker processes to compare an anchored read with two independent reads.
+for (const [field, changed] of Object.entries({
+  ...changedIdentity,
+  ...changedBirth,
+})) {
+  test(`folded reads refuse a changed ${field} against the anchor and between reads`, async () => {
     // The changed ingress is valid by itself: only the comparison refuses it.
     await prepare(changed);
     expect(await observeNativeComposeIngressBirths()).not.toEqual(births);
@@ -240,7 +245,10 @@ test("a difference in each folded field is refused against the anchor and betwee
     await expect(observeNativeComposeIngressBirths()).rejects.toBeInstanceOf(
       NativeComposeRoutingError
     );
-  }
+  });
+}
+
+test("only the folded binding compares creation times", async () => {
   // A birth is not part of the plain binding, which still accepts it.
   for (const changed of Object.values(changedBirth)) {
     await prepare(changed);
@@ -253,9 +261,9 @@ test("a difference in each folded field is refused against the anchor and betwee
     births
   );
 });
-test("a missing or malformed creation time refuses the folded read", async () => {
-  for (const value of [false, "", "yesterday", "2026-13-45T99:99:99Z", 7]) {
-    for (const key of ["proxyCreated", "networkCreated"]) {
+for (const key of ["proxyCreated", "networkCreated"]) {
+  test(`folded reads refuse missing or malformed ${key}`, async () => {
+    for (const value of [false, "", "yesterday", "2026-13-45T99:99:99Z", 7]) {
       await prepare({ [key]: value });
       await expect(observeNativeComposeIngressBirths()).rejects.toBeInstanceOf(
         NativeComposeRoutingError
@@ -264,8 +272,8 @@ test("a missing or malformed creation time refuses the folded read", async () =>
       await prepare({ [key]: value });
       expect(await observeNativeComposeIngress()).toEqual(binding);
     }
-  }
-});
+  });
+}
 test("missing, ambiguous, stopped, foreign and disconnected proxy selections refuse", async () => {
   for (const fixture of [
     { ids: [] },

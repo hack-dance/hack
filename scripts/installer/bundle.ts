@@ -181,6 +181,7 @@ export function verifySignatures(
     "hack-cli",
     ...payload.filter(
       (name) =>
+        name === "hack-cli-compat" ||
         name === "hack-config-compiler" ||
         name === "hack-lifecycle-supervisor" ||
         name === "hack-vmm" ||

@@ -89,6 +89,14 @@ function labelEntries(
 function labelKeys(labels: unknown): string[] | undefined {
   return labelEntries(labels)?.map(([key]) => key);
 }
+/** Only skip route admission for an unambiguously unrouted service.
+ * Leave numbered sites, unsupported directives and invalid labels to review. */
+export function needsNativeRouteReview(labels: unknown): boolean {
+  return (
+    labelKeys(labels)?.some((key) => key.trim().startsWith("caddy")) ?? true
+  );
+}
+
 /**
  * Router label families. Caddy and Traefik label dialects also use forms such
  * as `caddy_0` and `caddy_ingress_network`, so any key that starts with the

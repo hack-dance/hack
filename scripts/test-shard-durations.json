@@ -204,8 +204,6 @@
     "tests/global-status-observe.test.ts": 6.3,
     "tests/guards.test.ts": 1.6,
     "tests/guest-daemon-log.test.ts": 0.8,
-    "tests/gum-end-of-options.test.ts": 0.2,
-    "tests/gum.test.ts": 0.4,
     "tests/hack-env.test.ts": 0.9,
     "tests/hack-gitignore.test.ts": 1,
     "tests/hack-init-skill.test.ts": 1.7,

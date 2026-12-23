@@ -117,6 +117,29 @@ for (const selected of [null, "5.0.0-next.1"]) {
   });
 }
 
+test("a retained companion is visible by path and by the daemon's kernel image", async () => {
+  const root = "/channel root";
+  const version = "5.0.0-next.39";
+  const executable = `${root}/versions/${version}/bundle/hack-cli-compat`;
+  const report = await candidateProcesses({
+    root,
+    installed: [version, "5.0.0-next.40"],
+    selected: "5.0.0-next.40",
+    processTable: [
+      ` 11 ${executable} daemon run`,
+      ` 12 ${DAEMON_PROCESS_TITLE}`,
+      ` 13 ${executable}-backup`,
+      ` 14 worker ${executable}`,
+    ].join("\n"),
+    readImage: async (pid) => (pid === 12 ? { executable } : null),
+  });
+  expect(report.complete).toBe(true);
+  expect(report.running).toEqual([
+    { pid: 11, version, command: "hack-cli-compat" },
+    { pid: 12, version, command: "hack-cli-compat" },
+  ]);
+});
+
 test("a failed process observation is unknown, never zero old processes", async () => {
   const report = await candidateProcesses({
     root: "/channel",

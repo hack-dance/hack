@@ -249,9 +249,12 @@ test.each([
     await writeFile(join(runs, ".gitignore"), "*\n", { mode: 0o600 });
     await mkdir(join(runs, entries[1] ?? ""), { mode: 0o700 });
   }
-  const before = await readdir(scope.projectDir, { recursive: true });
+  // Recursive directory enumeration can finish in a different order.
+  const snapshot = async () =>
+    (await readdir(scope.projectDir, { recursive: true })).toSorted();
+  const before = await snapshot();
   expect(await homeAbsent(scope)).toBe(true);
-  expect(await readdir(scope.projectDir, { recursive: true })).toEqual(before);
+  expect(await snapshot()).toEqual(before);
   await expect(stat(scope.nativeHome)).rejects.toMatchObject({
     code: "ENOENT",
   });

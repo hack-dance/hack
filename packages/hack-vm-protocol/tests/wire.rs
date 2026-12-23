@@ -539,6 +539,7 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
             | CAP_CONTAINER_LOGS
             | CAP_CONTAINER_CONFIG
             | CAP_CONTAINER_HEALTH_TIMING
+            | CAP_CONTAINER_ATTACH
     );
 
     let requests = [
@@ -2365,5 +2366,61 @@ fn container_start_v2_and_logs_wire_roundtrip_and_refusals() {
             }
         ),
         Err(Error::Invalid)
+    );
+}
+
+#[test]
+fn attached_command_wire_is_private_bounded_and_generation_scoped() {
+    assert_eq!(CAP_CONTAINER_ATTACH, 1 << 16);
+    let attach = Request::ContainerAttach {
+        id: "web".into(),
+        pid: 4,
+        one_off: true,
+    };
+    assert_eq!(
+        attach.required_capability(),
+        CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_ATTACH
+    );
+    check(attach);
+    check(Response::ContainerAttached {
+        id: "web".into(),
+        pid: 4,
+        generation: 5,
+    });
+    let launch = AttachInput::Launch {
+        generation: 5,
+        argv: vec!["app".into(), "two words".into()],
+        env: vec!["EXAMPLE=value".into()],
+        workdir: String::new(),
+        cols: 120,
+        rows: 30,
+    };
+    assert_eq!(format!("{launch:?}"), "Launch");
+    check(launch);
+    check(AttachInput::Data {
+        bytes: vec![0, 3, 255],
+    });
+    check(AttachInput::Eof {});
+    check(AttachInput::Resize {
+        cols: 110,
+        rows: 27,
+    });
+    check(AttachInput::Cancel {});
+    check(AttachOutput::Data {
+        stream: Stream::Stderr,
+        bytes: vec![0, 4, 126],
+    });
+    check(AttachOutput::Exit { exit_code: 127 });
+    check(AttachOutput::Failed {});
+    assert!(
+        write_frame(
+            Vec::new(),
+            0,
+            true,
+            &AttachInput::Data {
+                bytes: vec![0; 32769]
+            }
+        )
+        .is_err()
     );
 }

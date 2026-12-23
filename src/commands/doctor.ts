@@ -388,7 +388,6 @@ import {
 } from "../templates.ts";
 import { type DisplayStatusItem, display } from "../ui/display.ts";
 import { getFzfPath } from "../ui/fzf.ts";
-import { getGumPath } from "../ui/gum.ts";
 import { validatedEngine } from "./config-validate.ts";
 import { resolveSystemdSummary } from "./daemon-systemd.ts";
 import {
@@ -680,7 +679,6 @@ const DOCTOR_SUMMARY_GROUPS = [
       "brew (optional)",
       "dnsmasq (optional)",
       "mkcert (optional)",
-      "gum (optional)",
       "fzf (optional)",
       "tmux (sessions)",
       "mutagen",
@@ -1094,7 +1092,6 @@ async function runDoctorAudit(
       checkTool({ name: "mkcert (optional)", cmd: "mkcert", optional: true })
     )
   );
-  results.push(await runCheck(s, "gum", () => checkOptionalGum()));
   results.push(await runCheck(s, "fzf", () => checkOptionalFzf()));
   results.push(
     await runCheck(s, "tmux", () =>
@@ -2270,9 +2267,9 @@ async function checkNativePoolIdle(opts: {
 }
 
 /**
- * Whether the native runtime would boot its VM now (HACK-3001). Both requests
- * are read-only. A running VM is not probed: a start joins it without a
- * capacity check, and the probe would count the VM's own memory against it.
+ * Whether the shared pool could boot now (HACK-3001). Both requests are
+ * read-only. Probing a running pool would count its own memory against it.
+ * Neither call checks an individual Direct VM.
  */
 async function checkNativeStartCapacity(opts: {
   readonly runtime: NativeRuntimeSelection;
@@ -2734,18 +2731,6 @@ async function checkSessionsMuxConfig(opts: {
     status: "warn",
     message: `sessions.mux=auto, but tmux is unavailable (run: ${muxInstallCommand({ provider: "tmux" })})`,
   };
-}
-
-function checkOptionalGum(): CheckResult {
-  const gum = getGumPath();
-  if (!gum) {
-    return {
-      name: "gum (optional)",
-      status: "warn",
-      message: "gum not found (optional)",
-    };
-  }
-  return { name: "gum (optional)", status: "ok", message: gum };
 }
 
 function checkOptionalFzf(): CheckResult {

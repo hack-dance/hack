@@ -110,6 +110,11 @@ positional `hook-<n>` name.
   home, refused file) is dropped silently and never changes the command's
   output, envelope or exit code.
 
+The Rust and compatibility executables share the same lock and history.
+A native stop that needs to pause autostart or check background command
+retention goes to the full lifecycle handler before it sends a stop. Only
+the handler that takes the command records it.
+
 ## Relation to the `--json` lifecycle envelope
 
 The `hack up|down|restart --json` envelope does not carry the activity

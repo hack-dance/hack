@@ -2242,8 +2242,12 @@ Declare sign-in requirements in `.hack/hack.config.json`. A remote target's
 `requires` array names those requirements. Hack checks the default target's
 requirements before starting the whole project with `hack up`. Use
 `hack up --use db=TARGET` to choose a target for one start, or save a checkout
-preference with `hack use db=TARGET` while the project is stopped. For projects
-with remotes, scoped `up`, `restart`, and `run` refuse until they can preserve
+preference with `hack use db=TARGET` while the project is stopped. When a Git
+hook invokes `hack use`, Hack checks the selected project's Compose instance
+even if the hook exports `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE`.
+A running instance keeps its current selection.
+
+For projects with remotes, scoped `up`, `restart`, and `run` refuse until they can preserve
 remote bindings. Use `hack down` followed by whole-project `hack up` to restart.
 For Compose interpolation supplied only by a remote binding, use a default such
 as `${DB_HOST:-}` so commands like `hack down` can read the Compose file without

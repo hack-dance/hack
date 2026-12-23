@@ -3836,13 +3836,18 @@ async function createLinkedCheckout() {
 test("linked worktree opt-in refuses without marking the primary checkout", async () => {
   const { worktree } = await createLinkedCheckout();
   const before = await marker();
-  const up = await run(["up", "-d", "--always", "--json"], false, worktree);
-  expect(up.exitCode).not.toBe(0);
-  expect(up.stdout + up.stderr).toContain("primary checkout");
-  const add = await run(["autostart", "add", "sample"], false, worktree);
-  expect(add.exitCode).not.toBe(0);
-  expect(add.stdout + add.stderr).toContain("primary checkout");
-  expect(await marker()).toEqual(before);
+  const hook = { GIT_DIR: join(root, "project", ".git") };
+  for (const env of [{}, hook]) {
+    for (const args of [
+      ["up", "-d", "--always", "--json"],
+      ["autostart", "add", "sample"],
+    ]) {
+      const result = await run(args, false, worktree, env);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stdout + result.stderr).toContain("primary checkout");
+      expect(await marker()).toEqual(before);
+    }
+  }
 });
 
 test("native selection with an existing marker reaches the same dispatch as an unmarked project", async () => {

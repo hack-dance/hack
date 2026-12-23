@@ -204,19 +204,27 @@ impl Repository {
     }
 }
 
+pub(crate) const DISCOVERY_OVERRIDES: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+];
+
 pub(crate) fn repository(root: &Path, signal: &AtomicUsize) -> Option<Option<Repository>> {
-    if [
-        "GIT_DIR",
-        "GIT_COMMON_DIR",
-        "GIT_WORK_TREE",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    ]
-    .iter()
-    .any(|key| env::var_os(key).is_some())
+    if DISCOVERY_OVERRIDES
+        .iter()
+        .any(|key| env::var_os(key).is_some())
     {
         return None;
     }
+    selected_repository(root, signal)
+}
+
+/// Resolve only the selected checkout. Every Git probe uses inspection(),
+/// including linked worktree and common directory validation.
+pub(crate) fn selected_repository(root: &Path, signal: &AtomicUsize) -> Option<Option<Repository>> {
     for parent in root.ancestors() {
         let git = parent.join(".git");
         if !crate::inputs::absent(&git) {

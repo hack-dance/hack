@@ -452,16 +452,19 @@ fn run() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let invocation = CLI.interpret(argv);
-    let updating = matches!(&invocation,Some(cli::Parsed::Command(cmd)) if cmd.path=="update");
-    if let Some(result) = match invocation {
+    let command = match &invocation {
+        Some(cli::Parsed::Command(cmd)) => Some(cmd.path.as_str()),
+        _ => None,
+    };
+    if let Some(result) = match &invocation {
         Some(cli::Parsed::Command(cmd)) => {
-            dispatch(&cmd, &exe, request).or_else(|| project::selection_error(&cmd))
+            dispatch(cmd, &exe, request).or_else(|| project::selection_error(cmd))
         }
         Some(cli::Parsed::Usage {
             command,
             json,
             message,
-        }) => output::argument_mode(&command, &exe, json, &message),
+        }) => output::argument_mode(command, &exe, *json, message),
         None => None,
     } {
         return match result {
@@ -487,7 +490,7 @@ fn run() -> ExitCode {
         output::diagnostic("Adopted project changed. Refresh status and try again.");
         return ExitCode::FAILURE;
     }
-    let error = launcher::compatibility(&exe, argv, updating);
+    let error = launcher::compatibility(&exe, argv, command);
     output::diagnostic(&format!(
         "Cannot start the Hack compatibility executable ({error}). Reinstall the complete CLI bundle."
     ));

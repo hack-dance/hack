@@ -406,7 +406,10 @@ type McpPayload = {
   readonly error?: { readonly reason: string };
 };
 
-async function runCli(input: ToolInput): Promise<{
+async function runCli(
+  input: ToolInput,
+  overrides: Readonly<Record<string, string>> = {}
+): Promise<{
   readonly exitCode: number;
   readonly envelope: unknown;
 }> {
@@ -414,7 +417,7 @@ async function runCli(input: ToolInput): Promise<{
     [process.execPath, CLI_ENTRY, ...buildTargetInspectArgs(input)],
     {
       cwd: fixture.alpha,
-      env: fixture.cliEnv,
+      env: { ...fixture.cliEnv, ...overrides },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -557,6 +560,34 @@ describe("paired CLI/MCP target fixtures", () => {
         source: "worktree",
         compose_project: "alpha--feature-login",
       });
+    },
+    CASE_TIMEOUT_MS
+  );
+
+  test(
+    "a hook cannot mislabel a linked checkout or hide a detached checkout",
+    async () => {
+      const hook = {
+        GIT_DIR: join(fixture.alpha, ".git"),
+        GIT_WORK_TREE: fixture.alpha,
+      };
+      const inspect = async (name: string) => {
+        const cli = await runCli({ path: join(fixture.root, name) }, hook);
+        const result = parseTargetInspectEnvelope(cli.envelope);
+        if (!result) {
+          throw new Error("Invalid target envelope");
+        }
+        expect(cli.exitCode).toBe(result.ok ? 0 : 1);
+        return result;
+      };
+      const data = okData(await inspect("alpha-login"));
+      expect(data.checkout).toEqual({
+        root: join(fixture.root, "alpha-login"),
+        kind: "linked",
+        git_branch: "feature/login",
+      });
+      expect(data.instance.compose_project).toBe("alpha--feature-login");
+      expectRefusal(await inspect("alpha-detached"), "detached_checkout");
     },
     CASE_TIMEOUT_MS
   );

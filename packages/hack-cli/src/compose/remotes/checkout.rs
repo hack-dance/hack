@@ -40,7 +40,7 @@ pub(super) fn save(ctx: &Context<'_>, defaults: &Choices, changes: &Choices) -> 
     resolve(&ctx.compose.settings, defaults, &saved, &Choices::new())?;
     let mut bytes = serde_json::to_vec_pretty(&saved).map_err(|_| INVALID)?;
     bytes.push(b'\n');
-    let exclude = Exclusion::prepare(&ctx.project, ctx.signal).ok_or(CHANGED)?;
+    let exclude = Exclusion::for_selection(&ctx.project, ctx.signal).ok_or(CHANGED)?;
     let active = inspect::read(ctx)?;
     if !active.stopped() {
         return Err(Error::Closed(

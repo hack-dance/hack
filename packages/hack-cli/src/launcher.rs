@@ -195,10 +195,17 @@ fn update_entry(command: &mut Command, exe: &Path, updating: bool) {
     }
 }
 
-pub fn compatibility(exe: &Path, argv: &[OsString], updating: bool) -> io::Error {
+pub fn compatibility(exe: &Path, argv: &[OsString], command: Option<&str>) -> io::Error {
     match compatibility_command(exe, argv) {
         Ok(mut cmd) => {
-            update_entry(&mut cmd, exe, updating);
+            update_entry(&mut cmd, exe, command == Some("update"));
+            // A fallback must inspect the same Compose copy as the Rust
+            // selector. A hook's GIT_COMMON_DIR can imply a different branch.
+            if command == Some("use") {
+                for key in crate::worktree::DISCOVERY_OVERRIDES {
+                    cmd.env_remove(key);
+                }
+            }
             crate::cpu::transfer(&mut cmd);
             cmd.exec()
         }

@@ -252,7 +252,7 @@ pub(super) fn select(cmd: &Invocation, project: Project) -> Option<io::Result<Ex
         };
         // Choose a writer before creating .internal, taking the lock or
         // inspecting services. The locked save checks again and never retries.
-        if input.is_some() && super::Exclusion::prepare(&project, signal).is_none() {
+        if input.is_some() && super::Exclusion::for_selection(&project, signal).is_none() {
             return interrupted_exit(signal).map(Ok);
         }
         Context {

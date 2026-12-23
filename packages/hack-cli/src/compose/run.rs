@@ -95,6 +95,26 @@ pub(crate) fn ordinary_config(config: &Value) -> Option<()> {
 fn ordinary(selection: &Selection) -> Option<()> {
     check_config(selection, false)
 }
+
+// Both Rust and TypeScript stage a UUIDv4 receipt before trying to publish
+// the lock. A waiting writer can create or unlink that name during recheck.
+// Only the already verified lock holder can disregard these staging names.
+fn waiting_writer(suffix: &str) -> bool {
+    let Some(id) = suffix
+        .strip_prefix('.')
+        .and_then(|s| s.strip_suffix(".owner"))
+    else {
+        return false;
+    };
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            14 => b == b'4',
+            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
+            _ => b.is_ascii_digit() || matches!(b, b'a'..=b'f'),
+        })
+}
+
 fn check_config(selection: &Selection, locked: bool) -> Option<()> {
     let dir = &selection.project.dir;
     let config = &selection.compose.settings;
@@ -119,8 +139,9 @@ fn check_config(selection: &Selection, locked: bool) -> Option<()> {
             let name = entry.file_name();
             let name = name.to_str()?;
             if name == "compose.override.yml"
-                || (name.starts_with("compose.env.override.yml.lock")
-                    && !(locked && name == "compose.env.override.yml.lock"))
+                || name
+                    .strip_prefix("compose.env.override.yml.lock")
+                    .is_some_and(|suffix| !locked || !(suffix.is_empty() || waiting_writer(suffix)))
                 || name.starts_with(".compose.env.override.yml.")
             {
                 return None;
@@ -211,7 +232,7 @@ impl<'a> Run<'a> {
         let generated = metadata::render(&selection, &name)?.prepare(&selection)?;
         let internal = Internal::prepare(&selection)?;
         let references = References::prepare(&selection)?;
-        let exclude = Addition::prepare(&selection.project, signal)?;
+        let exclude = Addition::for_selection(&selection.project, signal)?;
         let project = selection.target(&selection.client(signal), None).ok()?.name;
         let run = Self {
             registry: super::registry::Registry::prepare(

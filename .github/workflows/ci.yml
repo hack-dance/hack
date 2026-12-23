@@ -344,8 +344,8 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.compiler_hosts) }}
     runs-on: ${{ matrix.os }}
-    # Cold builds reached bundle verification after 38 minutes on Apple
-    # Silicon and were still running CLI tests after an hour on Intel.
+    # Cold macOS runs spent up to 33 min (Intel 51) reaching test execution.
+    # Allow for tests, the separately versioned release CLI and installed plans.
     timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 90 || matrix.platform == 'darwin' && 60 || 40 }}
     permissions:
       contents: read
@@ -359,9 +359,11 @@ jobs:
           components: rustfmt, clippy
       - uses: ./.github/actions/ci-dependency-cache
       - uses: ./.github/actions/ci-dependency-cache
+        id: compiler-cache
         with:
           mode: rust
           kind: compiler-cli
+          save: ${{ runner.os == 'macOS' && 'manual' || 'post' }}
           target: |
             .hack-local/config-compiler-target
             .hack-local/cli-target
@@ -426,14 +428,27 @@ jobs:
           NODE_OPTIONS: ${{ runner.os == 'macOS' && '--max-old-space-size=4096' || '' }}
         run: bun run --cwd packages/cli typecheck
       - run: bash scripts/setup-cli-zig.sh
-      - name: Check the Rust CLI and terminal contracts
+      - name: Check the Rust CLI
         shell: bash
+        env:
+          SAVE_KEY: ${{ steps.compiler-cache.outputs.save-key }}
         run: |
           manifest=packages/hack-cli/Cargo.toml
           args=(--locked --release --manifest-path "$manifest" --target-dir .hack-local/cli-target --jobs 2)
           cargo fmt --manifest-path "$manifest" --check
           cargo clippy "${args[@]}" --all-targets -- -D warnings
-          cargo test "${args[@]}"
+          # Finish building before saving. A job timeout can prevent any post-job save.
+          if [[ -n "$SAVE_KEY" ]]; then
+            cargo test "${args[@]}" --no-run
+          fi
+      - name: Save compiled dependencies before running the contracts
+        if: steps.compiler-cache.outputs.save-key != ''
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.compiler-cache.outputs.save-key }}
+          path: ${{ steps.compiler-cache.outputs.paths }}
+      - name: Test the Rust CLI and terminal contracts
+        run: cargo test --locked --release --manifest-path packages/hack-cli/Cargo.toml --target-dir .hack-local/cli-target --jobs 2
       - name: Verify compiled bundle and native plans
         run: |
           bun test tests/release-download-installer.test.ts
@@ -462,6 +477,18 @@ jobs:
           bunx ultracite check scripts/check-native-config-import-cli.ts tests/native-config-import-plan.test.ts tests/native-config-import-preview.test.ts
           bun test tests/native-config-import-plan.test.ts tests/native-config-import-preview.test.ts
           bun scripts/check-native-config-import-cli.ts
+      - name: Test Git hook selection with the standard release settings
+        if: matrix.platform == 'darwin' && matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          # Reuse the Apple Silicon binary that build:release just compiled.
+          # An empty identity still runs automatic engine inventory.
+          export HACK_CLI_STANDARD_NATIVE=""
+          HACK_CLI_BUILD_VERSION="$(bun -p 'require("./package.json").version')"
+          export HACK_CLI_BUILD_VERSION
+          cargo test --locked --release --manifest-path packages/hack-cli/Cargo.toml \
+            --target-dir .hack-local/cli-target --jobs 2 \
+            --test compose_project --test compose_run -- git_hook_
 
   state-models:
     name: Runtime state models

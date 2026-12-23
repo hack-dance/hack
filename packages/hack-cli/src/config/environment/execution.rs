@@ -497,20 +497,26 @@ impl ExecutionEnv {
             }
         };
         let dedicated = !compose.services.iter().any(|s| s == "host");
+        let request = if matches!(resolution, Resolution::Workspace) {
+            super::keys::Request::default()
+        } else {
+            super::keys::Request::SelectedCheckout
+        };
         match resolution {
             Resolution::HostHook(None) => {
-                layers.unlock_for_hooks(root, [("global", dedicated)], signal)?
+                layers.unlock_targets(root, [("global", dedicated)], signal, &request)?
             }
             Resolution::HostHook(Some(batch)) => {
                 layers.accept_hooks(root, &compose.settings, dedicated, batch, signal)?
             }
             Resolution::Local | Resolution::Workspace | Resolution::WithReferences => {
                 if layers
-                    .unlock(
+                    .unlock_with(
                         root,
                         compose.services.iter().map(String::as_str),
                         dedicated,
                         signal,
+                        &request,
                     )
                     .is_none()
                 {

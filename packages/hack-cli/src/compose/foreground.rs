@@ -78,16 +78,10 @@ impl Selection {
     /// The worktree notice precedes the usage attempt. Neither operation
     /// may be replayed by transferring the request to another handler.
     pub(super) fn record_usage(&self, update: Update, signal: &AtomicUsize) -> std::io::Result<()> {
-        use crate::{output::stream, process::interrupted_exit};
         if let Some(message) = self.instance.notice_text() {
-            stream::line(std::io::stderr(), &message, signal)?;
+            crate::output::stream::line(std::io::stderr(), &message, signal)?;
         }
-        if interrupted_exit(signal).is_none()
-            && let Some(message) = update.record()
-        {
-            stream::line(std::io::stderr(), &message, signal)?;
-        }
-        Ok(())
+        update.record_if_active(signal)
     }
 
     pub(super) fn foreground<'a>(

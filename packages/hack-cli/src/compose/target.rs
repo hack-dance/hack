@@ -236,7 +236,7 @@ impl Selection {
             return Some(Err(UNRESOLVED));
         }
         ordinary(cmd, &project, &compose.settings, purpose)?;
-        let instance = Instance::select(cmd, &project, &compose.settings, signal)?;
+        let instance = Instance::for_selection(cmd, &project, &compose.settings, signal)?;
         // A stale desktop key is refused before looking up any saved
         // launch. Only a literal name can be resolved without Docker.
         let explicit = cmd.value("expect-compose-project");
@@ -406,7 +406,7 @@ impl Selection {
         if compose != self.compose
             || self.yaml_current(&yaml).is_none()
             || Project::select(cmd).ok()? != *project
-            || Instance::select(cmd, project, &compose.settings, signal)? != self.instance
+            || Instance::for_selection(cmd, project, &compose.settings, signal)? != self.instance
             || self.environment.compose_globals(signal)? != self.globals
         {
             return None;

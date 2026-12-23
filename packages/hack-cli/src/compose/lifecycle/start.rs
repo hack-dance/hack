@@ -23,6 +23,35 @@ pub(super) struct Start {
     completion: completion::Rules,
 }
 
+/// Only announce the final selection. After any output the command must
+/// finish here, even if the caller cancels during the inventory read.
+pub(super) fn announce_instance(scope: &Scope) -> Result<(), Error> {
+    let Some(message) = scope.selection.instance.notice_text() else {
+        return Ok(());
+    };
+    scope.initial().ok_or_else(conflict)?;
+    let json = scope.cmd.flag("json");
+    let logger = settings::var("HACK_LOGGER").unwrap_or_default();
+    let line = if json {
+        stream::line(io::stderr(), &message, scope.signal)
+    } else if logger.eq_ignore_ascii_case("plain") || logger.eq_ignore_ascii_case("console") {
+        stream::line(io::stderr(), &format!("INFO: {message}"), scope.signal)
+    } else {
+        stream::line(io::stdout(), &message, scope.signal)
+    };
+    line.map_err(|_| Error::compose("Could not report the selected branch instance."))?;
+    scope.initial().ok_or_else(conflict)?;
+    let warning = observe::retarget_warning(scope);
+    scope.initial().ok_or_else(conflict)?;
+    if let Some(warning) = warning {
+        let prefix = if json { "WARNING" } else { "WARN" };
+        stream::line(io::stderr(), &format!("{prefix}: {warning}"), scope.signal)
+            .map_err(|_| Error::compose("Could not report the existing branch instances."))?;
+        scope.initial().ok_or_else(conflict)?;
+    }
+    Ok(())
+}
+
 fn plain(selection: &Selection) -> Option<()> {
     let yaml = &selection.yaml;
     if selection.compose.name.contains('$')

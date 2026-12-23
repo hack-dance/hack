@@ -181,6 +181,18 @@ impl Update {
         })
     }
 
+    pub(super) fn record_if_active(
+        self,
+        signal: &std::sync::atomic::AtomicUsize,
+    ) -> io::Result<()> {
+        if crate::process::interrupted_exit(signal).is_none()
+            && let Some(message) = self.record()
+        {
+            output::stream::line(io::stderr(), &message, signal)?;
+        }
+        Ok(())
+    }
+
     /// Usage is best effort. Never retry the command to repair metadata.
     pub fn record(self) -> Option<String> {
         self.publish()

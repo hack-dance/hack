@@ -223,19 +223,33 @@ fn receive(path: &Path) -> Option<Values> {
     let original = socket(path)?;
     let cwd = File::open(".").ok()?;
     env::set_current_dir(root).ok()?;
-    let stream =
-        if dir.names(c"deliver.sock", &original) && dir.same_location(&fs::metadata(".").ok()?) {
-            UnixStream::connect(ENTRY).ok()
-        } else {
-            None
-        };
+    let stream = fs::metadata(".")
+        .ok()
+        .filter(|here| dir.same_location(here) && dir.names(c"deliver.sock", &original))
+        .and_then(|_| connect(Path::new(ENTRY)));
     if unsafe { libc::fchdir(cwd.as_raw_fd()) } != 0 {
         return None;
     }
-    let stream = stream?;
-    process::unix::own_peer(&stream).then_some(())?;
-    timeouts(&stream).ok()?;
-    let bytes = read_frame(&stream).ok()?;
+    delivered(&stream?)
+}
+
+fn connect(path: &Path) -> Option<UnixStream> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    // A fast sender can close immediately after connect. Darwin then
+    // rejects SO_RCVTIMEO even when the complete frame is still queued.
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None).ok()?;
+    socket.set_read_timeout(Some(IO)).ok()?;
+    socket.set_write_timeout(Some(IO)).ok()?;
+    socket
+        .connect_timeout(&SockAddr::unix(path).ok()?, IO)
+        .ok()?;
+    Some(socket.into())
+}
+
+fn delivered(stream: &UnixStream) -> Option<Values> {
+    process::unix::own_peer(stream).then_some(())?;
+    let bytes = read_frame(stream).ok()?;
     let values = serde_json::from_slice(&bytes).ok()?;
     valid(&values).then_some(values)
 }
@@ -322,6 +336,40 @@ pub(crate) fn run(args: &[OsString]) -> Option<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_sender_leaves_one_complete_frame_for_the_pane() {
+        // Keep the path below the system socket limit even for a long TMPDIR.
+        let root = Path::new("/tmp").join(process::uuid().unwrap());
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let path = root.join(ENTRY);
+        let listener = UnixListener::bind(&path).unwrap();
+        let reader = connect(&path).unwrap();
+        let writer = listener.accept().unwrap().0;
+        drop(listener);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+        assert_eq!(reader.read_timeout().unwrap(), Some(IO));
+        assert_eq!(reader.write_timeout().unwrap(), Some(IO));
+        write_frame(&writer, br#"{"ITEM":"marker"}"#).unwrap();
+        drop(writer);
+        assert_eq!(
+            delivered(&reader).unwrap().get("ITEM").map(String::as_str),
+            Some("marker")
+        );
+        assert!(delivered(&reader).is_none());
+    }
+
+    #[test]
+    fn closed_sender_cannot_deliver_a_short_or_trailing_frame() {
+        for frame in [b"\0\0\0\x03{}".as_slice(), b"\0\0\0\x02{}!"] {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            timeouts(&reader).unwrap();
+            writer.write_all(frame).unwrap();
+            drop(writer);
+            assert!(delivered(&reader).is_none());
+        }
+    }
 
     #[test]
     fn slow_reader_receives_one_complete_frame_after_a_nonblocking_accept() {

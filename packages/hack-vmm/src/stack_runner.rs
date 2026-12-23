@@ -13507,27 +13507,83 @@ mod tests {
     fn dag_scheduler_starts_and_stops_dependents_without_wave_barriers() {
         use std::sync::atomic::AtomicUsize;
 
-        struct TimedDagMock {
-            t0: Instant,
-            start_delays: HashMap<&'static str, u64>,
-            stop_delays: HashMap<&'static str, u64>,
-            start_begins: Mutex<HashMap<String, Duration>>,
-            start_ends: Mutex<HashMap<String, Duration>>,
-            stop_begins: Mutex<HashMap<String, Duration>>,
-            stop_ends: Mutex<HashMap<String, Duration>>,
+        // Observe calls in order. A slow sibling waits for a particular
+        // independent call, so scheduler latency cannot decide the result.
+        #[derive(Default)]
+        struct Order {
+            begins: HashMap<String, usize>,
+            ends: HashMap<String, usize>,
+        }
+
+        #[derive(Default)]
+        struct Phase {
+            order: Mutex<Order>,
+            changed: Condvar,
+        }
+
+        impl Phase {
+            fn run(&self, id: &str, wait_for: Option<&str>) -> io::Result<()> {
+                let mut order = self.order.lock().unwrap();
+                let index = order.begins.len() + order.ends.len();
+                assert!(order.begins.insert(id.to_owned(), index).is_none());
+                self.changed.notify_all();
+                if let Some(peer) = wait_for {
+                    // A scheduler that waits for an entire wave will stall
+                    // here. Fail within the session deadline in that case.
+                    (order, _) = self
+                        .changed
+                        .wait_timeout_while(order, Duration::from_secs(3), |log| {
+                            !log.begins.contains_key(peer)
+                        })
+                        .unwrap();
+                    if !order.begins.contains_key(peer) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("{id} was still waiting for {peer} to begin"),
+                        ));
+                    }
+                }
+                let index = order.begins.len() + order.ends.len();
+                order.ends.insert(id.to_owned(), index);
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct DagMock {
+            start: Phase,
+            stop: Phase,
             stop_signals: Mutex<Vec<(String, Option<ContainerStopSignal>)>>,
             active: AtomicUsize,
             peak_active: AtomicUsize,
         }
 
-        impl TimedDagMock {
-            fn bump_active(&self) {
-                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-                self.peak_active.fetch_max(cur, Ordering::SeqCst);
+        impl DagMock {
+            fn record_stop(
+                &self,
+                id: &str,
+                signal: Option<ContainerStopSignal>,
+            ) -> io::Result<ContainerStopOutcome> {
+                self.stop_signals
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), signal));
+                self.stop.run(
+                    id,
+                    match id {
+                        "web" => Some("worker"),
+                        "worker" => Some("api"),
+                        _ => None,
+                    },
+                )?;
+                Ok(ContainerStopOutcome {
+                    exit_code: 0,
+                    stop_us: 50,
+                })
             }
         }
 
-        impl ContainerOps for TimedDagMock {
+        impl ContainerOps for DagMock {
             fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
                 Err(io::Error::from(io::ErrorKind::Unsupported))
             }
@@ -13535,19 +13591,20 @@ mod tests {
                 &self,
                 input: &ContainerStartInput,
             ) -> io::Result<ContainerStartOutcome> {
-                self.bump_active();
-                self.start_begins
-                    .lock()
-                    .unwrap()
-                    .insert(input.id.clone(), self.t0.elapsed());
-                if let Some(&ms) = self.start_delays.get(input.id.as_str()) {
-                    thread::sleep(Duration::from_millis(ms));
-                }
-                self.start_ends
-                    .lock()
-                    .unwrap()
-                    .insert(input.id.clone(), self.t0.elapsed());
+                let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_active.fetch_max(active, Ordering::SeqCst);
+                let result = self.start.run(
+                    &input.id,
+                    match input.id.as_str() {
+                        "db" => Some("build-api"),
+                        "build-api" => Some("migrate"),
+                        "api" => Some("worker"),
+                        "worker" => Some("web"),
+                        _ => None,
+                    },
+                );
                 self.active.fetch_sub(1, Ordering::SeqCst);
+                result?;
                 Ok(ContainerStartOutcome {
                     pid: 500,
                     erofs_mount_us: 10,
@@ -13573,25 +13630,7 @@ mod tests {
                 id: &str,
                 _grace_ms: u32,
             ) -> io::Result<ContainerStopOutcome> {
-                self.stop_signals
-                    .lock()
-                    .unwrap()
-                    .push((id.to_owned(), None));
-                self.stop_begins
-                    .lock()
-                    .unwrap()
-                    .insert(id.to_owned(), self.t0.elapsed());
-                if let Some(&ms) = self.stop_delays.get(id) {
-                    thread::sleep(Duration::from_millis(ms));
-                }
-                self.stop_ends
-                    .lock()
-                    .unwrap()
-                    .insert(id.to_owned(), self.t0.elapsed());
-                Ok(ContainerStopOutcome {
-                    exit_code: 0,
-                    stop_us: 50,
-                })
+                self.record_stop(id, None)
             }
             fn stop_container_keep_state_with_signal(
                 &self,
@@ -13599,61 +13638,13 @@ mod tests {
                 _grace_ms: u32,
                 signal: ContainerStopSignal,
             ) -> io::Result<ContainerStopOutcome> {
-                self.stop_signals
-                    .lock()
-                    .unwrap()
-                    .push((id.to_owned(), Some(signal)));
-                self.stop_begins
-                    .lock()
-                    .unwrap()
-                    .insert(id.to_owned(), self.t0.elapsed());
-                if let Some(&ms) = self.stop_delays.get(id) {
-                    thread::sleep(Duration::from_millis(ms));
-                }
-                self.stop_ends
-                    .lock()
-                    .unwrap()
-                    .insert(id.to_owned(), self.t0.elapsed());
-                Ok(ContainerStopOutcome {
-                    exit_code: 0,
-                    stop_us: 50,
-                })
+                self.record_stop(id, Some(signal))
             }
         }
 
         let dir = short_temp_dir("hvm-dag-nobar");
         let sock = dir.join("agent.sock");
-        // Multi-service shaped DAG:
-        //   db (15ms, SIGINT) -> migrate (30ms) -> api (15ms) -> web (15ms)
-        //   build-api (220ms) -------------------> api
-        //   db + migrate ------------------------> worker (220ms)  (web does NOT depend on worker!)
-        let mut start_delays = HashMap::new();
-        start_delays.insert("db", 15);
-        start_delays.insert("build-api", 220);
-        start_delays.insert("migrate", 30);
-        start_delays.insert("worker", 220);
-        start_delays.insert("api", 15);
-        start_delays.insert("web", 15);
-        let mut stop_delays = HashMap::new();
-        stop_delays.insert("web", 15);
-        stop_delays.insert("api", 15);
-        stop_delays.insert("migrate", 15);
-        stop_delays.insert("build-api", 15);
-        stop_delays.insert("db", 15);
-        stop_delays.insert("worker", 220);
-
-        let mock = Arc::new(TimedDagMock {
-            t0: Instant::now(),
-            start_delays,
-            stop_delays,
-            start_begins: Mutex::new(HashMap::new()),
-            start_ends: Mutex::new(HashMap::new()),
-            stop_begins: Mutex::new(HashMap::new()),
-            stop_ends: Mutex::new(HashMap::new()),
-            stop_signals: Mutex::new(Vec::new()),
-            active: AtomicUsize::new(0),
-            peak_active: AtomicUsize::new(0),
-        });
+        let mock = Arc::new(DagMock::default());
         let mock_srv = Arc::clone(&mock);
         let dir_srv = dir.clone();
         let listener = UnixListener::bind(&sock).unwrap();
@@ -13719,8 +13710,11 @@ mod tests {
         assert!(mock.peak_active.load(Ordering::SeqCst) >= 2);
 
         {
-            let sb = mock.start_begins.lock().unwrap();
-            let se = mock.start_ends.lock().unwrap();
+            // The restart below must observe a fresh set of starts.
+            let Order {
+                begins: sb,
+                ends: se,
+            } = std::mem::take(&mut *mock.start.order.lock().unwrap());
             // Event-driven DAG proof 1: `migrate` starts as soon as `db` finishes, BEFORE slow `build-api` finishes!
             assert!(
                 sb["migrate"] < se["build-api"],
@@ -13736,11 +13730,13 @@ mod tests {
                 se["worker"]
             );
             // Dependency invariants: every parent finished before its child started.
-            assert!(se["db"] <= sb["migrate"]);
-            assert!(se["db"] <= sb["api"]);
-            assert!(se["migrate"] <= sb["api"]);
-            assert!(se["build-api"] <= sb["api"]);
-            assert!(se["api"] <= sb["web"]);
+            assert!(se["db"] < sb["migrate"]);
+            assert!(se["db"] < sb["api"]);
+            assert!(se["migrate"] < sb["api"]);
+            assert!(se["build-api"] < sb["api"]);
+            assert!(se["api"] < sb["web"]);
+            assert!(se["migrate"] < sb["worker"]);
+            assert!(sb["worker"] < sb["web"]);
         }
 
         // Now verify reverse-DAG keep-state stop: `api` starts stopping as soon as `web` stops,
@@ -13773,18 +13769,23 @@ mod tests {
             "parallel reverse-DAG stop must propagate configured OCI SIGINT to db"
         );
         {
-            let stb = mock.stop_begins.lock().unwrap();
-            let ste = mock.stop_ends.lock().unwrap();
+            let Order {
+                begins: stb,
+                ends: ste,
+            } = &*mock.stop.order.lock().unwrap();
             assert!(
                 stb["api"] < ste["worker"],
                 "expected api stop ({:?}) to begin before slow worker stop finished ({:?})",
                 stb["api"],
                 ste["worker"]
             );
-            assert!(ste["web"] <= stb["api"]);
-            assert!(ste["api"] <= stb["db"]);
-            assert!(ste["worker"] <= stb["db"]);
-            assert!(ste["migrate"] <= stb["db"]);
+            assert!(ste["web"] < stb["api"]);
+            assert!(ste["api"] < stb["db"]);
+            assert!(ste["worker"] < stb["db"]);
+            assert!(ste["migrate"] < stb["db"]);
+            assert!(ste["api"] < stb["build-api"]);
+            assert!(ste["api"] < stb["migrate"]);
+            assert!(ste["worker"] < stb["migrate"]);
         }
 
         let _ = session.shutdown(false);

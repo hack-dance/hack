@@ -18,6 +18,10 @@ flag. It does not model wait statuses, internal cleanup errors or file writes.
 The `guard_records_kill_after_stop_error` real-process regression covers
 publication after an injected failure following TERM. Cleanup needs both the
 command's SIGKILL wait status and a session census with no live members.
+The model abstracts the interval between those observations.
+`guard_records_kill_after_stop_error_with_pending_wait` simulates an empty
+census before the direct child becomes waitable. The next pass collects
+the real child's exit status and publishes the terminal receipt.
 `guard_does_not_attribute_a_descendant_kill_to_the_command` checks that a
 TERM-terminated wrapper cannot inherit its descendant's SIGKILL result.
 On Linux, `adopted_orphan_is_reaped_while_direct_command_lives` checks the

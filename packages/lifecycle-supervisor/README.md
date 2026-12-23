@@ -74,7 +74,10 @@ prove a protected process has a foreign UID; failure to establish that also refu
 A post-launch census error retains the guard and command lock during cleanup.
 If the normal stop path fails, cleanup can still record `killed` after it
 observes the direct command's SIGKILL wait status and confirms that no live
-session member remains. A descendant's wait status cannot supply that proof.
+session member remains. The session can look empty before the command's
+status is available. Cleanup keeps the lock and polls until it collects
+that status or the kernel reports no children. A descendant's wait status
+cannot prove how the command exited.
 The guard still exits with an error. Check status for current liveness.
 This is not qualification of hidepid, PID namespaces, sandboxed/filtered process
 views, or a process view that silently omits same-user members. Those views remain

@@ -1043,6 +1043,12 @@ fn guard_records_kill_after_stop_error() {
 
 #[cfg(feature = "test-hooks")]
 #[test]
+fn guard_records_kill_after_stop_error_with_pending_wait() {
+    assert_forced_stop(Some("after-stop-term-pending"));
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
 fn guard_does_not_attribute_a_descendant_kill_to_the_command() {
     let f = Fixture::new();
     let mut process = f.process("worker", "wrapper-term-child");

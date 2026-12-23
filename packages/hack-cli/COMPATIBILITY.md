@@ -216,6 +216,21 @@ combinations with separate dependency installers and shared owners still need th
 compatibility path. Rust streams verified installer phases for locked dependency
 caches without replaying the launch when a reader stops.
 
+For local Compose startup, restart and one-off runs, Rust updates the
+selected checkout’s Git exclusions even when a hook exports paths for a
+different repository. Unsupported exclusion files still transfer before
+any project writes. For automatic linked starts and restarts, Rust reports
+the selected instance once and warns about other active instances in the
+same checkout. JSON output stays on stdout. Explicit branch selection
+suppresses both notices. The standard release checks the same selection
+before dispatch when the project leaves its engine unset.
+
+For Compose-format projects, service environments on either engine and
+Direct VM hooks use the selected repository for shared and primary
+checkout keys. They recheck the key source before launch. Detached or
+ambiguous worktrees and projects nested below the repository root can
+still need the compatibility resolver.
+
 Startup resolves service references once, omits them from hooks and updates Caddy
 OAuth aliases conditionally. Finite Compose project hooks run outside the writer
 locks.
@@ -237,7 +252,15 @@ The tmux and supervisor runners can start, adopt, restart and stop persistent
 project commands. Singletons can reuse a complete set of listening ports, refuse a
 conflict, or launch when all ports are free. Shared helpers support cross-project
 claims, external listeners, interrupted startup and verified last-client release.
+During Compose startup, a waiting writer can stage its own lock receipt
+without interrupting the current owner. Replacing the held lock still stops
+the launch before the next Compose phase.
+
 Lifecycle commands and tmux sessions use the host layer unless a service owns it.
+For `session exec`, the pane sets its socket timeouts before connecting.
+It accepts one complete private environment frame from the same user,
+even when the sender has already closed. It rejects incomplete frames
+and trailing bytes.
 
 Compose `up --always` records the selected branch in a private registry.
 Whole-project shutdown pauses that instance. Restart and service stops preserve

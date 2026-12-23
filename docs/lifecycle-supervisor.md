@@ -144,8 +144,12 @@ in the session, so a command moving into another process group stays owned.
 If the guard hits an internal error while stopping, it retains the command
 lock through cleanup. It can still record `killed` if it observes SIGKILL
 when waiting for the direct command and confirms no live session members
-remain. A signal attempt, an empty census alone or a descendant's exit cannot
-supply that wait status. Otherwise the previous receipt can remain on disk.
+remain. A command can disappear from the process list before the kernel
+makes its exit status available. In that interval the guard keeps the lock
+and continues polling. The caller's stop deadline stays the same. If the
+kernel reports no children and the guard lacks a direct exit status, the
+previous receipt can remain on disk. Neither sending a signal nor observing
+a descendant's exit proves how the direct command ended.
 The guard still reports an error. Use `status` to check current liveness.
 
 The log uses the existing lifecycle reader contract:

@@ -47,7 +47,7 @@ impl Startup {
             )?;
         }
         let usage = selection.usage()?;
-        let exclude = Addition::prepare(&selection.project, signal)?;
+        let exclude = Addition::for_selection(&selection.project, signal)?;
         for file in generated.iter().chain(references.file.iter()) {
             file.ready()?;
         }
@@ -105,7 +105,7 @@ impl Startup {
     ) -> Option<()> {
         check()?;
         if let Some(update) = self.usage.take() {
-            selection.record_usage(update, signal).ok()?;
+            update.record_if_active(signal).ok()?;
         }
         if let Some(exclude) = self.exclude.take() {
             exclude.publish(signal).ok()?;

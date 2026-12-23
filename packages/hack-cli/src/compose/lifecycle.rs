@@ -520,6 +520,9 @@ pub fn scoped(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
             }
             scope.initial().ok_or_else(conflict)?;
             scope.engine()?;
+            if starting {
+                start::announce_instance(scope)?;
+            }
             // Up validates service names before opening the stream. Restart
             // resolves its targets after admission and reports errors in-band.
             if cmd.path == "up" {

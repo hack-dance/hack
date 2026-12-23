@@ -660,21 +660,27 @@ pub fn subreaper() -> Result<()> {
     Ok(())
 }
 
+/// A nonblocking wait distinguishes a child still exiting from no child left to wait for.
+pub enum ChildWait {
+    Pending,
+    NoChildren,
+}
+
 /// Deliver each status before the next wait. A later wait error must not
 /// discard the only record of a child we have already reaped.
-pub fn reap(mut record: impl FnMut(i32, std::process::ExitStatus)) -> Result<()> {
+pub fn reap(mut record: impl FnMut(i32, std::process::ExitStatus)) -> Result<ChildWait> {
     use std::os::unix::process::ExitStatusExt;
     loop {
         let mut status = 0;
         // SAFETY: waitpid writes one live integer; WNOHANG never blocks.
         let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
         if pid == 0 {
-            return Ok(());
+            return Ok(ChildWait::Pending);
         }
         if pid < 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(libc::ECHILD) {
-                return Ok(());
+                return Ok(ChildWait::NoChildren);
             }
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;

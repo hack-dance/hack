@@ -6,6 +6,105 @@ use std::{
     process::{Command, Stdio},
 };
 
+// Run both paths under the same foreign Git environment without changing
+// process-wide discovery for other tests.
+#[test]
+fn native_service_and_hook_use_the_selected_repository_key() {
+    const CASE: &str = "native-hook-selected-repository";
+    if std::env::args().any(|v| v == CASE) {
+        use crate::{config::ExecutionEnv, project::Project};
+        let root = std::env::current_dir().unwrap();
+        let project = || Project::exact(&root, &root.join(".hack")).unwrap();
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let signal = &AtomicUsize::new(0);
+        let service = ExecutionEnv::native(project(), home.clone(), None, signal).unwrap();
+        let hook = ExecutionEnv::native_hook(project(), home, None, None, signal).unwrap();
+        for env in [service, hook] {
+            let values = env.lifecycle_values(signal).unwrap();
+            assert!(values.get("MESSAGE").is_some_and(|s| s == "selected"));
+            // The detached owner reopens a local key. Nothing crosses the pipe.
+            assert!(env.shutdown_batch(signal).unwrap().is_none());
+        }
+        return;
+    }
+    let (_fixture, project, home) = crate::saved::direct::tests::fixture();
+    for dir in [&project.root, &home] {
+        assert!(
+            Command::new("git")
+                .args(["init", "-q", "--template="])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let key = envelope::generate_key().unwrap();
+    let id = envelope::new_id().unwrap();
+    let sealed = envelope::seal(
+        &key,
+        "selected",
+        &envelope::Context {
+            id: Some(&id),
+            layer: "default",
+            scope: "global",
+            name: "MESSAGE",
+        },
+    )
+    .unwrap();
+    let layer = json!({"version":2,"id":id,"environment":"default","secretsprovider":"project_key","values":{
+        "global":{"MESSAGE":{"secure":sealed}}
+    }});
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(project.root.join(".git/.hack.secret.key"))
+        .unwrap()
+        .write_all(key.as_bytes())
+        .unwrap();
+    fs::write(
+        project.dir.join("docker-compose.yml"),
+        "name: example\nservices: {web: {image: example}}\n",
+    )
+    .unwrap();
+    fs::write(
+        project.dir.join("hack.config.json"),
+        r#"{"name":"example"}"#,
+    )
+    .unwrap();
+    fs::write(
+        project.dir.join("hack.env.default.yaml"),
+        serde_yaml_ng::to_string(&layer).unwrap(),
+    )
+    .unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .current_dir(&project.root)
+        .env_clear()
+        .env("HOME", &home)
+        .env("GIT_DIR", home.join(".git"))
+        .env("GIT_WORK_TREE", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "--exact",
+            concat!(
+                module_path!(),
+                "::native_service_and_hook_use_the_selected_repository_key"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            CASE,
+            "--quiet",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 // Run with no developer env or repository, even if the test runner was
 // launched with an override. The two roles use an ephemeral fixture key.
 #[test]

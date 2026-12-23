@@ -69,8 +69,8 @@ impl Addition {
         Self::plan(project, || worktree::repository(&project.root, signal))
     }
 
-    /// The remote selection and its active-service check belong to the same
-    /// checkout even when invoked by a Git hook in another repository.
+    /// Keep Git exclusions with the selected Compose instance. A hook can
+    /// export paths that refer to a different checkout.
     pub fn for_selection(project: &Project, signal: &AtomicUsize) -> Option<Option<Self>> {
         Self::plan(project, || {
             worktree::selected_repository(&project.root, signal)

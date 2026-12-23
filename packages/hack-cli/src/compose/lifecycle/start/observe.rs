@@ -4,6 +4,63 @@ use std::collections::BTreeMap;
 const NO_DOCKER: &str = "This machine has no `docker` command, and Hack's Compose runtime needs Docker Engine with Docker Compose v2. Install them, or turn on the Docker option of the cloud or sandbox environment you are in, then check with `docker info` and `docker compose version` and retry. Without a container engine, Hack still resolves the project's env and runs host commands with it: `hack env exec --service <service> -- <command>` and `hack env explain <key> --service <service>`. See https://hack.foo/docs/v5/guides/cloud-environments";
 use crate::compose::NO_COMPOSE;
 
+/// A missing inventory suppresses the advisory, never changes the target.
+pub(super) fn retarget_warning(scope: &Scope) -> Option<String> {
+    use std::collections::BTreeSet;
+    let dir = scope.selection.project.dir.canonicalize().ok()?;
+    let mut groups = BTreeMap::<String, BTreeSet<String>>::new();
+    for row in crate::compose::inventory::copies_on(&scope.client()).ok()? {
+        if interrupted_exit(scope.signal).is_some() {
+            return None;
+        }
+        if row.project == scope.project
+            || !target::valid(&row.project)
+            || !row.dir.canonicalize().is_ok_and(|path| path == dir)
+        {
+            continue;
+        }
+        let states = groups.entry(row.project).or_default();
+        let state = settings::trim(&row.state).to_ascii_lowercase();
+        if matches!(
+            state.as_str(),
+            "created" | "paused" | "restarting" | "running"
+        ) {
+            states.insert(state);
+        }
+    }
+    // A stopped container can still identify a running checkout-local helper.
+    for (project, states) in &mut groups {
+        if interrupted_exit(scope.signal).is_some() {
+            return None;
+        }
+        if !states.contains("running")
+            && crate::compose::inventory::processes(project, &dir, scope.signal)
+                .iter()
+                .any(|(_, row)| row.base["State"] == "running")
+        {
+            states.insert("running".into());
+        }
+    }
+    groups.retain(|_, states| !states.is_empty());
+    if groups.is_empty() {
+        return None;
+    }
+    let mut entries = groups.into_iter().collect::<Vec<_>>();
+    entries.sort_by(|a, b| output::locale_cmp(&a.0, &b.0));
+    let existing = entries
+        .into_iter()
+        .map(|(name, states)| {
+            let states = states.into_iter().collect::<Vec<_>>().join(", ");
+            format!(r#""{name}" ({states})"#)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        r#"This worktree already owns {existing}; auto-targeting new instance "{}". Pass --branch <name> to target an existing instance explicitly."#,
+        scope.project
+    ))
+}
+
 pub(super) fn preflight(scope: &Scope, files: &Startup) -> Result<(), Error> {
     use crate::compose::{docker, status};
     let checks = [

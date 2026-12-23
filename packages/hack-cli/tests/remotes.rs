@@ -1,4 +1,6 @@
 //! Selection is checkout state. A successful save must not start a service.
+#[path = "common/checkout.rs"]
+mod checkout;
 mod common;
 #[path = "common/pty.rs"]
 mod pty;
@@ -7,7 +9,8 @@ use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 fn setup() -> Fixture {
     let f = Fixture::new();
@@ -53,6 +56,88 @@ fn failed(r: Output, code: &str) {
         "{r:?}"
     );
 }
+#[test]
+fn unsupported_git_exclusions_defer_selection_before_locking_or_inspecting() {
+    checkout::check_handoff(setup, |f| {
+        f.script("hack-cli-compat", "echo transfer >> transfers; exit 81");
+        failed(
+            f.cmd().args(["use", "db=missing"]).output().unwrap(),
+            "E_UNKNOWN_REMOTE_TARGET",
+        );
+        failed(
+            f.cmd()
+                .env("HACK_RUNTIME_BACKEND", "native")
+                .args(["use", "db=other"])
+                .output()
+                .unwrap(),
+            "E_NATIVE_PROJECT_UNSUPPORTED",
+        );
+        assert!(!f.path.join("transfers").exists());
+        let out = f.cmd().args(["use", "db=other"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(81), "{out:?}");
+        assert!(!f.path.join(".hack/.internal").exists());
+        assert!(!f.path.join(".hack/calls").exists());
+        assert!(ok(f.cmd().arg("use").output().unwrap()).contains("pending: local"));
+        assert_eq!(
+            fs::read_to_string(f.path.join(".hack/calls")).unwrap(),
+            "invoked\n"
+        );
+    });
+}
+
+#[test]
+fn cancelling_git_selection_never_saves_or_transfers() {
+    for (linked, signal) in [(true, libc::SIGINT), (false, libc::SIGTERM)] {
+        let f = setup();
+        if linked {
+            fs::write(f.path.join(".git"), "gitdir: .fixture/worktree\n").unwrap();
+        } else {
+            checkout::init_with_exclude(&f.path, "# local\n", 0o644);
+        }
+        f.script("git", r#"touch "$HOME/selecting"; exec sleep 6"#);
+        f.script("hack-cli-compat", "echo transfer >> transfers; exit 81");
+        let mut child = f
+            .cmd()
+            .args(["use", "db=other"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !f.path.join("selecting").exists() {
+            assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // SAFETY: the CLI is our own unreaped child.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(128 + signal), "{out:?}");
+        assert!(!f.path.join("transfers").exists());
+        assert!(!f.path.join(".hack/calls").exists());
+        assert!(!f.path.join(".hack/.internal").exists());
+    }
+}
+
+#[test]
+fn normal_git_exclusions_keep_selection_in_rust() {
+    let f = setup();
+    let exclude = checkout::init_with_exclude(&f.path, "# local\n", 0o644);
+    f.script("hack-cli-compat", "echo transfer >> transfers; exit 81");
+    assert!(
+        ok(f.cmd().args(["use", "db=other"]).output().unwrap()).contains("saved for this checkout")
+    );
+    checkout::git(&f.path, &["check-ignore", "-q", ".hack/.internal/use.json"]);
+    assert!(
+        fs::read_to_string(exclude)
+            .unwrap()
+            .starts_with("# local\n")
+    );
+    assert!(!f.path.join("transfers").exists());
+    assert_eq!(
+        fs::read_to_string(f.path.join(".hack/calls")).unwrap(),
+        "invoked\n"
+    );
+}
+
 #[test]
 fn pending_is_not_observed_and_a_saved_choice_requires_a_stopped_copy() {
     let f = setup();

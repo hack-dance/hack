@@ -247,7 +247,14 @@ pub(super) fn select(cmd: &Invocation, project: Project) -> Option<io::Result<Ex
         if compose.name.contains('$') {
             return None;
         }
-        let instance = Instance::select(cmd, &project, &compose.settings, signal)?;
+        let Some(instance) = Instance::select(cmd, &project, &compose.settings, signal) else {
+            return interrupted_exit(signal).map(Ok);
+        };
+        // Choose a writer before creating .internal, taking the lock or
+        // inspecting services. The locked save checks again and never retries.
+        if input.is_some() && super::Exclusion::prepare(&project, signal).is_none() {
+            return interrupted_exit(signal).map(Ok);
+        }
         Context {
             cmd,
             project,

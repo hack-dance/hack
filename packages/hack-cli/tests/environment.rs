@@ -1,3 +1,5 @@
+#[path = "common/checkout.rs"]
+mod checkout;
 mod common;
 #[path = "environment/hydrate_pipe.rs"]
 mod hydrate_pipe;
@@ -664,22 +666,26 @@ fn bad_candidates_keep_lookup_errors_generic_and_legacy_service_writes_are_refus
 }
 
 #[test]
+fn unsupported_git_exclusions_defer_legacy_edits_before_reading_stdin() {
+    checkout::check_handoff(compose, |f| {
+        f.script(
+            "hack-cli-compat",
+            "echo transfer >> transfers; cat > input; exit 81",
+        );
+        let bytes = b"light green\n";
+        let out = pipe(f, &["set", "--env", "qa", "--value-stdin", "COLOUR"], bytes);
+        assert_eq!(out.status.code(), Some(81), "{out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+        assert_eq!(fs::read(f.path.join("input")).unwrap(), bytes);
+        assert!(!f.path.join(".hack/.env.qa").exists());
+    });
+}
+
+#[test]
 fn plain_legacy_edits_keep_overlay_files_private_and_ignored() {
     let f = compose();
     f.script("hack-cli-compat", "exit 81");
-    let git = |args: &[&str]| {
-        Command::new("git")
-            .current_dir(&f.path)
-            .args(args)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &f.path)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap()
-    };
-    assert!(git(&["init", "-q", "-b", "main"]).status.success());
+    checkout::init_with_exclude(&f.path, "# fixture\n", 0o644);
     let dir = f.path.join(".hack");
     let file = dir.join(".env.qa");
     let set = f
@@ -691,11 +697,7 @@ fn plain_legacy_edits_keep_overlay_files_private_and_ignored() {
     assert!(set.stderr.starts_with(b"WARN: Hack will not read SHADE"));
     assert_eq!(fs::read_to_string(&file).unwrap(), "SHADE=blue\n");
     assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
-    assert!(
-        git(&["check-ignore", "-q", ".hack/.env.qa"])
-            .status
-            .success()
-    );
+    checkout::git(&f.path, &["check-ignore", "-q", ".hack/.env.qa"]);
     assert!(!dir.join(".gitignore").exists());
     assert!(!dir.join(".env").exists());
     let other = pipe(
@@ -723,7 +725,7 @@ fn plain_legacy_edits_keep_overlay_files_private_and_ignored() {
         fs::read_to_string(&file).unwrap(),
         "COLOUR=\"light green\"\n"
     );
-    assert!(git(&["add", "-f", ".hack/.env.qa"]).status.success());
+    checkout::git(&f.path, &["add", "-f", ".hack/.env.qa"]);
     let tracked = f
         .cmd()
         .args(["env", "set", "--env", "qa", "COLOUR", "white"])

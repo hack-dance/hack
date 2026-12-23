@@ -4,6 +4,8 @@
 mod aliases;
 #[path = "compose_run/branch.rs"]
 mod branch;
+#[path = "common/checkout.rs"]
+mod checkout;
 mod common;
 #[path = "compose_run/environment.rs"]
 mod environment;
@@ -13,15 +15,13 @@ mod ingress;
 mod internal;
 #[path = "common/pty.rs"]
 mod pty;
-#[path = "common/repository.rs"]
-mod repository;
 
 use common::Fixture;
 use serde_json::json;
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, symlink},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -496,10 +496,7 @@ services:
 #[test]
 fn local_git_exclusions_preserve_existing_lines_and_permissions_without_editing_tracked_files() {
     let f = setup();
-    repository::git(&f.path, &["init", "-q"]);
-    let path = f.path.join(".git/info/exclude");
-    fs::write(&path, "# custom\nmy-pattern").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let path = checkout::init_with_exclude(&f.path, "# custom\nmy-pattern", 0o600);
     for _ in 0..2 {
         let out = cmd(&f, "0").arg("api").output().unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -515,12 +512,19 @@ fn local_git_exclusions_preserve_existing_lines_and_permissions_without_editing_
 }
 
 #[test]
+fn unsupported_git_exclusions_defer_before_listing_or_launch() {
+    checkout::check_handoff(setup, |f| {
+        let out = cmd(f, "0").arg("api").output().unwrap();
+        assert_eq!(out.status.code(), Some(42), "{out:?}");
+        assert!(!f.path.join("calls").exists());
+        assert!(!f.path.join(".hack/.internal").exists());
+    });
+}
+
+#[test]
 fn read_only_exclusions_are_preserved_even_for_a_privileged_caller() {
     let f = setup();
-    repository::git(&f.path, &["init", "-q"]);
-    let path = f.path.join(".git/info/exclude");
-    fs::write(&path, "# local\n").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let path = checkout::init_with_exclude(&f.path, "# local\n", 0o444);
     let out = cmd(&f, "0").arg("api").output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(fs::read_to_string(path).unwrap(), "# local\n");

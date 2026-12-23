@@ -1,5 +1,9 @@
 //! One-off commands prepare the branch's public identity before Docker.
-use super::{CONFIG, Fixture, args, calls, cmd, repository::git, setup};
+use super::{
+    CONFIG, Fixture, args, calls,
+    checkout::{self, git},
+    cmd, setup,
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -264,13 +268,7 @@ fn a_rewritten_branch_file_after_the_probe_never_runs_or_replays() {
 }
 
 pub(super) fn linked(f: &Fixture) -> PathBuf {
-    git(&f.path, &["init", "-q", "-b", "main"]);
-    // Git templates can omit the exclude file or install it as executable.
-    let info = f.path.join(".git/info");
-    fs::create_dir_all(&info).unwrap();
-    let exclude = info.join("exclude");
-    fs::write(&exclude, "# fixture\n").unwrap();
-    fs::set_permissions(&exclude, fs::Permissions::from_mode(0o644)).unwrap();
+    checkout::init_with_exclude(&f.path, "# fixture\n", 0o644);
     git(
         &f.path,
         &["add", ".hack/hack.config.json", ".hack/docker-compose.yml"],

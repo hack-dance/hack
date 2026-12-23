@@ -12,6 +12,7 @@ import {
 import { YAML } from "bun";
 import { PROJECT_COMPOSE_FILENAME } from "../constants.ts";
 import { HACK_ERROR_CODES, type HackErrorCode } from "./cli-result.ts";
+import { inheritedGitEnvKeys } from "./git-env.ts";
 import { isRecord } from "./guards.ts";
 import { exec } from "./shell.ts";
 import {
@@ -903,13 +904,6 @@ async function allTrackedByGit(input: {
   }
   const tracked = new Set(result.stdout.split("\0"));
   return input.paths.every((path) => tracked.has(path));
-}
-
-/** Names of the current process's `GIT_*` variables, read at call time. */
-function inheritedGitEnvKeys(): string[] {
-  return Object.keys(process.env).filter((key) =>
-    key.toUpperCase().startsWith("GIT_")
-  );
 }
 
 /**

@@ -4,7 +4,7 @@
 use super::super::{Request, Scope};
 use super::*;
 use crate::saved::direct::tests::{fixture, sample};
-use hack_runtime_core::provider::direct_project;
+use hack_runtime_core::provider::{direct_project, direct_vmm};
 
 #[path = "../../../../tests/common/direct_examples.rs"]
 mod examples;
@@ -128,7 +128,8 @@ fn project_case(case: Example) {
     };
     // Shares are qualified only where the pool also runs. Elsewhere the real
     // dispatcher must refuse this project before it records any ownership.
-    let admitted = matches!(case, Example::Images) || super::super::host::pool();
+    let guest = direct_vmm::host::guest_platform().is_ok();
+    let admitted = guest && (matches!(case, Example::Images) || super::super::host::pool());
     assert_eq!(
         dispatch("check").expect("runtime eligibility")["eligible"],
         admitted

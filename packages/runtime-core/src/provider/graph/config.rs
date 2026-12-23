@@ -493,6 +493,7 @@ fn declared_configuration(
     let mut findings = Vec::new();
     let mut first_error = None;
     for (name, service) in plan.services.iter().filter(|(_, s)| s.active) {
+        let guest = host_guest();
         let mut refuse = |field, message, fix| {
             findings.push(
                 crate::error::ConfigurationRefusal::new(field, message, fix).with_service(name),
@@ -538,16 +539,11 @@ fn declared_configuration(
                 "Remove logging or use json-file, local or none. Native retains bounded container logs; use hack logs.",
             );
         }
-        if service
-            .platform
-            .as_deref()
-            .is_some_and(|p| !admits_platform(host_guest(), p, service.amd64_emulation.is_some()))
-        {
-            refuse(
-                "platform",
-                "The service platform is not admitted by this graph driver.",
-                "Remove platform or use an arm64 image; linux/amd64 requires explicit service opt-in under amd64Emulation in the native adaptation.",
-            );
+        if service.platform.as_deref().is_some_and(|p| {
+            !guest.admits_declared(p, POOL_HOST && service.amd64_emulation.is_some())
+        }) {
+            let (message, fix) = platform_refusal(guest, POOL_HOST);
+            refuse("platform", message, fix);
         }
         if service.network_mode == "project-networks" {
             if service.networks.is_empty()
@@ -1232,13 +1228,25 @@ fn host_guest() -> ImagePlatform {
     crate::provider::direct_vmm::host::guest_platform().unwrap_or_default()
 }
 
-/// Translation is an arm64 pool feature. An amd64 guest runs amd64 images on
-/// its own CPU and can never run an arm64 image.
-fn admits_platform(guest: ImagePlatform, declared: &str, emulation: bool) -> bool {
-    guest.matches_name(declared)
-        || (guest == ImagePlatform::LinuxArm64
-            && emulation
-            && ImagePlatform::LinuxAmd64.matches_name(declared))
+/// Only the shared pool translates amd64, and it never runs on Linux.
+const POOL_HOST: bool = cfg!(not(target_os = "linux"));
+
+/// Advice for the engine that this host can run.
+fn platform_refusal(guest: ImagePlatform, pool: bool) -> (&'static str, &'static str) {
+    match (pool, guest) {
+        (true, _) => (
+            "The service platform is not admitted by this graph driver.",
+            "Remove platform or use an arm64 image; linux/amd64 requires explicit service opt-in under amd64Emulation in the native adaptation.",
+        ),
+        (false, ImagePlatform::LinuxArm64) => (
+            "This host's Direct VM runs linux/arm64 images only.",
+            "Remove platform, or set it to linux/arm64 and use an image that publishes that platform.",
+        ),
+        (false, ImagePlatform::LinuxAmd64) => (
+            "This host's Direct VM runs linux/amd64 images only.",
+            "Remove platform, or set it to linux/amd64 and use an image that publishes that platform.",
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -1246,24 +1254,13 @@ mod platform_tests {
     use super::*;
 
     #[test]
-    fn a_declared_platform_must_suit_the_host_guest() {
+    fn platform_advice_names_only_what_the_guest_can_run() {
         let (arm, amd) = (ImagePlatform::LinuxArm64, ImagePlatform::LinuxAmd64);
-        for (guest, declared, emulation, admitted) in [
-            (arm, "linux/arm64", false, true),
-            (arm, "linux/arm64/v8", false, true),
-            (arm, "linux/amd64", false, false),
-            (arm, "linux/amd64", true, true),
-            (amd, "linux/amd64", false, true),
-            (amd, "linux/arm64", false, false),
-            (amd, "linux/arm64", true, false),
-            (amd, "linux/arm64/v8", false, false),
-        ] {
-            assert_eq!(
-                admits_platform(guest, declared, emulation),
-                admitted,
-                "{declared} on {}",
-                guest.name()
-            );
+        assert!(platform_refusal(arm, true).1.contains("amd64Emulation"));
+        for guest in [arm, amd] {
+            let (message, fix) = platform_refusal(guest, false);
+            assert!(message.contains(guest.name()) && fix.contains(guest.name()));
+            assert!(!fix.contains("Emulation"));
         }
     }
 }

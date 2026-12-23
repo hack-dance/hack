@@ -23,6 +23,12 @@ pub(crate) fn available(exe: &Path) -> bool {
             || (!crate::settings::pending_candidate() && crate::native::bundled(exe).is_some()))
 }
 
+/// A bundle that runs Direct VMs on a host where the pool cannot run. Listings
+/// need this because pool availability is the only evidence they otherwise use.
+pub(crate) fn without_pool(exe: &Path) -> bool {
+    !pool() && available(exe)
+}
+
 /// `hack-vmm` accepts Unix socket paths of at most 103 bytes, and each stack
 /// keeps its sockets in a directory below the runtime home.
 const SOCKET_SUFFIX: &str = "/.hack-local/run/hack-vmm/stacks/d0123456789abcdef/control.sock";
@@ -48,6 +54,28 @@ pub(super) fn boot_refusal(home: &Path) -> Option<String> {
             "A Direct VM needs read and write access to {}, and this user cannot open it ({error}). No VM was started. Hack does not change device permissions.",
             hack_vmm::host::KVM_DEVICE
         )
+    })
+}
+
+/// Name the first service whose declared platform this guest cannot run. Hosts
+/// with a pool keep their existing reader, which can also offer translation.
+pub(super) fn platform_refusal(project: &Project, profile: Option<&str>) -> Option<String> {
+    use crate::native::preflight::{Assessment, Issue, inspect_selected};
+    if pool() {
+        return None;
+    }
+    let Assessment::Compose(report) = inspect_selected(&project.root, &project.dir, profile)?
+    else {
+        return None;
+    };
+    report.issues.iter().find_map(|issue| match issue {
+        Issue::ForeignPlatform(service, guest) => {
+            let (message, fix) = guest.platform_advice();
+            Some(format!(
+                "Service {service}: {message} {fix} No VM was started."
+            ))
+        }
+        _ => None,
     })
 }
 
@@ -84,5 +112,19 @@ pub(super) fn refuse(cmd: &Invocation, message: &str) -> io::Result<ExitCode> {
         output::stream_error("E_UNSUPPORTED_PLATFORM", message)
     } else {
         output::failure(cmd.flag("json"), "E_UNSUPPORTED_PLATFORM", message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Mac without the runtime must still report it as missing. Treating the
+    /// pool's host as proof of a bundle made project listings fail there.
+    #[test]
+    fn a_missing_bundle_is_never_direct_evidence() {
+        let exe = Path::new("/nonexistent/hack-direct-host/bin/hack");
+        assert!(!without_pool(exe));
+        assert_eq!(available(exe), pool() && cfg!(direct_project));
     }
 }

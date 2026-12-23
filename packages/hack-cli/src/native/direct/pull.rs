@@ -68,7 +68,6 @@ pub(super) fn references(
     review: &super::review::Review,
     flags: &[String],
 ) -> Option<Vec<NamedReference>> {
-    let guest = guest_platform().ok()?;
     let policy =
         ImagePolicy::from_flags(&flags.iter().map(String::as_str).collect::<Vec<_>>()).ok()?;
     let mut references = Vec::new();
@@ -101,7 +100,7 @@ pub(super) fn references(
                 if service.get("build").is_some()
                     || service
                         .get("platform")
-                        .is_some_and(|v| v.as_str() != Some(guest.name()))
+                        .is_some_and(|v| !guest_platform().is_ok_and(|g| v == g.name()))
                 {
                     return None;
                 }

@@ -1485,7 +1485,29 @@ pub(crate) fn probe_process_start_token(pid: u32) -> ProcessTokenProbe {
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return ProcessTokenProbe::Unavailable;
     };
-    parse_process_stat(&stat)
+    match parse_process_stat(&stat) {
+        ProcessTokenProbe::Running(start) => fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .and_then(|boot| bind_start_to_boot(start, &boot))
+            .map_or(ProcessTokenProbe::Unavailable, ProcessTokenProbe::Running),
+        other => other,
+    }
+}
+
+/// Linux counts a process's start in ticks since boot, so a record kept across
+/// a reboot could match an unrelated process. Offset the ticks by the boot UUID.
+/// Within one boot, different start times still give different tokens.
+#[cfg(any(target_os = "linux", test))]
+fn bind_start_to_boot(start: u64, boot_id: &str) -> Option<u64> {
+    let digits: String = boot_id.trim().split('-').collect();
+    if digits.len() != 32 {
+        return None;
+    }
+    let boot = u128::from_str_radix(&digits, 16)
+        .ok()
+        .filter(|id| *id != 0)?;
+    let folded = (boot >> 64) as u64 ^ boot as u64;
+    Some(folded.wrapping_add(start)).filter(|token| *token != 0)
 }
 
 /// Linux reports the thread group leader's state for the whole process. A VMM
@@ -1714,6 +1736,7 @@ pub(crate) fn wait_for_unverified_worker_exit(
 
 /// Send `signal` to `pid` ONLY after re-verifying that its kernel start token
 /// still equals `expected_token`.
+#[cfg(not(target_os = "linux"))]
 fn signal_verified_process(pid: u32, expected_token: u64, signal: libc::c_int) -> bool {
     if !verify_process_alive(pid, expected_token) {
         return false;
@@ -1726,6 +1749,41 @@ fn signal_verified_process(pid: u32, expected_token: u64, signal: libc::c_int) -
     }
     // SAFETY: `raw_pid` is strictly positive and was just verified against `expected_token`.
     let rc = unsafe { libc::kill(raw_pid, signal) };
+    rc == 0
+}
+
+/// Pin the process first, then verify its identity, so a reused PID can never
+/// receive the signal. A kernel without pidfds sends nothing, and the caller
+/// keeps the ownership record.
+#[cfg(target_os = "linux")]
+fn signal_verified_process(pid: u32, expected_token: u64, signal: libc::c_int) -> bool {
+    use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+    let Some(raw_pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) else {
+        return false;
+    };
+    // SAFETY: `pidfd_open` takes scalar arguments and returns a new descriptor.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0) };
+    let Ok(raw) = RawFd::try_from(raw) else {
+        return false;
+    };
+    if raw < 0 {
+        return false;
+    }
+    // SAFETY: `raw` is a newly opened descriptor owned only here.
+    let process = unsafe { OwnedFd::from_raw_fd(raw) };
+    if !verify_process_alive(pid, expected_token) {
+        return false;
+    }
+    // SAFETY: `process` stays open for the call, and a null siginfo is allowed.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            process.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
     rc == 0
 }
 
@@ -3998,6 +4056,24 @@ mod tests {
             allow_hosts: vec!["registry-1.docker.io".to_owned(), "*.github.com".to_owned()],
             allow_cidrs: vec!["10.0.0.0/8".to_owned(), "2001:db8::/32".to_owned()],
             rosetta: true,
+        }
+    }
+
+    #[test]
+    fn a_start_time_from_another_boot_never_matches() {
+        let first = "0a0b0c0d-1111-4222-8333-444455556666\n";
+        let second = "0a0b0c0d-1111-4222-8333-444455556667\n";
+        let token = |start, boot| bind_start_to_boot(start, boot).unwrap();
+        assert_eq!(token(9876, first), token(9876, first));
+        assert_ne!(token(9876, first), token(9877, first));
+        assert_ne!(token(9876, first), token(9876, second));
+        for invalid in [
+            "",
+            "not-a-uuid",
+            "00000000-0000-0000-0000-000000000000",
+            "0a0b0c0d-1111-4222-8333-44445555666",
+        ] {
+            assert_eq!(bind_start_to_boot(9876, invalid), None, "{invalid:?}");
         }
     }
 

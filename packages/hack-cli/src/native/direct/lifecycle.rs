@@ -312,6 +312,11 @@ pub(super) fn run(
             .as_ref()
             .and_then(Store::run)
             .is_some_and(|run| run.direct.phase == crate::saved::direct::Phase::Running);
+        if !running
+            && let Some(reason) = super::host::platform_refusal(project, cmd.value("profile"))
+        {
+            return Some(super::host::refuse(cmd, &reason));
+        }
         if cmd.path == "up"
             && !running
             && let Some(reason) = super::host::boot_refusal(home)

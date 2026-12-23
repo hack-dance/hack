@@ -1030,6 +1030,21 @@ esac"#
     let error = native(&["up", "--offline", "--refresh-images"]);
     assert_eq!(error["code"], "E_USAGE");
 
+    // A platform for another CPU gets the same advice as preflight, before the
+    // runtime or the hypervisor is asked for anything.
+    let (own, other_cpu) = if cfg!(target_arch = "x86_64") {
+        ("linux/amd64", "linux/arm64")
+    } else {
+        ("linux/arm64", "linux/amd64")
+    };
+    compose(&format!("    platform: {other_cpu}\n"));
+    let _ = fs::remove_file(f.path.join("native-calls"));
+    let error = native(&["up", "-d"]);
+    assert_eq!(error["code"], "E_UNSUPPORTED_PLATFORM");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("Service web") && message.contains(&format!("other than {own}")));
+    assert!(!f.path.join("native-calls").exists());
+
     // An explicit Compose choice still reaches its own handler.
     compose("");
     f.cmd()

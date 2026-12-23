@@ -84,6 +84,8 @@ refused on Linux before anything is enrolled:
 
 - `build:` services. The BuildKit archive, Dockerfile scan and base images are
   pinned to arm64.
+- A service that declares a platform for another CPU. `hack up` and
+  `hack doctor --native-preflight` name the service and the platform to use.
 - Volumes and bind mounts. On macOS, VirtioFS stores guest ownership in an extended
   attribute. Linux passes host ownership through, and no trial has shown that a
   non-root service can use those files.
@@ -102,6 +104,7 @@ from `linux/amd64` registry images without shares. The guest had no dockerd.
 | `up --detach`, HTTP response, `down` | 30 of 30 cycles, then 20 of 20 on a bundle rebuilt with both scripts. No process or socket was left behind. |
 | `hack-vmm stack` boot and HTTP response | 200 of 200 boots, before the rebuild and with the same libkrun source |
 | `up --detach` with cached images | 1.9 s in one run |
+| `down` with the VM worker frozen by `SIGSTOP` | The worker was killed after its identity was verified. The command took 11 s and reported that the stop was not graceful. |
 | `exec` as the image's unprivileged user, `logs`, in-place `restart` | Passed |
 
 These runs do not cover arm64, shares, builds, HTTPS routes or other hosts.
@@ -110,9 +113,15 @@ One recovery case fails. If `hack up` is killed with `SIGKILL` while it holds th
 project lock, later `up` and `down` commands refuse and the VM keeps running. The lock
 for a `hack.config.json` project is an empty directory that does not record its owner,
 so no later command can prove that the owner has exited. The code is the same on every
-host. After confirming that no `hack` command still runs for the project, remove its
-empty `.hack/.internal/native-runs/*.restart.lock.operation` directory and run
-`hack down`. Data and later starts were intact after this in the trial.
+host. A shorter lock, `<key>.lock`, protects each update of the project's saved state and
+can be left the same way.
+
+To recover, confirm that no `hack up`, `restart` or `down` command still runs for the
+project. A `hack --internal-direct-owner` process can remain. It belongs to the running
+VM, so do not stop it. Then remove the project's empty `<key>.restart.lock.operation` and
+`<key>.lock` directories from `.hack/.internal/native-runs`, and run `hack down`. The
+trial needed only the first directory, and its data and later starts were intact. If a
+directory is not empty, stop and keep it.
 
 ## Prerequisites and build
 
@@ -277,7 +286,9 @@ results. Cross-host M5 numbers are context, not a controlled hardware comparison
   UUID-based host-boot integration.
   VM network-update `pid_start_time` and relay/dependency ancestor start
   selections likewise need explicit Linux monotonic/boot-UUID contracts before
-  their macOS execution gates can open. Linux termination uses a pidfd, then
+  their macOS execution gates can open. Runtime-core and `hack-vmm` both stop a Linux
+  process through a pidfd. `hack-vmm` binds its recorded start time to the boot UUID and
+  sends nothing when it cannot verify that identity. Runtime-core opens a pidfd, then
   revalidates the full retained identity before signalling that pinned target.
   Kernels or seccomp profiles without pidfd support fail with `stop_uncertain`;
   there is no fallback to a PID-only signal.

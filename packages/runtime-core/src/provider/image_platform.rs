@@ -50,6 +50,14 @@ impl ImagePlatform {
             }
     }
 
+    /// Whether this guest can run a service that declares `declared`. Only the
+    /// arm64 pool translates, and only for an opted-in service. An amd64 guest
+    /// runs amd64 images on its own CPU and can never run an arm64 image.
+    pub fn admits_declared(self, declared: &str, emulation: bool) -> bool {
+        self.matches_name(declared)
+            || (self == Self::LinuxArm64 && emulation && Self::LinuxAmd64.matches_name(declared))
+    }
+
     /// Whether a recorded `os/architecture[/variant]` name is exactly this platform.
     pub fn matches_name(self, name: &str) -> bool {
         let mut parts = name.splitn(3, '/');
@@ -161,6 +169,28 @@ mod tests {
             "linux/arm64/v8/x",
         ] {
             assert!(!arm.matches_name(name) && !amd.matches_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_declared_platform_must_suit_the_guest() {
+        let (arm, amd) = (ImagePlatform::LinuxArm64, ImagePlatform::LinuxAmd64);
+        for (guest, declared, emulation, admitted) in [
+            (arm, "linux/arm64", false, true),
+            (arm, "linux/arm64/v8", false, true),
+            (arm, "linux/amd64", false, false),
+            (arm, "linux/amd64", true, true),
+            (amd, "linux/amd64", false, true),
+            (amd, "linux/arm64", false, false),
+            (amd, "linux/arm64", true, false),
+            (amd, "linux/arm64/v8", false, false),
+        ] {
+            assert_eq!(
+                guest.admits_declared(declared, emulation),
+                admitted,
+                "{declared} on {}",
+                guest.name()
+            );
         }
     }
 

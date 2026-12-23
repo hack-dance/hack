@@ -5960,9 +5960,12 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
         let _ = stack_down_locked(&options.state_dir, recovery_timeout)?;
     }
 
+    let mut staged_agent = manifest.agent.is_some();
     let effective_rootfs = match (&manifest.rootfs, &manifest.agent) {
         (Some(rootfs), Some(agent)) => {
-            if !rootfs.join("init").exists() {
+            if rootfs.join("init").exists() {
+                staged_agent = false;
+            } else {
                 let _ = stage_minimal_rootfs(agent, rootfs, manifest.owner_token.as_deref())?;
             }
             rootfs.clone()
@@ -5986,11 +5989,8 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
     let host = crate::host::require_direct_host()?;
     // Only a staged agent is known to be an ELF file. A prepared rootfs can use
     // a script or a guest link for /init. Its booted agent still reports its CPU.
-    if manifest.agent.is_some() {
-        let init = effective_rootfs.join("init");
-        if fs::symlink_metadata(&init).is_ok_and(|meta| meta.is_file()) {
-            crate::host::verify_guest_binary(&init, host.guest)?;
-        }
+    if staged_agent {
+        crate::host::verify_guest_binary(&effective_rootfs.join("init"), host.guest)?;
     }
 
     let (vm_cfg, forwards) =
@@ -7366,28 +7366,29 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
     stack_down_locked(&options.state_dir, options.timeout)
 }
 
-fn confirm_recorded_proxy_exited(
+fn confirm_recorded_exit(
     stack_name: &str,
-    proxy_pid: Option<u32>,
-    proxy_start_token: Option<u64>,
+    process: &str,
+    pid: Option<u32>,
+    start_token: Option<u64>,
     inspect: impl FnOnce(u32, u64) -> VerifiedProcessState,
 ) -> Result<(), VmmError> {
-    let Some(pid) = proxy_pid else {
+    let Some(pid) = pid else {
         return Ok(());
     };
-    let tok = proxy_start_token.unwrap_or(0);
+    let tok = start_token.unwrap_or(0);
     match inspect(pid, tok) {
         VerifiedProcessState::ExitedOrReplaced => Ok(()),
         VerifiedProcessState::Alive => Err(VmmError::supervisor(
             "stack_down",
             format!(
-                "stack '{stack_name}' port-proxy (pid={pid}) remained alive after termination; preserving ownership state"
+                "stack '{stack_name}' {process} (pid={pid}) remained alive after termination; preserving ownership state"
             ),
         )),
         VerifiedProcessState::Unknown => Err(VmmError::supervisor(
             "stack_down",
             format!(
-                "stack '{stack_name}' port-proxy (pid={pid}) identity could not be confirmed exited; preserving ownership state"
+                "stack '{stack_name}' {process} (pid={pid}) identity could not be confirmed exited; preserving ownership state"
             ),
         )),
     }
@@ -7570,8 +7571,21 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     // Join the proxy teardown thread, surface any panic, and confirm any recorded proxy
     // ownership is definitively exited/replaced (never Unknown or Alive) before deleting state.
     proxy_stop_guard.join()?;
-    confirm_recorded_proxy_exited(
+    // The termination budget can expire while a worker is stuck in the kernel.
+    // Its record is the only proof of ownership that a later stop can use. An
+    // unverified worker without a start token was already handled above.
+    if worker_alive && state.worker_start_token != 0 {
+        confirm_recorded_exit(
+            &state.name,
+            "VM worker",
+            Some(state.worker_pid),
+            Some(state.worker_start_token),
+            inspect_verified_process_state,
+        )?;
+    }
+    confirm_recorded_exit(
         &state.name,
+        "port-proxy",
         state.proxy_pid,
         state.proxy_start_token,
         inspect_verified_process_state,
@@ -10721,23 +10735,24 @@ mod tests {
 
         // Confirmed exited/replaced authorizes state cleanup.
         assert!(
-            confirm_recorded_proxy_exited("demo", Some(4242), Some(77), |_, _| {
+            confirm_recorded_exit("demo", "port-proxy", Some(4242), Some(77), |_, _| {
                 VerifiedProcessState::ExitedOrReplaced
             })
             .is_ok()
         );
         // No recorded proxy authorizes cleanup.
         assert!(
-            confirm_recorded_proxy_exited("demo", None, None, |_, _| {
+            confirm_recorded_exit("demo", "port-proxy", None, None, |_, _| {
                 VerifiedProcessState::Unknown
             })
             .is_ok()
         );
         // Alive proxy refuses cleanup.
-        let alive_err = confirm_recorded_proxy_exited("demo", Some(4242), Some(77), |_, _| {
-            VerifiedProcessState::Alive
-        })
-        .expect_err("alive proxy must preserve ownership state");
+        let alive_err =
+            confirm_recorded_exit("demo", "port-proxy", Some(4242), Some(77), |_, _| {
+                VerifiedProcessState::Alive
+            })
+            .expect_err("alive proxy must preserve ownership state");
         assert!(alive_err.to_string().contains("remained alive"));
 
         // Injected identity-inspection failure (process exists or EPERM, start_token returns None)
@@ -10751,10 +10766,11 @@ mod tests {
             |_| None,
         );
         assert_eq!(perm_err_state, VerifiedProcessState::Unknown);
-        let unknown_err = confirm_recorded_proxy_exited("demo", Some(4242), Some(77), |p, t| {
-            inspect_verified_process_state_with(p, t, |_| Ok(true), |_| None)
-        })
-        .expect_err("unknown proxy identity must preserve ownership state");
+        let unknown_err =
+            confirm_recorded_exit("demo", "port-proxy", Some(4242), Some(77), |p, t| {
+                inspect_verified_process_state_with(p, t, |_| Ok(true), |_| None)
+            })
+            .expect_err("unknown proxy identity must preserve ownership state");
         assert!(
             unknown_err
                 .to_string()
@@ -10762,10 +10778,11 @@ mod tests {
         );
 
         // Missing/zero token on recorded proxy also resolves to Unknown and refuses cleanup.
-        let zero_tok_err = confirm_recorded_proxy_exited("demo", Some(4242), Some(0), |p, t| {
-            inspect_verified_process_state_with(p, t, |_| Ok(false), |_| None)
-        })
-        .expect_err("zero start_token must fail closed");
+        let zero_tok_err =
+            confirm_recorded_exit("demo", "port-proxy", Some(4242), Some(0), |p, t| {
+                inspect_verified_process_state_with(p, t, |_| Ok(false), |_| None)
+            })
+            .expect_err("zero start_token must fail closed");
         assert!(
             zero_tok_err
                 .to_string()

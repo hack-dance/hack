@@ -632,7 +632,11 @@ fn declared_amd64_requires_the_explicit_emulation_opt_in() {
         (None, false, true),
         (Some("linux/arm64"), false, arm),
         (Some("linux/amd64"), false, !arm),
-        (Some("linux/amd64"), true, true),
+        (
+            Some("linux/amd64"),
+            true,
+            !arm || cfg!(not(target_os = "linux")),
+        ),
         (None, true, true),
     ] {
         let mut document = compose(&format!("sha256:{}", "a".repeat(64)), "marker", false);

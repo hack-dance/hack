@@ -44,9 +44,10 @@ pub(in crate::provider) struct Features {
     pub authored: bool,
 }
 
-/// The features that this host's guest has been shown to run.
+/// The features that this host's guest has been shown to run. A host without a
+/// guest admits no project at all, not even one that needs no listed feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::provider) struct Limits(Features);
+pub(in crate::provider) struct Limits(Option<Features>);
 
 impl Limits {
     /// Tests of the shared planner run on every host.
@@ -54,15 +55,18 @@ impl Limits {
     pub const ALL: Self = Self::every(true);
 
     const fn every(allowed: bool) -> Self {
-        Self(Features {
+        Self(Some(Features {
             builds: allowed,
             shares: allowed,
             https: allowed,
             authored: allowed,
-        })
+        }))
     }
 
     fn for_target(os: &str, arch: &str) -> Self {
+        if platform_for(os, arch).is_none() {
+            return Self(None);
+        }
         Self::every((os, arch) == ("macos", "aarch64"))
     }
 
@@ -71,11 +75,13 @@ impl Limits {
     }
 
     pub fn builds(self) -> bool {
-        self.0.builds
+        self.0.is_some_and(|allowed| allowed.builds)
     }
 
     pub fn admits(self, needs: Features) -> bool {
-        let Self(allowed) = self;
+        let Self(Some(allowed)) = self else {
+            return false;
+        };
         (allowed.builds || !needs.builds)
             && (allowed.shares || !needs.shares)
             && (allowed.https || !needs.https)
@@ -164,11 +170,10 @@ mod tests {
         let mac = Limits::for_target("macos", "aarch64");
         assert_eq!(mac, Limits::ALL);
         assert!((0..4).all(|index| mac.admits(needs(index))));
-        for (os, arch) in [
-            ("linux", "x86_64"),
-            ("linux", "aarch64"),
-            ("macos", "x86_64"),
-        ] {
+        for (os, arch) in [("macos", "x86_64"), ("linux", "riscv64")] {
+            assert!(!Limits::for_target(os, arch).admits(Features::default()));
+        }
+        for (os, arch) in [("linux", "x86_64"), ("linux", "aarch64")] {
             let limits = Limits::for_target(os, arch);
             assert!(limits.admits(Features::default()));
             for index in 0..4 {

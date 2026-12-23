@@ -138,7 +138,7 @@ fn missing_native(exe: &Path) -> Option<bool> {
     Some(
         settings::trim(&settings::var("HACK_NATIVE_BINARY")?).is_empty()
             && !crate::native::installed(exe)?
-            && !crate::native::direct::host::available(exe),
+            && !crate::native::direct::host::without_pool(exe),
     )
 }
 

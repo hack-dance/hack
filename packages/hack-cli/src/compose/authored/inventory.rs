@@ -1,5 +1,6 @@
 //! Inspect only the projected Docker fields. Reconcile each inventory by ID,
 //! then require the same topology and selected names after a second scan.
+mod settlement;
 use super::{Error, Result, engine::Engine};
 use crate::{compose::client::PROTOCOL, process::Task, saved::compose::Generation};
 use serde::Deserialize;
@@ -385,7 +386,11 @@ impl Container {
             require(endpoint.id.as_ref() == Some(&network.ok_or(Error::Ownership)?.id))?;
         }
         self.check_aliases(endpoint, aliases)?;
-        require(member || !matches!(self.status.as_str(), "running" | "paused" | "restarting"))
+        require(
+            member
+                || network.is_some_and(|n| n.waiting.contains(&self.id))
+                || !matches!(self.status.as_str(), "running" | "paused" | "restarting"),
+        )
     }
     fn check_aliases(&self, endpoint: &Endpoint, aliases: &[String]) -> Result<()> {
         let mut expected = vec![self.name.clone()];
@@ -399,16 +404,32 @@ impl Container {
     }
 }
 
-#[derive(PartialEq)]
 struct Network {
     id: String,
     members: BTreeSet<String>,
+    waiting: BTreeSet<String>,
+    placeholders: BTreeSet<String>,
 }
 
 pub(super) struct Observation {
     pub containers: Vec<Container>,
     pub volumes: BTreeMap<String, String>,
     networks: BTreeMap<String, Network>,
+}
+
+pub(super) enum Inspection {
+    Settled(Observation),
+    Restarting,
+    Transient,
+}
+
+impl Inspection {
+    pub(super) fn settled(self) -> Result<Observation> {
+        match self {
+            Self::Settled(state) => Ok(state),
+            _ => Err(Error::Ownership),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -457,6 +478,7 @@ impl Scan<'_> {
         networks: &Index,
         volumes: BTreeMap<String, String>,
         purpose: Purpose,
+        retrying: &BTreeSet<String>,
     ) -> Result<Observation> {
         let g = self.engine.generation;
         let policies = policies(g, purpose == Purpose::Recover)?;
@@ -470,22 +492,7 @@ impl Scan<'_> {
                         .as_bool()
                         .is_some_and(|v| policies.get(name) == Some(&v)),
             )?;
-            let members: BTreeSet<_> = row["containers"]
-                .as_object()
-                .ok_or(Error::Ownership)?
-                .keys()
-                .cloned()
-                .collect();
-            let attached: BTreeSet<_> = containers
-                .iter()
-                .filter(|c| c.endpoints.contains_key(name))
-                .map(|c| c.id.as_str())
-                .collect();
-            require(members.iter().all(|id| attached.contains(id.as_str())))?;
-            let net = Network {
-                id: field(&row, "id")?.into(),
-                members,
-            };
+            let net = Network::observe(&row, &containers, &g.name, retrying)?;
             require(observed.insert(name.to_owned(), net).is_none())?;
         }
         for c in &containers {
@@ -512,6 +519,17 @@ fn endpoints(o: &Observation) -> BTreeMap<&str, (&str, bool, bool, &Endpoints)> 
 }
 
 pub(super) fn read(engine: &Engine, purpose: Purpose, deadline: Instant) -> Result<Observation> {
+    read_pair(engine, purpose, deadline, &BTreeSet::new())?.settled()
+}
+
+// Only startup polling may supply retrying services. A gap in either scan
+// discards the whole pair. No partial topology can authorize an effect.
+pub(super) fn read_pair(
+    engine: &Engine,
+    purpose: Purpose,
+    deadline: Instant,
+    retrying: &BTreeSet<String>,
+) -> Result<Inspection> {
     let mut scan = Scan::new(
         engine,
         deadline.min(Instant::now() + Duration::from_secs(60)),
@@ -531,20 +549,16 @@ pub(super) fn read(engine: &Engine, purpose: Purpose, deadline: Instant) -> Resu
     }
     let stored = scan.volumes(&volumes)?;
     let networks = scan.list(Kind::Network)?;
-    let first = scan.topology(first, &networks, stored, purpose)?;
+    let first = scan.topology(first, &networks, stored, purpose, retrying)?;
     require(policy.complete(&first.volumes))?;
     let second = scan.containers(&containers)?;
     let verified = scan.volumes(&volumes)?;
-    let second = scan.topology(second, &networks, verified, purpose)?;
-    require(
-        first.networks == second.networks
-            && endpoints(&first) == endpoints(&second)
-            && first.volumes == second.volumes,
-    )?;
+    let second = scan.topology(second, &networks, verified, purpose, retrying)?;
+    require(endpoints(&first) == endpoints(&second) && first.volumes == second.volumes)?;
     require(
         containers == scan.list(Kind::Container)?
             && volumes == scan.list(Kind::Volume)?
             && networks == scan.list(Kind::Network)?,
     )?;
-    Ok(second)
+    first.confirm(second)
 }

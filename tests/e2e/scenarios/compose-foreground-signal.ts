@@ -89,16 +89,28 @@ export const composeForegroundSignalScenario: Scenario = {
         });
         await mkdir(shimDir);
         const shim = join(shimDir, "tmux");
+        // Both clients must reach the actual tmux teardown. Rust sends a
+        // guarded operation on stdin so tmux can verify ownership atomically.
         await Bun.write(
           shim,
           `#!/bin/sh
-if [ "$1" = kill-session ]; then
+pause_cleanup() {
   printf ready > ${quoteShellWord(cleanupEntered)}
   attempts=0
   while [ ! -f ${quoteShellWord(cleanupReleased)} ] && [ "$attempts" -lt 100 ]; do
     sleep 0.05
     attempts=$((attempts + 1))
   done
+}
+if [ "$1" = kill-session ]; then
+  pause_cleanup
+elif [ "$1" = -u ] && [ "$2" = source-file ] && [ "$3" = - ]; then
+  commands=$(cat) || exit 1
+  case "$commands" in
+    *"{ kill-session -t "*) pause_cleanup ;;
+  esac
+  printf '%s\\n' "$commands" | ${quoteShellWord(tmux ?? "tmux")} "$@"
+  exit $?
 fi
 exec ${quoteShellWord(tmux ?? "tmux")} "$@"
 `

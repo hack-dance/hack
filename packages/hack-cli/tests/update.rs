@@ -69,6 +69,27 @@ fn standalone_refusals_precede_companion_discovery_or_backend_selection() {
 }
 
 #[test]
+fn a_renamed_copy_does_not_own_an_archive_companion() {
+    let f = Fixture::new();
+    let entry = f.path.join("hack-rust");
+    fs::copy(&f.binary, &entry).unwrap();
+    refuses(&f, &entry, "SHA256SUMS");
+    let sums = f.path.join("SHA256SUMS");
+    let row = |name: &str| format!("{}  {name}\n", "0".repeat(64));
+    fs::write(&sums, row("hack") + &row("hack-rust.bak")).unwrap();
+    refuses(&f, &entry, "renamed executable");
+    let list = row("hack") + &row("hack-rust") + &row("hack-lifecycle-supervisor");
+    fs::write(&sums, &list).unwrap();
+    f.script("hack-cli-compat", "exit 79");
+    refuses(&f, &entry, "renamed executable");
+    fs::remove_file(f.path.join("hack-cli-compat")).unwrap();
+    fs::remove_file(&sums).unwrap();
+    fs::write(f.path.join("linked"), list).unwrap();
+    std::os::unix::fs::symlink("linked", sums).unwrap();
+    refuses(&f, &entry, "renamed executable");
+}
+
+#[test]
 fn staged_protocol_is_available_without_the_compatibility_program() {
     use hack_lifecycle_supervisor::{HANDSHAKE, VERSION};
     let f = Fixture::new();

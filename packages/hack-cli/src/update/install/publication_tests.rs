@@ -62,6 +62,25 @@ impl Fixture {
             signal: AtomicUsize::new(0),
         }
     }
+    fn archive() -> Self {
+        let mut f = Self::new();
+        f.bin.set_file_name("hack-rust");
+        let assets = f.bin.with_file_name("assets");
+        fs::rename(&f.assets, &assets).unwrap();
+        f.assets = assets;
+        fs::write(&f.bin, b"old CLI").unwrap();
+        let sums = ["hack", "hack-rust", COMPILER, SUPERVISOR]
+            .map(|key| {
+                format!(
+                    "{}  {key}\n",
+                    digest(&fs::read(f.bin.with_file_name(key)).unwrap())
+                )
+            })
+            .concat();
+        fs::write(f.bin.with_file_name("SHA256SUMS"), sums).unwrap();
+        symlink(&f.bin, f.root.0.path().join("hack")).unwrap();
+        f
+    }
     fn req(&self) -> Request<'_> {
         Request {
             binary: &self.bin,
@@ -81,7 +100,14 @@ impl Fixture {
             .read_dir()
             .unwrap()
             .map(|e| e.unwrap().path())
-            .filter(|p| p != &self.assets)
+            .filter(|p| {
+                p != &self.assets
+                    && (self.bin.parent() != self.assets.parent()
+                        || p.file_name()
+                            .unwrap()
+                            .as_encoded_bytes()
+                            .starts_with(retention::BACKUP.as_bytes()))
+            })
             .collect()
     }
     fn stages(&self) -> Vec<PathBuf> {
@@ -184,6 +210,84 @@ fn split_install_publishes_cli_last_and_retains_a_v1_backup() {
 }
 
 #[test]
+fn archive_install_keeps_the_link_and_replaces_the_companion_before_the_cli() {
+    let f = Fixture::archive();
+    let companion = f.bin.with_file_name("hack");
+    let link = f.root.0.path().join("hack");
+    let inventory = Stamp::file(&f.bin.with_file_name("SHA256SUMS")).unwrap();
+    let cli = Stamp::file(&f.bin).unwrap();
+    let legacy = image_with(&[("hack", CLI), (COMPILER, CONFIG), (SUPERVISOR, PEER)]);
+    assert!(transaction::publish(&f.req(), legacy, |_| Ok(())).is_err());
+    cli.verify(&f.bin).unwrap();
+    let peer = Stamp::file(&companion).unwrap();
+    let mut compat = CLI.to_vec();
+    compat.extend_from_slice(b"# compatibility executable\n");
+    let release = || {
+        image_with(&[
+            ("hack-rust", CLI),
+            ("hack", &compat),
+            (COMPILER, CONFIG),
+            (SUPERVISOR, PEER),
+            ("assets/native/hack-vm-agent", b"guest"),
+        ])
+    };
+    let install = |abort: &str| {
+        transaction::publish(&f.req(), release(), |step| {
+            if step == "compat-published" {
+                assert_eq!(fs::read(&companion).unwrap(), compat);
+                assert_eq!(fs::read(&link).unwrap(), b"old CLI");
+                assert!(f.bin.with_file_name("hack.update.lock").exists());
+            }
+            if step == abort {
+                return Err("injected".into());
+            }
+            Ok(())
+        })
+    };
+    for cut in ["assets-displaced", "compat-published", "binary-published"] {
+        assert_eq!(install(cut).err().unwrap().message, "injected");
+        cli.verify(&f.bin).unwrap();
+        peer.verify(&companion).unwrap();
+        inventory
+            .verify(&f.bin.with_file_name("SHA256SUMS"))
+            .unwrap();
+        f.original();
+    }
+    let done = install("").unwrap();
+    let receipt: Value = serde_json::from_slice(&fs::read(done.manifest).unwrap()).unwrap();
+    assert_eq!(receipt["binary"], json!(f.bin));
+    assert_eq!(receipt["compat"], json!(companion));
+    assert_eq!(
+        fs::read(receipt["previousBinary"].as_str().unwrap()).unwrap(),
+        b"old CLI"
+    );
+    assert_eq!(
+        fs::read(receipt["previousCompat"].as_str().unwrap()).unwrap(),
+        b"hack"
+    );
+    assert_eq!(fs::read_link(&link).unwrap(), f.bin);
+    assert_eq!(fs::read(&link).unwrap(), CLI);
+    assert_eq!(fs::read(&companion).unwrap(), compat);
+    assert!(!f.bin.with_file_name(COMPAT).exists());
+    assert_eq!(
+        fs::read(f.assets.join("native/hack-vm-agent")).unwrap(),
+        b"guest"
+    );
+    inventory
+        .verify(&f.bin.with_file_name("SHA256SUMS"))
+        .unwrap();
+
+    // Repair can restore a missing companion but cannot follow a replacement link.
+    fs::remove_file(&companion).unwrap();
+    symlink(&f.bin, &companion).unwrap();
+    assert!(f.run(|_| Ok(())).is_err());
+    assert_eq!(fs::read_link(&companion).unwrap(), f.bin);
+    fs::remove_file(&companion).unwrap();
+    transaction::publish(&f.req(), release(), |_| Ok(())).unwrap();
+    assert_eq!(fs::read(&companion).unwrap(), compat);
+}
+
+#[test]
 fn interrupt_and_failure_restore_original_inodes_at_each_boundary() {
     for cut in [
         "staged",
@@ -274,33 +378,35 @@ fn replacement_after_download_or_during_staging_wins() {
 
 #[test]
 fn uncertain_rollback_keeps_every_displaced_file_and_never_overwrites_a_writer() {
-    let f = Fixture::new();
-    let err = f
-        .run(|step| {
-            if step == "binary-published" {
-                fs::write(&f.bin, b"new writer")?;
-                return Err("failure".into());
-            }
-            Ok(())
-        })
-        .err()
-        .unwrap();
-    assert!(err.message.contains("Rollback is uncertain"), "{err:?}");
-    assert_eq!(fs::read(&f.bin).unwrap(), b"new writer");
-    let saved = f.backups().pop().unwrap();
-    let raw: Value =
-        serde_json::from_slice(&fs::read(saved.join("manifest.json")).unwrap()).unwrap();
-    assert_eq!(raw["status"], "rollback-uncertain");
-    let stage = f.stages().pop().unwrap();
-    let parent = files::parent(&f.assets).unwrap();
-    retention::recover(&f.req(), &files::parent(&f.bin).unwrap(), &parent).unwrap();
-    retention::reclaim(&f.req(), &parent, true).unwrap();
-    assert_eq!(fs::read(stage.join("hack")).unwrap(), b"hack");
-    assert_eq!(fs::read(saved.join("hack")).unwrap(), b"hack");
-    assert_eq!(
-        fs::read(saved.join("assets/native/old")).unwrap(),
-        b"native"
-    );
+    for f in [Fixture::new(), Fixture::archive()] {
+        let prior = fs::read(&f.bin).unwrap();
+        let err = f
+            .run(|step| {
+                if step == "binary-published" {
+                    fs::write(&f.bin, b"new writer")?;
+                    return Err("failure".into());
+                }
+                Ok(())
+            })
+            .err()
+            .unwrap();
+        assert!(err.message.contains("Rollback is uncertain"), "{err:?}");
+        assert_eq!(fs::read(&f.bin).unwrap(), b"new writer");
+        let saved = f.backups().pop().unwrap();
+        let raw: Value =
+            serde_json::from_slice(&fs::read(saved.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(raw["status"], "rollback-uncertain");
+        let stage = f.stages().pop().unwrap();
+        let parent = files::parent(&f.assets).unwrap();
+        retention::recover(&f.req(), &files::parent(&f.bin).unwrap(), &parent).unwrap();
+        retention::reclaim(&f.req(), &parent, true).unwrap();
+        assert_eq!(fs::read(stage.join("hack")).unwrap(), prior);
+        assert_eq!(fs::read(saved.join("hack")).unwrap(), prior);
+        assert_eq!(
+            fs::read(saved.join("assets/native/old")).unwrap(),
+            b"native"
+        );
+    }
 }
 
 fn old_backup(f: &Fixture, phase: &str, when: &str) -> PathBuf {
@@ -348,27 +454,28 @@ fn links_into_old_backups_stop_cleanup_and_only_expired_receipts_are_reclaimed()
 #[test]
 fn recover_only_one_owned_displacement_and_stale_stage() {
     for ambiguous in [false, true] {
-        let f = Fixture::new();
-        let bin = files::parent(&f.bin).unwrap();
-        let stage = files::scratch(&bin, retention::STAGE).unwrap();
-        let foreign = files::scratch(&bin, retention::STAGE).unwrap();
-        let marker = retention::identity(&stage, &f.bin, false).unwrap();
-        stage.publish_json("stage.json", &marker, 4096).unwrap();
-        foreign.publish_json("stage.json", &marker, 4096).unwrap();
-        fs::remove_dir_all(&f.assets).unwrap();
-        let a = old_backup(&f, "assets-displaced", OLD);
-        let b = ambiguous.then(|| old_backup(&f, "assets-displaced", OLD));
-        let err = f.run(|_| Err("stop".into())).err().unwrap();
-        assert!(!stage.path().exists());
-        assert!(foreign.path().exists());
-        if let Some(other) = b {
-            assert!(err.message.contains("Multiple interrupted"));
-            assert!(a.join("assets/owned").exists() && other.join("assets/owned").exists());
-            assert!(!f.assets.exists());
-        } else {
-            assert_eq!(err.message, "stop");
-            assert_eq!(fs::read(f.assets.join("owned")).unwrap(), b"keep");
-            assert!(!a.join("assets").exists());
+        for f in [Fixture::new(), Fixture::archive()] {
+            let bin = files::parent(&f.bin).unwrap();
+            let stage = files::scratch(&bin, retention::STAGE).unwrap();
+            let foreign = files::scratch(&bin, retention::STAGE).unwrap();
+            let marker = retention::identity(&stage, &f.bin, false).unwrap();
+            stage.publish_json("stage.json", &marker, 4096).unwrap();
+            foreign.publish_json("stage.json", &marker, 4096).unwrap();
+            fs::remove_dir_all(&f.assets).unwrap();
+            let a = old_backup(&f, "assets-displaced", OLD);
+            let b = ambiguous.then(|| old_backup(&f, "assets-displaced", OLD));
+            let err = f.run(|_| Err("stop".into())).err().unwrap();
+            assert!(!stage.path().exists());
+            assert!(foreign.path().exists());
+            if let Some(other) = b {
+                assert!(err.message.contains("Multiple interrupted"));
+                assert!(a.join("assets/owned").exists() && other.join("assets/owned").exists());
+                assert!(!f.assets.exists());
+            } else {
+                assert_eq!(err.message, "stop");
+                assert_eq!(fs::read(f.assets.join("owned")).unwrap(), b"keep");
+                assert!(!a.join("assets").exists());
+            }
         }
     }
 }
@@ -398,49 +505,62 @@ fn packaged_split_release_crosses_the_real_publication_boundary() {
     use std::io::Seek;
     let archive_path = PathBuf::from(env::var_os("HACK_TEST_RELEASE_ARCHIVE").expect("archive"));
     let version = env::var("HACK_TEST_RELEASE_VERSION").expect("version");
-    let f = Fixture::new();
-    let mut file = Stamp::file(&archive_path)
-        .unwrap()
-        .open(&archive_path)
-        .unwrap();
-    let digest = archive::copy(&mut file, &mut io::sink(), &f.signal).unwrap();
-    file.rewind().unwrap();
-    eprintln!("testing release {version}, archive sha256 {digest}");
-    let temp = Temp::new().unwrap();
-    let image = archive::extract(file, &version, &temp.0, &f.signal).unwrap();
-    let expected =
-        ["hack-rust", "hack", COMPILER, SUPERVISOR].map(|name| image.files[name].digest.clone());
-    let req = Request {
-        version: &version,
-        ..f.req()
-    };
-    let done = transaction::publish(&req, image, |_| Ok(())).unwrap();
-    assert!(done.warnings.is_empty());
-    let receipt: Value = serde_json::from_slice(&fs::read(&done.manifest).unwrap()).unwrap();
-    assert_eq!(receipt["status"], "complete");
-    for ((name, field), hash) in [
-        ("hack", "installedSha256"),
-        (COMPAT, "installedCompatSha256"),
-        (COMPILER, "installedCompilerSha256"),
-        (SUPERVISOR, "installedSupervisorSha256"),
-    ]
-    .into_iter()
-    .zip(expected)
-    {
-        let path = f.bin.with_file_name(name);
-        let installed = files::Verified {
-            stamp: Stamp::file(&path).unwrap(),
-            digest: hash,
+    for f in [Fixture::new(), Fixture::archive()] {
+        let archived = f.bin.ends_with("hack-rust");
+        let previous = fs::read(&f.bin).unwrap();
+        let mut file = Stamp::file(&archive_path)
+            .unwrap()
+            .open(&archive_path)
+            .unwrap();
+        let digest = archive::copy(&mut file, &mut io::sink(), &f.signal).unwrap();
+        file.rewind().unwrap();
+        eprintln!("testing release {version}, archive sha256 {digest}");
+        let temp = Temp::new().unwrap();
+        let image = archive::extract(file, &version, &temp.0, &f.signal).unwrap();
+        let expected = ["hack-rust", "hack", COMPILER, SUPERVISOR]
+            .map(|name| image.files[name].digest.clone());
+        let req = Request {
+            version: &version,
+            ..f.req()
         };
-        installed.verify(&path, &f.signal).unwrap();
-        assert_eq!(receipt[field], installed.digest);
+        let done = transaction::publish(&req, image, |_| Ok(())).unwrap();
+        assert!(done.warnings.is_empty());
+        let receipt: Value = serde_json::from_slice(&fs::read(&done.manifest).unwrap()).unwrap();
+        assert_eq!(receipt["status"], "complete");
+        for ((name, field), hash) in [
+            (
+                if archived { "hack-rust" } else { "hack" },
+                "installedSha256",
+            ),
+            (
+                if archived { "hack" } else { COMPAT },
+                "installedCompatSha256",
+            ),
+            (COMPILER, "installedCompilerSha256"),
+            (SUPERVISOR, "installedSupervisorSha256"),
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            let path = f.bin.with_file_name(name);
+            let installed = files::Verified {
+                stamp: Stamp::file(&path).unwrap(),
+                digest: hash,
+            };
+            installed.verify(&path, &f.signal).unwrap();
+            assert_eq!(receipt[field], installed.digest);
+        }
+        assert_eq!(fs::read(f.assets.join("custom")).unwrap(), b"user");
+        assert_eq!(
+            fs::read(done.manifest.parent().unwrap().join("hack")).unwrap(),
+            previous
+        );
+        assert!(f.stages().is_empty());
+        if archived {
+            assert_eq!(fs::read_link(f.root.0.path().join("hack")).unwrap(), f.bin);
+            assert!(!f.bin.with_file_name(COMPAT).exists());
+        }
     }
-    assert_eq!(fs::read(f.assets.join("custom")).unwrap(), b"user");
-    assert_eq!(
-        fs::read(done.manifest.parent().unwrap().join("hack")).unwrap(),
-        b"hack"
-    );
-    assert!(f.stages().is_empty());
 }
 
 #[test]

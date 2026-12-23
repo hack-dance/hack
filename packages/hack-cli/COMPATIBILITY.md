@@ -198,7 +198,9 @@ Compose projects with images or local builds support installer registry prefligh
 shared cache fingerprints, named volumes, shared network preflight, contract
 migration, legacy literal cleanup, profiles, dependency waits, attached logs,
 detached up and verified shutdown. Local Compose `up`, `down` and `restart`
-support JSON progress and cancellation.
+support JSON progress and cancellation. For an attached `up`, Hack sends
+Ctrl-C to the Docker client and waits for Compose to finish shutdown. A
+second Ctrl-C reaches the same client. The command exits with status 130.
 
 These commands and one-off runs accept explicit local ownership and apply
 `localDirectories` on literal binds. Compose startup and one-off runs can create

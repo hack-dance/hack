@@ -18,13 +18,24 @@ use std::{
 pub(super) struct Export {
     backup: PathBuf,
     manifest: Manifest,
+    schema: &'static str,
 }
 impl Export {
+    fn new(backup: PathBuf, manifest: Manifest) -> Self {
+        Self {
+            backup,
+            manifest,
+            schema: "hack.data-export.v1",
+        }
+    }
+    /// Report the manifest as `manifest.json` records it. Serialize the types
+    /// directly: a `json!` value would sort every key.
+    fn document(&self) -> impl Serialize {
+        output::success_document(self)
+    }
     pub fn show(&self, machine: bool) -> io::Result<ExitCode> {
         if machine {
-            output::result(
-                json!({"schema":"hack.data-export.v1","backup":&self.backup,"manifest":&self.manifest}),
-            )?;
+            output::json(self.document())?;
         } else {
             let n = self.manifest.volumes.len();
             let mut lines = vec![if n == 0 {
@@ -268,10 +279,7 @@ impl Partial {
         if self.parent.sync().is_err() || self.sync.iter().any(|v| v.sync_all().is_err()) {
             return Err(Failure::new("E_UNEXPECTED",format!("The backup at {} is complete but its durability could not be confirmed: the rename that published it could not be flushed to disk. Check the file system, then use the backup or export again.",self.backup.display())).detail(json!({"backup":self.backup,"published":true,"durable":false})));
         }
-        Ok(Export {
-            backup: self.backup,
-            manifest,
-        })
+        Ok(Export::new(self.backup, manifest))
     }
 }
 
@@ -335,4 +343,33 @@ pub(super) fn run(
         skipped,
     };
     partial.publish(session, &owned, manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key order here is the TypeScript CLI's, for both documents.
+    #[test]
+    fn the_report_embeds_the_manifest_exactly_as_it_is_stored() {
+        let expected = concat!(
+            r#"{"schema":"hack.data-backup.v1","project":"demo","branch":null,"#,
+            r#""composeProjectSha256":"p","createdAt":"t","hackVersion":"5.0.0","#,
+            r#""helperImage":"helper","digestAlgorithm":"hack.tree-digest.v1","#,
+            r#""volumes":[{"key":"data","nameSha256":"n","driver":"local","#,
+            r#""labelsSha256":{"com.docker.compose.project":"p","com.docker.compose.volume":"v"},"#,
+            r#""file":"data.tar","tarBytes":10240,"tarSha256":"s","entries":9,"#,
+            r#""excludedSockets":1,"contentDigest":"c"}],"#,
+            r#""skipped":[{"key":"other","reason":"foreign"},{"key":"shared","reason":"external"}]}"#,
+        );
+        let manifest: Manifest = serde_json::from_str(expected).unwrap();
+        assert_eq!(serde_json::to_string(&manifest).unwrap(), expected);
+        let export = Export::new("/backups/demo".into(), manifest);
+        assert_eq!(
+            serde_json::to_string(&export.document()).unwrap(),
+            format!(
+                r#"{{"ok":true,"data":{{"backup":"/backups/demo","manifest":{expected},"schema":"hack.data-export.v1"}}}}"#
+            )
+        );
+    }
 }

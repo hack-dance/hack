@@ -102,6 +102,7 @@ fn pane(path: &Path) -> Option<ExitCode> {
     let exit = child::pump(
         &mut task,
         signal,
+        child::Stop::Persistent,
         child::Output::Separate,
         &mut journal,
         &mut Tail::default(),

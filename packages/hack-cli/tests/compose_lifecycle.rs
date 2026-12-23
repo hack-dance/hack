@@ -1061,6 +1061,105 @@ fn scoped_build_inspection_is_private_and_warns_once_before_dispatch() {
 }
 
 #[test]
+fn attached_compose_owns_slow_shutdown_and_receives_a_second_interrupt() {
+    for (initial, repeat) in [
+        (libc::SIGINT, false),
+        (libc::SIGINT, true),
+        (libc::SIGTERM, true),
+    ] {
+        let f = change_fixture();
+        f.script("hack-cli-compat", "touch \"$HOME/replayed\";exit 42");
+        f.script(
+            "docker",
+            &START_CLIENT.replace(
+                "test -f .internal/compose.env.override.yml.lock || exit 82",
+                r#"stopping=0
+                interrupt() {
+                    if test "$stopping" = 1;then
+                        echo forced > "$HOME/result"
+                        exit 42
+                    fi
+                    stopping=1
+                    touch "$HOME/stopping"
+                }
+                trap interrupt INT TERM
+                echo 'compose interrupt listener' >&2
+                while test "$stopping" = 0;do sleep .1;done
+                i=0
+                while test "$i" -lt 40;do sleep .1;i=$((i+1));done
+                echo graceful > "$HOME/result"
+                exit 0"#,
+            ),
+        );
+        let mut tty = pty::Pty::spawn(&mut attached(&f));
+        tty.until(|p| p.sent("compose interrupt listener"));
+        if initial == libc::SIGINT {
+            tty.send(b"\x03");
+        } else {
+            // SAFETY: the harness owns this unreaped foreground process.
+            assert_eq!(unsafe { libc::kill(tty.child.id() as i32, initial) }, 0);
+        }
+        tty.until(|_| f.path.join("stopping").is_file());
+        if repeat {
+            tty.send(b"\x03");
+        }
+        tty.expect_exit(128 + initial);
+        assert!(tty.sent("Project startup interrupted."));
+        assert_eq!(
+            fs::read_to_string(f.path.join("result")).unwrap().trim(),
+            if repeat { "forced" } else { "graceful" }
+        );
+        assert!(!f.path.join("replayed").exists());
+        assert_eq!(trace(&f).matches(" up --no-deps web").count(), 1);
+    }
+}
+
+#[test]
+fn attached_output_loss_stops_the_client_without_signalling_its_plugin_twice() {
+    let f = change_fixture();
+    f.script(
+        "docker",
+        &START_CLIENT.replace(
+            "test -f .internal/compose.env.override.yml.lock || exit 82",
+            r#"(
+                trap 'touch "$HOME/direct-signal";exit 0' TERM
+                touch "$HOME/plugin"
+                i=0
+                while test ! -f "$HOME/finish" && test "$i" -lt 160;do
+                    sleep .05
+                    i=$((i+1))
+                done
+            ) &
+            plugin=$!
+            stop() {
+                sleep 1
+                touch "$HOME/finish"
+                wait "$plugin"
+                touch "$HOME/stopped"
+                exit 0
+            }
+            trap stop TERM
+            while test ! -f "$HOME/plugin";do sleep .05;done
+            echo 'web  | foreground output'
+            wait "$plugin" || :
+            exit 92"#,
+        ),
+    );
+    let mut child = attached(&f)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(f.path.join("stopped").exists());
+    assert!(!f.path.join("direct-signal").exists());
+    assert_eq!(trace(&f).matches(" up --no-deps web").count(), 1);
+}
+
+#[test]
 fn attached_session_restores_terminal_on_ctrl_c_and_child_failure() {
     for interrupt in [true, false] {
         let f = change_fixture();

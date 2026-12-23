@@ -5,15 +5,17 @@ use crate::saved::Directory;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::File,
     io::{self, BufReader, Read, Seek, Write},
+    path::Path,
     sync::atomic::AtomicUsize,
 };
 
 const LAYOUT: &str = "Unsafe release archive layout; installation unchanged.";
 const INVENTORY: &str = "Invalid release checksum inventory; installation unchanged.";
 const PAYLOAD: &str = "Release payload checksum mismatch; installation unchanged.";
+const MAX_INVENTORY: u64 = 16 * 1024 * 1024;
 
 pub(super) struct Piece {
     pub file: File,
@@ -54,13 +56,13 @@ pub(super) fn copy(
     Ok(format!("{:x}", hack_runtime_core::Hex(hash.finalize())))
 }
 
-fn verify(files: &BTreeMap<String, Piece>, list: &str) -> Result<()> {
-    let mut names = BTreeSet::new();
+fn inventory(list: &str) -> Result<BTreeMap<&str, &str>> {
+    let mut names = BTreeMap::new();
     for line in list.trim().split('\n') {
         let (digest, name) = line.split_once("  ").ok_or(INVENTORY)?;
         if !valid(name)
             || name == "SHA256SUMS"
-            || !names.insert(name)
+            || names.insert(name, digest).is_some()
             || digest.len() != 64
             || !digest
                 .bytes()
@@ -68,15 +70,46 @@ fn verify(files: &BTreeMap<String, Piece>, list: &str) -> Result<()> {
         {
             return Err(INVENTORY.into());
         }
+    }
+    if !names.contains_key("hack") {
+        return Err("Release checksum inventory omits hack; installation unchanged.".into());
+    }
+    Ok(names)
+}
+
+// The extracted manifest identifies the layout even after a repair, when
+// the original digests may be stale. Verify new bytes only from the download.
+pub(in crate::update) fn installed(exe: &Path) -> bool {
+    fn inspect(exe: &Path) -> Result<bool> {
+        if super::files::present(&exe.with_file_name("hack-cli-compat"))?.is_some() {
+            return Ok(false);
+        }
+        let path = exe.with_file_name("SHA256SUMS");
+        let stamp = super::Stamp::file(&path)?;
+        let mut list = String::new();
+        let len = stamp
+            .open(&path)?
+            .take(MAX_INVENTORY + 1)
+            .read_to_string(&mut list)?;
+        stamp.verify(&path)?;
+        if len as u64 > MAX_INVENTORY {
+            return Ok(false);
+        }
+        let names = inventory(&list)?;
+        Ok(names.contains_key("hack-rust") && names.contains_key(crate::installation::SUPERVISOR))
+    }
+    inspect(exe).unwrap_or(false)
+}
+
+fn verify(files: &BTreeMap<String, Piece>, list: &str) -> Result<()> {
+    let names = inventory(list)?;
+    for (&name, &digest) in &names {
         let file = files
             .get(name)
             .ok_or("Release payload is incomplete; installation unchanged.")?;
         if file.digest != digest {
             return Err(PAYLOAD.into());
         }
-    }
-    if !names.contains("hack") {
-        return Err("Release checksum inventory omits hack; installation unchanged.".into());
     }
     if names.len() != files.len() {
         return Err(PAYLOAD.into());
@@ -125,7 +158,7 @@ pub(super) fn extract(
         } else if !kind.is_file() {
             return Err(LAYOUT.into());
         } else if name == "SHA256SUMS" {
-            if list.is_some() || entry.size() > 16 * 1024 * 1024 {
+            if list.is_some() || entry.size() > MAX_INVENTORY {
                 return Err(INVENTORY.into());
             }
             let mut body = String::new();

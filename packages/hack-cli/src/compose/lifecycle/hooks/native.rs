@@ -491,6 +491,7 @@ impl Session {
             let code = child::pump(
                 &mut task,
                 signal,
+                child::Stop::Forward,
                 self.output,
                 &mut journal,
                 &mut tail,

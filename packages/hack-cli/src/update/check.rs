@@ -28,13 +28,15 @@ fn writable(path: &Path) -> bool {
     unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
 }
 
-fn assets() -> Option<PathBuf> {
+fn assets(exe: &Path) -> Option<PathBuf> {
     let path = settings::var("HACK_ASSETS_DIR")?;
-    if path.is_empty() {
-        settings::absolute(&settings::home()?.join("assets"))
-    } else {
-        settings::absolute(Path::new(&path))
+    if !path.is_empty() {
+        return settings::absolute(Path::new(&path));
     }
+    if crate::launcher::archive_entry(exe) {
+        return settings::absolute(&exe.with_file_name("assets"));
+    }
+    settings::absolute(&settings::home()?.join("assets"))
 }
 
 #[derive(Serialize)]
@@ -55,10 +57,19 @@ pub(super) struct Status<'a> {
 }
 
 pub(super) fn run(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
-    let target = Target::current()?;
     let machine = cmd.flag("json");
+    let Some(target) = Target::current() else {
+        return Some(refuse(
+            machine,
+            format!(
+                "Unsupported platform/arch: {}/{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        ));
+    };
     let repair = cmd.flag("repair");
-    if !writable(exe) || !writable(exe.parent()?) {
+    if !writable(exe) || !exe.parent().is_some_and(writable) {
         return Some(refuse(
             machine,
             format!(
@@ -67,7 +78,13 @@ pub(super) fn run(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> 
             ),
         ));
     }
-    let dir = assets()?;
+    let Some(dir) = assets(exe) else {
+        return Some(refuse(
+            machine,
+            "Cannot resolve the update assets directory. Check HACK_ASSETS_DIR and HACK_HOME."
+                .into(),
+        ));
+    };
     let signals = match QuitSignals::listen() {
         Ok(s) => s,
         Err(e) => return Some(Err(e)),

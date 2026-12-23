@@ -1,6 +1,6 @@
 //! Authenticated metadata names the digest. Only a complete, verified
 //! inventory can proceed to platform and companion validation.
-mod archive;
+pub(super) mod archive;
 #[cfg(test)]
 mod tests;
 mod transfer;

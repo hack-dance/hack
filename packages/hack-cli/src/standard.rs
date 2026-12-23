@@ -771,7 +771,9 @@ pub(crate) fn binary(exe: &Path, identity: &str) -> Option<PathBuf> {
             }
             settings::absolute(Path::new(&path))?
         }
-        _ if dir.ends_with("bin") => dir.parent()?.join("assets"),
+        _ if dir.ends_with("bin") && !crate::launcher::archive_entry(exe) => {
+            dir.parent()?.join("assets")
+        }
         _ => dir.join("assets"),
     };
     release_binary(

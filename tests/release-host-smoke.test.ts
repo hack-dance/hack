@@ -152,6 +152,7 @@ test("the rehearsal qualifies all publishing hosts and retains packages without 
     jobs: Record<string, Job>;
   };
   expect(workflow.on.pull_request.paths).toContain("scripts/build-release.ts");
+  expect(workflow.on.pull_request.paths).toContain("scripts/build-rust-cli.ts");
   expect(workflow.on.pull_request.paths).toContain("scripts/setup-cli-zig.sh");
   expect(workflow.on.pull_request.paths).toContain(
     "scripts/setup-linux-release.sh"

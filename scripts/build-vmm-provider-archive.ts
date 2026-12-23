@@ -1072,11 +1072,10 @@ export function buildLibkrunFromSource(opts: {
       "-C link-arg=-fuse-ld=lld -C link-arg=-Wl,-strip-debug",
       remap,
     ].join(" "),
-    // On Darwin, stripping after link can drop the four-byte pad between
-    // an odd indirect-symbol table and the 64-bit string pool. The library
-    // still signs, but dyld rejects it. Keep the linker's layout. This
-    // does not enable debug info or change the embedded Linux init blob.
-    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: `${remap} -Cstrip=none`,
+    // Darwin's linker can record absolute Rust toolchain paths in its OSO
+    // debug map even without debug info. Omit it at link time. Stripping
+    // afterward can drop the padding dyld needs before the string table.
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: `${remap} -Cstrip=none -C link-arg=-Wl,-S`,
     CARGO_INCREMENTAL: "0",
   });
   for (const key of [

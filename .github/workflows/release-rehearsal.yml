@@ -13,6 +13,7 @@ on:
     paths:
       - ".github/workflows/release-rehearsal.yml"
       - "scripts/build-release.ts"
+      - "scripts/build-rust-cli.ts"
       - "scripts/setup-cli-zig.sh"
       - "scripts/setup-linux-release.sh"
       - "scripts/update-homebrew-tap.ts"
@@ -25,7 +26,8 @@ jobs:
   build:
     name: Stable package (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Intel covers setup, the 30-minute Rust CLI limit and package checks.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 45 || 30 }}
     strategy:
       fail-fast: false
       matrix:

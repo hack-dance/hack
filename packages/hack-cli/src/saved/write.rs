@@ -28,7 +28,6 @@ enum Mode {
     Private,
     Secret { new: bool },
     NewRecord,
-    Exclude(u32),
     PublicBind { new: bool },
     Shared(Option<(u32, u32)>),
     NewShared,
@@ -340,17 +339,19 @@ impl Directory {
         )
     }
 
-    /// Retain the permission bits of Git’s existing ignore file.
+    /// Retain Git's file mode and group. Never overwrite a late creation.
     pub(crate) fn replace_exclude(
         &self,
         bytes: &[u8],
-        mode: u32,
+        prior: Option<(u32, u32)>,
         validate: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        if !matches!(mode, 0o600 | 0o644) {
-            return Err(invalid());
-        }
-        self.replace_mode(c"exclude", bytes, Mode::Exclude(mode), validate)
+        let mode = match prior {
+            Some((0o600 | 0o640 | 0o644, _)) => Mode::Shared(prior),
+            None => Mode::NewShared,
+            _ => return Err(invalid()),
+        };
+        self.replace_mode(c"exclude", bytes, mode, validate)
     }
 
     /// The address record is shared with the global stack. A new file
@@ -516,7 +517,7 @@ impl Directory {
                 Mode::Shared(Some((_, group))) if file.metadata()?.gid() != group => {
                     return Err(invalid());
                 }
-                Mode::Exclude(bits) | Mode::Shared(Some((bits, _))) => {
+                Mode::Shared(Some((bits, _))) => {
                     file.set_permissions(std::fs::Permissions::from_mode(bits))?;
                 }
             }

@@ -1,5 +1,6 @@
 //! Run one global startup under the shared proxy lock. Once the first
 //! setting or generation is written, all failures stay with this owner.
+mod bind;
 pub(super) mod install;
 mod logging;
 mod ready;
@@ -221,7 +222,10 @@ impl Runner<'_> {
                     .args(["up", "-d", "--remove-orphans"]),
             )?;
         if status != 0 {
-            return Err(Problem::child(status, "hack global up failed"));
+            return Err(match service {
+                Service::Proxy => self.refused_proxy(status),
+                Service::Logging => Problem::child(status, "hack global up failed"),
+            });
         }
         Ok(())
     }

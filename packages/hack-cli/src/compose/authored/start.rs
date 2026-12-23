@@ -6,7 +6,7 @@ mod oneoff;
 pub(super) mod render;
 use super::{
     Client, Engine, Error, Result, compose, hooks,
-    inventory::{self, Observation, Purpose},
+    inventory::{self, Inspection, Observation, Purpose},
     routes, stop,
 };
 use crate::{
@@ -486,13 +486,23 @@ impl Start {
                     .budget
                     .clamp(Duration::from_secs(15), Duration::from_secs(60))
         };
-        let check = |writer: &Mutation, engine: &Engine, end: Instant| -> Result<Observation> {
+        let inspect = |writer: &Mutation,
+                       engine: &Engine,
+                       end: Instant,
+                       retrying: &BTreeSet<String>|
+         -> Result<Inspection> {
             writer.check().ok_or(Error::State)?;
             current(engine).ok_or(Error::State)?;
-            let state = inventory::read(engine, Purpose::Strict, end).map_err(Error::effect)?;
+            let state = inventory::read_pair(engine, Purpose::Strict, end, retrying)
+                .map_err(Error::effect)?;
             current(engine).ok_or(Error::State)?;
             writer.check().ok_or(Error::State)?;
             Ok(state)
+        };
+        let check = |writer: &Mutation, engine: &Engine, end: Instant| -> Result<Observation> {
+            inspect(writer, engine, end, &BTreeSet::new())?
+                .settled()
+                .map_err(Error::effect)
         };
         let first = check(writer, &engine, until())?;
         let mut routed = if g.projection_id.is_some() {
@@ -570,12 +580,28 @@ impl Start {
         if !stop::child_once(&mut child, cmd.flag("json"), deadline, signal).unwrap_or(false) {
             return Err(Error::Startup);
         }
+        let retrying = self.retrying_services(g);
+        let mut transient = false;
         loop {
             if Instant::now() >= deadline {
+                // Recheck a torn read once for diagnosis only. A container
+                // still in restart backoff remains unready.
+                if transient
+                    && matches!(
+                        inspect(writer, &engine, until(), &retrying).map_err(after_start)?,
+                        Inspection::Transient
+                    )
+                {
+                    return Err(after_start(Error::EffectOwnership));
+                }
                 return Err(Error::Startup);
             }
-            let observed = check(writer, &engine, deadline).map_err(after_start)?;
-            if self.ready(g, &observed)? {
+            let observed = inspect(writer, &engine, deadline, &retrying).map_err(after_start)?;
+            transient = matches!(observed, Inspection::Transient);
+            if let Inspection::Settled(state) = observed
+                && self.ready(g, &state)?
+                && Instant::now() < deadline
+            {
                 break;
             }
             std::thread::sleep(
@@ -668,6 +694,17 @@ impl Start {
             .started(&proposal, || current(&engine))
             .ok_or_else(|| after_start(Error::State))
             .map(|()| 0)
+    }
+
+    fn retrying_services(&self, g: &Generation) -> BTreeSet<String> {
+        use hack_config_compiler::process::Restart;
+        if g.networks.len() != 1 || g.networks.get(&format!("{}_default", g.name)) != Some(&false) {
+            return BTreeSet::new();
+        }
+        self.graph.plan.services.iter().filter(|(name, work)| {
+            g.workloads.contains_key(name.as_str())
+                && matches!(work.restart, Some(Restart::OnFailure { max_retries }) if max_retries != Some(0))
+        }).map(|(name, _)| name.clone()).collect()
     }
 
     fn ready(&self, g: &Generation, observed: &Observation) -> Result<bool> {

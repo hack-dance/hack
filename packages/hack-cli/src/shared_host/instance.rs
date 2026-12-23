@@ -219,9 +219,6 @@ impl Helpers {
         let Some(state) = &self.0 else {
             return cleanup();
         };
-        if state.keep.get() {
-            return true;
-        }
         let Some(operation) = state.operation.take() else {
             return true;
         };
@@ -243,6 +240,11 @@ impl Helpers {
                 }
                 if !cleanup() {
                     return Ok(false);
+                }
+                // An uncertain Compose stop retains the helper claims. Its
+                // own lifecycle session still needs the checked cleanup above.
+                if state.keep.get() {
+                    return Ok(true);
                 }
                 stamp.valid()?;
                 if let Some(known) = expected

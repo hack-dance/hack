@@ -45,11 +45,28 @@ case "$*" in
     *' up -d'*)
         test -f "$HACK_HOME/caddy/docker-compose.yml"
         exit 37 ;;
+    # The container left by a refused port. Neither frontend may remove it
+    # before reading why Docker could not start it.
+    'ps --all '*label=com.docker.compose.service=caddy*)
+        if [ -n "$BOUND" ] && [ ! -e "$HACK_HOME/removed" ];then echo "$CADDY";fi ;;
+    'inspect --format {{.State.Error}} '*) echo "$BOUND" ;;
+    'inspect --type container --format '*.State.Error*" $CADDY")
+        printf '{"id":"%s","status":"created","started":"0001-01-01T00:00:00Z","error":"%s","project":"hack-dev-proxy","service":"caddy","oneoff":"False","dir":"%s/caddy"}\n' "$CADDY" "$BOUND" "$HACK_HOME" ;;
+    "rm $CADDY") touch "$HACK_HOME/removed" ;;
+    'rm '*) exit 90 ;;
     *) exit 0 ;;
 esac
 DOCKER
 chmod 700 "$HOME/bin/docker"
-export IP ENGINE HACK_MUTAGEN_VERSION=fixture
+# No listener is visible here. The recorded error must be enough.
+for tool in ss lsof;do
+    printf '#!/bin/sh\nexit 1\n' >"$HOME/bin/$tool"
+    chmod 700 "$HOME/bin/$tool"
+done
+CADDY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+BOUND=
+export IP ENGINE BOUND CADDY HACK_MUTAGEN_VERSION=fixture
+hint='hack config set --global proxy.bind_address 127.0.0.1 && hack global install'
 # The same optional setup runs with Docker present. A removed mux must
 # stop the install before either frontend tries to change the networks.
 for tool in ref rust;do
@@ -64,15 +81,17 @@ for tool in ref rust;do
     if grep -Eq 'network create| up -d' "$HOME/trace";then exit 1;fi
     test ! -e "$HACK_HOME/caddy"
 done
-for variant in current dynamic create ipv6 logging;do
+for variant in current dynamic create ipv6 logging bound;do
     ENGINE=29
     IP=fixed
+    BOUND=
     initial='{}'
     case "$variant" in
         dynamic) ENGINE=24;IP=dynamic ;;
         create) IP=create ;;
         ipv6) initial='{"proxy":{"bind_address":"::1"}}' ;;
         logging) initial='{"logging":{"enabled":true},"proxy":{"bind_address":"127.0.0.1"}}' ;;
+        bound) BOUND='failed to bind host port 0.0.0.0:443/tcp: address already in use' ;;
     esac
     for tool in ref rust;do
         export HACK_HOME="$HOME/$variant-$tool"
@@ -86,6 +105,17 @@ for variant in current dynamic create ipv6 logging;do
         if [ "$exit_code" != 37 ];then tail -6 err|cut -c1-170;tail -7 "$HOME/trace";exit 1;fi
         test "$(grep -c 'mutagen not installed' out)" = 1
         test "$(grep -c ' up -d' "$HOME/trace")" = 1
+        # Name the setting only for a port, then remove only the container
+        # that never started. The failed start is never repeated.
+        if [ "$variant" = bound ];then
+            cat out err | grep -Fq 'could not start on ports 80 and 443'
+            cat out err | grep -Fq "$hint"
+            test "$(grep '^rm ' "$HOME/trace")" = "rm $CADDY"
+        else
+            cat out err | grep -Fq 'did not report a problem with ports 80 or 443'
+            if cat out err | grep -Fq "$hint";then exit 1;fi
+            if grep -q '^rm ' "$HOME/trace";then exit 1;fi
+        fi
         test ! -e "$HACK_HOME/.global-install-version"
         test -s "$HACK_HOME/caddy/Corefile"
         test "$(find "$HACK_HOME/schemas" -name '*.json'|wc -l)" = 4
@@ -103,5 +133,5 @@ for variant in current dynamic create ipv6 logging;do
     for path in caddy/Corefile caddy/docker-compose.yml schemas; do diff -qr "$a/$path" "$b/$path";done
     if [ "$variant" = logging ];then diff -qr "$a/logging" "$b/logging";fi
 done
-echo "Matched the installed files and retained the original proxy failure."
+echo "Matched the installed files, the port advice and the original proxy failure."
 PEER

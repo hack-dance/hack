@@ -40,6 +40,11 @@ pub(super) enum Output {
     Journal,
 }
 
+pub(super) enum Stop {
+    Forward,
+    Persistent,
+}
+
 pub(super) fn command(
     root: &Path,
     step: &CommandSpec,
@@ -61,6 +66,7 @@ pub(super) fn command(
 pub(super) fn pump(
     task: &mut Task,
     signal: &AtomicUsize,
+    stop: Stop,
     output: Output,
     journal: &mut Journal,
     tail: &mut Tail,
@@ -77,7 +83,10 @@ pub(super) fn pump(
     loop {
         let seen = signal.load(Ordering::Relaxed) as i32;
         if seen != 0 && stopping.is_none() {
-            task.signal_owned_group(seen);
+            match stop {
+                Stop::Forward => task.signal_owned_group(seen),
+                Stop::Persistent => task.terminate_group(Duration::from_secs(3)),
+            }
             stopping = Some(Instant::now());
         }
         if stopping.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(3)) {
@@ -94,8 +103,11 @@ pub(super) fn pump(
                 }
                 journal.append(if route { "stderr" } else { "stdout" }, line);
                 let dst = if route { &err } else { &out };
-                if let Some(dst) = dst {
-                    dst.write(format!("{line}\n").into_bytes())?;
+                if let Some(dst) = dst
+                    && let Err(error) = dst.write(format!("{line}\n").into_bytes())
+                    && interrupted_exit(signal).is_none()
+                {
+                    return Err(error);
                 }
                 Ok(())
             })
@@ -162,6 +174,7 @@ pub(super) fn run(
     let exit = pump(
         &mut task,
         scope.signal,
+        Stop::Forward,
         if scope.cmd.flag("json") {
             Output::Stderr
         } else {

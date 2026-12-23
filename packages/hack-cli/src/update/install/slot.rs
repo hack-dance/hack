@@ -30,10 +30,12 @@ impl Slot {
         backup: &Directory,
         image: &mut Image,
     ) -> Result<Self> {
-        let target = if key == "hack" {
-            req.binary.to_owned()
-        } else {
-            req.binary.with_file_name(key)
+        // The stage and backup always use installed names. The destination
+        // must match the pair the launcher will resolve after publication.
+        let target = match key {
+            "hack" => req.binary.to_owned(),
+            "hack-cli-compat" => crate::launcher::companion(req.binary),
+            _ => req.binary.with_file_name(key),
         };
         let name = part(std::path::Path::new(key))?;
         let previous = if present(&target)?.is_some() {

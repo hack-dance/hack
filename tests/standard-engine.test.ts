@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rename, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveNativeRuntimeSelection } from "../src/backends/native-runtime-client.ts";
 import { standardInvocationMode } from "../src/cli/runtime-engine-selection.ts";
@@ -7,6 +7,7 @@ import {
   chooseStandardEngine,
   observeNativeState,
 } from "../src/cli/standard-engine.ts";
+import { archiveEntry } from "../src/lib/archive-entry.ts";
 import { childEnvironment } from "../src/lib/child-environment.ts";
 import {
   sendOwnerSelection,
@@ -171,6 +172,27 @@ test("a moved home and retained run directories cannot prove absence", async () 
   }
 });
 
+test("an archive companion recognizes a missing Rust entry without mistaking another checksum for it", async () => {
+  const root = await mkdtemp("/tmp/hac-");
+  try {
+    const executable = join(root, "hack");
+    const entry = join(root, "hack-rust");
+    const sums = join(root, "SHA256SUMS");
+    const line = `${"a".repeat(64)}  hack-rust`;
+    expect(archiveEntry(executable)).toBeUndefined();
+    await Bun.write(sums, `${line}.bak\n`);
+    expect(archiveEntry(executable)).toBeUndefined();
+    await Bun.write(sums, `${line}\n`);
+    expect(archiveEntry(executable)).toBe(entry);
+    expect(archiveEntry(join(root, "hack-cli-compat"))).toBeUndefined();
+    await rm(sums);
+    await symlink("missing", sums);
+    expect(archiveEntry(executable)).toBe(entry);
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
 test("relocated bundle needs the release identity, complete payload and host support", async () => {
   const root = await mkdtemp("/tmp/heb-");
   try {
@@ -211,6 +233,23 @@ test("relocated bundle needs the release identity, complete payload and host sup
       `${Bun.SHA256.hash("hack-vm-agent", "hex")}  hack-vm-agent\n`
     );
     expect((await standardCapability(installation, yes)).kind).toBe("eligible");
+    // A split archive may itself be unpacked in a directory named bin.
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    const peer = join(bin, "hack");
+    await Bun.write(peer, "companion");
+    const entry = join(bin, "hack-rust");
+    await Bun.write(entry, "entry");
+    const link = join(root, "linked-cli");
+    await symlink(entry, link);
+    const adjacent = join(bin, "assets");
+    await rename(assets, adjacent);
+    for (const command of [peer, entry, link]) {
+      expect(
+        (await standardCapability({ executable: command, identity }, yes)).kind
+      ).toBe("eligible");
+    }
+    await rename(adjacent, assets);
     expect(
       (await standardCapability(installation, async () => "no")).kind
     ).toBe("vm_unavailable");

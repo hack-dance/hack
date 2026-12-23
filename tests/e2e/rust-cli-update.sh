@@ -28,7 +28,7 @@ export PATH="$HOME/bin:$PATH" HACK_DAEMON_AUTOSTART_DISABLE=1
 
 cat >/tmp/check.mjs <<'CHECK'
 
-import {existsSync,writeFileSync,mkdirSync,chmodSync,copyFileSync,unlinkSync,statSync} from "node:fs";
+import {existsSync,writeFileSync,mkdirSync,chmodSync,copyFileSync,unlinkSync,statSync,symlinkSync,readlinkSync} from "node:fs";
 import {strict as assert} from "node:assert";
 import {spawnSync} from "node:child_process";
 const root=process.cwd()+"/installation path";
@@ -80,6 +80,36 @@ compare("hack",0o700,{HACK_CANDIDATE_ENTRYPOINT:"hack-next"},[check,observe]);
 compare("hack",0o500,{},[check,observe]);
 console.log("offline checks",count);assert.equal(count,41);
 
+// Local-bin points into the archive. Only the Rust entry can publish this pair.
+const archive=root+"/archive",rust=archive+"/hack-rust",peer=archive+"/hack";
+const link=root+"/hack";
+mkdirSync(archive);
+copyFileSync("/opt/rust/hack",rust);
+chmodSync(rust,0o700);
+symlinkSync(rust,link);
+assert.match(exec(link,check).stdout.error,/renamed executable/);
+const sums=["hack-rust","hack","hack-lifecycle-supervisor","hack-config-compiler"]
+  .map(name=>"0".repeat(64)+"  "+name+"\n").join("");
+writeFileSync(archive+"/SHA256SUMS",sums);
+copyFileSync("/opt/ref/hack",peer);
+chmodSync(peer,0o700);
+for(const args of [check,[...check,"--repair"]]){
+  assert.match(exec(link,args).stdout.error,/Network unavailable/);
+  assert.match(exec(peer,args).stdout.error,/hack-rust entry point/);
+}
+unlinkSync(rust);
+assert.match(exec(peer,["--json","--repair","--yes"]).stdout.error,/hack-rust entry point/);
+assert(!existsSync(rust));
+copyFileSync("/opt/rust/hack",rust);
+chmodSync(rust,0o700);
+unlinkSync(peer);
+const invalid=exec(link,[...check,"--repair"],{HACK_ASSETS_DIR:"bad\npath"});
+assert.equal(invalid.code,1);
+assert.match(invalid.stdout.error,/HACK_ASSETS_DIR/);
+assert.match(exec(link,[...check,"--repair"]).stdout.error,/Network unavailable/);
+assert.equal(readlinkSync(link),rust);
+assert(!existsSync(archive+"/hack-cli-compat"));
+console.log("archive checks and repair reached release lookup offline");
 
 CHECK
 /opt/bun --no-install /tmp/check.mjs

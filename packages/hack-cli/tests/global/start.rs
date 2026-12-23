@@ -63,13 +63,28 @@ case "$1" in
     if test -e "$HOME/churn";then touch "$HOME/replaced";fi ;;
  ps)
     case "$*" in
+      *--all*"com.docker.compose.service=caddy"*)
+        # Each file in caddies/ is the inspect record of the container it names.
+        if test -e "$HOME/blind";then exit 1;fi
+        for file in "$HOME"/caddies/*;do
+            if ! test -e "$file";then continue;fi
+            case "$*" in *status=created*) if ! grep -q '"status":"created"' "$file";then continue;fi ;; esac
+            echo "${file##*/}"
+        done ;;
       *"com.docker.compose.service=caddy"*) if test -e "$HOME/replaced";then echo aaaaaaaaaaaa;else echo "$id";fi ;;
       *"project=hack-logging"*)
         if test -e "$HOME/previous";then printf 'aaaaaaaaaaaa\t%s/global/logging\nbbbbbbbbbbbb\t%s/other/logging\n' "$HOME" "$HOME";fi ;;
     esac ;;
  inspect)
-    if test "$2" = --type;then
+    if test "$2" = --format && test "$3" = '{{.State.Error}}';then
+      shift 3
+      for id;do sed 's/.*"error":"\([^"]*\)".*/\1/' "$HOME/caddies/$id";done
+    elif test "$2" = --type;then
       case "$5" in
+         *.State.Error*)
+            shift 5
+            for id;do cat "$HOME/caddies/$id";done
+            if test -e "$HOME/late";then mv "$HOME/late" "$HOME/caddies/$id";fi ;;
          *'range .NetworkSettings.Networks'*) echo 192.0.2.2 ;;
          *) printf '{"id":"%s","running":true,"project":"hack-dev-proxy","service":"caddy","networks":{"test":{"IPAddress":"192.0.2.2"}},"ports":{}}\n' "$id" ;;
       esac
@@ -79,10 +94,20 @@ case "$1" in
       echo '[]'
     fi ;;
  stop) test "$#" = 2 && test "$2" = aaaaaaaaaaaa || exit 8; touch "$HOME/confirmed" ;;
+ rm)
+    test "$#" = 2
+    if test -e "$HOME/held";then exit 1;fi
+    rm "$HOME/caddies/$2" ;;
  cp) exit 1 ;;
 esac
 "#);
     f.script("getent", "exit 4");
+    for tool in ["ss", "lsof"] {
+        f.script(
+            tool,
+            r#"if test -e "$HOME/listeners";then cat "$HOME/listeners";else exit 1;fi"#,
+        );
+    }
     f
 }
 fn invoke(f: &Fixture, exe: &Path, args: &[&str]) -> (i32, Value) {
@@ -91,6 +116,7 @@ fn invoke(f: &Fixture, exe: &Path, args: &[&str]) -> (i32, Value) {
         .command_at(exe)
         .env("HACK_HOME", f.path.join("global"))
         .env("HACK_ENV_SECRET_KEY", "test-marker-only")
+        .env("HACK_HOST_PROBES_DISABLE", "0")
         .args(["--no-interactive", "global", "up", "--json"])
         .args(args)
         .output()
@@ -160,6 +186,267 @@ fn startup_never_replays_a_failed_or_ambiguous_proxy() {
         settled(&f);
         fs::remove_file(path).unwrap();
     }
+}
+
+const IN_USE: &str = "failed to bind host port 0.0.0.0:443/tcp: address already in use";
+const HINT: &str = "hack config set --global proxy.bind_address 127.0.0.1 && hack global install";
+
+fn record(f: &Fixture, id: &str, status: &str, error: &str) -> Value {
+    let started = if status == "created" {
+        "0001-01-01T00:00:00Z"
+    } else {
+        "2026-12-22T01:02:03Z"
+    };
+    serde_json::json!({
+        "id": id, "status": status, "started": started, "error": error,
+        "project": "hack-dev-proxy", "service": "caddy", "oneoff": "False",
+        "dir": f.path.join("global/caddy"),
+    })
+}
+/// Replace the containers left by the simulated Compose failure.
+fn leave(f: &Fixture, records: &[Value]) {
+    let dir = f.path.join("caddies");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    for record in records {
+        let id = record["id"].as_str().unwrap();
+        fs::write(dir.join(id), format!("{record}\n")).unwrap();
+    }
+}
+fn remaining(f: &Fixture) -> Vec<String> {
+    let mut ids = fs::read_dir(f.path.join("caddies"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+fn removals(f: &Fixture) -> Vec<String> {
+    ops(f)
+        .lines()
+        .filter(|l| l.starts_with("rm"))
+        .map(String::from)
+        .collect()
+}
+/// One failed start keeps its exit status, code and stage. Nothing replays it.
+fn refused(f: &Fixture) -> String {
+    let (exit, data) = invoke(f, &f.binary, &["--no-logging"]);
+    assert_eq!(exit, 7, "{data}");
+    assert_eq!(data["error"]["code"], "E_GLOBAL_INFRA_DOWN");
+    assert_eq!(data["error"]["detail"]["failedStage"], "routing");
+    let calls = ops(f);
+    assert_eq!(calls.matches(" up -d --remove-orphans").count(), 1);
+    assert!(!calls.contains("stop ") && !calls.contains(" down") && !calls.contains("--force"));
+    settled(f);
+    data["error"]["message"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_refused_port_names_the_setting_and_removes_only_the_unstarted_proxy() {
+    let f = setup();
+    fs::write(f.path.join("fail"), "").unwrap();
+    let [created, exited, foreign] = ["a", "b", "c"].map(|c| c.repeat(64));
+    let mut other = record(&f, &foreign, "created", IN_USE);
+    other["dir"] = "/other/.hack/caddy".into();
+    leave(
+        &f,
+        &[
+            record(&f, &created, "created", IN_USE),
+            record(&f, &exited, "exited", ""),
+            other,
+        ],
+    );
+    let message = refused(&f);
+    assert!(message.contains("could not start on ports 80 and 443"));
+    assert!(message.contains(HINT), "{message}");
+    assert_eq!(removals(&f), [format!("rm {created}")]);
+    assert_eq!(remaining(&f), [exited.clone(), foreign]);
+    // The recorded error was read before its container was removed.
+    let calls = ops(&f);
+    assert!(calls.find(".State.Error").unwrap() < calls.find("rm ").unwrap());
+
+    // A stopped proxy that failed to start again still explains the failure.
+    leave(&f, &[record(&f, &exited, "exited", IN_USE)]);
+    assert!(refused(&f).contains(HINT));
+    assert!(removals(&f).is_empty());
+    assert_eq!(remaining(&f), [exited]);
+
+    // Freeing the port is enough. The next start succeeds.
+    fs::remove_file(f.path.join("fail")).unwrap();
+    let (exit, data) = invoke(&f, &f.binary, &["--no-logging"]);
+    assert_eq!(exit, 0, "{data}");
+}
+
+#[test]
+fn another_start_error_never_blames_a_port() {
+    let f = setup();
+    fs::write(f.path.join("fail"), "").unwrap();
+    let id = "a".repeat(64);
+    for records in [vec![], vec![record(&f, &id, "created", "no such device")]] {
+        leave(&f, &records);
+        let message = refused(&f);
+        assert!(message.contains("did not report a problem with ports 80 or 443"));
+        assert!(!message.contains("proxy.bind_address"), "{message}");
+        assert_eq!(removals(&f).len(), records.len());
+        assert!(remaining(&f).is_empty());
+    }
+}
+
+#[test]
+fn an_unconfirmed_proxy_is_never_removed() {
+    let f = setup();
+    fs::write(f.path.join("fail"), "").unwrap();
+    let id = "a".repeat(64);
+    let created = record(&f, &id, "created", IN_USE);
+    let generic = |f: &Fixture| {
+        let message = refused(f);
+        assert!(message.contains(HINT), "{message}");
+        assert!(removals(f).is_empty());
+        assert_eq!(remaining(f).len(), 1);
+    };
+    // Docker could not list the containers.
+    leave(&f, std::slice::from_ref(&created));
+    fs::write(f.path.join("blind"), "").unwrap();
+    generic(&f);
+    fs::remove_file(f.path.join("blind")).unwrap();
+    // It started between the diagnosis and the cleanup.
+    let running = record(&f, &id, "running", "");
+    fs::write(f.path.join("late"), format!("{running}\n")).unwrap();
+    generic(&f);
+    // The listing returned an abbreviated ID, or an incomplete record.
+    let mut short = created.clone();
+    short["id"] = "a".repeat(12).into();
+    let mut incomplete = created.clone();
+    incomplete["started"] = Value::Null;
+    for (key, value) in [
+        ("project", "hack-dev-proxy-copy"),
+        ("service", "coredns"),
+        ("oneoff", "True"),
+        ("oneoff", ""),
+        ("oneoff", "true"),
+        ("dir", ""),
+    ] {
+        let mut row = created.clone();
+        row[key] = value.into();
+        leave(&f, &[row]);
+        generic(&f);
+    }
+    for row in [short, incomplete] {
+        leave(&f, &[row]);
+        generic(&f);
+    }
+    // Docker refused the removal. The diagnosis and exit status stand.
+    leave(&f, &[created]);
+    fs::write(f.path.join("held"), "").unwrap();
+    assert!(refused(&f).contains(HINT));
+    assert_eq!(removals(&f), [format!("rm {id}")]);
+    assert_eq!(remaining(&f), [id]);
+}
+
+/// The listing format of this platform's tool, `lsof` or `ss`.
+fn listening(f: &Fixture) {
+    let text = if cfg!(target_os = "macos") {
+        "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\nvpn 42 me 4u IPv4 0x0 0t0 TCP 192.0.2.8:443 (LISTEN)\n"
+    } else {
+        "LISTEN 0 128 192.0.2.8:443 0.0.0.0:* users:((\"vpn\",pid=42,fd=4))\n"
+    };
+    fs::write(f.path.join("listeners"), text).unwrap();
+}
+
+#[test]
+fn a_running_proxy_must_not_be_reported_as_its_own_port_conflict() {
+    let f = setup();
+    fs::write(f.path.join("fail"), "").unwrap();
+    let id = "a".repeat(64);
+    leave(&f, &[record(&f, &id, "running", "")]);
+    listening(&f);
+    let message = refused(&f);
+    assert!(message.contains("Caddy is already running"), "{message}");
+    assert!(!message.contains("proxy.bind_address") && !message.contains("vpn (pid"));
+    assert!(removals(&f).is_empty());
+    assert_eq!(remaining(&f), [id]);
+}
+
+#[test]
+fn a_visible_listener_is_named_only_when_it_holds_the_published_address() {
+    let f = setup();
+    fs::write(f.path.join("fail"), "").unwrap();
+    leave(&f, &[]);
+    listening(&f);
+    let message = refused(&f);
+    assert!(
+        message.contains("- 192.0.2.8:443 vpn (pid 42)"),
+        "{message}"
+    );
+    assert!(message.contains(HINT));
+    fs::write(
+        f.path.join("global/caddy/docker-compose.yml"),
+        "services:\n  caddy:\n    ports:\n      - \"127.0.0.1:80:80\"\n      - \"127.0.0.1:443:443\"\n",
+    )
+    .unwrap();
+    leave(&f, &[record(&f, &"a".repeat(64), "created", IN_USE)]);
+    let message = refused(&f);
+    assert!(
+        message.contains("ports 80 and 443 (127.0.0.1)"),
+        "{message}"
+    );
+    assert!(!message.contains("vpn (pid"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_port_stops_the_install_with_the_same_advice() {
+    let f = fresh();
+    let install = || {
+        super::cmd(&f, "install")
+            .env("HACK_DAEMON_AUTOSTART_DISABLE", "1")
+            .output()
+            .unwrap()
+    };
+    let id = "a".repeat(64);
+    leave(&f, &[record(&f, &id, "created", IN_USE)]);
+    fs::write(f.path.join("fail"), "").unwrap();
+    let failed = install();
+    assert_eq!(failed.status.code(), Some(7), "{failed:?}");
+    let text = String::from_utf8(failed.stderr).unwrap();
+    assert!(text.contains(HINT), "{text}");
+    assert!(text.contains("Global install did not finish"));
+    assert!(remaining(&f).is_empty());
+    assert!(!f.path.join("global/.global-install-version").exists());
+    settled(&f);
+    fs::remove_file(f.path.join("fail")).unwrap();
+    let pass = install();
+    assert!(pass.status.success(), "{pass:?}");
+    assert_eq!(ops(&f).matches(" up -d --remove-orphans").count(), 2);
+    settled(&f);
+}
+
+#[test]
+#[ignore = "requires the TypeScript reference"]
+fn compare_refused_proxy_advice_and_cleanup() {
+    let f = setup();
+    let reference = PathBuf::from(std::env::var_os("HACK_CLI_REFERENCE").unwrap());
+    fs::write(f.path.join("fail"), "").unwrap();
+    let id = "a".repeat(64);
+    let compare = |records: &[Value]| {
+        let run = |exe: &Path| {
+            leave(&f, records);
+            let result = invoke(&f, exe, &["--no-logging"]);
+            (result, removals(&f), remaining(&f))
+        };
+        let expected = run(&reference);
+        assert_eq!(run(&f.binary), expected);
+        assert_eq!(expected.0.0, 7);
+        settled(&f);
+    };
+    let created = record(&f, &id, "created", IN_USE);
+    compare(std::slice::from_ref(&created));
+    compare(&[record(&f, &id, "exited", IN_USE)]);
+    compare(&[record(&f, &id, "created", "no such device")]);
+    compare(&[record(&f, &id, "created", "")]);
+    compare(&[]);
+    listening(&f);
+    compare(&[created]);
 }
 
 #[test]

@@ -110,6 +110,12 @@ committed patch. Pass `--libkrun-repository` (or `HACK_VMM_LIBKRUN_REPOSITORY`)
 for an offline git mirror and `--source-archive` (or
 `HACK_VMM_PROVIDER_SOURCE_ARCHIVE`) for a local copy of the pinned base archive.
 
+On macOS the linker omits the debug map with `-Wl,-S`. Otherwise the map
+can record absolute paths to Rust libraries even in a release build.
+Keep `-Cstrip=none` because stripping the linked library can break the
+alignment that the macOS loader requires. The host path check still runs
+on the finished library.
+
 ## Firmware provenance and remaining gap
 
 `libkrun` (`477593c9e2cc4aaac3effa228244aaf4ab6f6970`) and `hack-vmm` require

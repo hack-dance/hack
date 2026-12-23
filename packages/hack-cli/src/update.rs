@@ -48,7 +48,12 @@ fn refusal(cmd: &Invocation, exe: &Path) -> Option<String> {
     {
         return Some(candidate(exe));
     }
-    if !matches!(name, Some("hack" | "hack-real")) {
+    if launcher::archive_entry(exe) && !install::archive::installed(exe) {
+        return Some(
+            "Refusing to self-update a renamed executable or incomplete archive. Reinstall the archive with its original SHA256SUMS beside hack-rust.".into(),
+        );
+    }
+    if !matches!(name, Some("hack" | "hack-real")) && !launcher::archive_entry(exe) {
         return Some(format!(
             "Refusing to self-update a renamed executable: {}. Run the installed hack command instead.",
             visible(exe)
@@ -93,6 +98,13 @@ pub(crate) fn run(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> 
         "tag",
         "no-interactive",
     ]) {
+        if launcher::archive_entry(exe) {
+            return Some(output::usage(
+                cmd.flag("json"),
+                "update",
+                "Unsupported update option.",
+            ));
+        }
         return None;
     }
     if cmd.flag("observe") {

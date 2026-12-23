@@ -106,6 +106,11 @@ fn upgrade(exe: &Path, kind: &str, channel: &str, latest: &str) -> Option<Vec<St
             "upgrade".into(),
             "hack-dance/tap/hack".into(),
         ]),
+        "standalone"
+            if crate::launcher::archive_entry(exe) && !super::install::archive::installed(exe) =>
+        {
+            None
+        }
         "standalone" => Some(vec![exe.to_str()?.into(), "update".into()]),
         _ => None,
     }
@@ -181,6 +186,12 @@ pub(super) fn run(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> 
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn an_incomplete_archive_has_no_self_update_command() {
+        let missing = std::env::current_exe().unwrap().join("hack-rust");
+        assert_eq!(upgrade(&missing, "standalone", "stable", "5.0.2"), None);
+    }
+
     #[test]
     fn channel_and_numeric_order_are_strict() {
         for invalid in [

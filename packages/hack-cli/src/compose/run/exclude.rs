@@ -15,7 +15,7 @@ pub(crate) struct Addition {
     info: Directory,
     path: PathBuf,
     prior: Option<String>,
-    mode: u32,
+    permissions: Option<(u32, u32)>,
     text: String,
 }
 
@@ -49,14 +49,14 @@ fn block(prefix: &str) -> Option<String> {
     Some(text)
 }
 
-fn permission(path: &Path, existing: bool) -> Option<u32> {
+fn permission(path: &Path, existing: bool) -> Option<Option<(u32, u32)>> {
     if !existing {
-        return inputs::absent(path).then_some(0o644);
+        return inputs::absent(path).then_some(None);
     }
     let meta = path.symlink_metadata().ok()?;
     // SAFETY: getuid has no preconditions.
     (meta.is_file() && meta.uid() == unsafe { libc::getuid() } && meta.nlink() == 1)
-        .then_some(meta.mode() & 0o777)
+        .then_some(Some((meta.mode() & 0o7777, meta.gid())))
 }
 
 impl Addition {
@@ -90,11 +90,16 @@ impl Addition {
             }
         }
         text.push_str(&block);
-        let mode = permission(&path, prior.is_some())?;
-        if mode & 0o222 == 0 {
-            return Some(None);
+        let permissions = permission(&path, prior.is_some())?;
+        if let Some((mode, _)) = permissions {
+            if mode & 0o222 == 0 {
+                return Some(None);
+            }
+            if !matches!(mode, 0o600 | 0o640 | 0o644) {
+                return None;
+            }
         }
-        if !matches!(mode, 0o600 | 0o644) || text.len() > MAX_INPUT_BYTES {
+        if text.len() > MAX_INPUT_BYTES {
             return None;
         }
         info.check()?;
@@ -103,7 +108,7 @@ impl Addition {
             info,
             path,
             prior,
-            mode,
+            permissions,
             text,
         }))
     }
@@ -113,10 +118,10 @@ impl Addition {
     pub fn publish(self, signal: &AtomicUsize) {
         let _ = self
             .info
-            .replace_exclude(self.text.as_bytes(), self.mode, || {
+            .replace_exclude(self.text.as_bytes(), self.permissions, || {
                 if !self.repository.unchanged(signal)
                 || inputs::document(&self.path).as_ref() != Some(&self.prior)
-                || permission(&self.path, self.prior.is_some()) != Some(self.mode)
+                || permission(&self.path, self.prior.is_some()) != Some(self.permissions)
                 // SAFETY: a single constant component relative to a held fd.
                 || (self.prior.is_some() && unsafe {
                     libc::faccessat(self.info.as_raw_fd(), c"exclude".as_ptr(), libc::W_OK, 0)

@@ -344,8 +344,9 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.compiler_hosts) }}
     runs-on: ${{ matrix.os }}
-    # Share the release target between Rust CLI tests and the relocated bundles.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 35 || 25 }}
+    # The compiler, CLI tests and relocated bundle share a target, but the
+    # cold Intel CLI build alone can exceed 15 minutes before installation.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 60 || 40 }}
     permissions:
       contents: read
     steps:

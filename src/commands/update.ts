@@ -9,6 +9,7 @@ import {
   withHandler,
 } from "../cli/command.ts";
 import { optJson } from "../cli/options.ts";
+import { archiveEntry } from "../lib/archive-entry.ts";
 import {
   type CandidateLauncher,
   currentCandidateLauncher,
@@ -110,7 +111,7 @@ const spec = defineCommand({
     "- Safety limits: never adopts or deletes legacy backups created before phase/identity tracking, `rollback-uncertain` backups, `assets-displaced` backups holding displaced assets, unrecognized/non-private/symlinked directories, or any backup holding `assets/` while the live assets directory is absent.",
     "",
     "Notes:",
-    "- Updates the installed binary (`hack` or the slim launcher's `hack-real`), companion helpers (`hack-config-compiler`, `hack-lifecycle-supervisor`), and assets. Renamed copies cannot self-update.",
+    "- Updates the installed CLI, its companions and assets. A local-bin link to an extracted release updates that archive in place. Renamed copies cannot self-update.",
     "- `--repair` reinstalls the current (or `--tag`) release from verified archive bytes to restore missing or mismatched helpers and asset modes (v5 standalone installs only).",
     "- `--check --json --observe` only reports: current, latest, availability, install kind and the upgrade command for this install.",
   ].join("\n"),
@@ -136,7 +137,7 @@ export function candidateUpdateRefusal(launcher: CandidateLauncher): string {
 // The Rust front end sets only its own basename for this invocation.
 function updateExecutable(): string {
   if (basename(process.execPath) !== "hack-cli-compat") {
-    return process.execPath;
+    return archiveEntry(process.execPath) ?? process.execPath;
   }
   const name = process.env.HACK_CLI_UPDATE_ENTRY;
   if (name === "hack" || name === "hack-real" || name === "hack-cli") {
@@ -169,6 +170,18 @@ function updateInvocation(
   }
   if (!compiled) {
     return { ok: true, executable: resolveSourceUpdateTarget() };
+  }
+  // A v4 updater can install hack alone. In a split archive that same
+  // executable is the companion and must never replace itself as the CLI.
+  if (
+    basename(process.execPath) === "hack" &&
+    (process.env.HACK_CLI_UPDATE_ENTRY === "hack-rust" || name === "hack-rust")
+  ) {
+    return {
+      ok: false,
+      error:
+        "Run the archive's hack-rust entry point to update or repair this installation. If it is missing, reinstall the archive.",
+    };
   }
   if (name !== "hack" && name !== "hack-real") {
     return {

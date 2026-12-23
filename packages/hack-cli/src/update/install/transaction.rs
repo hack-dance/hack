@@ -218,7 +218,14 @@ pub(super) fn publish(
 ) -> Result<Installed> {
     check(req.signal)?;
     let bin = files::parent(req.binary)?;
-    let mut name = part(req.binary)?.into_bytes();
+    // Both the CLI and the legacy updater in an extracted release can
+    // replace the archive's hack. Serialize them on that same name.
+    let archive = crate::launcher::archive_entry(req.binary);
+    let mut name = if archive {
+        b"hack".to_vec()
+    } else {
+        part(req.binary)?.into_bytes()
+    };
     name.extend_from_slice(b".update.lock");
     let name = CString::new(name).map_err(|_| Error::from(CHANGED))?;
     let lock =
@@ -231,6 +238,14 @@ pub(super) fn publish(
             },
         )?;
     req.expected.verify(req.binary)?;
+    if archive {
+        if !super::archive::installed(req.binary) {
+            return Err(CHANGED.into());
+        }
+        if !image.files.contains_key("hack-rust") {
+            return Err("Release is missing the Rust CLI for this archive installation; installation unchanged.".into());
+        }
+    }
     let parent = files::create_parent(req.assets)?;
     if bin
         .path()

@@ -645,6 +645,31 @@ impl Task {
     pub(crate) fn sweep_on_exit(&mut self) {
         self.sweep = true;
     }
+    /// A tmux interrupt or hangup stops a persistent command with TERM. Its
+    /// shell can exit immediately while the workers finish their handlers.
+    /// Keep the leader unreaped and keep draining both pipes during that grace.
+    pub(crate) fn terminate_group(&mut self, grace: Duration) {
+        self.signal_owned_group(libc::SIGTERM);
+        let until = Instant::now() + grace;
+        while Instant::now() < until {
+            for pipe in [&mut self.stdout, &mut self.stderr] {
+                let _ = pipe.chunks(|_, _| Ok(()));
+            }
+            if self.finished().unwrap_or(false)
+                && self.stdout.file.is_none()
+                && self.stderr.file.is_none()
+            {
+                // A descendant can close its output before finishing cleanup.
+                let stopped = crate::host::processes::Snapshot::read(None, &AtomicUsize::new(0))
+                    .is_some_and(|ps| ps.group(self.id()).iter().all(|pid| *pid == self.id()));
+                if stopped {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        self.signal_owned_group(libc::SIGKILL);
+    }
     pub(crate) fn stop_and_sweep(&mut self) {
         self.sweep = true;
         self.signal_owned_group(libc::SIGTERM)
@@ -812,6 +837,19 @@ impl Task {
             if error.kind() != io::ErrorKind::Interrupted {
                 return Err(error);
             }
+        }
+    }
+
+    /// The Docker client relays signals to its plugin. Signalling the group
+    /// as well can turn a single interrupt into a forced shutdown.
+    pub(crate) fn signal_leader(&self, signal: i32) {
+        if let Ok(pid) = i32::try_from(self.child.id())
+            && pid > 1
+            && matches!(self.finished(), Ok(false))
+        {
+            // SAFETY: this Task is the sole waiter. Its unreaped child pins
+            // this positive PID until we return to the wait loop.
+            unsafe { libc::kill(pid, signal) };
         }
     }
 
@@ -1045,6 +1083,35 @@ mod tests {
         assert_eq!(seen, b"late");
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         assert!(task.exit_status().unwrap().success());
+    }
+
+    #[test]
+    fn persistent_shutdown_waits_for_a_term_handler_after_its_shell_exits() {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        let dir = std::env::temp_dir().join(uuid().unwrap());
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let mut task = Task::start(
+            Command::new("/bin/sh").current_dir(&dir).args([
+                "-c",
+                r#"(
+                    trap 'sleep 1; touch clean; exit 0' TERM
+                    touch ready
+                    while :;do sleep .1;done
+                ) &
+                wait"#,
+            ]),
+            Kind::Follow,
+        )
+        .unwrap();
+        task.sweep_on_exit();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join("ready").exists() {
+            assert!(!task.finished().unwrap() && Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        task.terminate_group(Duration::from_secs(3));
+        assert!(dir.join("clean").is_file());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

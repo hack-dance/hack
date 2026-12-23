@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { access, lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseNativeStorageToolManifest } from "../backends/native-authored-storage-tool.ts";
+import { archiveEntry } from "./archive-entry.ts";
 import { exec } from "./shell.ts";
 
 export const NATIVE_RELEASE_EXECUTABLES = [
@@ -53,13 +54,19 @@ type Installation = {
 /** Inspect only this release's layout. The archive and the runtime still
  * own signature, content, ABI and setup checks. Never execute a guest here. */
 async function releaseBinary(opts: Installation): Promise<string | undefined> {
-  const dir = dirname(await realpath(opts.executable));
+  const executable = await realpath(opts.executable);
+  const dir = dirname(executable);
   if (!opts.identity || (opts.assets && !isAbsolute(opts.assets))) {
     return;
   }
   const root = opts.assets
     ? resolve(opts.assets, "native")
-    : resolve(dir, dir.endsWith("/bin") ? "../assets/native" : "assets/native");
+    : resolve(
+        dir,
+        dir.endsWith("/bin") && !archiveEntry(executable)
+          ? "../assets/native"
+          : "assets/native"
+      );
   if (!(await lstat(root)).isDirectory()) {
     return;
   }

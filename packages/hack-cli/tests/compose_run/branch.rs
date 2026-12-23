@@ -285,6 +285,8 @@ fn implicit_selection_updates_the_common_exclude_and_only_the_linked_checkout() 
     let root = linked(&f);
     let exclude = f.path.join(".git/info/exclude");
     fs::write(&exclude, "# local\n").unwrap();
+    fs::set_permissions(&exclude, fs::Permissions::from_mode(0o640)).unwrap();
+    let group = exclude.metadata().unwrap().gid();
     let out = cmd(&f, "0")
         .current_dir(&root)
         .env("HOME", &root)
@@ -306,9 +308,32 @@ fn implicit_selection_updates_the_common_exclude_and_only_the_linked_checkout() 
     );
     assert!(root.join(".hack/.internal/branch-usage.json").is_file());
     assert!(!f.path.join(".hack/.branch").exists() && !f.path.join(".hack/.internal").exists());
+    let metadata = exclude.metadata().unwrap();
+    assert_eq!(metadata.mode() & 0o7777, 0o640);
+    assert_eq!(metadata.gid(), group);
     let block = fs::read_to_string(exclude).unwrap();
     assert!(block.starts_with("# local\n\n# managed by hack"));
     assert_eq!(block.matches("/.hack/.branch/\n").count(), 1);
+}
+
+#[test]
+fn a_group_writable_git_exclude_is_handed_off_before_any_edit() {
+    let f = routed();
+    let root = linked(&f);
+    let exclude = f.path.join(".git/info/exclude");
+    let before = fs::read(&exclude).unwrap();
+    fs::set_permissions(&exclude, fs::Permissions::from_mode(0o664)).unwrap();
+    let out = cmd(&f, "0")
+        .current_dir(&root)
+        .env("HOME", &root)
+        .arg("api")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(42), "{out:?}");
+    assert_eq!(fs::read(&exclude).unwrap(), before);
+    assert_eq!(exclude.metadata().unwrap().mode() & 0o7777, 0o664);
+    assert!(!root.join("calls").exists());
+    assert!(!root.join(".hack/.branch").exists() && !root.join(".hack/.internal").exists());
 }
 
 #[test]

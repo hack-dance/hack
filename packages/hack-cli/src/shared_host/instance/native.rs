@@ -155,7 +155,7 @@ impl Helpers {
         {
             return cleanup();
         }
-        self.abort_if(cleanup, true, expected)
+        self.committed() || self.abort_if(cleanup, true, expected)
     }
 }
 
@@ -419,6 +419,39 @@ mod tests {
                 .is_some()
         );
     }
+    #[test]
+    fn retaining_compose_helpers_only_retires_the_original_session() {
+        for replaced in [false, true] {
+            let (_base, project, home) = fixture();
+            let signal = AtomicUsize::new(0);
+            let owner = instance(&home);
+            owner
+                .start(&project.root, &BTreeMap::new(), &signal, true)
+                .unwrap();
+            owner.session(&signal).unwrap();
+            owner.keep();
+            if replaced {
+                let next = instance(&home);
+                next.start(&project.root, &BTreeMap::new(), &signal, true)
+                    .unwrap();
+                next.session(&signal).unwrap();
+                assert!(owner.ownership(&signal).is_err());
+            }
+            let observer = instance(&home);
+            let before = observer.ownership(&signal).unwrap().unwrap();
+            let mut called = false;
+            assert!(owner.abort(
+                || {
+                    called = true;
+                    true
+                },
+                true,
+            ));
+            assert_eq!(called, !replaced);
+            assert!(observer.ownership(&signal).unwrap() == Some(before));
+        }
+    }
+
     #[test]
     fn a_failed_before_hook_still_retires_its_host_session_without_an_operation() {
         let (_base, _project, home) = fixture();

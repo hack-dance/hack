@@ -35,6 +35,11 @@ export async function buildRustCli({
   ]) {
     await verifyConfigCompilerBuildPath({ path });
   }
+  // Hosted Intel Macs need more than 15 minutes for a cold release build.
+  const timeout =
+    process.platform === "darwin" && process.arch === "x64"
+      ? 1_800_000
+      : 900_000;
   const child = Bun.spawn(
     [
       "cargo",
@@ -59,7 +64,7 @@ export async function buildRustCli({
       stdin: "ignore",
       stdout: "inherit",
       stderr: "inherit",
-      timeout: 900_000,
+      timeout,
     }
   );
   if ((await child.exited) !== 0) {

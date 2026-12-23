@@ -1,5 +1,5 @@
-import { chmod, copyFile, mkdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { chmod, copyFile, mkdir, realpath } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { restoreEnv } from "../../helpers/env.ts";
 import { registerPrivateTmuxRoot } from "../../helpers/tmux-socket-guard.ts";
 
@@ -584,6 +584,33 @@ export const lifecycleSessionRecoveryScenario: Scenario = {
   },
 };
 
+// Exercise the missing supervisor with both command owners available.
+// Otherwise a compatibility transfer can fail before supervisor preflight.
+async function withoutSupervisor(
+  original: string,
+  root: string
+): Promise<string> {
+  const executable = await realpath(original);
+  const directory = join(root, "cli-without-supervisor");
+  await mkdir(directory);
+  const archive = basename(executable) === "hack-rust";
+  const cli = join(directory, archive ? "hack-rust" : "hack");
+  await copyFile(executable, cli);
+  await chmod(cli, 0o700);
+  for (const name of [
+    archive ? "hack" : "hack-cli-compat",
+    "hack-config-compiler",
+  ]) {
+    const sibling = join(dirname(executable), name);
+    if (await Bun.file(sibling).exists()) {
+      const target = join(directory, name);
+      await copyFile(sibling, target);
+      await chmod(target, 0o700);
+    }
+  }
+  return cli;
+}
+
 /** The supervisor path needs no mux. Exercise the same public CLI ownership,
  * overlays, branches, restart, rollback and doctor boundaries with native state. */
 async function runSupervisorRecovery(opts: {
@@ -635,24 +662,27 @@ async function runSupervisorRecovery(opts: {
     const originalCli = process.env.HACK_E2E_CLI_BIN;
     const missingBinary = join(ctx.tempRoot, "missing-supervisor");
     if (originalCli) {
-      const isolatedInstall = join(ctx.tempRoot, "cli-without-companion");
-      await mkdir(isolatedInstall);
-      const isolatedCli = join(isolatedInstall, "hack");
-      await copyFile(originalCli, isolatedCli);
-      await chmod(isolatedCli, 0o700);
-      process.env.HACK_E2E_CLI_BIN = isolatedCli;
+      process.env.HACK_E2E_CLI_BIN = await withoutSupervisor(
+        originalCli,
+        ctx.tempRoot
+      );
     }
     try {
+      const missing = await cli(["up", "--detach", "--json"], {
+        ...cliEnv,
+        HACK_LIFECYCLE_SUPERVISOR_BINARY: originalCli ? binary : missingBinary,
+      });
       expectExit({
-        result: await cli(["up", "--detach", "--json"], {
-          ...cliEnv,
-          HACK_LIFECYCLE_SUPERVISOR_BINARY: originalCli
-            ? binary
-            : missingBinary,
-        }),
+        result: missing,
         codes: [1],
         message:
-          "missing companion must fail before ownership even with a production override",
+          "a missing supervisor must fail before ownership even with a production override",
+      });
+      expect({
+        that: /Lifecycle supervisor (?:is unavailable|executable is missing)/.test(
+          missing.combined
+        ),
+        message: "the failure must come from supervisor preflight",
       });
       expect({
         that: !(await readEntry()),
@@ -660,7 +690,7 @@ async function runSupervisorRecovery(opts: {
       });
       assertOk(
         await cli(["down", "--json"]),
-        "missing companion must not wedge down before any launch"
+        "a missing supervisor must not wedge down before any launch"
       );
     } finally {
       restoreEnv("HACK_E2E_CLI_BIN", originalCli);

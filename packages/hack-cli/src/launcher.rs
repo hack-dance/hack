@@ -156,10 +156,14 @@ pub(crate) fn single_line_command(command: String) -> String {
     format!(r#"sh -c "$(printf '%b' '{encoded}')""#)
 }
 
+pub(crate) fn archive_entry(exe: &Path) -> bool {
+    exe.ends_with("hack-rust")
+}
+
 pub fn companion(exe: &Path) -> PathBuf {
     // A symlink installation may target the unmodified standalone archive.
     // Its hack is the repair-capable entry point for v4 updaters.
-    exe.with_file_name(if exe.file_name().is_some_and(|name| name == "hack-rust") {
+    exe.with_file_name(if archive_entry(exe) {
         "hack"
     } else {
         "hack-cli-compat"

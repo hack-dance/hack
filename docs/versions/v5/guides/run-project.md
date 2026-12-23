@@ -14,6 +14,12 @@ hack open
 hack restart web
 ```
 
+To follow Compose logs as the project starts, run `hack up` without
+`--detach`. Press Ctrl-C once and wait for Compose to stop the services.
+Services can use their configured shutdown periods. Hack forwards a
+second Ctrl-C to the Docker client. Afterward, run `hack ps` to check
+the project. Use `hack down` to remove the stopped containers.
+
 On the native engine, repeating `hack up --detach` for a running native-format
 project checks the live services and any environment or profiles you asked
 for. A successful repeat leaves the existing run in place. Use `hack restart`

@@ -2111,6 +2111,16 @@ An unchanged start without route claims reuses the generation when the
 source revision, profiles and rendered document agree. `restart` forces recreation. A
 healthy container from an earlier generation cannot establish readiness.
 
+Docker may briefly remove a service from the default bridge while
+retrying it after a failure. For a selected `on-failure` service on that
+bridge alone, Hack waits within the startup deadline for the same container
+ID to rejoin. Both network inspections must show membership before the
+service can be ready. Hack never reruns the start to fill this gap.
+If the deadline passes during restart backoff, startup fails. A final
+network check can explain the failure but cannot make the start succeed.
+Foreign members, a persistent endpoint placeholder or changed network
+identity still stop the request.
+
 For each finite hook phase, Hack saves a private intent before starting
 the first command. Commands run in order, with the selected host
 environment and their own overrides. They inherit stdin. With `--json`,
@@ -2749,9 +2759,11 @@ reference location in a tagged record. Inspection, `exec` and shutdown
 need no provider call. A changed reference produces a stale warning.
 Restart the service after rotating the value at an unchanged location.
 
-Foreground Compose `run` handles literal names. It uses Git's local
-exclude file for generated state. On an
-explicit branch or in a linked worktree, it records local usage and
+Foreground Compose `run` handles literal names. It adds generated paths
+to the repository's local Git exclude file. Linked worktrees share that
+file. Hack keeps its group and permissions, including mode `0640`, and
+respects the process umask when creating it. It leaves read-only files
+alone. On an explicit branch or in a linked worktree, it records local usage and
 prepares the branch's route labels before its runtime metadata. It keeps
 sites within the project's route namespaces and preserves environment
 keys declared by each service. A site label with only unrelated hosts
@@ -3037,8 +3049,10 @@ the server, pane PID and identity of the local socket peer before recording
 the pane and process group. It then sends the command and environment
 over the private connection. Losing the window reply leaves the command
 unstarted. On shutdown, tmux checks ownership again before sending an
-interrupt or closing a session. Hack keeps the journal if it cannot confirm
-that the recorded processes have stopped.
+interrupt or closing a session. The pane worker sends SIGTERM to the
+persistent command's process group and allows three seconds for cleanup,
+including when the parent shell exits first. Hack keeps the journal if
+it cannot confirm that the recorded processes have stopped.
 
 Set `lifecycle.runner` or `HACK_LIFECYCLE_RUNNER` to `supervisor` to use
 the installed `hack-lifecycle-supervisor` and its private launch protocol.
@@ -3254,6 +3268,12 @@ Hack holds the proxy change lock during installation and startup. A
 changed input stops the operation. An unsuccessful start leaves the
 files available for inspection and does not advance the installation
 version. A fresh home leaves logging off unless the setting enables it.
+
+If Docker cannot publish ports 80 or 443, Hack reports visible listeners
+and suggests a different `proxy.bind_address`. Inspect the address before
+retrying. A loopback address limits access to this machine. Hack removes
+only a confirmed, never-started Caddy service container from this Hack
+home. It keeps the original exit status and leaves the next start to you.
 
 Run `bash tests/e2e/rust-cli-global-install.sh RUST_CLI LOCAL_IMAGE REFERENCE_CLI`
 to compare files in a networkless container. The simulated Docker client
@@ -3613,9 +3633,12 @@ preserves the start, end and stream records for `hack logs`.
 
 For an eligible attached `up`, Hack passes stdin to one
 Compose client and groups multiline output independently on each stream.
-The client starts in its own session before Docker runs. On cancellation
-Hack signals that process group even when the input pipe stays open. It
-restores the original terminal settings when it still owns the foreground.
+The client starts in its own session before Docker runs. Hack forwards
+each Ctrl-C to the Docker client, which signals its Compose plugin. Hack
+waits for Compose to finish stopping containers, even when the input pipe
+stays open. The first interrupt determines the exit status. If the output
+reader closes, Hack asks the client to stop and drains its remaining output.
+Hack restores the terminal settings when it still owns the foreground.
 Hack releases the checkout and project
 locks after dispatch so a second terminal can stop or restart the project.
 A single-service launch reads an override named by its content hash. A late
@@ -3676,7 +3699,14 @@ tests both compiled clients with no network access.
 
 For a standalone install, run `hack update` to confirm the release or
 `hack update --repair --yes` to restore the running version unattended.
-The only targets are the running `hack` and the slim wrapper's `hack-real`.
+The updater follows the running executable. Normal installs use `hack` and
+slim installs use `hack-real`. A local-bin link to an extracted release
+updates `hack-rust`, its `hack` companion and the archive's `assets` directory
+in place. Keep the original `SHA256SUMS` beside the link target. It identifies
+the archive layout even if a helper is missing. Its checksums describe the
+original extraction. To verify an update, use the new release's checksums.
+If `hack-rust` itself is missing, reinstall the archive. Running the
+companion directly cannot replace the missing link target.
 The updater never searches PATH for another installation. It checks the
 archive against the release metadata's SHA-256 digest, then checks its
 file inventory, CLI version and companion protocols before publication.

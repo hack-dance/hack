@@ -684,6 +684,54 @@ fn unsupported_git_exclusions_defer_legacy_edits_before_reading_stdin() {
 }
 
 #[test]
+fn selecting_another_repository_still_defers_private_environment_writes() {
+    for materialize in [false, true] {
+        let f = compose();
+        let exclude = checkout::init_with_exclude(&f.path, "# local\n", 0o644);
+        f.script(
+            "hack-cli-compat",
+            r#"
+test "$GIT_COMMON_DIR" = "$HOME/other/.git"
+echo transfer >> transfers
+cat > input
+exit 81
+"#,
+        );
+        let args: &[&str] = if materialize {
+            fs::write(
+                f.path.join(".hack/hack.env.default.yaml"),
+                "version: 1\nenvironment: default\nsecretsprovider: project_key\nvalues:\n  global: {}\n",
+            ).unwrap();
+            &["env", "materialize"]
+        } else {
+            &["env", "set", "--env", "qa", "--value-stdin", "COLOUR"]
+        };
+        let mut child = f
+            .cmd()
+            .env("GIT_COMMON_DIR", f.path.join("other/.git"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = b"green\n";
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(81), "{out:?}");
+        assert_eq!(fs::read(f.path.join("input")).unwrap(), input);
+        assert_eq!(
+            fs::read_to_string(f.path.join("transfers")).unwrap(),
+            "transfer\n"
+        );
+        assert_eq!(fs::read_to_string(exclude).unwrap(), "# local\n");
+        for file in [".env", ".env.qa", ".env.state.json"] {
+            assert!(!f.path.join(".hack").join(file).exists());
+        }
+    }
+}
+
+#[test]
 fn empty_git_template_ignores_the_legacy_overlay_before_writing() {
     let f = compose();
     checkout::git(&f.path, &["init", "-q", "--template="]);

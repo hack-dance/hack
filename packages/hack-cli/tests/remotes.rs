@@ -135,6 +135,110 @@ fn empty_git_template_keeps_remote_selection_local() {
 }
 
 #[test]
+fn use_inspects_the_selected_checkout_even_inside_another_git_hook() {
+    let f = setup();
+    let exclude = checkout::init_with_exclude(&f.path, "# local\n", 0o644);
+    let other = f.path.join("other");
+    fs::create_dir(&other).unwrap();
+    let unrelated = checkout::init_with_exclude(&other, "# unrelated\n", 0o644);
+    checkout::git(
+        &f.path,
+        &["add", ".hack/hack.config.json", ".hack/docker-compose.yml"],
+    );
+    checkout::git(&f.path, &["commit", "-qm", "fixture"]);
+    checkout::git(
+        &f.path,
+        &["worktree", "add", "-q", "-b", "linked", "linked"],
+    );
+    f.script(
+        "hack-cli-compat",
+        "echo transfer >> \"$HOME/transfers\"; exit 81",
+    );
+    f.script(
+        "docker",
+        r#"
+case "$*" in *"--profile * ps --all --format json") ;; *) exit 56;; esac
+case " $* " in
+    *" -p example--linked "*) echo linked >> calls;;
+    *" -p "*) exit 57;;
+    *) echo base >> calls;;
+esac
+if test -f "$HOME/busy"; then echo '{"State":"running"}'; else echo '[]'; fi
+"#,
+    );
+    for (dir, name, key, override_dir) in [
+        (f.path.clone(), "base", "GIT_COMMON_DIR", other.join(".git")),
+        (
+            f.path.join("linked"),
+            "linked",
+            "GIT_DIR",
+            f.path.join(".git"),
+        ),
+    ] {
+        let file = dir.join(".hack/.internal/use.json");
+        let select = || {
+            f.cmd()
+                .current_dir(&dir)
+                .env(key, &override_dir)
+                .args(["--no-interactive", "use", "db=other"])
+                .output()
+                .unwrap()
+        };
+        fs::write(f.path.join("busy"), "").unwrap();
+        let refused = select();
+        failed(refused, "E_USAGE");
+        assert!(!file.exists() && !file.with_file_name("use.json.lock").exists());
+        fs::remove_file(f.path.join("busy")).unwrap();
+        assert!(ok(select()).contains("saved for this checkout"));
+        assert_eq!(
+            fs::read_to_string(dir.join(".hack/calls")).unwrap(),
+            format!("{name}\n{name}\n")
+        );
+        let choice: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(choice["db"], "other");
+        checkout::git(&dir, &["check-ignore", "-q", ".hack/.internal/use.json"]);
+    }
+    let text = fs::read_to_string(exclude).unwrap();
+    assert_eq!(text.matches("# managed by hack").count(), 1);
+    assert!(text.starts_with("# local\n"));
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "# unrelated\n");
+    assert!(!f.path.join("transfers").exists());
+}
+
+#[test]
+fn use_preserves_the_selected_git_scope_when_a_companion_is_needed() {
+    let f = setup();
+    checkout::init_with_exclude(&f.path, "# local\n", 0o755);
+    f.script(
+        "hack-cli-compat",
+        r#"
+test "$1" = "use" && test "$2" = "db=other" || exit 82
+if env | grep -Eq '^GIT_(COMMON_DIR|DIR|WORK_TREE|CEILING_DIRECTORIES|DISCOVERY_ACROSS_FILESYSTEM)='; then exit 83; fi
+test "$KEEP_ME" = "yes"
+echo transfer >> transfers
+exit 81
+"#,
+    );
+    let result = f
+        .cmd()
+        .env("GIT_COMMON_DIR", f.path.join("other"))
+        .env("GIT_DIR", f.path.join("other"))
+        .env("GIT_WORK_TREE", f.path.join("other"))
+        .env("GIT_CEILING_DIRECTORIES", &f.path)
+        .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
+        .env("KEEP_ME", "yes")
+        .args(["use", "db=other"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(81), "{result:?}");
+    assert_eq!(
+        fs::read_to_string(f.path.join("transfers")).unwrap(),
+        "transfer\n"
+    );
+    assert!(!f.path.join(".hack/calls").exists() && !f.path.join(".hack/.internal").exists());
+}
+
+#[test]
 fn normal_git_exclusions_keep_selection_in_rust() {
     let f = setup();
     let exclude = checkout::init_with_exclude(&f.path, "# local\n", 0o644);

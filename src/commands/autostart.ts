@@ -24,7 +24,10 @@ import {
 } from "../lib/autostart-view.ts";
 import { emitCliResult } from "../lib/cli-result.ts";
 import { resolveGlobalHackDir } from "../lib/config-paths.ts";
-import { isLinkedGitWorktree } from "../lib/git-worktree.ts";
+import {
+  isLinkedGitWorktree,
+  selectedGitCheckout,
+} from "../lib/git-worktree.ts";
 import { resolveUserHomeDir } from "../lib/home-dir.ts";
 import { MACHINE_SCHEMAS, machineSuccess } from "../lib/machine-output.ts";
 import { findProjectContext, sanitizeBranchSlug } from "../lib/project.ts";
@@ -203,8 +206,8 @@ const add: CommandHandlerFor<typeof addSpec> = async ({ ctx, args }) => {
     }),
   });
   const [cwdLinked, registeredLinked] = await Promise.all([
-    isLinkedGitWorktree({ repoRoot: ctx.cwd }),
-    isLinkedGitWorktree({ repoRoot: project.repoRoot }),
+    isLinkedGitWorktree(selectedGitCheckout(ctx.cwd)),
+    isLinkedGitWorktree(selectedGitCheckout(project.repoRoot)),
   ]);
   if (cwdLinked === true || registeredLinked === true) {
     throw new CliUsageError(

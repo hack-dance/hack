@@ -324,6 +324,58 @@ fn empty_git_template_uses_the_common_directory_and_the_callers_umask() {
 }
 
 #[test]
+fn git_hook_run_writes_only_the_selected_checkouts_exclusions() {
+    // The standard binary also inventories the existing engine before
+    // choosing Compose. Never treat these calls as a service launch.
+    let inventory = r#"
+case "$1 $2" in
+  "info --format") echo fixture-daemon; exit ;;
+  "volume ls"|"ps --all") exit 0 ;;
+  "compose version") echo 2.34.4; exit ;;
+esac
+"#;
+    for (in_linked, mode) in [(false, "0"), (true, "0"), (true, "branch-meta")] {
+        let f = setup();
+        let copy = linked(&f);
+        let other = f.path.join("other");
+        fs::create_dir(&other).unwrap();
+        let unrelated = checkout::init_with_exclude(&other, "# unrelated\n", 0o644);
+        f.script("docker", &format!("{inventory}{}", super::DOCKER));
+        let mut run = cmd(&f, mode);
+        let root = if in_linked {
+            run.env("GIT_DIR", f.path.join(".git"))
+                .env("GIT_WORK_TREE", &f.path)
+                .env("RUN_BRANCH", "feature-copy");
+            &copy
+        } else {
+            run.env("GIT_COMMON_DIR", other.join(".git"));
+            &f.path
+        };
+        let out = run
+            .current_dir(root)
+            .env("HOME", root)
+            .arg("api")
+            .output()
+            .unwrap();
+        let expected = if mode == "0" {
+            assert!(out.status.success(), "{out:?}");
+            "ps\nrun\n"
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("E_COMPOSE_FAILED"));
+            "ps\n"
+        };
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), expected);
+        assert!(!root.join("transfers").exists());
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "# unrelated\n");
+        let block = fs::read_to_string(f.path.join(".git/info/exclude")).unwrap();
+        assert_eq!(block.matches("/.hack/.branch/\n").count(), 1);
+        let unused = if in_linked { &f.path } else { &copy };
+        assert!(!unused.join(".hack/.internal").exists());
+    }
+}
+
+#[test]
 fn implicit_selection_updates_the_common_exclude_and_only_the_linked_checkout() {
     let f = routed();
     let root = linked(&f);
@@ -362,21 +414,29 @@ fn implicit_selection_updates_the_common_exclude_and_only_the_linked_checkout() 
 
 #[test]
 fn a_group_writable_git_exclude_is_handed_off_before_any_edit() {
-    assert_exclude_handoff(0o664);
+    assert_exclude_handoff(0o664, false);
 }
 
 #[test]
 fn an_executable_git_exclude_is_handed_off_before_any_edit() {
-    assert_exclude_handoff(0o755);
+    assert_exclude_handoff(0o755, false);
+    assert_exclude_handoff(0o755, true);
 }
 
-fn assert_exclude_handoff(mode: u32) {
+fn assert_exclude_handoff(mode: u32, hook: bool) {
     let f = routed();
     let root = linked(&f);
     let exclude = f.path.join(".git/info/exclude");
     let before = fs::read(&exclude).unwrap();
     fs::set_permissions(&exclude, fs::Permissions::from_mode(mode)).unwrap();
-    let out = cmd(&f, "0")
+    let other = f.path.join("other");
+    fs::create_dir(&other).unwrap();
+    let foreign = checkout::init_with_exclude(&other, "# unrelated\n", 0o644);
+    let mut run = cmd(&f, "0");
+    if hook {
+        run.env("GIT_COMMON_DIR", other.join(".git"));
+    }
+    let out = run
         .current_dir(&root)
         .env("HOME", &root)
         .arg("api")
@@ -389,6 +449,7 @@ fn assert_exclude_handoff(mode: u32) {
     );
     assert_eq!(fs::read(&exclude).unwrap(), before);
     assert_eq!(exclude.metadata().unwrap().mode() & 0o7777, mode);
+    assert_eq!(fs::read_to_string(foreign).unwrap(), "# unrelated\n");
     assert!(!root.join("calls").exists());
     assert!(!root.join(".hack/.branch").exists() && !root.join(".hack/.internal").exists());
 }

@@ -691,7 +691,12 @@ require `--branch <name>` unless you set `worktree.auto_branch` to `false`
 in `.hack/hack.config.json` to select the base instance. An explicit branch
 always takes precedence.
 
-The primary checkout is unchanged: no `--branch` means the base instance.
+The primary checkout uses the base instance when you omit `--branch`.
+When a Git hook runs Hack, branch selection and `hack project target --json` use
+the selected project's checkout. Setting `GIT_DIR`, `GIT_COMMON_DIR` or
+`GIT_WORK_TREE` in the hook cannot make a linked checkout eligible for
+`hack up --always` or `hack autostart add`. Run those commands from the
+primary checkout.
 
 ### Local configuration in linked worktrees
 

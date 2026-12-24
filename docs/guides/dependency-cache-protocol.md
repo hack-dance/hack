@@ -63,19 +63,20 @@ against malicious commands or out-of-band volume writers.
 
 ## State and recovery
 
-During detached startup and restart, Hack observes opted-in initializers and
-reports `waiting`, `installing`, `verifying`, `ready`, or `failed` on stderr.
-`waiting` means waiting for the shared-cache lock; Compose's own output describes
-container launch. `ready` describes the dependency payload, not application
-readiness. JSON command output remains on stdout.
+During detached startup and restart, Hack reports `waiting`, `installing`,
+`verifying`, `ready`, or `failed` for each opted-in initializer. Text and
+`--json` commands send these notices to stderr, leaving stdout available
+for the command result. With `--json --progress`, the Rust CLI includes
+the phases in the event stream on stdout. `waiting` means waiting for the
+shared-cache lock. `ready` describes the dependency payload. Check the
+application separately for readiness.
 
-Observation uses a project-filtered Docker event stream and bounded initializer
-log streams only while Compose startup runs. It accepts fixed protocol phase
-records and discards other installer output. Progress is diagnostic: unavailable
-observation does not change Compose's result or startup budget. Ordinary,
-non-opted-in installers retain their existing Compose output.
-Very short-lived phases can finish before observation attaches. Phase records are
-cooperative diagnostics, not independent proof of payload or application health.
+Hack checks the project, service, container ID and start time before it
+reads installer logs. It accepts only the five phase records and discards
+other output. After Compose exits, the Rust CLI gives pending readers up
+to one second to report a final phase. A short-lived phase can still go
+unobserved. Missing progress leaves the Compose result and startup budget
+unchanged. Other installers retain their existing Compose output.
 
 The wrapper waits up to 60 seconds for a kernel-managed exclusive lock. It never
 unlinks the lock or steals it based on age. It records an attempt before running

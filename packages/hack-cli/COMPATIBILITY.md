@@ -54,7 +54,7 @@ Every path appears once. The source column names files under
 | Mixed | `global dns preview`, `global dns activate`, `global dns deactivate` | [global](../../src/commands/global.ts) | Select the machine engine and suffix, handle usage and platform errors, check a scoped macOS preview and inspect the hack.local route and its shared HTTPS owner. Privileged activation, rollback, non-shared owners and live resolver verification can transfer. |
 | Mixed | `usage` | [usage](../../src/commands/usage.ts) | Project, service, container and host process samples, JSON and watch. Ambiguous project registrations, nonstandard Compose layouts and unsupported host command stores can transfer before sampling. |
 | Mixed | `projects prune` | [projects](../../src/commands/projects.ts) | Preview missing roots and worktrees. Recheck under the registry lock and verify orphan identities before asking Docker to remove containers. Standard releases handle automatic machine selection. A custom VM transport or unreadable engine settings can still transfer. |
-| Mixed | `use` | [use](../../src/commands/use.ts) | Native refusal before changing a remote, checkout target selection, active-copy checks and observed source labels for literal Compose projects. Dynamic names and unsupported project layouts can transfer. A save that needs the companion to update Git exclusions transfers before locking or inspecting services. Git discovery for exclusions ignores caller overrides. Cancellation and later failures never trigger a retry. |
+| Mixed | `use` | [use](../../src/commands/use.ts) | Native refusal before changing a remote, checkout target selection, active-copy checks and observed source labels for literal Compose projects. Dynamic names and unsupported project layouts can transfer. A save that needs the companion to update Git exclusions transfers before locking or inspecting services. Git discovery for `use` ignores the caller’s repository overrides for both service inspection and exclusions. A transfer keeps that checkout selection. Cancellation and later failures never trigger a retry. |
 | Rust | `resources remove` | [resources](../../src/commands/resources.ts) | Review tokens, receipts, checkout history and reference checks. Removal repeats the checks under the project lock. |
 | Rust | `resources list` | [resources](../../src/commands/resources.ts) | Compose attachments, launch receipts, retained volumes and Native graph owners. Missing observations stay explicit. |
 | Mixed | `commands read`, `commands show`, `commands cancel` | [commands](../../src/commands/commands.ts) | Version 1 journals shared by detached Compose and Direct VM commands. Scoped reads, bounded capture, recovery, retention and verified cancellation. Unresolved project and instance selectors transfer. |
@@ -216,6 +216,21 @@ combinations with separate dependency installers and shared owners still need th
 compatibility path. Rust streams verified installer phases for locked dependency
 caches without replaying the launch when a reader stops.
 
+For local Compose startup, restart and one-off runs, Rust updates the
+selected checkout’s Git exclusions even when a hook exports paths for a
+different repository. Unsupported exclusion files still transfer before
+any project writes. For automatic linked starts and restarts, Rust reports
+the selected instance once and warns about other active instances in the
+same checkout. JSON output stays on stdout. Explicit branch selection
+suppresses both notices. The standard release checks the same selection
+before dispatch when the project leaves its engine unset.
+
+For Compose-format projects, service environments on either engine and
+Direct VM hooks use the selected repository for shared and primary
+checkout keys. They recheck the key source before launch. Detached or
+ambiguous worktrees and projects nested below the repository root can
+still need the compatibility resolver.
+
 Startup resolves service references once, omits them from hooks and updates Caddy
 OAuth aliases conditionally. Finite Compose project hooks run outside the writer
 locks.
@@ -237,7 +252,15 @@ The tmux and supervisor runners can start, adopt, restart and stop persistent
 project commands. Singletons can reuse a complete set of listening ports, refuse a
 conflict, or launch when all ports are free. Shared helpers support cross-project
 claims, external listeners, interrupted startup and verified last-client release.
+During Compose startup, a waiting writer can stage its own lock receipt
+without interrupting the current owner. Replacing the held lock still stops
+the launch before the next Compose phase.
+
 Lifecycle commands and tmux sessions use the host layer unless a service owns it.
+For `session exec`, the pane sets its socket timeouts before connecting.
+It accepts one complete private environment frame from the same user,
+even when the sender has already closed. It rejects incomplete frames
+and trailing bytes.
 
 Compose `up --always` records the selected branch in a private registry.
 Whole-project shutdown pauses that instance. Restart and service stops preserve

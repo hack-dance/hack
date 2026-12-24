@@ -13,17 +13,41 @@ async function tryRealpath(path: string): Promise<string> {
   }
 }
 
-async function readGitPath(opts: {
+type GitCheckout = {
   readonly repoRoot: string;
-  readonly args: readonly string[];
-  readonly timeoutMs?: number;
-}): Promise<string | null> {
+  readonly unsetEnvKeys?: readonly string[];
+};
+
+// A hook can redirect Git even with git -C. Inspect the selected project
+// for all checkout probes, while keeping Git's trust settings.
+const CHECKOUT_OVERRIDES = [
+  "GIT_DIR",
+  "GIT_COMMON_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_CEILING_DIRECTORIES",
+  "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+] as const;
+
+export function selectedGitCheckout(repoRoot: string): GitCheckout {
+  return { repoRoot, unsetEnvKeys: CHECKOUT_OVERRIDES };
+}
+
+async function readGitPath(
+  opts: GitCheckout & {
+    readonly args: readonly string[];
+    readonly timeoutMs?: number;
+  }
+): Promise<string | null> {
   let result: Awaited<ReturnType<typeof exec>>;
   try {
     // A hung git reads as unknown (null), never a wait without end.
     result = await exec(["git", "-C", opts.repoRoot, ...opts.args], {
       stdin: "ignore",
       timeoutMs: opts.timeoutMs ?? 10_000,
+      unsetEnvKeys: opts.unsetEnvKeys,
     });
   } catch {
     return null;
@@ -45,11 +69,11 @@ async function readGitPath(opts: {
  * Resolves the current checkout's git dir.
  * Linked worktrees return their per-worktree git dir, not the shared common dir.
  */
-export async function resolveGitWorktreeDir(opts: {
-  readonly repoRoot: string;
-}): Promise<string | null> {
+export async function resolveGitWorktreeDir(
+  opts: GitCheckout
+): Promise<string | null> {
   return await readGitPath({
-    repoRoot: opts.repoRoot,
+    ...opts,
     args: ["rev-parse", "--path-format=absolute", "--git-dir"],
   });
 }
@@ -58,13 +82,13 @@ export async function resolveGitWorktreeDir(opts: {
  * Resolves the shared git dir used by the current checkout family.
  * Linked worktrees of the same repo return the same path.
  */
-export async function resolveGitRepositoryIdentity(opts: {
-  readonly repoRoot: string;
-  readonly timeoutMs?: number;
-}): Promise<string | null> {
+export async function resolveGitRepositoryIdentity(
+  opts: GitCheckout & {
+    readonly timeoutMs?: number;
+  }
+): Promise<string | null> {
   return await readGitPath({
-    repoRoot: opts.repoRoot,
-    timeoutMs: opts.timeoutMs,
+    ...opts,
     args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
   });
 }
@@ -90,12 +114,12 @@ export async function resolveGitPrimaryWorktreeRoot(opts: {
  * (its per-worktree git dir differs from the shared common dir).
  * Returns null when git is unavailable or the path is not a git checkout.
  */
-export async function isLinkedGitWorktree(opts: {
-  readonly repoRoot: string;
-}): Promise<boolean | null> {
+export async function isLinkedGitWorktree(
+  opts: GitCheckout
+): Promise<boolean | null> {
   const [commonDir, worktreeDir] = await Promise.all([
-    resolveGitRepositoryIdentity({ repoRoot: opts.repoRoot }),
-    resolveGitWorktreeDir({ repoRoot: opts.repoRoot }),
+    resolveGitRepositoryIdentity(opts),
+    resolveGitWorktreeDir(opts),
   ]);
   if (!(commonDir && worktreeDir)) {
     return null;
@@ -107,14 +131,14 @@ export async function isLinkedGitWorktree(opts: {
  * Resolves the currently checked-out branch name for the checkout at `repoRoot`.
  * Returns null for detached HEAD, non-git paths, or when git is unavailable.
  */
-export async function resolveGitCurrentBranch(opts: {
-  readonly repoRoot: string;
-}): Promise<string | null> {
+export async function resolveGitCurrentBranch(
+  opts: GitCheckout
+): Promise<string | null> {
   let result: Awaited<ReturnType<typeof exec>>;
   try {
     result = await exec(
       ["git", "-C", opts.repoRoot, "branch", "--show-current"],
-      { stdin: "ignore" }
+      { stdin: "ignore", unsetEnvKeys: opts.unsetEnvKeys }
     );
   } catch {
     return null;
@@ -210,15 +234,20 @@ export type GitWorktreeListEntry = {
  * contains `repoRoot` via `git worktree list --porcelain`.
  * Returns null when git is unavailable or the path is not a git checkout.
  */
-export async function listGitWorktrees(opts: {
-  readonly repoRoot: string;
-  readonly timeoutMs?: number;
-}): Promise<readonly GitWorktreeListEntry[] | null> {
+export async function listGitWorktrees(
+  opts: GitCheckout & {
+    readonly timeoutMs?: number;
+  }
+): Promise<readonly GitWorktreeListEntry[] | null> {
   let result: Awaited<ReturnType<typeof exec>>;
   try {
     result = await exec(
       ["git", "-C", opts.repoRoot, "worktree", "list", "--porcelain"],
-      { stdin: "ignore", timeoutMs: opts.timeoutMs }
+      {
+        stdin: "ignore",
+        timeoutMs: opts.timeoutMs,
+        unsetEnvKeys: opts.unsetEnvKeys,
+      }
     );
   } catch {
     return null;

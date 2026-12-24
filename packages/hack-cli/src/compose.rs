@@ -223,6 +223,28 @@ impl Instance {
         config: &Value,
         signal: &std::sync::atomic::AtomicUsize,
     ) -> Option<Self> {
+        Self::resolve(cmd, project, config, signal, false)
+    }
+
+    /// The packaged engine probe and dispatch must agree. Inventory stays
+    /// silent and only a committed Compose launch prints the notice.
+    fn for_selection(
+        cmd: &crate::cli::Invocation,
+        project: &Project,
+        config: &Value,
+        signal: &std::sync::atomic::AtomicUsize,
+    ) -> Option<Self> {
+        let text_start = matches!(cmd.path.as_str(), "up" | "restart");
+        Self::resolve(cmd, project, config, signal, text_start)
+    }
+
+    fn resolve(
+        cmd: &crate::cli::Invocation,
+        project: &Project,
+        config: &Value,
+        signal: &std::sync::atomic::AtomicUsize,
+        text_start: bool,
+    ) -> Option<Self> {
         let explicit = cmd
             .value("branch")
             .map(settings::trim)
@@ -242,8 +264,10 @@ impl Instance {
                 None => true,
             };
             if enabled && let Some(root) = crate::worktree::enclosing(&project.root)? {
-                // Both foreground commands reserve stdout for the child.
-                if !cmd.flag("json")
+                // Only Compose startup can emit the text notice and check for
+                // conflicting instances before it starts services.
+                if !text_start
+                    && !cmd.flag("json")
                     && !matches!(
                         cmd.path.as_str(),
                         "use"

@@ -8,6 +8,7 @@ import {
   isLinkedGitWorktree,
   listGitWorktrees,
   resolveGitCurrentBranch,
+  selectedGitCheckout,
 } from "./git-worktree.ts";
 import { getString, isRecord } from "./guards.ts";
 import { sanitizeBranchSlug } from "./project.ts";
@@ -133,14 +134,13 @@ export async function resolveEffectiveBranch(opts: {
     return { branch: null, source: "none", gitBranch: null };
   }
 
-  const linked = await isLinkedGitWorktree({ repoRoot: opts.projectRoot });
+  const checkout = selectedGitCheckout(opts.projectRoot);
+  const linked = await isLinkedGitWorktree(checkout);
   if (linked !== true) {
     return { branch: null, source: "none", gitBranch: null };
   }
 
-  const gitBranch = await resolveGitCurrentBranch({
-    repoRoot: opts.projectRoot,
-  });
+  const gitBranch = await resolveGitCurrentBranch(checkout);
   if (!gitBranch) {
     return {
       branch: null,
@@ -151,7 +151,7 @@ export async function resolveEffectiveBranch(opts: {
 
   const branch = autoWorktreeBranch(
     gitBranch,
-    await listGitWorktrees({ repoRoot: opts.projectRoot })
+    await listGitWorktrees(checkout)
   );
   return { branch, source: branch ? "worktree" : "none", gitBranch };
 }

@@ -66,10 +66,25 @@ fn permission(path: &Path, existing: bool) -> Option<Option<(u32, u32)>> {
 
 impl Addition {
     pub fn prepare(project: &Project, signal: &AtomicUsize) -> Option<Option<Self>> {
+        Self::plan(project, || worktree::repository(&project.root, signal))
+    }
+
+    /// Keep Git exclusions with the selected Compose instance. A hook can
+    /// export paths that refer to a different checkout.
+    pub fn for_selection(project: &Project, signal: &AtomicUsize) -> Option<Option<Self>> {
+        Self::plan(project, || {
+            worktree::selected_repository(&project.root, signal)
+        })
+    }
+
+    fn plan(
+        project: &Project,
+        resolve: impl FnOnce() -> Option<Option<worktree::Repository>>,
+    ) -> Option<Option<Self>> {
         if !inputs::absent(&project.dir.join(".git")) {
             return None;
         }
-        let Some(repository) = worktree::repository(&project.root, signal)? else {
+        let Some(repository) = resolve()? else {
             return Some(None);
         };
         let block = block(project.dir.strip_prefix(&repository.root).ok()?.to_str()?)?;

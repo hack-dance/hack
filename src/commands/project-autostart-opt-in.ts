@@ -1,5 +1,8 @@
 import { CliUsageError } from "../cli/command.ts";
-import { isLinkedGitWorktree } from "../lib/git-worktree.ts";
+import {
+  isLinkedGitWorktree,
+  selectedGitCheckout,
+} from "../lib/git-worktree.ts";
 import { findProjectContext, type ProjectContext } from "../lib/project.ts";
 import { normalizeProjectName } from "../lib/project-name.ts";
 import {
@@ -17,7 +20,7 @@ export async function enableAutostartForUp(opts: {
   readonly registry: ProjectsRegistry;
 }): Promise<void> {
   const { project, branch, registry } = opts;
-  if (await isLinkedGitWorktree({ repoRoot: project.projectRoot })) {
+  if (await isLinkedGitWorktree(selectedGitCheckout(project.projectRoot))) {
     throw new CliUsageError(
       "Autostart currently requires the primary checkout. Run hack up --always there with --branch <name>."
     );

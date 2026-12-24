@@ -25,10 +25,17 @@ const LIST: &[&str] = &[
 pub(crate) fn copies(
     signal: &std::sync::atomic::AtomicUsize,
 ) -> Result<Vec<CopyMember>, &'static str> {
+    let engine = Engine::new(signal).ok_or("E_DOCKER_UNAVAILABLE")?;
+    copies_on(&engine.client())
+}
+
+pub(super) fn copies_on(
+    client: &super::client::Client<'_>,
+) -> Result<Vec<CopyMember>, &'static str> {
     use crate::{host::Program, process::Task};
     const MISSING: &str = "E_DOCKER_UNAVAILABLE";
-    let engine = Engine::new(signal).ok_or(MISSING)?;
-    let mut command = engine.client().transport().ok_or(MISSING)?;
+    let signal = client.signal;
+    let mut command = client.transport().ok_or(MISSING)?;
     command.args(LIST);
     let mut program = Program::isolated(&command).ok_or(MISSING)?;
     let reply = Task::capture_bounded(
@@ -61,7 +68,10 @@ pub(crate) fn copies(
             let row: Value = serde_json::from_str(line).ok()?;
             let labels = label_map(&row, None);
             let field = |k: &str| labels[k].as_str().filter(|s| !s.is_empty());
-            let dir = PathBuf::from(field(resource::WORKING_DIR)?);
+            let dir = PathBuf::from(super::ownership::label(
+                &row["Labels"],
+                resource::WORKING_DIR,
+            )?);
             if !dir.is_absolute()
                 || home.as_ref().is_some_and(|h| dir.starts_with(h))
                 || field(ONEOFF).is_some_and(|s| s.eq_ignore_ascii_case("true"))

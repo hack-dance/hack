@@ -47,7 +47,14 @@ impl Key {
 }
 
 #[derive(Default, Clone)]
-pub(super) struct Request(Option<Source>);
+pub(super) enum Request {
+    #[default]
+    Discover,
+    /// Read-only execution and its rechecks bind to the selected project,
+    /// even when a Git hook exported another checkout's discovery paths.
+    SelectedCheckout,
+    Explicit(Source),
+}
 
 impl Request {
     pub(super) fn parse(cmd: &Invocation) -> Option<Self> {
@@ -63,11 +70,11 @@ impl Request {
             )),
             _ => return None,
         };
-        Some(Self(source))
+        Some(source.map_or(Self::Discover, Self::Explicit))
     }
 
     pub(super) fn resolve(&self, root: &Path, signal: &AtomicUsize) -> Option<Option<Key>> {
-        if let Some(source) = &self.0 {
+        if let Self::Explicit(source) = self {
             return match source {
                 Source::File(_, path) => file(path.clone(), Origin::Override, signal),
                 Source::Variable(_, name) => variable(name, Origin::Override),
@@ -76,7 +83,11 @@ impl Request {
         if let Some(key) = file(root.join(FILE), Origin::Checkout, signal)? {
             return Some(Some(key));
         }
-        if let Some(repo) = worktree::repository(root, signal)? {
+        let repository = match self {
+            Self::SelectedCheckout => worktree::selected_repository,
+            _ => worktree::repository,
+        };
+        if let Some(repo) = repository(root, signal)? {
             let mut key = file(repo.common().join(FILE), Origin::Shared, signal)?;
             if key.is_none() && repo.common() != repo.root.join(".git") {
                 let linked = worktree::linked(root, signal)??;
@@ -226,7 +237,11 @@ impl Request {
     pub(super) fn probe(&self, root: &Path, signal: &AtomicUsize) -> Option<Probe> {
         let key = self.resolve(root, signal)?;
         let state = if key.is_some() { "ok" } else { "missing" };
-        let source = match key.as_ref().map(|k| &k.source).or(self.0.as_ref()) {
+        let explicit = match self {
+            Self::Explicit(source) => Some(source),
+            _ => None,
+        };
+        let source = match key.as_ref().map(|k| &k.source).or(explicit) {
             None => PublicSource::None,
             Some(Source::Variable(origin, name)) => PublicSource::Env {
                 origin: origin.label(),

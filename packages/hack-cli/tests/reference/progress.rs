@@ -206,8 +206,15 @@ fn progress_refusals_precede_the_stream() {
 }
 
 fn cached(reference: bool, action: &str, mode: &str) -> (Fixture, Command) {
-    let (f, mut cmd) = request(reference, &[action]);
-    cmd.arg("--json");
+    cache_fixture(reference, action, mode, &["--progress", "--json"])
+}
+
+fn cache_fixture(reference: bool, action: &str, mode: &str, flags: &[&str]) -> (Fixture, Command) {
+    let (f, mut cmd) = setup(reference);
+    cmd.env("HACK_RUNTIME_BACKEND", "compose")
+        .arg("--no-interactive")
+        .arg(action)
+        .args(flags);
     fs::write(f.path.join("mode"), mode).unwrap();
     fs::write(f.path.join("bun.lock"), "fixture-v1\n").unwrap();
     fs::write(f.path.join("package.json"), "{}\n").unwrap();
@@ -297,6 +304,23 @@ case "$1" in
     printf 'HACK_DEPENDENCY_PHASE_V1 wait'
     printf 'ing\nHACK_DEPENDENCY_PHASE_V1 waiting\n'
     echo 'HACK_DEPENDENCY_PHASE_V1 installing'
+    if test "$mode" = stalled; then
+      echo "$$" > "$HOME/log-pid"
+      touch "$HOME/published"
+      exec sleep 30
+    fi
+    if test "$mode" = fast-failure || test "$mode" = cancel-drain; then
+      touch "$HOME/published"
+      wait_for compose-exited
+      sleep .08
+      if test "$mode" = cancel-drain; then
+        echo "$$" > "$HOME/log-pid"
+        exec sleep 30
+      fi
+      echo 'HACK_DEPENDENCY_PHASE_V1 failed'
+      echo 'HACK_DEPENDENCY_PHASE_V1 failed'
+      exit 0
+    fi
     echo 'HACK_DEPENDENCY_PHASE_V1 ready'
     printf 'HACK_DEPENDENCY_PHASE_V1 verifying'
     touch "$HOME/published"
@@ -307,11 +331,22 @@ case "$1" in
     exit 0;;
   compose)
     case " $* " in
+      *" ps --all --format json "*)
+        if test "$mode" = stalled && test -f "$HOME/log-pid"; then
+          # Readiness needs two matching inventories after this empty one.
+          # Charging the drain to the budget would stop after the first pair.
+          if ! test -f "$HOME/empty"; then touch "$HOME/empty"; exit 0; fi
+        fi;;
       *" up "*)
         case " $* " in *" --no-start "*) ;; *)
           touch "$HOME/start-phase"
           if test "$mode" != unavailable;then wait_for published;fi
-          sleep .25;;
+          if test "$mode" = fast-failure || test "$mode" = cancel-drain;then
+            echo up >> "$HOME/effects"
+            touch "$HOME/compose-exited"
+            exit 1
+          fi
+          if test "$mode" != stalled; then sleep .25; fi;;
         esac;;
     esac;;
 esac
@@ -358,6 +393,121 @@ fn cache_progress(reference: bool, action: &str, mode: &str) -> Vec<Value> {
 }
 
 #[test]
+fn locked_installers_report_verified_phases_on_stderr_without_progress() {
+    for (action, flag) in [("up", "--detach"), ("up", "--json"), ("restart", "--json")] {
+        let (f, mut cmd) = cache_fixture(false, action, "normal", &[flag]);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{action} {flag} {:?}", out.status);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix("Dependency cache migrate: "))
+                .collect::<Vec<_>>(),
+            ["waiting", "installing", "ready"]
+        );
+        assert!(!stdout.contains("Dependency cache"));
+        for stream in [&stdout, &stderr] {
+            assert!(!stream.contains("untrusted installer output"));
+            assert!(!stream.contains("HACK_DEPENDENCY_PHASE_V1"));
+        }
+        if flag == "--json" {
+            assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["ok"], true);
+        }
+        assert_eq!(
+            fs::read_to_string(f.path.join("effects")).unwrap(),
+            "up\nup\n"
+        );
+    }
+}
+
+#[test]
+fn compose_failure_drains_verified_installer_output_once_without_replaying() {
+    for flags in [&["--detach"][..], &["--json"], &["--progress", "--json"]] {
+        let (f, mut cmd) = cache_fixture(false, "up", "fast-failure", flags);
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains("untrusted installer output"));
+        assert!(!stderr.contains("HACK_DEPENDENCY_PHASE_V1"));
+        if flags.contains(&"--progress") {
+            let rows = parse(&out.stdout, "up");
+            assert_eq!(
+                rows.iter()
+                    .filter(|line| line["service"] == "migrate" && line["phase"] == "failed")
+                    .count(),
+                1
+            );
+            assert_eq!(rows.last().unwrap()["error"]["code"], "E_COMPOSE_FAILED");
+        } else {
+            assert_eq!(
+                stderr.matches("Dependency cache migrate: failed").count(),
+                1
+            );
+            if flags.contains(&"--json") {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"]["code"],
+                    "E_COMPOSE_FAILED"
+                );
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(f.path.join("effects")).unwrap(),
+            "up\nup\n"
+        );
+    }
+}
+
+#[test]
+fn losing_the_diagnostic_reader_does_not_change_startup() {
+    let (f, mut cmd) = cache_fixture(false, "up", "normal", &["--detach"]);
+    let mut child = cmd
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    assert!(child.wait().unwrap().success());
+    assert!(f.path.join("published").is_file());
+    assert_eq!(
+        fs::read_to_string(f.path.join("effects")).unwrap(),
+        "up\nup\n"
+    );
+}
+
+#[test]
+fn a_stalled_log_reader_does_not_hold_the_compose_result() {
+    let (f, mut cmd) = cache_fixture(false, "up", "stalled", &["--json"]);
+    cmd.env("HACK_COMPOSE_STARTUP_TIMEOUT_MS", "1000");
+    let began = Instant::now();
+    let out = cmd.output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["ok"],
+        true
+    );
+    assert!(began.elapsed() < Duration::from_secs(15));
+    assert!(f.path.join("empty").is_file());
+    let pid: i32 = fs::read_to_string(f.path.join("log-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid > 1);
+    // SAFETY: signal zero checks that the synthetic reader was reaped.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert_eq!(
+        fs::read_to_string(f.path.join("effects")).unwrap(),
+        "up\nup\n"
+    );
+}
+
+#[test]
 fn locked_installers_only_report_fresh_verified_frames() {
     for mode in ["normal", "mismatch", "duplicate", "wrong-id", "unavailable"] {
         cache_progress(false, "up", mode);
@@ -385,7 +535,12 @@ fn locked_installer_events_match_the_reference() {
 
 #[test]
 fn cancelling_an_installer_feed_reaps_readers_and_never_launches_again() {
-    let (f, mut cmd) = cached(false, "up", "cancel");
+    interrupt_feed("cancel", "up\n");
+    interrupt_feed("cancel-drain", "up\nup\n");
+}
+
+fn interrupt_feed(mode: &str, expected: &str) {
+    let (f, mut cmd) = cached(false, "up", mode);
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -414,7 +569,10 @@ fn cancelling_an_installer_feed_reaps_readers_and_never_launches_again() {
         parse(&out.stdout, "up").last().unwrap()["error"]["code"],
         "E_CANCELLED"
     );
-    assert_eq!(fs::read_to_string(f.path.join("effects")).unwrap(), "up\n");
+    assert_eq!(
+        fs::read_to_string(f.path.join("effects")).unwrap(),
+        expected
+    );
     // SAFETY: signal zero checks for existence without signalling another process.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert_eq!(

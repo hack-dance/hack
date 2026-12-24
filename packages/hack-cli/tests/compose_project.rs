@@ -22,6 +22,7 @@ use std::{
 
 const STATE: &str = ".hack/.internal/runtime-state.json";
 const DOCKER: &str = r#"
+if test "$1" = volume && test "$2" = ls; then exit 0; fi
 test "$PWD" = "$HOME/.hack"
 echo "$*" >> "$HOME/trace"
 case "$1" in
@@ -172,6 +173,289 @@ fn local_defaults_launch_with_the_original_read_only_mount_and_stop_after_source
     assert!(cmd(&f, "down").output().unwrap().status.success());
 }
 
+fn linked_start() -> (Fixture, std::path::PathBuf) {
+    link_fixture(fixture())
+}
+
+fn link_fixture(f: Fixture) -> (Fixture, std::path::PathBuf) {
+    repository::git(&f.path, &["init", "-q", "-b", "main", "--template="]);
+    repository::git(&f.path, &["add", ".hack"]);
+    repository::git(&f.path, &["commit", "-qm", "fixture"]);
+    repository::git(&f.path, &["worktree", "add", "-q", "-b", "linked", "copy"]);
+    let copy = f.path.join("copy");
+    let rows = fs::read_to_string(f.path.join("rows"))
+        .unwrap()
+        .replace(f.path.to_str().unwrap(), copy.to_str().unwrap())
+        .replace("orchard", "orchard--linked");
+    fs::write(copy.join("rows"), rows).unwrap();
+    f.script(
+        "hack-cli-compat",
+        "echo transfer >> \"$HOME/transfers\"; exit 42",
+    );
+    let probe = r#"
+if test "$1" = ps && test "$2" = -a && test "$5" = label=com.docker.compose.project; then
+  echo probe >> "$HOME/probes"
+  if test -e "$HOME/pause"; then exec sleep 8; fi
+  cat "$HOME/inventory"
+  exit
+fi
+"#;
+    f.script("docker", &format!("{probe}{DOCKER}"));
+    (f, copy)
+}
+
+fn linked_command(f: &Fixture, copy: &std::path::Path, verb: &str) -> Command {
+    let mut c = f.cmd();
+    c.current_dir(copy)
+        .env("HOME", copy)
+        .env("HACK_HOME", f.path.join("state"))
+        .env("GIT_DIR", f.path.join(".git"))
+        .env("GIT_WORK_TREE", &f.path)
+        .args(["--no-interactive", verb]);
+    c
+}
+
+#[test]
+fn git_hook_linked_start_reads_the_primary_project_key_only_from_this_checkout() {
+    use std::{io::Write, process::Stdio};
+
+    let project = fixture();
+    // Replace the fixture's ordinary MODE with a real encrypted entry.
+    fs::remove_file(project.path.join(".hack/hack.env.default.yaml")).unwrap();
+    let mut child = project
+        .cmd()
+        .args([
+            "env",
+            "add",
+            "MODE",
+            "--service",
+            "web",
+            "--secret",
+            "--value-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"requested\n")
+        .unwrap();
+    assert!(
+        child.wait_with_output().unwrap().status.success(),
+        "encrypt the test layer"
+    );
+    let (f, copy) = link_fixture(project);
+    assert!(f.path.join(".hack.secret.key").is_file());
+    assert!(!copy.join(".hack.secret.key").exists());
+    assert!(!f.path.join(".git/.hack.secret.key").exists());
+    let text = fs::read_to_string(copy.join(".hack/hack.env.default.yaml")).unwrap();
+    assert!(
+        !text.contains("requested") && text.contains("secure"),
+        "encrypted fixture"
+    );
+    fs::write(copy.join("inventory"), "").unwrap();
+    let foreign = f.path.join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    repository::git(&foreign, &["init", "-q", "-b", "other", "--template="]);
+    for (verb, dir) in [("up", &f.path), ("restart", &foreign)] {
+        let mut start = linked_command(&f, &copy, verb);
+        start
+            .env("GIT_DIR", dir.join(".git"))
+            .env("GIT_WORK_TREE", dir);
+        if verb == "up" {
+            start.arg("--detach");
+        }
+        let result = start.output().unwrap();
+        for output in [&result.stdout, &result.stderr] {
+            assert!(!String::from_utf8_lossy(output).contains("requested"));
+        }
+        assert!(
+            result.status.success(),
+            "{verb} exited with {}",
+            result.status
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(copy.join("actions"))
+            .unwrap()
+            .matches(" up ")
+            .count(),
+        4
+    );
+    // Move the fixture key after Compose creates the containers. Its bytes
+    // can still open the layer, but the key source has changed.
+    fs::write(
+        copy.join("during"),
+        r#"mv "$HOME/../.hack.secret.key" "$HOME/.hack.secret.key""#,
+    )
+    .unwrap();
+    let changed = linked_command(&f, &copy, "restart")
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(copy.join(".hack.secret.key").is_file());
+    assert_eq!(changed.status.code(), Some(1));
+    assert_eq!(decode(&changed)["error"]["code"], "E_COMPOSE_FAILED");
+    let history = fs::read_to_string(copy.join("actions")).unwrap();
+    assert_eq!(history.matches(" up ").count(), 5);
+    assert!(history.lines().last().unwrap().contains("--no-start"));
+    assert!(!copy.join("transfers").exists());
+    assert!(!f.path.join(STATE).exists());
+    assert!(!foreign.join(STATE).exists());
+}
+
+#[test]
+fn git_hook_linked_start_warns_once_about_only_live_instances_in_this_checkout() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let (f, copy) = linked_start();
+    let directory = copy.join(".hack/.internal/lifecycle");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    let journal = directory.join("state.json");
+    let host = json!({"version":1,"entries":[{
+        "projectName":"orchard","composeProject":"orchard--worker","backend":"tmux",
+        "sessionName":"fixture","updatedAt":"2026-01-01T00:00:00.000Z",
+        "processes":[{"name":"helper","windowName":"watch","logPath":"ignored.log"}]
+    }]});
+    fs::write(&journal, host.to_string()).unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    f.script(
+        "tmux",
+        r#"test "$2" = list-windows && test "$4" = fixture && echo watch"#,
+    );
+    let rows = [
+        ("old", "Running", &copy, false),
+        ("old", "running", &copy, false),
+        ("old", "created", &copy, false),
+        ("a", "restarting", &copy, false),
+        ("a", "paused", &copy, false),
+        ("linked", "running", &copy, false),
+        ("stale", "exited", &copy, false),
+        ("worker","exited",&copy,false),
+        ("job", "running", &copy, true),
+        ("foreign", "running", &f.path, false),
+    ].map(|(name,state,dir,oneoff)|json!({
+        "State":state,
+        "Labels":format!("com.docker.compose.project=orchard--{name},com.docker.compose.project.working_dir={}/.hack,com.docker.compose.service=web,com.docker.compose.oneoff={oneoff}",dir.display())
+    }).to_string());
+    fs::write(copy.join("inventory"), rows.join("\n")).unwrap();
+    // Keep the engine unset so the packaged CLI must also resolve the
+    // linked checkout while reading the standard bundle's inventory.
+    for (verb, arg, json) in [
+        ("up", Some("--detach"), false),
+        ("restart", None, false),
+        ("restart", Some("--json"), true),
+    ] {
+        let out = linked_command(&f, &copy, verb).args(arg).output().unwrap();
+        assert!(out.status.success(), "{verb} {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if json {
+            assert_eq!(decode(&out)["data"]["composeProject"], "orchard--linked");
+        }
+        assert_eq!(
+            stdout.matches("Linked worktree detected").count(),
+            usize::from(!json)
+        );
+        assert_eq!(
+            stderr.matches("Linked worktree detected").count(),
+            usize::from(json)
+        );
+        let prefix = if json { "WARNING" } else { "WARN" };
+        let warning = format!(
+            r#"{prefix}: This worktree already owns "orchard--a" (paused, restarting), "orchard--old" (created, running), "orchard--worker" (running); auto-targeting new instance "orchard--linked". Pass --branch <name> to target an existing instance explicitly."#
+        );
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|s| s.contains("already owns"))
+                .collect::<Vec<_>>(),
+            [warning.as_str()],
+            "{stderr}"
+        );
+        assert!(!stdout.contains("already owns"));
+    }
+    let actions = fs::read_to_string(copy.join("actions")).unwrap();
+    assert_eq!(actions.matches(" up ").count(), 6);
+    assert_eq!(actions.matches("--force-recreate").count(), 2);
+    assert_eq!(
+        fs::read_to_string(copy.join("probes")).unwrap(),
+        "probe\nprobe\nprobe\n"
+    );
+    assert!(!copy.join("transfers").exists());
+    assert!(!f.path.join(STATE).exists());
+}
+
+#[test]
+fn git_hook_cancel_during_retarget_check_never_starts_or_transfers() {
+    let (f, copy) = linked_start();
+    fs::write(copy.join("pause"), "").unwrap();
+    let mut child = linked_command(&f, &copy, "up")
+        .arg("--detach")
+        .env("HACK_LOGGER", "plain")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !copy.join("probes").is_file()
+        && std::time::Instant::now() < end
+        && child.try_wait().unwrap().is_none()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if child.try_wait().unwrap().is_none() {
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{out:?}");
+    assert_eq!(fs::read_to_string(copy.join("probes")).unwrap(), "probe\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr)
+            .matches("INFO: Linked worktree detected")
+            .count(),
+        1
+    );
+    assert!(!copy.join("actions").exists());
+    assert!(!copy.join("transfers").exists());
+    assert!(!copy.join(STATE).exists());
+}
+
+#[test]
+fn git_hook_startup_keeps_the_selected_instance_and_its_exclusions() {
+    let f = fixture();
+    let other = f.path.join("other");
+    fs::create_dir(&other).unwrap();
+    for dir in [&f.path, &other] {
+        repository::git(dir, &["init", "-q", "-b", "topic", "--template="]);
+    }
+    f.script("hack-cli-compat", "echo transfer >> transfers; exit 42");
+    for verb in ["up", "restart"] {
+        let out = cmd(&f, verb)
+            .env("GIT_COMMON_DIR", other.join(".git"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{verb} {out:?}");
+        assert_eq!(launch(&f)["composeProject"], "orchard");
+        assert!(!other.join(".git/info/exclude").exists());
+        assert!(!f.path.join("transfers").exists());
+        repository::git(&f.path, &["check-ignore", "-q", STATE]);
+    }
+    let history = actions(&f);
+    assert_eq!(history.matches(" up ").count(), 4);
+    assert_eq!(history.matches("--force-recreate").count(), 1);
+    assert!(!history.contains(" down"));
+    let block = fs::read_to_string(f.path.join(".git/info/exclude")).unwrap();
+    assert_eq!(block.matches("# managed by hack").count(), 1);
+}
+
 #[test]
 fn empty_git_template_startup_keeps_runtime_state_out_of_git() {
     let f = fixture();
@@ -214,6 +498,46 @@ fn cold_start_and_restart_replace_the_generation_and_verify_both_digests() {
     assert_eq!(trace.lines().count(), 4);
     assert_eq!(trace.matches("--force-recreate").count(), 1);
     assert!(!trace.contains("--no-deps"));
+}
+
+#[test]
+fn waiting_environment_writer_does_not_cancel_an_admitted_start() {
+    let f = fixture();
+    // Both clients stage a unique receipt before trying to publish the lock.
+    // Hold the staging name across the image-to-container transition.
+    let waiter = "compose.env.override.yml.lock.725ff58e-eb1e-42eb-b48b-564405163dc3.owner";
+    fs::write(
+        f.path.join("during"),
+        format!("test -f .internal/compose.env.override.yml.lock && touch .internal/{waiter}"),
+    )
+    .unwrap();
+    let out = cmd(&f, "up").arg("--detach").output().unwrap();
+    assert!(f.path.join(".hack/.internal").join(waiter).is_file());
+    assert!(out.status.success(), "{}", decode(&out));
+    assert_eq!(actions(&f).matches(" up ").count(), 2);
+}
+
+#[test]
+fn admitted_start_still_rejects_unknown_lock_files_and_replacement() {
+    for script in [
+        "touch $lock.invalid.owner",
+        "touch $lock.725ff58e-eb1e-42eb-b48b-564405163dc3.owner.extra",
+        "touch $lock.725ff58e-eb1e-42eb-748b-564405163dc3.owner",
+        "touch $lock.recovery",
+        "touch $lock.remove",
+        "cp $lock $lock.copy && mv $lock.copy $lock",
+    ] {
+        let f = fixture();
+        fs::write(
+            f.path.join("during"),
+            format!("set -e\nlock=.internal/compose.env.override.yml.lock\ntest -f $lock\n{script}\ntouch \"$HOME/injected\""),
+        )
+        .unwrap();
+        let out = cmd(&f, "up").arg("--detach").output().unwrap();
+        assert!(f.path.join("injected").is_file(), "{script}");
+        assert!(!out.status.success(), "{script}");
+        assert_eq!(actions(&f).matches(" up ").count(), 1, "{script}");
+    }
 }
 
 #[test]

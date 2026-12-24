@@ -16,6 +16,7 @@ import {
 import {
   isLinkedGitWorktree,
   resolveGitCurrentBranch,
+  selectedGitCheckout,
 } from "./git-worktree.ts";
 import { isRecord } from "./guards.ts";
 import { LegacyComposeAdoptionSelectionError } from "./native-compose-adoption-marker.ts";
@@ -559,11 +560,10 @@ async function resolveTarget(opts: {
     root,
   });
 
-  const linked = await isLinkedGitWorktree({ repoRoot: context.projectRoot });
+  const checkout = selectedGitCheckout(context.projectRoot);
+  const linked = await isLinkedGitWorktree(checkout);
   const gitBranch =
-    linked === null
-      ? null
-      : await resolveGitCurrentBranch({ repoRoot: context.projectRoot });
+    linked === null ? null : await resolveGitCurrentBranch(checkout);
 
   const explicitBranch = selector.branch
     ? sanitizeBranchSlug(selector.branch) || "branch"

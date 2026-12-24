@@ -447,14 +447,32 @@ fn guard(request: GuardLaunch) -> Result<()> {
         // census fails, retain the guard and lock rather than silently orphan.
         let _ = os::session_signal(pid, libc::SIGTERM);
         thread::sleep(GRACE);
+        #[cfg(feature = "test-hooks")]
+        let defer_wait = std::cell::Cell::new(
+            request
+                .process
+                .env
+                .get("SUPERVISOR_TEST_CHECKPOINT")
+                .map(String::as_str)
+                == Some("after-stop-term-pending"),
+        );
+        let observe = |state: &mut State| {
+            // Model one empty census before the direct child becomes waitable.
+            #[cfg(feature = "test-hooks")]
+            if defer_wait.take() {
+                return (true, Ok(os::ChildWait::Pending));
+            }
+            let _ = reap_children(state);
+            let empty = matches!(os::live_group(pid, Some(pid)), Ok(false));
+            (empty, reap_children(state))
+        };
         loop {
             let _ = os::session_signal(pid, libc::SIGKILL);
-            let _ = reap_children(&mut state);
-            if matches!(os::live_group(pid, Some(pid)), Ok(false)) {
-                // A child can become a zombie between waitpid and the census.
-                // Keep the command lock through the final wait and publication.
-                // The guard still fails even when it can publish the result.
-                let _ = reap_children(&mut state);
+            let (empty, wait) = observe(&mut state);
+            // On Darwin a child can disappear from the session census before
+            // waitpid reports its status. Keep its lock until we have the direct
+            // status or the kernel confirms there are no children left.
+            if empty && (direct_exited(&state) || matches!(wait, Ok(os::ChildWait::NoChildren))) {
                 if matches!(state.phase.as_str(), "stopping" | "kill-pending")
                     && state.signal == Some(libc::SIGKILL)
                     && state.exit_code.is_none()
@@ -474,7 +492,7 @@ fn direct_exited(state: &State) -> bool {
     state.exit_code.is_some() || state.signal.is_some()
 }
 
-fn reap_children(state: &mut State) -> Result<()> {
+fn reap_children(state: &mut State) -> Result<os::ChildWait> {
     os::reap(|pid, status| {
         // Linux may also return adopted descendants. Once we have waited
         // for the command, even a later reuse of its PID cannot replace it.
@@ -594,12 +612,13 @@ fn guard_command(
             stopping = Some(Instant::now());
             os::session_signal(state.guard_pid, libc::SIGTERM)?;
             #[cfg(feature = "test-hooks")]
-            if process
-                .env
-                .get("SUPERVISOR_TEST_CHECKPOINT")
-                .map(String::as_str)
-                == Some("after-stop-term")
-            {
+            if matches!(
+                process
+                    .env
+                    .get("SUPERVISOR_TEST_CHECKPOINT")
+                    .map(String::as_str),
+                Some("after-stop-term" | "after-stop-term-pending")
+            ) {
                 writeln!(
                     log,
                     "{}\t{log_name}\tmeta\ttest-hook: error after stop TERM",

@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { resolveEffectiveBranch } from "../src/lib/branches.ts";
+import { restoreEnv } from "./helpers/env.ts";
 import { fixtureGitEnv } from "./helpers/fixture-git.ts";
 import {
   mkdirOwnedFixture,
@@ -58,6 +59,64 @@ async function createFixture(opts: { readonly branch: string }): Promise<{
 
   return { primaryRoot, linkedRoot };
 }
+
+test("a hook's common directory cannot turn the primary checkout into a linked copy", async () => {
+  const selected = await createFixture({ branch: "feature/api" });
+  const other = await createFixture({ branch: "feature/other" });
+  const previous = process.env.GIT_COMMON_DIR;
+  try {
+    process.env.GIT_COMMON_DIR = join(other.primaryRoot, ".git");
+    expect(
+      await resolveEffectiveBranch({
+        explicitBranch: null,
+        projectRoot: selected.primaryRoot,
+        autoBranchEnabled: true,
+      })
+    ).toEqual({ source: "none", branch: null, gitBranch: null });
+  } finally {
+    restoreEnv("GIT_COMMON_DIR", previous);
+  }
+});
+
+test("a hook's Git directory cannot hide a linked copy or its branch collision", async () => {
+  const selected = await createFixture({ branch: "feature/api" });
+  await runGit(
+    [
+      "worktree",
+      "add",
+      "-b",
+      "feature-api",
+      resolve(selected.linkedRoot, "..", "second"),
+    ],
+    selected.primaryRoot
+  );
+  const query = {
+    explicitBranch: null,
+    projectRoot: selected.linkedRoot,
+    autoBranchEnabled: true,
+  };
+  const expected = await resolveEffectiveBranch(query);
+  expect(expected.source).toBe("worktree");
+  expect(expected.gitBranch).toBe("feature/api");
+  expect(expected.branch).toStartWith("feature-api-");
+  const previous = process.env.GIT_DIR;
+  try {
+    process.env.GIT_DIR = join(selected.primaryRoot, ".git");
+    expect(await resolveEffectiveBranch(query)).toEqual(expected);
+  } finally {
+    restoreEnv("GIT_DIR", previous);
+  }
+  // The primary lists both branches too. A separate repository has no
+  // collision, so a redirected worktree list would drop the suffix.
+  const other = await createFixture({ branch: "other" });
+  const commonDir = process.env.GIT_COMMON_DIR;
+  try {
+    process.env.GIT_COMMON_DIR = join(other.primaryRoot, ".git");
+    expect(await resolveEffectiveBranch(query)).toEqual(expected);
+  } finally {
+    restoreEnv("GIT_COMMON_DIR", commonDir);
+  }
+});
 
 test("linked worktree defaults to the sanitized current git branch", async () => {
   const fixture = await createFixture({ branch: "feature/My_Branch" });

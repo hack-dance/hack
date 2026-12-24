@@ -44,12 +44,13 @@ use crate::{
         MAX_MACHINE_MEMORY_MIB, MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard,
         VerifiedProcessState, connect_ready_agent, connect_ready_agent_until, host_boot_id,
         identify_process, inspect_verified_process_state, is_worker_live, library_path_env_var,
-        now_unix_ms, process_start_token, read_bounded_json_file, remove_owned_stale_socket,
-        settled_process_state, spawn_detached_worker, spawn_detached_worker_with_inherited_fds,
-        startup_interrupted, validate_absolute_guest_path, validate_absolute_host_path,
-        validate_machine_name, validate_unix_socket_path, verify_process_alive,
-        wait_for_unverified_worker_exit, wait_or_terminate_verified_process,
-        with_ready_agent_session, write_atomic_json_file, write_atomic_json_file_if_changed,
+        now_unix_ms, process_start_token, read_bounded_json_file, readable_state,
+        remove_owned_stale_socket, settled_process_state, spawn_detached_worker,
+        spawn_detached_worker_with_inherited_fds, startup_interrupted,
+        validate_absolute_guest_path, validate_absolute_host_path, validate_machine_name,
+        validate_unix_socket_path, verify_process_alive, wait_for_unverified_worker_exit,
+        wait_or_terminate_verified_process, with_ready_agent_session, write_atomic_json_file,
+        write_atomic_json_file_if_changed,
     },
 };
 use hack_vm_protocol::{
@@ -930,22 +931,6 @@ fn settle_unbound_with(
     match classify_unbound(state, || proves(token)) {
         Unbound::Gone => (Unbound::Gone, FOREIGN_BOOT_TOKEN),
         settled => (settled, token),
-    }
-}
-
-/// Give an unreadable identity a bounded time to become readable. Do not delay a
-/// known one.
-fn readable_state(
-    limit: Duration,
-    mut inspect: impl FnMut() -> VerifiedProcessState,
-) -> VerifiedProcessState {
-    let deadline = Instant::now() + limit;
-    loop {
-        let state = inspect();
-        if state != VerifiedProcessState::Unknown || Instant::now() >= deadline {
-            return state;
-        }
-        thread::sleep(Duration::from_millis(10));
     }
 }
 

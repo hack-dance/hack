@@ -61,6 +61,24 @@ root filesystem in place. The worker uses the staged root filesystem, and
 the agent selection is never written back to the machine. Standalone starts
 without this option still use the saved specification.
 
+`machine delete`, with or without `--force`, removes a machine only when its recorded
+worker is known to be gone. If the worker cannot be identified, or a stop leaves it
+unconfirmed, the record and files stay. `stop` and `delete` also keep them while a live
+process holds the machine's `vm.lock` or `.agent.sock.lock`, even if the record is
+missing or names an older worker. A forced delete can end the recorded worker before it
+finds another holder. End that process, then run the command again. A standalone
+`machine start` with a new `--data-dir` refuses in the same way while the previous
+directory is in use. A managed start checks only the directory that it is given.
+
+An external data directory can be missing after a clean stop, for example when a reboot
+removes the alias to it. Its locks then cannot be checked, so `delete` goes on when no
+record names a live or unidentified worker. A directory that cannot be inspected for
+another reason, such as its permissions, still refuses.
+
+macOS hides other users' processes, and one of them can have the old PID after a reboot.
+There `machine stop` still clears such a record when neither lock is held. Run it before
+`machine delete`.
+
 ## Verification
 
 Direct `hack-vmm stack up` starts services in topological `depends_on` order.

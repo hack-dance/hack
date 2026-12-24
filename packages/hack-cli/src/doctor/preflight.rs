@@ -24,6 +24,7 @@ use std::{io, path::Path, process::ExitCode};
 const SETUP: &str = "Select Native (preview) on an Apple Silicon Mac to check its runtime setup.";
 const DIRECT_SETUP: &str =
     "Nothing to set up. A Direct VM prepares its own home on the first hack up.";
+const DIRECT_SETUP_CODE: &str = "direct_setup_not_required";
 const CONSENT: &str = "Native shares the whole project directory with its VM, including ignored files, and needs your consent first.";
 const GRANT: &str = r#"Set HACK_NATIVE_SHARED_SOURCE=1, or "sharedSource": true in the native machine settings for this project."#;
 
@@ -96,7 +97,11 @@ pub(super) fn run(
     let mut setup = Setup {
         state: State::Unavailable,
         installation_state: None,
-        code: "native_selection_unavailable",
+        code: if direct {
+            DIRECT_SETUP_CODE
+        } else {
+            "native_selection_unavailable"
+        },
         fix: if direct { DIRECT_SETUP } else { SETUP }.into(),
     };
     let mut review = if direct {
@@ -275,6 +280,9 @@ struct Setup {
 
 impl Setup {
     fn label(&self) -> Option<String> {
+        if self.code == DIRECT_SETUP_CODE {
+            return Some("not required".into());
+        }
         Some(
             serde_json::to_value(self.state)
                 .ok()?

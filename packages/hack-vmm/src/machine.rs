@@ -1905,6 +1905,22 @@ fn signal_verified_process(pid: u32, expected_token: u64, signal: libc::c_int) -
     rc == 0
 }
 
+/// Give an unreadable identity a bounded time to become readable. Do not delay a
+/// known one.
+pub(crate) fn readable_state(
+    limit: Duration,
+    mut inspect: impl FnMut() -> VerifiedProcessState,
+) -> VerifiedProcessState {
+    let deadline = Instant::now() + limit;
+    loop {
+        let state = inspect();
+        if state != VerifiedProcessState::Unknown || Instant::now() >= deadline {
+            return state;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// During exit the kernel can stop exposing a start token before the PID
 /// disappears. Keep polling through Unknown, but never use it to escalate.
 fn wait_after_signal(
@@ -3348,6 +3364,17 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
         context: "ensuring machine data directory exists",
         source,
     })?;
+    // A worker that the record lost can still run from the previous directory. Its
+    // lock is the only trace of it, so do not move the machine away from that lock.
+    // A runtime-managed start only gives one real directory a new alias, and the lock
+    // taken below covers that directory. Something else can have taken the old alias
+    // since, so its path must not be followed.
+    let previous = spec.effective_data_dir(&machine_dir);
+    let previous_lock = if options.boot_agent.is_some() || same_directory(&previous, &data_dir) {
+        None
+    } else {
+        lock_idle_machine(&spec.name, &previous)?
+    };
     let staging_lock = DirectoryLock::try_acquire(&data_dir, "vm.lock")?;
     if stale {
         let _ = fs::remove_file(machine_dir.join("state.json"));
@@ -3379,6 +3406,7 @@ pub fn start_machine(options: &MachineStartOptions) -> Result<MachineStartReport
         options.boot_agent.as_ref(),
     )?;
     drop(staging_lock);
+    drop(previous_lock);
     let retiring_cleanup_handle = retiring_rootfs.map(|old_dir| {
         thread::spawn(move || {
             let _ = fs::remove_dir_all(old_dir);
@@ -3830,13 +3858,144 @@ pub fn stop_machine(options: &MachineStopOptions) -> Result<MachineStopReport, V
     stop_machine_locked(&machine_dir, &spec, options.timeout)
 }
 
+/// Whether the recorded worker runs. One that cannot be identified is neither
+/// running nor gone, so it authorizes no removal. A record without a start time
+/// is still judged by its socket.
+fn recorded_worker_live(
+    name: &str,
+    state: &MachineState,
+    inspect: impl Fn(u32, u64) -> VerifiedProcessState,
+) -> Result<bool, VmmError> {
+    if state.worker_start_token == 0 {
+        return Ok(is_worker_live(state.pid, 0, &state.agent_sock));
+    }
+    match readable_state(Duration::from_secs(1), || {
+        inspect(state.pid, state.worker_start_token)
+    }) {
+        VerifiedProcessState::Alive => Ok(true),
+        VerifiedProcessState::ExitedOrReplaced => Ok(false),
+        VerifiedProcessState::Unknown => Err(VmmError::supervisor(
+            "machine_worker",
+            format!(
+                "machine '{name}' worker (pid={}) could not be identified; nothing was stopped or removed. Retry in a moment{}",
+                state.pid,
+                if cfg!(target_os = "macos") {
+                    ", or run machine stop first"
+                } else {
+                    ""
+                }
+            ),
+        )),
+    }
+}
+
+/// Keep every worker out of a machine whose record or files are about to go. A
+/// worker holds `vm.lock` for its whole life and the socket lock while it serves,
+/// whatever the record says about it. An ending process can release its locks just
+/// after its PID, so wait a bounded time. A missing lock file has no holder. A missing
+/// directory shows none either: host cleanup or a reboot can remove the alias to an
+/// external one after a clean stop, and that cannot be told from a lost alias.
+fn lock_idle_machine(name: &str, data_dir: &Path) -> Result<Option<DirectoryLock>, VmmError> {
+    match fs::metadata(data_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(source) => {
+            return Err(VmmError::Io {
+                context: "inspecting the machine data directory",
+                source,
+            });
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let held = if probe_socket_lock_held(&data_dir.join("agent.sock"))? {
+            ".agent.sock.lock"
+        } else {
+            match fs::symlink_metadata(data_dir.join("vm.lock")) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(source) => {
+                    return Err(VmmError::Io {
+                        context: "inspecting the machine lock",
+                        source,
+                    });
+                }
+                Ok(_) => {}
+            }
+            match DirectoryLock::try_acquire(data_dir, "vm.lock") {
+                Ok(lock) => return Ok(Some(lock)),
+                Err(VmmError::Io { source, .. }) if source.kind() == io::ErrorKind::WouldBlock => {
+                    "vm.lock"
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        if Instant::now() >= deadline {
+            return Err(VmmError::supervisor(
+                "machine_worker",
+                format!(
+                    "machine '{name}' still has a live process that holds '{}'; its record and files were kept. End that process first",
+                    data_dir.join(held).display()
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether both paths reach one directory, for example through an alias. One
+/// process cannot take the same lock through both.
+fn same_directory(first: &Path, second: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!(
+        (fs::metadata(first), fs::metadata(second)),
+        (Ok(first), Ok(second)) if first.dev() == second.dev() && first.ino() == second.ino()
+    )
+}
+
 fn stop_machine_locked(
     machine_dir: &Path,
     spec: &MachineSpec,
     timeout: Duration,
 ) -> Result<MachineStopReport, VmmError> {
+    let hides_users = cfg!(target_os = "macos");
+    stop_machine_with(
+        machine_dir,
+        spec,
+        timeout,
+        hides_users,
+        inspect_verified_process_state,
+    )
+}
+
+/// Whether the guest that answered may be asked to shut down. A verified worker does
+/// not show which guest its socket path reaches now. A guest that contradicts the
+/// recorded identity belongs to someone else. A record that never learned its guest
+/// keeps the socket as its only evidence.
+fn may_shut_down(state: &MachineState, boot: &str, incarnation: &str) -> bool {
+    state.boot_uuid.is_empty() || (state.boot_uuid == boot && state.incarnation_uuid == incarnation)
+}
+
+/// macOS hides other users' processes, and one of them can have the worker's PID
+/// after a reboot. A host that hides them (`hides_users`) can still stop such a
+/// machine, but only while no process holds its locks.
+fn stop_machine_with(
+    machine_dir: &Path,
+    spec: &MachineSpec,
+    timeout: Duration,
+    hides_users: bool,
+    inspect: impl Fn(u32, u64) -> VerifiedProcessState,
+) -> Result<MachineStopReport, VmmError> {
     let data_dir = spec.effective_data_dir(machine_dir);
     let Some(state) = load_machine_state_opt(machine_dir)? else {
+        let _idle = lock_idle_machine(&spec.name, &data_dir)?;
         remove_agent_runtime_markers(&data_dir);
         clean_machine_owned_sockets(machine_dir, spec)?;
         return Ok(MachineStopReport {
@@ -3848,7 +4007,14 @@ fn stop_machine_locked(
         });
     };
 
-    let was_running = is_worker_live(state.pid, state.worker_start_token, &state.agent_sock);
+    let mut hidden = false;
+    let was_running = match recorded_worker_live(&spec.name, &state, &inspect) {
+        Err(_) if hides_users => {
+            hidden = true;
+            false
+        }
+        live => live?,
+    };
     let graceful = if was_running {
         let rpc_timeout = timeout.min(Duration::from_secs(2));
         // The guest stops jobs and containers and syncs its disks before it replies,
@@ -3859,6 +4025,7 @@ fn stop_machine_locked(
             connect_ready_agent(&state.agent_sock, rpc_timeout)
             && let Ok(mut session) = Session::negotiate(&stream, rpc_timeout)
             && session.has_capability(CAP_POWER)
+            && may_shut_down(&state, &session.boot, &session.incarnation)
         {
             let _ = session.shutdown(true);
             true
@@ -3897,12 +4064,14 @@ fn stop_machine_locked(
         true
     };
 
-    // Linux can refuse every signal, for example without pidfd access. Keep the
-    // record until the worker is known to be gone.
-    #[cfg(target_os = "linux")]
+    // A signal can be refused, for example without pidfd access on Linux, and a
+    // worker can outlast SIGKILL in the kernel. Keep the record until the worker is
+    // known to be gone.
     if state.worker_start_token != 0
-        && settled_process_state(state.pid, state.worker_start_token)
-            != VerifiedProcessState::ExitedOrReplaced
+        && !hidden
+        && wait_after_signal(Duration::from_secs(1), || {
+            inspect(state.pid, state.worker_start_token)
+        }) != VerifiedProcessState::ExitedOrReplaced
     {
         return Err(VmmError::supervisor(
             "machine_stop",
@@ -3912,6 +4081,9 @@ fn stop_machine_locked(
             ),
         ));
     }
+    // Another worker can still use this directory. Its markers and sockets, and the
+    // record, stay until no process holds the locks.
+    let _idle = lock_idle_machine(&spec.name, &data_dir)?;
     let _ = fs::remove_file(machine_dir.join("state.json"));
     remove_agent_runtime_markers(&data_dir);
     clean_machine_owned_sockets(machine_dir, spec)?;
@@ -3926,7 +4098,17 @@ fn stop_machine_locked(
 }
 
 /// Delete a persistent machine directory safely, refusing running machines unless `force` is true.
+///
+/// Neither mode removes the record or files while the recorded worker cannot be
+/// identified or a live process holds one of the machine's locks.
 pub fn delete_machine(options: &MachineDeleteOptions) -> Result<MachineDeleteReport, VmmError> {
+    delete_machine_with(options, inspect_verified_process_state)
+}
+
+fn delete_machine_with(
+    options: &MachineDeleteOptions,
+    inspect: impl Fn(u32, u64) -> VerifiedProcessState,
+) -> Result<MachineDeleteReport, VmmError> {
     let machine_dir = machine_dir_for(&options.root, &options.name)?;
     let inspect_machine_dir = || -> Result<(), VmmError> {
         let meta = fs::symlink_metadata(&machine_dir).map_err(|err| {
@@ -3959,9 +4141,11 @@ pub fn delete_machine(options: &MachineDeleteOptions) -> Result<MachineDeleteRep
     inspect_machine_dir()?;
 
     let spec = load_machine_spec(&machine_dir)?;
-    let running = load_machine_state_opt(&machine_dir)?
-        .is_some_and(|st| is_worker_live(st.pid, st.worker_start_token, &st.agent_sock));
-    let forced_stop = if running {
+    let running = match load_machine_state_opt(&machine_dir)? {
+        Some(state) => recorded_worker_live(&options.name, &state, &inspect)?,
+        None => false,
+    };
+    if running {
         if !options.force {
             return Err(VmmError::invalid_input(
                 "machine_running",
@@ -3971,14 +4155,16 @@ pub fn delete_machine(options: &MachineDeleteOptions) -> Result<MachineDeleteRep
                 ),
             ));
         }
-        let _ = stop_machine_locked(&machine_dir, &spec, options.timeout)?;
-        true
-    } else {
-        let data_dir = spec.effective_data_dir(&machine_dir);
+        let _ = stop_machine_with(&machine_dir, &spec, options.timeout, false, inspect)?;
+    }
+    // The record can be missing or name an older worker. Hold the lock through the
+    // removal, so that no process loses files it still uses.
+    let data_dir = spec.effective_data_dir(&machine_dir);
+    let _vm_lock = lock_idle_machine(&options.name, &data_dir)?;
+    if !running {
         remove_agent_runtime_markers(&data_dir);
         let _ = clean_machine_owned_sockets(&machine_dir, &spec);
-        false
-    };
+    }
 
     fs::remove_dir_all(&machine_dir).map_err(|source| VmmError::Io {
         context: "removing persistent machine directory",
@@ -3988,7 +4174,7 @@ pub fn delete_machine(options: &MachineDeleteOptions) -> Result<MachineDeleteRep
     Ok(MachineDeleteReport {
         name: options.name.clone(),
         deleted: true,
-        forced_stop,
+        forced_stop: running,
     })
 }
 
@@ -5380,6 +5566,396 @@ mod tests {
         drop(guard);
         assert!(!verify_process_alive(pid, tok));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A test-owned process that never outlives its test. Once reaped, its PID can
+    /// belong to someone else, so check before the signal.
+    struct Sleeper(std::process::Child);
+
+    impl Sleeper {
+        fn spawn() -> Self {
+            Self(Command::new("/bin/sleep").arg("60").spawn().unwrap())
+        }
+        fn id(&self) -> (u32, u64) {
+            (self.0.id(), process_start_token(self.0.id()).unwrap())
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    /// A synthetic machine with files that a wrong removal would lose.
+    fn removable_machine(root: &Path, worker: Option<(u32, u64)>) -> PathBuf {
+        let mut request = base_create_req(root, "gone1");
+        request.data_dir = Some(root.join("data"));
+        let _ = create_machine(&request).unwrap();
+        let dir = machine_dir_for(root, "gone1").unwrap();
+        fs::write(dir.join("private.txt"), b"keep").unwrap();
+        fs::write(root.join("data/agent.pid"), b"1\n2\n").unwrap();
+        fs::write(root.join("data/agent.protocol"), b"2\n").unwrap();
+        if let Some((pid, worker_start_token)) = worker {
+            let state = MachineState {
+                pid,
+                worker_start_token,
+                boot_uuid: "00000000-0000-4000-8000-000000000a01".to_owned(),
+                incarnation_uuid: "00000000-0000-4000-8000-000000000a02".to_owned(),
+                started_unix_ms: 1,
+                agent_sock: root.join("data/agent.sock"),
+                control_sock: root.join("data/control.sock"),
+                libkrun_path: PathBuf::from("/tmp/libkrun.so"),
+                provisional: false,
+            };
+            write_atomic_json_file(&dir.join("state.json"), &state, 0o600).unwrap();
+        }
+        dir
+    }
+
+    fn removal_files(root: &Path) -> Vec<Option<Vec<u8>>> {
+        [
+            "machines/gone1/machine.json",
+            "machines/gone1/state.json",
+            "machines/gone1/private.txt",
+            "data/agent.pid",
+            "data/agent.protocol",
+        ]
+        .iter()
+        .map(|path| fs::read(root.join(path)).ok())
+        .collect()
+    }
+
+    fn removal(root: &Path, force: bool) -> MachineDeleteOptions {
+        MachineDeleteOptions {
+            root: root.to_path_buf(),
+            name: "gone1".to_owned(),
+            force,
+            timeout: Duration::from_millis(200),
+        }
+    }
+
+    #[test]
+    fn an_unidentified_worker_never_authorizes_removing_its_machine() {
+        // No host can inspect this PID or prove that it is absent.
+        let unreadable = (u32::MAX, 7);
+        assert_eq!(
+            inspect_verified_process_state(unreadable.0, unreadable.1),
+            VerifiedProcessState::Unknown
+        );
+        let mut wrong = Vec::new();
+        for force in [false, true] {
+            let root = short_temp_dir("hvmm-delu");
+            removable_machine(&root, Some(unreadable));
+            let before = removal_files(&root);
+            let result = delete_machine(&removal(&root, force)).map_err(|err| err.to_string());
+            if !matches!(&result, Err(text) if text.contains("could not be identified"))
+                || removal_files(&root) != before
+            {
+                wrong.push(format!("delete force={force}: {result:?}"));
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn an_ended_or_replaced_worker_still_lets_its_machine_be_deleted() {
+        let ended = Sleeper::spawn().id();
+        let other = Sleeper::spawn();
+        let (pid, token) = other.id();
+        for worker in [None, Some(ended), Some((pid, token + 1))] {
+            for force in [false, true] {
+                let root = short_temp_dir("hvmm-delg");
+                let dir = removable_machine(&root, worker);
+                let report = delete_machine(&removal(&root, force)).unwrap();
+                assert!(report.deleted && !report.forced_stop && !dir.exists());
+                let _ = fs::remove_dir_all(&root);
+            }
+        }
+        assert!(
+            verify_process_alive(pid, token),
+            "never signal a replacement"
+        );
+    }
+
+    #[test]
+    fn a_live_lock_holder_keeps_the_machine_files_it_uses() {
+        let ended = Sleeper::spawn().id();
+        let mut wrong = Vec::new();
+        for (name, worker) in [
+            ("vm.lock", None),
+            ("vm.lock", Some(ended)),
+            (".agent.sock.lock", None),
+            (".agent.sock.lock", Some(ended)),
+        ] {
+            for force in [false, true] {
+                let root = short_temp_dir("hvmm-dell");
+                let dir = removable_machine(&root, worker);
+                let _listener = UnixListener::bind(root.join("data/agent.sock")).unwrap();
+                let holder = DirectoryLock::try_acquire(&root.join("data"), name).unwrap();
+                let before = removal_files(&root);
+                let result = delete_machine(&removal(&root, force)).map_err(|err| err.to_string());
+                if !matches!(&result, Err(text) if text.contains(name))
+                    || removal_files(&root) != before
+                    || !root.join("data/agent.sock").exists()
+                {
+                    wrong.push(format!("{name} {worker:?} force={force}: {result:?}"));
+                } else {
+                    // Unlock the shared description, so a child that another test is
+                    // starting cannot keep it locked.
+                    // SAFETY: the descriptor belongs to this fixture.
+                    unsafe { libc::flock(holder._file.as_raw_fd(), libc::LOCK_UN) };
+                    assert!(delete_machine(&removal(&root, force)).unwrap().deleted);
+                    assert!(!dir.exists());
+                }
+                let _ = fs::remove_dir_all(&root);
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_worker_that_is_unconfirmed_after_a_stop_keeps_its_machine() {
+        use VerifiedProcessState::{Alive, Unknown};
+        for late in [Unknown, Alive] {
+            let root = short_temp_dir("hvmm-dels");
+            let worker = Sleeper::spawn();
+            let (pid, token) = worker.id();
+            let dir = removable_machine(&root, Some((pid, token)));
+            let before = removal_files(&root);
+            // Read the real process until the stop ends it, then lose its identity.
+            let inspect = |pid, token| match inspect_verified_process_state(pid, token) {
+                VerifiedProcessState::ExitedOrReplaced => late,
+                state => state,
+            };
+            let refused = delete_machine(&removal(&root, false)).unwrap_err();
+            assert!(refused.to_string().contains("machine_running"));
+            assert!(verify_process_alive(pid, token));
+            let forced = delete_machine_with(&removal(&root, true), inspect);
+            let text = forced.unwrap_err().to_string();
+            assert!(text.contains("could not be confirmed exited"), "{text}");
+            assert!(!verify_process_alive(pid, token), "the stop itself ran");
+            assert_eq!(removal_files(&root), before, "{late:?}");
+            // The kept record still allows the removal once the worker is known gone.
+            assert!(delete_machine(&removal(&root, true)).unwrap().deleted);
+            assert!(!dir.exists());
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn a_forced_delete_stops_its_own_live_worker() {
+        let root = short_temp_dir("hvmm-delf");
+        let worker = Sleeper::spawn();
+        let (pid, token) = worker.id();
+        let dir = removable_machine(&root, Some((pid, token)));
+        let report = delete_machine(&removal(&root, true)).unwrap();
+        assert!(report.forced_stop && !dir.exists());
+        assert!(!verify_process_alive(pid, token));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The PID can be hidden, absent, reused or a zombie. Injected answers cover the
+    /// cases that need another user's process.
+    #[test]
+    fn only_a_known_ending_lets_a_hidden_worker_go() {
+        use ProcessTokenProbe::{Running, Unavailable, ZombieOrDead};
+        let denied = || Err(io::Error::from_raw_os_error(libc::EPERM));
+        let present: fn() -> io::Result<bool> = || Ok(true);
+        for (token, exists, gone) in [
+            (Unavailable, denied as fn() -> io::Result<bool>, false),
+            (Unavailable, present, false),
+            (Unavailable, || Ok(false), true),
+            (Running(8), present, true),
+            (ZombieOrDead, present, true),
+        ] {
+            let inspect = |pid, recorded| {
+                inspect_verified_process_state_from_probe(pid, recorded, |_| exists(), |_| token)
+            };
+            for force in [false, true] {
+                let root = short_temp_dir("hvmm-delh");
+                let dir = removable_machine(&root, Some((4242, 7)));
+                let before = removal_files(&root);
+                let result = delete_machine_with(&removal(&root, force), inspect);
+                assert_eq!(result.is_ok(), gone, "{token:?} force={force} {result:?}");
+                assert_eq!(dir.exists(), !gone);
+                if !gone {
+                    assert_eq!(removal_files(&root), before);
+                }
+                let _ = fs::remove_dir_all(&root);
+            }
+            // A stop keeps each host's rule for the PID, and a held lock overrides it.
+            for (hides_users, locked) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let root = short_temp_dir("hvmm-delh");
+                let dir = removable_machine(&root, Some((4242, 7)));
+                let _listener = UnixListener::bind(root.join("data/agent.sock")).unwrap();
+                let before = removal_files(&root);
+                let lock = locked
+                    .then(|| DirectoryLock::try_acquire(&root.join("data"), "vm.lock").unwrap());
+                let spec = load_machine_spec(&dir).unwrap();
+                let wait = Duration::from_millis(100);
+                let result = stop_machine_with(&dir, &spec, wait, hides_users, inspect);
+                let stops = !locked && (gone || hides_users);
+                assert_eq!(result.is_ok(), stops, "{token:?} {hides_users} {locked}");
+                assert_eq!(dir.join("state.json").exists(), !stops);
+                assert_eq!(root.join("data/agent.sock").exists(), !stops);
+                if !stops {
+                    assert_eq!(removal_files(&root), before);
+                }
+                drop(lock);
+                let _ = fs::remove_dir_all(&root);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_keeps_everything_while_another_process_holds_a_lock() {
+        for name in ["vm.lock", ".agent.sock.lock"] {
+            // No record, an ended worker, and a live one that the stop itself ends.
+            for case in ["none", "ended", "live"] {
+                let root = short_temp_dir("hvmm-stpl");
+                let worker = Sleeper::spawn();
+                let recorded = match case {
+                    "none" => None,
+                    "ended" => Some(Sleeper::spawn().id()),
+                    _ => Some(worker.id()),
+                };
+                let dir = removable_machine(&root, recorded);
+                let _listener = UnixListener::bind(root.join("data/agent.sock")).unwrap();
+                let _holder = DirectoryLock::try_acquire(&root.join("data"), name).unwrap();
+                let before = removal_files(&root);
+                let stopped = stop_machine(&MachineStopOptions {
+                    root: root.clone(),
+                    name: "gone1".to_owned(),
+                    timeout: Duration::from_millis(100),
+                });
+                let deleted = delete_machine(&removal(&root, true));
+                for error in [stopped.unwrap_err(), deleted.unwrap_err()] {
+                    assert!(error.to_string().contains(name), "{case}: {error}");
+                }
+                assert_eq!(removal_files(&root), before, "{name} {case}");
+                assert!(dir.exists() && root.join("data/agent.sock").exists());
+                let _ = fs::remove_dir_all(&root);
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_never_leaves_a_worker_behind_in_the_previous_directory() {
+        for (label, holder) in [
+            ("held", true),
+            ("idle", false),
+            ("alias", false),
+            ("taken", false),
+            ("managed", false),
+        ] {
+            let root = short_temp_dir("hvmm-prev");
+            let dir = removable_machine(&root, None);
+            let next = root.join("next");
+            if label == "alias" {
+                std::os::unix::fs::symlink(root.join("data"), &next).unwrap();
+            }
+            if label == "taken" {
+                fs::remove_dir_all(root.join("data")).unwrap();
+                fs::write(root.join("data"), b"not a directory").unwrap();
+            }
+            // The runtime proved its real directory idle. Whatever its old alias
+            // reaches now, here a directory in use, does not matter.
+            let managed = label == "managed";
+            let _holder = (holder || managed)
+                .then(|| DirectoryLock::try_acquire(&root.join("data"), "vm.lock").unwrap());
+            let record = fs::read(dir.join("machine.json")).unwrap();
+            let boot_agent = managed.then(|| BootAgent {
+                path: root.join("no-agent"),
+                sha256: "0".repeat(64),
+                machine_sha256: crate::initramfs::sha256_hex(&record),
+            });
+            let before = removal_files(&root);
+            let error = start_machine(&MachineStartOptions {
+                boot_agent,
+                root: root.clone(),
+                name: "gone1".to_owned(),
+                data_dir: Some(next.clone()),
+                libkrun_path: PathBuf::from("/tmp/none.so"),
+                timeout: Duration::from_millis(200),
+            })
+            .unwrap_err()
+            .to_string();
+            // An idle start goes on and only then misses the synthetic root filesystem.
+            assert_eq!(
+                error.contains("still has a live process"),
+                holder,
+                "{error}"
+            );
+            assert!(holder || !error.contains("lock"), "{label}: {error}");
+            let spec = load_machine_spec(&dir).unwrap();
+            assert_eq!(spec.data_dir == Some(next), !holder, "{label}");
+            if holder {
+                assert_eq!(removal_files(&root), before);
+                assert!(delete_machine(&removal(&root, true)).is_err() && dir.exists());
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn a_guest_that_contradicts_the_record_is_never_shut_down() {
+        for (last, recorded) in [("f", false), ("a", true)] {
+            for (timed, force_delete) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let root = short_temp_dir("hvmm-zgst");
+                let worker = Sleeper::spawn();
+                let (pid, token) = worker.id();
+                let dir = removable_machine(&root, Some((pid, if timed { token } else { 0 })));
+                let sock = root.join("data/agent.sock");
+                let listener = UnixListener::bind(&sock).unwrap();
+                // The guest's own worker, which is not the recorded process.
+                let _holder =
+                    DirectoryLock::try_acquire(&root.join("data"), ".agent.sock.lock").unwrap();
+                let agent = Arc::new(Agent::new(
+                    format!("00000000-0000-4000-8000-000000000{last}01"),
+                    format!("00000000-0000-4000-8000-000000000{last}02"),
+                    "6.18.60".to_owned(),
+                    Arc::new(FakeSystem::new(&root)),
+                ));
+                let server = Arc::clone(&agent);
+                let served = thread::spawn(move || serve_listener(listener, server));
+                let before = removal_files(&root);
+                let refused = if force_delete {
+                    delete_machine(&removal(&root, true)).unwrap_err()
+                } else {
+                    stop_machine(&MachineStopOptions {
+                        root: root.clone(),
+                        name: "gone1".to_owned(),
+                        timeout: Duration::from_millis(200),
+                    })
+                    .unwrap_err()
+                };
+                let asked = agent.is_shutting_down();
+                agent.trigger_shutdown();
+                served.join().unwrap().unwrap();
+                // Only a verified worker may be signalled. The fixture keeps the socket
+                // lock, so every case is refused in the end.
+                assert_eq!(verify_process_alive(pid, token), !timed);
+                let reason = if timed {
+                    "still has a live process"
+                } else {
+                    "without a verified start token"
+                };
+                assert!(refused.to_string().contains(reason), "{refused}");
+                assert_eq!(asked, recorded, "guest {last} timed={timed}");
+                assert_eq!(removal_files(&root), before);
+                assert!(dir.exists());
+                let _ = fs::remove_dir_all(&root);
+            }
+        }
     }
 
     #[test]

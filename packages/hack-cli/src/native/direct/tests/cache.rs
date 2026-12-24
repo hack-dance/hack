@@ -37,6 +37,8 @@ fn pull_refreshes_only_active_canonical_images_without_enrollment_or_pool() {
             .env("HOME", home.parent().unwrap())
             .env("HACK_HOME", &home)
             .env("PATH", "/usr/bin:/bin")
+            // The child renames fixture files into HOME, so keep one filesystem.
+            .env("TMPDIR", std::env::temp_dir())
             .env(CHILD, "1")
             .args(["--nocapture", "--exact", "native::direct::tests::cache::pull_refreshes_only_active_canonical_images_without_enrollment_or_pool"])
             .output().unwrap();

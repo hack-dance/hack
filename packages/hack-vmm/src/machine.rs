@@ -1528,21 +1528,28 @@ pub(crate) enum OwnedFile<'a> {
 
 /// Whether a process shows that it is the named internal process of one stack.
 /// It must have been launched with exactly these first arguments, and hold the
-/// stack's file for its own purpose. Carrying the arguments elsewhere, or only
+/// stack's file for its own purpose. The last argument is that stack's path, so
+/// another spelling of the same path is equal. Carrying the arguments elsewhere, or only
 /// reading the file, shows nothing. Neither does an unreadable process.
 #[cfg(target_os = "linux")]
 pub(crate) fn process_shows_role(pid: u32, role: &[&std::ffi::OsStr], owned: &OwnedFile) -> bool {
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    };
     let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
         return false;
     };
     let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
-    if role.is_empty()
-        || args.len() <= role.len()
+    let Some((path, flags)) = role.split_last() else {
+        return false;
+    };
+    if args.len() <= role.len()
         || !args[1..]
             .iter()
-            .zip(role)
+            .zip(flags)
             .all(|(arg, want)| *arg == want.as_bytes())
+        || Path::new(OsStr::from_bytes(args[role.len()])) != Path::new(path)
     {
         return false;
     }

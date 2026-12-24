@@ -401,7 +401,8 @@ impl DirectVmmRuntime {
 /// it cannot tie to this stack. It changed nothing.
 pub(super) const OWNER_UNCERTAIN: &str = "direct_owner_uncertain";
 
-/// Accept only the closed refusal and the processes it names, as numbers.
+/// Accept only the closed refusal and what it names: process numbers, or a socket
+/// lock whose holder the record does not identify.
 pub(super) fn uncertain_owner(stderr: &[u8]) -> Option<CandidateError> {
     let named = std::str::from_utf8(stderr)
         .ok()?
@@ -410,9 +411,16 @@ pub(super) fn uncertain_owner(stderr: &[u8]) -> Option<CandidateError> {
         .0;
     let mut processes = Vec::new();
     for item in named.split(',') {
+        if processes.len() == 2 {
+            return None;
+        }
+        if item == "lock=held" {
+            processes.push(item.to_owned());
+            continue;
+        }
         let (role, pid) = item.split_once('=')?;
         let pid: u32 = pid.parse().ok()?;
-        if !matches!(role, "worker" | "proxy") || processes.len() == 2 {
+        if !matches!(role, "worker" | "proxy") {
             return None;
         }
         processes.push(format!("{role}={pid}"));
@@ -501,13 +509,21 @@ mod tests {
             )
             .map(|error| (error.code, error.message))
         };
-        for named in ["worker=12", "proxy=3", "worker=12,proxy=3"] {
+        for named in [
+            "worker=12",
+            "proxy=3",
+            "worker=12,proxy=3",
+            "lock=held",
+            "lock=held,proxy=3",
+        ] {
             assert_eq!(refusal(named), Some((OWNER_UNCERTAIN, named.into())));
         }
         for named in [
             "",
             "worker",
             "worker=x",
+            "lock=4",
+            "worker=held",
             "other=1",
             "worker=-1",
             "worker=1,proxy=2,proxy=3",

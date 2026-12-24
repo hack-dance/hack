@@ -76,10 +76,16 @@ fn uncertain_owner(output: &std::process::Output, home: &Path, owner: &str) -> O
     if refusal.code != "direct_owner_uncertain" {
         return None;
     }
-    // This code's message is only a list of roles and process numbers.
+    // This code's message is only a list of roles and process numbers, or a lock
+    // that some process outside the record holds.
     let mut named = Vec::new();
     let mut pids = Vec::new();
+    let mut held = false;
     for item in refusal.message.split(',') {
+        if item == "lock=held" {
+            held = true;
+            continue;
+        }
         let (role, pid) = item.split_once('=')?;
         let pid: u32 = pid.parse().ok()?;
         named.push(match role {
@@ -93,8 +99,22 @@ fn uncertain_owner(output: &std::process::Output, home: &Path, owner: &str) -> O
         .join(".hack-local/run/hack-vmm/stacks")
         .join(format!("d{}", owner.get(..16)?))
         .join("stack-state.json");
+    const OLD: &str = "An older development build recorded this project's VM without the host boot, so Hack cannot confirm which running process belongs to it";
+    // The record cannot name the lock's holder, so checking the recorded process
+    // numbers never shows that it is safe to give the record up.
+    if held {
+        let mut also = String::new();
+        if !named.is_empty() {
+            also = format!(" The {} is not confirmed either.", named.join(" and "));
+        }
+        return Some(format!(
+            "{OLD}: the recorded VM process is gone, but another process holds {}.{also} Hack signalled nothing and kept the record. Find the holder with lslocks --notruncate --output PID,COMMAND,PATH. If it is hack-vmm for this project, end that process with kill, then run hack down again. Do not move {} while the lock is held.",
+            record.with_file_name(".agent.sock.lock").display(),
+            record.display()
+        ));
+    }
     Some(format!(
-        "An older development build recorded this project's VM without the host boot, so Hack cannot confirm which running process belongs to it: {}. It signalled nothing and kept the record. Check with ps -o pid,lstart,args -p {}. If one is hack-vmm for this project, end that process with kill, then run hack down again. Only when none of them is this project's hack-vmm, move {} aside and run hack down again.",
+        "{OLD}: {}. It signalled nothing and kept the record. Check with ps -o pid,lstart,args -p {}. If one is hack-vmm for this project, end that process with kill, then run hack down again. Only when none of them is this project's hack-vmm, move {} aside and run hack down again.",
         named.join(" and "),
         pids.join(","),
         record.display()
@@ -216,6 +236,15 @@ mod tests {
         assert!(text.contains(
             "/native/.hack-local/run/hack-vmm/stacks/d0123456789abcdef/stack-state.json"
         ));
+        for (message, proxy) in [("lock=held", false), ("lock=held,proxy=34", true)] {
+            let text = explain(&format!(
+                r#"{{"code":"direct_owner_uncertain","message":"{message}"}}"#
+            ))
+            .unwrap();
+            assert!(text.contains("stacks/d0123456789abcdef/.agent.sock.lock"));
+            assert!(text.contains("Do not move") && !text.contains("aside"));
+            assert_eq!(text.contains("The port proxy 34 is not confirmed"), proxy);
+        }
         for other in [
             "",
             "direct_owner_uncertain",

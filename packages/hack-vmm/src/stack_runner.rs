@@ -693,11 +693,7 @@ impl StackState {
     /// before any of them is touched. A process that is gone needs no proof. One
     /// that remains must show that it serves this stack, or the record stays.
     #[cfg(target_os = "linux")]
-    fn adopt_unbound_processes(
-        &mut self,
-        state_dir: &Path,
-        current: Option<&str>,
-    ) -> Result<(), VmmError> {
+    fn adopt_unbound_processes(&mut self, state_dir: &Path) -> Result<(), VmmError> {
         use std::ffi::OsStr;
         if self.host_boot_id.is_some() {
             return Ok(());
@@ -727,11 +723,11 @@ impl StackState {
                 &OwnedFile::Output(&log),
             )
         });
-        // Another live process owns this directory's sockets, or its guest is not
-        // the recorded one. Neither may be asked to stop on this record's word.
-        if (worker == Unbound::Gone && probe_socket_lock_held(&self.agent_sock)?)
-            || (worker == Unbound::Proven && !self.guest_matches())
-        {
+        // A live process that this record does not name owns the socket, or the
+        // guest that answers there is not the recorded one. Neither may be asked
+        // to stop on this record's word.
+        let held = worker == Unbound::Gone && probe_socket_lock_held(&self.agent_sock)?;
+        if held || (worker == Unbound::Proven && !self.guest_matches()) {
             worker = Unbound::Uncertain;
         }
         let states = [Some(worker), proxy.as_ref().map(|(state, _)| *state)];
@@ -739,7 +735,10 @@ impl StackState {
             // Name every process that remains. Moving the record aside is safe
             // only after all of them have been checked.
             let mut remaining = Vec::new();
-            if worker != Unbound::Gone {
+            if held {
+                // The recorded PID says nothing about who holds the lock.
+                remaining.push("lock=held".to_owned());
+            } else if worker != Unbound::Gone {
                 remaining.push(format!("worker={}", self.worker_pid));
             }
             if let (Some(pid), Some((state, _))) = (self.proxy_pid, &proxy)
@@ -747,47 +746,48 @@ impl StackState {
             {
                 remaining.push(format!("proxy={pid}"));
             }
-            return Err(VmmError::supervisor(
-                UNCERTAIN_OWNER,
-                format!(
-                    "{}; an older development build recorded these processes without the host boot, and at least one does not show that it belongs to this stack. Nothing was signalled or deleted",
-                    remaining.join(",")
-                ),
-            ));
+            return Err(uncertain_owner(&remaining.join(",")));
         }
         self.worker_start_token = worker_token;
         if let Some((_, token)) = proxy {
             self.proxy_start_token = Some(token);
         }
-        // Proof belongs to this boot. A restart that rewrites the record keeps it.
-        if states.contains(&Some(Unbound::Proven)) {
-            self.host_boot_id = current.map(str::to_owned);
-        }
         Ok(())
     }
 
-    /// Compare the guest that answers on this stack's socket with the record. A
-    /// guest that cannot answer receives no request, so it needs no comparison.
+    /// Refuse early when a different guest answers. One that does not answer now
+    /// is checked again by whichever session is used.
     #[cfg(target_os = "linux")]
     fn guest_matches(&self) -> bool {
         const LIMIT: Duration = Duration::from_secs(2);
-        if self.is_provisional() {
-            return true;
-        }
-        let Ok(stream) = connect_ready_agent(&self.agent_sock, LIMIT) else {
-            return true;
-        };
-        Session::ready_owned(stream, LIMIT).map_or(true, |session| {
-            session.boot == self.boot_uuid && session.incarnation == self.incarnation_uuid
-        })
+        connect_ready_agent(&self.agent_sock, LIMIT)
+            .ok()
+            .and_then(|stream| Session::ready_owned(stream, LIMIT).ok())
+            .is_none_or(|session| self.check_guest(&session).is_ok())
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn adopt_unbound_processes(
-        &mut self,
-        _state_dir: &Path,
-        _current: Option<&str>,
-    ) -> Result<(), VmmError> {
+    fn adopt_unbound_processes(&mut self, _state_dir: &Path) -> Result<(), VmmError> {
+        Ok(())
+    }
+
+    /// Whether this record still lacks a host boot. Every current Linux record
+    /// has one. A restart adds it after the guest has shown its identity.
+    fn is_unbound(&self) -> bool {
+        cfg!(target_os = "linux") && self.host_boot_id.is_none()
+    }
+
+    /// Check the guest of a session that is about to be used. An earlier check
+    /// can have found no answer, so it proves nothing about this session. An
+    /// interrupted startup may not have learned its guest, and then the worker's
+    /// own proof is all there is.
+    fn check_guest(&self, session: &Session<'_>) -> Result<(), VmmError> {
+        if self.is_unbound()
+            && !self.boot_uuid.is_empty()
+            && (session.boot != self.boot_uuid || session.incarnation != self.incarnation_uuid)
+        {
+            return Err(uncertain_owner(&format!("worker={}", self.worker_pid)));
+        }
         Ok(())
     }
 
@@ -858,8 +858,17 @@ fn settle_unbound_with(
 }
 
 /// Callers recognize this context and add their own recovery steps. The reason
-/// starts with the processes to check, as `worker=PID` and `proxy=PID`.
+/// starts with what to check, as `worker=PID` or `lock=held`, and `proxy=PID`.
 pub const UNCERTAIN_OWNER: &str = "stack_owner_uncertain";
+
+fn uncertain_owner(remaining: &str) -> VmmError {
+    VmmError::supervisor(
+        UNCERTAIN_OWNER,
+        format!(
+            "{remaining}; an older development build recorded this stack without the host boot, and what runs now does not show that it belongs to it. Nothing was signalled or deleted"
+        ),
+    )
+}
 
 /// Options for [`stack_up`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5781,7 +5790,7 @@ fn load_stack_state_opt(state_dir: &Path) -> Result<Option<StackState>, VmmError
             )?;
             let boot = host_boot_id()?;
             state.disown_foreign_boot(boot.as_deref());
-            state.adopt_unbound_processes(state_dir, boot.as_deref())?;
+            state.adopt_unbound_processes(state_dir)?;
             Ok(Some(state))
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -6682,6 +6691,7 @@ pub fn stack_ps(state_dir: &Path) -> Result<StackPsReport, VmmError> {
             .ok()
             .and_then(|stream| {
                 let mut session = Session::ready(&stream, probe_timeout).ok()?;
+                state.check_guest(&session).ok()?;
                 let containers = if session.has_capability(CAP_CONTAINER) {
                     session
                         .container_ps()
@@ -6763,6 +6773,7 @@ fn exec_bytes(
             context: "connecting to stack agent for exec",
             source,
         })?;
+    state.check_guest(&session)?;
     if expected_boot.is_some()
         && (session.boot != state.boot_uuid || session.incarnation != state.incarnation_uuid)
     {
@@ -6865,6 +6876,7 @@ pub fn stack_logs(options: &StackLogsOptions) -> Result<StackLogsReport, VmmErro
             context: "connecting to stack agent for logs",
             source,
         })?;
+    state.check_guest(&session)?;
     let required = CAP_CONTAINER | CAP_CONTAINER_LOGS;
     if !session.has_capability(required) {
         return Err(VmmError::MissingCapability {
@@ -6936,6 +6948,7 @@ fn toggle_stack_services(
             context: "connecting to stack agent for freeze/thaw",
             source,
         })?;
+    state.check_guest(&session)?;
     if !session.has_capability(CAP_CONTAINER) {
         return Err(VmmError::MissingCapability {
             required: CAP_CONTAINER,
@@ -7454,6 +7467,11 @@ fn restart_admitted(
             context: "connecting to stack agent for restart",
             source,
         })?;
+    state.check_guest(&session)?;
+    if state.is_unbound() {
+        // The worker, proxy and guest are all proven now, in this boot.
+        state.host_boot_id = host_boot_id()?;
+    }
     let state_path = options.state_dir.join("stack-state.json");
     let agent_sock = state.agent_sock.clone();
     let forwards = state.forwards.clone();
@@ -7641,6 +7659,23 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
         _ => false,
     };
 
+    let rpc_timeout = timeout.min(Duration::from_secs(5));
+    let connect = || {
+        let stream = connect_ready_agent(&state.agent_sock, rpc_timeout).ok()?;
+        Session::ready_owned(stream, rpc_timeout).ok()
+    };
+    // Identify the guest of an unbound record before the proxy is touched, and use
+    // that same session below. A guest that never answers gets no request at all.
+    let identified = if worker_alive && state.is_unbound() {
+        let session = connect();
+        if let Some(session) = &session {
+            state.check_guest(session)?;
+        }
+        Some(session)
+    } else {
+        None
+    };
+
     // Start verified host port-proxy shutdown on a helper thread so proxy exit can overlap with
     // guest container teardown. Joined via RAII guard before state cleanup or any error return,
     // and re-verified dead before deleting ownership state files.
@@ -7686,46 +7721,41 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     let mut forwards_stopped = Vec::new();
     let mut shutdown_requested = false;
 
-    if worker_alive {
-        let rpc_timeout = timeout.min(Duration::from_secs(5));
-        if let Ok(stream) = connect_ready_agent(&state.agent_sock, rpc_timeout)
-            && let Ok(mut session) = Session::ready_owned(stream, rpc_timeout)
-        {
-            if session.has_capability(CAP_CONTAINER) {
-                let plan = resolve_down_stop_plan(state_dir, &state);
-                // Stop services in reverse dependency order concurrently without coarse wave
-                // barriers when the digest-verified admitted manifest covers every recorded
-                // service; strict chains stay on the primary session, and missing/unverified
-                // manifests fall back to sequential reverse-order stops.
-                if let Some((manifest, target_indices)) = plan.dag() {
-                    let _down_outcome = run_dag_stop_down(
-                        &mut session,
-                        &state.agent_sock,
-                        manifest,
-                        &target_indices,
-                        &plan.signals,
-                        timeout,
-                        plan.rpc_timeout(timeout),
-                        &mut containers_stopped,
-                    );
-                } else {
-                    containers_stopped.extend(stop_services_for_down(&mut session, &plan, timeout));
-                }
+    if worker_alive && let Some(mut session) = identified.unwrap_or_else(connect) {
+        if session.has_capability(CAP_CONTAINER) {
+            let plan = resolve_down_stop_plan(state_dir, &state);
+            // Stop services in reverse dependency order concurrently without coarse wave
+            // barriers when the digest-verified admitted manifest covers every recorded
+            // service; strict chains stay on the primary session, and missing/unverified
+            // manifests fall back to sequential reverse-order stops.
+            if let Some((manifest, target_indices)) = plan.dag() {
+                let _down_outcome = run_dag_stop_down(
+                    &mut session,
+                    &state.agent_sock,
+                    manifest,
+                    &target_indices,
+                    &plan.signals,
+                    timeout,
+                    plan.rpc_timeout(timeout),
+                    &mut containers_stopped,
+                );
+            } else {
+                containers_stopped.extend(stop_services_for_down(&mut session, &plan, timeout));
             }
-            if recover_down_session_if_needed(&mut session, &state.agent_sock, rpc_timeout) {
-                if session.has_capability(CAP_SOCKETS) {
-                    for fwd in &state.forwards {
-                        if session.tcp_forward_stop(fwd.vsock_port).is_ok() {
-                            forwards_stopped.push(fwd.vsock_port);
-                        }
+        }
+        if recover_down_session_if_needed(&mut session, &state.agent_sock, rpc_timeout) {
+            if session.has_capability(CAP_SOCKETS) {
+                for fwd in &state.forwards {
+                    if session.tcp_forward_stop(fwd.vsock_port).is_ok() {
+                        forwards_stopped.push(fwd.vsock_port);
                     }
                 }
-                if session.has_capability(CAP_POWER) {
-                    // A late or failed reply still means the guest may be syncing its
-                    // disks, so the worker keeps the full grace below.
-                    let _ = session.shutdown(true);
-                    shutdown_requested = true;
-                }
+            }
+            if session.has_capability(CAP_POWER) {
+                // A late or failed reply still means the guest may be syncing its
+                // disks, so the worker keeps the full grace below.
+                let _ = session.shutdown(true);
+                shutdown_requested = true;
             }
         }
     }
@@ -11081,8 +11111,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     impl Drop for Owned {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            // Once reaped, the PID can belong to someone else.
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
         }
     }
 
@@ -11239,8 +11272,14 @@ mod tests {
         assert_refused(
             &state_dir,
             &unbound_record(&state_dir, (absent, token), None),
-            &format!("worker={absent}"),
+            "lock=held",
             &[&worker],
+        );
+        assert_refused(
+            &state_dir,
+            &unbound_record(&state_dir, (absent, 0), Some((pid, 0))),
+            &format!("lock=held,proxy={pid}"),
+            &[&worker, &reader],
         );
         drop(worker);
         // With every process gone, each shape of the record can be cleaned up.
@@ -11268,9 +11307,16 @@ mod tests {
             spec.as_os_str(),
         ];
         let path = state_dir.join("stack-state.json");
-        for timed in [true, false] {
+        // An older launch can have spelled the same directory with a final slash.
+        let mut spelled = state_dir.clone().into_os_string();
+        spelled.push("/");
+        for (timed, spelled) in [
+            (true, state_dir.as_path()),
+            (false, state_dir.as_path()),
+            (true, Path::new(&spelled)),
+        ] {
             let worker = stand_in(
-                &worker_args(&state_dir),
+                &worker_args(spelled),
                 locked(&state_dir.join(".agent.sock.lock")),
                 None,
             );
@@ -11281,7 +11327,7 @@ mod tests {
             let record = unbound_record(&state_dir, recorded(first), Some(recorded(second)));
             write_atomic_json_file(&path, &record, 0o600).unwrap();
             let adopted = load_stack_state_opt(&state_dir).unwrap().unwrap();
-            assert_eq!(adopted.host_boot_id, host_boot_id().unwrap());
+            assert!(adopted.is_unbound(), "each session must check the guest");
             assert_eq!(adopted.worker_start_token, first.1);
             assert_eq!(adopted.proxy_start_token, Some(second.1));
             assert!(stack_ps(&state_dir).unwrap().running);
@@ -11294,35 +11340,113 @@ mod tests {
         fs::remove_dir_all(&state_dir).unwrap();
     }
 
-    /// The socket's guest must be the recorded one before any request can stop it.
+    /// A guest agent on the stack's socket, stopped and joined with its test.
+    #[cfg(target_os = "linux")]
+    struct Guest(Arc<Agent>, Option<thread::JoinHandle<()>>);
+
+    #[cfg(target_os = "linux")]
+    impl Guest {
+        /// Drop the first `silent` connections, like a guest too busy to answer.
+        fn serve(state_dir: &Path, last: &str, silent: usize) -> Self {
+            let sock = state_dir.join("agent.sock");
+            let _ = fs::remove_file(&sock);
+            let listener = UnixListener::bind(sock).unwrap();
+            let agent = Arc::new(Agent::new(
+                format!("00000000-0000-4000-8000-0000000006{last}1"),
+                format!("00000000-0000-4000-8000-0000000006{last}2"),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(state_dir)),
+            ));
+            let server = Arc::clone(&agent);
+            let handle = thread::spawn(move || {
+                for _ in 0..silent {
+                    drop(listener.accept());
+                }
+                serve_listener(listener, server).unwrap();
+            });
+            Self(agent, Some(handle))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Guest {
+        fn drop(&mut self) {
+            self.0.trigger_shutdown();
+            let joined = self.1.take().unwrap().join();
+            assert!(joined.is_ok() || thread::panicking());
+        }
+    }
+
+    /// The socket's guest must be the recorded one before any request can stop it,
+    /// on the session that would carry the request.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_replacement_guest_is_never_stopped_for_an_unbound_record() {
+        use std::ffi::OsStr;
         let state_dir = short_temp_dir("hvmm-stk-gst");
+        let spec = state_dir.join("proxy-spec.json");
+        let args = [
+            OsStr::new("--internal-vmm-port-proxy"),
+            OsStr::new("--spec"),
+            spec.as_os_str(),
+        ];
         let worker = stand_in(
             &worker_args(&state_dir),
             locked(&state_dir.join(".agent.sock.lock")),
             None,
         );
-        let listener = UnixListener::bind(state_dir.join("agent.sock")).unwrap();
-        let agent = Arc::new(Agent::new(
-            "00000000-0000-4000-8000-0000000006fe".to_owned(),
-            "00000000-0000-4000-8000-0000000006ff".to_owned(),
-            "6.18.60".to_owned(),
-            Arc::new(FakeSystem::new(&state_dir)),
-        ));
-        let server = Arc::clone(&agent);
-        thread::spawn(move || serve_listener(listener, server));
-        let (pid, token) = worker.id();
-        for token in [token, 0] {
+        let log = open(&state_dir.join("proxy.log"));
+        let proxy = stand_in(&args, Stdio::null(), Some(&log));
+        let named = format!("worker={}", worker.id().0);
+        for token in [worker.id().1, 0] {
+            let guest = Guest::serve(&state_dir, "f", 0);
             assert_refused(
                 &state_dir,
-                &unbound_record(&state_dir, (pid, token), None),
-                &format!("worker={pid}"),
+                &unbound_record(&state_dir, (worker.id().0, token), None),
+                &named,
                 &[&worker],
             );
+            assert!(!guest.0.is_shutting_down());
         }
-        assert!(!agent.is_shutting_down());
+        // The settlement gets no answer, and the next session meets the other
+        // guest. Neither it nor the proxy may be touched, startup finished or not.
+        let path = state_dir.join("stack-state.json");
+        let mut record = unbound_record(&state_dir, worker.id(), Some(proxy.id()));
+        for provisional in [false, true] {
+            record["provisional"] = serde_json::json!(provisional);
+            write_atomic_json_file(&path, &record, 0o600).unwrap();
+            let before = fs::read(&path).unwrap();
+            let toggle = || {
+                stack_freeze(&StackServiceToggleOptions {
+                    state_dir: state_dir.clone(),
+                    service: None,
+                })
+                .err()
+            };
+            let stop = || down(&state_dir).err();
+            for operation in [&stop as &dyn Fn() -> Option<VmmError>, &toggle] {
+                let guest = Guest::serve(&state_dir, "f", 1);
+                let text = operation().expect("another guest must refuse").to_string();
+                assert!(
+                    text.contains(&format!("{UNCERTAIN_OWNER}: {named}")),
+                    "{text}"
+                );
+                assert!(!guest.0.is_shutting_down());
+                assert_eq!(fs::read(&path).unwrap(), before);
+                for process in [&worker, &proxy] {
+                    let (pid, token) = process.id();
+                    assert!(verify_process_alive(pid, token));
+                }
+            }
+        }
+        // The recorded guest can be as slow, and still gets a graceful stop.
+        let guest = Guest::serve(&state_dir, "0", 1);
+        record["provisional"] = serde_json::json!(false);
+        write_atomic_json_file(&path, &record, 0o600).unwrap();
+        assert!(down(&state_dir).unwrap().was_running);
+        assert!(guest.0.is_shutting_down());
+        assert!(!path.exists());
+        drop(guest);
         fs::remove_dir_all(&state_dir).unwrap();
     }
 

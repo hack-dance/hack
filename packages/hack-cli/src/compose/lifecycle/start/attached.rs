@@ -7,6 +7,7 @@ use std::{os::unix::process::ExitStatusExt, sync::atomic::Ordering};
 pub(in crate::compose::lifecycle) struct Attached {
     task: Task,
     launch: Launch,
+    forced: bool,
 }
 
 struct Launch {
@@ -14,6 +15,12 @@ struct Launch {
     receipts: Option<receipts::Capture>,
     engine: launch::Evidence,
     start: Start,
+}
+
+enum Outcome<'a> {
+    Success,
+    Failure,
+    Interrupted { force: &'a AtomicUsize },
 }
 
 impl Start {
@@ -65,6 +72,7 @@ impl Start {
             .ok_or_else(conflict)??;
         Ok(Box::new(Attached {
             task,
+            forced: false,
             launch: Launch {
                 revision,
                 receipts,
@@ -115,10 +123,11 @@ impl Launch {
 impl Attached {
     // The CLI owns the terminal. Take each pending signal once so another
     // Ctrl-C can reach Compose while it is waiting for services to stop.
-    fn forward(&self, signal: &AtomicUsize, first: &mut Option<usize>) {
+    fn forward(&mut self, signal: &AtomicUsize, first: &mut Option<usize>) {
         let seen = signal.swap(0, Ordering::SeqCst);
         if seen != 0 {
             let notify = first.is_none();
+            self.forced |= !notify;
             first.get_or_insert(seen);
             self.task.signal_leader(if seen as i32 == libc::SIGINT {
                 libc::SIGINT
@@ -203,14 +212,44 @@ impl Attached {
         self.forward(request.signal, &mut first);
         // Restore terminal settings before waiting on a lock or running hooks.
         drop(self.task);
-        let failed = first.is_some() || !matches!(result, Ok(0));
-        let settled = self.launch.settle(request, locks, failed);
         if let Some(seen) = first {
+            // Further interrupts escalate a stop, never cancel the ownership
+            // checks or abandon cleanup between the client and the daemon.
+            let cleanup = Scope {
+                signal: &AtomicUsize::new(0),
+                ..*request
+            };
+            if self.forced {
+                request.signal.store(seen, Ordering::SeqCst);
+            }
+            if self
+                .launch
+                .settle(
+                    &cleanup,
+                    locks,
+                    Outcome::Interrupted {
+                        force: request.signal,
+                    },
+                )
+                .is_err()
+                && let Ok(writer) = stream::Writer::open(io::stderr(), cleanup.signal)
+            {
+                let _ = writer.write_until(
+                    b"Could not confirm container shutdown. Check `hack ps` before running `hack down`.\n".to_vec(),
+                    Some(Instant::now() + Duration::from_millis(50)),
+                );
+            }
             // Let the final ownership checks observe a stopped stack before
             // restoring the original signal for the caller's cleanup.
             request.signal.store(seen, Ordering::SeqCst);
             return Ok(Ok(ExitCode::from(128 + seen as u8)));
         }
+        let outcome = if matches!(result, Ok(0)) {
+            Outcome::Success
+        } else {
+            Outcome::Failure
+        };
+        let settled = self.launch.settle(request, locks, outcome);
         match result {
             Err(error) => Ok(Err(error)),
             Ok(0) => settled.map(|()| Ok(ExitCode::SUCCESS)),
@@ -220,7 +259,12 @@ impl Attached {
 }
 
 impl Launch {
-    fn settle(&mut self, request: &Scope, locks: &locks::Locks, failed: bool) -> Result<(), Error> {
+    fn settle(
+        &mut self,
+        request: &Scope,
+        locks: &locks::Locks,
+        outcome: Outcome<'_>,
+    ) -> Result<(), Error> {
         // Avoid waiting behind an entire startup after a successor took over.
         self.revision.check().ok_or_else(conflict)?;
         request
@@ -238,7 +282,10 @@ impl Launch {
                 };
                 plan.verify()?;
                 let _ = self.record(scope);
-                if failed {
+                if !matches!(outcome, Outcome::Success) {
+                    if let Outcome::Interrupted { force } = outcome {
+                        plan.stop_survivors(&mut self.revision, force)?;
+                    }
                     plan.release_if_absent(&self.revision);
                     let _ = plan.discard_absent(&mut self.revision);
                     return Ok(());
@@ -263,5 +310,97 @@ impl Launch {
                 Ok::<(), Error>(())
             })
             .map_err(|_| conflict())?
+    }
+}
+
+impl Plan<'_> {
+    // A project can retain containers from inactive profiles. Ask Compose
+    // for the active model only when up had no explicit service arguments.
+    fn attached_services(&self) -> Result<Vec<String>, Error> {
+        if !self.scope.requested.is_empty() {
+            return Ok(self.scope.requested.iter().map(|s| s.to_string()).collect());
+        }
+        if !self.files.targets().is_empty() {
+            return Ok(self.files.targets().to_vec());
+        }
+        let mut cmd = self.compose(&self.paths, &["config", "--services"])?;
+        let reply = crate::compose::docker::read(
+            &mut cmd,
+            self.scope.signal,
+            Instant::now() + Duration::from_secs(15),
+        )
+        .map_err(|_| conflict())?;
+        let names: Vec<_> = reply.stdout.lines().map(str::to_owned).collect();
+        if reply.code != 0
+            || names.is_empty()
+            || names.iter().any(|s| !crate::compose::service_name(s))
+        {
+            return Err(conflict());
+        }
+        Ok(names)
+    }
+
+    fn survivors(&self, services: &[String]) -> Result<Vec<String>, Error> {
+        let mut cmd = self.compose(
+            &self.paths,
+            &["ps", "--all", "--no-trunc", "--format", "json"],
+        )?;
+        self.verify()?;
+        let listing = ownership::listing(&mut cmd, self.scope.signal, true)?;
+        self.verify()?;
+        let mut ids = Vec::new();
+        for row in shutdown::Container::decode(&listing)? {
+            if row.one_off || matches!(row.state.as_str(), "created" | "exited" | "dead") {
+                continue;
+            }
+            // The down diagnostic falls back to the ID for an unnamed row.
+            // Without a service name we cannot establish the interrupt scope.
+            if row.name == row.id {
+                return Err(conflict());
+            }
+            if !services.contains(&row.name) {
+                continue;
+            }
+            if row.id.len() != 64 || !row.owned(self.scope) {
+                return Err(conflict());
+            }
+            ids.push(row.id);
+        }
+        Ok(ids)
+    }
+
+    // Compose may exit successfully before its plugin has stopped services.
+    // Keep the admission lock, address only full IDs and independently observe
+    // the result. A second interrupt may arrive during the Docker stop itself.
+    fn stop_survivors(
+        &self,
+        revision: &mut mutation::Revision,
+        force: &AtomicUsize,
+    ) -> Result<(), Error> {
+        let services = self.attached_services()?;
+        let mut ids = self.survivors(&services)?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if force.load(Ordering::SeqCst) == 0 {
+            let mut cmd = self.scope.docker(&["stop", "--"], &ids)?;
+            let task = revision.spawn(&mut cmd, Kind::Capture, || self.unchanged())?;
+            let _ = task.wait_capture(force, Duration::from_secs(600));
+            let remaining = self.survivors(&services)?;
+            if remaining.iter().any(|id| !ids.contains(id)) {
+                return Err(conflict());
+            }
+            ids = remaining;
+        }
+        if !ids.is_empty() && force.load(Ordering::SeqCst) != 0 {
+            let mut cmd = self.scope.docker(&["kill", "--"], &ids)?;
+            let task = revision.spawn(&mut cmd, Kind::Capture, || self.unchanged())?;
+            let _ = task.wait_capture(self.scope.signal, Duration::from_secs(15));
+            ids = self.survivors(&services)?;
+        }
+        revision
+            .check()
+            .filter(|_| ids.is_empty())
+            .ok_or_else(conflict)
     }
 }

@@ -1082,6 +1082,133 @@ fn scoped_build_inspection_is_private_and_warns_once_before_dispatch() {
 }
 
 #[test]
+fn attached_interrupt_waits_for_survivors_when_compose_exits_early() {
+    for mode in [
+        "project",
+        "service",
+        "force",
+        "successor",
+        "daemon",
+        "foreign",
+        "stopped",
+        "unconfirmed",
+    ] {
+        let f = change_fixture();
+        rows(&f, &[]);
+        let web = "a".repeat(64);
+        let db = "b".repeat(64);
+        let mut other = row(&f, &db, "running");
+        other["Service"] = json!("db");
+        let mut one_off = row(&f, &"c".repeat(64), "running");
+        one_off["Labels"]["com.docker.compose.oneoff"] = json!("True");
+        let mut service = row(&f, &web, "running");
+        if mode == "stopped" {
+            other["State"] = json!("exited");
+            service["State"] = json!("exited");
+        }
+        if mode == "foreign" {
+            service["Labels"]["com.docker.compose.project.working_dir"] = json!(f.path);
+        }
+        let scoped = mode == "service";
+        let expected = if scoped {
+            web.clone()
+        } else {
+            format!("{web} {db}")
+        };
+        let remaining = if scoped {
+            json!([one_off, other])
+        } else {
+            json!([one_off])
+        };
+        fs::write(f.path.join("remaining"), remaining.to_string()).unwrap();
+        f.script(
+            "docker",
+            &START_CLIENT
+                .replace(
+                    "test -f .internal/compose.env.override.yml.lock || exit 82",
+                    r#"
+                trap 'exit 0' INT
+                echo 'attached and running' >&2
+                while :; do sleep .05; done"#,
+                )
+                .replace(
+                    "compose)",
+                    &format!(
+                        r#"
+stop|kill)
+    test "$*" = "$1 -- {expected}" || exit 87
+    if test "{mode}" = force && test "$1" = stop; then
+        touch "$HOME/stopping"
+        exec sleep 30
+    fi
+    if test "{mode}" != unconfirmed; then cp "$HOME/remaining" "$HOME/rows"; fi ;;
+compose)"#
+                    ),
+                )
+                .replace(
+                    "*\" up \"*)",
+                    "*\" config --services \"*) printf 'web\\ndb\\n' ;;\n    *\" up \"*)",
+                ),
+        );
+        let mut cmd = f.cmd();
+        cmd.env("HACK_HOME", f.path.join("state")).args([
+            "--no-interactive",
+            "up",
+            "--branch",
+            "test-copy",
+        ]);
+        if scoped {
+            cmd.arg("web");
+        }
+        let mut tty = pty::Pty::spawn(&mut cmd);
+        tty.until(|p| p.sent("attached and running"));
+        rows(
+            &f,
+            &[service, other, one_off, row(&f, &"d".repeat(64), "exited")],
+        );
+        if mode == "successor" {
+            let mut state: Value = serde_json::from_slice(&bytes(&f)).unwrap();
+            state["entries"][0]["launchId"] = json!("new-launch");
+            fs::write(f.path.join(STATE), state.to_string()).unwrap();
+        }
+        if mode == "daemon" {
+            fs::write(f.path.join("switched"), "").unwrap();
+        }
+        tty.send(b"\x03");
+        if mode == "force" {
+            tty.until(|_| f.path.join("stopping").exists());
+            tty.send(b"\x03");
+        }
+        tty.expect_exit(130);
+        let calls = trace(&f);
+        if matches!(mode, "successor" | "foreign" | "daemon" | "stopped") {
+            assert!(
+                !calls.contains("stop --") && !calls.contains("kill --"),
+                "{calls}"
+            );
+            assert_eq!(tty.sent("Could not confirm"), mode != "stopped");
+            continue;
+        }
+        if mode == "unconfirmed" {
+            assert_eq!(calls.matches("stop --").count(), 1);
+            assert!(tty.sent("Could not confirm"), "{calls}");
+            continue;
+        }
+        assert_eq!(
+            fs::read_to_string(f.path.join("rows")).unwrap(),
+            remaining.to_string(),
+            "CLI exited with project containers still running ({mode})"
+        );
+        assert_eq!(calls.matches("stop --").count(), 1);
+        assert_eq!(
+            calls.matches("kill --").count(),
+            usize::from(mode == "force")
+        );
+        assert!(!tty.sent("Could not confirm"), "{calls}");
+    }
+}
+
+#[test]
 fn attached_compose_owns_slow_shutdown_and_receives_a_second_interrupt() {
     for (initial, repeat) in [
         (libc::SIGINT, false),

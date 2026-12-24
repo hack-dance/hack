@@ -8,10 +8,13 @@ The [Rust supervisor contract](./lifecycle-supervisor.md) describes the experime
 `lifecycle.runner: "supervisor"` opt-in. Omission keeps the current mux runner.
 
 With the Compose backend, the first Ctrl-C during foreground `hack up` asks
-Compose to stop the project containers. Hack waits for Compose to finish stopping
-them and drains its logs before exiting with code 130. A second Ctrl-C is forwarded
-to Compose so it can force shutdown. Lifecycle process cleanup runs after Compose
-settles. Detached `hack up -d` is unchanged; use `hack down` to stop that instance.
+Compose to stop the project containers. Hack drains the logs and checks for
+services still running after Compose exits. If the same launch still owns the
+project, Hack stops the remaining containers by ID and checks again before
+exiting with code 130. A targeted `hack up web` only stops `web`. A second Ctrl-C
+requests a forced stop. If Hack cannot confirm shutdown, it warns you to check
+`hack ps`. Lifecycle process cleanup runs after Compose settles.
+Use `hack down` to stop a detached `hack up -d` instance.
 Repeated interrupts during lifecycle cleanup wait for that cleanup to finish.
 An interrupted foreground start reports cancellation rather than a Compose startup
 failure. `hack up --json` uses detached startup.

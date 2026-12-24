@@ -1744,7 +1744,6 @@ fn probe_process_exists(pid: u32) -> io::Result<bool> {
 /// Identify whatever has `pid` now, for a record that lacks a start time. One
 /// read supplies both the state and the token, so a failed read cannot make a
 /// later one look like a replacement. Only a zombie or an absent PID is gone.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn identify_process_from_probe(
     pid: u32,
     probe_exists: impl FnOnce(u32) -> io::Result<bool>,
@@ -1763,7 +1762,6 @@ pub(crate) fn identify_process_from_probe(
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn identify_process(pid: u32) -> (VerifiedProcessState, u64) {
     try_reap_direct_child(pid);
     identify_process_from_probe(pid, probe_process_exists, probe_process_start_token)

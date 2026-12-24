@@ -25,7 +25,7 @@ pub use http_readiness::StackHttpProbe;
 mod startup_rollback;
 
 #[cfg(target_os = "linux")]
-use crate::machine::{OwnedFile, identify_process, probe_socket_lock_held, process_shows_role};
+use crate::machine::{OwnedFile, probe_socket_lock_held, process_shows_role};
 use crate::{
     VmmError,
     config::{
@@ -43,8 +43,8 @@ use crate::{
         AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, FOREIGN_BOOT_TOKEN,
         MAX_MACHINE_MEMORY_MIB, MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard,
         VerifiedProcessState, connect_ready_agent, connect_ready_agent_until, host_boot_id,
-        inspect_verified_process_state, is_worker_live, library_path_env_var, now_unix_ms,
-        process_start_token, read_bounded_json_file, remove_owned_stale_socket,
+        identify_process, inspect_verified_process_state, is_worker_live, library_path_env_var,
+        now_unix_ms, process_start_token, read_bounded_json_file, remove_owned_stale_socket,
         settled_process_state, spawn_detached_worker, spawn_detached_worker_with_inherited_fds,
         startup_interrupted, validate_absolute_guest_path, validate_absolute_host_path,
         validate_machine_name, validate_unix_socket_path, verify_process_alive,
@@ -797,6 +797,47 @@ impl StackState {
             _ => false,
         };
         Ok((worker, proxy))
+    }
+
+    /// What a status report says about both processes. macOS hides other users'
+    /// processes, and one of them can have an old PID, so a host that hides them
+    /// reports an unreadable process as stopped. Linux hides none and refuses.
+    fn reported_processes(&self, host_hides_users: bool) -> Result<(bool, bool), VmmError> {
+        match self.live_processes() {
+            Err(_) if host_hides_users => Ok((
+                is_worker_live(self.worker_pid, self.worker_start_token, &self.agent_sock),
+                self.proxy_pid
+                    .zip(self.proxy_start_token)
+                    .is_some_and(|(pid, token)| verify_process_alive(pid, token)),
+            )),
+            known => known,
+        }
+    }
+
+    /// Settle a proxy whose start time is missing before anything is stopped. Its
+    /// identity cannot be proven, so only the PID's absence lets a stop go on.
+    fn settle_untimed_proxy(&mut self) -> Result<(), VmmError> {
+        let Some(pid) = self.proxy_pid else {
+            return Ok(());
+        };
+        if self.proxy_start_token.unwrap_or(0) != 0 {
+            return Ok(());
+        }
+        match readable_state(Duration::from_secs(1), || identify_process(pid).0) {
+            VerifiedProcessState::ExitedOrReplaced => {
+                self.proxy_start_token = Some(FOREIGN_BOOT_TOKEN);
+                Ok(())
+            }
+            VerifiedProcessState::Alive | VerifiedProcessState::Unknown => {
+                Err(VmmError::supervisor(
+                    "stack_down",
+                    format!(
+                        "stack '{}' port-proxy (pid={pid}) has no recorded start time and may still run; nothing was stopped, preserving ownership state",
+                        self.name
+                    ),
+                ))
+            }
+        }
     }
 
     /// Whether this record still lacks a host boot. Every current Linux record
@@ -6700,22 +6741,7 @@ pub fn stack_ps(state_dir: &Path) -> Result<StackPsReport, VmmError> {
         });
     };
 
-    // macOS hides other users' processes, and one of them can have an old PID. Keep
-    // reporting such a record as stopped there. Linux hides none.
-    let (worker_alive, proxy_alive) = match state.live_processes() {
-        Err(_) if cfg!(target_os = "macos") => (
-            is_worker_live(
-                state.worker_pid,
-                state.worker_start_token,
-                &state.agent_sock,
-            ),
-            state
-                .proxy_pid
-                .zip(state.proxy_start_token)
-                .is_some_and(|(pid, token)| verify_process_alive(pid, token)),
-        ),
-        live => live?,
-    };
+    let (worker_alive, proxy_alive) = state.reported_processes(cfg!(target_os = "macos"))?;
 
     if !worker_alive {
         return Ok(StackPsReport {
@@ -7687,7 +7713,7 @@ fn recover_down_session_if_needed(
 }
 
 fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownReport, VmmError> {
-    let Some(state) = load_stack_state_opt(state_dir)? else {
+    let Some(mut state) = load_stack_state_opt(state_dir)? else {
         clean_stack_owned_sockets(state_dir, &[])?;
         return Ok(StackDownReport {
             name: None,
@@ -7702,6 +7728,7 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     };
 
     // Know both states before either process is stopped.
+    state.settle_untimed_proxy()?;
     let (worker_alive, proxy_alive) = state.live_processes()?;
 
     let rpc_timeout = timeout.min(Duration::from_secs(5));
@@ -11160,8 +11187,26 @@ mod tests {
                 timeout: Duration::from_secs(1),
             });
             let mut errors = vec![up.err(), down(&state_dir).err()];
-            if cfg!(target_os = "linux") {
-                errors.push(stack_ps(&state_dir).err());
+            // Exercise both hosts' status rules here, and this host's own below.
+            let state = load_stack_state_opt(&state_dir).unwrap().unwrap();
+            let expected = (worker == live, proxy == live);
+            errors.push(state.reported_processes(false).err());
+            let hidden = state.reported_processes(true).ok();
+            if hidden != Some(expected) {
+                failures.push(format!("{hidden:?} instead of {expected:?}"));
+            }
+            let ps = stack_ps(&state_dir);
+            if cfg!(target_os = "macos") {
+                let ps = ps
+                    .map(|ps| (ps.running, ps.worker_pid, ps.proxy_running, ps.proxy_pid))
+                    .map_err(|error| error.to_string());
+                let pid = |alive: bool| alive.then_some(live.0);
+                let status = (expected.0, pid(expected.0), expected.1, pid(expected.1));
+                if ps != Ok(status) {
+                    failures.push(format!("{ps:?} instead of {status:?}"));
+                }
+            } else {
+                errors.push(ps.err());
             }
             for error in errors {
                 let text = error.map(|error| error.to_string()).unwrap_or_default();
@@ -11205,17 +11250,14 @@ mod tests {
 
     /// An owned child that never outlives its test, including after a panic. The
     /// inspection under test can already have reaped it.
-    #[cfg(target_os = "linux")]
     struct Owned(std::process::Child);
 
-    #[cfg(target_os = "linux")]
     impl Owned {
         fn id(&self) -> (u32, u64) {
             (self.0.id(), process_start_token(self.0.id()).unwrap())
         }
     }
 
-    #[cfg(target_os = "linux")]
     impl Drop for Owned {
         fn drop(&mut self) {
             // Once reaped, the PID can belong to someone else.
@@ -11224,6 +11266,58 @@ mod tests {
                 let _ = self.0.wait();
             }
         }
+    }
+
+    /// A finished record of this boot whose proxy start time was lost.
+    #[test]
+    fn a_live_proxy_without_a_start_time_stops_nothing() {
+        let state_dir = short_temp_dir("hvmm-stk-dmg");
+        let path = state_dir.join("stack-state.json");
+        let manifest = state_dir.join("m.json");
+        write_atomic_json_file(&manifest, &sample_manifest(), 0o600).unwrap();
+        let sleeper = || Owned(Command::new("/bin/sleep").arg("60").spawn().unwrap());
+        let (worker, proxy, ended) = (sleeper(), sleeper(), sleeper().id());
+        let damaged = |worker, proxy: u32, token: Option<u64>| {
+            let mut record = unbound_record(&state_dir, worker, Some((proxy, 0)));
+            record["proxy_start_token"] = serde_json::json!(token);
+            record["host_boot_id"] = serde_json::json!(host_boot_id().unwrap());
+            write_atomic_json_file(&path, &record, 0o600).unwrap();
+            fs::read(&path).unwrap()
+        };
+        for token in [None, Some(0)] {
+            // Neither a stop nor the recovery of an ended worker may go on.
+            for worker in [worker.id(), ended] {
+                let before = damaged(worker, proxy.id().0, token);
+                let up = || {
+                    stack_up(&StackUpOptions {
+                        manifest_path: manifest.clone(),
+                        state_dir: state_dir.clone(),
+                        libkrun_path: PathBuf::from("/tmp/libkrun.so"),
+                        timeout: Duration::from_secs(1),
+                    })
+                };
+                let mut errors = vec![down(&state_dir).unwrap_err()];
+                if worker == ended {
+                    errors.push(up().unwrap_err());
+                }
+                for error in errors {
+                    let text = error.to_string();
+                    let named = format!("port-proxy (pid={}) has no recorded start", proxy.id().0);
+                    assert!(text.contains(&named), "{text}");
+                }
+                assert_eq!(fs::read(&path).unwrap(), before);
+            }
+            for process in [&worker, &proxy] {
+                let (pid, token) = process.id();
+                assert!(verify_process_alive(pid, token));
+            }
+        }
+        // A proxy that is known to be gone does not keep its VM from stopping.
+        let (pid, token) = worker.id();
+        damaged((pid, token), ended.0, None);
+        assert!(down(&state_dir).unwrap().was_running);
+        assert!(!path.exists() && !verify_process_alive(pid, token));
+        fs::remove_dir_all(&state_dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]

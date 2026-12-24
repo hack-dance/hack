@@ -411,7 +411,7 @@ pub(super) fn uncertain_owner(stderr: &[u8]) -> Option<CandidateError> {
         .0;
     let mut processes = Vec::new();
     for item in named.split(',') {
-        if processes.len() == 2 {
+        if processes.len() == 3 {
             return None;
         }
         if item == "lock=held" {
@@ -515,6 +515,7 @@ mod tests {
             "worker=12,proxy=3",
             "lock=held",
             "lock=held,proxy=3",
+            "worker=12,lock=held,proxy=3",
         ] {
             assert_eq!(refusal(named), Some((OWNER_UNCERTAIN, named.into())));
         }
@@ -526,7 +527,7 @@ mod tests {
             "worker=held",
             "other=1",
             "worker=-1",
-            "worker=1,proxy=2,proxy=3",
+            "worker=1,lock=held,proxy=2,proxy=3",
         ] {
             assert_eq!(refusal(named), None, "{named}");
         }

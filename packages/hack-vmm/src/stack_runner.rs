@@ -720,10 +720,11 @@ impl StackState {
                 &OwnedFile::Output(&log),
             )
         });
-        // A live process that this record does not name owns the socket, or the
-        // guest that answers there is not the recorded one. Neither may be asked
-        // to stop on this record's word.
-        let held = worker == Unbound::Gone && probe_socket_lock_held(&self.agent_sock)?;
+        // Unless the recorded worker is proven, whoever holds the socket lock is
+        // unidentified. A guest that is not the recorded one is no better. Neither
+        // may be asked to stop on this record's word.
+        let gone = worker == Unbound::Gone;
+        let held = worker != Unbound::Proven && probe_socket_lock_held(&self.agent_sock)?;
         if held || (worker == Unbound::Proven && !self.guest_matches()) {
             worker = Unbound::Uncertain;
         }
@@ -732,11 +733,12 @@ impl StackState {
             // Name every process that remains. Moving the record aside is safe
             // only after all of them have been checked.
             let mut remaining = Vec::new();
-            if held {
-                // The recorded PID says nothing about who holds the lock.
-                remaining.push("lock=held".to_owned());
-            } else if worker != Unbound::Gone {
+            if !gone {
                 remaining.push(format!("worker={}", self.worker_pid));
+            }
+            if held {
+                // The recorded PID does not tell who holds the lock.
+                remaining.push("lock=held".to_owned());
             }
             if let (Some(pid), Some((state, _))) = (self.proxy_pid, &proxy)
                 && *state != Unbound::Gone
@@ -907,7 +909,7 @@ fn readable_state(
 }
 
 /// Callers recognize this context and add their own recovery steps. The reason
-/// starts with what to check, as `worker=PID` or `lock=held`, and `proxy=PID`.
+/// starts with what to check, as `worker=PID`, `lock=held` and `proxy=PID`.
 pub const UNCERTAIN_OWNER: &str = "stack_owner_uncertain";
 
 fn uncertain_owner(remaining: &str) -> VmmError {
@@ -11386,6 +11388,16 @@ mod tests {
             &format!("lock=held,proxy={pid}"),
             &[&worker, &reader],
         );
+        // The same, but an unrelated live process now has the recorded PID.
+        let sleeper = &cases[0];
+        for token in [sleeper.id().1, 0] {
+            assert_refused(
+                &state_dir,
+                &unbound_record(&state_dir, (sleeper.id().0, token), Some((pid, 0))),
+                &format!("worker={},lock=held,proxy={pid}", sleeper.id().0),
+                &[sleeper, &worker, &reader],
+            );
+        }
         drop(worker);
         // With every process gone, each shape of the record can be cleaned up.
         let path = state_dir.join("stack-state.json");
@@ -11463,9 +11475,15 @@ mod tests {
                 Arc::new(FakeSystem::new(state_dir)),
             ));
             let server = Arc::clone(&agent);
+            listener.set_nonblocking(true).unwrap();
             let handle = thread::spawn(move || {
-                for _ in 0..silent {
-                    drop(listener.accept());
+                // A test that fails before it connects must still be able to end.
+                let mut dropped = 0;
+                while dropped < silent && !server.is_shutting_down() {
+                    match listener.accept() {
+                        Ok(_) => dropped += 1,
+                        Err(_) => thread::sleep(Duration::from_millis(1)),
+                    }
                 }
                 serve_listener(listener, server).unwrap();
             });

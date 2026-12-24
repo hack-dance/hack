@@ -105,10 +105,14 @@ fn uncertain_owner(output: &std::process::Output, home: &Path, owner: &str) -> O
     if held {
         let mut also = String::new();
         if !named.is_empty() {
-            also = format!(" The {} is not confirmed either.", named.join(" and "));
+            also = format!(
+                " Also not confirmed: {}. Check with ps -o pid,lstart,args -p {}.",
+                named.join(" and "),
+                pids.join(",")
+            );
         }
         return Some(format!(
-            "{OLD}: the recorded VM process is gone, but another process holds {}.{also} Hack signalled nothing and kept the record. Find the holder with lslocks --notruncate --output PID,COMMAND,PATH. If it is hack-vmm for this project, end that process with kill, then run hack down again. Do not move {} while the lock is held.",
+            "{OLD}: a process that the record does not identify holds {}. Hack signalled nothing and kept the record. Find the holder with lslocks --notruncate --output PID,COMMAND,PATH.{also} If one is hack-vmm for this project, end that process with kill, then run hack down again. Do not move {} while the lock is held.",
             record.with_file_name(".agent.sock.lock").display(),
             record.display()
         ));
@@ -236,14 +240,25 @@ mod tests {
         assert!(text.contains(
             "/native/.hack-local/run/hack-vmm/stacks/d0123456789abcdef/stack-state.json"
         ));
-        for (message, proxy) in [("lock=held", false), ("lock=held,proxy=34", true)] {
+        for (message, also) in [
+            ("lock=held", None),
+            (
+                "lock=held,proxy=34",
+                Some("port proxy 34. Check with ps -o pid,lstart,args -p 34."),
+            ),
+            (
+                "worker=12,lock=held,proxy=34",
+                Some("VM process 12 and port proxy 34. Check with ps -o pid,lstart,args -p 12,34."),
+            ),
+        ] {
             let text = explain(&format!(
                 r#"{{"code":"direct_owner_uncertain","message":"{message}"}}"#
             ))
             .unwrap();
             assert!(text.contains("stacks/d0123456789abcdef/.agent.sock.lock"));
             assert!(text.contains("Do not move") && !text.contains("aside"));
-            assert_eq!(text.contains("The port proxy 34 is not confirmed"), proxy);
+            assert_eq!(text.contains("Also not confirmed"), also.is_some());
+            assert!(also.is_none_or(|also| text.contains(also)), "{text}");
         }
         for other in [
             "",

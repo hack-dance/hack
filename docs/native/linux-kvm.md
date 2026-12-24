@@ -149,11 +149,10 @@ names every recorded process that still runs. Check them with
 Do not move the record while either process is in doubt. It is the only link to a proxy
 that may still run.
 
-The recorded worker can also be gone while another process holds the stack's
-`.agent.sock.lock`. The message says so, because the record cannot name that process. Find
-it with `lslocks --notruncate --output PID,COMMAND,PATH`. If it is this project's
-`hack-vmm`, end it with `kill`, then run `hack down` again. Never move the record while
-the lock is held.
+A process that the record does not identify can also hold the stack's `.agent.sock.lock`.
+The message says so. Find that process with
+`lslocks --notruncate --output PID,COMMAND,PATH`. If it is this project's `hack-vmm`, end
+it with `kill`, then run `hack down` again. Never move the record while the lock is held.
 
 A guest that does not answer the first check is checked again on each connection that
 would use it. `down` does this before it stops the proxy. If the guest never answers,

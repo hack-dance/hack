@@ -5023,8 +5023,14 @@ mod tests {
 
         // Lockfile must remain in place after drop and be acquirable again.
         assert!(lock_path.is_file());
-        let _reacquired =
-            DirectoryLock::try_acquire(&data_dir, "vm.lock").expect("reacquire after drop");
+        // A child that another test is starting can hold a copy until it execs.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _reacquired = loop {
+            match DirectoryLock::try_acquire(&data_dir, "vm.lock") {
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                result => break result.expect("reacquire after drop"),
+            }
+        };
 
         let _ = fs::remove_dir_all(&root);
     }

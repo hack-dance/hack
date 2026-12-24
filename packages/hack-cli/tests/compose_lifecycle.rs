@@ -1087,6 +1087,7 @@ fn attached_interrupt_waits_for_survivors_when_compose_exits_early() {
         "project",
         "service",
         "force",
+        "force-before-exit",
         "successor",
         "daemon",
         "foreign",
@@ -1127,7 +1128,14 @@ fn attached_interrupt_waits_for_survivors_when_compose_exits_early() {
                 .replace(
                     "test -f .internal/compose.env.override.yml.lock || exit 82",
                     r#"
-                trap 'exit 0' INT
+                interrupt() {
+                    if test -f "$HOME/wait-for-second" && ! test -f "$HOME/stopping"; then
+                        touch "$HOME/stopping"
+                    else
+                        exit 0
+                    fi
+                }
+                trap interrupt INT
                 echo 'attached and running' >&2
                 while :; do sleep .05; done"#,
                 )
@@ -1160,6 +1168,9 @@ compose)"#
         if scoped {
             cmd.arg("web");
         }
+        if mode == "force-before-exit" {
+            fs::write(f.path.join("wait-for-second"), "").unwrap();
+        }
         let mut tty = pty::Pty::spawn(&mut cmd);
         tty.until(|p| p.sent("attached and running"));
         rows(
@@ -1175,7 +1186,8 @@ compose)"#
             fs::write(f.path.join("switched"), "").unwrap();
         }
         tty.send(b"\x03");
-        if mode == "force" {
+        let force = matches!(mode, "force" | "force-before-exit");
+        if force {
             tty.until(|_| f.path.join("stopping").exists());
             tty.send(b"\x03");
         }
@@ -1199,10 +1211,15 @@ compose)"#
             remaining.to_string(),
             "CLI exited with project containers still running ({mode})"
         );
-        assert_eq!(calls.matches("stop --").count(), 1);
+        assert_eq!(
+            calls.matches("stop --").count(),
+            usize::from(mode != "force-before-exit"),
+            "{calls}"
+        );
         assert_eq!(
             calls.matches("kill --").count(),
-            usize::from(mode == "force")
+            usize::from(force),
+            "{calls}"
         );
         assert!(!tty.sent("Could not confirm"), "{calls}");
     }

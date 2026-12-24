@@ -25,10 +25,7 @@ pub use http_readiness::StackHttpProbe;
 mod startup_rollback;
 
 #[cfg(target_os = "linux")]
-use crate::machine::{
-    OwnedFile, identify_process, inspect_verified_process_state, probe_socket_lock_held,
-    process_shows_role,
-};
+use crate::machine::{OwnedFile, identify_process, probe_socket_lock_held, process_shows_role};
 use crate::{
     VmmError,
     config::{
@@ -46,13 +43,13 @@ use crate::{
         AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, FOREIGN_BOOT_TOKEN,
         MAX_MACHINE_MEMORY_MIB, MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard,
         VerifiedProcessState, connect_ready_agent, connect_ready_agent_until, host_boot_id,
-        is_worker_live, library_path_env_var, now_unix_ms, process_start_token,
-        read_bounded_json_file, remove_owned_stale_socket, settled_process_state,
-        spawn_detached_worker, spawn_detached_worker_with_inherited_fds, startup_interrupted,
-        validate_absolute_guest_path, validate_absolute_host_path, validate_machine_name,
-        validate_unix_socket_path, verify_process_alive, wait_for_unverified_worker_exit,
-        wait_or_terminate_verified_process, with_ready_agent_session, write_atomic_json_file,
-        write_atomic_json_file_if_changed,
+        inspect_verified_process_state, is_worker_live, library_path_env_var, now_unix_ms,
+        process_start_token, read_bounded_json_file, remove_owned_stale_socket,
+        settled_process_state, spawn_detached_worker, spawn_detached_worker_with_inherited_fds,
+        startup_interrupted, validate_absolute_guest_path, validate_absolute_host_path,
+        validate_machine_name, validate_unix_socket_path, verify_process_alive,
+        wait_for_unverified_worker_exit, wait_or_terminate_verified_process,
+        with_ready_agent_session, write_atomic_json_file, write_atomic_json_file_if_changed,
     },
 };
 use hack_vm_protocol::{
@@ -771,6 +768,35 @@ impl StackState {
         Ok(())
     }
 
+    /// Whether the recorded worker and proxy run. An unreadable process is neither
+    /// running nor gone, so nothing may be started or stopped on its account.
+    fn live_processes(&self) -> Result<(bool, bool), VmmError> {
+        let alive = |process: &str, pid, token| {
+            let inspect = || inspect_verified_process_state(pid, token);
+            match readable_state(Duration::from_secs(1), inspect) {
+                VerifiedProcessState::Alive => Ok(true),
+                VerifiedProcessState::ExitedOrReplaced => Ok(false),
+                VerifiedProcessState::Unknown => Err(VmmError::supervisor(
+                    "stack_state",
+                    format!(
+                        "stack '{}' {process} (pid={pid}) identity could not be read; nothing was changed. Retry in a moment",
+                        self.name
+                    ),
+                )),
+            }
+        };
+        let worker = match self.worker_start_token {
+            // A record without a start time can only be judged by its socket.
+            0 => is_worker_live(self.worker_pid, 0, &self.agent_sock),
+            token => alive("worker", self.worker_pid, token)?,
+        };
+        let proxy = match (self.proxy_pid, self.proxy_start_token) {
+            (Some(pid), Some(token)) if token != 0 => alive("port-proxy", pid, token)?,
+            _ => false,
+        };
+        Ok((worker, proxy))
+    }
+
     /// Whether this record still lacks a host boot. Every current Linux record
     /// has one. A restart adds it after the guest has shown its identity.
     fn is_unbound(&self) -> bool {
@@ -786,7 +812,16 @@ impl StackState {
             && !self.boot_uuid.is_empty()
             && (session.boot != self.boot_uuid || session.incarnation != self.incarnation_uuid)
         {
-            return Err(uncertain_owner(&format!("worker={}", self.worker_pid)));
+            // Name the proxy too unless it is known to be gone. Whoever settles the
+            // worker alone could otherwise give up the only record of the proxy.
+            let mut remaining = format!("worker={}", self.worker_pid);
+            if let Some(pid) = self.proxy_pid
+                && inspect_verified_process_state(pid, self.proxy_start_token.unwrap_or(0))
+                    != VerifiedProcessState::ExitedOrReplaced
+            {
+                remaining.push_str(&format!(",proxy={pid}"));
+            }
+            return Err(uncertain_owner(&remaining));
         }
         Ok(())
     }
@@ -843,17 +878,31 @@ fn settle_unbound_with(
     mut observe: impl FnMut() -> (VerifiedProcessState, u64),
     proves: impl FnOnce(u64) -> bool,
 ) -> (Unbound, u64) {
-    let deadline = Instant::now() + limit;
-    let (state, token) = loop {
+    let mut token = 0;
+    let state = readable_state(limit, || {
         let seen = observe();
-        if seen.0 != VerifiedProcessState::Unknown || Instant::now() >= deadline {
-            break seen;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
+        token = seen.1;
+        seen.0
+    });
     match classify_unbound(state, || proves(token)) {
         Unbound::Gone => (Unbound::Gone, FOREIGN_BOOT_TOKEN),
         settled => (settled, token),
+    }
+}
+
+/// Give an unreadable identity a bounded time to become readable. Do not delay a
+/// known one.
+fn readable_state(
+    limit: Duration,
+    mut inspect: impl FnMut() -> VerifiedProcessState,
+) -> VerifiedProcessState {
+    let deadline = Instant::now() + limit;
+    loop {
+        let state = inspect();
+        if state != VerifiedProcessState::Unknown || Instant::now() >= deadline {
+            return state;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -6141,11 +6190,9 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
     let _lock = DirectoryLock::acquire(&options.state_dir, ".stack.lock")?;
 
     if let Some(existing) = load_stack_state_opt(&options.state_dir)? {
-        let worker_live = is_worker_live(
-            existing.worker_pid,
-            existing.worker_start_token,
-            &existing.agent_sock,
-        );
+        // Recovery stops whatever is left, so it needs a worker that is known to
+        // be gone. The lock is held from here through that stop.
+        let (worker_live, _) = existing.live_processes()?;
         if worker_live && !existing.is_provisional() {
             return Err(VmmError::invalid_input(
                 "stack_running",
@@ -6619,11 +6666,7 @@ fn require_live_stack_state(state_dir: &Path) -> Result<StackState, VmmError> {
             ),
         ));
     };
-    if !is_worker_live(
-        state.worker_pid,
-        state.worker_start_token,
-        &state.agent_sock,
-    ) {
+    if !state.live_processes()?.0 {
         return Err(VmmError::supervisor(
             "stack_state",
             format!(
@@ -6655,14 +6698,21 @@ pub fn stack_ps(state_dir: &Path) -> Result<StackPsReport, VmmError> {
         });
     };
 
-    let worker_alive = is_worker_live(
-        state.worker_pid,
-        state.worker_start_token,
-        &state.agent_sock,
-    );
-    let proxy_alive = match (state.proxy_pid, state.proxy_start_token) {
-        (Some(pid), Some(tok)) => verify_process_alive(pid, tok),
-        _ => false,
+    // macOS hides other users' processes, and one of them can have an old PID. Keep
+    // reporting such a record as stopped there. Linux hides none.
+    let (worker_alive, proxy_alive) = match state.live_processes() {
+        Err(_) if cfg!(target_os = "macos") => (
+            is_worker_live(
+                state.worker_pid,
+                state.worker_start_token,
+                &state.agent_sock,
+            ),
+            state
+                .proxy_pid
+                .zip(state.proxy_start_token)
+                .is_some_and(|(pid, token)| verify_process_alive(pid, token)),
+        ),
+        live => live?,
     };
 
     if !worker_alive {
@@ -6686,28 +6736,28 @@ pub fn stack_ps(state_dir: &Path) -> Result<StackPsReport, VmmError> {
         .then(|| sample_process_footprint(state.worker_pid))
         .flatten();
     let probe_timeout = Duration::from_secs(2);
-    let (agent_ready, containers, memory) =
-        match connect_ready_agent(&state.agent_sock, probe_timeout)
-            .ok()
-            .and_then(|stream| {
-                let mut session = Session::ready(&stream, probe_timeout).ok()?;
-                state.check_guest(&session).ok()?;
-                let containers = if session.has_capability(CAP_CONTAINER) {
-                    session
-                        .container_ps()
-                        .ok()?
-                        .into_iter()
-                        .map(ContainerSummaryReport::from)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let memory = query_memory_stats(&mut session);
-                Some((containers, memory))
-            }) {
-            Some((containers, memory)) => (true, containers, memory),
-            None => (false, Vec::new(), None),
+    let mut agent_ready = false;
+    let mut containers = Vec::new();
+    let mut memory = None;
+    if let Ok(stream) = connect_ready_agent(&state.agent_sock, probe_timeout)
+        && let Ok(mut session) = Session::ready(&stream, probe_timeout)
+    {
+        // Another guest is not an unready one. Do not report the record's owner.
+        state.check_guest(&session)?;
+        let listed = if session.has_capability(CAP_CONTAINER) {
+            session.container_ps().ok()
+        } else {
+            Some(Vec::new())
         };
+        if let Some(listed) = listed {
+            agent_ready = true;
+            containers = listed
+                .into_iter()
+                .map(ContainerSummaryReport::from)
+                .collect();
+            memory = query_memory_stats(&mut session);
+        }
+    }
 
     Ok(StackPsReport {
         name: Some(state.name),
@@ -7649,15 +7699,8 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
         });
     };
 
-    let worker_alive = is_worker_live(
-        state.worker_pid,
-        state.worker_start_token,
-        &state.agent_sock,
-    );
-    let proxy_alive = match (state.proxy_pid, state.proxy_start_token) {
-        (Some(pid), Some(tok)) => verify_process_alive(pid, tok),
-        _ => false,
-    };
+    // Know both states before either process is stopped.
+    let (worker_alive, proxy_alive) = state.live_processes()?;
 
     let rpc_timeout = timeout.min(Duration::from_secs(5));
     let connect = || {
@@ -11074,6 +11117,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unreadable_process_never_starts_a_recovery_or_a_partial_stop() {
+        use VerifiedProcessState::{Alive, ExitedOrReplaced, Unknown};
+        for (reads, expected) in [
+            (&[Unknown, Alive][..], Alive),
+            (&[Unknown, ExitedOrReplaced], ExitedOrReplaced),
+            (&[Unknown], Unknown),
+        ] {
+            let mut reads = reads.iter().copied();
+            let mut last = Unknown;
+            let state = readable_state(Duration::from_millis(50), || {
+                last = reads.next().unwrap_or(last);
+                last
+            });
+            assert_eq!(state, expected);
+        }
+        // No host can inspect this PID or prove that it is absent.
+        let unreadable = (u32::MAX, 7);
+        assert_eq!(
+            inspect_verified_process_state(unreadable.0, unreadable.1),
+            Unknown
+        );
+        let state_dir = short_temp_dir("hvmm-stk-unr");
+        let path = state_dir.join("stack-state.json");
+        let manifest = state_dir.join("m.json");
+        write_atomic_json_file(&manifest, &sample_manifest(), 0o600).unwrap();
+        let mut other = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let live = (other.id(), process_start_token(other.id()).unwrap());
+        let mut failures = Vec::new();
+        for (worker, proxy) in [(unreadable, live), (live, unreadable)] {
+            let mut record = unbound_record(&state_dir, worker, Some(proxy));
+            record["host_boot_id"] = serde_json::json!(host_boot_id().unwrap());
+            write_atomic_json_file(&path, &record, 0o600).unwrap();
+            let before = fs::read(&path).unwrap();
+            let up = stack_up(&StackUpOptions {
+                manifest_path: manifest.clone(),
+                state_dir: state_dir.clone(),
+                libkrun_path: PathBuf::from("/tmp/libkrun.so"),
+                timeout: Duration::from_secs(1),
+            });
+            let mut errors = vec![up.err(), down(&state_dir).err()];
+            if cfg!(target_os = "linux") {
+                errors.push(stack_ps(&state_dir).err());
+            }
+            for error in errors {
+                let text = error.map(|error| error.to_string()).unwrap_or_default();
+                if !text.contains("(pid=4294967295) identity could not be read") {
+                    failures.push(text);
+                }
+            }
+            if fs::read(&path).ok() != Some(before) || !verify_process_alive(live.0, live.1) {
+                failures.push(format!("{worker:?} {proxy:?} was changed"));
+            }
+        }
+        if matches!(other.try_wait(), Ok(None)) {
+            let _ = other.kill();
+            let _ = other.wait();
+        }
+        fs::remove_dir_all(&state_dir).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
     #[cfg(target_os = "linux")]
     const STAND_IN: &str = "HACK_VMM_TEST_STAND_IN";
 
@@ -11411,6 +11516,7 @@ mod tests {
         // The settlement gets no answer, and the next session meets the other
         // guest. Neither it nor the proxy may be touched, startup finished or not.
         let path = state_dir.join("stack-state.json");
+        let both = format!("{named},proxy={}", proxy.id().0);
         let mut record = unbound_record(&state_dir, worker.id(), Some(proxy.id()));
         for provisional in [false, true] {
             record["provisional"] = serde_json::json!(provisional);
@@ -11424,11 +11530,14 @@ mod tests {
                 .err()
             };
             let stop = || down(&state_dir).err();
-            for operation in [&stop as &dyn Fn() -> Option<VmmError>, &toggle] {
+            let list = || stack_ps(&state_dir).err();
+            for operation in [&stop as &dyn Fn() -> Option<VmmError>, &toggle, &list] {
                 let guest = Guest::serve(&state_dir, "f", 1);
                 let text = operation().expect("another guest must refuse").to_string();
                 assert!(
-                    text.contains(&format!("{UNCERTAIN_OWNER}: {named}")),
+                    text.starts_with(&format!(
+                        "VMM supervisor error while {UNCERTAIN_OWNER}: {both};"
+                    )),
                     "{text}"
                 );
                 assert!(!guest.0.is_shutting_down());
@@ -11439,9 +11548,20 @@ mod tests {
                 }
             }
         }
+        // A proxy that is known to be gone is not named.
+        record["provisional"] = serde_json::json!(false);
+        record["proxy_pid"] = serde_json::json!(gone().0);
+        write_atomic_json_file(&path, &record, 0o600).unwrap();
+        let guest = Guest::serve(&state_dir, "f", 1);
+        let text = down(&state_dir).unwrap_err().to_string();
+        assert!(
+            text.contains(&format!("{UNCERTAIN_OWNER}: {named};")),
+            "{text}"
+        );
+        drop(guest);
+        record["proxy_pid"] = serde_json::json!(proxy.id().0);
         // The recorded guest can be as slow, and still gets a graceful stop.
         let guest = Guest::serve(&state_dir, "0", 1);
-        record["provisional"] = serde_json::json!(false);
         write_atomic_json_file(&path, &record, 0o600).unwrap();
         assert!(down(&state_dir).unwrap().was_running);
         assert!(guest.0.is_shutting_down());

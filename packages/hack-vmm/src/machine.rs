@@ -1608,8 +1608,12 @@ fn parse_process_stat(stat: &str) -> ProcessTokenProbe {
             .and_then(|raw| raw.parse::<u64>().ok())
     };
     match fields.first() {
-        Some(&"Z") if number(20).is_some_and(|threads| threads > 1) => {}
-        Some(&("Z" | "X" | "x")) => return ProcessTokenProbe::ZombieOrDead,
+        Some(&"Z") => match number(20) {
+            Some(threads) if threads > 1 => {}
+            Some(_) => return ProcessTokenProbe::ZombieOrDead,
+            None => return ProcessTokenProbe::Unavailable,
+        },
+        Some(&("X" | "x")) => return ProcessTokenProbe::ZombieOrDead,
         Some(_) => {}
         None => return ProcessTokenProbe::Unavailable,
     }

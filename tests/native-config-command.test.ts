@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { waitForFileContent } from "./helpers/wait-for-file-content.ts";
 
 let directory = "";
 const root = resolve(import.meta.dir, "..");
@@ -136,39 +137,6 @@ test(
   CLI_TIMEOUT_MS
 );
 
-test.each(["SIGINT", "SIGTERM"] as const)(
-  "CLI %s reaps its owned compiler",
-  async (signal) => {
-    const pidPath = join(directory, "pid");
-    const child = await startCli({
-      json: true,
-      compilerBody: `await Bun.write(${JSON.stringify(pidPath)}, String(process.pid)); await Bun.sleep(10000);`,
-    });
-    try {
-      const deadline = Date.now() + 4000;
-      while (!(await Bun.file(pidPath).exists()) && Date.now() < deadline) {
-        await Bun.sleep(20);
-      }
-      expect(await Bun.file(pidPath).exists()).toBe(true);
-      const compilerPid = Number(await Bun.file(pidPath).text());
-      child.kill(signal);
-      const [stdout, exit] = await Promise.all([
-        new Response(child.stdout).text(),
-        child.exited,
-      ]);
-      expect(exit).toBe(1);
-      expect(JSON.parse(stdout).error.code).toBe("E_COMPILER_CANCELLED");
-      expect(() => process.kill(compilerPid, 0)).toThrow();
-    } finally {
-      if (child.exitCode === null) {
-        child.kill("SIGKILL");
-        await child.exited;
-      }
-    }
-  },
-  CLI_TIMEOUT_MS
-);
-
 const PLAN_SUCCESS = {
   transport_version: 1,
   ok: true,
@@ -235,37 +203,85 @@ test(
   CLI_TIMEOUT_MS
 );
 
+const COMPILER_START_MS = 20_000;
+const REAP_MS = 5000;
+
+async function expectCompilerReaped(opts: {
+  operation: "validate" | "plan";
+  signal: "SIGINT" | "SIGTERM";
+}) {
+  const pidPath = join(directory, "pid");
+  // Poll for CLI exit even before the compiler writes its newline-terminated PID.
+  await Bun.write(pidPath, "");
+  const block = `await Bun.write(${JSON.stringify(pidPath)}, process.pid + "\\n"); await Bun.sleep(10000);`;
+  const child = await startCli({
+    operation: opts.operation,
+    project: opts.operation === "plan",
+    json: true,
+    compilerBody:
+      opts.operation === "plan"
+        ? `if(process.argv[2]==='plan') { ${block} } else { console.log(${JSON.stringify(JSON.stringify(PLAN_SUCCESS))}); }`
+        : block,
+  });
+  const result = Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const compilerPid = await waitForFileContent({
+      path: pidPath,
+      what: `${opts.operation} compiler PID`,
+      budgetMs: COMPILER_START_MS,
+      complete: (text) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          throw new Error("CLI exited before compiler readiness");
+        }
+        const pid = Number(text);
+        return text.endsWith("\n") && Number.isSafeInteger(pid) && pid > 1
+          ? pid
+          : undefined;
+      },
+    }).catch(async (cause: unknown) => {
+      const status = child.signalCode ?? child.exitCode ?? "still running";
+      if (status === "still running") {
+        child.kill("SIGKILL");
+      }
+      const [stdout, stderr] = await result;
+      throw new Error(
+        `Compiler startup failed (CLI status: ${status}, stderr: ${stderr}, stdout: ${stdout})`,
+        { cause }
+      );
+    });
+    child.kill(opts.signal);
+    const timeout = Promise.withResolvers<never>();
+    timer = setTimeout(() => {
+      timeout.reject(
+        new Error(`CLI did not exit within ${REAP_MS} ms of ${opts.signal}`)
+      );
+    }, REAP_MS);
+    const [stdout, , exit] = await Promise.race([result, timeout.promise]);
+    expect(exit).toBe(1);
+    expect(JSON.parse(stdout).error.code).toBe("E_COMPILER_CANCELLED");
+    expect(() => process.kill(compilerPid, 0)).toThrow();
+  } finally {
+    clearTimeout(timer);
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+    await child.exited;
+  }
+}
+
+test.each(["SIGINT", "SIGTERM"] as const)(
+  "CLI %s reaps its owned compiler",
+  (signal) => expectCompilerReaped({ operation: "validate", signal }),
+  CLI_TIMEOUT_MS
+);
+
 test.each(["SIGINT", "SIGTERM"] as const)(
   "plan CLI %s reaps its owned planning child",
-  async (signal) => {
-    const pidPath = join(directory, "plan-pid");
-    const child = await startCli({
-      operation: "plan",
-      project: true,
-      json: true,
-      compilerBody: `if(process.argv[2]==='plan') { await Bun.write(${JSON.stringify(pidPath)},String(process.pid)); await Bun.sleep(10000); } else { console.log(${JSON.stringify(JSON.stringify(PLAN_SUCCESS))}); }`,
-    });
-    try {
-      const deadline = Date.now() + 4000;
-      while (!(await Bun.file(pidPath).exists()) && Date.now() < deadline) {
-        await Bun.sleep(20);
-      }
-      expect(await Bun.file(pidPath).exists()).toBe(true);
-      const compilerPid = Number(await Bun.file(pidPath).text());
-      child.kill(signal);
-      const [stdout, exit] = await Promise.all([
-        new Response(child.stdout).text(),
-        child.exited,
-      ]);
-      expect(exit).toBe(1);
-      expect(JSON.parse(stdout).error.code).toBe("E_COMPILER_CANCELLED");
-      expect(() => process.kill(compilerPid, 0)).toThrow();
-    } finally {
-      if (child.exitCode === null) {
-        child.kill("SIGKILL");
-        await child.exited;
-      }
-    }
-  },
+  (signal) => expectCompilerReaped({ operation: "plan", signal }),
   CLI_TIMEOUT_MS
 );

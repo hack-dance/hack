@@ -70,17 +70,33 @@ fn uncertain_owner(output: &std::process::Output, home: &Path, owner: &str) -> O
     #[derive(serde::Deserialize)]
     struct Refusal {
         code: String,
+        message: String,
     }
     let refusal: Refusal = serde_json::from_slice(&output.stderr).ok()?;
     if refusal.code != "direct_owner_uncertain" {
         return None;
+    }
+    // This code's message is only a list of roles and process numbers.
+    let mut named = Vec::new();
+    let mut pids = Vec::new();
+    for item in refusal.message.split(',') {
+        let (role, pid) = item.split_once('=')?;
+        let pid: u32 = pid.parse().ok()?;
+        named.push(match role {
+            "worker" => format!("VM process {pid}"),
+            "proxy" => format!("port proxy {pid}"),
+            _ => return None,
+        });
+        pids.push(pid.to_string());
     }
     let record = home
         .join(".hack-local/run/hack-vmm/stacks")
         .join(format!("d{}", owner.get(..16)?))
         .join("stack-state.json");
     Some(format!(
-        "An older development build recorded this project's VM without the host boot. A running process has the recorded PID, but does not show that it is this VM. Hack kept the record and signalled nothing. If the process is this project's hack-vmm, run hack down with the build that started it. If it is anything else, the VM is gone: move {} aside, then run hack down again.",
+        "An older development build recorded this project's VM without the host boot, so Hack cannot confirm which running process belongs to it: {}. It signalled nothing and kept the record. Check with ps -o pid,lstart,args -p {}. If one is hack-vmm for this project, end that process with kill, then run hack down again. Only when none of them is this project's hack-vmm, move {} aside and run hack down again.",
+        named.join(" and "),
+        pids.join(","),
         record.display()
     ))
 }
@@ -192,15 +208,20 @@ mod tests {
             };
             uncertain_owner(&output, Path::new("/native"), owner)
         };
-        let text = explain(r#"{"code":"direct_owner_uncertain","message":"private"}"#).unwrap();
-        assert!(text.contains("signalled nothing") && !text.contains("private"));
+        let text =
+            explain(r#"{"code":"direct_owner_uncertain","message":"worker=12,proxy=34"}"#).unwrap();
+        assert!(text.contains("signalled nothing"));
+        assert!(text.contains("VM process 12 and port proxy 34"));
+        assert!(text.contains("-p 12,34."));
         assert!(text.contains(
             "/native/.hack-local/run/hack-vmm/stacks/d0123456789abcdef/stack-state.json"
         ));
         for other in [
             "",
             "direct_owner_uncertain",
-            r#"{"code":"direct_stack_failed"}"#,
+            r#"{"code":"direct_stack_failed","message":"worker=1"}"#,
+            r#"{"code":"direct_owner_uncertain","message":"private text"}"#,
+            r#"{"code":"direct_owner_uncertain","message":"worker=1,other=2"}"#,
         ] {
             assert!(explain(other).is_none());
         }

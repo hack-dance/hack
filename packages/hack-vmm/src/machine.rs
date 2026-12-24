@@ -1517,38 +1517,71 @@ pub(crate) fn host_boot_id() -> Result<Option<String>, VmmError> {
     Ok(None)
 }
 
-/// Whether a process shows that it is the named internal worker. It must have
-/// been started with exactly these consecutive arguments, and hold this file in
-/// the stack's private directory open. A reused PID can show neither. An
-/// unreadable process shows nothing.
+/// The file in a stack's private directory that ties a process to that stack.
 #[cfg(target_os = "linux")]
-pub(crate) fn process_shows_role(pid: u32, role: &[&std::ffi::OsStr], owned: &Path) -> bool {
+pub(crate) enum OwnedFile<'a> {
+    /// A worker holds the exclusive lock beside its agent socket.
+    Locked(&'a Path),
+    /// A detached proxy writes both of its output streams to its log.
+    Output(&'a Path),
+}
+
+/// Whether a process shows that it is the named internal process of one stack.
+/// It must have been launched with exactly these first arguments, and hold the
+/// stack's file for its own purpose. Carrying the arguments elsewhere, or only
+/// reading the file, shows nothing. Neither does an unreadable process.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_shows_role(pid: u32, role: &[&std::ffi::OsStr], owned: &OwnedFile) -> bool {
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
         return false;
     };
     let args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
-    let started = !role.is_empty()
-        && args.windows(role.len()).any(|window| {
-            window
-                .iter()
-                .zip(role)
-                .all(|(arg, want)| *arg == want.as_bytes())
-        });
-    let Ok(file) = fs::symlink_metadata(owned) else {
-        return false;
-    };
-    if !started || !file.is_file() {
+    if role.is_empty()
+        || args.len() <= role.len()
+        || !args[1..]
+            .iter()
+            .zip(role)
+            .all(|(arg, want)| *arg == want.as_bytes())
+    {
         return false;
     }
-    let Ok(open) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+    let (OwnedFile::Locked(path) | OwnedFile::Output(path)) = owned;
+    let Ok(file) = fs::symlink_metadata(path) else {
         return false;
     };
     // Following a descriptor's link reports the open file itself.
-    open.flatten().any(|entry| {
-        fs::metadata(entry.path())
-            .is_ok_and(|held| held.dev() == file.dev() && held.ino() == file.ino())
-    })
+    let holds = |fd: &str| {
+        file.is_file()
+            && fs::metadata(format!("/proc/{pid}/fd/{fd}"))
+                .is_ok_and(|held| held.dev() == file.dev() && held.ino() == file.ino())
+    };
+    let info = |fd: &str| fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok();
+    match owned {
+        OwnedFile::Output(_) => ["1", "2"].iter().all(|fd| {
+            holds(fd)
+                && info(fd).is_some_and(|text| {
+                    text.lines()
+                        .find_map(|line| line.strip_prefix("flags:"))
+                        .and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok())
+                        .is_some_and(|flags| flags & libc::O_ACCMODE != libc::O_RDONLY)
+                })
+        }),
+        OwnedFile::Locked(_) => fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|open| {
+            open.flatten().any(|entry| {
+                entry.file_name().to_str().is_some_and(|fd| {
+                    holds(fd)
+                        && info(fd).is_some_and(|text| {
+                            text.lines().any(|line| {
+                                line.starts_with("lock:")
+                                    && line.contains(" FLOCK ")
+                                    && line.contains(" WRITE ")
+                            })
+                        })
+                })
+            })
+        }),
+    }
 }
 
 /// Linux reports the thread group leader's state for the whole process. A VMM

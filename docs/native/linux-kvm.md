@@ -125,19 +125,29 @@ directory is not empty, stop and keep it.
 
 ### Records from older development builds
 
-Some development builds recorded a VM without the host boot. After a reboot, an
-unrelated process can have the same PID and start time. This build therefore signals or
-forgets such a record only in two cases:
+Some development builds recorded a VM without the host boot. After a reboot, an unrelated
+process can have the same PID and start time. Before it changes anything, this build
+settles both the recorded VM worker and the recorded port proxy. Each must be in one of
+these states:
 
-- The recorded process is gone.
-- The process shows that it serves this stack. It must have the stack's exact worker or
-  proxy arguments, and hold a file in the stack's private directory open.
+- It is gone.
+- It shows that it serves this stack. A worker has the stack's exact launch arguments and
+  holds the lock beside its agent socket, and a guest that answers there is the recorded
+  one. A proxy has its exact launch arguments and writes both output streams to the
+  stack's `proxy.log`.
 
-In any other case `up`, `ps` and `down` refuse, keep the record and signal nothing. Check
-the reported process with `ps -o lstart,args -p PID`. If it is this project's `hack-vmm`,
-run `hack down` with the build that started it. If it is anything else, the VM is gone.
-Move `stack-state.json` out of
-`<native home>/.hack-local/run/hack-vmm/stacks/d<owner>/`, then run `hack down` again.
+Otherwise `up`, `ps` and `down` refuse, keep the record and signal nothing. The message
+names every recorded process that still runs. Check them with
+`ps -o pid,lstart,args -p PID,PID`:
+
+1. If one is this project's `hack-vmm`, end that process with `kill`, then run `hack down`
+   again. The record still identifies the other process.
+2. Only when none of them is this project's `hack-vmm`, move `stack-state.json` out of
+   `<native home>/.hack-local/run/hack-vmm/stacks/d<first 16 characters of the owner>/`,
+   then run `hack down` again. The message prints the full path.
+
+Do not move the record while either process is in doubt. It is the only link to a proxy
+that may still run.
 
 ## Prerequisites and build
 

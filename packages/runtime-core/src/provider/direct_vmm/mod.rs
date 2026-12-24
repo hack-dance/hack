@@ -375,8 +375,8 @@ impl DirectVmmRuntime {
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = process::capture(cmd.args(&arg_refs), timeout)?;
         if !output.status.success() {
-            if owner_uncertain(&output.stderr) {
-                return Err(uncertain_owner());
+            if let Some(error) = uncertain_owner(&output.stderr) {
+                return Err(error);
             }
             let stderr = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(8192)]);
             return Err(CandidateError::new(
@@ -401,15 +401,23 @@ impl DirectVmmRuntime {
 /// it cannot tie to this stack. It changed nothing.
 pub(super) const OWNER_UNCERTAIN: &str = "direct_owner_uncertain";
 
-pub(super) fn owner_uncertain(stderr: &[u8]) -> bool {
-    stderr.starts_with(b"error: VMM supervisor error while stack_owner_uncertain:")
-}
-
-pub(super) fn uncertain_owner() -> CandidateError {
-    CandidateError::new(
-        OWNER_UNCERTAIN,
-        "An older development build's VM record names a running process that cannot be confirmed as this project's VM. Nothing was signalled or deleted.",
-    )
+/// Accept only the closed refusal and the processes it names, as numbers.
+pub(super) fn uncertain_owner(stderr: &[u8]) -> Option<CandidateError> {
+    let named = std::str::from_utf8(stderr)
+        .ok()?
+        .strip_prefix("error: VMM supervisor error while stack_owner_uncertain: ")?
+        .split_once(';')?
+        .0;
+    let mut processes = Vec::new();
+    for item in named.split(',') {
+        let (role, pid) = item.split_once('=')?;
+        let pid: u32 = pid.parse().ok()?;
+        if !matches!(role, "worker" | "proxy") || processes.len() == 2 {
+            return None;
+        }
+        processes.push(format!("{role}={pid}"));
+    }
+    Some(CandidateError::new(OWNER_UNCERTAIN, processes.join(",")))
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), CandidateError> {
@@ -481,6 +489,33 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CandidateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_uncertain_owner_passes_on_only_roles_and_process_numbers() {
+        let refusal = |named: &str| {
+            uncertain_owner(
+                format!(
+                    "error: VMM supervisor error while stack_owner_uncertain: {named}; private\n"
+                )
+                .as_bytes(),
+            )
+            .map(|error| (error.code, error.message))
+        };
+        for named in ["worker=12", "proxy=3", "worker=12,proxy=3"] {
+            assert_eq!(refusal(named), Some((OWNER_UNCERTAIN, named.into())));
+        }
+        for named in [
+            "",
+            "worker",
+            "worker=x",
+            "other=1",
+            "worker=-1",
+            "worker=1,proxy=2,proxy=3",
+        ] {
+            assert_eq!(refusal(named), None, "{named}");
+        }
+        assert!(uncertain_owner(b"error: other: worker=1; text").is_none());
+    }
 
     #[test]
     fn project_id_validation_rejects_traversal_and_empty() {

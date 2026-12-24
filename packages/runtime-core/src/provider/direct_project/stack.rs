@@ -4,10 +4,7 @@ use super::{
     Candidate, CandidateError, DirectVmmRuntime, Enrollment, Phase, Request, changed, invalid,
 };
 use crate::provider::{
-    direct_vmm::{
-        DirectVmmStackManifest, OWNER_UNCERTAIN, owner_uncertain, project_stack_dir,
-        uncertain_owner,
-    },
+    direct_vmm::{DirectVmmStackManifest, OWNER_UNCERTAIN, project_stack_dir, uncertain_owner},
     process,
 };
 use serde::{Deserialize, Serialize};
@@ -191,8 +188,8 @@ fn invoke(
     // The guest's output can include managed values. It is only returned
     // through a successful, explicit exec/logs request, never as a diagnostic.
     if !result.status.success() {
-        if owner_uncertain(&result.stderr) {
-            return Err(uncertain_owner());
+        if let Some(error) = uncertain_owner(&result.stderr) {
+            return Err(error);
         }
         if result
             .stderr

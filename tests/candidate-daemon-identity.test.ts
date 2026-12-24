@@ -35,7 +35,7 @@ afterEach(async () => {
 });
 
 test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
-  "a compiled candidate starts its own hackd, which reports the release version",
+  "a compiled candidate runs hackd from hack-cli with or without hack-cli-compat",
   async () => {
     root = await realpath(await mkdtemp(join(tmpdir(), "hack-cdi-test-")));
     const bundle = join(root, "bundle");
@@ -63,16 +63,26 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
       mode: 0o755,
     });
 
-    const gate = await children.run({
-      cmd: [
-        process.execPath,
-        join(REPO, "scripts", "check-candidate-daemon-identity.ts"),
-        bundle,
-        VERSION,
-      ],
-      cwd: root,
-      env: privateCliEnv({ root }),
+    const fixture = root;
+    const runGate = (version: string) =>
+      children.run({
+        cmd: [
+          process.execPath,
+          join(REPO, "scripts", "check-candidate-daemon-identity.ts"),
+          bundle,
+          version,
+        ],
+        cwd: fixture,
+        env: privateCliEnv({ root: fixture }),
+      });
+    const single = await runGate(VERSION);
+    expect(single.stderr).toBe("");
+    expect(single.exitCode).toBe(0);
+
+    await writeFile(join(bundle, "hack-cli-compat"), "#!/bin/sh\nexit 1\n", {
+      mode: 0o755,
     });
+    const gate = await runGate(VERSION);
     expect(gate.stderr).toBe("");
     expect(gate.exitCode).toBe(0);
     expect(gate.stdout).toContain("hack-next: hackd pid");
@@ -82,16 +92,7 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 
     // A failure explains itself in one run (HACK-2371): the status and the
     // end of hackd's log are printed with the reason.
-    const failed = await children.run({
-      cmd: [
-        process.execPath,
-        join(REPO, "scripts", "check-candidate-daemon-identity.ts"),
-        bundle,
-        "5.0.0-next.98",
-      ],
-      cwd: root,
-      env: privateCliEnv({ root }),
-    });
+    const failed = await runGate("5.0.0-next.98");
     expect(failed.exitCode).toBe(1);
     expect(failed.stderr).toContain(
       `CLI reports ${VERSION}, the release is 5.0.0-next.98`

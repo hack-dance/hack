@@ -26,7 +26,8 @@ mod startup_rollback;
 
 #[cfg(target_os = "linux")]
 use crate::machine::{
-    OwnedFile, inspect_verified_process_state, probe_socket_lock_held, process_shows_role,
+    OwnedFile, identify_process, inspect_verified_process_state, probe_socket_lock_held,
+    process_shows_role,
 };
 use crate::{
     VmmError,
@@ -823,24 +824,36 @@ fn settle_unbound(
     role: &[&std::ffi::OsStr],
     owned: &OwnedFile,
 ) -> (Unbound, u64) {
-    let token = if recorded != 0 {
-        recorded
-    } else {
-        // An absent process has no token, and an impossible one confirms that.
-        process_start_token(pid).unwrap_or(FOREIGN_BOOT_TOKEN - 1)
+    settle_unbound_with(
+        Duration::from_secs(1),
+        || match recorded {
+            0 => identify_process(pid),
+            token => (inspect_verified_process_state(pid, token), token),
+        },
+        // Read the evidence between two identity checks.
+        |token| process_shows_role(pid, role, owned) && verify_process_alive(pid, token),
+    )
+}
+
+/// An unreadable identity can still settle, so allow it a bounded time. It is
+/// never evidence that the process is gone.
+#[cfg(any(target_os = "linux", test))]
+fn settle_unbound_with(
+    limit: Duration,
+    mut observe: impl FnMut() -> (VerifiedProcessState, u64),
+    proves: impl FnOnce(u64) -> bool,
+) -> (Unbound, u64) {
+    let deadline = Instant::now() + limit;
+    let (state, token) = loop {
+        let seen = observe();
+        if seen.0 != VerifiedProcessState::Unknown || Instant::now() >= deadline {
+            break seen;
+        }
+        thread::sleep(Duration::from_millis(10));
     };
-    // Only an unreadable identity can still settle. Do not delay a live one.
-    let state = match inspect_verified_process_state(pid, token) {
-        VerifiedProcessState::Unknown => settled_process_state(pid, token),
-        known => known,
-    };
-    // Read the evidence between two identity checks.
-    let settled = classify_unbound(state, || {
-        process_shows_role(pid, role, owned) && verify_process_alive(pid, token)
-    });
-    match settled {
-        Unbound::Gone => (settled, FOREIGN_BOOT_TOKEN),
-        Unbound::Proven | Unbound::Uncertain => (settled, token),
+    match classify_unbound(state, || proves(token)) {
+        Unbound::Gone => (Unbound::Gone, FOREIGN_BOOT_TOKEN),
+        settled => (settled, token),
     }
 }
 
@@ -7807,6 +7820,7 @@ mod tests {
     mod startup_rollback;
 
     use super::*;
+    use crate::machine::{ProcessTokenProbe, identify_process_from_probe};
     use hack_vm_agent::{
         Agent,
         bootstrap::BootstrapOps,
@@ -10983,6 +10997,51 @@ mod tests {
         let _ = other.kill();
         let _ = other.wait();
         fs::remove_dir_all(&state_dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_start_time_is_never_evidence_that_a_process_is_gone() {
+        use ProcessTokenProbe::{Running, Unavailable, ZombieOrDead};
+        let settle = |reads: &[ProcessTokenProbe], exists: fn() -> io::Result<bool>, proof| {
+            let mut reads = reads.iter().copied();
+            let mut last = Unavailable;
+            settle_unbound_with(
+                Duration::from_millis(50),
+                || {
+                    last = reads.next().unwrap_or(last);
+                    identify_process_from_probe(7, |_| exists(), |_| last)
+                },
+                |token| {
+                    assert_eq!(token, 41, "proof must use the token that was read");
+                    proof
+                },
+            )
+        };
+        let live = || Ok(true);
+        let absent = || Ok(false);
+        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        // The first read fails and the next one finds a live process.
+        assert_eq!(
+            settle(&[Unavailable, Running(41)], live, true),
+            (Unbound::Proven, 41)
+        );
+        assert_eq!(
+            settle(&[Unavailable, Running(41)], live, false),
+            (Unbound::Uncertain, 41)
+        );
+        assert_eq!(settle(&[Unavailable], live, true).0, Unbound::Uncertain);
+        assert_eq!(settle(&[Unavailable], denied, true).0, Unbound::Uncertain);
+        // Only positive absence is gone.
+        for reads in [&[Unavailable][..], &[ZombieOrDead]] {
+            assert_eq!(
+                settle(reads, absent, true),
+                (Unbound::Gone, FOREIGN_BOOT_TOKEN)
+            );
+        }
+        assert_eq!(
+            settle(&[Unavailable, ZombieOrDead], live, true).0,
+            Unbound::Gone
+        );
     }
 
     #[cfg(target_os = "linux")]

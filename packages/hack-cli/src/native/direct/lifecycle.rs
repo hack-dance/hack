@@ -329,7 +329,7 @@ pub(super) fn run(
         }
         if cmd.path == "up"
             && !running
-            && let Some(reason) = super::host::boot_refusal(home)
+            && let Some(reason) = super::host::boot_refusal()
         {
             return Some(super::host::refuse(cmd, &reason));
         }

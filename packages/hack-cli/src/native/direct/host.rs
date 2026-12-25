@@ -30,25 +30,13 @@ pub(crate) fn without_pool(exe: &Path) -> bool {
     !pool() && available(exe)
 }
 
-/// `hack-vmm` accepts Unix socket paths of at most 103 bytes, and each stack
-/// keeps its sockets in a directory below the runtime home.
-const SOCKET_SUFFIX: &str = "/.hack-local/run/hack-vmm/stacks/d0123456789abcdef/control.sock";
-const SOCKET_LIMIT: usize = 103;
-
 /// Explain a host that cannot start a new VM. A running VM needs none of this,
 /// so status, logs, shutdown and a repeated up never call it. The runtime
 /// checks the hypervisor again before it boots.
-pub(super) fn boot_refusal(home: &Path) -> Option<String> {
-    use std::os::unix::ffi::OsStrExt;
+pub(super) fn boot_refusal() -> Option<String> {
     let host = DirectHost::current().ok()?;
     if host.hypervisor != Hypervisor::Kvm {
         return None;
-    }
-    if home.as_os_str().as_bytes().len() + SOCKET_SUFFIX.len() > SOCKET_LIMIT {
-        return Some(format!(
-            "The native home path is too long for the VM's Unix sockets. Set HACK_NATIVE_HOME to an absolute path of at most {} bytes. No VM was started.",
-            SOCKET_LIMIT - SOCKET_SUFFIX.len()
-        ));
     }
     host.check_access().err().map(|error| {
         format!(
@@ -61,7 +49,7 @@ pub(super) fn boot_refusal(home: &Path) -> Option<String> {
 /// Each reason a new VM cannot start here, for a report that starts nothing.
 /// These are the start's own bundle and host checks. An empty list does not
 /// prove that a start succeeds: no library is loaded and no program runs.
-pub(crate) fn start_problems(binary: &Path, home: &Path) -> Vec<String> {
+pub(crate) fn start_problems(binary: &Path) -> Vec<String> {
     let mut found = Vec::new();
     if crate::native::RuntimeFile::pin_executable(binary, true).is_none()
         || super::prepare::helpers(binary).is_none()
@@ -76,7 +64,7 @@ pub(crate) fn start_problems(binary: &Path, home: &Path) -> Vec<String> {
             host.guest.platform()
         ));
     }
-    found.extend(boot_refusal(home));
+    found.extend(boot_refusal());
     found
 }
 

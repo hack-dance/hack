@@ -1134,3 +1134,5 @@ pub fn write_frame_limited<T: Message>(
 pub mod attach;
 #[cfg(unix)]
 pub mod client;
+#[cfg(unix)]
+pub mod stack_sockets;

@@ -62,7 +62,7 @@ fn setup(audit: &mut Audit, exe: &Path, binary: &Path, home: Option<&Path>) {
             {
                 problems.extend(native::setup_guidance(exe, InstallationState::UnsafeHome));
             }
-            problems.extend(host::start_problems(binary, home));
+            problems.extend(host::start_problems(binary));
         }
     }
     let (status, detail) = if problems.is_empty() {

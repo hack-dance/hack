@@ -125,6 +125,12 @@ candidate version provenance. The entrypoint alone does not identify a release.
 `hack-v5` passes arguments, exit codes and signals through `exec`; it never replaces
 the installed `hack`.
 
+A Direct VM keeps its stack state and lifecycle lock in the Native home.
+If the control socket path would exceed 103 bytes, Hack puts the stack's Unix
+sockets and their individual locks in a private directory under `/private/tmp`
+on macOS or `/tmp` on Linux. The directory belongs to the current user and is
+unique to the stack. Keep the same Native home for startup, status and shutdown.
+
 For a project with a Compose file, native `up` accepts an explicit branch or
 infers the checked-out branch in a linked Git worktree with automatic branch
 selection enabled. For a native-format project, use `--branch <name>` to

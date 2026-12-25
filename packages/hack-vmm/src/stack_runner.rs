@@ -21,6 +21,7 @@
 pub mod attach;
 mod http_readiness;
 mod private_input;
+mod sockets;
 pub use http_readiness::StackHttpProbe;
 mod startup_rollback;
 
@@ -696,7 +697,7 @@ impl StackState {
         if self.host_boot_id.is_some() {
             return Ok(());
         }
-        let lock = state_dir.join(".agent.sock.lock");
+        let lock = self.agent_sock.with_file_name(".agent.sock.lock");
         let log = state_dir.join("proxy.log");
         let spec = state_dir.join("proxy-spec.json");
         let (mut worker, worker_token) = settle_unbound(
@@ -1536,10 +1537,10 @@ impl StackManifest {
         // Validate dependency graph acyclicity & existence.
         let _ = topological_service_order(&self.services)?;
 
-        // Validate sockets and deterministic port allocations.
-        validate_unix_socket_path("agent_sock", &state_dir.join("agent.sock"))?;
-        validate_unix_socket_path("control_sock", &state_dir.join("control.sock"))?;
-        let _ = self.resolve_forwards(state_dir)?;
+        // Admission precedes directory creation. Only port allocation is
+        // independent of the final filesystem identity. Validate the actual
+        // socket paths in build_stack_vm_config before spawning any worker.
+        let _ = self.allocate_forwards(state_dir)?;
 
         Ok(())
     }
@@ -1547,6 +1548,14 @@ impl StackManifest {
     /// Resolve all service TCP port forwards deterministically, validating uniqueness and
     /// host Unix socket path length bounds.
     pub fn resolve_forwards(&self, state_dir: &Path) -> Result<Vec<ResolvedForward>, VmmError> {
+        let forwards = self.allocate_forwards(&sockets::directory(state_dir)?)?;
+        for forward in &forwards {
+            validate_unix_socket_path("forward_socket", &forward.host_socket_path)?;
+        }
+        Ok(forwards)
+    }
+
+    fn allocate_forwards(&self, socket_dir: &Path) -> Result<Vec<ResolvedForward>, VmmError> {
         let mut explicit_vsock_ports = BTreeSet::new();
         let mut used_guest_ports = BTreeSet::new();
         let mut used_host_ports = BTreeSet::new();
@@ -1630,8 +1639,7 @@ impl StackManifest {
                         chosen
                     }
                 };
-                let host_socket_path = state_dir.join(format!("f{vsock_port}.sock"));
-                validate_unix_socket_path("forward_socket", &host_socket_path)?;
+                let host_socket_path = socket_dir.join(format!("f{vsock_port}.sock"));
                 resolved.push(ResolvedForward {
                     service_id: svc.id.clone(),
                     requested_host_port: port.host_port,
@@ -1676,8 +1684,11 @@ pub fn build_stack_vm_config(
         })
         .collect();
 
-    let agent_sock = state_dir.join("agent.sock");
-    let control_sock = state_dir.join("control.sock");
+    let socket_dir = sockets::directory(state_dir)?;
+    let agent_sock = socket_dir.join("agent.sock");
+    let control_sock = socket_dir.join("control.sock");
+    validate_unix_socket_path("agent_sock", &agent_sock)?;
+    validate_unix_socket_path("control_sock", &control_sock)?;
     let console_log = state_dir.join("console.log");
 
     let mut vsock_bridges = Vec::with_capacity(1 + forwards.len());
@@ -5871,6 +5882,7 @@ fn load_stack_state_opt(state_dir: &Path) -> Result<Option<StackState>, VmmError
             )?;
             let boot = host_boot_id()?;
             state.disown_foreign_boot(boot.as_deref());
+            sockets::verify(state_dir, &state)?;
             state.adopt_unbound_processes(state_dir)?;
             Ok(Some(state))
         }
@@ -5880,18 +5892,6 @@ fn load_stack_state_opt(state_dir: &Path) -> Result<Option<StackState>, VmmError
             source,
         }),
     }
-}
-
-fn clean_stack_owned_sockets(
-    state_dir: &Path,
-    forward_sockets: &[PathBuf],
-) -> Result<(), VmmError> {
-    let _ = remove_owned_stale_socket(state_dir, &state_dir.join("agent.sock"))?;
-    let _ = remove_owned_stale_socket(state_dir, &state_dir.join("control.sock"))?;
-    for sock in forward_sockets {
-        let _ = remove_owned_stale_socket(state_dir, sock)?;
-    }
-    Ok(())
 }
 
 fn validate_proxy_ready_bindings(
@@ -6281,7 +6281,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
         .iter()
         .map(|f| f.host_socket_path.clone())
         .collect();
-    clean_stack_owned_sockets(&options.state_dir, &fwd_socks)?;
+    sockets::clean(&options.state_dir, &fwd_socks, false)?;
 
     let vm_config_path = options.state_dir.join("vm-config.json");
     write_atomic_json_file(&vm_config_path, &vm_cfg, 0o600)?;
@@ -6318,11 +6318,15 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
     }
 
     let console_log = options.state_dir.join("console.log");
-    let mut worker_guard = spawn_detached_worker(&mut worker_cmd, &console_log)?;
+    let socket_dir = sockets::prepare(&options.state_dir)?;
+    let mut worker_guard =
+        spawn_detached_worker(&mut worker_cmd, &console_log).inspect_err(|_| {
+            let _ = sockets::clean(&options.state_dir, &fwd_socks, true);
+        })?;
     let worker_pid = worker_guard.pid();
     let worker_start_token = worker_guard.start_token();
-    let agent_sock = options.state_dir.join("agent.sock");
-    let control_sock = options.state_dir.join("control.sock");
+    let agent_sock = socket_dir.join("agent.sock");
+    let control_sock = socket_dir.join("control.sock");
     let mut proxy_guard_opt: Option<DetachedStartupGuard> = None;
 
     let startup = (|| -> Result<StackUpReport, VmmError> {
@@ -6571,7 +6575,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
             let _ = fs::remove_file(options.state_dir.join("stack-state.json"));
             let _ = fs::remove_file(options.state_dir.join(ADMITTED_MANIFEST_FILE));
             let _ = fs::remove_file(options.state_dir.join("proxy-ready.json"));
-            let _ = clean_stack_owned_sockets(&options.state_dir, &fwd_socks);
+            let _ = sockets::clean(&options.state_dir, &fwd_socks, true);
             Err(err)
         }
     }
@@ -6698,7 +6702,7 @@ fn require_live_stack_state(state_dir: &Path) -> Result<StackState, VmmError> {
             ),
         ));
     };
-    if !state.live_processes()?.0 {
+    if !state.live_processes()?.0 || !sockets::available(state_dir)? {
         return Err(VmmError::supervisor(
             "stack_state",
             format!(
@@ -6756,7 +6760,8 @@ pub fn stack_ps(state_dir: &Path) -> Result<StackPsReport, VmmError> {
     let mut agent_ready = false;
     let mut containers = Vec::new();
     let mut memory = None;
-    if let Ok(stream) = connect_ready_agent(&state.agent_sock, probe_timeout)
+    if sockets::available(state_dir)?
+        && let Ok(stream) = connect_ready_agent(&state.agent_sock, probe_timeout)
         && let Ok(mut session) = Session::ready(&stream, probe_timeout)
     {
         // Another guest is not an unready one. Do not report the record's owner.
@@ -7703,7 +7708,7 @@ fn recover_down_session_if_needed(
 
 fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownReport, VmmError> {
     let Some(mut state) = load_stack_state_opt(state_dir)? else {
-        clean_stack_owned_sockets(state_dir, &[])?;
+        sockets::clean(state_dir, &[], true)?;
         return Ok(StackDownReport {
             name: None,
             stopped: true,
@@ -7721,7 +7726,11 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     let (worker_alive, proxy_alive) = state.live_processes()?;
 
     let rpc_timeout = timeout.min(Duration::from_secs(5));
+    let can_connect = sockets::available(state_dir)?;
     let connect = || {
+        if !can_connect {
+            return None;
+        }
         let stream = connect_ready_agent(&state.agent_sock, rpc_timeout).ok()?;
         Session::ready_owned(stream, rpc_timeout).ok()
     };
@@ -7889,7 +7898,7 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     let _ = fs::remove_file(state_dir.join("proxy-ready.json"));
     // Preserve `proxy-spec.json` (like `vm-config.json`) so repeated `stack up` skips
     // redundant APFS `fsync` via `write_atomic_json_file_if_changed` when forwards match.
-    clean_stack_owned_sockets(state_dir, &fwd_socks)?;
+    sockets::clean(state_dir, &fwd_socks, true)?;
 
     Ok(StackDownReport {
         name: Some(state.name),
@@ -7908,6 +7917,7 @@ pub const DEFAULT_STACK_EXEC_MAX_OUTPUT_BYTES: u32 = DEFAULT_CONTAINER_MAX_OUTPU
 
 #[cfg(test)]
 mod tests {
+    mod stack_sockets;
     mod startup_rollback;
 
     use super::*;

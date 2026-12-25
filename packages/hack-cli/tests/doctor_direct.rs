@@ -74,8 +74,7 @@ fn fixture() -> Fixture {
     f
 }
 
-/// A home that no test creates. The fixture can be under a long TMPDIR, which
-/// the socket limit does not allow.
+/// A home that no test creates.
 fn absent_home() -> PathBuf {
     format!("/tmp/hcli-absent-{}", std::process::id()).into()
 }
@@ -331,6 +330,22 @@ fn settings_that_need_the_pool_or_https_are_refusals() {
 }
 
 #[test]
+fn a_managed_home_beyond_the_socket_limit_keeps_the_same_host_checks() {
+    let f = fixture();
+    let normal = report(&f, &mut command(&f, &["--json"]));
+    let long = f.path.join("versions/5.0.0-next.1/native-home");
+    assert!(long.as_os_str().len() > 40);
+    let managed = report(&f, command(&f, &["--json"]).env("HACK_NATIVE_HOME", &long));
+    let check = "native runtime setup";
+    assert_eq!(
+        row(&managed, check)["status"],
+        row(&normal, check)["status"]
+    );
+    assert_eq!(detail(&managed, check), detail(&normal, check));
+    assert!(!long.exists());
+}
+
+#[test]
 fn a_host_that_cannot_start_a_vm_is_an_error() {
     let f = fixture();
     let setup = |cmd: &mut Command| {
@@ -338,11 +353,6 @@ fn a_host_that_cannot_start_a_vm_is_an_error() {
         assert_eq!(row(&data, "native runtime setup")["status"], "error");
         detail(&data, "native runtime setup").to_owned()
     };
-    let long = f
-        .path
-        .join("a-native-home-that-is-far-too-long-for-a-unix-socket");
-    let text = setup(command(&f, &["--json"]).env("HACK_NATIVE_HOME", &long));
-    assert!(text.contains("at most 40 bytes"), "{text}");
     let text = setup(command(&f, &["--json"]).env("HACK_NATIVE_HOME", "relative"));
     assert!(text.contains("must be an absolute path"), "{text}");
 

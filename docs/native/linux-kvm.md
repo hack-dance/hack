@@ -69,8 +69,11 @@ refuses that library.
 
 Select Native for the project with `"runtime": {"engine": "native"}` in
 `.hack/hack.config.json`. The default on Linux is still Compose. Use private homes so
-that the trial cannot read or change your normal Hack state. `HACK_NATIVE_HOME` can be
-at most 40 bytes, because the VM's Unix sockets are stored below it:
+that the trial cannot read or change your normal Hack state. For long Native
+home paths, Hack places only the stack's Unix sockets and their locks in a
+private directory under `/tmp`. Project state stays in `HACK_NATIVE_HOME`.
+Run later commands in the same mount namespace. A service with a private
+`/tmp` cannot reach sockets created outside that service.
 
 ```sh
 export HACK_HOME=/var/tmp/hack-trial/home HACK_NATIVE_HOME=/var/tmp/hack-trial/native
@@ -92,7 +95,7 @@ stored secret:
 
 | Check | What it reports on Linux |
 | --- | --- |
-| `native runtime setup` | An error when a bundle program is missing, the guest agent is built for another CPU, the Native home is unsafe or its path is too long, or this user cannot open `/dev/kvm` |
+| `native runtime setup` | An error when a bundle program is missing, the guest agent is built for another CPU, the Native home is unsafe, or this user cannot open `/dev/kvm` |
 | `native start capacity` | Always a warning with the state `unknown`. It lists what doctor did not check, such as memory, disk, libkrun, keys, secrets and a running VM. |
 | `compose backend features` | Features that a Direct VM on Linux refuses, with the service that uses each one. `hack up` checks the remaining service options. The review says when it is incomplete. |
 | `native settings` | Where each setting comes from, and a missing project share grant |

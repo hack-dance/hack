@@ -33,9 +33,7 @@ pub const DEFAULT_MAX_MEMORY_MIB: u32 = 6144;
 pub const MIN_MEMORY_MIB: u32 = 128;
 /// Default clean process umask applied for VirtioFS and socket creation (`0o077`).
 pub const DEFAULT_SHARE_UMASK: u32 = 0o077;
-/// Maximum byte length of a Unix domain socket path on macOS
-/// (`sizeof(sockaddr_un.sun_path) - 1 == 103`).
-pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+pub use hack_vm_protocol::stack_sockets::MAX_UNIX_SOCKET_PATH_BYTES;
 /// Default PID 1 guest agent path inside the microVM.
 pub const DEFAULT_AGENT_EXEC_PATH: &str = "/sbin/hack-vm-agent";
 /// Default guest working directory.

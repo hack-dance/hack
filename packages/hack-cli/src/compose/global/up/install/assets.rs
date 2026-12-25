@@ -68,6 +68,28 @@ impl Templates {
         }
         Some(files)
     }
+
+    fn recognizes(&self, name: &Path, text: &str) -> bool {
+        // A new explicit address can replace a previous Hack rendering. The
+        // port is only a hint for rendering it again. Both ports and the rest
+        // of the file must match byte for byte. Without a setting, a bound
+        // proxy still needs migration before we can write anything.
+        let bind = if name == Path::new(CADDY) && !self.bind.is_empty() {
+            super::super::bind::published(text)
+                .and_then(bind)
+                .unwrap_or_default()
+        } else {
+            self.bind.clone()
+        };
+        let previous = Self { bind, ..*self };
+        [false, true].into_iter().any(|fixed| {
+            [false, true].into_iter().any(|fast| {
+                previous
+                    .render(fixed, fast)
+                    .is_some_and(|files| files.get(name).is_some_and(|source| source == text))
+            })
+        })
+    }
 }
 
 const MARKER: &str = ".global-install-version";
@@ -145,24 +167,11 @@ impl Files {
             prior.insert(path.clone(), read(&path)?);
         }
 
-        // Existing Compose files can include an intentionally narrower bind.
-        // Never broaden their ports on a reinstall.
         for (name, source) in &select {
             let Some(text) = prior.get(&root.join(name))?.text.as_ref() else {
                 continue;
             };
-            if text == source {
-                continue;
-            }
-            if ![false, true].into_iter().any(|fixed| {
-                [false, true].into_iter().any(|fast| {
-                    templates
-                        .render(fixed, fast)
-                        .and_then(|m| m.get(name).cloned())
-                        .as_ref()
-                        == Some(text)
-                })
-            }) {
+            if text != source && !templates.recognizes(name, text) {
                 return None;
             }
         }

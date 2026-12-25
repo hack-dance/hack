@@ -156,19 +156,94 @@ fn active_home_is_independent_of_config_and_conflicts_fail_before_output() {
     assert!(!f.path.join("transfers").exists());
 }
 
+fn utf16le(text: &str) -> Vec<u8> {
+    [0xff, 0xfe]
+        .into_iter()
+        .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect()
+}
+
 #[test]
-fn legacy_files_defer_before_writing() {
+fn legacy_log_markers_and_incomplete_code_units_match_the_installed_reader() {
     let f = setup();
-    for bytes in [vec![0xff, 0xfe, 65, 0], vec![b'x'; 5 * 1024 * 1024 + 1]] {
-        log(f.path.join(".hack"), bytes);
-        let out = logs(&f).output().unwrap();
-        assert_eq!(out.status.code(), Some(42));
-        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    let home = f.path.join(".hack");
+    for (bytes, expected) in [
+        (utf16le("older\n  \nβ 😍\r\n"), "β 😍\r\n"),
+        (vec![0xff, 0xfe, 65, 0, 66], "A\n"),
+        (vec![0xff, 0xfe, 0, 0xd8], "�\n"),
+        (vec![0xfe, 0xff, 0, 65], "��\0A\n"),
+        (vec![0xff, 0xfe], "��\n"),
+    ] {
+        log(home.clone(), bytes);
+        let out = logs(&f).args(["--tail", "1"]).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(out.stdout, expected.as_bytes());
+    }
+    log(home, [0xff, 0xfe, 65]);
+    let empty = logs(&f).output().unwrap();
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(empty.stdout.is_empty());
+    assert_eq!(empty.stderr, b"WARN: No hackd logs found yet\n");
+    assert!(!f.path.join("transfers").exists());
+}
+
+#[test]
+fn large_log_windows_must_cover_every_requested_nonblank_line() {
+    let f = setup();
+    let home = f.path.join(".hack");
+    for wide in [false, true] {
+        let mut data = if wide {
+            utf16le(&"x".repeat(3 * 1024 * 1024))
+        } else {
+            vec![b'x'; 6 * 1024 * 1024]
+        };
+        let end = "\nα\r\n \t\n  last  ";
+        if wide {
+            data.extend_from_slice(&utf16le(end)[2..]);
+            data.push(0xff);
+        } else {
+            data.extend_from_slice(end.as_bytes());
+            // The first byte picked up by the last 5 MiB is a continuation byte.
+            let start = data.len() - 5 * 1024 * 1024;
+            data[start - 1..start + 1].copy_from_slice("α".as_bytes());
+        }
+        log(home.clone(), data);
+        let out = logs(&f).args(["--tail", "2"]).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty());
+        assert_eq!(out.stdout, "α\r\n  last  \n".as_bytes());
+        for n in ["3", "0"] {
+            let out = logs(&f).args(["--tail", n]).output().unwrap();
+            assert_eq!(out.status.code(), Some(42));
+            assert!(out.stdout.is_empty() && out.stderr.is_empty());
+        }
     }
     assert_eq!(
         fs::read(f.path.join("transfers")).unwrap(),
-        b"transfer\ntransfer\n"
+        b"transfer\n".repeat(4)
     );
+}
+
+#[test]
+fn a_single_line_larger_than_the_window_defers_before_writing() {
+    let f = setup();
+    log(f.path.join(".hack"), vec![b'x'; 5 * 1024 * 1024 + 1]);
+    let out = logs(&f).output().unwrap();
+    assert_eq!(out.status.code(), Some(42));
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    assert_eq!(fs::read(f.path.join("transfers")).unwrap(), b"transfer\n");
+}
+
+#[test]
+fn log_pipe_at_a_terminal_handles_non_unicode_color_settings_without_a_companion() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let f = Fixture::new();
+    let mut cmd = f.cmd();
+    cmd.env("NO_COLOR", OsStr::from_bytes(b"\xff"))
+        .arg("log-pipe");
+    let mut tty = pty::Pty::spawn(&mut cmd);
+    tty.expect_exit(1);
+    assert!(tty.sent("No stdin detected. Pipe logs into this command."));
+    assert!(!tty.sent("\x1b["));
 }
 
 #[test]

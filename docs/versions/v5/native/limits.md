@@ -35,6 +35,12 @@ the shared pool when it supports the requested features. After Hack has
 selected a Direct VM, a failed operation stays with that VM. Check the
 original checkout, branch and native home before retrying.
 
+The service user must be able to enter the working directory and every
+parent directory. This applies to the image default and any override.
+Some Bun images start in a home directory that only the Bun account can
+enter. If your checkout is mounted at `/app`, choose `working_dir: /app` in
+Compose or `"working_directory": "/app"` in your existing native project file.
+
 ### Local Dockerfile builds
 
 An eligible Compose service can use `build: ../api` or a mapping with

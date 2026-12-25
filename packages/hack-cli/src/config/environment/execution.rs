@@ -179,6 +179,20 @@ impl ExecutionEnv {
             return None;
         }
         self.legacy.as_ref()?.check()?;
+        // An automatic migration reads every overlay, even one the
+        // command did not select. Its write plan has a smaller budget than
+        // the read-only Compose check. Defer before consuming any input.
+        for entry in fs::read_dir(&self.project.dir).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if (name == ".env" || name.starts_with(".env."))
+                && entry.file_type().ok()?.is_file()
+                && entry.metadata().ok()?.len() > MAX_INPUT_BYTES as u64
+            {
+                return None;
+            }
+        }
         super::migration::automatic::run(
             cmd,
             signal,
@@ -442,7 +456,12 @@ impl ExecutionEnv {
         resolution: Resolution<'_>,
     ) -> Option<Result<Self, LoadIssue>> {
         let root = &project.root;
-        if worktree::enclosing(root)?.is_some_and(|p| p != root) {
+        if let Some(parent) = worktree::enclosing(root)?
+            && matches!(legacy_mode, Legacy::Native | Legacy::Workspace)
+            && parent != root
+            && (matches!(resolution, Resolution::Workspace)
+                || worktree::selected_repository(root, signal)??.root != parent)
+        {
             return None;
         }
         let migration = match super::migration::Run::capture(&home, &project, signal)? {
@@ -455,8 +474,14 @@ impl ExecutionEnv {
             clear_journal(&home, path)?;
         }
         let overlay = saved.unwrap_or_else(|| legacy_default(&compose.settings));
-        let (mut layers, _) =
-            Layers::inspect(root, primary.as_deref(), overlay.as_deref(), signal)?;
+        // Both engines resolve the same Compose-format project. Workspace
+        // sessions retain their separate checkout and ownership checks.
+        let inspect = if matches!(resolution, Resolution::Workspace) {
+            Layers::inspect
+        } else {
+            Layers::inspect_compose
+        };
+        let (mut layers, _) = inspect(root, primary.as_deref(), overlay.as_deref(), signal)?;
         if matches!(resolution, Resolution::Workspace) {
             if let Some(reason) = layers.workspace_issue(&compose.services)? {
                 layers.recheck(signal)?;

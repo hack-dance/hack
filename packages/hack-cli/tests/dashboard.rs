@@ -580,6 +580,36 @@ esac
 }
 
 #[test]
+fn stopped_authored_projects_wait_for_services_before_following_logs() {
+    let f = Fixture::new();
+    let status = f.path.join("replacement");
+    fs::write(
+        &status,
+        br#"{"ok":true,"data":{"composeProject":"orchard","stopped":true,"pending":false,"services":[]}}"#,
+    )
+    .unwrap();
+    let mut p = Pty::start(&f);
+    p.until(|p| p.shows("u start project") || p.shows("connected"));
+    assert!(p.shows("saved compose") && p.shows("stopped"));
+    assert!(p.shows("Logs appear after startup"));
+    assert!(!p.shows("0/0 running"));
+
+    // A different terminal starts the same project. Refresh must open one reader.
+    fs::write(
+        &status,
+        br#"{"ok":true,"data":{"composeProject":"orchard","stopped":false,"pending":false,"services":[{"service":"web","status":"running"}]}}"#,
+    )
+    .unwrap();
+    p.send(b"g");
+    p.until(|p| p.shows("1/1 running") && p.shows("connected"));
+    p.send(b"q");
+    p.finish(0);
+    let calls = fs::read_to_string(f.path.join("calls")).unwrap();
+    assert_eq!(calls.lines().filter(|&cmd| cmd == "logs").count(), 1);
+    assert!(!f.path.join("actions").exists());
+}
+
+#[test]
 fn authored_compose_status_keeps_logs_and_disallows_classic_service_switches() {
     let f = Fixture::new();
     fs::write(f.path.join("replacement"),r#"{"ok":true,"data":{"composeProject":"orchard","stopped":false,"pending":false,"beforeHooksPending":false,"services":[{"service":"web","status":"running","health":"healthy","oneoff":false,"exitCode":0}]}}"#).unwrap();

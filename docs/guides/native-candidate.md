@@ -249,7 +249,7 @@ Environment-file findings may name their source path.
 The runtime review half needs a native runtime, so run the preflight from the
 `hack-next` launcher for the full list. Without native selection only the CLI's
 checks run and the review is reported as `skipped`. The review needs no running
-VM. A selected runtime also receives a read-only setup inspection. Incomplete or
+VM. A runtime that uses the shared pool also receives a read-only setup inspection. Incomplete or
 unavailable setup is a `native_runtime_setup` blocker; run the `native setup`
 command its fix prints (it names the launcher you used) before retrying. While setup is
 `not_set_up` or `partial_resumable`, the runtime review still runs and its
@@ -337,6 +337,12 @@ preflight. Raw runtime stderr and startup output are not configuration findings.
     document is not reviewed, because its findings would mislead.
     `native_setup_incomplete` when native setup is not ready and the review
     could not run before it; the text then lists what was not checked.
+    A Linux development bundle that supports only Direct VMs reports
+    `direct_review_unavailable`. There is no shared pool to inspect, so
+    `runtime_setup.state` stays `unavailable` and its code is
+    `direct_setup_not_required`. The CLI checks the project without preparing
+    a runtime home. Even if those checks exit successfully, `ready` stays
+    false. `hack up` checks whether the project can run before starting a VM.
   - `unavailable`: the selected runtime did not return a review. `code`, when
     present, is the runtime's own failure code. This says nothing about the
     project.

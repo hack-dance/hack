@@ -33,10 +33,10 @@ fn changed() -> CandidateError {
     )
 }
 
-/// Atomic journal replacement and pending-file publication change the directory
-/// stamp, including a pending file created and removed during the observation.
-/// Also fence in-place writes to each existing direct journal member. No lock,
-/// journal creation, repair or retry of an effect participates in this read.
+/// Compare member stamps to catch atomic replacement, retained pending files
+/// and observable in-place writes. A pending file created and removed without
+/// publication leaves evidence only when the directory stamp changes. This
+/// read takes no lock, creates no journal and never repairs or retries an effect.
 pub(in crate::provider::graph) fn stable<T>(
     root: &std::path::Path,
     read: impl FnOnce() -> Result<T, CandidateError>,
@@ -386,8 +386,16 @@ mod tests {
 
     #[test]
     fn journal_change_during_status_never_returns_a_mixed_snapshot() {
-        for mode in ["replace", "pending", "rewrite"] {
+        for mode in ["replace", "pending", "retained", "rewrite"] {
             let (_fixture, candidate, receipt, root) = fixture();
+            if mode == "pending" {
+                // A transient file leaves only a directory stamp. Make that
+                // change visible even within one filesystem clock tick.
+                fs::File::open(&root)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH)
+                    .unwrap();
+            }
             let read = Read {
                 receipt: &receipt,
                 during: &|| match mode {
@@ -396,9 +404,11 @@ mod tests {
                         changed.phase = "cleanup-intent".into();
                         state::write(&root.join("state.json"), &changed).unwrap();
                     }
-                    "pending" => {
+                    "pending" | "retained" => {
                         fs::write(root.join("state.pending"), b"intent").unwrap();
-                        fs::remove_file(root.join("state.pending")).unwrap();
+                        if mode == "pending" {
+                            fs::remove_file(root.join("state.pending")).unwrap();
+                        }
                     }
                     _ => {
                         fs::write(root.join("state.json"), b"interrupted").unwrap();
@@ -408,9 +418,10 @@ mod tests {
             assert_eq!(
                 inspect_with(&candidate, &receipt.run, &read)
                     .err()
-                    .unwrap()
+                    .unwrap_or_else(|| panic!("journal change went undetected for {mode}"))
                     .code,
-                "graph_status_changed"
+                "graph_status_changed",
+                "{mode}"
             );
         }
     }

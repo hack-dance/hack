@@ -52,3 +52,16 @@ pub(super) fn use_prebuilt_api(root: &Path) {
     api["command"] = serde_yaml_ng::from_str("[bun, /srv/src/server.ts]").unwrap();
     fs::write(path, serde_yaml_ng::to_string(&doc).unwrap()).unwrap();
 }
+
+/// The smallest useful stack without builds, volumes or bind mounts.
+#[allow(dead_code)]
+pub(super) fn images_only(root: &Path) {
+    let dir = root.join(".hack");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("hack.config.json"), r#"{"name":"images"}"#).unwrap();
+    fs::write(
+        dir.join("docker-compose.yml"),
+        "services:\n  cache:\n    image: redis:7-alpine\n  web:\n    image: oven/bun:1.4.4-slim\n    depends_on: [cache]\n    command: [bun, --version]\n    ports: [\"41000:3000\"]\n",
+    )
+    .unwrap();
+}

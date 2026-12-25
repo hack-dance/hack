@@ -377,10 +377,10 @@ impl View {
         let count = if !self.verified {
             "status unavailable".into()
         } else if self.snapshot.waiting_for_start() {
-            if self.snapshot.status == "runtime_not_set_up" {
-                "runtime not set up".into()
-            } else {
-                "not started".into()
+            match self.snapshot.status.as_str() {
+                "runtime_not_set_up" => "runtime not set up".into(),
+                "stopped" => "stopped".into(),
+                _ => "not started".into(),
             }
         } else {
             format!(

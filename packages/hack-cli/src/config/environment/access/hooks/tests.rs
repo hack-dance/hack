@@ -81,28 +81,61 @@ fn native_service_and_hook_use_the_selected_repository_key() {
         serde_yaml_ng::to_string(&layer).unwrap(),
     )
     .unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
-        .current_dir(&project.root)
-        .env_clear()
-        .env("HOME", &home)
-        .env("GIT_DIR", home.join(".git"))
-        .env("GIT_WORK_TREE", &home)
-        .env("PATH", "/usr/bin:/bin")
-        .args([
-            "--exact",
-            concat!(
-                module_path!(),
-                "::native_service_and_hook_use_the_selected_repository_key"
-            )
-            .split_once("::")
+    let check = |root: &std::path::Path| {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", &home)
+            .env("GIT_DIR", home.join(".git"))
+            .env("GIT_WORK_TREE", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::native_service_and_hook_use_the_selected_repository_key"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+                CASE,
+                "--quiet",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    check(&project.root);
+
+    // The same Compose document can run on either engine. A tracked
+    // named overlay never shadows the default in a nested project.
+    let nested = project.root.join("apps/api");
+    let dir = nested.join(".hack");
+    fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "docker-compose.yml",
+        "hack.config.json",
+        "hack.env.default.yaml",
+    ] {
+        fs::copy(project.dir.join(name), dir.join(name)).unwrap();
+    }
+    fs::write(
+        dir.join("hack.env.local.yaml"),
+        "version: 1\nsecretsprovider: project_key\nvalues:\n  global:\n    MESSAGE: other\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "--force", "--", ".hack/hack.env.local.yaml"])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&nested)
+            .status()
             .unwrap()
-            .1,
-            CASE,
-            "--quiet",
-        ])
-        .status()
-        .unwrap();
-    assert!(status.success());
+            .success()
+    );
+    check(&nested);
 }
 
 // Run with no developer env or repository, even if the test runner was
@@ -276,6 +309,7 @@ fn owner_accepts_only_the_selected_global_winners() {
         fs::write(&layer, old.replace("fixture", "changed")).unwrap();
         assert!(selected.recheck(signal).is_none());
         assert!(accept(&batch).is_none());
+        nested_owner(&root, &old, &settings, &batch);
         return;
     }
     let (_fixture, p, home) = crate::saved::direct::tests::fixture();
@@ -313,6 +347,69 @@ fn owner_accepts_only_the_selected_global_winners() {
         .unwrap();
     let received = receiving.wait().unwrap();
     assert!(sent.success() && received.success());
+}
+
+// The actual frame arrived with no key in the owner's environment. Check
+// discovery on both kinds of nested checkout, including a late root key.
+fn nested_owner(
+    root: &std::path::Path,
+    layer: &str,
+    settings: &serde_json::Value,
+    batch: &HookBatch,
+) {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid"
+                ])
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q", "-b", "main", "--template="]);
+    git(&["commit", "-qm", "fixture", "--allow-empty"]);
+    git(&["worktree", "add", "-q", "-b", "linked", "copy"]);
+    let signal = &AtomicUsize::new(0);
+    let prepare = |project: std::path::PathBuf| {
+        let dir = project.join(".hack");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("hack.env.default.yaml"), layer).unwrap();
+        fs::write(dir.join("docker-compose.yml"), "services: {}\n").unwrap();
+        let mut source = Layers::inspect_compose(&project, None, None, signal)
+            .unwrap()
+            .0;
+        let frame = HookBatch {
+            binding: source.hook_binding(settings, false).unwrap(),
+            values: batch.values.clone(),
+        };
+        source
+            .accept_hooks(&project, settings, false, &frame, signal)
+            .unwrap();
+        assert!(source.values("global", false).unwrap()["MESSAGE"] == "selected");
+        source
+    };
+    let primary = prepare(root.join("apps/api"));
+    let linked = prepare(root.join("copy/apps/api"));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join(".hack.secret.key"))
+        .unwrap()
+        .write_all(envelope::generate_key().unwrap().as_bytes())
+        .unwrap();
+    for source in [primary, linked] {
+        assert!(source.recheck(signal).is_none());
+    }
 }
 
 #[cfg(direct_authored)]

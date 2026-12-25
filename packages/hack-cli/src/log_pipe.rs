@@ -93,22 +93,18 @@ pub(crate) fn pretty(line: &str, error: bool, color: bool) -> String {
 }
 
 impl Format {
-    fn parse(cmd: &Invocation) -> Option<Self> {
-        if !cmd.only(&["format", "stream", "no-interactive"]) {
-            return None;
-        }
+    fn parse(cmd: &Invocation, color: bool) -> Result<Self, String> {
         let plain = match cmd.value("format").map(settings::trim) {
             None | Some("auto" | "docker-compose") => false,
             Some("plain") => true,
-            _ => return None,
+            Some(value) => return Err(format!("Invalid --format: {}", output::label(value))),
         };
         let error = match cmd.value("stream").map(settings::trim) {
             None | Some("stdout") => false,
             Some("stderr") => true,
-            _ => return None,
+            Some(value) => return Err(format!("Invalid --stream: {}", output::label(value))),
         };
-        let color = settings::color()?;
-        Some(Self {
+        Ok(Self {
             plain,
             error,
             color,
@@ -248,7 +244,14 @@ impl Format {
 }
 
 pub fn run(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
-    let format = Format::parse(cmd)?;
+    if !cmd.only(&["format", "stream", "no-interactive"]) {
+        return None;
+    }
+    // An unreadable color preference cannot justify another stdin reader.
+    let format = match Format::parse(cmd, settings::color().unwrap_or(false)) {
+        Ok(format) => format,
+        Err(message) => return Some(output::usage(false, &cmd.path, &message)),
+    };
     if io::stdin().is_terminal() {
         output::diagnostic("No stdin detected. Pipe logs into this command.");
         return Some(Ok(ExitCode::FAILURE));

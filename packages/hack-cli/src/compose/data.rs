@@ -417,7 +417,11 @@ fn transfer(scope: Scope, op: Operation) -> Option<Answer<Outcome>> {
 
 fn copy(cmd: &Invocation, project: Project, op: Operation) -> Option<io::Result<ExitCode>> {
     let signals = QuitSignals::listen().ok()?;
-    let scope = Scope::read(cmd, project, &signals.status)?;
+    let scope = Scope::read(cmd, project, &signals.status);
+    if let Some(exit) = process::interrupted_exit(&signals.status) {
+        return Some(Ok(exit));
+    }
+    let scope = scope?;
     if target::engine(cmd, &scope.compose.settings)? == Engine::Native {
         return None;
     }
@@ -509,7 +513,11 @@ pub(super) fn run(cmd: &Invocation, project: Project) -> Option<io::Result<ExitC
     }
     let nonce = nonce(cmd)?;
     let signals = QuitSignals::listen().ok()?;
-    let scope = Scope::read(cmd, project, &signals.status)?;
+    let scope = Scope::read(cmd, project, &signals.status);
+    if let Some(exit) = process::interrupted_exit(&signals.status) {
+        return Some(Ok(exit));
+    }
+    let scope = scope?;
     if target::engine(cmd, &scope.compose.settings)? == Engine::Native {
         return None;
     }

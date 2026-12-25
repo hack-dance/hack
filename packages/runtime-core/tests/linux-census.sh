@@ -42,6 +42,11 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir "$scratch/tmp"
+# A Cargo profile under /tmp mounts inside the writable fixture. Create that
+# mount point as the caller so Docker cannot leave root-owned parents behind.
+if [[ "$debug" == /tmp/* ]]; then
+  mkdir -p -- "$scratch$debug"
+fi
 # No host PID namespace, credentials, source tree or Docker socket is mounted.
 # Each test's writable fixtures live only in this owned scratch directory.
 # Docker's --init reaps orphaned children; --rm plus the cidfile trap own cleanup.

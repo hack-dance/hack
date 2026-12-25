@@ -1,5 +1,5 @@
-//! Opt-in installed workflow. Run against an isolated Apple Silicon installation
-//! and an empty private scratch directory. The guest runs a Bun app.
+//! Opt-in installed workflows. Use an isolated Apple Silicon installation or
+//! the Linux KVM development bundle and an empty private scratch directory.
 #[cfg(direct_authored)]
 #[path = "direct_project/authored.rs"]
 mod authored;
@@ -22,6 +22,9 @@ mod hooks;
 mod initial;
 #[path = "direct_project/linked.rs"]
 mod linked;
+#[cfg(target_os = "linux")]
+#[path = "direct_project/linux.rs"]
+mod linux;
 #[path = "direct_project/managed.rs"]
 mod managed;
 #[path = "direct_project/processes.rs"]
@@ -72,6 +75,7 @@ impl Project {
 services:
   app:
     image: oven/bun:1.4.4-slim
+    working_dir: /tmp
     command:
       - bun
       - -e

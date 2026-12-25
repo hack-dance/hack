@@ -941,3 +941,184 @@ echo '"fixture-engine"'
         "info\n".repeat(4)
     );
 }
+
+/// A Linux host has no shared Native pool. With a complete bundle, a project
+/// that the Direct VM cannot take must stop after the runtime's own answer. The
+/// stub runtime records each request, and other engines leave a marker.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_direct_host_never_falls_through_to_the_pool_or_compose() {
+    let f = Fixture::new();
+    // Keep the project apart from the bundle and the native home.
+    let project = f.path.join("app");
+    let dir = project.join(".hack");
+    fs::create_dir_all(&dir).unwrap();
+    let root = f.path.display();
+    fs::write(
+        dir.join("hack.config.json"),
+        br#"{"name":"preview","runtime":{"engine":"native"}}"#,
+    )
+    .unwrap();
+    let compose = |volume: &str| {
+        fs::write(
+            dir.join("docker-compose.yml"),
+            format!("services:\n  web:\n    image: example/web:1\n{volume}"),
+        )
+        .unwrap()
+    };
+    compose("    volumes: [data:/data]\nvolumes:\n  data: {}\n");
+    f.script("docker", &format!("touch {root}/docker-called; exit 75"));
+    f.script(
+        "hack-cli-compat",
+        &format!("touch {root}/compat-called; exit 79"),
+    );
+    let other = || ["docker-called", "compat-called"].map(|name| f.path.join(name).exists());
+    let native = |args: &[&str]| {
+        let out = f
+            .cmd()
+            .current_dir(&project)
+            .env("HACK_NATIVE_HOME", f.path.join("n"))
+            .env("HACK_NATIVE_SHARED_SOURCE", "1")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(other(), [false, false], "{args:?}: {out:?}");
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["ok"], false);
+        reply["error"].clone()
+    };
+    // Without a runtime bundle, keep the ordinary platform refusal.
+    let error = native(&["up", "-d"]);
+    assert_eq!(error["code"], "E_UNSUPPORTED_PLATFORM");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("supports Apple Silicon macOS only"));
+
+    f.script(
+        "hack-native",
+        &format!(
+            r#"echo "$3 $4 ${{5:-}}" >> {root}/native-calls
+case "$4" in
+  prepare-home) mkdir -p -m 700 "$2"; echo '{{"prepared":true}}' ;;
+  project) cat >/dev/null; [ "$5" = check ] || exit 2; echo '{{"eligible":false}}' ;;
+  *) exit 2 ;;
+esac"#
+        ),
+    );
+    for helper in ["hack-vmm", "hack-image-store", "hack-vm-agent"] {
+        f.script(helper, "exit 2");
+    }
+    // A text command that needs an explicit branch must never send the user
+    // to a different engine. Resolve that before preparing a Native home.
+    let git = project.join(".git");
+    fs::write(&git, "gitdir: ../.git/worktrees/topic\n").unwrap();
+    for args in [&["up", "-d"][..], &["restart"], &["down"]] {
+        let out = f
+            .cmd()
+            .current_dir(&project)
+            .env("HACK_NATIVE_HOME", f.path.join("n"))
+            .env("HACK_NATIVE_SHARED_SOURCE", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(message.contains("--branch <name>"), "{args:?}: {message}");
+        assert!(!message.contains("Apple Silicon"));
+        assert!(!message.contains("HACK_RUNTIME_BACKEND=compose"));
+        assert_eq!(other(), [false, false]);
+        assert!(!f.path.join("native-calls").exists());
+        assert!(!dir.join(".internal").exists());
+    }
+    fs::remove_file(git).unwrap();
+    // A pull needs no hypervisor, so this reaches eligibility on every runner.
+    let mut commands = vec![&["pull"][..]];
+    if hack_vmm::host::require_direct_host().is_ok() {
+        commands.push(&["up", "-d"]);
+    }
+    for args in commands {
+        let calls = f.path.join("native-calls");
+        let _ = fs::remove_file(&calls);
+        let error = native(args);
+        assert_eq!(error["code"], "E_UNSUPPORTED_PLATFORM", "{args:?}: {error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("shared Native VM"), "{args:?}: {message}");
+        assert_eq!(
+            fs::read_to_string(&calls).unwrap(),
+            "direct-vmm prepare-home --json\ndirect-vmm project check\n",
+            "{args:?}"
+        );
+    }
+    let error = native(&["up", "--offline", "--refresh-images"]);
+    assert_eq!(error["code"], "E_USAGE");
+
+    // A platform for another CPU gets the same advice as preflight, before the
+    // runtime or the hypervisor is asked for anything.
+    let (own, other_cpu) = if cfg!(target_arch = "x86_64") {
+        ("linux/amd64", "linux/arm64")
+    } else {
+        ("linux/arm64", "linux/amd64")
+    };
+    compose(&format!("    platform: {other_cpu}\n"));
+    let _ = fs::remove_file(f.path.join("native-calls"));
+    let error = native(&["up", "-d"]);
+    assert_eq!(error["code"], "E_UNSUPPORTED_PLATFORM");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("Service web") && message.contains(&format!("other than {own}")));
+    assert!(!f.path.join("native-calls").exists());
+
+    // An inactive profile does not start, so it cannot refuse the others.
+    compose(&format!(
+        "  tools:\n    image: example/tools:1\n    platform: {other_cpu}\n    profiles: [tools]\n"
+    ));
+    let advice = |args: &[&str]| {
+        native(args)["message"]
+            .as_str()
+            .unwrap()
+            .contains("Service tools")
+    };
+    assert!(!advice(&["up", "-d"]));
+    assert!(advice(&["up", "-d", "--profile", "tools"]));
+    assert!(advice(&["up", "-d", "--profile", "*"]));
+    let out = f
+        .cmd()
+        .current_dir(&project)
+        .env("HACK_NATIVE_HOME", f.path.join("n"))
+        .env("COMPOSE_PROFILES", "tools")
+        .args(["up", "-d", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Service tools"),
+        "{out:?}"
+    );
+
+    // The bundled runtime can be named by path. It still has no pool to set up.
+    for binary in [None, Some(f.path.join("hack-native"))] {
+        let mut cmd = f.cmd();
+        cmd.current_dir(&project)
+            .env("HACK_NATIVE_HOME", f.path.join("n"))
+            .args(["doctor", "--native-preflight", "--json"]);
+        if let Some(path) = &binary {
+            cmd.env("HACK_NATIVE_BINARY", path);
+        }
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("direct_review_unavailable"),
+            "{binary:?}: {out:?}"
+        );
+        assert!(!text.contains("Apple Silicon"), "{binary:?}: {text}");
+    }
+
+    // An explicit Compose choice still reaches its own handler.
+    compose("");
+    f.cmd()
+        .current_dir(&project)
+        .env("HACK_RUNTIME_BACKEND", "compose")
+        .args(["up", "-d", "--json"])
+        .output()
+        .unwrap();
+    assert!(other().contains(&true));
+}

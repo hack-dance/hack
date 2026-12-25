@@ -939,6 +939,29 @@ export async function ensureManagedGitignoreBlock(opts: {
   );
 }
 
+// A missing end marker in Git's shared info/exclude file must never make a
+// project consume a sibling's rules or the rest of the user's file.
+function sharedExcludeStart(
+  lines: readonly string[],
+  block: { readonly beginMarker: string; readonly endMarker: string }
+): number {
+  let start = -1;
+  for (const [index, line] of lines.entries()) {
+    const marker = line.trim();
+    if (marker === block.beginMarker) {
+      start = index;
+    } else if (marker === block.endMarker && start !== -1) {
+      return start;
+    } else if (
+      marker.startsWith("# managed by hack ") ||
+      marker.startsWith("# end managed by hack")
+    ) {
+      start = -1;
+    }
+  }
+  return -1;
+}
+
 /**
  * Returns gitignore-style text that carries the canonical managed block.
  *
@@ -946,14 +969,16 @@ export async function ensureManagedGitignoreBlock(opts: {
  * - No existing text (`null`): just the managed block.
  * - Both markers present: replace the lines between them with the canonical
  *   entries; everything before/after the block (user additions) is preserved.
- * - Begin marker present but end marker missing (corrupted block): replace
- *   from the begin marker to end-of-file with a fresh block.
+ * - In a project ignore file, a missing end marker means repair to EOF.
+ *   In shared Git exclusions, replace only an uninterrupted pair of markers.
+ *   If there is none, keep the original lines and append the new block.
  * - No markers: preserve the existing content and append the managed block.
  *
  * Pure: returns `existing` unchanged when it already carries the block.
  */
 export function mergeManagedGitignoreBlock(opts: {
   readonly existing: string | null;
+  readonly sharedExclude?: boolean;
   readonly beginMarker: string;
   readonly endMarker: string;
   readonly entries: readonly string[];
@@ -965,9 +990,9 @@ export function mergeManagedGitignoreBlock(opts: {
   }
 
   const lines = existing.split("\n");
-  const beginIndex = lines.findIndex(
-    (line) => line.trim() === opts.beginMarker
-  );
+  const beginIndex = opts.sharedExclude
+    ? sharedExcludeStart(lines, opts)
+    : lines.findIndex((line) => line.trim() === opts.beginMarker);
   if (beginIndex !== -1) {
     const endOffset = lines
       .slice(beginIndex + 1)

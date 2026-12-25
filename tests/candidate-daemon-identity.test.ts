@@ -35,25 +35,20 @@ afterEach(async () => {
 });
 
 test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
-  "a compiled candidate runs hackd from hack-cli with or without hack-cli-compat",
+  "hackd runs the bundle's hack-cli with or without a compatibility companion",
   async () => {
-    root = await realpath(await mkdtemp(join(tmpdir(), "hack-cdi-test-")));
-    const bundle = join(root, "bundle");
-    const build = await children.run({
-      cmd: [
-        process.execPath,
-        "build",
-        join(REPO, "index.ts"),
-        "--compile",
-        "--define",
-        `__HACK_BUILD_VERSION__="${VERSION}"`,
-        "--outfile",
-        join(bundle, "hack-cli"),
-      ],
-      cwd: root,
-      env: privateCliEnv({ root }),
+    const fixture = await realpath(
+      await mkdtemp(join(tmpdir(), "hack-cdi-test-"))
+    );
+    root = fixture;
+    const bundle = join(fixture, "bundle");
+    const cli = join(bundle, "hack-cli");
+    const companion = join(bundle, "hack-cli-compat");
+    await compileHack({
+      fixture,
+      outfile: cli,
+      version: VERSION,
     });
-    expect(build.exitCode).toBe(0);
     await copyFile(
       join(REPO, "scripts", "hack-v5.sh"),
       join(bundle, "hack-v5")
@@ -63,7 +58,6 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
       mode: 0o755,
     });
 
-    const fixture = root;
     const runGate = (version: string) =>
       children.run({
         cmd: [
@@ -75,20 +69,19 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
         cwd: fixture,
         env: privateCliEnv({ root: fixture }),
       });
-    const single = await runGate(VERSION);
-    expect(single.stderr).toBe("");
-    expect(single.exitCode).toBe(0);
-
-    await writeFile(join(bundle, "hack-cli-compat"), "#!/bin/sh\nexit 1\n", {
-      mode: 0o755,
-    });
-    const gate = await runGate(VERSION);
-    expect(gate.stderr).toBe("");
-    expect(gate.exitCode).toBe(0);
-    expect(gate.stdout).toContain("hack-next: hackd pid");
-    expect(gate.stdout).toContain("hack-v5: hackd pid");
-    expect(gate.stdout).toContain(`CLI and hackd report ${VERSION}`);
-    expect(gate.stdout).toMatch(/daemon start took \d+ ms/);
+    for (const split of [false, true]) {
+      if (split) {
+        // Distinct executable, identical version.
+        await copyFile(cli, companion);
+      }
+      const gate = await runGate(VERSION);
+      expect(gate.stderr).toBe("");
+      expect(gate.exitCode).toBe(0);
+      expect(gate.stdout).toContain("hack-next: hackd pid");
+      expect(gate.stdout).toContain("hack-v5: hackd pid");
+      expect(gate.stdout).toContain(`CLI and hackd report ${VERSION}`);
+      expect(gate.stdout).toMatch(/daemon start took \d+ ms/);
+    }
 
     // A failure explains itself in one run (HACK-2371): the status and the
     // end of hackd's log are printed with the reason.
@@ -105,6 +98,15 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
     ]) {
       expect(failed.stderr).toContain(part);
     }
+
+    // A matching release version cannot establish which process owns hackd.
+    await writeFile(
+      join(bundle, "hack-v5"),
+      '#!/bin/sh\nexec "$(dirname "$0")/hack-cli-compat" "$@"\n'
+    );
+    const wrongProcess = await runGate(VERSION);
+    expect(wrongProcess.exitCode).toBe(1);
+    expect(wrongProcess.stderr).toContain(`runs ${companion}, not ${cli}`);
   },
   180_000
 );

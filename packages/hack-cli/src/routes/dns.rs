@@ -35,19 +35,27 @@ fn parse(bytes: &[u8], mac: bool) -> Lookup {
     }
 }
 
+/// A missing helper leaves the result unknown. As with Docker, an empty
+/// PATH entry must not pick a program from the current project.
+pub(crate) fn resolver(host: &str) -> Option<std::process::Command> {
+    if cfg!(target_os = "macos") {
+        let mut cmd = process::tool("/usr/bin/dscacheutil");
+        cmd.args(["-q", "host", "-a", "name", host]);
+        Some(cmd)
+    } else {
+        let mut cmd = process::tool(crate::host::Program::on_path("getent")?);
+        cmd.args(["ahosts", host]);
+        Some(cmd)
+    }
+}
+
 pub(super) fn lookup(host: &str, signal: &AtomicUsize) -> Lookup {
     if host.parse::<IpAddr>().is_ok() {
         return Lookup::Found(vec![host.to_owned()]);
     }
     let mac = cfg!(target_os = "macos");
-    let mut cmd = if mac {
-        let mut cmd = process::tool("/usr/bin/dscacheutil");
-        cmd.args(["-q", "host", "-a", "name", host]);
-        cmd
-    } else {
-        let mut cmd = process::tool("getent");
-        cmd.args(["ahosts", host]);
-        cmd
+    let Some(mut cmd) = resolver(host) else {
+        return Lookup::Unknown;
     };
     let Ok(output) = Task::capture_bounded(
         &mut cmd,
@@ -65,6 +73,14 @@ pub(super) fn lookup(host: &str, signal: &AtomicUsize) -> Lookup {
         Lookup::Missing
     } else {
         Lookup::Unknown
+    }
+}
+
+/// An unavailable, missing or oversized answer supplies no address.
+pub(crate) fn addresses(host: &str, signal: &AtomicUsize) -> Vec<String> {
+    match lookup(host, signal) {
+        Lookup::Found(all) if all.len() <= 16 => all,
+        _ => Vec::new(),
     }
 }
 

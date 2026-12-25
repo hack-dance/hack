@@ -57,6 +57,14 @@ pub(super) enum Request {
 }
 
 impl Request {
+    pub(super) fn for_read(root: &Path) -> Self {
+        if super::nested_compose(root) {
+            Self::SelectedCheckout
+        } else {
+            Self::Discover
+        }
+    }
+
     pub(super) fn parse(cmd: &Invocation) -> Option<Self> {
         let source = match (cmd.value("key-file"), cmd.value("key-env")) {
             (None, None) => None,
@@ -90,9 +98,19 @@ impl Request {
         if let Some(repo) = repository(root, signal)? {
             let mut key = file(repo.common().join(FILE), Origin::Shared, signal)?;
             if key.is_none() && repo.common() != repo.root.join(".git") {
-                let linked = worktree::linked(root, signal)??;
+                let linked = worktree::linked(&repo.root, signal)??;
                 key = file(linked.primary.join(FILE), Origin::Primary, signal)?;
-                if !linked.unchanged(root, signal) {
+                if !linked.unchanged(&repo.root, signal) {
+                    return None;
+                }
+            } else if key.is_none() && repo.root != root {
+                let primary = repo.root.join(FILE);
+                if matches!(self, Self::SelectedCheckout) {
+                    // Read the enclosing checkout's key without inheriting its YAML.
+                    key = file(primary, Origin::Primary, signal)?;
+                } else if super::nested_compose(root) && !inputs::absent(&primary) {
+                    // This source is read-only here. Transfer before an edit
+                    // can choose another key or install a replacement.
                     return None;
                 }
             }

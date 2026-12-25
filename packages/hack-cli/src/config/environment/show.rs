@@ -351,7 +351,7 @@ pub fn inspect(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
     {
         return Some(plain::refused());
     }
-    let request = Request::parse(cmd)?;
+    let mut request = Request::parse(cmd)?;
     let machine = cmd.flag("json");
 
     let signals = QuitSignals::listen().ok()?;
@@ -365,6 +365,11 @@ pub fn inspect(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
         Err(_) if cmd.path == "env get" => return Some(plain::refused()),
         Err(failure) => return Some(failure.report(machine)),
     };
+    // Keep the same discovery scope for the report, initial unlock and
+    // final single-value read. An explicit override always wins.
+    if matches!(request.source, keys::Request::Discover) {
+        request.source = keys::Request::for_read(&selected.project.root);
+    }
     let reveal = matches!(request.disclosure, plain::Disclosure::Terminal);
     if reveal && !crate::prompt::available(cmd)? {
         return Some(output::usage(
@@ -386,7 +391,12 @@ pub fn inspect(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
         .unwrap_or(&selected.overlay)
         .as_deref();
     let default = selected.project.dir.join("hack.env.default.yaml");
-    let loaded = Layers::inspect_checked(
+    let inspect = if selected.authored {
+        Layers::inspect_checked
+    } else {
+        Layers::inspect_compose_checked
+    };
+    let loaded = inspect(
         &selected.project.root,
         selected.primary.as_deref(),
         effective,

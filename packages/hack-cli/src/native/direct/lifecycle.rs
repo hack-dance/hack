@@ -161,6 +161,9 @@ impl Request<'_> {
                 }
             }
         };
+        if !hooks.is_empty() {
+            lock.uncover()?;
+        }
         let change = Start {
             launch: &launch,
             client,
@@ -264,6 +267,12 @@ pub(super) fn run(
     let definition = Definition::read(cmd, project)?;
     let stop = cmd.path == "down";
     let restart = cmd.path == "restart";
+    if definition.legacy().is_some()
+        && crate::saved::direct::settle(project, branch)
+        && !cmd.flag("json")
+    {
+        output::diagnostic(super::SETTLED);
+    }
     let mut existing = Store::open(project, home, branch, false);
     if dashboard.is_some() {
         existing.as_ref()?.dashboard_matches(dashboard)?;
@@ -308,6 +317,22 @@ pub(super) fn run(
             ));
         }
         prepare::helpers(client.binary)?;
+        let running = existing
+            .as_ref()
+            .and_then(Store::run)
+            .is_some_and(|run| run.direct.phase == crate::saved::direct::Phase::Running);
+        if !running
+            && let Some(reason) =
+                super::host::platform_refusal(cmd, client, existing.as_ref().and_then(Store::run))
+        {
+            return Some(super::host::refuse(cmd, &reason));
+        }
+        if cmd.path == "up"
+            && !running
+            && let Some(reason) = super::host::boot_refusal(home)
+        {
+            return Some(super::host::refuse(cmd, &reason));
+        }
         if definition.fresh(client, build.as_ref()).is_none() {
             return (!vacant).then(|| super::closed(cmd, super::REFUSED));
         }
@@ -509,7 +534,7 @@ pub(super) fn run(
                 Ok(ExitCode::FAILURE)
             }
         }
-        _ => output::closed(cmd.flag("json"), super::REFUSED),
+        _ => output::closed(cmd.flag("json"), super::refusal(existing.as_ref(), stop)),
     };
     let result = interrupted_exit(client.signal).map_or(result, Ok);
     activity.finish(&result, cmd);

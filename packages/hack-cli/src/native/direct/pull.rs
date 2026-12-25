@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{inputs::absent, settings};
 use hack_runtime_core::provider::{
+    direct_vmm::host::{direct_platform, guest_platform},
     image_platform::ImagePlatform,
     image_policy::ImagePolicy,
     image_reference::{ImageReference, NamedReference, normalize},
@@ -38,9 +39,9 @@ struct Image {
 }
 
 impl Image {
-    fn verified(&self, request: &NamedReference) -> bool {
+    fn verified(&self, request: &NamedReference, guest: ImagePlatform) -> bool {
         if self.phase != "archive-verified"
-            || self.platform != ImagePlatform::LinuxArm64
+            || self.platform != guest
             || !images::content_id(&self.image_id)
             || !images::content_id(&format!("sha256:{}", self.archive_sha256))
         {
@@ -99,7 +100,7 @@ pub(super) fn references(
                 if service.get("build").is_some()
                     || service
                         .get("platform")
-                        .is_some_and(|v| v.as_str() != Some("linux/arm64"))
+                        .is_some_and(|v| !v.as_str().is_some_and(direct_platform))
                 {
                     return None;
                 }
@@ -160,6 +161,13 @@ fn refresh(
     flags: &[String],
     current: impl Fn() -> Option<()>,
 ) -> Option<Refresh> {
+    let guest = guest_platform().ok()?;
+    // The runtime names arm64 its default. An amd64 guest runs amd64 images
+    // on its own CPU, so select that archive without a second choice.
+    let platform: &[&str] = match guest {
+        ImagePlatform::LinuxArm64 => &[],
+        ImagePlatform::LinuxAmd64 => &["--emulation", "amd64"],
+    };
     let mut results = Vec::new();
     if references.is_empty() {
         current()?;
@@ -168,12 +176,9 @@ fn refresh(
         let mut command = runtime_command(client.binary, client.home, &["runtime"]).ok()?;
         command
             .current_dir(&client.project.root)
-            .args([
-                "cache-image",
-                "--reference",
-                &reference.canonical(),
-                "--json",
-            ])
+            .args(["cache-image", "--reference", &reference.canonical()])
+            .args(platform)
+            .arg("--json")
             .args(flags);
         current()?;
         let output = Task::capture_bounded(
@@ -190,7 +195,7 @@ fn refresh(
             return rate_limited(&output).then_some(Refresh::RateLimited);
         }
         let image: Image = serde_json::from_slice(&output.stdout).ok()?;
-        if !image.verified(reference) {
+        if !image.verified(reference, guest) {
             return None;
         }
         results.push(image);
@@ -223,6 +228,12 @@ pub(super) fn run(cmd: &Invocation, client: &Client<'_>) -> Option<io::Result<Ex
     };
     if let Some(refusal) = definition.reject_host_inputs(project, cmd) {
         return Some(refusal);
+    }
+    if definition.legacy().is_some()
+        && crate::saved::direct::settle(project, client.branch)
+        && !cmd.flag("json")
+    {
+        output::diagnostic(super::SETTLED);
     }
     let previous = if absent(&project.dir.join(definition.runs())) {
         None

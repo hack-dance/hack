@@ -29,7 +29,7 @@ pub struct HostEnv {
 
 fn eligible(selected: &Selection) -> Option<()> {
     let root = &selected.project.root;
-    if worktree::enclosing(root)?.is_some_and(|dir| dir != root) {
+    if worktree::enclosing(root)?.is_some_and(|dir| dir != root) && selected.authored {
         return None;
     }
     if let Some(primary) = &selected.primary {
@@ -99,7 +99,12 @@ impl HostEnv {
         overlay: Option<String>,
         run: impl FnOnce(Self) -> Option<io::Result<ExitCode>>,
     ) -> Option<io::Result<ExitCode>> {
-        let (mut layers, _) = Layers::inspect(
+        let inspect = if selected.authored {
+            Layers::inspect
+        } else {
+            Layers::inspect_compose
+        };
+        let (mut layers, _) = inspect(
             &selected.project.root,
             selected.primary.as_deref(),
             overlay.as_deref(),
@@ -162,12 +167,17 @@ impl HostEnv {
             selected.unchanged()?;
             // Match resolveEnvInjection. Only a winning external source
             // switches the resolver to the single requested target.
+            let request = if selected.authored {
+                super::keys::Request::default()
+            } else {
+                super::keys::Request::SelectedCheckout
+            };
             if attempted || layers.winning_reference()? {
                 layers.unlock_targets(
                     &selected.project.root,
                     [(scope, dedicated)],
                     signal,
-                    &super::keys::Request::default(),
+                    &request,
                 )?;
             } else {
                 let scopes = selected
@@ -179,11 +189,12 @@ impl HostEnv {
                     .into_iter()
                     .map(str::to_owned)
                     .collect::<Vec<_>>();
-                layers.unlock(
+                layers.unlock_with(
                     &selected.project.root,
                     scopes.iter().map(String::as_str),
                     !selected.services.contains("host"),
                     signal,
+                    &request,
                 )?;
             }
             let mut values = match &legacy {

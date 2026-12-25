@@ -30,8 +30,12 @@ pub(super) fn unknown() -> Value {
 #[cfg(target_os = "linux")]
 pub(in crate::compose::global) use linux::supported as valid_interface;
 
+fn built_in() -> Vec<String> {
+    ["hack", "hack.local", "hack.gy"].map(String::from).into()
+}
+
 pub(in crate::compose::global) fn domains() -> Option<Vec<String>> {
-    let mut domains = vec!["hack".into(), "hack.local".into(), "hack.gy".into()];
+    let mut domains = built_in();
     if let Some(domain) = inputs::global_domain(None)? {
         let domain = domain.trim().to_ascii_lowercase();
         if !crate::config::domain(&domain) {
@@ -52,10 +56,23 @@ fn file(path: &Path) -> io::Result<String> {
         .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-pub(super) fn inspect(_client: Option<&Client<'_>>, _signal: &AtomicUsize) -> Value {
-    let Some(_domains) = domains() else {
-        return unknown();
-    };
+/// The caller established that no global config selects another domain.
+pub(super) fn inspect_built_in(signal: &AtomicUsize) -> Value {
+    route(built_in(), None, signal)
+}
+
+pub(super) fn inspect(client: Option<&Client<'_>>, signal: &AtomicUsize) -> Value {
+    match domains() {
+        Some(domains) => route(domains, client, signal),
+        None => unknown(),
+    }
+}
+
+pub(super) fn route(
+    _domains: Vec<String>,
+    _client: Option<&Client<'_>>,
+    _signal: &AtomicUsize,
+) -> Value {
     #[cfg(target_os = "macos")]
     {
         mac::inspect(&_domains, _client, _signal)

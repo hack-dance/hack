@@ -53,6 +53,9 @@ fn inspect(dir: &Path, repairable: Option<&Path>, stop_at_link: bool) -> Result<
     let mut path = PathBuf::from("/");
     let mut links = 0;
     while let Some(part) = queue.pop_front() {
+        if part == "." {
+            continue;
+        }
         if part == ".." {
             path.pop();
             continue;
@@ -99,6 +102,11 @@ fn inspect(dir: &Path, repairable: Option<&Path>, stop_at_link: bool) -> Result<
         }
     }
     Ok(())
+}
+
+/// Another account must not be able to replace a program or its links.
+pub(super) fn trusted(path: &Path) -> Result<(), String> {
+    inspect(path, None, false)
 }
 
 fn refusal(root: &Path) -> Option<String> {

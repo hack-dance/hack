@@ -339,7 +339,7 @@ exit 9"#,
 }
 
 #[test]
-fn linked_project_inherits_primary_before_checkout_and_declines_nested_selection() {
+fn linked_project_inherits_primary_only_at_the_exact_project_root() {
     let f = project();
     let primary = f.path.join("primary");
     let linked = f.path.join("linked");
@@ -370,7 +370,90 @@ fn linked_project_inherits_primary_before_checkout_and_declines_nested_selection
     let nested = linked.join("apps/api");
     fs::create_dir_all(nested.join(".hack")).unwrap();
     fs::write(nested.join(".hack/docker-compose.yml"), COMPOSE).unwrap();
-    assert_eq!(read(&nested).status.code(), Some(42));
+    private(
+        &nested.join(".hack/hack.env.default.yaml"),
+        "version: 1\nsecretsprovider: project_key\nvalues:\n  global:\n    LAYER: base\n",
+    );
+    assert_eq!(read(&nested).stdout, b"base\n");
+    local(&nested, "nested");
+    assert_eq!(read(&nested).stdout, b"nested\n");
+    let local_path = ".hack/hack.env.local.yaml";
+    git(&nested, &["add", "--force", "--", local_path]);
+    let out = shell(&f, "host")
+        .env("GIT_DIR", primary.join(".git"))
+        .env("GIT_WORK_TREE", &primary)
+        .current_dir(&nested)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "nested host exited with {}",
+        out.status
+    );
+    assert_eq!(out.stdout, b"base\n");
+}
+
+#[test]
+fn nested_plain_host_needs_no_git_probe_without_an_ambiguous_layer() {
+    let f = project();
+    git(&f.path, &["init", "-q", "-b", "main"]);
+    let nested = f.path.join("packages/example");
+    fs::create_dir_all(&nested).unwrap();
+    fs::rename(f.path.join(".hack"), nested.join(".hack")).unwrap();
+    f.script("hack-cli-compat", "exit 42");
+    f.script("login", r#"echo "$LAYER""#);
+    f.script("git", r#"touch "$HOME/unexpected-probe"; exit 12"#);
+    let out = shell(&f, "host").current_dir(&nested).output().unwrap();
+    assert!(
+        out.status.success(),
+        "nested host exited with {}",
+        out.status
+    );
+    assert_eq!(out.stdout, b"host\n");
+    assert!(!f.path.join("unexpected-probe").exists());
+}
+
+#[test]
+fn nested_index_cancellation_cannot_launch_or_transfer() {
+    use std::time::{Duration, Instant};
+    let f = project();
+    git(&f.path, &["init", "-q", "-b", "main"]);
+    let nested = f.path.join("apps/example");
+    fs::create_dir_all(&nested).unwrap();
+    fs::rename(f.path.join(".hack"), nested.join(".hack")).unwrap();
+    private(&nested.join(".hack/hack.env.local.yaml"), BASE);
+    f.script("login", r#"touch "$HOME/launched""#);
+    f.script("hack-cli-compat", r#"touch "$HOME/transferred"; exit 81"#);
+    f.script(
+        "git",
+        r#"case "$*" in
+      *ls-files*) touch "$HOME/query"; exec sleep 10 ;;
+    esac
+    exec /usr/bin/git "$@""#,
+    );
+    let mut child = shell(&f, "host")
+        .current_dir(&nested)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !f.path.join("query").is_file() {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the nested Git query never started");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: the wrapper is our own unreaped test child.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let start = Instant::now();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(!f.path.join("launched").exists());
+    assert!(!f.path.join("transferred").exists());
 }
 
 #[test]

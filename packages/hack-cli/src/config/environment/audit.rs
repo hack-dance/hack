@@ -2,7 +2,7 @@
 //! discovery, layer labels and authenticated context remain authoritative.
 mod diagnose;
 use super::{envelope, keys, layers, yaml};
-use crate::{settings, worktree};
+use crate::settings;
 pub(crate) use diagnose::layer_problems;
 use std::{path::Path, sync::atomic::AtomicUsize};
 use zeroize::Zeroizing;
@@ -35,7 +35,7 @@ fn inspect(path: &Path, key: Option<&keys::Key>, signal: &AtomicUsize) -> Option
         .strip_prefix("hack.env.")?
         .strip_suffix(".yaml")?;
     let layer = if name == "local"
-        && !worktree::tracked_local(path.parent()?.parent()?, signal)?
+        && !super::local_tracking(path.parent()?.parent()?, signal)?
             .unwrap_or_else(|| doc.get("environment").and_then(|v| v.as_str()) == Some("local"))
     {
         "default.local"
@@ -88,7 +88,11 @@ pub(crate) fn audit_layers(
         if !name.starts_with("hack.env.") || !name.ends_with(".yaml") {
             continue;
         }
-        let key = key.get_or_init(|| keys::Request::default().resolve(root, signal).flatten());
+        let key = key.get_or_init(|| {
+            keys::Request::for_read(root)
+                .resolve(root, signal)
+                .flatten()
+        });
         match inspect(&dir.join(name), key.as_ref(), signal) {
             None => out.failures += 1,
             Some(c) => {

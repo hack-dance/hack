@@ -1077,8 +1077,10 @@ async function composePluginMissingStep(run: FirstRun): Promise<void> {
 }
 
 async function globalSetup(run: FirstRun): Promise<boolean> {
+  // A fresh host can have diagnostic findings. A missing executable (127)
+  // or a command that cannot start (126) never completed that audit.
   await run.step("2 doctor (fresh)", ["doctor"], (r) => ({
-    ok: "info",
+    ok: r.exit === 0 || r.exit === 1 ? "info" : false,
     note: `exit ${r.exit}`,
   }));
   await run.step(

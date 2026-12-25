@@ -110,7 +110,7 @@ fn describe(
         }
         (input, target)
     };
-    let version = if project {
+    let version = if project || !bins.probe_clients {
         bins.project_version(&target, cmd.search)
     } else {
         bins.version(&input, &target, cmd.search)

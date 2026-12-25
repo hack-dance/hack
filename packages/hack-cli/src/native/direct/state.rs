@@ -111,7 +111,10 @@ impl Start<'_> {
         let retained = store.run()?.clone();
         match retained.direct.phase {
             Phase::Running => return Some(Admission::Resume(retained)),
-            Phase::Starting => return None,
+            Phase::Starting => {
+                store.interrupted();
+                return None;
+            }
             Phase::Reserving => {
                 self.enroll(store, &retained)?;
                 store.publish(self.lock, idle(&retained))?;
@@ -224,12 +227,13 @@ pub(super) fn stop_guest(
         }
     }
     client.status(store, run)?;
-    let result: Status = client.request_checked(store, run, "down", Details::default(), || {
-        if let Some(owner) = owner {
-            owner.check()?;
-        }
-        lock.check()
-    })?;
+    let result: Status =
+        client.request_checked(store, run, "down", Details::default(), Some(lock), || {
+            if let Some(owner) = owner {
+                owner.check()?;
+            }
+            lock.check()
+        })?;
     result.check(run)?;
     if result.phase != "idle" {
         return None;
@@ -272,10 +276,16 @@ pub(super) fn down(
     hooks: &crate::compose::NativeHooks,
 ) -> Option<Result<Stopped, crate::compose::HookFailure>> {
     let mut lock = store.acquire_for(client.signal)?;
+    if !hooks.is_empty() {
+        lock.uncover()?;
+    }
     let run = store.run()?.clone();
     client.check(store)?;
     let token = match run.direct.phase {
-        Phase::Reserving => return None,
+        Phase::Reserving => {
+            store.interrupted();
+            return None;
+        }
         Phase::Idle => {
             if run.host_processes.is_some()
                 && retire_processes(client, store, &lock, hooks).is_none()

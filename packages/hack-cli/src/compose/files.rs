@@ -162,11 +162,11 @@ pub(super) fn browse(cmd: &Invocation, project: Project) -> Option<io::Result<Ex
         operation: if cmd.path == "files cat" { "cat" } else { "ls" },
         signal,
     };
-    let selected = Selection::prepare(cmd, project, signal)?;
+    let selected = Selection::prepare(cmd, project, signal);
     if let Some(code) = interrupted_exit(signal) {
         return Some(Ok(code));
     }
-    let result = selected.and_then(|s| request.read(s));
+    let result = selected?.and_then(|s| request.read(s));
     if let Some(code) = interrupted_exit(signal) {
         return Some(Ok(code));
     }

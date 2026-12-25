@@ -356,6 +356,20 @@ fn collect_names(dir: &Path, inherited: bool, names: &mut BTreeSet<String>) -> O
     Some(())
 }
 
+fn nested_compose(root: &Path) -> bool {
+    inputs::absent(&root.join(".git")) && !inputs::absent(&root.join(".hack/docker-compose.yml"))
+}
+
+// Use the same tracked overlay as Compose at a nested project. Authored
+// projects follow the compiler's exact-root rule.
+fn local_tracking(root: &Path, signal: &AtomicUsize) -> Option<Option<bool>> {
+    if nested_compose(root) {
+        Some(worktree::project_local_role(root, signal)?.tracked)
+    } else {
+        worktree::tracked_local(root, signal)
+    }
+}
+
 pub(super) fn editor_local(root: &Path, signal: &AtomicUsize) -> Option<bool> {
     let path = root.join(".hack/hack.env.local.yaml");
     if inputs::absent(&path) {
@@ -364,7 +378,7 @@ pub(super) fn editor_local(root: &Path, signal: &AtomicUsize) -> Option<bool> {
     if !path.symlink_metadata().ok()?.is_file() {
         return None;
     }
-    if let Some(tracked) = worktree::tracked_local(root, signal)? {
+    if let Some(tracked) = local_tracking(root, signal)? {
         return Some(tracked);
     }
     let text = inputs::document(&path)??;
@@ -383,7 +397,7 @@ fn legacy_local(root: &Path, signal: &AtomicUsize) -> Option<bool> {
     if !path.symlink_metadata().ok()?.is_file() {
         return None;
     }
-    if let Some(tracked) = worktree::tracked_local(root, signal)? {
+    if let Some(tracked) = local_tracking(root, signal)? {
         return Some(tracked);
     }
     let text = inputs::document(&path)??;

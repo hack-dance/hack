@@ -236,15 +236,23 @@ impl Report {
     }
 }
 
+fn plan(cmd: &Invocation, signal: &AtomicUsize) -> Option<(Selection, Vec<Candidate>)> {
+    let selected = Selection::read(cmd, signal)?;
+    let files = collect(&selected)?;
+    (Selection::read(cmd, signal)? == selected).then_some((selected, files))
+}
+
 // Warnings use a per-project stamp. Do not unlink another writer's lock.
 pub fn repair(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
     if !cmd.only(&["path", "project", "json", "no-interactive"]) {
         return None;
     }
     let signals = QuitSignals::listen().ok()?;
-    let selected = Selection::read(cmd, &signals.status)?;
-    let files = collect(&selected)?;
-    (Selection::read(cmd, &signals.status)? == selected).then_some(())?;
+    let prepared = plan(cmd, &signals.status);
+    if let Some(code) = crate::process::interrupted_exit(&signals.status) {
+        return Some(Ok(code));
+    }
+    let (selected, files) = prepared?;
     let mut report = Report {
         project: selected.name.clone(),
         ..Default::default()

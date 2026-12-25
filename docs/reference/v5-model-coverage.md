@@ -148,6 +148,7 @@ suite or the integration tests.
 | Native Compose storage holder read while other containers and volumes are created or removed on the same engine: a listed container removed before its inspect, a list that differs at the close, a new holder of the selected volume, an engine that never holds still | [native-storage-holder-read](../../tests/models/tla/native-storage-holder-read/HolderRead.tla): `Safe` (an accepted read comes from one attempt whose containers were all present from its first list to its second, and names every holder among them) and `Bounded`, 217 states ([state chart](../diagrams/native-storage-holder-read.svg)). `negative` keeps the holders read in a discarded attempt and returns a new holder unread. `refusal-reachable` and `repeat-accepted-reachable` show that both the bounded refusal and an accepted repeat occur. | `observeNativeComposeStorageDockerTarget` repeats the whole read up to `NATIVE_COMPOSE_STORAGE_INVENTORY_ATTEMPTS` times and keeps nothing from a discarded attempt; a change to the selected volume, another engine, an unadmitted holder or an inspect failure with an unchanged list refuses at once. `native-compose-storage-witness-docker.test.ts` covers each case and the named refusal `engine-inventory-changed`; `native-compose-storage-engine-churn-command.test.ts` runs saved `exec` while another container comes and goes and checks that nothing is left pending. | One selected volume, one admitted holder, two other containers (one mounts the volume), three attempts. The model treats each list and each inspect as atomic and container IDs as never reused. It omits volumes other than the selected one, the carrier and the helper journal: a refusal after the helper intent is written still leaves the project pending. A holder that mounts the volume and is removed before a complete attempt is not observed, as before this change for one removed before the read began. Real engine timing is not modelled. |
 | Transport of a native Compose routing or ownership read: the Docker CLI, or one Engine API request on the socket that the CLI's selection names; an explicit Unix `DOCKER_HOST`, a Docker context, a selection or socket that changes during the command, a failed version read, a failed direct request | [native-engine-read-transport](../../tests/models/tla/native-engine-read-transport/EngineReads.tla): `SameEngine` (a direct request reaches the engine the Docker CLI dials), `VersionCurrent` (it carries the API version the CLI negotiated under the current binding) and `NoFallback` (a read that sent a direct request is never completed by the CLI), 1,536 states ([state chart](../diagrams/native-engine-read-transport.svg)). `negative` trusts a Docker context without a comparison and sends a request to another engine. `one-table` keeps one admission and version entry for every binding and sends a request with a stale version. `fallback` runs a failed direct read again on the CLI. `direct-context-reachable` and `cli-kept-reachable` show that a context selection does reach the direct transport and that the CLI is still used. | `createNativeComposeEngineAdmissions` keys admission by the exact binding and trusts a context only after an equal engine-ID comparison; `createNativeComposeEngineReads` reads the API version once per binding through the CLI and never falls back after a request. `native-compose-engine-reads.test.ts` covers the plans, rows, version read, trust rule and refusals against real Unix sockets; `native-compose-engine-reads-cli.test.ts` (opt-in, run in CI) compares every planned read with the installed Docker CLI's requests and rows on a fake engine. | Two engines, two bindings, two reads. The binding check and the request it guards are one step. The model leaves out the requests themselves, the row rendering, the deadline and the output budget, and takes an explicit Unix host as naming one socket for both transports. Compatibility with a real engine release is measured separately. |
 | Native Compose readiness reread after a stalled Docker request | **Coverage gap:** no maintained model of Docker response timing | `waitNativeComposeStartupOwned` discards the timed-out scan and reacquires the complete proof before accepting readiness. `native-compose-endpoint-settlement-command.test.ts` holds one, two or all probe children and verifies a fresh inventory after each stalled inspection, a slow first scan, retained uncertainty, a single Compose start and explicit stop recovery. `native-compose-engine-reads.test.ts` covers a slow direct inspection and a timeout inside the retry reserve. `native-compose-readiness-bounds.test.ts` covers a fractional storage-adjusted deadline and a late owned observation, plus immediate incomplete startup on a verified terminal job exit. `native-compose-completion.test.ts` excludes stale, restarting and noncanonical workloads from that outcome. | One timeout can trigger a fresh scan per readiness wait. Only two consecutive `container inspect` timeouts allow a second fresh scan. Reserving up to two seconds (at most a third of the remaining time) can interrupt an otherwise successful retry. The final scan must independently prove ownership and readiness. Scans use the remaining whole milliseconds in the phase budget (up to 60 seconds each). Only an owner-issued timeout allows this retry. Docker scheduling, progress and response consistency are external assumptions. The live repeated fixture covers real endpoint settlement separately. |
+| Preview launcher and foreground interrupts | **Coverage gap:** no maintained model covers the installed launcher or descriptor inheritance. | [Launcher tests](../../tests/prerelease-linux.test.ts) check that the CLI keeps the launcher PID and shared lock. [Rust PTY tests](../../packages/hack-cli/tests/compose_lifecycle/lease.rs) check one interrupt, lock transfer to the compatibility process and release on exit. | The PTY uses a simulated Compose client. The [live scenario](../../tests/e2e/scenarios/compose-foreground-signal.ts) checks both containers after a process group interrupt. |
 | Compose detached startup: short job exits before observation; old completed container replaced between samples | **Coverage gap:** no maintained model of external Docker observation consistency | `waitForComposeStartupState` corroborates identities and classifies only the latest snapshot within the remaining start budget. `compose-startup-state.test.ts` covers sub-second interleavings, replacement, failure and deadline; `project-up-startup-state.test.ts` replays the Compose/Docker boundary. `compose-short-oneshot` checks real repeated replacement and sub-second exit zero | Assumes Docker listings eventually describe current containers; two matching identity listings cannot prevent replacement after the final read. Unit bounds are one job, two identities and a 1 s virtual budget. Real-project acceptance and Docker CI remain separate gates. |
 | Native Compose route inventory while other containers are created or removed on the same engine: a listed container removed before its inspect, a foreign container that claims a selected hostname, an engine that loses a listed container on every attempt | [native-route-inventory-read](../../tests/models/tla/native-route-inventory-read/RouteInventory.tla): `Safe` (a foreign container that claims a hostname and is present from the first list on is never passed over) and `Bounded`, 1,238 states ([state chart](../diagrams/native-route-inventory-read.svg)). `negative` counts a failed inspect as a completed pass and accepts beside such a container. `refusal-reachable` and `repeat-accepted-reachable` show that both the bounded refusal and an accepted repeat occur. | `assertNativeComposeRouteInventory` lists again after a failed inspect and starts the pass again on the new list when a listed container is gone, up to `NATIVE_COMPOSE_ROUTE_INVENTORY_ATTEMPTS` inspects for one pass; a failed inspect with every listed container still present refuses. `native-compose-route-inventory.test.ts` covers the removed container, a collision beside it, the unchanged list and the bound, with the exact Docker calls of each. | Two passes, three other containers (one claims a hostname), three attempts. The model treats each list and each inspect as atomic and container IDs as never reused. It omits batches, the owned-generation and retirement rules, the hostname claims and the proxy checks. A container that claims a hostname and is removed before a complete inspect is not observed, as before this change for one removed before the pass began. Real engine timing is not modelled. |
 | Native Compose routing checks of `hack up` and `hack restart` for a routed project, in every shape (storage, a build, an after hook), with the two checks that stand on the routing check directly before them | [native-route-check-schedule](../../tests/models/tla/native-route-check-schedule/RouteChecks.tla): `EffectsGuarded` (every effect has a routing check between it and the effect before it), `ReuseFollowsCheck` (a check is left out only when a routing check was made since the last effect) and `ReuseOnlyThere` (only the arming check and the first finalization pass are ever left out), 168 states ([state chart](../diagrams/native-route-check-schedule.svg)). `negative` leaves the arming check out in every shape, and the claim records that effects may follow straight after storage enrollment. `record-kept` keeps the verified-transition record with an after hook and past its first use, and the hook runs with no routing check since its saved intent. `guard-reuse-reachable` and `transition-reuse-reachable` show that both checks are left out in some shape. | `nativeComposeAdjacentRouteChecks` decides both from the prepared command: `armFollowsGuard` without storage and without a build, and a one-use record of the verified transition that is set only without an after hook. `markEffectsPossible({ guarded })` and `preparedEffectOwnership` apply them. `native-compose-adjacent-route-checks.test.ts` covers the decision in all eight shapes and the one use; `native-compose-route-owner.test.ts` covers arming with and without the caller's guard, and that a refused guard never reaches arming. | One command, one build, one after hook; the steps run in the order of the source and never fail. An effect is a child on the engine or a durable write by the command. The model omits what a check reads, the storage witness proofs inside a guard, the ownership reads, `hack run` and `hack down`, and other writers on the engine. The source is stricter than the model needs for a project with a build, whose build ends with a guard. The access check's own reads of the ingress binding are covered by `native-compose-proxy-probe.test.ts`, not by the model. |
@@ -177,6 +178,7 @@ suite or the integration tests.
 | Recording a native stop during activity log rotation | [cli-activity](../../tests/models/tla/cli-activity/COVERAGE.md) checks handler selection, an unchanged result, private appends and at most one retained copy across two rotations. | [Down](../../packages/hack-cli/src/activity/lifecycle.rs) and [append tests](../../packages/hack-cli/src/activity/append.rs) cover handoff, lock contention and a retired file. | The model assumes cooperative writers and accurate file identity. It does not prove crash durability. |
 | A native-format `down` observes an empty store or contacts one live owner | [cli-stop](../../tests/models/tla/cli-stop/COVERAGE.md) checks fresh selection, cancellation, single dispatch, acknowledgment and retirement. | [Stop::run](../../packages/hack-cli/src/authored/down.rs), [Selection::live_stop](../../packages/hack-cli/src/saved/live_stop.rs) and the [transport tests](../../packages/hack-cli/src/authored/down/transport.rs) cover identity, replacement and an incomplete reply. | The model assumes a truthful owner and successful directory checks. Hook takeover and recovery stay outside this client. |
 | Detached command on an existing Direct VM | [cli-direct-background](../../tests/models/tla/cli-direct-background/COVERAGE.md) checks the run, input frame, private journal publication, single dispatch and slot retention. | [Private input](../../packages/hack-cli/src/background/direct.rs), [supervisor](../../packages/hack-cli/src/background/supervisor.rs) and [installed workflow](../../packages/hack-cli/tests/direct_project/background.rs) | 276 states. Guest termination after a host cancellation is unconfirmed. |
+| A command that is killed while it holds a Direct VM project | [cli-direct-lock](../../tests/models/tla/cli-direct-lock/COVERAGE.md) checks that no two frontends change a project at once, that only a proven dead owner's lock is removed, that no kill strands a covered lock, and that it can always be settled. | [Claim](../../packages/hack-cli/src/saved/claim.rs) holds the kernel lock and the mark. [Settling](../../packages/hack-cli/src/saved/direct.rs) removes them. Tests there kill a real owner, also at 60 moments of taking and releasing the lock, keep the claim of a request that survives, reject a valid mark that was copied from another lock, refuse a reader of an earlier generation, refuse a swap between reading and locking, and refuse 12 other kinds of unproven lock. The runtime and its VMM command [share the lock](../../packages/runtime-core/src/provider/claim.rs) until they exit, and a VM worker never inherits it. | Authored projects, lifecycle commands and locks from older builds stay for a person to resolve. The model does not cover a reboot or a file system shared by two hosts, where the boot identity in the mark refuses. |
 | A second CLI resumes a routed Direct VM | [cli-direct-resume](../../tests/models/tla/cli-direct-resume/COVERAGE.md) checks the lease and route claims at dispatch, one request and the same listener at readiness. A recorded release invalidates the lease even before file removal. | [Resume](../../packages/hack-cli/src/native/https/client/direct.rs) pins the original owner. The [installed handoff test](../../packages/hack-cli/tests/direct_project/authored.rs) checks both the old and new response across a rejected and a valid restart. | Listener identity and TLS require a live check. |
 | Project dashboard authorization, quit and child ownership | [cli-dashboard](../../tests/models/tla/cli-dashboard/COVERAGE.md) checks one action, a fresh project and service match for scoped commands, Direct VM shell admission after rechecking the checkout, restoration before waiting, signal forwarding and both pipe closures | [Dashboard](../../packages/hack-cli/src/tui/mod.rs), [Task](../../packages/hack-cli/src/process.rs) and the [PTY regressions](../../packages/hack-cli/tests/dashboard.rs) | 713 states. Signals can coalesce. A terminal restore can fail. A running action may never exit. |
 | CLI process exit: held work registered before or while waiting, buffered stdout/stderr at exit | [cli-process-exit](../../tests/models/tla/cli-process-exit/ProcessExit.tla): `NoExitWithPendingHold`, `NoLostOutput`; `negative` (one snapshot, no re-check) fails at `SnapshotSettled`, `no-end` (`write("", cb)` instead of `end`) fails at `Exit` | `src/lib/process-exit.ts` (`holdProcessUntil`, `exitWhenDone`) called from `index.ts`; holds in the MCP server, foreground daemon and command timings. `tests/process-exit.test.ts` walks both witnesses against real child processes (a hold added while settling; 2 MiB through a pipe after a pending 30 s timer) | Three holds, 298 states at depth 11. Not covered: whether every command that outlives `runCli` registers a hold (an audit, not a model property), and a reader that never drains (the exit then waits, as the event loop did before). Native detached start's `cancel` send is awaited with a 5 s bound in source, outside the model. |
@@ -238,15 +240,17 @@ volume containing known data before enabling this change.
 
 ## Maintained finite instances
 
-Bounds below are reviewed registry contracts, not claims of universal proof. A
-control count includes the positive/negative pair and additional configurations;
-liveness/reachability controls have their own documented assumptions.
+The runner defines 1,378 configurations across 152 models. The state count
+covers each model's main positive configuration. Some rows also give counts
+for named configurations with different bounds. The last column includes all
+positive, negative and reachability checks. The results apply only within the
+assumptions and bounds of each configuration.
 
 | Model | Positive distinct states | Configurations |
 | --- | ---: | ---: |
 | [candidate-selection](../../tests/models/tla/candidate-selection/COVERAGE.md) | 138 | 5 |
 | [cli-dashboard](../../tests/models/tla/cli-dashboard/CliDashboard.tla) | 713 | 20 |
-| [cli-authored-environment](../../tests/models/tla/cli-authored-environment/CliAuthoredEnvironment.tla) | 2,052 | 48 |
+| [cli-authored-environment](../../tests/models/tla/cli-authored-environment/CliAuthoredEnvironment.tla) | 2,254 | 53 |
 | [cli-authored-selection](../../tests/models/tla/cli-authored-selection/CliAuthoredSelection.tla) | 2473 | 30 |
 | [cli-command-timings](../../tests/models/tla/cli-command-timings/CliCommandTimings.tla) | 444 | 13 |
 | [cli-authored-owner](../../tests/models/tla/cli-authored-owner/CliAuthoredOwner.tla) | 986 | 55 |
@@ -267,10 +271,21 @@ liveness/reachability controls have their own documented assumptions.
 | [cli-activity](../../tests/models/tla/cli-activity/CliActivity.tla) | 129 | 7 |
 | [cli-stop](../../tests/models/tla/cli-stop/CliStop.tla) | 53 | 10 |
 | [update-backups](../../tests/models/tla/update-backups/COVERAGE.md) | 152 | 6 |
+| [native-upgrade-home](../../tests/models/tla/native-upgrade-home/UpgradeHome.tla) | 219 | 3 |
+| [candidate-engine](../../tests/models/tla/candidate-engine/CandidateEngine.tla) | 204 | 5 |
 | [project-prerequisites](../../tests/models/tla/project-prerequisites/ProjectPrerequisites.tla) | 13 | 2 |
+| [autostart-start-stop](../../tests/models/tla/autostart-start-stop/StartStop.tla) | 41 | 2 |
 | [lifecycle-supervisor](../../tests/models/tla/lifecycle-supervisor/LifecycleSupervisor.tla) | 426 | 4 |
-| [lifecycle-controller](../../tests/models/tla/lifecycle-controller/LifecycleController.tla) | 21 | 2 |
+| [env-migration](../../tests/models/tla/env-migration/Migration.tla) | 74 | 3 |
+| [upgrade-restore](../../tests/models/tla/upgrade-restore/Restore.tla) | 613 | 3 |
+| [interactive-session](../../tests/models/tla/interactive-session/Session.tla) | 459 | 5 |
+| [interactive-envelope](../../tests/models/tla/interactive-envelope/Envelope.tla) | 15 | 2 |
+| [lifecycle-controller](../../tests/models/tla/lifecycle-controller/LifecycleController.tla) | 21 | 3 |
 | [standard-engine](../../tests/models/tla/standard-engine/StandardEngine.tla) | 443 | 5 |
+| [native-pool-layout](../../tests/models/tla/native-pool-layout/PoolLayout.tla) | 38 | 2 |
+| [interrupted-pool-create](../../tests/models/tla/interrupted-pool-create/InterruptedCreate.tla) | 8,164 | 9 |
+| [project-remote-selection](../../tests/models/tla/project-remote-selection/ProjectRemoteSelection.tla) | 11 | 3 |
+| [guest-execution](../../tests/models/tla/guest-execution/GuestAgent.tla) | 6,860 | 6 |
 | [direct-build](../../tests/models/tla/direct-build/DirectBuild.tla) | 584 | 20 |
 | [direct-pull](../../tests/models/tla/direct-pull/DirectPull.tla) | 542 | 15 |
 | [direct-rollback](../../tests/models/tla/direct-rollback/DirectRollback.tla) | 1,282 | 16 |
@@ -278,7 +293,10 @@ liveness/reachability controls have their own documented assumptions.
 | [step-store](../../tests/models/tla/step-store/StepStore.tla) | 1,082,240 | 12 |
 | [stat-keyed-hash](../../tests/models/tla/stat-keyed-hash/StatKeyedHash.tla) | 108,942 | 5 |
 | [adoption-candidate-pin](../../tests/models/tla/adoption-candidate-pin/CandidatePin.tla) | 474 | 7 |
-| [adoption-routing-reads](../../tests/models/tla/adoption-routing-reads/COVERAGE.md) | 6,253 | 32 |
+| [adoption-routing-reads](../../tests/models/tla/adoption-routing-reads/COVERAGE.md) | 6,245 | 33 |
+| [native-image-archive-budget](../../tests/models/tla/native-image-archive-budget/ArchiveBudget.tla) | 168 | 2 |
+| [native-image-batch](../../tests/models/tla/native-image-batch/ImageBatch.tla) | 3,233 | 2 |
+| [native-image-presence](../../tests/models/tla/native-image-presence/ImagePresence.tla) | 7,712 | 6 |
 | [native-finish-copy](../../tests/models/tla/native-finish-copy/FinishCopy.tla) | 176 | 9 |
 | [executable-digest-cache](../../tests/models/tla/executable-digest-cache/DigestCache.tla) | 1,943 | 2 |
 | [native-status-start](../../tests/models/tla/native-status-start/StatusStart.tla) | 110 | 2 |
@@ -290,6 +308,7 @@ liveness/reachability controls have their own documented assumptions.
 | [native-route-publication](../../tests/models/tla/native-route-publication/RoutePublication.tla) | 210 | 9 |
 | [native-route-lease](../../tests/models/tla/native-route-lease/COVERAGE.md) | 470 | 11 |
 | [native-route-hooks](../../tests/models/tla/native-route-hooks/COVERAGE.md) | 42 | 9 |
+| [bridge-slots](../../tests/models/tla/bridge-slots/BridgeSlots.tla) | 674 | 5 |
 | [native-image-resolve](../../tests/models/tla/native-image-resolve/COVERAGE.md) | 125 | 6 |
 | [native-owner-report](../../tests/models/tla/native-owner-report/COVERAGE.md) | 32 | 6 |
 | [shutdown-rebase](../../tests/models/tla/shutdown-rebase/ShutdownRebase.tla) | 43 | 3 |
@@ -309,13 +328,13 @@ liveness/reachability controls have their own documented assumptions.
 | [native-foreground-down-hooks](../../tests/models/tla/native-foreground-down-hooks/DownHooks.tla) | 1,288 | 8 |
 | [bridge-batch](../../tests/models/tla/bridge-batch/COVERAGE.md) | 14,674 | 8 |
 | [native-route-stop](../../tests/models/tla/native-route-stop/Stop.tla) | 202 | 6 |
-| [native-route-lookup](../../tests/models/tla/native-route-lookup/RouteLookup.tla) | 498 | 4 |
+| [native-route-lookup](../../tests/models/tla/native-route-lookup/RouteLookup.tla) | 498 | 5 |
 | [registry-writer](../../tests/models/tla/registry-writer/RegistryWriter.tla) | 7,721 | 2 |
 | [absent-publication-recovery](../../tests/models/tla/absent-publication-recovery/Absent.tla) | 247 | 5 |
 | [missing-publication-lock](../../tests/models/tla/missing-publication-lock/MissingLock.tla) | 96 | 7 |
 | [shared-https-lifetime](../../tests/models/tla/shared-https-lifetime/SharedHttps.tla) | 64 | 2 |
 | [previous-boot-shared-https](../../tests/models/tla/previous-boot-shared-https/ArchiveHttps.tla) | 92 | 4 |
-| [shared-https-instances](../../tests/models/tla/shared-https-instances/ArchiveInstances.tla) | 26 | 4 |
+| [shared-https-instances](../../tests/models/tla/shared-https-instances/ArchiveInstances.tla) | 26 | 5 |
 | [native-authored-killed-recovery](../../tests/models/tla/native-authored-killed-recovery/KilledRecovery.tla) | 131 | 7 |
 | [native-startup-owner](../../tests/models/tla/native-startup-owner/COVERAGE.md) | 1720 | 13 |
 | [native-failed-start-retry](../../tests/models/tla/native-failed-start-retry/FailedStartRetry.tla) | 115 | 4 |
@@ -324,10 +343,13 @@ liveness/reachability controls have their own documented assumptions.
 | [monitor-pipes](../../tests/models/tla/monitor-pipes/MonitorPipes.tla) | 213 | 5 |
 | [direct-peers](../../tests/models/tla/direct-peers/DirectPeers.tla) | 91 | 8 |
 | [native-restart-in-place](../../tests/models/tla/native-restart-in-place/RestartInPlace.tla) | 214 | 6 |
+| [native-start-lock-wait](../../tests/models/tla/native-start-lock-wait/LeaseWait.tla) | 31 | 18 |
+| [native-command-lease](../../tests/models/tla/native-command-lease/CommandLease.tla) | 74 | 29 |
 | [stopped-pool-startup](../../tests/models/tla/stopped-pool-startup/Resume.tla) | 71 | 3 |
 | [pool-start-admission](../../tests/models/tla/pool-start-admission/PoolStart.tla) | 220,686 | 28 |
 | [multi-root-share](../../tests/models/tla/multi-root-share/Shares.tla) | 55 | 5 |
 | [dependency-rebind](../../tests/models/tla/dependency-rebind/Rebind.tla) | 21 | 10 |
+| [config-draft](../../tests/models/tla/config-draft/ConfigDraft.tla) | 2,702 | 6 |
 | [dependency-auto-refresh](../../tests/models/tla/dependency-auto-refresh/AutoRefresh.tla) | 141 | 2 |
 | [relay-lifecycle-barrier](../../tests/models/tla/relay-lifecycle-barrier/Barrier.tla) | 1,590 | 2 |
 | [relay-authorization](../../tests/models/tla/relay-authorization/Authorization.tla) | 7 | 2 |
@@ -338,35 +360,44 @@ liveness/reachability controls have their own documented assumptions.
 | [publication-journal](../../tests/models/tla/publication-journal/Journal.tla) | 50 | 2 |
 | [publication](../../tests/models/tla/publication/Publication.tla) | 16 | 2 |
 | [per-service-publication](../../tests/models/tla/per-service-publication/COVERAGE.md) | 811 | 4 |
+| [loopback-port-publication](../../tests/models/tla/loopback-port-publication/LoopbackPort.tla) | 1,008 | 5 |
 | [fence-first](../../tests/models/tla/fence-first/First.tla) | 24 | 2 |
 | [fence-pending](../../tests/models/tla/fence-pending/Fence.tla) | 7 | 2 |
 | [relay-staging](../../tests/models/tla/relay-staging/Stage.tla) | 9 | 2 |
 | [service-restart-policy](../../tests/models/tla/service-restart-policy/RestartPolicy.tla) | 134 | 6 |
 | [relay-fence](../../tests/models/tla/relay-fence/RelayFence.tla) | 16 | 2 |
 | [pool-emulation](../../tests/models/tla/pool-emulation/Emulation.tla) | 13 | 3 |
+| [targeted-start](../../tests/models/tla/targeted-start/TargetedStart.tla) | 1,229 | 4 |
 | [native-down-lost-frontend](../../tests/models/tla/native-down-lost-frontend/DownLostFrontend.tla) | 57 | 4 |
-| [native-authored-lost-frontend](../../tests/models/tla/native-authored-lost-frontend/AuthoredLostFrontend.tla) | 112 (`positive`); 115 (`positive-no-hooks`); 61 (`old-owner`) | 13 |
-| [native-warmup-window](../../tests/models/tla/native-warmup-window/COVERAGE.md) | 272 (`WarmupWindow`); 9 (`ServingExit`, `serving-exit`) | 17 |
+| [native-authored-lost-frontend](../../tests/models/tla/native-authored-lost-frontend/AuthoredLostFrontend.tla) | 224 (`positive`), 230 (`positive-no-hooks`), 122 (`old-owner`) | 15 |
+| [native-warmup-window](../../tests/models/tla/native-warmup-window/COVERAGE.md) | 272 (`positive`), 510 (`long-stop`), 9 (`serving-exit`) | 17 |
 | [native-pool-stop](../../tests/models/tla/native-pool-stop/PoolStop.tla) | 210 | 32 |
 | [detached-pool-watch](../../tests/models/tla/detached-pool-watch/DetachedPoolWatch.tla) | 53 | 3 |
 | [foreground-pool-watch](../../tests/models/tla/foreground-pool-watch/ForegroundPoolWatch.tla) | 117 | 3 |
-| [foreground-loss-recovery](../../tests/models/tla/foreground-loss-recovery/ForegroundLossRecovery.tla) | 20 | 6 |
+| [foreground-loss-recovery](../../tests/models/tla/foreground-loss-recovery/ForegroundLossRecovery.tla) | 752 | 18 |
 | [native-run-mapping-release](../../tests/models/tla/native-run-mapping-release/MappingRelease.tla) | 21 | 3 |
 | [native-compose-engine](../../tests/models/tla/native-compose-engine/ComposeEngine.tla) | 84 | 9 |
 | [native-compose-remove-data](../../tests/models/tla/native-compose-remove-data/RemoveData.tla) | 69 | 7 |
 | [recovery-archive-bound](../../tests/models/tla/recovery-archive-bound/ArchiveBound.tla) | 75 | 2 |
 | [start-graph](../../tests/models/tla/start-graph/COVERAGE.md) | 1,656,372 + 81,534 two-boot | 10 |
 | [probe-readiness](../../tests/models/tla/probe-readiness/ProbeReadiness.tla) | 175,757 | 7 |
-| [native-build-base-scheduling](../../tests/models/tla/native-build-base-scheduling/BaseScheduling.tla) | 12 | 2 |
+| [native-build-base-scheduling](../../tests/models/tla/native-build-base-scheduling/BaseScheduling.tla) | 12 | 3 |
 | [native-build-alias](../../tests/models/tla/native-build-alias/BuildAlias.tla) | 23 | 5 |
-| [native-build-batch](../../tests/models/tla/native-build-batch/BuildBatch.tla) | 296 | 2 |
+| [native-keeper-reclaim](../../tests/models/tla/native-keeper-reclaim/KeeperReclaim.tla) | 5 | 2 |
+| [native-build-batch](../../tests/models/tla/native-build-batch/BuildBatch.tla) | 296 | 3 |
 | [native-build-retention](../../tests/models/tla/native-build-retention/BuildRetention.tla) | 6,181 | 4 |
+| [host-root-retirement](../../tests/models/tla/host-root-retirement/HostRootRetirement.tla) | 18 | 2 |
 | [runtime-service](../../tests/models/tla/runtime-service/RuntimeService.tla) | 1,006,849 | 11 |
 | [shared-helper-instance](../../tests/models/tla/shared-helper-instance/Instance.tla) | 7,649 | 11 |
 | [restore-history](../../tests/models/tla/restore-history/RestoreHistory.tla) | See named result contract | 2 |
 | [graph-admission](../../tests/models/tla/graph-admission/Admission.tla) | See named result contract | 2 |
 | [balloon-reuse](../../tests/models/tla/balloon-reuse/BalloonReuse.tla) | See named result contract | 2 |
 | [global-logging-optin](../../tests/models/tla/global-logging-optin/LoggingOptIn.tla) | 1,014 | 6 |
+| [cli-compose-hooks](../../tests/models/tla/cli-compose-hooks/CliComposeHooks.tla) | 196 | 18 |
+| [cli-direct-background](../../tests/models/tla/cli-direct-background/CliDirectBackground.tla) | 276 | 11 |
+| [cli-direct-resume](../../tests/models/tla/cli-direct-resume/CliDirectResume.tla) | 122 | 11 |
+| [cli-direct-lock](../../tests/models/tla/cli-direct-lock/CliDirectLock.tla) | 471,286 (`positive`), 431,233 (`generations`) | 12 |
+| [cli-direct-project](../../tests/models/tla/cli-direct-project/CliDirectProject.tla) | 2,450 | 42 |
 | [cli-process-exit](../../tests/models/tla/cli-process-exit/ProcessExit.tla) | 298 | 3 |
 | [ingress-address-record](../../tests/models/tla/ingress-address-record/IngressRecord.tla) | 922,875 | 4 |
 

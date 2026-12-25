@@ -26,11 +26,14 @@ impl Startup {
         requested: &[&str],
         project: &str,
         signal: &AtomicUsize,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, Error>> {
         ordinary(selection)?;
         let generated = metadata::render(selection, project)?.prepare(selection)?;
         let internal = Internal::prepare(selection)?;
-        let references = References::prepare(selection)?;
+        let references = match References::prepare(selection)? {
+            Ok(references) => references,
+            Err(error) => return Some(Err(error)),
+        };
         let mut current: ServiceValues = requested
             .iter()
             .map(|name| (name.to_string(), Values::new()))
@@ -52,7 +55,7 @@ impl Startup {
             file.ready()?;
         }
         internal.recheck(selection)?;
-        Some(Self {
+        Some(Ok(Self {
             cache: Cache::prepare(
                 selection,
                 requested,
@@ -66,7 +69,7 @@ impl Startup {
             foreground: None,
             exclude,
             current,
-        })
+        }))
     }
     pub fn remote(
         &mut self,

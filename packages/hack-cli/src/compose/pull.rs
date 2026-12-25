@@ -48,8 +48,9 @@ pub fn pull(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
             signal,
         )?;
         let globals = env.compose_globals(signal)?;
-        let bindings =
-            Bindings::for_project(&env, &globals, None, |_, _, _| Some(()))?.checked()?;
+        let bindings = Bindings::for_project(&env, &globals, None, |_, _, _| Some(()))?
+            .checked()?
+            .ok()?;
         let client = Client {
             cwd: &project.dir,
             globals: &bindings,

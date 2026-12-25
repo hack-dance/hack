@@ -30,8 +30,10 @@ pub(crate) fn caddy(signal: &AtomicUsize) -> Option<String> {
         globals: &Default::default(),
         signal,
     };
-    let inspect =
-        |args: &[&str]| Task::inspect(&mut client.helper(args), signal, Duration::from_secs(5));
+    let inspect = |args: &[&str]| {
+        let mut command = crate::host::Program::isolated(&client.helper(args))?;
+        Task::inspect(&mut command, signal, Duration::from_secs(5))
+    };
     let listed = inspect(&[
         "ps",
         "-q",
@@ -310,7 +312,13 @@ pub fn open(cmd: &Invocation) -> Option<Outcome> {
         return None;
     }
     let json = cmd.flag("json");
-    let instance = Instance::select(cmd, &project, doc, signal)?;
+    let select = || Instance::select(cmd, &project, doc, signal);
+    let instance = select();
+    if let Some(code) = interrupted_exit(signal) {
+        return Some(Ok(code));
+    }
+    let instance = instance?;
+    let current = || project.unchanged() && select().as_ref() == Some(&instance);
     if target::engine(cmd, doc)? == Engine::Native {
         if let Some(message) = crate::native::platform_refusal() {
             return Some(output::failure(json, "E_UNSUPPORTED_PLATFORM", &message));
@@ -340,8 +348,8 @@ pub fn open(cmd: &Invocation) -> Option<Outcome> {
         && !hosts.contains(host)
         && service(&yaml, &instance, &hosts, "", host, &[])?.is_none()
     {
-        if !project.unchanged() || Instance::select(cmd, &project, doc, signal)? != instance {
-            return None;
+        if !current() {
+            return interrupted_exit(signal).map(Ok);
         }
         return crate::routes::external(
             &url,
@@ -394,8 +402,8 @@ pub fn open(cmd: &Invocation) -> Option<Outcome> {
         running.iter().map(|item| item.ports.as_str()),
         upstream.as_ref(),
     );
-    if !project.unchanged() || Instance::select(cmd, &project, doc, signal)? != instance {
-        return None;
+    if !current() {
+        return interrupted_exit(signal).map(Ok);
     }
     Route {
         url: &url,

@@ -11,6 +11,8 @@ mod intent;
 mod repository;
 #[path = "compose_project/shared.rs"]
 mod shared;
+#[path = "compose_project/size.rs"]
+mod size;
 #[path = "compose_project/supervised.rs"]
 mod supervised;
 use common::Fixture;
@@ -215,8 +217,7 @@ fn linked_command(f: &Fixture, copy: &std::path::Path, verb: &str) -> Command {
     c
 }
 
-#[test]
-fn git_hook_linked_start_reads_the_primary_project_key_only_from_this_checkout() {
+fn encrypted_checkout() -> (Fixture, std::path::PathBuf) {
     use std::{io::Write, process::Stdio};
 
     let project = fixture();
@@ -257,6 +258,241 @@ fn git_hook_linked_start_reads_the_primary_project_key_only_from_this_checkout()
         !text.contains("requested") && text.contains("secure"),
         "encrypted fixture"
     );
+    (f, copy)
+}
+
+#[test]
+fn nested_secret_edit_defers_before_consuming_input_or_changing_files() {
+    use std::{io::Write, process::Stdio};
+    let (f, _) = encrypted_checkout();
+    let root = f.path.join("apps/site");
+    let dir = root.join(".hack");
+    fs::create_dir_all(&dir).unwrap();
+    for name in [
+        "hack.config.json",
+        "docker-compose.yml",
+        "hack.env.default.yaml",
+    ] {
+        fs::copy(f.path.join(".hack").join(name), dir.join(name)).unwrap();
+    }
+    let primary = f.path.join(".hack.secret.key");
+    let exclude = f.path.join(".git/info/exclude");
+    fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    fs::write(&exclude, "/.hack.secret.key\n").unwrap();
+    let snapshot = || {
+        [
+            primary.clone(),
+            exclude.clone(),
+            f.path.join(".git/.hack.secret.key"),
+            root.join(".hack.secret.key"),
+            root.join(".gitignore"),
+            dir.join(".gitignore"),
+            dir.join("hack.env.default.yaml"),
+        ]
+        .map(|path| fs::read(path).ok())
+    };
+    let before = snapshot();
+    f.script(
+        "hack-cli-compat",
+        r#"
+echo called >> "$HOME/transfers"
+IFS= read -r value
+test "$value" = input-marker
+exit 42"#,
+    );
+    for (calls, explicit) in [(1, false), (2, true)] {
+        let mut cmd = f.cmd();
+        cmd.current_dir(&root).args([
+            "env",
+            "set",
+            "SECOND",
+            "--service",
+            "web",
+            "--secret",
+            "--value-stdin",
+        ]);
+        if explicit {
+            cmd.arg("--key-file").arg(&primary);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"input-marker\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(42), "explicit={explicit}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty());
+        assert_eq!(
+            fs::read_to_string(f.path.join("transfers"))
+                .unwrap()
+                .lines()
+                .count(),
+            calls
+        );
+        assert!(snapshot() == before);
+    }
+}
+
+#[test]
+fn git_hook_nested_primary_uses_repository_key_without_parent_layers() {
+    nested_start(false);
+}
+
+#[test]
+fn git_hook_nested_linked_project_uses_repository_key_without_parent_layers() {
+    nested_start(true);
+}
+
+fn nested_start(linked: bool) {
+    let (f, copy) = encrypted_checkout();
+    let checkout = if linked { &copy } else { &f.path };
+    let root = checkout.join("apps/site");
+    fs::create_dir_all(root.join(".hack")).unwrap();
+    for file in [
+        "hack.config.json",
+        "docker-compose.yml",
+        "hack.env.default.yaml",
+    ] {
+        let path = format!(".hack/{file}");
+        fs::copy(checkout.join(&path), root.join(path)).unwrap();
+    }
+    let rows = fs::read_to_string(checkout.join("rows"))
+        .unwrap()
+        .replace(checkout.to_str().unwrap(), root.to_str().unwrap());
+    fs::write(root.join("rows"), rows).unwrap();
+    fs::write(root.join("inventory"), "").unwrap();
+    // Repository keys are shared. Local layers require an exact project root.
+    fs::write(
+        f.path.join(".hack/hack.env.local.yaml"),
+        "version: 1\nsecretsprovider: project_key\nvalues:\n  web:\n    MODE: unrelated\n",
+    )
+    .unwrap();
+    let foreign = f.path.join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    repository::git(&foreign, &["init", "-q", "-b", "other", "--template="]);
+    let start = |verb| {
+        let mut c = linked_command(&f, &root, verb);
+        c.env("GIT_DIR", foreign.join(".git"))
+            .env("GIT_WORK_TREE", &foreign)
+            .env("HACK_RUNTIME_BACKEND", "compose")
+            .arg("--json");
+        c
+    };
+    // Key discovery must survive both the unlock and final read. The
+    // command runs with a different repository exported by its caller.
+    let env = |args: &[&str]| {
+        linked_command(&f, &root, "env")
+            .env("GIT_DIR", foreign.join(".git"))
+            .env("GIT_WORK_TREE", &foreign)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let value = env(&["get", "MODE", "--service", "web"]);
+    assert!(value.status.success() && value.stdout == b"requested");
+    assert!(value.stderr.is_empty());
+    let list = env(&["list", "--json", "--service", "web"]);
+    assert!(list.status.success());
+    let metadata: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    // The schema itself has an env_selection.requested field. Verify
+    // the selected entry is marked secret and no value was serialized.
+    let mode = &metadata["vars"][0];
+    assert_eq!(mode["key"], "MODE");
+    assert_eq!(mode["storage"]["kind"], "secret");
+    assert!(mode.get("value").is_none());
+    assert!(!metadata.to_string().contains(r#":"requested""#));
+    assert_eq!(metadata["key_state"], "ok");
+    assert_eq!(metadata["key_source"]["origin"], "primary_checkout");
+    assert!(!root.join("transfers").exists());
+    // An explicit unavailable source must never use the containing project.
+    let explicit = env(&[
+        "get",
+        "MODE",
+        "--service",
+        "web",
+        "--key-env",
+        "NO_SUCH_KEY",
+    ]);
+    assert!(!explicit.status.success() && explicit.stdout.is_empty());
+    assert!(!root.join("transfers").exists());
+
+    let first = start("up").arg("--detach").output().unwrap();
+    assert!(
+        first.status.success(),
+        "nested up exited with {}",
+        first.status
+    );
+    assert!(!String::from_utf8_lossy(&first.stdout).contains("requested"));
+    assert!(!String::from_utf8_lossy(&first.stderr).contains("requested"));
+    let exclude = fs::read_to_string(f.path.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains("/apps/site/.hack/"));
+    assert!(!foreign.join(".git/info/exclude").exists());
+    assert!(root.join(STATE).is_file());
+    assert!(!checkout.join(STATE).exists());
+    // This filename is also used for the tracked 'local' overlay. The
+    // project's own index must decide whether it shadows the default.
+    let local = ".hack/hack.env.local.yaml";
+    fs::copy(f.path.join(local), root.join(local)).unwrap();
+    repository::git(&root, &["add", "--force", "--", local]);
+    let key = f.path.join(".hack.secret.key");
+    fs::rename(&key, f.path.join(".git/.hack.secret.key")).unwrap();
+    // Refresh the selected index after create, without changing the local
+    // layer's role. Unrelated Git activity must not cancel a valid start.
+    fs::write(
+        root.join("during"),
+        r#"set -eu
+touch "$HOME/ordinary"
+env -i HOME="$HOME" PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 git -C "$HOME" add -- ordinary
+touch "$HOME/index-refreshed""#,
+    )
+    .unwrap();
+    let next = start("restart").output().unwrap();
+    assert!(root.join("index-refreshed").is_file());
+    assert!(
+        next.status.success(),
+        "nested restart exited with {}",
+        next.status
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("actions"))
+            .unwrap()
+            .matches(" up ")
+            .count(),
+        4
+    );
+    // Change a selected input between create and start. A new repository
+    // boundary or the same fixture key in a new location invalidates delivery.
+    let change = if linked {
+        r#"mv "$HOME/../../../.git/.hack.secret.key" "$HOME/.hack.secret.key""#
+    } else {
+        r#"mkdir "$HOME/../.git""#
+    };
+    fs::write(root.join("during"), change).unwrap();
+    let changed = start("restart").output().unwrap();
+    if linked {
+        assert!(root.join(".hack.secret.key").is_file());
+    } else {
+        assert!(root.join("../.git").is_dir());
+    }
+    assert_eq!(changed.status.code(), Some(1));
+    assert_eq!(decode(&changed)["error"]["code"], "E_COMPOSE_FAILED");
+    let history = fs::read_to_string(root.join("actions")).unwrap();
+    assert_eq!(history.matches(" up ").count(), 5);
+    assert!(history.lines().last().unwrap().contains("--no-start"));
+    assert!(!root.join("transfers").exists());
+    assert!(!foreign.join(STATE).exists());
+}
+
+#[test]
+fn git_hook_linked_start_reads_the_primary_project_key_only_from_this_checkout() {
+    let (f, copy) = encrypted_checkout();
     fs::write(copy.join("inventory"), "").unwrap();
     let foreign = f.path.join("foreign");
     fs::create_dir(&foreign).unwrap();

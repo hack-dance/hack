@@ -220,9 +220,14 @@ fn linked_command(f: &Fixture, copy: &std::path::Path, verb: &str) -> Command {
 }
 
 fn encrypted_checkout() -> (Fixture, std::path::PathBuf) {
-    use std::{io::Write, process::Stdio};
+    use std::{io::Write, os::unix::fs::PermissionsExt, process::Stdio};
 
     let project = fixture();
+    fs::set_permissions(
+        project.path.join(".hack"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     // Replace the fixture's ordinary MODE with a real encrypted entry.
     fs::remove_file(project.path.join(".hack/hack.env.default.yaml")).unwrap();
     let mut child = project
@@ -509,6 +514,8 @@ touch "$HOME/index-refreshed""#,
 
 #[test]
 fn git_hook_env_reads_stay_with_the_selected_project() {
+    use std::os::unix::fs::PermissionsExt;
+
     let (f, copy) = encrypted_checkout();
     // Versioned CLIs check the sibling protocol even without a companion.
     fs::remove_file(f.path.join("hack-cli-compat")).unwrap();
@@ -518,11 +525,14 @@ fn git_hook_env_reads_stay_with_the_selected_project() {
     repository::git(&foreign, &["init", "-q", "-b", "other", "--template="]);
     // A lookup redirected by the hook would see this unrelated shared key.
     fs::write(foreign.join(".git/.hack.secret.key"), "unrelated fixture").unwrap();
+    // A readable local layer triggers a separate permissions warning on exec.
+    let local = f.path.join(".hack/hack.env.local.yaml");
     fs::write(
-        f.path.join(".hack/hack.env.local.yaml"),
+        &local,
         "version: 1\nsecretsprovider: project_key\nvalues:\n  global:\n    TINT: violet\n",
     )
     .unwrap();
+    fs::set_permissions(local, fs::Permissions::from_mode(0o600)).unwrap();
 
     for (checkout, origin) in [(&f.path, "checkout"), (&copy, "primary_checkout")] {
         let nested = checkout.join("apps/site");
@@ -594,7 +604,8 @@ fn git_hook_env_reads_stay_with_the_selected_project() {
                     "{group} exited with {}",
                     child.status
                 );
-                assert!(child.stdout.is_empty() && child.stderr.is_empty());
+                assert!(child.stdout.is_empty(), "{group} wrote to stdout");
+                assert!(child.stderr.is_empty(), "{group} wrote to stderr");
             }
             assert_eq!(fs::read(root.join("calls")).unwrap(), b"xx");
         }

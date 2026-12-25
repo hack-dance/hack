@@ -723,9 +723,17 @@ loopback listener in an isolated home, checks the variables it receives
 and verifies release after the last client stops. It also interrupts
 helper cleanup and repeats `down` to check that completed work is skipped.
 With a reference executable it hands a live project from Rust to TypeScript and back
-for shutdown. Set `HACK_TEST_DIRECT_CLI` to the installed Rust executable
-in a test installation without the compatibility executable. Set
-`HACK_TEST_DIRECT_ROOT` to a short, empty private directory. The fixture
+for shutdown. Use a disposable copy for the Rust CLI. Set
+`HACK_TEST_DIRECT_CLI` to its Rust executable. Keep the TypeScript executable
+in a second copy with matching Native assets and set
+`HACK_TEST_DIRECT_REFERENCE` to its path.
+
+* For an installation, use `bin/hack` without `bin/hack-cli-compat` and
+  keep `assets` beside `bin`.
+* For an extracted archive, use `hack-rust` without its sibling `hack` and
+  keep `assets` beside `hack-rust`.
+
+Set `HACK_TEST_DIRECT_ROOT` to a short, empty private directory. The fixture
 downloads an application image and leaves the stopped project there.
 It interrupts startup both as soon as the provisional boot appears and
 250 ms later on a separate launch. Each interruption must restore the

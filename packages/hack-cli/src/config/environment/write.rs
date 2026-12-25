@@ -131,8 +131,12 @@ impl<'a> Write<'a> {
         if let Some(owner) = &self.authority {
             owner.check(&self.selected.project.root, signal)?;
         }
+        let root = &self.selected.project.root;
         if self.destination.private() {
-            worktree::untracked(&self.selected.project.root, &self.path, signal)?;
+            worktree::untracked(root, &self.path, signal)?;
+        } else if self.path.ends_with("hack.env.local.yaml") && !legacy_local(root, signal)? {
+            // Protect must not publish a shared overlay after it becomes a local base.
+            return None;
         }
         if bundle::interrupted(signal).is_some()
             || Selection::read(self.cmd, signal)? != self.selected

@@ -11,7 +11,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const FILE: &str = ".hack.secret.key";
+pub(super) const FILE: &str = ".hack.secret.key";
 const VARIABLE: &str = "HACK_ENV_SECRET_KEY";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,11 +53,14 @@ pub(super) enum Request {
     /// Read-only execution and its rechecks bind to the selected project,
     /// even when a Git hook exported another checkout's discovery paths.
     SelectedCheckout,
+    /// Compare edits with the project reader before taking input. Keep the
+    /// stricter Git ownership checks and delegate primary-key adoption.
+    Edit,
     Explicit(Source),
 }
 
 impl Request {
-    pub(super) fn for_read(root: &Path) -> Self {
+    pub(super) fn for_materialization(root: &Path) -> Self {
         if super::nested_compose(root) {
             Self::SelectedCheckout
         } else {
@@ -65,7 +68,7 @@ impl Request {
         }
     }
 
-    pub(super) fn parse(cmd: &Invocation) -> Option<Self> {
+    pub(super) fn with_overrides(self, cmd: &Invocation) -> Option<Self> {
         let source = match (cmd.value("key-file"), cmd.value("key-env")) {
             (None, None) => None,
             (Some(path), None) if !settings::trim(path).is_empty() => Some(Source::File(
@@ -78,7 +81,7 @@ impl Request {
             )),
             _ => return None,
         };
-        Some(source.map_or(Self::Discover, Self::Explicit))
+        Some(source.map_or(self, Self::Explicit))
     }
 
     pub(super) fn resolve(&self, root: &Path, signal: &AtomicUsize) -> Option<Option<Key>> {
@@ -105,12 +108,12 @@ impl Request {
                 }
             } else if key.is_none() && repo.root != root {
                 let primary = repo.root.join(FILE);
-                if matches!(self, Self::SelectedCheckout) {
-                    // Read the enclosing checkout's key without inheriting its YAML.
+                if matches!(self, Self::SelectedCheckout | Self::Edit) {
+                    // A writer must also detect a conflict with this source, even
+                    // when the user supplied a different key explicitly.
                     key = file(primary, Origin::Primary, signal)?;
                 } else if super::nested_compose(root) && !inputs::absent(&primary) {
-                    // This source is read-only here. Transfer before an edit
-                    // can choose another key or install a replacement.
+                    // Keep legacy contexts on the compatibility resolver.
                     return None;
                 }
             }

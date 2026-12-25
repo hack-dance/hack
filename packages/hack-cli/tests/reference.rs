@@ -501,6 +501,12 @@ fn init_writes_matching_project_files_and_follow_up_commands() {
         for engine in ["native", "compose"] {
             let run = |reference| {
                 let (f, mut cmd) = setup(reference);
+                if !reference {
+                    // A versioned init checks its sibling compiler before writing.
+                    let reference = PathBuf::from(env::var_os("HACK_CLI_REFERENCE").unwrap());
+                    let sibling = "hack-config-compiler";
+                    fs::copy(reference.with_file_name(sibling), f.path.join(sibling)).unwrap();
+                }
                 let app = f.path.join("app");
                 fs::create_dir(&app).unwrap();
                 let result = cmd

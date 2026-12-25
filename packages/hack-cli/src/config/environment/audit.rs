@@ -89,7 +89,7 @@ pub(crate) fn audit_layers(
             continue;
         }
         let key = key.get_or_init(|| {
-            keys::Request::for_read(root)
+            keys::Request::SelectedCheckout
                 .resolve(root, signal)
                 .flatten()
         });

@@ -126,7 +126,7 @@ fn unlock(
         scopes.iter().map(String::as_str),
         !selected.services.contains("host"),
         signal,
-        &keys::Request::for_read(&selected.project.root),
+        &keys::Request::for_materialization(&selected.project.root),
     )?;
     Some(scopes)
 }
@@ -288,7 +288,7 @@ pub fn materialize(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
                     None => selected.overlay.clone(),
                 };
                 let root = &selected.project.root;
-                let (mut layers, _) = match Layers::inspect_compose_checked(
+                let (mut layers, _) = match Layers::inspect_project_checked(
                     root,
                     selected.primary.as_deref(),
                     overlay.as_deref(),

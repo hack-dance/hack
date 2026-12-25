@@ -157,8 +157,10 @@ mod tests {
         const NAME: &str =
             "provider::claim::tests::a_stack_command_keeps_the_lock_that_its_runtime_adopted";
         let runtime = || {
+            // Some systems install cat as a symlink. The backend requires a regular file.
+            let cat = Path::new("/bin/cat").canonicalize().unwrap();
             DirectVmmRuntime::from_parts(
-                HackVmmBackend::from_paths(Path::new("/bin/cat").to_owned(), None).unwrap(),
+                HackVmmBackend::from_paths(cat, None).unwrap(),
                 ImageStoreCli::from_binary(Path::new("/bin/false").to_owned()),
             )
         };
@@ -167,6 +169,8 @@ mod tests {
             adopt().unwrap();
             runtime()
                 .stack_command()
+                // A multicall executable selects the applet from argv[0].
+                .arg0("cat")
                 .stdin(Stdio::inherit())
                 .spawn()
                 .map(std::mem::forget)
@@ -180,7 +184,7 @@ mod tests {
         assert!(locked(&dir));
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", NAME])
+            .args(["--exact", NAME, "--nocapture"])
             .env(CHILD, "1")
             .stdin(reader)
             .stdout(Stdio::null());

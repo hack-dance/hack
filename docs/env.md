@@ -1611,12 +1611,38 @@ Full read order for decrypting secrets (first match wins):
 For example, a Compose project at `apps/site` checks the key in
 `apps/site` first. If it needs a repository key, Hack checks the Git
 common directory and then the root of the primary checkout. A nested
-project reads only its own YAML layers. Both Compose and Direct VM use
-the selected checkout's Git index, as does `hack host shell`. A tracked
-`apps/site/.hack/hack.env.local.yaml` belongs to the named `local`
-overlay. Selecting the default environment skips that file. Git paths
-exported by a hook in a different repository cannot redirect the key
-lookup.
+project reads only its own YAML layers.
+
+For both Compose and native projects, `hack env` and `hack host` use the
+selected checkout's Git index to interpret `apps/site/.hack/hack.env.local.yaml`.
+If Git tracks it, the file is the named `local` overlay. Select it with
+`--env local`. The default environment reads private overrides from
+`hack.env.default.local.yaml` instead. If the file is untracked, it holds
+private overrides for the default environment.
+
+Native service compilation checks Git tracking only at a checkout root.
+In a nested native project, include `environment: local` in a tracked
+`hack.env.local.yaml` so the service compiler also treats it as a named
+overlay.
+
+When a Git hook runs `hack env list` or `hack env get`, Hack looks up the
+key in the selected checkout. Git paths exported by the hook cannot
+redirect the lookup to another repository. This also applies to a nested
+Compose or native project. An explicit `--key-file` or `--key-env` still
+takes precedence for reads, even if that source is unavailable.
+
+When encrypting values, the CLI checks an explicit key against the one
+a normal read would use. A conflicting key stops the edit before a write.
+If a nested project needs to adopt the primary checkout's key, the
+compatibility writer handles that step before encrypting the layer.
+The encrypted-layer checks in `hack upgrade check` and `hack doctor` use the
+selected checkout's key lookup, just like `hack env get`.
+
+For `hack env exec`, `hack host exec` and their shell commands, a nested
+native project reads its own environment layers and can use the repository
+key. If another Git checkout takes over the project or the tracking status
+of `hack.env.local.yaml` changes while a provider responds, Hack stops before
+launching the child. It does not repeat the provider request.
 
 Write-path guarantees in a linked worktree (first secret added from any checkout):
 

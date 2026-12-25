@@ -143,7 +143,7 @@ pub(super) fn eligible(
     if matches!(
         key.source,
         Source::Variable(Origin::Override, _) | Source::File(Origin::Override, _)
-    ) && Request::default()
+    ) && Request::Edit
         .resolve(root, signal)?
         .is_some_and(|found| found.text() != key.text())
     {
@@ -168,7 +168,7 @@ impl Prepared {
             Self::Install(installation, label) => {
                 let (key, created) = installation.apply(signal, || plan.check(signal))?;
                 let authority = Authority {
-                    request: Request::default(),
+                    request: Request::Edit,
                     key,
                     encrypt: true,
                     label,
@@ -204,7 +204,7 @@ impl Authority {
         reader: &Key,
         signal: &AtomicUsize,
     ) -> Option<Self> {
-        let request = Request::default();
+        let request = Request::Edit;
         let key = request.resolve(root, signal)??;
         if &key != reader {
             return None;
@@ -230,7 +230,7 @@ impl Authority {
     ) -> Option<Result<Prepared, Refusal>> {
         let root = &plan.selected.project.root;
         let encrypt = plan.encrypting();
-        let request = Request::parse(cmd)?;
+        let request = Request::Edit.with_overrides(cmd)?;
         let existing = doc.has_secrets();
         if !encrypt && (except.is_some() || !existing) {
             return Some(Ok(Prepared::Ready(None)));

@@ -138,7 +138,7 @@ impl Install {
         } else if worktree::repository(root, signal)?.is_some() {
             return None;
         }
-        if self.reader != Request::default().resolve(root, signal)? {
+        if self.reader != Request::Edit.resolve(root, signal)? {
             return None;
         }
         if let Some(selected) = &self.layers
@@ -168,7 +168,7 @@ impl Install {
         // private, untracked first key while the original layers still match.
         let mut adopted = false;
         if reader.is_none()
-            && let Some(winner) = Request::default().resolve(root, signal)?
+            && let Some(winner) = Request::Edit.resolve(root, signal)?
         {
             use std::os::unix::fs::MetadataExt;
             let Source::File(origin, path) = &winner.source else {
@@ -300,7 +300,7 @@ impl Install {
             guard.owns()?;
         }
         valid()?;
-        let key = Request::default().resolve(root, signal)??;
+        let key = Request::Edit.resolve(root, signal)??;
         if key.text() != line.strip_suffix('\n')?
             || !matches!(&key.source,Source::File(_,p) if *p==destination.path().join(FILE))
         {

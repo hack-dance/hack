@@ -81,7 +81,7 @@ impl Frontend {
                         command.env(
                             "HACK_NATIVE_BINARY",
                             fs::canonicalize(
-                                fixture.hack.with_file_name("assets/native/hack-native"),
+                                installed_assets(&fixture.hack).join("native/hack-native"),
                             )
                             .unwrap(),
                         );

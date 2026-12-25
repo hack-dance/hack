@@ -162,7 +162,7 @@ fn without_selection(project: &Project, signal: &AtomicUsize) -> Option<Admissio
         // layers. Pin the enclosing checkout once, then recheck its identity
         // and the nested project's own layer names before each delivery.
         Some(root) if root != project.root => {
-            let repo = worktree::NestedCheckout::inspect(root, &project.root, signal)?;
+            let repo = worktree::GitFileCheckout::inspect(root, &project.root, signal)?;
             if layer_names(&project.dir, false)? {
                 return Some(Admission::Unrecorded);
             }
@@ -206,7 +206,7 @@ pub(super) enum Admission {
 enum Source {
     Recorded(Box<ServicePlan>),
     Empty,
-    Nested(Box<crate::worktree::NestedCheckout>),
+    Nested(Box<crate::worktree::GitFileCheckout>),
 }
 
 pub(super) struct Inputs {

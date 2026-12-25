@@ -47,6 +47,71 @@ use std::{
     time::Duration,
 };
 
+// A standard installation places assets beside bin. The unpacked archive
+// and the development bundle keep them beside the executable.
+fn installed_assets(binary: &std::path::Path) -> PathBuf {
+    let dir = binary.parent().unwrap();
+    // The TypeScript entry in the split archive is named hack.
+    let archive = binary.ends_with("hack-rust")
+        || (binary.ends_with("hack") && dir.join("hack-rust").is_file());
+    if dir.ends_with("bin") && !archive {
+        dir.with_file_name("assets")
+    } else {
+        dir.join("assets")
+    }
+}
+
+#[test]
+fn runtime_assets_follow_the_install_layout() {
+    for (binary, expected) in [
+        ("home/bin/hack", "home/assets"),
+        ("home/bin/hack-cli-compat", "home/assets"),
+        ("bundle/hack", "bundle/assets"),
+        ("bundle/bin/hack-rust", "bundle/bin/assets"),
+    ] {
+        assert_eq!(installed_assets(binary.as_ref()), PathBuf::from(expected));
+    }
+}
+
+// Refuse both companion layouts. In a split archive 'hack' itself is
+// the TypeScript entry, even if the archive was unpacked into 'bin'.
+fn standalone_cli(binary: &std::path::Path) -> bool {
+    if binary.ends_with("hack") && binary.with_file_name("hack-rust").try_exists().unwrap() {
+        return false;
+    }
+    let companion = if binary.ends_with("hack-rust") {
+        "hack"
+    } else {
+        "hack-cli-compat"
+    };
+    binary.is_file() && !binary.with_file_name(companion).try_exists().unwrap()
+}
+
+#[test]
+fn split_archive_in_bin_cannot_pass_as_a_standalone_install() {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = env::temp_dir().join(format!("hack-layout-{:016x}", getrandom::u64().unwrap()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let hack = bin.join("hack");
+    let rust = bin.join("hack-rust");
+    let compat = bin.join("hack-cli-compat");
+    fs::write(&hack, []).unwrap();
+    fs::write(&compat, []).unwrap();
+    assert!(!standalone_cli(&hack));
+    fs::remove_file(compat).unwrap();
+    assert!(standalone_cli(&hack));
+    assert_eq!(installed_assets(&hack), root.join("assets"));
+    fs::write(&rust, []).unwrap();
+    assert_eq!(installed_assets(&hack), bin.join("assets"));
+    assert!(!standalone_cli(&hack));
+    assert!(!standalone_cli(&rust));
+    fs::remove_file(hack).unwrap();
+    assert!(standalone_cli(&rust));
+    fs::remove_dir_all(root).unwrap();
+}
+
 struct Project {
     root: PathBuf,
     hack: PathBuf,
@@ -109,7 +174,7 @@ services:
         )
         .canonicalize()
         .unwrap();
-        assert!(hack.is_file() && !hack.with_file_name("hack-cli-compat").exists());
+        assert!(standalone_cli(&hack), "expected an isolated Rust CLI");
         assert_eq!(root.metadata().unwrap().mode() & 0o077, 0);
         assert!(root.read_dir().unwrap().next().is_none());
         for path in ["home", "tmp", "project"] {
@@ -392,7 +457,7 @@ esac
             let mut command = self.command_at(binary, args);
             // A route lease pins the installed runtime path as well as its bytes.
             if binary == path && args[0] == "status" && args.contains(&"--project") {
-                let assets = self.hack.with_file_name("assets");
+                let assets = installed_assets(&self.hack);
                 assert!(assets.join("native/hack-native").is_file());
                 command.env("HACK_ASSETS_DIR", assets);
             }

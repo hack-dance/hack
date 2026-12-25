@@ -479,7 +479,7 @@ impl ExecutionEnv {
         let inspect = if matches!(resolution, Resolution::Workspace) {
             Layers::inspect
         } else {
-            Layers::inspect_compose
+            Layers::inspect_project
         };
         let (mut layers, _) = inspect(root, primary.as_deref(), overlay.as_deref(), signal)?;
         if matches!(resolution, Resolution::Workspace) {

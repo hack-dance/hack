@@ -1,6 +1,8 @@
 //! Local CLI and a scriptable Docker boundary. There is no compatibility
 //! executable, existing home, registry, Docker socket or running daemon.
 mod common;
+#[path = "common/compiler.rs"]
+mod compiler;
 #[path = "compose_project/doctor.rs"]
 mod doctor;
 #[path = "common/helper.rs"]
@@ -262,7 +264,7 @@ fn encrypted_checkout() -> (Fixture, std::path::PathBuf) {
 }
 
 #[test]
-fn nested_secret_edit_defers_before_consuming_input_or_changing_files() {
+fn nested_secret_edit_only_defers_when_it_needs_primary_key_adoption() {
     use std::{io::Write, process::Stdio};
     let (f, _) = encrypted_checkout();
     let root = f.path.join("apps/site");
@@ -279,19 +281,21 @@ fn nested_secret_edit_defers_before_consuming_input_or_changing_files() {
     let exclude = f.path.join(".git/info/exclude");
     fs::create_dir_all(exclude.parent().unwrap()).unwrap();
     fs::write(&exclude, "/.hack.secret.key\n").unwrap();
-    let snapshot = || {
+    let keys = || {
         [
             primary.clone(),
             exclude.clone(),
             f.path.join(".git/.hack.secret.key"),
             root.join(".hack.secret.key"),
             root.join(".gitignore"),
-            dir.join(".gitignore"),
-            dir.join("hack.env.default.yaml"),
         ]
         .map(|path| fs::read(path).ok())
     };
-    let before = snapshot();
+    let before = keys();
+    let ignore = dir.join(".gitignore");
+    let ignore_before = fs::read(&ignore).ok();
+    let layer = dir.join("hack.env.default.yaml");
+    let original = fs::read(&layer).unwrap();
     f.script(
         "hack-cli-compat",
         r#"
@@ -300,7 +304,7 @@ IFS= read -r value
 test "$value" = input-marker
 exit 42"#,
     );
-    for (calls, explicit) in [(1, false), (2, true)] {
+    for explicit in [false, true] {
         let mut cmd = f.cmd();
         cmd.current_dir(&root).args([
             "env",
@@ -327,16 +331,29 @@ exit 42"#,
             .write_all(b"input-marker\n")
             .unwrap();
         let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(42), "explicit={explicit}");
-        assert!(out.stdout.is_empty() && out.stderr.is_empty());
         assert_eq!(
-            fs::read_to_string(f.path.join("transfers"))
-                .unwrap()
-                .lines()
-                .count(),
-            calls
+            fs::read_to_string(f.path.join("transfers")).unwrap(),
+            "called\n"
         );
-        assert!(snapshot() == before);
+        assert!(keys() == before);
+        if !explicit {
+            assert_eq!(out.status.code(), Some(42));
+            assert!(out.stdout.is_empty() && out.stderr.is_empty());
+            assert_eq!(fs::read(&ignore).ok(), ignore_before);
+            assert!(fs::read(&layer).unwrap() == original);
+            continue;
+        }
+        // A matching, ignored --key-file does not require adoption.
+        assert!(out.status.success());
+        assert!(fs::read(&layer).unwrap() != original);
+        let read = f
+            .cmd()
+            .current_dir(&root)
+            .args(["env", "get", "SECOND", "--service", "web"])
+            .output()
+            .unwrap();
+        assert!(read.status.success());
+        assert_eq!(read.stdout, b"input-marker");
     }
 }
 
@@ -488,6 +505,100 @@ touch "$HOME/index-refreshed""#,
     assert!(history.lines().last().unwrap().contains("--no-start"));
     assert!(!root.join("transfers").exists());
     assert!(!foreign.join(STATE).exists());
+}
+
+#[test]
+fn git_hook_env_reads_stay_with_the_selected_project() {
+    let (f, copy) = encrypted_checkout();
+    // Versioned CLIs check the sibling protocol even without a companion.
+    fs::remove_file(f.path.join("hack-cli-compat")).unwrap();
+    compiler::protocol(&f);
+    let foreign = f.path.join("foreign");
+    fs::create_dir(&foreign).unwrap();
+    repository::git(&foreign, &["init", "-q", "-b", "other", "--template="]);
+    // A lookup redirected by the hook would see this unrelated shared key.
+    fs::write(foreign.join(".git/.hack.secret.key"), "unrelated fixture").unwrap();
+    fs::write(
+        f.path.join(".hack/hack.env.local.yaml"),
+        "version: 1\nsecretsprovider: project_key\nvalues:\n  global:\n    TINT: violet\n",
+    )
+    .unwrap();
+
+    for (checkout, origin) in [(&f.path, "checkout"), (&copy, "primary_checkout")] {
+        let nested = checkout.join("apps/site");
+        let dir = nested.join(".hack");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("hack.config.json"),
+            br#"{"schema_version":1,"name":"site","services":{"web":{"image":"example/web:1"}}}"#,
+        )
+        .unwrap();
+        let layer = "hack.env.default.yaml";
+        fs::copy(checkout.join(".hack").join(layer), dir.join(layer)).unwrap();
+
+        // A nested native project shares the key, but never the parent's YAML.
+        for (root, source) in [(checkout, origin), (&nested, "primary_checkout")] {
+            let command = |group| {
+                let mut command = linked_command(&f, root, group);
+                command
+                    .env("GIT_DIR", foreign.join(".git"))
+                    .env("GIT_WORK_TREE", &foreign)
+                    .env("GIT_INDEX_FILE", foreign.join(".git/index"));
+                command
+            };
+            let env = |args: &[&str]| command("env").args(args).output().unwrap();
+            let list = env(&["list", "--json", "--plaintext-values", "--service", "web"]);
+            assert!(list.status.success() && list.stderr.is_empty());
+            let metadata: Value = serde_json::from_slice(&list.stdout).unwrap();
+            assert_eq!(metadata["key_source"]["origin"], source);
+            let vars = metadata["vars"].as_array().unwrap();
+            let mode = vars.iter().find(|v| v["key"] == "MODE").unwrap();
+            assert_eq!(mode["storage"]["kind"], "secret");
+            assert!(mode.get("value").is_none());
+            let tint = vars.iter().find(|v| v["key"] == "TINT");
+            if root == checkout {
+                assert_eq!(tint.unwrap()["value"], "violet");
+            } else {
+                assert!(tint.is_none());
+            }
+            let value = env(&["get", "MODE", "--service", "web"]);
+            assert!(value.status.success() && value.stdout == b"requested");
+            assert!(value.stderr.is_empty());
+            let missing = env(&[
+                "get",
+                "MODE",
+                "--service",
+                "web",
+                "--key-env",
+                "NO_SUCH_KEY",
+            ]);
+            assert_eq!(missing.status.code(), Some(1));
+            assert!(missing.stdout.is_empty());
+            for group in ["env", "host"] {
+                let child = command(group)
+                    .args([
+                        "exec",
+                        "--service",
+                        "web",
+                        "--target",
+                        "compose",
+                        "--",
+                        "/bin/sh",
+                        "-c",
+                        r#"printf x >> "$HOME/calls"; test "$MODE" = requested"#,
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    child.status.success(),
+                    "{group} exited with {}",
+                    child.status
+                );
+                assert!(child.stdout.is_empty() && child.stderr.is_empty());
+            }
+            assert_eq!(fs::read(root.join("calls")).unwrap(), b"xx");
+        }
+    }
 }
 
 #[test]

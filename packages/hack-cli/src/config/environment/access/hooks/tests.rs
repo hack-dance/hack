@@ -384,7 +384,7 @@ fn nested_owner(
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("hack.env.default.yaml"), layer).unwrap();
         fs::write(dir.join("docker-compose.yml"), "services: {}\n").unwrap();
-        let mut source = Layers::inspect_compose(&project, None, None, signal)
+        let mut source = Layers::inspect_project(&project, None, None, signal)
             .unwrap()
             .0;
         let frame = HookBatch {

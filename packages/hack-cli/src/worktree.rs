@@ -203,6 +203,18 @@ impl Repository {
             .all(|dir| crate::inputs::absent(&dir.join(".git")))
     }
 
+    /// For a provider wait, only the enclosing directory's identity matters.
+    /// Layer selection checks any relevant index entry separately. Writers
+    /// and owners continue to use still_bound, including the index stamp.
+    pub(crate) fn primary_still_bound(&self) -> bool {
+        let git = self.root.join(".git");
+        self.id.admin == git
+            && self.id.common == git
+            && crate::inputs::absent(&git.join("commondir"))
+            && directory(&git) == Some(self.id.dirs[0])
+            && self.nearest()
+    }
+
     /// Repeat the filesystem portion of an earlier Git check while a
     /// registry lock is held. No external program runs in this section.
     pub(crate) fn still_bound(&self) -> bool {
@@ -221,10 +233,9 @@ impl Repository {
     }
 }
 
-/// A nested authored project uses no layer from its enclosing checkout.
-/// Validate the Git file once. Subsequent checks before a send must also
-/// catch a nearer checkout or a changed return path without spawning Git.
-pub(crate) struct NestedCheckout {
+/// Validate a Git file once. Before a send or a host command, catch a
+/// nearer checkout or a changed return path without spawning Git.
+pub(crate) struct GitFileCheckout {
     repository: Repository,
     files: CheckoutFiles,
 }
@@ -258,9 +269,9 @@ impl CheckoutFiles {
     }
 }
 
-impl NestedCheckout {
+impl GitFileCheckout {
     pub(crate) fn inspect(root: &Path, project: &Path, signal: &AtomicUsize) -> Option<Self> {
-        if root == project || !project.starts_with(root) {
+        if !project.starts_with(root) {
             return None;
         }
         let id = identity(root, signal)?;
@@ -269,28 +280,33 @@ impl NestedCheckout {
         }
         let files = CheckoutFiles::inspect(&id)?;
         let id = if matches!(files, CheckoutFiles::Separate { .. }) {
-            // Git must point back at this checkout. With system and global
-            // config disabled by inspection(), and no includes, only config
-            // and an enabled config.worktree can supply the return path.
-            let target = git(
-                root,
-                &[
-                    "config",
-                    "--no-includes",
-                    "--null",
-                    "--get",
-                    "core.worktree",
-                ],
-                signal,
-            )?;
-            if id
-                .admin
-                .join(target.strip_suffix('\0')?)
-                .canonicalize()
-                .ok()?
-                != root
-            {
-                return None;
+            // A top-level project already passed identity's top-level check.
+            // A nested project must also prove that the containing checkout
+            // is the intended owner of the separate Git directory.
+            if root != project {
+                // Git must point back at this checkout. With system and global
+                // config disabled by inspection(), and no includes, only config
+                // and an enabled config.worktree can supply the return path.
+                let target = git(
+                    root,
+                    &[
+                        "config",
+                        "--no-includes",
+                        "--null",
+                        "--get",
+                        "core.worktree",
+                    ],
+                    signal,
+                )?;
+                if id
+                    .admin
+                    .join(target.strip_suffix('\0')?)
+                    .canonicalize()
+                    .ok()?
+                    != root
+                {
+                    return None;
+                }
             }
             id
         } else {
@@ -320,7 +336,7 @@ pub(crate) struct LocalRole {
 }
 
 pub(crate) fn project_local_role(root: &Path, signal: &AtomicUsize) -> Option<LocalRole> {
-    let Some(repo) = selected_repository(root, signal)? else {
+    let Some(repo) = index_repository(root, signal)? else {
         return Some(LocalRole {
             tracked: None,
             checkout: None,
@@ -372,11 +388,25 @@ pub(crate) fn repository(root: &Path, signal: &AtomicUsize) -> Option<Option<Rep
 /// Resolve only the selected checkout. Every Git probe uses inspection(),
 /// including linked worktree and common directory validation.
 pub(crate) fn selected_repository(root: &Path, signal: &AtomicUsize) -> Option<Option<Repository>> {
+    let repository = index_repository(root, signal)?;
+    if let Some(repo) = &repository
+        && repo.id.admin == repo.id.common
+        && repo.id.admin != repo.root.join(".git")
+    {
+        // A separate Git directory does not authorize shared keys or writes.
+        return None;
+    }
+    Some(repository)
+}
+
+/// Reading an index entry only needs the checkout identity. Keep this
+/// separate from permission to use files in its common directory.
+fn index_repository(root: &Path, signal: &AtomicUsize) -> Option<Option<Repository>> {
     for parent in root.ancestors() {
         let git = parent.join(".git");
         if !crate::inputs::absent(&git) {
             let id = identity(parent, signal)?;
-            if id.common != git || id.admin != git {
+            if id.admin != id.common {
                 let checkout = linked(parent, signal)??;
                 if checkout.here != id || !checkout.unchanged(parent, signal) {
                     return None;

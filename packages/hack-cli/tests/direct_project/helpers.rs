@@ -1,5 +1,5 @@
 //! An actual helper process with a private identity and a bounded lifetime.
-use super::{Project, helper::respond};
+use super::{Project, helper::respond, installed_assets};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -137,7 +137,7 @@ impl Project {
                     .env("HACK_CANDIDATE_NATIVE_HOME", self.root.join("n"))
                     .env(
                         "HACK_NATIVE_BINARY",
-                        binary.with_file_name("assets").join("native/hack-native"),
+                        installed_assets(binary).join("native/hack-native"),
                     );
             }
             let out = command.output().unwrap();

@@ -84,7 +84,7 @@ impl<'a> Request<'a> {
             key,
             requested,
             target,
-            source: keys::Request::parse(cmd)?,
+            source: keys::Request::SelectedCheckout.with_overrides(cmd)?,
             disclosure: plain::Disclosure::parse(cmd)?,
         })
     }
@@ -346,12 +346,14 @@ impl<'a> Report<'a> {
 
 pub fn inspect(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
     if cmd.path == "env get"
-        && (keys::Request::parse(cmd).is_none()
+        && (keys::Request::SelectedCheckout
+            .with_overrides(cmd)
+            .is_none()
             || cmd.value("@key").is_some_and(|key| !layers::variable(key)))
     {
         return Some(plain::refused());
     }
-    let mut request = Request::parse(cmd)?;
+    let request = Request::parse(cmd)?;
     let machine = cmd.flag("json");
 
     let signals = QuitSignals::listen().ok()?;
@@ -365,11 +367,6 @@ pub fn inspect(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
         Err(_) if cmd.path == "env get" => return Some(plain::refused()),
         Err(failure) => return Some(failure.report(machine)),
     };
-    // Keep the same discovery scope for the report, initial unlock and
-    // final single-value read. An explicit override always wins.
-    if matches!(request.source, keys::Request::Discover) {
-        request.source = keys::Request::for_read(&selected.project.root);
-    }
     let reveal = matches!(request.disclosure, plain::Disclosure::Terminal);
     if reveal && !crate::prompt::available(cmd)? {
         return Some(output::usage(
@@ -391,12 +388,7 @@ pub fn inspect(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
         .unwrap_or(&selected.overlay)
         .as_deref();
     let default = selected.project.dir.join("hack.env.default.yaml");
-    let inspect = if selected.authored {
-        Layers::inspect_checked
-    } else {
-        Layers::inspect_compose_checked
-    };
-    let loaded = inspect(
+    let loaded = Layers::inspect_project_checked(
         &selected.project.root,
         selected.primary.as_deref(),
         effective,

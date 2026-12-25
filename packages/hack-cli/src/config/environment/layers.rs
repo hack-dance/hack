@@ -363,34 +363,29 @@ impl Layers {
         })
     }
 
+    /// Native service metadata and workspace sessions only consult an exact Git root.
     pub(in crate::config) fn inspect(
         root: &Path,
         primary: Option<&Path>,
         overlay: Option<&str>,
         signal: &AtomicUsize,
     ) -> Option<(Self, bool)> {
-        Self::inspect_checked(root, primary, overlay, signal).ok()
+        Self::default()
+            .read_layers(root, primary, overlay, signal, false)
+            .ok()
     }
 
-    pub(super) fn inspect_checked(
-        root: &Path,
-        primary: Option<&Path>,
-        overlay: Option<&str>,
-        signal: &AtomicUsize,
-    ) -> Result<(Self, bool), ReadError> {
-        Self::default().read_layers(root, primary, overlay, signal, false)
-    }
-
-    pub(super) fn inspect_compose(
+    /// Project CLI reads and Compose also resolve the index of an enclosing checkout.
+    pub(super) fn inspect_project(
         root: &Path,
         primary: Option<&Path>,
         overlay: Option<&str>,
         signal: &AtomicUsize,
     ) -> Option<(Self, bool)> {
-        Self::inspect_compose_checked(root, primary, overlay, signal).ok()
+        Self::inspect_project_checked(root, primary, overlay, signal).ok()
     }
 
-    pub(super) fn inspect_compose_checked(
+    pub(super) fn inspect_project_checked(
         root: &Path,
         primary: Option<&Path>,
         overlay: Option<&str>,
@@ -714,7 +709,7 @@ pub(crate) fn project_env_metadata(
     use serde_json::json;
     let overlay = super::legacy_default(config);
     let primary = super::compose_primary(project, config, signal)?;
-    let (layers, _) = Layers::inspect_compose(
+    let (layers, _) = Layers::inspect_project(
         &project.root,
         primary.as_deref(),
         overlay.as_deref(),
@@ -773,7 +768,7 @@ pub(crate) fn preflight_env_names<'a>(
 ) -> Option<PreflightEnvironment> {
     let signal = AtomicUsize::new(0);
     let overlay = super::legacy_default(config);
-    let (layers, _) = Layers::inspect_compose(&project.root, primary, overlay.as_deref(), &signal)?;
+    let (layers, _) = Layers::inspect_project(&project.root, primary, overlay.as_deref(), &signal)?;
     let mut remaining = 65_536;
     let mut names = BTreeMap::new();
     if !layers.files().is_empty() {

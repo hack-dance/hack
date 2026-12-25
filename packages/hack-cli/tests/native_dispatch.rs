@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/compiler.rs"]
+mod compiler;
 
 use common::Fixture;
 use serde_json::Value;
@@ -14,15 +16,6 @@ fn fixture() -> Fixture {
     f.script("docker", "touch touched; exit 75");
     f.script("hack-cli-compat", "exit 79");
     f
-}
-fn compiler_protocol(f: &Fixture) {
-    f.script(
-        "hack-config-compiler",
-        &format!(
-            "test \"$1\" = --protocol\nprintf '%s' '{}'",
-            hack_config_compiler::protocol()
-        ),
-    );
 }
 
 fn refusal(f: &Fixture, engine: &str, args: &[&str]) -> Value {
@@ -611,7 +604,7 @@ fn an_empty_receipt_does_not_authorize_a_retry_of_a_hook() {
 #[test]
 fn compose_readiness_refuses_before_launch_and_matches_validation() {
     let f = fixture();
-    compiler_protocol(&f);
+    compiler::protocol(&f);
     let tcp = serde_json::json!({"kind":"tcp","port":5432,"interval":"1000ms","timeout":"2000ms","retries":3});
     let http = serde_json::json!({"kind":"http","port":3000,"path":"/omitted","interval":"1000ms","timeout":"2000ms","retries":3});
     let doc = serde_json::json!({"schema_version":1,"name":"preview","services":{
@@ -841,7 +834,7 @@ fn entrypoint_without_an_explicit_image_command_identifies_the_workload() {
 #[test]
 fn authored_metadata_never_passes_a_provider_reference_as_a_secret_flag() {
     let f = fixture();
-    compiler_protocol(&f);
+    compiler::protocol(&f);
     let dir = f.path.join(".hack");
     f.script("op", "touch touched; exit 72");
     let data = "version: 1\nenvironment: default\nsecretsprovider: project_key\nvalues:\n  global:\n    DEMO: {ref: op://fixture/alpha/text}\n";

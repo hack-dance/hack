@@ -178,8 +178,9 @@ hack_v5_compose down
 
 This stops the project. It keeps named volumes, so your data survives, and it
 leaves the shared proxy running for other projects. In a foreground `hack up`,
-Ctrl-C also stops the project, but skips `down` hooks; use `hack down` when the
-project declares them.
+press Ctrl-C once and wait for Hack to check that the containers stopped.
+A second Ctrl-C forces the stop. Use `hack down` when the project declares
+`down` hooks, which Ctrl-C skips.
 
 A native-format project (`"schema_version": 1` in `.hack/hack.config.json`)
 accepts both forms too. Its foreground `hack up` prints the address line and then

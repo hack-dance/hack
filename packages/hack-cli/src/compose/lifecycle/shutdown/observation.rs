@@ -4,7 +4,7 @@ use super::*;
 use indexmap::IndexSet;
 use std::{collections::BTreeSet, path::Path};
 
-pub(super) struct Container {
+pub(in crate::compose::lifecycle) struct Container {
     pub id: String,
     pub name: String,
     pub state: String,

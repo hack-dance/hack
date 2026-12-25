@@ -3,7 +3,8 @@
 mod observation;
 use super::*;
 use crate::compose::{managed::Values, run, usage::Update};
-use observation::{Container, Remaining};
+pub(super) use observation::Container;
+use observation::Remaining;
 
 pub(super) struct Shutdown {
     env: Values,

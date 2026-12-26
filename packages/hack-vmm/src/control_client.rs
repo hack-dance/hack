@@ -1,21 +1,9 @@
 //! Bounded, timeout-guarded `libkrun` control-socket client and deterministic mock.
 //!
-//! Connects to the Unix domain stream socket registered via
-//! `krun_set_control_socket` and dispatches live VMM control commands without
-//! ever blocking indefinitely or accepting unbounded responses:
-//!
-//! - [`ControlTransport::resize_memory_mib`]
-//! - [`ControlTransport::resize_vcpus`]
-//! - [`ControlTransport::query_memory_mib`]
-//! - [`ControlTransport::pause`]
-//! - [`ControlTransport::resume`]
-//! - [`ControlTransport::snapshot`]
-//!
-//! Both newline-delimited JSON ([`ControlProtocol::JsonLines`]) and
-//! HTTP/1.1-over-Unix ([`ControlProtocol::HttpOverUnix`]) wire encodings are
-//! supported by [`UnixControlClient`] (aliased as [`ControlSocketClient`]).
-//! Host unit tests use [`MockControlClient`] or real local `UnixListener` /
-//! `UnixStream` socketpairs without spawning a hypervisor.
+//! [`UnixControlClient`] defaults to the plain text protocol registered via
+//! `krun_set_control_socket`. It supports pause, resume and explicit balloon
+//! operations. The pinned provider cannot fulfill the other [`ControlTransport`]
+//! contracts. JSON and HTTP are opt-in formats for custom peers and tests.
 
 use crate::{VmmError, config::MAX_UNIX_SOCKET_PATH_BYTES, krun::to_c_string};
 use serde::{Deserialize, Serialize};
@@ -46,20 +34,34 @@ pub const MAX_ALLOWED_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlProtocol {
+    /// One LF-terminated request and reply per connection to pinned libkrun.
+    #[default]
+    Libkrun,
     /// One UTF-8 JSON request line terminated by `\n`, expecting one UTF-8 JSON
     /// response line terminated by `\n`.
-    #[default]
     JsonLines,
     /// Minimal `HTTP/1.1` request/response over a Unix stream socket with JSON
     /// bodies (`Connection: close`).
     HttpOverUnix,
 }
 
-/// Wire command serialized over the `libkrun` control socket.
+/// Balloon sizes in MiB. The guest may still be converging on the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BalloonSize {
+    /// Requested inflation.
+    pub target_mib: u32,
+    /// Guest-reported inflation, rounded down to whole MiB.
+    pub actual_mib: u32,
+}
+
+// libkrun converts MiB to a saturating u32 count of 4 KiB pages.
+const MAX_BALLOON_MIB: u32 = u32::MAX / 256;
+
+/// Transport-level operation. Only pause and resume map directly to libkrun.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlCommand {
-    /// Adjust active guest memory target in MiB (`virtio-mem` / balloon).
+    /// Adjust active guest memory in MiB. This target excludes inflated pages.
     ResizeMemory {
         /// Desired active guest memory in MiB (must be `>= 1`).
         target_mib: u32,
@@ -82,7 +84,7 @@ pub enum ControlCommand {
     },
 }
 
-/// Structured reply returned by a `libkrun` control-socket server.
+/// Structured result of a control operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlReply {
     /// Whether the control operation succeeded on the VMM side.
@@ -159,9 +161,9 @@ pub trait ControlTransport: Send + Sync {
 
 /// Bounded, timeout-guarded Unix domain socket client for `krun_set_control_socket`.
 ///
-/// Every call validates inputs, connects to `socket_path`, enforces a monotonic
-/// wall-clock deadline across socket writes and reads, and caps response size
-/// to `max_response_bytes` before parsing.
+/// One monotonic deadline covers connect, write and read. Responses are capped
+/// at `max_response_bytes` before parsing. A timeout after a write leaves the
+/// outcome unknown. The client never retries a command.
 #[derive(Debug, Clone)]
 pub struct UnixControlClient {
     socket_path: PathBuf,
@@ -176,7 +178,7 @@ pub type ControlSocketClient = UnixControlClient;
 impl UnixControlClient {
     /// Construct a new [`UnixControlClient`] targeting `socket_path` with
     /// [`DEFAULT_CONTROL_TIMEOUT`], [`DEFAULT_MAX_RESPONSE_BYTES`], and
-    /// [`ControlProtocol::JsonLines`].
+    /// [`ControlProtocol::Libkrun`].
     pub fn new(socket_path: impl Into<PathBuf>) -> Result<Self, VmmError> {
         let socket_path = socket_path.into();
         validate_socket_path(&socket_path)?;
@@ -184,7 +186,7 @@ impl UnixControlClient {
             socket_path,
             timeout: DEFAULT_CONTROL_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            protocol: ControlProtocol::JsonLines,
+            protocol: ControlProtocol::default(),
         })
     }
 
@@ -219,8 +221,7 @@ impl UnixControlClient {
         Ok(self)
     }
 
-    /// Select the wire framing protocol ([`ControlProtocol::JsonLines`] or
-    /// [`ControlProtocol::HttpOverUnix`]).
+    /// Select a wire format explicitly. The client never retries another format.
     pub const fn with_protocol(mut self, protocol: ControlProtocol) -> Self {
         self.protocol = protocol;
         self
@@ -241,7 +242,35 @@ impl UnixControlClient {
         self.protocol
     }
 
-    /// Request a live active guest memory target in MiB.
+    /// Request balloon inflation in MiB. Zero deflates fully. An acknowledgement
+    /// confirms the target only. Use [`Self::query_balloon_mib`] to check progress.
+    pub fn set_balloon_mib(&self, target_mib: u32) -> Result<(), VmmError> {
+        if target_mib > MAX_BALLOON_MIB {
+            return Err(VmmError::invalid_input(
+                "target_mib",
+                "balloon target exceeds the device page count",
+            ));
+        }
+        let reply =
+            self.libkrun_reply(None, "set_balloon_mib", &format!("BALLOON {target_mib}\n"))?;
+        if reply != format!("OK balloon target {target_mib} MiB\n") {
+            return Err(VmmError::control_socket(
+                "set_balloon_mib",
+                "unexpected balloon acknowledgement",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read the balloon target and actual inflation. Neither is active guest RAM.
+    pub fn query_balloon_mib(&self) -> Result<BalloonSize, VmmError> {
+        let reply = self.libkrun_reply(None, "query_balloon_mib", "BALLOON\n")?;
+        parse_balloon_size(&reply).ok_or_else(|| {
+            VmmError::control_socket("query_balloon_mib", "invalid balloon size reply")
+        })
+    }
+
+    /// Request an active guest memory target in MiB (custom peers only).
     pub fn resize_memory_mib(&self, target_mib: u32) -> Result<ControlReply, VmmError> {
         if target_mib == 0 {
             return Err(VmmError::invalid_input(
@@ -255,7 +284,7 @@ impl UnixControlClient {
         )
     }
 
-    /// Request a live online guest vCPU count.
+    /// Request an online guest vCPU count (custom peers only).
     pub fn resize_vcpus(&self, target_vcpus: u32) -> Result<ControlReply, VmmError> {
         if target_vcpus == 0 {
             return Err(VmmError::invalid_input(
@@ -269,7 +298,7 @@ impl UnixControlClient {
         )
     }
 
-    /// Query the current active guest memory in MiB.
+    /// Query the current active guest memory in MiB (custom peers only).
     pub fn query_memory_mib(&self) -> Result<u64, VmmError> {
         let reply = self.send_command("query_memory_mib", &ControlCommand::QueryMemory)?;
         reply.memory_mib.ok_or_else(|| {
@@ -290,7 +319,7 @@ impl UnixControlClient {
         self.send_command("resume", &ControlCommand::Resume)
     }
 
-    /// Persist a VM snapshot into `dir`.
+    /// Persist a VM snapshot into `dir` (custom peers only).
     pub fn snapshot(&self, dir: &Path) -> Result<ControlReply, VmmError> {
         let dir_str = validate_snapshot_dir(dir)?;
         self.send_command(
@@ -309,32 +338,58 @@ impl UnixControlClient {
         operation: &'static str,
         command: &ControlCommand,
     ) -> Result<ControlReply, VmmError> {
-        let deadline = compute_deadline(self.timeout, operation)?;
-        self.exchange_on_stream_with_deadline(stream, operation, command, deadline)
+        self.exchange_command(Some(stream), operation, command)
     }
 
-    fn exchange_on_stream_with_deadline(
+    fn send_command(
         &self,
-        stream: &mut UnixStream,
         operation: &'static str,
         command: &ControlCommand,
-        deadline: Instant,
     ) -> Result<ControlReply, VmmError> {
-        apply_initial_timeouts(stream, deadline, operation)?;
+        self.exchange_command(None, operation, command)
+    }
 
-        let wire_request = encode_request(self.protocol, command)?;
-        write_all_with_deadline(stream, &wire_request, deadline, operation)?;
-
+    fn exchange_command(
+        &self,
+        stream: Option<&mut UnixStream>,
+        operation: &'static str,
+        command: &ControlCommand,
+    ) -> Result<ControlReply, VmmError> {
         let reply = match self.protocol {
+            ControlProtocol::Libkrun => {
+                // Reject unsupported operations before connecting, even for
+                // callers using exchange_on_stream with a custom operation name.
+                let (request, expected, status) = match command {
+                    ControlCommand::Pause => ("PAUSE\n", "OK paused\n", "paused"),
+                    ControlCommand::Resume => ("RESUME\n", "OK running\n", "running"),
+                    ControlCommand::ResizeMemory { .. }
+                    | ControlCommand::QueryMemory
+                    | ControlCommand::ResizeVcpus { .. }
+                    | ControlCommand::Snapshot { .. } => {
+                        return Err(VmmError::control_socket(
+                            operation,
+                            "unsupported operation for pinned libkrun",
+                        ));
+                    }
+                };
+                if self.libkrun_reply(stream, operation, request)? != expected {
+                    return Err(VmmError::control_socket(
+                        operation,
+                        "unexpected libkrun acknowledgement",
+                    ));
+                }
+                ControlReply::ok(status)
+            }
             ControlProtocol::JsonLines => {
-                let raw_line =
-                    read_line_bounded(stream, self.max_response_bytes, deadline, operation)?;
-                parse_json_reply(&raw_line)?
+                let request = encode_json_request(command)?;
+                parse_json_reply(&self.exchange_bytes(stream, operation, &request)?)?
             }
             ControlProtocol::HttpOverUnix => {
-                let raw_http =
-                    read_to_eof_bounded(stream, self.max_response_bytes, deadline, operation)?;
-                parse_http_reply(operation, &raw_http)?
+                let request = encode_http_request(command)?;
+                parse_http_reply(
+                    operation,
+                    &self.exchange_bytes(stream, operation, &request)?,
+                )?
             }
         };
 
@@ -350,15 +405,76 @@ impl UnixControlClient {
         Ok(reply)
     }
 
-    fn send_command(
+    fn libkrun_reply(
         &self,
+        stream: Option<&mut UnixStream>,
         operation: &'static str,
-        command: &ControlCommand,
-    ) -> Result<ControlReply, VmmError> {
-        let deadline = compute_deadline(self.timeout, operation)?;
-        let mut stream = connect_unix_stream_with_deadline(&self.socket_path, deadline, operation)?;
-        self.exchange_on_stream_with_deadline(&mut stream, operation, command, deadline)
+        request: &str,
+    ) -> Result<String, VmmError> {
+        if self.protocol != ControlProtocol::Libkrun {
+            return Err(VmmError::control_socket(
+                operation,
+                "balloon commands require libkrun",
+            ));
+        }
+        let bytes = self.exchange_bytes(stream, operation, request.as_bytes())?;
+        let reply = String::from_utf8(bytes)
+            .map_err(|_| VmmError::control_socket(operation, "invalid libkrun reply encoding"))?;
+        if let Some(error) = reply.strip_prefix("ERR ") {
+            let reason = error
+                .strip_suffix('\n')
+                .filter(|line| !line.is_empty() && !line.chars().any(char::is_control))
+                .unwrap_or("malformed libkrun error");
+            return Err(VmmError::control_socket(operation, reason));
+        }
+        Ok(reply)
     }
+
+    fn exchange_bytes(
+        &self,
+        stream: Option<&mut UnixStream>,
+        operation: &'static str,
+        request: &[u8],
+    ) -> Result<Vec<u8>, VmmError> {
+        let deadline = compute_deadline(self.timeout, operation)?;
+        let mut connection;
+        let stream = match stream {
+            Some(stream) => stream,
+            None => {
+                connection =
+                    connect_unix_stream_with_deadline(&self.socket_path, deadline, operation)?;
+                &mut connection
+            }
+        };
+        apply_initial_timeouts(stream, deadline, operation)?;
+        write_all_with_deadline(stream, request, deadline, operation)?;
+
+        match self.protocol {
+            ControlProtocol::JsonLines => {
+                read_line_bounded(stream, self.max_response_bytes, deadline, operation)
+            }
+            // The pinned handle_control_stream writes one reply and drops
+            // the connection. Check the whole frame, including its final LF.
+            ControlProtocol::Libkrun | ControlProtocol::HttpOverUnix => {
+                read_to_eof_bounded(stream, self.max_response_bytes, deadline, operation)
+            }
+        }
+    }
+}
+
+fn parse_balloon_size(reply: &str) -> Option<BalloonSize> {
+    fn parse_mib(value: &str) -> Option<u32> {
+        let mib = value.parse::<u32>().ok()?;
+        (mib <= MAX_BALLOON_MIB && value == mib.to_string()).then_some(mib)
+    }
+    let (target, actual) = reply
+        .strip_prefix("OK target=")?
+        .strip_suffix('\n')?
+        .split_once(" actual=")?;
+    Some(BalloonSize {
+        target_mib: parse_mib(target)?,
+        actual_mib: parse_mib(actual)?,
+    })
 }
 
 impl ControlTransport for UnixControlClient {
@@ -821,57 +937,51 @@ fn refresh_write_timeout(stream: &UnixStream, rem: Duration) {
     let _ = stream.set_write_timeout(Some(clamp_socket_timeout(rem)));
 }
 
-fn encode_request(
-    protocol: ControlProtocol,
-    command: &ControlCommand,
-) -> Result<Vec<u8>, VmmError> {
-    match protocol {
-        ControlProtocol::JsonLines => {
-            let mut bytes = serde_json::to_vec(command).map_err(|err| VmmError::Json {
-                context: "serializing control socket command",
-                reason: err.to_string(),
-            })?;
-            bytes.push(b'\n');
-            Ok(bytes)
-        }
-        ControlProtocol::HttpOverUnix => {
-            let (method, endpoint, body) = match command {
-                ControlCommand::ResizeMemory { target_mib } => (
-                    "POST",
-                    "/v1/memory",
-                    serde_json::to_string(&serde_json::json!({ "target_mib": target_mib })),
-                ),
-                ControlCommand::ResizeVcpus { target_vcpus } => (
-                    "POST",
-                    "/v1/vcpus",
-                    serde_json::to_string(&serde_json::json!({ "target_vcpus": target_vcpus })),
-                ),
-                ControlCommand::QueryMemory => ("GET", "/v1/memory", Ok(String::new())),
-                ControlCommand::Pause => ("POST", "/v1/pause", Ok(String::new())),
-                ControlCommand::Resume => ("POST", "/v1/resume", Ok(String::new())),
-                ControlCommand::Snapshot { dir } => (
-                    "POST",
-                    "/v1/snapshot",
-                    serde_json::to_string(&serde_json::json!({ "dir": dir })),
-                ),
-            };
-            let body = body.map_err(|err| VmmError::Json {
-                context: "serializing HTTP control socket body",
-                reason: err.to_string(),
-            })?;
-            let req = if body.is_empty() {
-                format!(
-                    "{method} {endpoint} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-                )
-            } else {
-                format!(
-                    "{method} {endpoint} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-            };
-            Ok(req.into_bytes())
-        }
-    }
+fn encode_json_request(command: &ControlCommand) -> Result<Vec<u8>, VmmError> {
+    let mut bytes = serde_json::to_vec(command).map_err(|err| VmmError::Json {
+        context: "serializing control socket command",
+        reason: err.to_string(),
+    })?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn encode_http_request(command: &ControlCommand) -> Result<Vec<u8>, VmmError> {
+    let (method, endpoint, body) = match command {
+        ControlCommand::ResizeMemory { target_mib } => (
+            "POST",
+            "/v1/memory",
+            serde_json::to_string(&serde_json::json!({ "target_mib": target_mib })),
+        ),
+        ControlCommand::ResizeVcpus { target_vcpus } => (
+            "POST",
+            "/v1/vcpus",
+            serde_json::to_string(&serde_json::json!({ "target_vcpus": target_vcpus })),
+        ),
+        ControlCommand::QueryMemory => ("GET", "/v1/memory", Ok(String::new())),
+        ControlCommand::Pause => ("POST", "/v1/pause", Ok(String::new())),
+        ControlCommand::Resume => ("POST", "/v1/resume", Ok(String::new())),
+        ControlCommand::Snapshot { dir } => (
+            "POST",
+            "/v1/snapshot",
+            serde_json::to_string(&serde_json::json!({ "dir": dir })),
+        ),
+    };
+    let body = body.map_err(|err| VmmError::Json {
+        context: "serializing HTTP control socket body",
+        reason: err.to_string(),
+    })?;
+    let req = if body.is_empty() {
+        format!(
+            "{method} {endpoint} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        )
+    } else {
+        format!(
+            "{method} {endpoint} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    Ok(req.into_bytes())
 }
 
 fn write_all_with_deadline(
@@ -996,7 +1106,7 @@ fn read_to_eof_bounded(
                 if out.len().saturating_add(n) > max_bytes {
                     return Err(VmmError::control_socket(
                         operation,
-                        format!("HTTP control reply exceeds maximum of {max_bytes} bytes"),
+                        format!("control socket reply exceeds maximum of {max_bytes} bytes"),
                     ));
                 }
                 out.extend_from_slice(&chunk[..n]);
@@ -1010,12 +1120,12 @@ fn read_to_eof_bounded(
             {
                 return Err(VmmError::control_socket(
                     operation,
-                    "timed out reading HTTP reply from control socket",
+                    "timed out reading reply from control socket",
                 ));
             }
             Err(source) => {
                 return Err(VmmError::Io {
-                    context: "reading HTTP control socket reply",
+                    context: "reading control socket reply",
                     source,
                 });
             }
@@ -1025,7 +1135,7 @@ fn read_to_eof_bounded(
     if out.is_empty() {
         return Err(VmmError::control_socket(
             operation,
-            "control socket closed before sending an HTTP reply",
+            "control socket closed before sending a reply",
         ));
     }
     Ok(out)
@@ -1316,6 +1426,147 @@ mod tests {
     }
 
     #[test]
+    fn default_protocol_matches_pinned_libkrun() {
+        let dir = TestSocketDir::new("hack-vmm-plain");
+        let sock = dir.socket("ctl.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            for (request, reply) in [
+                ("PAUSE\n", "OK paused\n"),
+                ("RESUME\n", "OK running\n"),
+                ("BALLOON 512\n", "OK balloon target 512 MiB\n"),
+                ("BALLOON\n", "OK target=512 actual=123\n"),
+                ("BALLOON 0\n", "OK balloon target 0 MiB\n"),
+                ("BALLOON 1\n", "OK balloon target 2 MiB\n"),
+                ("BALLOON\n", "ERR ENODEV no balloon device\n"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert_eq!(line, request);
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let client = ControlSocketClient::new(&sock).unwrap();
+        assert_eq!(client.protocol(), ControlProtocol::Libkrun);
+        assert_eq!(client.pause().unwrap(), ControlReply::ok("paused"));
+        assert_eq!(client.resume().unwrap(), ControlReply::ok("running"));
+        client.set_balloon_mib(512).unwrap();
+        assert_eq!(
+            client.query_balloon_mib().unwrap(),
+            BalloonSize {
+                target_mib: 512,
+                actual_mib: 123
+            }
+        );
+        client.set_balloon_mib(0).unwrap();
+        assert!(matches!(
+            client.set_balloon_mib(1),
+            Err(VmmError::ControlSocket {
+                operation: "set_balloon_mib",
+                ..
+            })
+        ));
+        assert!(matches!(
+            client.query_balloon_mib(),
+            Err(VmmError::ControlSocket { operation: "query_balloon_mib", reason })
+                if reason == "ENODEV no balloon device"
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn libkrun_rejects_unsupported_operations_before_io() {
+        let dir = TestSocketDir::new("hack-vmm-unsupported");
+        let sock = dir.socket("ctl.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = UnixControlClient::new(&sock).unwrap();
+        for error in [
+            client.resize_memory_mib(512).unwrap_err(),
+            client.query_memory_mib().unwrap_err(),
+            client.resize_vcpus(2).unwrap_err(),
+            client.snapshot(Path::new("snap\nRESUME")).unwrap_err(),
+        ] {
+            assert!(matches!(error, VmmError::ControlSocket { reason, .. }
+                if reason.contains("unsupported")));
+        }
+        assert!(matches!(
+            client.set_balloon_mib(MAX_BALLOON_MIB + 1),
+            Err(VmmError::InvalidInput { .. })
+        ));
+        for protocol in [ControlProtocol::JsonLines, ControlProtocol::HttpOverUnix] {
+            let custom = client.clone().with_protocol(protocol);
+            assert!(custom.set_balloon_mib(0).is_err());
+            assert!(custom.query_balloon_mib().is_err());
+        }
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        let (mut stream, mut peer) = UnixStream::pair().unwrap();
+        assert!(
+            client
+                .exchange_on_stream(
+                    &mut stream,
+                    "pause",
+                    &ControlCommand::ResizeMemory { target_mib: 512 }
+                )
+                .is_err()
+        );
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn libkrun_requires_exact_bounded_replies() {
+        let client = UnixControlClient::new("/tmp/unused.sock")
+            .unwrap()
+            .with_max_response_bytes(16)
+            .unwrap();
+        for (reply, expected_error) in [
+            (&b"OK running\n"[..], "unexpected"),
+            (b"OK paused", "unexpected"),
+            (b"OK paused\r\n", "unexpected"),
+            (b"OK paused\nOK\n", "unexpected"),
+            (b"OK paused\nextra!!", "exceeds"),
+            (b"\xff\n", "encoding"),
+            (b"ERR EIO busy\n", "EIO busy"),
+            (b"ERR EIO\nOK\n", "malformed"),
+            (b"", "closed"),
+        ] {
+            let (mut stream, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(reply).unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            let err = client
+                .exchange_on_stream(&mut stream, "pause", &ControlCommand::Pause)
+                .unwrap_err();
+            assert!(
+                matches!(&err, VmmError::ControlSocket { operation: "pause", reason }
+                if reason.contains(expected_error)),
+                "{reply:?}: {err}"
+            );
+        }
+
+        for reply in [
+            "OK target=0 actual=1",
+            "OK target=1 actual=2 extra\n",
+            "OK target=1 actual=-2\n",
+            "OK target=+1 actual=2\n",
+            "OK target=1 actual=16777216\n",
+            "OK actual=0 target=1\n",
+            "OK balloon target 1 MiB\n",
+        ] {
+            assert_eq!(parse_balloon_size(reply), None, "{reply:?}");
+        }
+    }
+
+    #[test]
     fn json_lines_round_trip_over_real_unix_listener() {
         let dir = TestSocketDir::new("hack-vmm-ctl-jl");
         let sock_path = dir.socket("ctl.sock");
@@ -1357,6 +1608,7 @@ mod tests {
 
         let client = ControlSocketClient::new(&sock_path)
             .expect("valid socket path")
+            .with_protocol(ControlProtocol::JsonLines)
             .with_timeout(Duration::from_secs(2))
             .expect("valid timeout");
 
@@ -1460,6 +1712,7 @@ mod tests {
     fn socketpair_exchange_enforces_timeout_oversize_and_error_replies() {
         let client = UnixControlClient::new("/tmp/unused.sock")
             .unwrap()
+            .with_protocol(ControlProtocol::JsonLines)
             .with_timeout(Duration::from_millis(80))
             .unwrap()
             .with_max_response_bytes(64)

@@ -1238,6 +1238,7 @@ jobs:
         # Per-file seconds only; refresh scripts/test-shard-durations.json with
         # `bun scripts/test-shard.ts update-durations`.
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: test-shard-durations-${{ matrix.shard }}

@@ -12582,7 +12582,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn stack_worker_returns_guest_memory_unless_the_caller_turned_it_off() {
         // `-` is the private project launch; a path is the manifest-file launch.
@@ -12619,6 +12618,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn hint_free_does_not_wait_for_a_full_unix_accept_queue() {
         let dir = short_temp_dir("hvm-queue");

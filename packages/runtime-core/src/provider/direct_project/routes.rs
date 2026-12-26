@@ -24,8 +24,6 @@ use std::{
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Claim {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    project_host: Option<String>,
     namespace: String,
     run: String,
     token: String,
@@ -131,7 +129,6 @@ pub(super) fn prepare(
             return Err(changed());
         }
         let claim = Claim {
-            project_host: route.project_host.clone(),
             namespace: owner.namespace.clone(),
             token: owner.token.clone(),
             run: owner.run.clone().ok_or_else(changed)?,
@@ -205,16 +202,40 @@ fn owner(candidate: &Candidate, namespace: &str) -> Result<Owner, CandidateError
     Ok(owner)
 }
 
+fn owned_route<'a>(record: &'a Owner, name: &str, claim: &Claim) -> Option<&'a super::plan::Route> {
+    if !record.https
+        || record.phase != Phase::Running
+        || record.token != claim.token
+        || record.run.as_ref() != Some(&claim.run)
+        || record.boot.as_ref() != Some(&claim.boot)
+        || record.plan.as_ref() != Some(&claim.plan)
+    {
+        return None;
+    }
+    record.routes.iter().find(|route| {
+        route.hostname == name && route.service == claim.service && route.target == claim.guest_port
+    })
+}
+
 pub(in crate::provider) fn local_routes(
     candidate: &Candidate,
 ) -> Result<crate::provider::hostname_authority::aliases::Aliases, CandidateError> {
     let mut names = crate::provider::hostname_authority::aliases::Aliases::default();
-    for (host, claim) in load(candidate)? {
+    // An older authority may still be serving other projects. Its strict
+    // shared Claim schema cannot accept even an optional additional field.
+    let claims = load(candidate)?;
+    let mut records = BTreeMap::new();
+    for (host, claim) in &claims {
+        let route = records
+            .entry(&claim.namespace)
+            .or_insert_with(|| owner(candidate, &claim.namespace).ok())
+            .as_ref()
+            .and_then(|record| owned_route(record, host, claim));
         names.add(
-            host,
-            Some(&claim.service),
+            host.clone(),
+            route.map(|r| r.service.as_str()),
             &claim.run,
-            claim.project_host.as_deref(),
+            route.and_then(|r| r.project_host.as_deref()),
         );
     }
     Ok(names)
@@ -226,18 +247,7 @@ pub(crate) fn lookup(candidate: &Candidate, value: &str) -> Result<Value, Candid
     let claim = claims.get(&name).ok_or_else(changed)?;
     let record = owner(candidate, &claim.namespace)?;
     let (path, meta) = socket(candidate, &claim.token, claim.vsock_port)?;
-    if !record.https
-        || record.phase != Phase::Running
-        || record.token != claim.token
-        || record.run.as_ref() != Some(&claim.run)
-        || record.boot.as_ref() != Some(&claim.boot)
-        || record.plan.as_ref() != Some(&claim.plan)
-        || !record.routes.iter().any(|route| {
-            route.hostname == name
-                && route.project_host == claim.project_host
-                && route.service == claim.service
-                && route.target == claim.guest_port
-        })
+    if owned_route(&record, &name, claim).is_none()
         || identity::observe(claim.worker.pid)? != claim.worker
         || (meta.dev(), meta.ino()) != (claim.dev, claim.ino)
         || load(candidate)?.get(&name) != Some(claim)
@@ -247,6 +257,53 @@ pub(crate) fn lookup(candidate: &Candidate, value: &str) -> Result<Value, Candid
     Ok(
         json!({"endpoint":path,"hostname":name,"run":claim.run,"service":claim.service,"boot":claim.boot}),
     )
+}
+
+#[test]
+fn previous_authorities_can_read_new_shared_claims() {
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyClaim {
+        namespace: String,
+        run: String,
+        token: String,
+        plan: String,
+        boot: String,
+        service: String,
+        guest_port: u16,
+        vsock_port: u32,
+        dev: u64,
+        ino: u64,
+        worker: ProcessIdentity,
+    }
+    let claim = Claim {
+        namespace: "a".repeat(64),
+        run: "b".repeat(32),
+        token: "c".repeat(32),
+        plan: "d".repeat(64),
+        boot: "boot".into(),
+        service: "web".into(),
+        guest_port: 8080,
+        vsock_port: 6000,
+        dev: 1,
+        ino: 2,
+        worker: ProcessIdentity {
+            pid: 42,
+            start_micros: 1,
+            uid: 1,
+            executable: "worker".into(),
+            linux_boot_id: None,
+            linux_pid_ns_ino: None,
+            linux_pidfs_ino: None,
+        },
+    };
+    let current = Claims::from([("web.shop.hack.local".into(), claim)]);
+    let previous: BTreeMap<String, LegacyClaim> =
+        serde_json::from_slice(&serde_json::to_vec(&current).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_value(previous).unwrap(),
+        serde_json::to_value(current).unwrap()
+    );
 }
 
 pub(crate) fn binding(candidate: &Candidate) -> Result<(String, String), CandidateError> {

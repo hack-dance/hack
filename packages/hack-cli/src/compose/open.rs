@@ -236,7 +236,11 @@ pub(crate) fn native_site(
     let dev = run::selected_host(project, doc, None, "dev")??;
     let qualified = run::selected_host(project, doc, instance.branch.as_deref(), "dev")??;
     let local = service
-        .filter(|_| prefer == "auto" && !raw.contains('.') && hosts.alias.is_none())
+        .filter(|_| {
+            prefer == "auto"
+                && !raw.contains('.')
+                && matches!(run::selected_host(project, doc, None, "alias"), Some(None))
+        })
         .and_then(|key| hack_runtime_core::project::localhost::alias(key, &qualified));
     Some(Ok(NativeSite {
         url,

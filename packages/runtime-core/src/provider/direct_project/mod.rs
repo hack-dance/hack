@@ -4,7 +4,7 @@
 //! Neither a failed launch nor a stopped VM releases that ownership.
 use super::{
     direct_vmm::{DirectVmmRuntime, DirectVmmServiceSpec, compile_stack_manifest_with_agent},
-    graph,
+    graph, hot_reload,
     image_policy::ImagePolicy,
     lifecycle, state,
 };
@@ -245,6 +245,9 @@ fn launch(
     runtime: &DirectVmmRuntime,
 ) -> Result<Value, CandidateError> {
     let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
+    let watch = hot_reload::Setting::from_environment()? != hot_reload::Setting::Off;
+    // Refuse invalid rules before any effect. stack::start passes them to the VMM.
+    hot_reload::SkipSetting::from_environment()?;
     let (plan_id, https) = req.plan()?;
     let mut prepared = req.compile(candidate, bytes)?.ok_or_else(|| {
         CandidateError::new("direct_project_unsupported", "This project owns direct VM data. Restore a compatible configuration before starting it.")
@@ -305,7 +308,12 @@ fn launch(
     if built.execution(prepared.execution_id(https)?)? != execution {
         return Err(changed());
     }
-    manifest.shares = project.shares(&prepared.shares, &manifest.services, !restart)?;
+    manifest.shares = project.shares(
+        &prepared.shares,
+        &manifest.services,
+        !restart,
+        watch.then_some(req.scope.project.as_path()),
+    )?;
     if lifecycle::current_boot_agent(candidate, runtime.vmm().binary())? != (agent, digest) {
         return Err(changed());
     }
@@ -536,6 +544,41 @@ mod dockerfile_tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn hot_reload_covers_source_binds_and_never_named_volumes() {
+        use crate::provider::direct_vmm::stack_plan::CompiledStackService;
+        use plan::{Share, Source};
+        let f = Fixture::new();
+        let req = Request::read(f.data.to_string().as_bytes(), "up").unwrap();
+        let project = req.scope.project.as_path();
+        let mut enrollment = Enrollment::open(&f.candidate, &req.scope, true).unwrap();
+        let shares = [
+            (Source::Bind(project.into()), false),
+            (Source::Bind(project.join("api")), true),
+            (Source::Volume("data".into()), false),
+        ]
+        .map(|(source, readonly)| Share { source, readonly });
+        let services: Vec<CompiledStackService> = serde_json::from_value(json!([{
+            "id":"api", "erofs_devices":[], "argv":[], "env":[], "workdir":"/",
+            "memory_max_mib":64, "depends_on":[], "ports":[],
+            "mounts":[{"source":"/mnt/shares/h2","target":"/data"}],
+        }]))
+        .unwrap();
+        let root = project.to_str();
+        for (create, watched, binds) in [(true, Some(project), root), (false, None, None)] {
+            let mounted = enrollment
+                .shares(&shares, &services, create, watched)
+                .unwrap();
+            assert_eq!(
+                mounted
+                    .iter()
+                    .map(|s| (s.read_only, s.hot_reload_root.as_deref()))
+                    .collect::<Vec<_>>(),
+                [(false, binds), (true, binds), (false, None)]
+            );
         }
     }
 

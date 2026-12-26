@@ -160,7 +160,9 @@ Details and the exact checks:
   (`node_modules`). Remove the checkout's copy (with `localDirectories` the
   installed copy lives on the virtual machine's disk) to bring hot reload back,
   or set `HACK_NATIVE_HOT_RELOAD=on` to force it on and accept a slower start
-  that may fail; `off` turns it off for any size.
+  that may fail; `off` turns it off for any size. This size limit is for the
+  shared pool. A [Direct VM](../versions/v5/native/limits.md#hot-reload-in-a-direct-vm)
+  keeps hot reload on at any size unless the setting is `off`.
 - **Hot reload skips build caches and dependencies.** Edits on the Mac to any path
   with one of these folder names in it do not send change notifications into
   the virtual machine: `.git`, `node_modules`, `.next`, `.turbo`, `.vite`,
@@ -173,7 +175,8 @@ Details and the exact checks:
   not supported, and folder names containing `#` such as `c#` remain valid;
   UTF-8 regular file up to 64 KiB) to `.hack/hot-reload-ignore` in the project
   root, or pass up to 64 comma-separated rules in `HACK_NATIVE_HOT_RELOAD_SKIP`
-  (applied on top of project files to every project in the pool at `hack up`).
+  (applied on top of project files at `hack up`, to every project in the pool or
+  to the Direct VM being started).
   A bare name matches at any depth (`target`). A path with `/` matches only from
   the share root (`/build`, `apps/web/dist`). A leading `!` re-enables hot reload for
   a matching path (`dist` followed by `!apps/web/dist`). Negation follows

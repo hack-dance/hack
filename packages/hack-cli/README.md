@@ -293,8 +293,8 @@ For these projects, the launcher checks `HACK_NATIVE_ADMISSION_REUSE_SECONDS`,
 The worker verifies the same settings before booting. Only `runtime up`
 receives them. Set reuse to `0` for a new host sample on every pool start.
 The setting accepts one to six decimal digits in the range 0 to 600. A
-Direct VM does not use pool samples. Explicit watcher modes and skip rules
-still require the pool's source sharing support.
+Direct VM does not use pool samples. It applies explicit watcher modes and
+skip rules to its own boot, so they do not select the pool.
 
 The guest page cache reclaim experiment is off by default. Set
 `HACK_NATIVE_POST_START_RECLAIM=1` to opt in for Native runtime and graph

@@ -194,6 +194,9 @@ impl Client<'_> {
             .ok()?;
             command.current_dir(&self.project.root);
             command.args(flags);
+            super::boot::PoolBoot::read()
+                .ok()?
+                .apply_direct(&mut command, action);
             self.check(store)?;
             confirm()?;
             if action == "exec" {

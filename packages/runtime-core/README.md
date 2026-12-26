@@ -2058,6 +2058,13 @@ waits for the scan and hot reload works; above it the boot does not wait and hot
   anchors to the share root (`/build`, `apps/web/dist`), and a leading `!` re-enables hot
   reload for matching paths (`!.cache/generated`). Last matching rule wins across defaults,
   `.hack/hot-reload-ignore`, and `HACK_NATIVE_HOT_RELOAD_SKIP`.
+- **Direct VMs.** `direct-vmm project up` reads the same two settings for its own boot. It
+  marks each bind in the stack manifest with `hot_reload_root`, the project directory, and
+  the stack worker watches those shares. Read-only binds are included; named volumes are
+  not. `off` leaves the marks out. Skip rules are relative to the project directory, also
+  for a bind of one of its subdirectories. The entry count does not apply, because
+  `hack-vmm` does not read the tree before a macOS boot. An in-place restart keeps the
+  watcher of the running VM.
 - **The record.** The choice is made at every boot and written to the owner receipt
   (`hot_reload`) only when it is not the plain default: off, or forced on over a large share.
   `lifecycle::command` sets the provider's switch on every invocation from that record.

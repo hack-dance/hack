@@ -503,7 +503,7 @@ fn claim_worker_sockets(cfg: &VmConfig) -> Result<Vec<UnixSocketClaim>, VmmError
     Ok(claims)
 }
 
-fn read_bounded_config(config_path: &Path) -> Result<VmConfig, VmmError> {
+pub(crate) fn read_bounded_config(config_path: &Path) -> Result<VmConfig, VmmError> {
     let file = File::open(config_path).map_err(|source| VmmError::Io {
         context: "opening worker VmConfig file",
         source,

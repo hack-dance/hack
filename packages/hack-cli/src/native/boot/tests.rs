@@ -24,7 +24,7 @@ fn pool_controls_only_reach_boot_and_retain_the_exact_reuse_setting() {
         Some("000000".into()),
     )
     .unwrap();
-    assert!(boot.needs_pool());
+    assert!(boot.needs_pool(false));
     let expected = json!({
         "HACK_NATIVE_HOT_RELOAD": "off",
         "HACK_NATIVE_HOT_RELOAD_SKIP": "node_modules,!./vendor/ok/",
@@ -48,10 +48,10 @@ fn pool_controls_only_reach_boot_and_retain_the_exact_reuse_setting() {
     }
     let empty = PoolBoot::parse(Some(String::new()), None, Some(String::new())).unwrap();
     assert!(empty.is_empty());
-    assert!(!empty.needs_pool());
+    assert!(!empty.needs_pool(false));
     let reuse = PoolBoot::parse(Some("auto".into()), None, Some("600".into())).unwrap();
     assert!(!reuse.is_empty());
-    assert!(!reuse.needs_pool());
+    assert!(!reuse.needs_pool(false));
 }
 
 fn forwarded(family: &str, raw: Option<&str>) -> Value {
@@ -91,8 +91,42 @@ fn reclaim_is_opt_in_scoped_to_pool_requests_and_pinned_by_the_owner() {
     );
     boot.reclaim = true;
     assert!(!boot.is_empty());
-    assert!(!boot.needs_pool());
+    assert!(!boot.needs_pool(false));
     assert_eq!(serde_json::to_value(&boot).unwrap()["reclaim"], true);
+}
+
+#[test]
+fn direct_keeps_explicit_watcher_settings_and_receives_them_only_at_boot() {
+    let boot = PoolBoot::parse(
+        Some("on".into()),
+        Some("dist, !apps/web/dist".into()),
+        Some("600".into()),
+    )
+    .unwrap();
+    assert!(boot.needs_pool(false));
+    assert!(!boot.needs_pool(true));
+    let sent = |action| {
+        let mut child = Command::new("hack-native");
+        child.env_clear();
+        boot.apply_direct(&mut child, action);
+        child
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.unwrap().to_owned()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sent("up"),
+        [
+            (hot_reload::SETTING.into(), "on".into()),
+            (
+                hot_reload::SKIP_SETTING.into(),
+                "dist,!apps/web/dist".into()
+            ),
+        ]
+    );
+    for action in ["check", "enroll", "restart", "ps", "exec", "logs", "down"] {
+        assert!(sent(action).is_empty(), "{action}");
+    }
 }
 
 #[test]

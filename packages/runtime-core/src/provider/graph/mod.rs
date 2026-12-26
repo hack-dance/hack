@@ -7245,6 +7245,74 @@ mod parallel_wave_review_tests {
         })
     }
 
+    /// Removals through a real connection: a cleanup trims once as it closes, a start only
+    /// notes the space, and a failed trim leaves the removal's result alone.
+    #[test]
+    fn a_cleanup_connection_trims_freed_storage_as_it_closes() {
+        use crate::provider::engine::fixture::observe_storage;
+        const GIB_KIB: u64 = 1024 * 1024;
+        for (cleanup, freed_kib, trim_fails, expected) in [
+            (true, 256 * 1024, false, 1),
+            (true, 256 * 1024 - 1, false, 0),
+            (true, 256 * 1024, true, 1),
+            (false, 256 * 1024, false, 0),
+        ] {
+            let f = PortableFixture::new();
+            observe_storage(&f.candidate);
+            let calls = Arc::new(Mutex::new((GIB_KIB, Vec::<String>::new())));
+            let (engine_calls, guest_calls) = (Arc::clone(&calls), Arc::clone(&calls));
+            with_concurrent_provider(
+                &f.candidate,
+                move |method, path, _| match (&method, path) {
+                    (&Method::GET, "/version") => Ok(version_json()),
+                    (&Method::DELETE, _) => {
+                        let mut calls = engine_calls.lock().unwrap();
+                        // The first removal frees everything.
+                        calls.0 = GIB_KIB + freed_kib;
+                        calls.1.push("delete".into());
+                        Ok(Value::Null)
+                    }
+                    _ => panic!("unexpected engine request {method} {path}"),
+                },
+                move |script, _, _| {
+                    let mut calls = guest_calls.lock().unwrap();
+                    if script.contains("fstrim /storage") {
+                        calls.1.push("trim".into());
+                        return if trim_fails {
+                            Err(error("agent_protocol_uncertain", "Trim timed out."))
+                        } else {
+                            Ok(String::new())
+                        };
+                    }
+                    assert!(script.starts_with("df "), "unexpected guest script");
+                    calls.1.push("df".into());
+                    Ok(format!("{}\n", calls.0))
+                },
+                || {
+                    let engine = if cleanup {
+                        Engine::connect_cleanup(&f.candidate).unwrap()
+                    } else {
+                        Engine::connect(&f.candidate).unwrap()
+                    };
+                    for path in ["/v1.53/volumes/data", "/v1.53/containers/web?v=true"] {
+                        engine.request(Method::DELETE, path, None).unwrap();
+                    }
+                    // One reading precedes the first removal; nothing else runs until close.
+                    assert_eq!(calls.lock().unwrap().1, ["df", "delete", "delete"]);
+                    drop(engine);
+                    let trims = |calls: &Mutex<(u64, Vec<String>)>| {
+                        let calls = calls.lock().unwrap();
+                        calls.1.iter().filter(|call| *call == "trim").count()
+                    };
+                    assert_eq!(trims(&calls), expected);
+                    // The lease is free again, and a session without a removal never trims.
+                    drop(Engine::connect_cleanup(&f.candidate).unwrap());
+                    assert_eq!(trims(&calls), expected);
+                },
+            );
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Finding 3: Probes — no unchecked process cache, retained old-digest check
     // across reboot + upgrade, and persistent v1 path rollback compatibility.

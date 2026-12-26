@@ -13,6 +13,7 @@ mod backend;
 mod boot_agent;
 pub(super) use boot_agent::current as current_boot_agent;
 mod disk_handles;
+mod disk_trim;
 mod guest_memory_peak;
 pub mod host_filesystem;
 mod interrupted;
@@ -37,6 +38,7 @@ use super::{
     state::{self, Owner, io},
 };
 use crate::{Candidate, CandidateError, reject_aliased_state};
+pub(super) use disk_trim::{TRIM_MIN_BYTES, frees_storage};
 pub(super) use memory_return::reclaim_after_cold_phase_if_idle;
 pub use memory_return::{
     StartHold, cancel_for_start as cancel_memory_return_for_start, run_memory_return_worker,
@@ -676,6 +678,31 @@ pub(super) struct OwnedGuest<'a> {
     had_live_runs_at_connect: bool,
     had_zero_live_runs_at_connect: bool,
     guard: Option<operating_guard::OperatingGuard>,
+    /// Set by this connection's first storage removal: whether to trim as it closes.
+    removal: std::sync::OnceLock<bool>,
+}
+
+/// Run `script` in the owned guest until `deadline`, once the guest itself confirms the
+/// recorded boot, owner and ext4 `/storage`. The caller holds the operation lease and
+/// verifies the live provider around it.
+fn storage_exec_until(
+    candidate: &Candidate,
+    owner: &Owner,
+    script: &str,
+    arguments: &[&str],
+    deadline: Instant,
+) -> Result<String, CandidateError> {
+    let script = format!(
+        "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{script}"
+    );
+    let mut args = vec![owner.guest_boot_id.as_deref().unwrap_or(""), &owner.token];
+    args.extend_from_slice(arguments);
+    agent::exec_until(
+        &socket(candidate, owner, "agent.sock")?,
+        &script,
+        &args,
+        deadline,
+    )
 }
 
 fn operating_observation(
@@ -705,6 +732,7 @@ impl<'a> OwnedGuest<'a> {
             had_live_runs_at_connect: false,
             had_zero_live_runs_at_connect: false,
             guard: None,
+            removal: std::sync::OnceLock::new(),
         })
     }
 
@@ -911,6 +939,7 @@ impl<'a> OwnedGuest<'a> {
             had_live_runs_at_connect,
             had_zero_live_runs_at_connect,
             guard,
+            removal: std::sync::OnceLock::new(),
         })
     }
 
@@ -1037,15 +1066,43 @@ impl<'a> OwnedGuest<'a> {
         if super::engine::fixture::active(self.candidate) {
             return super::engine::fixture::execute(self.candidate, script, arguments, None);
         }
-        let script = format!(
-            "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{script}"
-        );
-        let mut args = vec![self.boot_id(), self.incarnation()];
-        args.extend_from_slice(arguments);
-        let path = socket(self.candidate, &self.owner, "agent.sock")?;
-        let result = agent::exec_until(&path, &script, &args, deadline)?;
+        let result = storage_exec_until(self.candidate, &self.owner, script, arguments, deadline)?;
         self.verify()?;
         Ok(result)
+    }
+
+    /// Note the free guest storage before this connection's first storage removal
+    /// ([`disk_trim`]). `trim_on_close` trims as the connection closes, if enough was freed.
+    pub(super) fn before_removal(&self, trim_on_close: bool, limit: Option<Instant>) {
+        #[cfg(test)]
+        if super::engine::fixture::active(self.candidate)
+            && !super::engine::fixture::storage_observed(self.candidate)
+        {
+            return;
+        }
+        // Concurrent removals wait here for the one reading that must precede them.
+        self.removal.get_or_init(|| {
+            self.with_storage(|storage| storage.before_removal(limit));
+            trim_on_close
+        });
+    }
+
+    /// Discard the guest's free storage once, bounded, under this connection's lease.
+    pub(super) fn trim_storage(&self) -> Result<(), CandidateError> {
+        self.with_storage(|storage| storage.trim())
+            .unwrap_or_else(|| {
+                Err(CandidateError::new(
+                    "runtime_changed",
+                    "The owned guest is not running.",
+                ))
+            })
+    }
+
+    fn with_storage<T>(&self, act: impl FnOnce(&disk_trim::Storage<'_>) -> T) -> Option<T> {
+        let root = root(self.candidate);
+        let exec =
+            |script: &str, deadline: Instant| self.execute_cleanup_until(script, &[], deadline);
+        disk_trim::Storage::of(&root, &self.owner, &exec).map(|storage| act(&storage))
     }
 
     fn execute_mode(
@@ -1087,6 +1144,9 @@ impl Drop for OwnedGuest<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
             return;
+        }
+        if self.removal.get() == Some(&true) {
+            self.with_storage(|storage| storage.after_removal());
         }
         #[cfg(all(test, target_os = "macos"))]
         if self.owner.process.is_none() || super::engine::fixture::active(self.candidate) {
@@ -3694,6 +3754,15 @@ fn down_observed(
             deadline,
         )
     });
+    // Return freed storage to the host while the guest still runs. It never fails the stop,
+    // and `guest_stop` verifies the live provider and its disks again.
+    let pool_root = root(candidate);
+    let exec = |script: &str, deadline: Instant| {
+        storage_exec_until(candidate, &owner, script, &[], deadline)
+    };
+    if let Some(storage) = disk_trim::Storage::of(&pool_root, &owner, &exec) {
+        storage.before_stop();
+    }
     // The second idle check, right before the guest stops (HACK-2535); nothing was
     // released before it.
     if let Some(idle) = idle {

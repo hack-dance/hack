@@ -3,7 +3,7 @@ use super::*;
 #[cfg(target_os = "macos")]
 use std::cell::RefCell;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -110,6 +110,27 @@ pub(in crate::provider) fn with_concurrent_provider<T>(
     }
     let _reset = Reset(key);
     test()
+}
+
+fn storage_observers() -> &'static Mutex<HashSet<PathBuf>> {
+    static OBSERVERS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    OBSERVERS.get_or_init(Default::default)
+}
+
+/// Send this candidate's free-space readings and trims to its fixture. Other fixtures do
+/// not see them, so their scripted guests answer only what they test.
+pub(in crate::provider) fn observe_storage(candidate: &Candidate) {
+    storage_observers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(candidate.state_root.clone());
+}
+
+pub(in crate::provider) fn storage_observed(candidate: &Candidate) -> bool {
+    storage_observers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&candidate.state_root)
 }
 
 pub(in crate::provider) fn thread_local_active(candidate: &Candidate) -> bool {

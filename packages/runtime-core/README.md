@@ -1868,12 +1868,26 @@ and must be included in capacity and performance comparisons.
 
 Candidate `hack-vmm` launches keep automatic periodic guest disk trim disabled,
 including across restart and recovery; ambient environment values cannot enable it.
-Automatic discard paths can truncate backing files and conflict with the candidate's
-exact retained disk-size identity. Explicit image reclaim can request a single
-discard of guest storage under its verified operation lease after freeing at least
-256 MiB. Periodic trim remains disabled. This does not relax disk identity checks
-or repair previously shortened files, and does not change the separate
-memory-reclamation policy.
+A timer cannot know that no other pool operation is under way, so the pool trims only at
+known points, each under its verified operation lease:
+
+- explicit image reclaim, after it frees at least 256 MiB;
+- a cleanup that removed a container, volume or image, as its connection closes;
+- `runtime down`, before the engine is quiesced.
+
+The last two trim only when free guest space has grown by at least 256 MiB over the
+lowest value seen since the last trim. `run/smolvm/disk-trim.json` keeps that value and
+the last trim's duration and error code. A start only records free space before a
+removal; it never waits for a trim. Each trim runs `sync`, because ext4 discards removed
+blocks only after its journal commits, then `fstrim /storage`, within 30 seconds in
+total. A failed or timed-out trim never fails the removal or the stop. Later removals in
+the same boot do not retry it; the stop does. The trim holds the operation lease, so
+another command can wait for it.
+
+The pinned libkrun answers a discard by punching holes and keeps the disk file's length,
+so the exact retained disk-size identity still matches; every lease and stop checks it.
+Trimming does not relax disk identity checks or repair previously shortened files, and
+does not change the separate memory-reclamation policy.
 
 ### Memory reclamation
 

@@ -19,6 +19,12 @@ export const NATIVE_VMM_AGENT_SETTING = "HACK_VM_AGENT_BINARY";
 /** Optional absolute path override for the `hack-image-store` CLI binary. */
 export const NATIVE_VMM_IMAGE_STORE_SETTING = "HACK_IMAGE_STORE_BINARY";
 
+/**
+ * Caller override for returning a Direct VM's freed memory to the host. `hack-vmm`
+ * owns the default (on) and the accepted values. Pools use their recorded policy.
+ */
+export const DIRECT_BALLOON_RECLAIM_SETTING = "SMOLVM_BALLOON_RECLAIM";
+
 const REFUSAL =
   "HACK_NATIVE_VMM must be 'hack-vmm' (or unset); 'smolvm' has been removed.";
 
@@ -54,6 +60,7 @@ export function nativeVmmBackendEnvironment(
     NATIVE_VMM_LIBKRUN_SETTING,
     NATIVE_VMM_AGENT_SETTING,
     NATIVE_VMM_IMAGE_STORE_SETTING,
+    ...(args[0] === "direct-vmm" ? [DIRECT_BALLOON_RECLAIM_SETTING] : []),
   ]) {
     const value = env[key];
     if (value !== undefined) {

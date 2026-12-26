@@ -3,6 +3,7 @@
 mod creation;
 use crate::settings;
 pub(crate) use creation::Creation;
+pub(super) use hack_runtime_core::provider::direct_vmm::BALLOON_RECLAIM_ENV;
 use hack_runtime_core::provider::{admission, hot_reload};
 use serde::Serialize;
 use std::{env, ffi::OsStr, process::Command};
@@ -11,6 +12,16 @@ const RELOAD: &str = "HACK_NATIVE_HOT_RELOAD must be auto, on or off.";
 const SKIP: &str = "HACK_NATIVE_HOT_RELOAD_SKIP must be a comma-separated list of literal folder names or share-relative paths (optional leading ! to negate, no wildcards or ..).";
 const COUNT: &str = "HACK_NATIVE_HOT_RELOAD_SKIP must contain at most 64 rules.";
 const REUSE: &str = "HACK_NATIVE_ADMISSION_REUSE_SECONDS must be a whole number of seconds from 0 to 600; 0 turns reuse off. A larger value is refused, not reduced to 600.";
+
+/// Keep the caller's guest-memory setting on Direct VM requests. `hack-vmm`
+/// owns the default and the accepted values; a pool uses its recorded policy.
+pub(super) fn apply_balloon(child: &mut Command, family: &OsStr, value: Option<&OsStr>) {
+    if family == "direct-vmm"
+        && let Some(value) = value
+    {
+        child.env(BALLOON_RECLAIM_ENV, value);
+    }
+}
 
 pub(super) const RECLAIM: &str = "HACK_NATIVE_POST_START_RECLAIM";
 const INVALID_RECLAIM: &str = "HACK_NATIVE_POST_START_RECLAIM must be '1' (or unset); refusing invalid memory reclaim setting.";

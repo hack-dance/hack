@@ -632,4 +632,64 @@ mod dockerfile_tests {
         assert_eq!(f.query().unwrap(), json!({"eligible":false}));
         assert!(!f.candidate.state_root.join("direct").exists());
     }
+
+    /// A stub `hack-vmm` reports the setting that each Direct launch path sends. An unset
+    /// value must stay unset: `hack-vmm` owns the default (on).
+    #[test]
+    fn both_launch_paths_send_the_callers_memory_setting_to_the_vmm() {
+        use crate::provider::{
+            direct_vmm::{BALLOON_RECLAIM_ENV, image_ingest::ImageStoreCli},
+            vm_backend::HackVmmBackend,
+        };
+        const CHILD: &str = "HACK_TEST_DIRECT_BALLOON";
+        let Some(expected) = std::env::var_os(CHILD) else {
+            for value in [None, Some("0"), Some("off"), Some("1")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .env_remove(BALLOON_RECLAIM_ENV)
+                    .env(CHILD, value.unwrap_or("unset"))
+                    .args(["--nocapture", "--exact", "provider::direct_project::dockerfile_tests::both_launch_paths_send_the_callers_memory_setting_to_the_vmm"]);
+                if let Some(value) = value {
+                    child.env(BALLOON_RECLAIM_ENV, value);
+                }
+                let result = child.output().unwrap();
+                assert!(
+                    result.status.success()
+                        && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                    "{value:?}: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            return;
+        };
+        let f = Fixture::new();
+        let stub = f.root.join("hack-vmm");
+        fs::write(
+            &stub,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"action\":\"%s\",\"balloon\":\"%s\"}' \"$2\" \"${SMOLVM_BALLOON_RECLAIM-unset}\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let runtime = DirectVmmRuntime::from_parts(
+            HackVmmBackend::from_paths(&stub, None).unwrap(),
+            ImageStoreCli::from_binary(stub.clone()),
+        );
+        let sent = json!({"action":"up", "balloon":expected.to_str().unwrap()});
+
+        let req = Request::read(f.data.to_string().as_bytes(), "up").unwrap();
+        let project = Enrollment::open(&f.candidate, &req.scope, true).unwrap();
+        assert_eq!(
+            stack::invoke(&f.candidate, &runtime, &project, "up", &[], &[], 1000).unwrap(),
+            sent
+        );
+
+        let manifest = serde_json::from_value(json!({
+            "name":"api", "cpus":1, "memory_mib":512, "disks":[], "shares":[], "services":[],
+        }))
+        .unwrap();
+        assert_eq!(
+            runtime.up(&f.candidate, "api", &manifest, 1000).unwrap(),
+            sent
+        );
+    }
 }

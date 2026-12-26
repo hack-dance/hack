@@ -3329,7 +3329,7 @@ fn ensure_worker_metadata_markers(data_dir: &Path, spec: &MachineSpec) -> Result
 }
 
 /// Environment variable controlling guest memory reclamation (parity with `runtime-core`).
-const BALLOON_RECLAIM_ENV: &str = "SMOLVM_BALLOON_RECLAIM";
+pub(crate) const BALLOON_RECLAIM_ENV: &str = "SMOLVM_BALLOON_RECLAIM";
 /// Environment variable setting the idle reclaim minutes threshold (`0` disables).
 const IDLE_RECLAIM_ENV: &str = "SMOLVM_IDLE_RECLAIM";
 /// Optional explicit quiet-window override in seconds for idle memory reclaim (`0` disables).
@@ -3345,6 +3345,13 @@ const IDLE_RECLAIM_REARM_CPU_BPS: u64 = 1_000;
 const IDLE_RECLAIM_MIN_CACHE_KIB: u64 = 64 * 1024;
 /// Bounded timeout for one `CAP_MEMORY` RPC from the idle monitor.
 const IDLE_RECLAIM_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether a [`BALLOON_RECLAIM_ENV`] value turns guest memory reclamation off.
+pub(crate) fn balloon_reclaim_off(raw: &str) -> bool {
+    ["0", "false", "off", "no"]
+        .iter()
+        .any(|off| raw.trim().eq_ignore_ascii_case(off))
+}
 
 /// Parsed worker-side idle memory reclamation policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3370,15 +3377,8 @@ impl IdleReclaimPolicy {
         idle_minutes: Option<&str>,
         override_secs: Option<&str>,
     ) -> Option<Self> {
-        if let Some(raw) = balloon_reclaim {
-            let trimmed = raw.trim();
-            if trimmed == "0"
-                || trimmed.eq_ignore_ascii_case("false")
-                || trimmed.eq_ignore_ascii_case("off")
-                || trimmed.eq_ignore_ascii_case("no")
-            {
-                return None;
-            }
+        if balloon_reclaim.is_some_and(balloon_reclaim_off) {
+            return None;
         }
         let quiet_secs = if let Some(raw) = override_secs {
             let secs = raw.trim().parse::<u64>().ok()?;

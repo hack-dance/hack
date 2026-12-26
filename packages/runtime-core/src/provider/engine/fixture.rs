@@ -3,7 +3,7 @@ use super::*;
 #[cfg(target_os = "macos")]
 use std::cell::RefCell;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -112,25 +112,58 @@ pub(in crate::provider) fn with_concurrent_provider<T>(
     test()
 }
 
-fn storage_observers() -> &'static Mutex<HashSet<PathBuf>> {
-    static OBSERVERS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+/// Candidates whose free-space readings reach their fixture, with the trims scheduled.
+fn storage_observers() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static OBSERVERS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
     OBSERVERS.get_or_init(Default::default)
 }
 
-/// Send this candidate's free-space readings and trims to its fixture. Other fixtures do
-/// not see them, so their scripted guests answer only what they test.
-pub(in crate::provider) fn observe_storage(candidate: &Candidate) {
-    storage_observers()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(candidate.state_root.clone());
+/// Sends one candidate's free-space readings and trims to its fixture until dropped. Other
+/// fixtures do not see them, so their scripted guests answer only what they test.
+pub(in crate::provider) struct StorageObserver(PathBuf);
+
+impl StorageObserver {
+    pub(in crate::provider) fn new(candidate: &Candidate) -> Self {
+        let key = candidate.state_root.clone();
+        let mut observers = storage_observers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(observers.insert(key.clone(), 0).is_none());
+        Self(key)
+    }
+
+    /// How many times a closing connection scheduled the trim worker.
+    pub(in crate::provider) fn scheduled(&self) -> usize {
+        storage_observers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())[&self.0]
+    }
+}
+
+impl Drop for StorageObserver {
+    fn drop(&mut self) {
+        storage_observers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
 }
 
 pub(in crate::provider) fn storage_observed(candidate: &Candidate) -> bool {
     storage_observers()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .contains(&candidate.state_root)
+        .contains_key(&candidate.state_root)
+}
+
+pub(in crate::provider) fn trim_scheduled(candidate: &Candidate) {
+    if let Some(count) = storage_observers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_mut(&candidate.state_root)
+    {
+        *count += 1;
+    }
 }
 
 pub(in crate::provider) fn thread_local_active(candidate: &Candidate) -> bool {

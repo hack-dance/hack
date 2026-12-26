@@ -106,7 +106,8 @@ mod test_socket;
 pub use image_load::{load as load_image, load_with as load_image_with};
 mod lifecycle;
 pub use lifecycle::{
-    StartHold, cancel_memory_return_for_start, host_filesystem, run_memory_return_worker,
+    StartHold, cancel_memory_return_for_start, host_filesystem, run_disk_trim_worker,
+    run_memory_return_worker,
 };
 mod network_intent;
 mod network_update;

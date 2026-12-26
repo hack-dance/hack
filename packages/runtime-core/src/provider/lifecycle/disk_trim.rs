@@ -4,12 +4,13 @@
 //! `/storage`, but the host's `storage.raw` keeps them until the guest discards them.
 //! `disk-trim.json`, beside the pool's owner record, keeps the lowest free space seen since
 //! the last trim. When free space has grown by [`TRIM_MIN_BYTES`] or more over that mark,
-//! one [`trim`](Storage::trim) runs:
+//! one trim runs:
 //!
-//! - as a cleanup connection that removed something closes (`OwnedGuest::drop`), after its
-//!   receipts are committed and still under its operation lease. A connection that starts
-//!   work only records the mark, so a start never waits for a trim;
-//! - in `runtime down`, before the guest's engine is quiesced.
+//! - after a cleanup connection that removed something. The connection only schedules it
+//!   (`OwnedGuest::drop`): its caller may still owe a client a reply, and other projects may
+//!   be waiting for its lease. A detached worker trims [`SETTLE`] later under a lease of its
+//!   own, which it takes only when free. A connection that starts work never schedules one;
+//! - in `runtime down`, right before the guest stops, under the stop's own lease.
 //!
 //! The low mark, not the free space right after the last trim, is what growth is measured
 //! from: a volume written and removed since then would otherwise show no growth. Space that
@@ -17,16 +18,21 @@
 //! because `fstrim` covers all free space.
 //!
 //! This is maintenance only. Every failure is kept in the record and swallowed, so it never
-//! changes the outcome of a removal or a stop. A failed trim is not retried by later
-//! removals in the same boot, only by the stop, so a guest that cannot trim costs at most
-//! one [`TRIM_BUDGET`] per boot and one per stop. Nothing here runs on a timer: periodic
-//! trim stays off (`SMOLVM_DISK_TRIM=0`).
+//! changes the outcome of a removal or a stop. A failed trim is not scheduled again in the
+//! same boot; only the stop retries it. Nothing here runs periodically: automatic disk trim
+//! stays off (`SMOLVM_DISK_TRIM=0`).
 use super::{
-    super::image_build::{STORAGE_AVAILABLE_SCRIPT, parse_storage_available},
+    super::{
+        engine::Engine,
+        image_build::{STORAGE_AVAILABLE_SCRIPT, parse_storage_available},
+    },
     guest_memory_peak::replace_record,
+    memory_return::try_acquire_worker_lock,
+    root,
     state::{self, Owner},
 };
-use crate::CandidateError;
+use crate::{Candidate, CandidateError};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
@@ -35,22 +41,72 @@ use std::{
 
 /// Free-space growth that is worth one trim.
 pub(in crate::provider) const TRIM_MIN_BYTES: u64 = 256 * 1024 * 1024;
-/// Upper bound on one trim, connect and reply included.
+/// Upper bound on one trim, with the free-space reading before it, connect and reply
+/// included. The worker's whole lease hold stays within what lease waits already allow for
+/// another project's stop.
 const TRIM_BUDGET: Duration = Duration::from_secs(30);
 /// Upper bound on one free-space reading, connect and reply included.
 const MEASURE_BUDGET: Duration = Duration::from_secs(2);
 /// ext4 counts a removed file's blocks as free at once but discards them only after the
 /// journal commits, so a trim right after a removal must `sync` first.
 const TRIM_SCRIPT: &str = "sync\nfstrim /storage";
+/// How long the worker waits before it trims: past the rest of the command that removed
+/// something, and past the 15-second memory return that a last project's stop schedules.
+const SETTLE: Duration = Duration::from_secs(20);
+/// Tries, one second apart, for a lease that another operation holds. After that the next
+/// cleanup or the stop trims.
+const LEASE_TRIES: u32 = 10;
+/// The hidden argument that starts [`run_disk_trim_worker`].
+#[cfg(not(test))]
+const WORKER: &str = "--internal-disk-trim-worker";
+const WORKER_LOCK_FILE: &str = "disk-trim-worker.lock";
 const FILE: &str = "disk-trim.json";
 const VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 4096;
 
-/// Whether deleting this engine API path can free guest storage.
-pub(in crate::provider) fn frees_storage(path: &str) -> bool {
-    ["/containers/", "/volumes/", "/images/"]
-        .iter()
-        .any(|collection| path.contains(collection))
+/// Whether this engine request can free guest storage.
+pub(in crate::provider) fn frees_storage(method: &Method, path: &str) -> bool {
+    match *method {
+        Method::DELETE => ["/containers/", "/volumes/", "/images/"]
+            .iter()
+            .any(|collection| path.contains(collection)),
+        Method::POST => path.contains("/build/prune"),
+        _ => false,
+    }
+}
+
+/// Start the detached worker that trims once the caller's lease is long released.
+pub(super) fn schedule(candidate: &Candidate) {
+    #[cfg(not(test))]
+    super::memory_return::spawn_worker(candidate, WORKER);
+    #[cfg(test)]
+    super::super::engine::fixture::trim_scheduled(candidate);
+}
+
+/// Entry point for `--internal-disk-trim-worker <candidate-root>`. One worker runs per
+/// home; a pool that stopped meanwhile has already been trimmed by its stop.
+pub fn run_disk_trim_worker(candidate: &Candidate) {
+    let Some(_worker) = try_acquire_worker_lock(&root(candidate), WORKER_LOCK_FILE) else {
+        return;
+    };
+    std::thread::sleep(SETTLE);
+    for _ in 0..LEASE_TRIES {
+        match trim_scheduled(candidate) {
+            Err(error) if error.code == "provider_busy" => {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Trim once if it is still due, under a lease taken without waiting.
+pub(in crate::provider) fn trim_scheduled(candidate: &Candidate) -> Result<(), CandidateError> {
+    let engine = Engine::connect_cleanup(candidate)?;
+    engine
+        .guest()
+        .with_storage(|storage| storage.trim_if_due(false));
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -99,61 +155,78 @@ impl<'a> Storage<'a> {
     }
 
     /// Lower the mark to the current free space, before a removal. `limit` is the caller's
-    /// own deadline.
+    /// own deadline; one too near to spare a reading skips it.
     pub(super) fn before_removal(&self, limit: Option<Instant>) {
-        let deadline = Instant::now() + MEASURE_BUDGET;
-        if let Some(free) = self.free(limit.map_or(deadline, |limit| limit.min(deadline))) {
+        let now = Instant::now();
+        if limit.is_some_and(|limit| limit < now + 2 * MEASURE_BUDGET) {
+            return;
+        }
+        if let Some(free) = self.free(now + MEASURE_BUDGET) {
             self.observe(free);
         }
     }
 
-    /// Trim after a removal if enough space was freed, unless a trim already failed in
-    /// this boot.
-    pub(super) fn after_removal(&self) {
-        self.trim_if_grown(false);
+    /// Whether a removal should schedule a trim: enough space was freed, and no trim has
+    /// failed in this boot.
+    pub(super) fn trim_is_due(&self) -> bool {
+        self.due(false, Instant::now() + MEASURE_BUDGET).is_some()
     }
 
     /// Trim before the pool stops if enough space was freed.
     pub(super) fn before_stop(&self) {
-        self.trim_if_grown(true);
+        self.trim_if_due(true);
     }
 
-    fn trim_if_grown(&self, retry_failed: bool) {
-        let Some(free) = self.free(Instant::now() + MEASURE_BUDGET) else {
-            return;
-        };
-        let record = self.observe(free);
-        let failed = record
-            .last_attempt
-            .is_some_and(|last| last.boot_id == self.boot_id && last.error.is_some());
-        if free - record.low_free_bytes >= TRIM_MIN_BYTES && (retry_failed || !failed) {
-            // The attempt, failed or not, is in the record.
-            let _ = self.trim();
+    /// Trim once if enough space was freed. The attempt, failed or not, is in the record.
+    pub(super) fn trim_if_due(&self, retry_failed: bool) {
+        let deadline = Instant::now() + TRIM_BUDGET;
+        if let Some(free) = self.due(retry_failed, Instant::now() + MEASURE_BUDGET) {
+            let _ = self.trim(Some(free), deadline);
         }
     }
 
+    /// Trim once whatever was freed: the caller has measured that itself.
+    pub(super) fn trim_now(&self) -> Result<(), CandidateError> {
+        let deadline = Instant::now() + TRIM_BUDGET;
+        self.trim(self.free(Instant::now() + MEASURE_BUDGET), deadline)
+    }
+
+    /// The current free space, when it has grown enough for a trim.
+    fn due(&self, retry_failed: bool, deadline: Instant) -> Option<u64> {
+        let free = self.free(deadline)?;
+        let record = self.observe(free)?;
+        let failed = record
+            .last_attempt
+            .is_some_and(|last| last.boot_id == self.boot_id && last.error.is_some());
+        let grown = free.saturating_sub(record.low_free_bytes) >= TRIM_MIN_BYTES;
+        (grown && (retry_failed || !failed)).then_some(free)
+    }
+
     /// Discard all free guest storage once and record the attempt. A success moves the mark
-    /// to the free space that was just trimmed; a failure leaves it.
-    pub(super) fn trim(&self) -> Result<(), CandidateError> {
+    /// to `free`, the space just trimmed; a failure leaves it.
+    fn trim(&self, free: Option<u64>, deadline: Instant) -> Result<(), CandidateError> {
         let started = Instant::now();
-        let result = (self.exec)(TRIM_SCRIPT, started + TRIM_BUDGET).map(drop);
+        let result = (self.exec)(TRIM_SCRIPT, deadline).map(drop);
         let milliseconds = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let free = self.free(Instant::now() + MEASURE_BUDGET);
-        let low = match (&result, self.load()) {
-            (Err(_), Some(record)) => Some(record.low_free_bytes),
-            _ => free,
-        };
-        if let Some(low_free_bytes) = low {
-            self.save(&Record {
-                version: VERSION,
-                owner: self.owner.to_owned(),
-                low_free_bytes,
-                last_attempt: Some(Attempt {
-                    boot_id: self.boot_id.to_owned(),
-                    milliseconds,
-                    error: result.as_ref().err().map(|error| error.code.to_owned()),
-                }),
-            });
+        if let Ok(known) = self.load() {
+            let low = known.map(|record| record.low_free_bytes);
+            let mark = if result.is_ok() {
+                free.or(low)
+            } else {
+                low.or(free)
+            };
+            if let Some(low_free_bytes) = mark {
+                self.save(&Record {
+                    version: VERSION,
+                    owner: self.owner.to_owned(),
+                    low_free_bytes,
+                    last_attempt: Some(Attempt {
+                        boot_id: self.boot_id.to_owned(),
+                        milliseconds,
+                        error: result.as_ref().err().map(|error| error.code.to_owned()),
+                    }),
+                });
+            }
         }
         result
     }
@@ -163,9 +236,10 @@ impl<'a> Storage<'a> {
     }
 
     /// The record with its mark no higher than `free`, saved when that changed it. A pool
-    /// without a record starts at `free`: there is no growth to show yet.
-    fn observe(&self, free: u64) -> Record {
-        let known = self.load();
+    /// without a record starts at `free`: there is no growth to show yet. `None` when the
+    /// record is unsafe to use.
+    fn observe(&self, free: u64) -> Option<Record> {
+        let known = self.load().ok()?;
         let mut record = known.clone().unwrap_or_else(|| Record {
             version: VERSION,
             owner: self.owner.to_owned(),
@@ -176,13 +250,28 @@ impl<'a> Storage<'a> {
         if known.as_ref() != Some(&record) {
             self.save(&record);
         }
-        record
+        Some(record)
     }
 
-    fn load(&self) -> Option<Record> {
-        state::read_bounded::<Record>(&self.root.join(FILE), MAX_RECORD_BYTES)
-            .ok()
-            .filter(|record| record.version == VERSION && record.owner == self.owner)
+    /// This pool's record. An absent, undecodable or other pool's record is `None` and may
+    /// be replaced. A symlink, a file with another link or one that is not private to this
+    /// user is an error, and is left in place.
+    fn load(&self) -> Result<Option<Record>, CandidateError> {
+        let path = self.root.join(FILE);
+        if let Err(error) = std::fs::symlink_metadata(&path) {
+            return if error.kind() == std::io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Err(state::io(error))
+            };
+        }
+        match state::read_bounded::<Record>(&path, MAX_RECORD_BYTES) {
+            Ok(record) => {
+                Ok((record.version == VERSION && record.owner == self.owner).then_some(record))
+            }
+            Err(error) if error.code == "invalid_receipt" => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn save(&self, record: &Record) {
@@ -240,12 +329,14 @@ mod tests {
             });
         }
 
-        /// One removal by a cleanup connection that frees `bytes`.
+        /// One removal by a cleanup connection that frees `bytes`, and its worker if due.
         fn remove(&self, bytes: u64) {
             self.with("pool", |storage| {
                 storage.before_removal(None);
                 self.free.set(self.free.get() + bytes);
-                storage.after_removal();
+                if storage.trim_is_due() {
+                    storage.trim_if_due(false);
+                }
             });
         }
 
@@ -260,7 +351,7 @@ mod tests {
         fn last_error(&self) -> Option<String> {
             let mut error = None;
             self.with("pool", |storage| {
-                error = storage.load().unwrap().last_attempt.unwrap().error;
+                error = storage.load().unwrap().unwrap().last_attempt.unwrap().error;
             });
             error
         }
@@ -360,7 +451,7 @@ mod tests {
             exec: &exec,
         };
         storage.before_removal(None);
-        storage.after_removal();
+        assert!(!storage.trim_is_due());
         storage.before_stop();
         assert!(!guest.root.join(FILE).exists());
     }
@@ -372,9 +463,61 @@ mod tests {
             "/v1.53/volumes/a",
             "/v1.53/images/a?force=false&noprune=true",
         ] {
-            assert!(frees_storage(path));
+            assert!(frees_storage(&Method::DELETE, path));
+            assert!(!frees_storage(&Method::GET, path));
         }
-        assert!(!frees_storage("/v1.53/networks/a"));
+        assert!(!frees_storage(&Method::DELETE, "/v1.53/networks/a"));
+        assert!(frees_storage(
+            &Method::POST,
+            "/v1.53/build/prune?max-used-space=1"
+        ));
+    }
+
+    #[test]
+    fn a_record_that_is_not_ours_is_left_in_place_and_nothing_is_trimmed() {
+        let guest = Guest::new(1024 * MIB);
+        let target = guest.root.join("target");
+        std::fs::write(&target, "{").unwrap();
+        let record = guest.root.join(FILE);
+        for hard in [false, true] {
+            if hard {
+                std::fs::hard_link(&target, &record).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&target, &record).unwrap();
+            }
+            guest.remove(512 * MIB);
+            guest.stop();
+            assert_eq!(guest.trims(), 0);
+            assert_eq!(std::fs::read(&record).unwrap(), b"{");
+            assert_eq!(
+                std::fs::symlink_metadata(&record).unwrap().is_symlink(),
+                !hard
+            );
+            std::fs::remove_file(&record).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_reading_is_skipped_when_the_removal_has_no_time_to_spare() {
+        let guest = Guest::new(1024 * MIB);
+        guest.with("pool", |storage| {
+            storage.before_removal(Some(Instant::now() + MEASURE_BUDGET));
+            assert_eq!(storage.load().unwrap(), None);
+            storage.before_removal(Some(Instant::now() + 10 * MEASURE_BUDGET));
+            assert!(storage.load().unwrap().is_some());
+        });
+    }
+
+    /// `down` cannot run here without a provider, so this holds its order: a refused idle
+    /// stop has changed nothing, and the trim runs while the guest is still up.
+    #[test]
+    fn down_trims_after_the_last_idle_check_and_before_the_guest_stops() {
+        let source = include_str!("../lifecycle.rs");
+        let body = &source[source.find("\nfn down_observed(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let trim = body.find("storage.before_stop()").unwrap();
+        assert!(body.rfind("idle()?").unwrap() < trim);
+        assert!(trim < body.find("guest_stop(candidate").unwrap());
     }
 
     /// The provider answers a guest discard by punching holes and keeping the file length

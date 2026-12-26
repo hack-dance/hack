@@ -1216,7 +1216,7 @@ impl<'a> Engine<'a> {
         if method != Method::GET && method != Method::HEAD && method != Method::DELETE {
             self.guest.before_effect()?;
         }
-        self.before_removal(&method, path, None);
+        self.before_removal(&method, path, self.transport.observation_deadline);
         #[cfg(test)]
         if fixture::active(self.guest.candidate()) {
             return fixture::request(self.guest.candidate(), method, path, body);
@@ -1227,9 +1227,9 @@ impl<'a> Engine<'a> {
     }
 
     /// A removal that can free guest storage is noted first, so the freed space can be
-    /// returned to the host. Only a cleanup connection trims as it closes.
+    /// returned to the host. Only a cleanup connection schedules a trim as it closes.
     fn before_removal(&self, method: &Method, path: &str, limit: Option<Instant>) {
-        if *method == Method::DELETE && super::lifecycle::frees_storage(path) {
+        if super::lifecycle::frees_storage(method, path) {
             self.guest.before_removal(self.cleanup_only, limit);
         }
     }

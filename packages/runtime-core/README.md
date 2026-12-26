@@ -1872,17 +1872,23 @@ A timer cannot know that no other pool operation is under way, so the pool trims
 known points, each under its verified operation lease:
 
 - explicit image reclaim, after it frees at least 256 MiB;
-- a cleanup that removed a container, volume or image, as its connection closes;
-- `runtime down`, before the engine is quiesced.
+- after a cleanup that removed a container, volume or image;
+- `runtime down`, right before the guest stops.
 
 The last two trim only when free guest space has grown by at least 256 MiB over the
 lowest value seen since the last trim. `run/smolvm/disk-trim.json` keeps that value and
-the last trim's duration and error code. A start only records free space before a
-removal; it never waits for a trim. Each trim runs `sync`, because ext4 discards removed
-blocks only after its journal commits, then `fstrim /storage`, within 30 seconds in
-total. A failed or timed-out trim never fails the removal or the stop. Later removals in
-the same boot do not retry it; the stop does. The trim holds the operation lease, so
-another command can wait for it.
+the last trim's duration and error code. A cleanup never trims under its own lease,
+because its caller may still owe a reply: it starts a detached
+`--internal-disk-trim-worker`, which waits 20 seconds and then trims under a separate
+lease. It retries a busy lease for about 10 seconds, then leaves the trim to the next
+cleanup or the stop. A project start only records free space; it never schedules a trim.
+
+Each trim runs `sync`, because ext4 discards removed blocks only after its journal
+commits, then `fstrim /storage`. The free-space reading and the trim share one 30-second
+limit. A failed or timed-out trim never fails the removal or the stop. Later removals in
+the same boot do not retry it; the stop does. While a trim runs it holds the operation
+lease, so a command that waits less than that for the lease, such as `runtime down`
+(5 seconds), can be refused as busy.
 
 The pinned libkrun answers a discard by punching holes and keeps the disk file's length,
 so the exact retained disk-size identity still matches; every lease and stop checks it.

@@ -52,6 +52,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The hidden argument that starts [`run_memory_return_worker`].
+#[cfg(not(test))]
+const WORKER: &str = "--internal-memory-return-worker";
 const REQUEST_FILE: &str = "memory-return.json";
 const LAST_OUTCOME_FILE: &str = "last-memory-return.json";
 const WORKER_LOCK_FILE: &str = "memory-return-worker.lock";
@@ -350,10 +353,6 @@ fn record_last_outcome(provider_root: &Path, entry: &LastOutcome) {
 
 fn request_path(provider_root: &Path) -> PathBuf {
     provider_root.join(REQUEST_FILE)
-}
-
-fn worker_lock_path(provider_root: &Path) -> PathBuf {
-    provider_root.join(WORKER_LOCK_FILE)
 }
 
 fn uncertain_error() -> CandidateError {
@@ -810,7 +809,7 @@ pub(super) fn schedule_if_sole_ready_experiment(
     .is_some()
     {
         #[cfg(not(test))]
-        spawn_worker(candidate);
+        spawn_worker(candidate, WORKER);
     }
 }
 
@@ -835,7 +834,7 @@ pub(super) fn schedule_if_idle(
     .is_some()
     {
         #[cfg(not(test))]
-        spawn_worker(candidate);
+        spawn_worker(candidate, WORKER);
     }
 }
 
@@ -871,19 +870,17 @@ fn worker_command(executable: &Path) -> std::process::Command {
 }
 
 #[cfg(not(test))]
-fn spawn_worker(candidate: &Candidate) {
+pub(super) fn spawn_worker(candidate: &Candidate, worker: &str) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     let mut command = worker_command(&exe);
-    command
-        .arg("--internal-memory-return-worker")
-        .arg(&candidate.checkout);
+    command.arg(worker).arg(&candidate.checkout);
     if let Ok(mut child) = command.spawn() {
         // Reap the child asynchronously so long-lived callers (`hack-runtime-service`) never
         // accumulate zombies, while short-lived CLI commands (`hack down`) exit immediately.
         let _ = std::thread::Builder::new()
-            .name("memory-return-reaper".into())
+            .name("pool-worker-reaper".into())
             .spawn(move || {
                 let _ = child.wait();
             });
@@ -892,7 +889,7 @@ fn spawn_worker(candidate: &Candidate) {
 
 /// Try to acquire the single-worker advisory lock non-blockingly so at most one detached
 /// worker runs per candidate home.
-fn try_acquire_worker_lock(provider_root: &Path) -> Option<File> {
+pub(super) fn try_acquire_worker_lock(provider_root: &Path, lock: &str) -> Option<File> {
     state::check_private_directory(provider_root).ok()?;
     let file = OpenOptions::new()
         .read(true)
@@ -901,7 +898,7 @@ fn try_acquire_worker_lock(provider_root: &Path) -> Option<File> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(worker_lock_path(provider_root))
+        .open(provider_root.join(lock))
         .ok()?;
     let metadata = file.metadata().ok()?;
     // SAFETY: geteuid has no preconditions.
@@ -1283,7 +1280,7 @@ pub fn run_memory_return_worker(candidate: &Candidate) {
         if started.elapsed() >= MAX_WORKER_LIFE {
             return;
         }
-        let Some(worker_lock) = try_acquire_worker_lock(&provider_root) else {
+        let Some(worker_lock) = try_acquire_worker_lock(&provider_root, WORKER_LOCK_FILE) else {
             return;
         };
         let mut busy_deferrals = 0usize;

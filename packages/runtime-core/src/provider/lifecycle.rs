@@ -38,6 +38,9 @@ use super::{
     state::{self, Owner, io},
 };
 use crate::{Candidate, CandidateError, reject_aliased_state};
+pub use disk_trim::run_disk_trim_worker;
+#[cfg(test)]
+pub(super) use disk_trim::trim_scheduled;
 pub(super) use disk_trim::{TRIM_MIN_BYTES, frees_storage};
 pub(super) use memory_return::reclaim_after_cold_phase_if_idle;
 pub use memory_return::{
@@ -678,7 +681,7 @@ pub(super) struct OwnedGuest<'a> {
     had_live_runs_at_connect: bool,
     had_zero_live_runs_at_connect: bool,
     guard: Option<operating_guard::OperatingGuard>,
-    /// Set by this connection's first storage removal: whether to trim as it closes.
+    /// Set by this connection's first storage removal: whether it may schedule a trim.
     removal: std::sync::OnceLock<bool>,
 }
 
@@ -1072,8 +1075,8 @@ impl<'a> OwnedGuest<'a> {
     }
 
     /// Note the free guest storage before this connection's first storage removal
-    /// ([`disk_trim`]). `trim_on_close` trims as the connection closes, if enough was freed.
-    pub(super) fn before_removal(&self, trim_on_close: bool, limit: Option<Instant>) {
+    /// ([`disk_trim`]). `schedule` lets the connection schedule a trim as it closes.
+    pub(super) fn before_removal(&self, schedule: bool, limit: Option<Instant>) {
         #[cfg(test)]
         if super::engine::fixture::active(self.candidate)
             && !super::engine::fixture::storage_observed(self.candidate)
@@ -1083,13 +1086,13 @@ impl<'a> OwnedGuest<'a> {
         // Concurrent removals wait here for the one reading that must precede them.
         self.removal.get_or_init(|| {
             self.with_storage(|storage| storage.before_removal(limit));
-            trim_on_close
+            schedule
         });
     }
 
     /// Discard the guest's free storage once, bounded, under this connection's lease.
     pub(super) fn trim_storage(&self) -> Result<(), CandidateError> {
-        self.with_storage(|storage| storage.trim())
+        self.with_storage(|storage| storage.trim_now())
             .unwrap_or_else(|| {
                 Err(CandidateError::new(
                     "runtime_changed",
@@ -1145,8 +1148,12 @@ impl Drop for OwnedGuest<'_> {
         if std::thread::panicking() {
             return;
         }
-        if self.removal.get() == Some(&true) {
-            self.with_storage(|storage| storage.after_removal());
+        // Only scheduled here: the caller may still owe a reply, and another project's
+        // cleanup may be waiting for this lease.
+        if self.removal.get() == Some(&true)
+            && self.with_storage(|storage| storage.trim_is_due()) == Some(true)
+        {
+            disk_trim::schedule(self.candidate);
         }
         #[cfg(all(test, target_os = "macos"))]
         if self.owner.process.is_none() || super::engine::fixture::active(self.candidate) {
@@ -3754,6 +3761,12 @@ fn down_observed(
             deadline,
         )
     });
+    // The second idle check, right before the guest stops (HACK-2535); nothing was
+    // released before it.
+    if let Some(idle) = idle {
+        idle()?;
+        release(&owner)?;
+    }
     // Return freed storage to the host while the guest still runs. It never fails the stop,
     // and `guest_stop` verifies the live provider and its disks again.
     let pool_root = root(candidate);
@@ -3762,12 +3775,6 @@ fn down_observed(
     };
     if let Some(storage) = disk_trim::Storage::of(&pool_root, &owner, &exec) {
         storage.before_stop();
-    }
-    // The second idle check, right before the guest stops (HACK-2535); nothing was
-    // released before it.
-    if let Some(idle) = idle {
-        idle()?;
-        release(&owner)?;
     }
     let mut result = match guest_stop(candidate, &mut owner) {
         Ok(()) => status(candidate),

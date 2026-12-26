@@ -7245,11 +7245,13 @@ mod parallel_wave_review_tests {
         })
     }
 
-    /// Removals through a real connection: a cleanup trims once as it closes, a start only
-    /// notes the space, and a failed trim leaves the removal's result alone.
+    /// Removals through a real connection: a cleanup that frees enough schedules one trim
+    /// and never runs it under its own lease, a start schedules none, and the worker's later
+    /// connection trims once.
     #[test]
-    fn a_cleanup_connection_trims_freed_storage_as_it_closes() {
-        use crate::provider::engine::fixture::observe_storage;
+    fn a_cleanup_connection_schedules_the_trim_that_a_later_lease_runs() {
+        use crate::provider::engine::fixture::StorageObserver;
+        use crate::provider::lifecycle::trim_scheduled;
         const GIB_KIB: u64 = 1024 * 1024;
         for (cleanup, freed_kib, trim_fails, expected) in [
             (true, 256 * 1024, false, 1),
@@ -7258,7 +7260,7 @@ mod parallel_wave_review_tests {
             (false, 256 * 1024, false, 0),
         ] {
             let f = PortableFixture::new();
-            observe_storage(&f.candidate);
+            let observer = StorageObserver::new(&f.candidate);
             let calls = Arc::new(Mutex::new((GIB_KIB, Vec::<String>::new())));
             let (engine_calls, guest_calls) = (Arc::clone(&calls), Arc::clone(&calls));
             with_concurrent_provider(
@@ -7304,10 +7306,22 @@ mod parallel_wave_review_tests {
                         let calls = calls.lock().unwrap();
                         calls.1.iter().filter(|call| *call == "trim").count()
                     };
-                    assert_eq!(trims(&calls), expected);
-                    // The lease is free again, and a session without a removal never trims.
-                    drop(Engine::connect_cleanup(&f.candidate).unwrap());
-                    assert_eq!(trims(&calls), expected);
+                    // The caller's lease is free before any trim runs.
+                    assert_eq!((trims(&calls), observer.scheduled()), (0, expected));
+                    if expected == 1 {
+                        // The worker gives way to another holder of the lease.
+                        let holder = Engine::connect_cleanup(&f.candidate).unwrap();
+                        assert_eq!(
+                            trim_scheduled(&f.candidate).unwrap_err().code,
+                            "provider_busy"
+                        );
+                        drop(holder);
+                        trim_scheduled(&f.candidate).unwrap();
+                        assert_eq!(trims(&calls), 1);
+                        // Trimmed, or failed in this boot: neither runs again.
+                        trim_scheduled(&f.candidate).unwrap();
+                    }
+                    assert_eq!((trims(&calls), observer.scheduled()), (expected, expected));
                 },
             );
         }

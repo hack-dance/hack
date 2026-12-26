@@ -216,7 +216,10 @@ platform identity, not cross-architecture package compatibility.
 Hack CLI in slim mode. It needs Docker with Compose and locally cached
 `oven/bun:1.4.4-slim` and `postgres:17.6-alpine`; image tags are resolved to immutable
 IDs before startup, and the scenario never pulls. Missing prerequisites fail.
-It uses a private internal Compose network, no published ports or `hack-dev`, and
+The app runs SQL before serving HTTP. Its database dependency checks TCP on
+`127.0.0.1:5432` inside the database container so the temporary socket-only
+PostgreSQL server cannot signal readiness during initialization.
+The fixture uses a private internal Compose network, no published ports or `hack-dev`, and
 explicitly disables Hack internal DNS/TLS. No credentials or global setup are needed.
 
 ```sh

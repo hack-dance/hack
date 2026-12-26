@@ -194,6 +194,7 @@ impl Client<'_> {
             .ok()?;
             command.current_dir(&self.project.root);
             command.args(flags);
+            super::boot::forward_direct(&mut command, action).ok()?;
             self.check(store)?;
             confirm()?;
             if action == "exec" {

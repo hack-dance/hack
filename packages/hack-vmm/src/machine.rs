@@ -2002,13 +2002,8 @@ pub(crate) fn spawn_detached_worker_with_inherited_fds(
     }
     let fd_count = inherit_fds.len();
 
-    let stdout_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(log_path)
-        .map_err(|source| VmmError::Io {
+    let stdout_file =
+        crate::live_boot::open_worker_log(log_path).map_err(|source| VmmError::Io {
             context: "creating detached worker log file",
             source,
         })?;
@@ -2292,6 +2287,7 @@ pub fn build_vm_config(
         .map(|vol| ShareSpec {
             tag: vol.tag.clone(),
             host_path: vol.host_path.clone(),
+            hot_reload_root: None,
         })
         .collect();
     let mut read_only_share_tags: Vec<String> = spec
@@ -2307,6 +2303,7 @@ pub fn build_vm_config(
         shares.push(ShareSpec {
             tag: "rosetta".to_owned(),
             host_path: PathBuf::from(HOST_ROSETTA_DIR),
+            hot_reload_root: None,
         });
         read_only_share_tags.push("rosetta".to_owned());
     }
@@ -3602,6 +3599,7 @@ pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(),
         .map(|vol| crate::fs_watch::WatchedShare {
             tag: vol.tag.clone(),
             host_root: vol.host_path.clone(),
+            rules_root: None,
         })
         .collect();
     let agent_sock = data_dir.join("agent.sock");

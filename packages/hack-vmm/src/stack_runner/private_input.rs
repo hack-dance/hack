@@ -116,6 +116,11 @@ fn stop_record(manifest: &StackManifest) -> Result<StackManifest, VmmError> {
         service.health_timing = None;
         service.env.clear();
     }
+    // The worker chose its watched shares at boot. An in-place restart cannot change them,
+    // and a VM admitted before this field existed must still restart after an upgrade.
+    for share in &mut record.shares {
+        share.hot_reload_root = None;
+    }
     Ok(record)
 }
 

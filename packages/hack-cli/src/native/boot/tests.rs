@@ -24,7 +24,7 @@ fn pool_controls_only_reach_boot_and_retain_the_exact_reuse_setting() {
         Some("000000".into()),
     )
     .unwrap();
-    assert!(boot.needs_pool());
+    assert!(boot.needs_pool(false));
     let expected = json!({
         "HACK_NATIVE_HOT_RELOAD": "off",
         "HACK_NATIVE_HOT_RELOAD_SKIP": "node_modules,!./vendor/ok/",
@@ -48,10 +48,10 @@ fn pool_controls_only_reach_boot_and_retain_the_exact_reuse_setting() {
     }
     let empty = PoolBoot::parse(Some(String::new()), None, Some(String::new())).unwrap();
     assert!(empty.is_empty());
-    assert!(!empty.needs_pool());
+    assert!(!empty.needs_pool(false));
     let reuse = PoolBoot::parse(Some("auto".into()), None, Some("600".into())).unwrap();
     assert!(!reuse.is_empty());
-    assert!(!reuse.needs_pool());
+    assert!(!reuse.needs_pool(false));
 }
 
 fn forwarded(family: &str, raw: Option<&str>) -> Value {
@@ -91,8 +91,63 @@ fn reclaim_is_opt_in_scoped_to_pool_requests_and_pinned_by_the_owner() {
     );
     boot.reclaim = true;
     assert!(!boot.is_empty());
-    assert!(!boot.needs_pool());
+    assert!(!boot.needs_pool(false));
     assert_eq!(serde_json::to_value(&boot).unwrap()["reclaim"], true);
+}
+
+#[test]
+fn direct_receives_watcher_settings_only_at_boot() {
+    const CHILD: &str = "HACK_TEST_DIRECT_BOOT_SETTINGS";
+    const NAME: &str = "native::boot::tests::direct_receives_watcher_settings_only_at_boot";
+    let Some(mode) = env::var_os(CHILD) else {
+        for (mode, reload) in [("valid", "on"), ("invalid", "true")] {
+            let result = Command::new(env::current_exe().unwrap())
+                .env_clear()
+                .env(CHILD, mode)
+                .env(hot_reload::SETTING, reload)
+                .env(hot_reload::SKIP_SETTING, "dist, !apps/web/dist")
+                .env(admission::REUSE_SETTING, "600")
+                .args(["--nocapture", "--exact", NAME])
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && out.contains("1 passed"),
+                "{mode}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        return;
+    };
+    let sent = |action| {
+        let mut child = Command::new("hack-native");
+        child.env_clear();
+        forward_direct(&mut child, action).map(|()| {
+            child
+                .get_envs()
+                .map(|(key, value)| (key.to_owned(), value.unwrap().to_owned()))
+                .collect::<Vec<_>>()
+        })
+    };
+    for action in ["check", "enroll", "restart", "ps", "exec", "logs", "down"] {
+        assert_eq!(sent(action), Ok(vec![]), "{action}");
+    }
+    if mode == "invalid" {
+        assert_eq!(sent("up"), Err(RELOAD));
+        return;
+    }
+    assert_eq!(
+        sent("up"),
+        Ok(vec![
+            (hot_reload::SETTING.into(), "on".into()),
+            (
+                hot_reload::SKIP_SETTING.into(),
+                "dist,!apps/web/dist".into()
+            ),
+        ])
+    );
+    let boot = PoolBoot::read().unwrap();
+    assert!(boot.needs_pool(false) && !boot.needs_pool(true));
 }
 
 #[test]

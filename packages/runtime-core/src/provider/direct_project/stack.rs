@@ -5,7 +5,7 @@ use super::{
 };
 use crate::provider::{
     direct_vmm::{DirectVmmStackManifest, project_stack_dir},
-    process,
+    hot_reload, process,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -147,7 +147,7 @@ pub(super) fn report(project: &Enrollment, mut status: Status) -> Result<Value, 
     }))
 }
 
-fn invoke(
+pub(super) fn invoke(
     candidate: &Candidate,
     runtime: &DirectVmmRuntime,
     project: &Enrollment,
@@ -171,6 +171,11 @@ fn invoke(
         if action == "up" {
             command.arg("--libkrun").arg(libkrun);
         }
+    }
+    if action == "up"
+        && let Some(skip) = hot_reload::SkipSetting::from_environment()?
+    {
+        command.env(hot_reload::PROVIDER_SKIP_SWITCH, skip);
     }
     command.args(args);
     let result =

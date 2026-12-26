@@ -35,6 +35,10 @@ pub struct ShareMountSpec {
     pub guest_path: String,
     #[serde(rename = "readonly", alias = "read_only")]
     pub read_only: bool,
+    /// Set for host-edited source: `hack-vmm` reports edits under `host_path` to guest file
+    /// watchers, with skip rules read from and relative to this directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_reload_root: Option<String>,
 }
 
 /// Per-container directory bind mount from a mounted guest share into the container rootfs.
@@ -1076,6 +1080,7 @@ mod tests {
                 host_path: "/tmp/source".to_owned(),
                 guest_path: "/src".to_owned(),
                 read_only: true,
+                hot_reload_root: Some("/tmp".to_owned()),
             }],
             &services,
         )
@@ -1088,6 +1093,10 @@ mod tests {
         assert_eq!(consumed.cpus, 3);
         assert_eq!(consumed.rootfs.as_deref(), Some(Path::new("/tmp/rootfs")));
         assert!(consumed.shares[0].readonly);
+        assert_eq!(
+            consumed.shares[0].hot_reload_root.as_deref(),
+            Some(Path::new("/tmp"))
+        );
         assert_eq!(consumed.services[0].id, "redis");
         assert_eq!(
             consumed.services[0].health_exec_argv.as_deref(),

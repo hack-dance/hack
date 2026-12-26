@@ -103,21 +103,31 @@ test("HACK-3322: HACK_NATIVE_HOT_RELOAD_SKIP validates literal rules and forward
     )
   ).toBe("/build,dist,!apps/web/dist,!.cache/generated/,c#,/#cache");
 
-  expect(
-    nativeHotReloadEnvironment(["runtime", "up"], {
+  for (const boot of [
+    ["runtime", "up"],
+    ["direct-vmm", "project", "up"],
+  ]) {
+    expect(
+      nativeHotReloadEnvironment(boot, {
+        [NATIVE_HOT_RELOAD_SETTING]: "on",
+        [NATIVE_HOT_RELOAD_SKIP_SETTING]: "/build, target",
+      })
+    ).toEqual({
       [NATIVE_HOT_RELOAD_SETTING]: "on",
-      [NATIVE_HOT_RELOAD_SKIP_SETTING]: "/build, target",
-    })
-  ).toEqual({
-    [NATIVE_HOT_RELOAD_SETTING]: "on",
-    [NATIVE_HOT_RELOAD_SKIP_SETTING]: "/build,target",
-  });
+      [NATIVE_HOT_RELOAD_SKIP_SETTING]: "/build,target",
+    });
+  }
 
-  expect(
-    nativeHotReloadEnvironment(["runtime", "status"], {
-      [NATIVE_HOT_RELOAD_SKIP_SETTING]: "/build",
-    })
-  ).toEqual({});
+  for (const request of [
+    ["runtime", "status"],
+    ["direct-vmm", "project", "restart"],
+  ]) {
+    expect(
+      nativeHotReloadEnvironment(request, {
+        [NATIVE_HOT_RELOAD_SKIP_SETTING]: "/build",
+      })
+    ).toEqual({});
+  }
 
   for (const refused of [
     " ",

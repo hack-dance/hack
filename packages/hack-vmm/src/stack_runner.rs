@@ -180,6 +180,11 @@ pub struct StackShareSpec {
     /// Mount read-only inside the guest when true.
     #[serde(default)]
     pub readonly: bool,
+    /// Report host edits under `host_path` to guest file watchers, with skip rules read from
+    /// and relative to this directory (`host_path` or one of its ancestors). Omit it for
+    /// storage that only the guest writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_reload_root: Option<PathBuf>,
 }
 
 /// TCP port mapping exposed from a stack service to host `127.0.0.1:<host_port>`.
@@ -1140,6 +1145,15 @@ impl StackManifest {
                 ));
             }
             let _ = validate_absolute_host_path("shares.host_path", &share.host_path)?;
+            if let Some(root) = &share.hot_reload_root {
+                let _ = validate_absolute_host_path("shares.hot_reload_root", root)?;
+                if !share.host_path.starts_with(root) {
+                    return Err(VmmError::invalid_input(
+                        "shares.hot_reload_root",
+                        format!("share '{}' is outside its hot-reload root", share.tag),
+                    ));
+                }
+            }
             validate_absolute_guest_path("shares.guest_path", &share.guest_path, false)?;
             if !share_guests.insert(share.guest_path.as_str()) {
                 return Err(VmmError::invalid_input(
@@ -1395,6 +1409,7 @@ pub fn build_stack_vm_config(
         .map(|s| ShareSpec {
             tag: s.tag.clone(),
             host_path: s.host_path.clone(),
+            hot_reload_root: s.hot_reload_root.clone(),
         })
         .collect();
 
@@ -7596,6 +7611,7 @@ mod tests {
     mod startup_rollback;
 
     use super::*;
+    use crate::{krun::KrunCallRecord, live_boot::run_configured_worker};
     use hack_vm_agent::{
         Agent,
         bootstrap::BootstrapOps,
@@ -7655,6 +7671,7 @@ mod tests {
                 host_path: PathBuf::from("/tmp/src"),
                 guest_path: "/workspace".to_owned(),
                 readonly: false,
+                hot_reload_root: None,
             }],
             services: vec![
                 StackServiceSpec {
@@ -7748,6 +7765,151 @@ mod tests {
         }
         manifest.services[0].stop_grace_ms = Some(60_001);
         assert!(manifest.validate(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn private_restart_accepts_a_stack_admitted_before_hot_reload_roots() {
+        let dir = short_temp_dir("hv-reload");
+        let before = sample_manifest();
+        assert!(
+            !serde_json::to_string(&before)
+                .unwrap()
+                .contains("hot_reload")
+        );
+        let digest = private_input::persist(&dir, &before).unwrap();
+        let mut after = before;
+        after.shares[0].hot_reload_root = Some("/tmp".into());
+        after.validate(&dir).unwrap();
+        let restart = |m| private_input::restart_plan(&dir, Some(&digest), Some(m));
+        assert_eq!(restart(after.clone()).unwrap(), after);
+        after.shares[0].host_path = "/tmp/other".into();
+        assert!(restart(after.clone()).is_err());
+        after.shares[0].hot_reload_root = Some("/tmp/src".into());
+        assert!(after.validate(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Serve the agent protocol on `socket` and forward every invalidated path.
+    fn record_invalidations(socket: &Path) -> std::sync::mpsc::Receiver<(String, String)> {
+        use hack_vm_protocol::{
+            ALL_CAPABILITIES, MAX_FRAME, MAX_JOBS, Request, Response, VERSION, read_frame,
+            write_frame,
+        };
+        let listener = UnixListener::bind(socket).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                while let Ok(frame) = read_frame::<Request>(&mut stream) {
+                    let reply = match frame.message {
+                        Request::Hello { .. } => Response::Welcome {
+                            version: VERSION,
+                            capabilities: ALL_CAPABILITIES,
+                            max_frame: MAX_FRAME as u32,
+                            max_jobs: MAX_JOBS,
+                            output_retention: 65536,
+                            boot: "12345678-0000-4000-a000-000000000001".into(),
+                            incarnation: "12345678-0000-4000-a000-000000000002".into(),
+                        },
+                        Request::InvalidatePaths { mount_tag, paths } => {
+                            let count = paths.len() as u32;
+                            for path in paths {
+                                let _ = tx.send((mount_tag.clone(), path));
+                            }
+                            Response::Invalidated { count }
+                        }
+                        _ => Response::Ack {},
+                    };
+                    if write_frame(&mut stream, frame.channel, true, &reply).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    #[test]
+    fn stack_worker_reports_host_edits_in_every_source_share_but_not_volumes() {
+        let dir = fs::canonicalize(short_temp_dir("hv-watch")).unwrap();
+        let project = dir.join("project");
+        let volume = dir.join("volume");
+        fs::create_dir_all(project.join(".hack")).unwrap();
+        fs::create_dir_all(project.join("src/generated")).unwrap();
+        fs::create_dir_all(&volume).unwrap();
+        // Rules belong to the project even though `src` is a separate share.
+        fs::write(project.join(".hack/hot-reload-ignore"), "/src/generated\n").unwrap();
+        fs::write(project.join("src/app.ts"), "one").unwrap();
+
+        let mut manifest = sample_manifest();
+        manifest.shares = [
+            ("h0", &project, false, true),
+            ("h1", &project.join("src"), true, true),
+            ("h2", &volume, false, false),
+        ]
+        .map(|(tag, host_path, readonly, source)| StackShareSpec {
+            tag: tag.into(),
+            host_path: host_path.clone(),
+            guest_path: format!("/mnt/shares/{tag}"),
+            readonly,
+            hot_reload_root: source.then(|| project.clone()),
+        })
+        .into();
+        let (config, _) = build_stack_vm_config(&manifest, &dir, Path::new("/tmp/rootfs")).unwrap();
+        let events = record_invalidations(&dir.join("agent.sock"));
+
+        let api = crate::krun::MockKrunApi::new();
+        thread::scope(|scope| {
+            // Dropping `running` ends the VM, also when an assertion below fails.
+            let (running, stopped) = std::sync::mpsc::channel();
+            api.run_until_disconnected(stopped);
+            let worker = scope.spawn(|| run_configured_worker(&api, &config, None));
+            let entered = |call: &KrunCallRecord| matches!(call, KrunCallRecord::StartEnter { .. });
+            while !api.calls().iter().any(entered) {
+                assert!(
+                    !worker.is_finished(),
+                    "the worker stopped before the VM ran"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            let edit = |save: &dyn Fn()| {
+                while events.try_recv().is_ok() {}
+                fs::write(volume.join("row"), "guest data").unwrap();
+                fs::write(project.join("src/generated/api.ts"), "skipped").unwrap();
+                save();
+                let mut seen = BTreeSet::new();
+                let mut wait = |path: &str| {
+                    let expected = [("h0", format!("src/{path}")), ("h1", path.to_owned())]
+                        .map(|(tag, path)| (tag.to_owned(), path));
+                    while !expected.iter().all(|event| seen.contains(event)) {
+                        let event = events
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap_or_else(|_| panic!("missing {path}; saw {seen:?}"));
+                        seen.insert(event);
+                    }
+                };
+                wait("app.ts");
+                // A later edit arrives after everything in the earlier batches.
+                fs::write(project.join("src/last.ts"), format!("{:?}", Instant::now())).unwrap();
+                wait("last.ts");
+                assert!(
+                    seen.iter()
+                        .all(|(tag, path)| tag != "h2" && !path.contains("generated/")),
+                    "{seen:?}"
+                );
+            };
+            // FSEvents attaches asynchronously.
+            thread::sleep(Duration::from_millis(100));
+            edit(&|| fs::write(project.join("src/app.ts"), "in-place").unwrap());
+            edit(&|| {
+                let next = project.join("src/.app.ts.tmp");
+                fs::write(&next, "atomic save").unwrap();
+                fs::rename(&next, project.join("src/app.ts")).unwrap();
+            });
+            drop::<std::sync::mpsc::Sender<()>>(running);
+            worker.join().unwrap().unwrap();
+        });
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -15645,12 +15807,14 @@ mod tests {
                     host_path: app_host.clone(),
                     guest_path: "/mnt/shares/app".to_owned(),
                     readonly: true,
+                    hot_reload_root: None,
                 },
                 StackShareSpec {
                     tag: "data".to_owned(),
                     host_path: data_host.clone(),
                     guest_path: "/mnt/shares/data".to_owned(),
                     readonly: false,
+                    hot_reload_root: None,
                 },
             ],
             services: vec![
@@ -16086,6 +16250,7 @@ mod tests {
             host_path: dir.clone(),
             guest_path: "/mnt/shares/etc".to_owned(),
             readonly: true,
+            hot_reload_root: None,
         });
         etc_explicit_shadow.services[0]
             .mounts
@@ -16105,6 +16270,7 @@ mod tests {
             host_path: dir.clone(),
             guest_path: "/mnt/shares/etc".to_owned(),
             readonly: true,
+            hot_reload_root: None,
         });
         etc_auto_shadow.services[0].mounts.push(StackServiceMount {
             source: "/mnt/shares/etc".to_owned(),

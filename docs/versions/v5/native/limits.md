@@ -124,6 +124,26 @@ can still leave data partly initialized. Hack preserves the volume and
 does not repair it. If the database cannot reopen it after you fix the
 startup error, follow the database's recovery instructions.
 
+### Hot reload in a Direct VM
+
+When you save a file on the Mac, Hack notifies file watchers inside the
+services that share its folder. This covers read-only shares and both ways
+editors save: writing in place, or writing a new file and renaming it.
+Named volumes send no notifications, because only the guest writes them.
+
+Direct VMs skip the same folders as the shared pool. The list and the rules
+for `.hack/hot-reload-ignore` are in the
+[full limits table](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md).
+Rules are relative to the project folder, even when a service shares only a
+subfolder such as `../src`. The files themselves are always shared.
+
+`HACK_NATIVE_HOT_RELOAD=off` turns notifications off, and
+`HACK_NATIVE_HOT_RELOAD_SKIP` adds rules for one start. Neither setting moves
+a new project to the shared pool. The pool's limit of 100,000 files does not
+apply to a Direct VM. A Direct VM reads the rules and settings when it boots.
+`hack restart` keeps the VM running, so use `hack down` and `hack up` to apply
+a change. Do the same once for a VM started by an older build of Hack.
+
 ## Other limits
 
 ### Shared pool

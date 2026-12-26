@@ -41,6 +41,15 @@ pub(super) fn apply_reclaim(
     Ok(())
 }
 
+/// Send boot settings with the request that boots a Direct VM. No other
+/// request reads them: an invalid value must never block `hack down`.
+pub(super) fn forward_direct(child: &mut Command, action: &str) -> Result<(), &'static str> {
+    if action == "up" {
+        PoolBoot::read()?.apply_direct(child);
+    }
+    Ok(())
+}
+
 #[derive(Default, PartialEq, Eq, Serialize)]
 pub(crate) struct PoolBoot {
     reload: Option<String>,
@@ -107,10 +116,23 @@ impl PoolBoot {
         self.reload.is_none() && self.skip.is_none() && self.reuse.is_none() && !self.reclaim
     }
 
-    /// Direct has no pool admission sample to reuse. Explicit watcher
-    /// behavior still needs the pool's source-sharing implementation.
-    pub(super) fn needs_pool(&self) -> bool {
-        self.skip.is_some() || matches!(self.reload.as_deref(), Some("on" | "off"))
+    /// Explicit watcher settings leave a pool share update to the pool's
+    /// own client. A Direct VM applies the same settings to its own boot.
+    pub(super) fn needs_pool(&self, direct: bool) -> bool {
+        !direct && (self.skip.is_some() || matches!(self.reload.as_deref(), Some("on" | "off")))
+    }
+
+    /// A Direct VM has no pool admission sample to reuse. An in-place
+    /// restart keeps the watcher that the VM started with.
+    fn apply_direct(&self, command: &mut Command) {
+        for (key, value) in [
+            (hot_reload::SETTING, &self.reload),
+            (hot_reload::SKIP_SETTING, &self.skip),
+        ] {
+            if let Some(value) = value {
+                command.env(key, value);
+            }
+        }
     }
 
     pub(crate) fn apply(&self, command: &mut Command, args: &[String]) {

@@ -67,6 +67,15 @@ pub(in crate::projects) fn branches(
         {
             continue;
         }
+        // A killed command can leave the empty directory of a lock that it never took.
+        if kind.is_dir()
+            && name
+                .strip_suffix(".pending")
+                .is_some_and(crate::saved::direct::valid_boot)
+            && std::fs::read_dir(f.path()).ok()?.next().is_none()
+        {
+            continue;
+        }
         if !kind.is_file() {
             return None;
         }
@@ -308,6 +317,9 @@ mod tests {
         expected.sort();
         fs::create_dir(files.join(format!("failed-start-{}", crate::process::uuid().unwrap())))
             .unwrap();
+        // A killed command can leave a private directory, but never one with contents.
+        let pending = files.join(format!("{}.pending", crate::process::uuid().unwrap()));
+        fs::create_dir(&pending).unwrap();
         let read = || branches(&p.dir, false, &mut 1_000_000);
         assert_eq!(
             read().unwrap(),
@@ -317,6 +329,13 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(branches(&p.dir, false, &mut 12).is_none());
+        fs::write(pending.join("x"), "x").unwrap();
+        assert!(read().is_none());
+        fs::remove_dir_all(&pending).unwrap();
+        fs::create_dir(files.join("other.pending")).unwrap();
+        assert!(read().is_none());
+        fs::remove_dir(files.join("other.pending")).unwrap();
+        assert!(read().is_some());
         let bad = files.join(format!("{}.json", "a".repeat(64)));
         symlink(files.join(".gitignore"), bad).unwrap();
         assert!(read().is_none());

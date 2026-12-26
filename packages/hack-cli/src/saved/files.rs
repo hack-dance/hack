@@ -1,6 +1,6 @@
 //! Exclusive publication for HTTPS configuration, endpoints and release
 //! receipts. Never follow a replaced directory or remove a competing file.
-use super::{Directory, Record, absent};
+use super::{Directory, Record};
 use crate::process::uuid;
 use serde::Serialize;
 use std::{
@@ -75,7 +75,9 @@ impl Directory {
         }
         self.file.sync_all().ok()?;
         self.check()?;
-        absent(&child.path).then_some(())
+        // Another frontend can claim the free name at once. The held descriptor
+        // keeps this inode from being reused, so only the old entry is a failure.
+        (!self.names(&part, &child.file.metadata().ok()?)).then_some(())
     }
     pub(crate) fn publish_json(
         &self,

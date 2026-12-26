@@ -155,7 +155,7 @@ fn runtime_checks_the_live_hook_owner_and_only_one_stop_consumes_its_journal() {
         let req = direct_project::Request::read(&bytes[..], "check").unwrap();
         let policy = ImagePolicy::from_flags(&[]).unwrap();
         let reply = direct_project::dispatch(&candidate, "check", &req, &[], &policy).unwrap();
-        assert_eq!(reply["eligible"], true);
+        assert_eq!(reply["eligible"], crate::native::direct::host::pool());
         return;
     }
     let (_root, p, h) = fixture();

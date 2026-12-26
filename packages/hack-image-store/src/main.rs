@@ -1094,6 +1094,18 @@ fn run_verify(image_path: &Path, json: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// A Direct VM runs the host's CPU, so only that platform can be reused.
+fn direct_platform(name: &str) -> bool {
+    hack_image_store::oci_manifest::OciPlatform::host_linux()
+        .is_some_and(|host| runs_on(name, host))
+}
+
+/// A registry image may retain the explicit ARMv8 variant in its config even
+/// when requested as linux/arm64. An amd64 level such as v3 is never implied.
+fn runs_on(name: &str, host: &str) -> bool {
+    name == host || (host == "linux/arm64" && name == "linux/arm64/v8")
+}
+
 /// A cold Direct build may restore a missing cache entry. Read one index snapshot
 /// without creating a store or accepting a fallback layer reference. Full disk
 /// and default verification still happens in the launch path.
@@ -1125,9 +1137,7 @@ fn direct_image_present(root: &Path, config: &str) -> Result<bool, String> {
         return Err(invalid());
     };
     if image.config_digest.as_deref() != Some(config)
-        // A registry image may retain the explicit ARMv8 variant in its
-        // config even when requested as linux/arm64.
-        || !matches!(image.platform.as_deref(), Some("linux/arm64" | "linux/arm64/v8"))
+        || !image.platform.as_deref().is_some_and(direct_platform)
         || image.defaults.is_none()
     {
         return Err(invalid());
@@ -1466,6 +1476,22 @@ mod tests {
         );
         assert!(parse_args(vec_s(&["ingest-oci", "--store", "/s"])).is_err());
         assert!(parse_args(vec_s(&["ingest-oci", "--layout", "/l"])).is_err());
+    }
+
+    #[test]
+    fn cached_images_must_match_the_host_cpu() {
+        for (name, host, reusable) in [
+            ("linux/arm64", "linux/arm64", true),
+            ("linux/arm64/v8", "linux/arm64", true),
+            ("linux/amd64", "linux/arm64", false),
+            ("linux/amd64", "linux/amd64", true),
+            ("linux/amd64/v3", "linux/amd64", false),
+            ("linux/arm64", "linux/amd64", false),
+            ("linux/arm64/v8", "linux/amd64", false),
+            ("", "linux/amd64", false),
+        ] {
+            assert_eq!(runs_on(name, host), reusable, "{name} on {host}");
+        }
     }
 
     #[test]

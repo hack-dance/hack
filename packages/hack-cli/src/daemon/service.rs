@@ -165,7 +165,11 @@ impl Plan {
     }
 }
 
-pub(super) fn read(program: &str, args: &[&str], signal: &AtomicUsize) -> (i32, String, String) {
+pub(super) fn read(
+    program: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+    signal: &AtomicUsize,
+) -> (i32, String, String) {
     match Task::capture(
         process::tool(program).args(args),
         &[],
@@ -181,6 +185,10 @@ pub(super) fn read(program: &str, args: &[&str], signal: &AtomicUsize) -> (i32, 
             match e.kind() {
                 std::io::ErrorKind::NotFound => 127,
                 std::io::ErrorKind::TimedOut => 124,
+                // The Linux service runner treats an invalid executable
+                // as unavailable. A tool refused by policy still gets 126.
+                #[cfg(target_os = "linux")]
+                _ if e.raw_os_error() == Some(libc::ENOEXEC) => 127,
                 _ => 126,
             },
             String::new(),

@@ -176,6 +176,13 @@ if test -f "$HOME/busy"; then echo '{"State":"running"}'; else echo '[]'; fi
         ),
     ] {
         let file = dir.join(".hack/.internal/use.json");
+        if name == "linked" {
+            let current = fs::read_to_string(&exclude).unwrap();
+            let stale = current.replace("/.hack/.internal/", "/.hack/obsolete/");
+            assert_ne!(current, stale);
+            fs::write(&exclude, stale).unwrap();
+        }
+        let before = fs::read_to_string(&exclude).unwrap();
         let select = || {
             f.cmd()
                 .current_dir(&dir)
@@ -187,6 +194,7 @@ if test -f "$HOME/busy"; then echo '{"State":"running"}'; else echo '[]'; fi
         fs::write(f.path.join("busy"), "").unwrap();
         let refused = select();
         failed(refused, "E_USAGE");
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), before);
         assert!(!file.exists() && !file.with_file_name("use.json.lock").exists());
         fs::remove_file(f.path.join("busy")).unwrap();
         assert!(ok(select()).contains("saved for this checkout"));
@@ -200,6 +208,7 @@ if test -f "$HOME/busy"; then echo '{"State":"running"}'; else echo '[]'; fi
     }
     let text = fs::read_to_string(exclude).unwrap();
     assert_eq!(text.matches("# managed by hack").count(), 1);
+    assert!(!text.contains("/.hack/obsolete/"));
     assert!(text.starts_with("# local\n"));
     assert_eq!(fs::read_to_string(unrelated).unwrap(), "# unrelated\n");
     assert!(!f.path.join("transfers").exists());
@@ -257,6 +266,41 @@ fn normal_git_exclusions_keep_selection_in_rust() {
         fs::read_to_string(f.path.join(".hack/calls")).unwrap(),
         "invoked\n"
     );
+}
+
+#[test]
+fn selection_keeps_user_and_sibling_rules_when_its_exclusions_are_damaged() {
+    let begin = "# managed by hack — machine-local generated files under /.hack/ (do not edit between markers)";
+    let end = "# end managed by hack: /.hack/";
+    let sibling = "# managed by hack — machine-local generated files under /b/.hack/ (do not edit between markers)\n/b/.hack/.env\n# end managed by hack: /b/.hack/";
+    for prior in [
+        format!("keep\n{begin}\n# my exclusions\nmy-file"),
+        format!("{begin}\nold\n{sibling}\n{end}\nafter\n"),
+        format!("{begin}\n# end managed by hack: /other/.hack/\n{end}"),
+        format!("{end}\nkeep"),
+    ] {
+        let f = setup();
+        let path = checkout::init_with_exclude(&f.path, &prior, 0o640);
+        f.script("hack-cli-compat", "echo transfer >> transfers; exit 81");
+        let select = |pair| {
+            assert!(
+                ok(f.cmd().args(["use", pair]).output().unwrap())
+                    .contains("saved for this checkout")
+            );
+            fs::read_to_string(&path).unwrap()
+        };
+        let current = select("db=other");
+        assert!(current.starts_with(&prior));
+        assert!(current.ends_with(&format!("{end}\n")));
+        assert_eq!(current.matches("/.hack/.internal/\n").count(), 1);
+        checkout::git(&f.path, &["check-ignore", "-q", ".hack/.internal/use.json"]);
+        assert_eq!(select("db=local"), current);
+        assert!(!f.path.join("transfers").exists());
+        assert_eq!(
+            fs::read_to_string(f.path.join(".hack/calls")).unwrap(),
+            "invoked\ninvoked\n"
+        );
+    }
 }
 
 #[test]

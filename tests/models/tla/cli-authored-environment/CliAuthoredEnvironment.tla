@@ -23,7 +23,7 @@ PeersForOp == CASE Worker -> {"matched","wrongOwner"}
                    [] OTHER -> Peers \ {"none"}
 Granted == ~(Stream \/ Worker \/ Host) \/ guest = "matched"
 Records == {"absent","foreign","current","uncertain"}
-Names == {"empty","layer","inherited","ambiguous","isolated","unverified"}
+Names == {"empty","layer","inherited","ambiguous","isolated","unverified","nested"}
 Changes == {"same","record","receipt","binary","checkout","layer","role","reader","cancel"}
 DirectChanges == Changes \cup {"binding","overlay","profile"}
 StreamChanges == DirectChanges \cup {"generation"}
@@ -34,7 +34,7 @@ Outcomes == {"none","unchanged","changed","unknown","cancelled","refused"}
 Unknown == record \in {"absent","foreign"}
 Missing == Unknown /\ names \in {"layer","inherited"}
 Links == IF names = "inherited" THEN {"returnLink"} ELSE {}
-Public == names \in {"empty","isolated"} /\ eligible /\ record # "uncertain"
+Public == names \in {"empty","isolated","nested"} /\ eligible /\ record # "uncertain"
 Managed == record = "current" /\ names \in {"layer","inherited"} /\ eligible
 Active == result \in {"plain","managed"}
 Init ==
@@ -42,7 +42,11 @@ Init ==
     \* Direct uses its checked branch envelope as selector authority.
     \* A fingerprint receipt is advisory and cannot replace the envelope.
     /\ Direct => record = "current"
-    /\ names \in {"isolated","unverified"} => Direct
+    /\ names = "isolated" => Direct
+    \* A nested pool project has no local layer and no matching startup
+    \* selection. Files in the primary checkout belong to another project.
+    /\ names = "nested" => ~Direct /\ Unknown
+    /\ names = "unverified" => Direct \/ Unknown
     /\ step = "inspect" /\ choice = "none" /\ change = "same"
     /\ result = "none" /\ readValues = FALSE /\ sends = 0 /\ attached = FALSE
     /\ frame = {} /\ digest = {} /\ outcome = "none" /\ warning = FALSE /\ restored = FALSE
@@ -58,6 +62,7 @@ Select ==
                    [] Missing /\ names = "inherited" /\ Fault = "primary" -> "plain"
                    [] Missing -> "unrecorded"
                    [] names = "unverified" /\ Fault = "unverified" -> "managed"
+                   [] Public /\ names = "nested" /\ Fault = "nested" -> "defer"
                    [] Public -> "plain"
                    [] names = "ambiguous" /\ Fault = "name" -> "plain"
                    [] record = "uncertain" /\ Fault = "uncertain" -> "unrecorded"
@@ -95,6 +100,9 @@ Check ==
     /\ result' = CASE Direct /\ Fault = "fallback" /\ change = "binding" -> "defer"
                    [] Direct /\ choice = "defer" -> "closed"
                    [] ~Granted /\ Fault # guest -> "closed"
+                   [] names = "nested" /\ choice = "plain"
+                      /\ ((change = "checkout" /\ Fault = "nestedCheckout")
+                           \/ (change = "layer" /\ Fault = "nestedLayer")) -> "plain"
                    [] change = "same" \/ (Fault = change /\ choice = "managed") -> choice
                    [] Direct -> "closed"
                    [] OTHER -> "defer"

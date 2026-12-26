@@ -1,17 +1,19 @@
 //! Both foreground operations deliver Compose values via the process
 //! environment. Only a one-off publishes new references on disk. Neither
 //! the service nor its interpolation key may change a reference's scope.
-use super::target::Selection;
+mod limit;
+use super::{Error, target::Selection};
 use crate::process::KEY_MATERIAL;
 use hack_runtime_core::Hex;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, env, os::unix::ffi::OsStrExt};
+use std::collections::BTreeMap;
 
 pub(super) type Values = BTreeMap<String, String>;
 pub(super) type ServiceValues = BTreeMap<String, Values>;
 pub(super) struct Bindings {
-    pub env: Values,
-    pub current: Values,
+    env: Values,
+    omitted: BTreeMap<String, usize>,
+    pub current: Option<Values>,
     pub modern: bool,
     pub has_values: bool,
 }
@@ -44,27 +46,13 @@ pub(super) fn argument_bytes() -> Option<usize> {
     Some(1024 * 1024)
 }
 
-/// Reserve the same argument space as spawn-env-limit.ts. Near a limit,
-/// hand off before launch for its platform-specific, value-free diagnostic.
+/// Readers without a launch diagnostic can still defer before any effects.
 pub(super) fn fits(env: &Values) -> Option<()> {
-    let mut room = argument_bytes()?.checked_sub(64 * 1024 + 8)?;
-    let mut charge = |name: usize, value: usize| -> Option<()> {
-        let bytes = name.checked_add(value)?.checked_add(2)?;
-        if cfg!(target_os = "linux") && bytes > 128 * 1024 {
-            return None;
-        }
-        room = room.checked_sub(bytes + 8)?;
-        Some(())
-    };
-    for (key, value) in env::vars_os() {
-        if !key.to_str().is_some_and(|k| env.contains_key(k)) {
-            charge(key.as_bytes().len(), value.as_bytes().len())?;
-        }
-    }
-    for (key, value) in env {
-        charge(key.len(), value.len())?;
-    }
-    Some(())
+    check(env)?.ok()
+}
+
+pub(super) fn check(env: &Values) -> Option<Result<(), Error>> {
+    limit::check(env, &BTreeMap::new())
 }
 
 impl Bindings {
@@ -84,6 +72,7 @@ impl Bindings {
     ) -> Option<Self> {
         let mut env = globals.clone();
         let mut current = Values::new();
+        let mut omitted = BTreeMap::new();
         let mut has_values = false;
         let mut room = argument_bytes()?;
         let modern =
@@ -95,40 +84,55 @@ impl Bindings {
                     reference(service, key, shared)
                 };
                 match env.get(&name) {
+                    Some(_) if omitted.contains_key(&name) => (),
                     Some(existing) if existing != value => return None,
                     Some(_) => (),
                     None => {
-                        room = room.checked_sub(name.len() + value.len() + 10)?;
-                        env.insert(name, value.to_owned());
+                        if let Some(left) = room.checked_sub(name.len() + value.len() + 10) {
+                            room = left;
+                            env.insert(name, value.to_owned());
+                        } else {
+                            // Continue counting unique names after exhausting the
+                            // copy budget. Never expose a partial environment.
+                            omitted.insert(name.clone(), value.len());
+                            env.insert(name, String::new());
+                        }
                     }
                 }
-                if Some(service) == target {
+                if Some(service) == target && omitted.is_empty() {
                     current.insert(key.to_owned(), value.to_owned());
                 }
                 Some(())
             })?;
         Some(Self {
             env,
-            current,
+            current: omitted.is_empty().then_some(current),
+            omitted,
             modern,
             has_values,
         })
     }
 
-    pub fn checked(mut self) -> Option<Values> {
+    pub fn blank_stale(&mut self, text: &str) {
+        blank_stale_names(&mut self.env, text);
+    }
+
+    pub fn checked(mut self) -> Option<Result<Values, Error>> {
         // exec blanks names in old overrides after resolving the current
         // layers. Even a stale reference must leave key material absent.
         for key in KEY_MATERIAL {
             self.env.remove(*key);
         }
-        if self.modern {
-            fits(&self.env)?;
+        if self.modern
+            && let Err(error) = limit::check(&self.env, &self.omitted)?
+        {
+            return Some(Err(error));
         }
-        Some(self.env)
+        self.omitted.is_empty().then_some(Ok(self.env))
     }
 }
 
-pub(super) fn blank_stale_names(env: &mut Values, text: &str) {
+fn blank_stale_names(env: &mut Values, text: &str) {
     for part in text.split("${HACK_ENV_").skip(1) {
         let Some((name, _)) = part.split_once('}') else {
             continue;
@@ -180,7 +184,7 @@ impl StoredEnvironment {
         let mut path = None;
         if let Some(text) = &prior {
             if bindings.modern {
-                blank_stale_names(&mut bindings.env, text);
+                bindings.blank_stale(text);
             }
             let names = selection
                 .compose
@@ -193,7 +197,7 @@ impl StoredEnvironment {
             }
         }
         Some(Self {
-            values: bindings.checked()?,
+            values: bindings.checked()?.ok()?,
             path,
             prior,
         })

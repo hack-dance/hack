@@ -32,9 +32,16 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn read(&mut self, path: &Path) -> Outcome<Option<Zeroizing<String>>> {
+        self.read_with_limit(path, hack_config_compiler::MAX_INPUT_BYTES)
+    }
+    pub(super) fn read_with_limit(
+        &mut self,
+        path: &Path,
+        limit: usize,
+    ) -> Outcome<Option<Zeroizing<String>>> {
         let (state, text) = match &self.originals {
             Some(data) => data.get(path).ok_or_else(refuse)?.clone(),
-            None => FileState::load(path)?,
+            None => FileState::load_with_limit(path, limit)?,
         };
         if self.sources.get(path).is_some_and(|s| s != &state) {
             return Err(refuse());

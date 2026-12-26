@@ -100,6 +100,24 @@ fn empty_git_template_ignores_both_materialized_files() {
 }
 
 #[test]
+fn materialize_protects_both_outputs_without_erasing_a_sibling_block() {
+    let f = setup();
+    let original = "# managed by hack — machine-local generated files under /.hack/ (do not edit between markers)\r\n# managed by hack — machine-local generated files under /other/.hack/ (do not edit between markers)\r\n/other/.hack/.env\r\n# end managed by hack: /other/.hack/\r\n# keep\r\n";
+    let path = super::checkout::init_with_exclude(&f.path, original, 0o640);
+    let out = f
+        .cmd()
+        .args(["env", "materialize", "--env", "qa", "--service", "web"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(fs::read_to_string(&path).unwrap().starts_with(original));
+    for file in [".hack/.env", ".hack/.env.state.json", "other/.hack/.env"] {
+        super::checkout::git(&f.path, &["check-ignore", "-q", file]);
+    }
+    assert!(!f.path.join("replay").exists());
+}
+
+#[test]
 fn materialize_protects_only_values_delivered_by_the_base_global_layer() {
     let f = setup();
     for (source, success) in CASES {

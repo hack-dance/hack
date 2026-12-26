@@ -145,6 +145,29 @@ fn cancellation_or_a_broken_progress_sink_takes_precedence_over_a_buffered_refus
 
 #[test]
 fn success_requires_the_same_worker_to_exit_cleanly_with_no_extra_bytes_or_inherited_writer() {
+    // A concurrent fork can hold a copy of the socket until exec. Create
+    // the pair in a fresh process so only this test can keep a writer open.
+    const CHILD: &str = "HACK_TEST_REFUSAL_SOCKET";
+    if std::env::var_os(CHILD).is_none() {
+        const TEST: &str = concat!(
+            "authored::up::fresh::pool::protocol::",
+            "success_requires_the_same_worker_to_exit_cleanly_with_no_extra_bytes_or_inherited_writer",
+        );
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--test-threads=1"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{stdout}"
+        );
+        return;
+    }
     for (script, open, signal, confirmed) in [
         ("exit 0", false, 0, true),
         ("exit 1", false, 0, false),
@@ -163,9 +186,12 @@ fn success_requires_the_same_worker_to_exit_cleanly_with_no_extra_bytes_or_inher
         runtime::session(&mut command);
         let child = command.spawn().unwrap();
         drop(command);
+        let started = Instant::now();
         assert_eq!(
             confirm_refusal(child, peer, &AtomicUsize::new(signal as usize)).is_some(),
-            confirmed
+            confirmed,
+            "script={script:?} open={open} signal={signal} elapsed={:?}",
+            started.elapsed()
         );
     }
 }

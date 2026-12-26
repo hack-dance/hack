@@ -32,7 +32,7 @@ enum Credential {
     },
     // The default key came from the parent process. The detached owner
     // never receives it. A new on-disk source invalidates this snapshot.
-    Launcher,
+    Launcher(keys::Request),
 }
 
 impl Access {
@@ -47,10 +47,9 @@ impl Access {
                 let now = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(key.text())));
                 (*source == key.source && now == *verifier).then_some(())
             }
-            Credential::Launcher => keys::Request::default()
-                .resolve(&self.root, signal)?
-                .is_none()
-                .then_some(()),
+            Credential::Launcher(request) => {
+                request.resolve(&self.root, signal)?.is_none().then_some(())
+            }
         }
     }
     fn get(&self, entry: Winner<'_>, name: &str) -> Option<String> {

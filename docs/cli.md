@@ -385,6 +385,11 @@ receipt for that invocation and never repeats the command. A missing
 receipt cannot tell you whether the command ran. Inspect the service before
 retrying a command that changes data.
 
+On a Direct VM, `hack exec` and `hack run` exit with 127 if the program is missing, 126 if
+permission to run it is denied and 125 if the working directory cannot be used. It must
+exist, and the service's user must be able to enter it. They print the system error without
+the command or any path. The command did not run.
+
 ### Option parsing
 
 Hack parses options with the resolved command's own options plus the global ones, so each command
@@ -671,7 +676,9 @@ and refuses a route that resolves to the worktree branch.
 
 With a Compose file, these commands use the linked worktree's current Git
 branch by default (`worktree.auto_branch`). Hack converts the name to a
-hostname-safe label and prints a notice to stderr, keeping stdout clean.
+hostname-safe label. By default, `up` and `restart` print the selected
+instance on stdout. With `--json` or the `plain` or `console` logger,
+they send the notice to stderr. This keeps JSON output on stdout.
 
 Before `up` or `restart`, Hack also checks for a non-terminal instance previously started from the
 same worktree. If the worktree's current branch would auto-target a different Compose project, Hack

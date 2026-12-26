@@ -208,9 +208,10 @@ impl<'a> Command<'a> {
             command: self,
             environment: &values.destination,
         };
-        let mut reply: Completion = client.request_checked(store, run, "exec", payload, || {
-            values.current(client, run, self.service)
-        })?;
+        let mut reply: Completion =
+            client.request_checked(store, run, "exec", payload, None, || {
+                values.current(client, run, self.service)
+            })?;
         reply.valid(self.service).then_some(())?;
         reply.warning = super::environment::warning_for(store, run, self.service, &values.source);
         Some(super::Reply::Exec(reply))
@@ -239,10 +240,11 @@ impl<'a> Command<'a> {
                 .get(self.service)
                 .unwrap_or(&empty),
         };
-        let mut reply: Completion = client.request_checked(store, run, "exec", payload, || {
-            let current = self.read(client.project, home, run, client.signal)?;
-            (current == *input).then_some(())
-        })?;
+        let mut reply: Completion =
+            client.request_checked(store, run, "exec", payload, None, || {
+                let current = self.read(client.project, home, run, client.signal)?;
+                (current == *input).then_some(())
+            })?;
         reply.valid(self.service).then_some(())?;
         reply.warning = super::environment::warning(store, run, self.service, input);
         Some(reply)

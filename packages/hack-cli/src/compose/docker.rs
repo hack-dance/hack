@@ -14,7 +14,12 @@ use std::{
 };
 
 pub(super) fn command() -> Command {
-    let mut cmd = crate::process::tool("docker");
+    command_at("docker")
+}
+
+/// A caller that already chose the executable must run that same file.
+pub(super) fn command_at(file: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = crate::process::tool(file);
     if settings::pending_candidate() {
         cmd.env_remove("HACK_NATIVE_BINARY")
             .env_remove("HACK_NATIVE_HOME")

@@ -146,6 +146,14 @@ impl Sources {
                     .find(|git| !inputs::absent(git)),
             };
             if let Some(git) = common {
+                // The repository's primary key may win for a nested project.
+                // Its existence alone cannot tell us which input was used.
+                if checkout.is_none()
+                    && git.parent()? != root
+                    && !inputs::absent(&git.parent()?.join(key))
+                {
+                    return None;
+                }
                 let shared = git.join(key);
                 if !inputs::absent(&shared) {
                     // An ordinary directory named .git is insufficient

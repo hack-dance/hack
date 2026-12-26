@@ -118,6 +118,26 @@ pub fn native_home() -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+pub(crate) fn cli_home_error() -> Option<&'static str> {
+    let path = var("HACK_HOME")?;
+    (!path.is_empty() && !Path::new(&path).is_absolute())
+        .then_some("HACK_HOME must be an absolute path.")
+}
+
+/// Direct bundle launches select a native home before running even a
+/// stdin-only command. An explicit native home takes precedence. The
+/// channel launcher supplies its own pair, checked by activated_cli_home.
+pub(crate) fn candidate_home_error() -> Option<&'static str> {
+    if !pending_candidate() || env::var_os("HACK_CANDIDATE_NATIVE_HOME").is_some() {
+        return None;
+    }
+    let path = var("HACK_NATIVE_HOME")?;
+    if path.is_empty() {
+        return cli_home_error();
+    }
+    (!Path::new(&path).is_absolute()).then_some("HACK_NATIVE_HOME must be an absolute path.")
+}
+
 pub fn pending_candidate() -> bool {
     env::var("HACK_CANDIDATE_DEFAULT").as_deref() == Ok("native")
         && env::var_os("HACK_CANDIDATE_ENTRYPOINT").is_some_and(|v| !v.is_empty())
@@ -169,8 +189,25 @@ pub fn config_path() -> Option<PathBuf> {
 /// An attacker-controlled FIFO must not turn a read-only command into a wait.
 /// Recheck after opening and cap the read even if the file grows under us.
 pub fn read_regular(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    with_regular(path, limit as u64, |file, len| {
+        let mut bytes = Vec::new();
+        file.take(len + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != len {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
+    })
+}
+
+/// Hold one descriptor and recheck both it and the name before returning
+/// the snapshot. The reader must not emit output before the final check.
+pub(crate) fn with_regular<T>(
+    path: &Path,
+    limit: u64,
+    read: impl FnOnce(&fs::File, u64) -> io::Result<T>,
+) -> io::Result<T> {
     let check = |m: fs::Metadata| {
-        if !m.is_file() || m.len() > limit as u64 {
+        if !m.is_file() || m.len() > limit {
             return Err(io::Error::from(io::ErrorKind::InvalidData));
         }
         Ok(())
@@ -188,16 +225,11 @@ pub fn read_regular(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     check(opened)?;
-    let mut bytes = Vec::new();
-    (&f).take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit
-        || bytes.len() as u64 != expected.4
-        || stamp(&f.metadata()?) != expected
-        || stamp(&path.symlink_metadata()?) != expected
-    {
+    let value = read(&f, expected.4)?;
+    if stamp(&f.metadata()?) != expected || stamp(&path.symlink_metadata()?) != expected {
         return Err(io::Error::from(io::ErrorKind::InvalidData));
     }
-    Ok(bytes)
+    Ok(value)
 }
 
 pub(crate) fn valid_profiles(profiles: &[String]) -> Option<()> {
@@ -238,5 +270,22 @@ mod tests {
             read_regular(Path::new("Cargo.toml"), 1).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+    #[test]
+    fn a_replaced_name_invalidates_an_open_snapshot() {
+        let dir = env::temp_dir().join(format!("hack-read-snapshot-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let name = dir.join("current");
+        let replacement = dir.join("replacement");
+        fs::write(&name, "old").unwrap();
+        fs::write(&replacement, "new").unwrap();
+        let result = with_regular(&name, 3, |file, _| {
+            fs::rename(&replacement, &name)?;
+            io::read_to_string(file)
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(read_regular(&name, 3).unwrap(), b"new");
+        fs::remove_file(name).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

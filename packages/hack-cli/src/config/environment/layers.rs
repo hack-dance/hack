@@ -210,6 +210,9 @@ pub(in crate::config) struct Layers {
     // A Git index change can turn the same bytes into the tracked "local"
     // overlay. Its role is part of the selected input.
     local_roles: Vec<(PathBuf, Option<bool>)>,
+    // Compose-format projects use the enclosing index on both engines.
+    // Authored projects and workspace sessions require an exact root.
+    enclosing: Option<Box<worktree::LocalRole>>,
 }
 
 impl Layers {
@@ -360,32 +363,59 @@ impl Layers {
         })
     }
 
+    /// Native service metadata and workspace sessions only consult an exact Git root.
     pub(in crate::config) fn inspect(
         root: &Path,
         primary: Option<&Path>,
         overlay: Option<&str>,
         signal: &AtomicUsize,
     ) -> Option<(Self, bool)> {
-        Self::inspect_checked(root, primary, overlay, signal).ok()
+        Self::default()
+            .read_layers(root, primary, overlay, signal, false)
+            .ok()
     }
 
-    pub(super) fn inspect_checked(
+    /// Project CLI reads and Compose also resolve the index of an enclosing checkout.
+    pub(super) fn inspect_project(
+        root: &Path,
+        primary: Option<&Path>,
+        overlay: Option<&str>,
+        signal: &AtomicUsize,
+    ) -> Option<(Self, bool)> {
+        Self::inspect_project_checked(root, primary, overlay, signal).ok()
+    }
+
+    pub(super) fn inspect_project_checked(
         root: &Path,
         primary: Option<&Path>,
         overlay: Option<&str>,
         signal: &AtomicUsize,
     ) -> Result<(Self, bool), ReadError> {
-        let mut layers = Self::default();
-        layers.layer(root, "hack.env.default.yaml")?;
+        let nested = inputs::absent(&root.join(".git"));
+        if nested && primary.is_some() {
+            return Err(ReadError::Transfer);
+        }
+        Self::default().read_layers(root, primary, overlay, signal, nested)
+    }
+
+    fn read_layers(
+        mut self,
+        root: &Path,
+        primary: Option<&Path>,
+        overlay: Option<&str>,
+        signal: &AtomicUsize,
+        nested: bool,
+    ) -> Result<(Self, bool), ReadError> {
+        self.layer(root, "hack.env.default.yaml")?;
         let exists = match overlay {
-            Some(label) => layers.layer(root, &format!("hack.env.{label}.yaml"))?,
+            Some(label) => self.layer(root, &format!("hack.env.{label}.yaml"))?,
             None => false,
         };
         if let Some(primary) = primary {
-            layers.local(primary, overlay, signal)?;
+            self.local(primary, overlay, signal, false)?;
         }
-        layers.local(root, overlay, signal)?;
-        Ok((layers, exists))
+        self.local(root, overlay, signal, nested)?;
+        Ok((self, exists))
     }
 
     pub(in crate::config) fn scopes(&self) -> impl Iterator<Item = &String> {
@@ -457,7 +487,11 @@ impl Layers {
             access.check(signal)?;
         }
         for (root, prior) in &self.local_roles {
-            if worktree::tracked_local(root, signal)? != *prior {
+            if let Some(role) = self.enclosing.as_deref() {
+                if worktree::project_local_role(root, signal)? != *role {
+                    return None;
+                }
+            } else if worktree::tracked_local(root, signal)? != *prior {
                 return None;
             }
         }
@@ -487,10 +521,19 @@ impl Layers {
         root: &Path,
         overlay: Option<&str>,
         signal: &AtomicUsize,
+        nested: bool,
     ) -> Result<(), ReadError> {
         let path = root.join(".hack/hack.env.local.yaml");
         if let Some(text) = self.read(path.clone()).ok_or(ReadError::Transfer)? {
-            let tracked = worktree::tracked_local(root, signal).ok_or(ReadError::Transfer)?;
+            let tracked = if nested {
+                // No Git lookup is needed unless the ambiguous file exists.
+                let role = worktree::project_local_role(root, signal).ok_or(ReadError::Transfer)?;
+                let tracked = role.tracked;
+                self.enclosing = Some(Box::new(role));
+                tracked
+            } else {
+                worktree::tracked_local(root, signal).ok_or(ReadError::Transfer)?
+            };
             self.local_roles.push((root.to_owned(), tracked));
             let layer = if tracked == Some(true) {
                 None
@@ -666,7 +709,7 @@ pub(crate) fn project_env_metadata(
     use serde_json::json;
     let overlay = super::legacy_default(config);
     let primary = super::compose_primary(project, config, signal)?;
-    let (layers, _) = Layers::inspect(
+    let (layers, _) = Layers::inspect_project(
         &project.root,
         primary.as_deref(),
         overlay.as_deref(),
@@ -725,7 +768,7 @@ pub(crate) fn preflight_env_names<'a>(
 ) -> Option<PreflightEnvironment> {
     let signal = AtomicUsize::new(0);
     let overlay = super::legacy_default(config);
-    let (layers, _) = Layers::inspect(&project.root, primary, overlay.as_deref(), &signal)?;
+    let (layers, _) = Layers::inspect_project(&project.root, primary, overlay.as_deref(), &signal)?;
     let mut remaining = 65_536;
     let mut names = BTreeMap::new();
     if !layers.files().is_empty() {

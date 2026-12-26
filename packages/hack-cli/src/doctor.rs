@@ -377,6 +377,9 @@ pub(crate) fn execute(cmd: &Invocation, exe: &std::path::Path) -> Option<io::Res
             return machine::run(cmd, exe, machine::Scope::Authored);
         }
         if matches!(family, config::legacy::Family::Absent) {
+            if let Some(result) = machine::outside::run(cmd, exe) {
+                return Some(result);
+            }
             let engine = if settings::pending_candidate() {
                 Some(config::selected_engine(None)?)
             } else {
@@ -395,6 +398,9 @@ pub(crate) fn execute(cmd: &Invocation, exe: &std::path::Path) -> Option<io::Res
                 config::selected_engine(Some((&doc, &project.root)))?
             };
             if engine == Engine::Native {
+                if let Some(result) = machine::direct::run(cmd, exe, project, &start) {
+                    return Some(result);
+                }
                 return machine::run(cmd, exe, machine::Scope::Legacy(project));
             }
         }

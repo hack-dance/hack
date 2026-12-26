@@ -66,6 +66,17 @@ without Docker Desktop. See
 [Turn on the native engine (preview)](../versions/v5/install.md#turn-on-the-native-engine-preview)
 and [Try native on Apple Silicon](../versions/v5/native/start.md).
 
+### Check the service's working directory before upgrading
+
+Direct VM now enters the working directory as the service user. A service
+that started in an earlier preview can fail if that user cannot traverse a
+parent directory. This also applies to `exec` and `run`. For example, some
+Bun images start under a home directory only the Bun account can enter.
+If your checkout is mounted at `/app`, set `working_dir: /app` in Compose
+or `"working_directory": "/app"` in your existing native project file
+(`.hack/hack.config.json` with `schema_version` or `.hack/hack.project.json`).
+Check that the service user can enter the directory and read the files it needs.
+
 ### Start services and wait for readiness
 
 For Compose-file projects on native, `hack-next up` can build project images

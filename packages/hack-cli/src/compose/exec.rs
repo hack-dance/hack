@@ -35,7 +35,10 @@ impl<'a> Exec<'a> {
             Ok(pair) => pair,
             Err(error) => return Some(Err(error)),
         };
-        let delivery = Delivery::prepare(&selection, service)?;
+        let delivery = match Delivery::prepare(&selection, service)? {
+            Ok(delivery) => delivery,
+            Err(error) => return Some(Err(error)),
+        };
         let name = selection
             .target(
                 &selection.client(signal),

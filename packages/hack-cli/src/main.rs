@@ -2,6 +2,7 @@ mod activity;
 mod agent;
 mod authored;
 mod background;
+mod candidate_lease;
 mod cli;
 mod compose;
 mod config;
@@ -103,7 +104,7 @@ fn dispatch(
         );
     // These handlers already resolve the private home for each client. Keep
     // the envelope intact for daemon ownership and tmux delivery checks.
-    let scoped_client = matches!(cmd.path.as_str(), "activity" | "session")
+    let scoped_client = matches!(cmd.path.as_str(), "activity" | "log-pipe" | "session")
         || cmd.path.starts_with("session ")
         || cmd.path.starts_with("daemon ")
         || cmd.path.starts_with("project ")
@@ -137,12 +138,17 @@ fn dispatch(
             )
         });
     }
-    if scoped_client && let Err(message) = settings::activated_cli_home() {
-        return Some(output::failure(
-            cmd.flag("json"),
-            "E_CONFIG_INVALID",
-            message,
-        ));
+    if scoped_client {
+        if let Err(message) = settings::activated_cli_home() {
+            return Some(output::failure(
+                cmd.flag("json"),
+                "E_CONFIG_INVALID",
+                message,
+            ));
+        }
+        if let Some(message) = settings::candidate_home_error() {
+            return Some(output::closed(cmd.flag("json"), message));
+        }
     }
     // runtime.engine selects the installation itself. Read and write it in
     // the caller's scope. Other settings follow the selected installation.
@@ -350,6 +356,11 @@ fn dispatch_selected(
 
 fn main() -> ExitCode {
     // SAFETY: this is the first work in this process. No workers exist.
+    if unsafe { candidate_lease::initialize() }.is_none() {
+        output::diagnostic("Could not retain the candidate launch lock.");
+        return ExitCode::FAILURE;
+    }
+    // SAFETY: no worker has been started.
     unsafe { cpu::initialize() }
     let status = run();
     cpu::finish(status);
@@ -392,11 +403,8 @@ fn run() -> ExitCode {
         };
     }
     if argv.len() == 1 && argv[0] == native::direct::owner::ARG {
-        return if cfg!(all(
-            target_os = "macos",
-            target_arch = "aarch64",
-            direct_project
-        )) && native::direct::owner::worker(&exe).is_some()
+        return if native::direct::host::available(&exe)
+            && native::direct::owner::worker(&exe).is_some()
         {
             ExitCode::SUCCESS
         } else {

@@ -144,7 +144,8 @@ export type NativePreflightReport = {
      * skipped review: `native_selection_incomplete` when native is selected
      * without a candidate, `native_adaptation_invalid` when the adaptation was
      * refused, `native_setup_incomplete` when setup is not ready and the
-     * review could not run before it, and absent when native is not selected.
+     * review could not run before it, `direct_review_unavailable` for the
+     * Rust CLI on a Direct-only host, and absent when native is not selected.
      */
     readonly code?: string;
   };

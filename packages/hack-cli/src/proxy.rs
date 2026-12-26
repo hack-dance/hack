@@ -6,6 +6,7 @@ use crate::{
     native::https::{RouteStatus, Trust},
     process::{self, Task},
 };
+pub(crate) use listeners::listener_listing;
 use serde_json::Value;
 use std::{
     io,
@@ -18,67 +19,166 @@ use std::{
 const META: &str = r#"{"id":{{json .Id}},"running":{{json .State.Running}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"ports":{{json .NetworkSettings.Ports}},"requestedPorts":{{json .HostConfig.PortBindings}}}"#;
 const BUDGET: Duration = Duration::from_secs(1);
 
-pub(crate) fn witness(file: &Path, signal: &AtomicUsize) -> Option<(Trust, Value)> {
-    let run = |args: &[&str], limit: usize| {
-        let o = Task::capture_bounded(
-            process::tool(file.to_str()?).args(args),
+/// Why the running proxy's root could not serve as evidence.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Unverified {
+    Unavailable,
+    Copy,
+    Invalid,
+}
+
+impl Unverified {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Unavailable => "Current running Caddy CA identity could not be verified",
+            Self::Copy => {
+                "Running Caddy root certificate copy is not a single regular file within the 64 KiB limit"
+            }
+            Self::Invalid => {
+                "Running Caddy root certificate is not a single valid CA at the current time"
+            }
+        }
+    }
+}
+
+struct Docker<'a> {
+    file: &'a Path,
+    signal: &'a AtomicUsize,
+    budget: Duration,
+}
+
+impl Docker<'_> {
+    fn output(&self, args: &[&str], limit: usize) -> io::Result<Vec<u8>> {
+        let reply = Task::capture_bounded(
+            process::tool(self.file).args(args),
             &[],
-            signal,
-            BUDGET,
+            self.signal,
+            self.budget,
             limit,
             65536,
-        )
-        .ok()?;
-        o.status.success().then_some(o.stdout)
-    };
-    let select = || {
-        let bytes = run(
-            &[
-                "ps",
-                "--quiet",
-                "--no-trunc",
-                "--filter",
-                "label=com.docker.compose.project=hack-dev-proxy",
-                "--filter",
-                "label=com.docker.compose.service=caddy",
-            ],
-            512,
         )?;
+        if !reply.status.success() {
+            return Err(io::Error::other("Docker request failed"));
+        }
+        Ok(reply.stdout)
+    }
+
+    fn select(&self) -> Option<String> {
+        let bytes = self
+            .output(
+                &[
+                    "ps",
+                    "--quiet",
+                    "--no-trunc",
+                    "--filter",
+                    "label=com.docker.compose.project=hack-dev-proxy",
+                    "--filter",
+                    "label=com.docker.compose.service=caddy",
+                ],
+                512,
+            )
+            .ok()?;
         let id = std::str::from_utf8(&bytes).ok()?.trim();
         ((12..=64).contains(&id.len())
             && id
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
         .then(|| id.to_owned())
-    };
-    let id = select()?;
-    let meta: Value = serde_json::from_slice(&run(
-        &["inspect", "--type", "container", "--format", META, &id],
-        65536,
-    )?)
-    .ok()?;
-    let full = meta["id"].as_str()?;
-    if full.len() != 64
-        || !full.starts_with(&id)
-        || !full
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        || meta["running"] != true
-        || meta["project"] != "hack-dev-proxy"
-        || meta["service"] != "caddy"
-    {
-        return None;
     }
-    let tar = run(
-        &[
-            "cp",
-            &format!("{full}:/data/caddy/pki/authorities/local/root.crt"),
-            "-",
-        ],
-        65536 + 32768,
-    )?;
-    let trust = Trust::parse(archive::root(&tar)?)?;
-    (id == select()?).then_some((trust, meta))
+
+    fn inspect(&self, id: &str) -> Option<(String, Value)> {
+        let meta: Value = serde_json::from_slice(
+            &self
+                .output(
+                    &["inspect", "--type", "container", "--format", META, id],
+                    65536,
+                )
+                .ok()?,
+        )
+        .ok()?;
+        let full = meta["id"].as_str()?;
+        if full.len() != 64
+            || !full.starts_with(id)
+            || !full
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || meta["running"] != true
+            || meta["project"] != "hack-dev-proxy"
+            || meta["service"] != "caddy"
+        {
+            return None;
+        }
+        let full = full.to_owned();
+        Some((full, meta))
+    }
+}
+
+/// Each Docker read has its own budget. The container must still be the
+/// selected one after its public root has been copied.
+pub(crate) fn identity(
+    file: &Path,
+    signal: &AtomicUsize,
+    budget: Duration,
+) -> Result<(Trust, Value), Unverified> {
+    let docker = Docker {
+        file,
+        signal,
+        budget,
+    };
+    let id = docker.select().ok_or(Unverified::Unavailable)?;
+    let (full, meta) = docker.inspect(&id).ok_or(Unverified::Unavailable)?;
+    let tar = docker
+        .output(
+            &[
+                "cp",
+                &format!("{full}:/data/caddy/pki/authorities/local/root.crt"),
+                "-",
+            ],
+            65536 + 32768,
+        )
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidData {
+                Unverified::Copy
+            } else {
+                Unverified::Unavailable
+            }
+        })?;
+    let root = archive::root(&tar).ok_or(Unverified::Copy)?;
+    let trust = Trust::parse(root).ok_or(Unverified::Invalid)?;
+    if docker.select().as_ref() != Some(&id) {
+        return Err(Unverified::Unavailable);
+    }
+    Ok((trust, meta))
+}
+
+pub(crate) fn witness(file: &Path, signal: &AtomicUsize) -> Option<(Trust, Value)> {
+    identity(file, signal, BUDGET).ok()
+}
+
+/// The running proxy's address on the ingress network. It differs from the
+/// reserved one when that network was created without Hack's subnet.
+pub(crate) fn address(file: &Path, signal: &AtomicUsize, until: Instant) -> Option<IpAddr> {
+    let docker = || {
+        Some(Docker {
+            file,
+            signal,
+            budget: until.checked_duration_since(Instant::now())?,
+        })
+    };
+    let id = docker()?.select()?;
+    let raw = docker()?
+        .output(
+            &[
+                "inspect",
+                "--format",
+                "{{json .NetworkSettings.Networks}}",
+                &id,
+            ],
+            65536,
+        )
+        .ok()?;
+    let networks: Value = serde_json::from_slice(&raw).ok()?;
+    networks["hack-dev"]["IPAddress"].as_str()?.parse().ok()
 }
 
 /// A wildcard publication covers any resolved loopback address of its
@@ -152,7 +252,12 @@ pub(crate) fn endpoints(
     Some(targets)
 }
 
-fn connect(addr: SocketAddr, trust: &Trust, signal: &AtomicUsize) -> Option<&'static str> {
+fn connect(
+    addr: SocketAddr,
+    name: &str,
+    trust: &Trust,
+    signal: &AtomicUsize,
+) -> Option<&'static str> {
     let until = Instant::now() + BUDGET;
     let active = || process::interrupted_exit(signal).is_none();
     if !active() {
@@ -166,7 +271,7 @@ fn connect(addr: SocketAddr, trust: &Trust, signal: &AtomicUsize) -> Option<&'st
     if addr.port() == 80 {
         return None;
     }
-    match trust.handshake(io, "schemas.hack", until, active) {
+    match trust.handshake(io, name, until, active) {
         RouteStatus::Answered => None,
         RouteStatus::Timeout => Some("timeout"),
         _ => Some("certificate or TLS verification failed"),
@@ -174,8 +279,10 @@ fn connect(addr: SocketAddr, trust: &Trust, signal: &AtomicUsize) -> Option<&'st
 }
 
 pub(crate) type Failure = (SocketAddr, &'static str);
+pub(crate) const LEGACY_NAME: &str = "schemas.hack";
 pub(crate) fn failures(
     targets: &[SocketAddr],
+    name: &str,
     trust: &Trust,
     signal: &AtomicUsize,
 ) -> Vec<Failure> {
@@ -185,7 +292,7 @@ pub(crate) fn failures(
             let anchor = trust;
             let probes = group
                 .iter()
-                .map(|&addr| (addr, s.spawn(move || connect(addr, anchor, signal))))
+                .map(|&addr| (addr, s.spawn(move || connect(addr, name, anchor, signal))))
                 .collect::<Vec<_>>();
             for (addr, probe) in probes {
                 if let Some(error) = probe.join().unwrap_or(Some("timeout")) {
@@ -224,18 +331,78 @@ pub(crate) fn message(failed: &[Failure], listeners: &[String]) -> String {
 /// An unverifiable proxy cannot prove that an address is unreachable.
 /// Only diagnose a failure when no matching published endpoint answered.
 pub(crate) fn warning(port: u16, addresses: &[String], signal: &AtomicUsize) -> Option<String> {
-    let (trust, meta) = witness(Path::new("docker"), signal)?;
+    let docker = crate::host::Program::on_path("docker")?;
+    let (trust, meta) = witness(&docker, signal)?;
     let targets = endpoints(&meta, Some((port, addresses)))?;
     if targets.is_empty() {
         return None;
     }
-    let failed = failures(&targets, &trust, signal);
+    let failed = failures(&targets, LEGACY_NAME, &trust, signal);
     if failed.len() != targets.len() || process::interrupted_exit(signal).is_some() {
         return None;
     }
     let listeners = listeners::visible(&failed, signal).unwrap_or_default();
     Some(message(&failed, &listeners))
 }
+
+pub(crate) const UNVERIFIED: &str = "Cannot verify loopback forwarding: the running Hack proxy's internal CA is unavailable. Check global proxy status and the caddy local ca diagnostic.";
+pub(crate) const UNPUBLISHED: &str = "Cannot verify loopback forwarding: the running proxy's published port bindings are unavailable.";
+pub(crate) const SKIPPED: &str = "Loopback check skipped: the proxy does not publish the selected ports on these loopback addresses. Review proxy.bind_address and local DNS overrides if loopback access is needed.";
+pub(crate) fn reachable(targets: &[SocketAddr]) -> String {
+    let text = targets
+        .iter()
+        .map(SocketAddr::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Loopback ports reachable ({text}); HTTPS verifies against the running Hack proxy's internal CA."
+    )
+}
+
+/// Diagnose the loopback path of the name the proxy serves. A name that
+/// resolves only to other addresses does not use the published ports.
+pub(crate) fn diagnose(file: Option<&Path>, name: &str, signal: &AtomicUsize) -> (bool, String) {
+    let Some((trust, meta)) = file.and_then(|file| witness(file, signal)) else {
+        return (false, UNVERIFIED.into());
+    };
+    let Some(published) = endpoints(&meta, None) else {
+        return (false, UNPUBLISHED.into());
+    };
+    let resolved = crate::routes::addresses(name, signal);
+    let local: Vec<_> = resolved
+        .iter()
+        .filter(|ip| crate::routes::loopback(ip))
+        .cloned()
+        .collect();
+    if local.is_empty() && !resolved.is_empty() {
+        return (
+            true,
+            format!(
+                "Loopback check skipped: {name} resolves to {} on this machine, not to loopback, so the proxy's loopback ports are not on its path.",
+                resolved.join(", ")
+            ),
+        );
+    }
+    let targets = if local.is_empty() {
+        published
+    } else {
+        [80, 443]
+            .into_iter()
+            .filter_map(|port| endpoints(&meta, Some((port, &local))))
+            .flatten()
+            .collect()
+    };
+    if targets.is_empty() {
+        return (true, SKIPPED.into());
+    }
+    let failed = failures(&targets, name, &trust, signal);
+    if failed.is_empty() {
+        return (true, reachable(&targets));
+    }
+    let listeners = listeners::visible(&failed, signal).unwrap_or_default();
+    (false, message(&failed, &listeners))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

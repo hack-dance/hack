@@ -848,9 +848,24 @@ recorded env name; for an authored project, the managed values for the recorded
 stderr that names the service and suggests `hack restart`, since native restart is
 whole-project. For authored projects the digest includes each selected source
 key once, even if multiple `env_ref` destinations use it. The command receives
-the destination names. If local layers exist only in the primary checkout,
-they count when worktree inheritance is enabled. A missing startup selection
-then prevents `exec` and `run` from guessing which values to send.
+the destination names.
+
+When worktree inheritance is enabled, an authored project at the root of a
+linked worktree can inherit local layers from the primary checkout. A project
+in a subdirectory uses its own layers. For example, for a project in
+`apps/web`, local files in the primary checkout's root and its `apps/web`
+directory do not count. Without a matching startup selection, `hack exec`
+and `hack run` can proceed only when there are no applicable layers. Adding
+a layer before dispatch invalidates that decision.
+
+When a nested project has no matching startup selection and its checkout
+uses a separate Git directory, the Rust CLI checks that `core.worktree`
+in `config` or an enabled `config.worktree` points back to the checkout. If
+it cannot verify the return path, or the checkout is a linked worktree of
+a submodule, it defers to the compatibility command before sending anything.
+A change to either config file while the command is waiting can stop the
+launch. Retry after the checkout is stable.
+
 An image-project exec receives freshly resolved values itself, so its
 warning says the running service still uses the env it started with. A restart drops
 the record once the previous run stops, so a failed restart produces no warning. A
@@ -1590,8 +1605,44 @@ Full read order for decrypting secrets (first match wins):
 
 1. checkout-local `.hack.secret.key`
 2. shared key under the git common dir
-3. the primary checkout's key, inherited automatically for a linked worktree that has neither of the above
+3. the primary checkout's key for a linked worktree or a nested project
 4. `HACK_ENV_SECRET_KEY`
+
+For example, a Compose project at `apps/site` checks the key in
+`apps/site` first. If it needs a repository key, Hack checks the Git
+common directory and then the root of the primary checkout. A nested
+project reads only its own YAML layers.
+
+For both Compose and native projects, `hack env` and `hack host` use the
+selected checkout's Git index to interpret `apps/site/.hack/hack.env.local.yaml`.
+If Git tracks it, the file is the named `local` overlay. Select it with
+`--env local`. The default environment reads private overrides from
+`hack.env.default.local.yaml` instead. If the file is untracked, it holds
+private overrides for the default environment.
+
+Native service compilation checks Git tracking only at a checkout root.
+In a nested native project, include `environment: local` in a tracked
+`hack.env.local.yaml` so the service compiler also treats it as a named
+overlay.
+
+When a Git hook runs `hack env list` or `hack env get`, Hack looks up the
+key in the selected checkout. Git paths exported by the hook cannot
+redirect the lookup to another repository. This also applies to a nested
+Compose or native project. An explicit `--key-file` or `--key-env` still
+takes precedence for reads, even if that source is unavailable.
+
+When encrypting values, the CLI checks an explicit key against the one
+a normal read would use. A conflicting key stops the edit before a write.
+If a nested project needs to adopt the primary checkout's key, the
+compatibility writer handles that step before encrypting the layer.
+The encrypted-layer checks in `hack upgrade check` and `hack doctor` use the
+selected checkout's key lookup, just like `hack env get`.
+
+For `hack env exec`, `hack host exec` and their shell commands, a nested
+native project reads its own environment layers and can use the repository
+key. If another Git checkout takes over the project or the tracking status
+of `hack.env.local.yaml` changes while a provider responds, Hack stops before
+launching the child. It does not repeat the provider request.
 
 Write-path guarantees in a linked worktree (first secret added from any checkout):
 

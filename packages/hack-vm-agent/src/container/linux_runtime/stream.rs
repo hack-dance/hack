@@ -208,6 +208,30 @@ fn output(file: &mut Option<File>, stream: Stream, tty: bool, wire: &mut Wire) -
     Ok(())
 }
 
+/// The child reports an unusable working directory or a failed `execve` on a private pipe.
+/// Both prove that the command never ran, so its own output is empty. Any other report,
+/// or an incomplete one, leaves the launch unconfirmed.
+fn start_failure(report: &[u8]) -> Option<(i32, String)> {
+    let [stage @ (STAGE_WORKDIR | STAGE_EXEC), a, b, c, d] = report else {
+        return None;
+    };
+    Some(launch_failure(*stage, i32::from_be_bytes([*a, *b, *c, *d])))
+}
+
+/// Explain the failure where the command's own error text would appear. A terminal has
+/// one output stream, and its line discipline ends a line with CR LF.
+fn explain(message: String, tty: bool) -> AttachOutput {
+    let (stream, text) = if tty {
+        (Stream::Stdout, message.replace('\n', "\r\n"))
+    } else {
+        (Stream::Stderr, message)
+    };
+    AttachOutput::Data {
+        stream,
+        bytes: text.into_bytes(),
+    }
+}
+
 fn result(pid: libc::pid_t, guard: &mut ChildReapGuard, report: &[u8]) -> io::Result<i32> {
     let mut status = 0;
     loop {
@@ -224,15 +248,12 @@ fn result(pid: libc::pid_t, guard: &mut ChildReapGuard, report: &[u8]) -> io::Re
         }
     }
     guard.disarm();
-    match report {
-        [] => Ok(decode_wait_status(status)),
-        [STAGE_EXEC, a, b, c, d] => Ok(match i32::from_be_bytes([*a, *b, *c, *d]) {
-            libc::ENOENT => 127,
-            libc::EACCES => 126,
-            _ => 125,
-        }),
-        _ => Err(io::ErrorKind::Other.into()),
+    if report.is_empty() {
+        return Ok(decode_wait_status(status));
     }
+    start_failure(report)
+        .map(|(exit_code, _)| exit_code)
+        .ok_or_else(|| io::ErrorKind::Other.into())
 }
 
 pub(super) fn collect(
@@ -282,6 +303,7 @@ pub(super) fn collect(
     let mut wire = Wire::default();
     let mut first = 0;
     let mut exited = None;
+    let mut explained = false;
     loop {
         if opts.cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(abort());
@@ -298,6 +320,12 @@ pub(super) fn collect(
             && !report_open
             && !wire.pending()
         {
+            // Send this like other output, so that a lost peer still cancels.
+            if !explained && let Some((_, message)) = start_failure(&failure) {
+                explained = true;
+                wire.queue(&explain(message, tty)).map_err(|_| abort())?;
+                continue;
+            }
             break;
         }
         let peer_events = libc::POLLRDHUP

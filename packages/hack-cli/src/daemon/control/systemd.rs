@@ -7,7 +7,7 @@ mod unit;
 use super::{Paths, Plan, Trace, launch, status};
 use crate::{
     cli::Invocation,
-    daemon::service::{read, systemd::unavailable},
+    daemon::service::systemd::{self, unavailable},
     inputs,
     process::interrupted_exit,
 };
@@ -18,7 +18,7 @@ const UNIT: &str = "hackd.service";
 const INFO: &str = "--property=LoadState,ActiveState,UnitFileState,MainPID,NeedDaemonReload";
 
 fn query(args: &[&str], signal: &AtomicUsize) -> (i32, String, String) {
-    read("systemctl", args, signal)
+    systemd::query("systemctl", args, signal)
 }
 
 fn property<'a>(text: &'a str, key: &str) -> Option<&'a str> {

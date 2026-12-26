@@ -1,4 +1,5 @@
 use super::*;
+use hack_runtime_core::provider::image_platform::ImagePlatform;
 
 fn rosetta() -> bool {
     let path = c"/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta";
@@ -35,7 +36,10 @@ impl Check<'_> {
             (
                 info.foreign,
                 "foreign_platform",
-                "a service platform other than linux/arm64",
+                match info.guest.platform {
+                    ImagePlatform::LinuxArm64 => "a service platform other than linux/arm64",
+                    ImagePlatform::LinuxAmd64 => "a service platform other than linux/amd64",
+                },
             ),
         ] {
             if present {

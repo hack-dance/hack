@@ -44,6 +44,7 @@ const OTHER_MODULES: Readonly<Record<string, string>> = {
   fs: "Filesystem acquisition for verified cache bindings.",
   libc: "Host identity for verified cache bindings.",
   u64: "Primitive integer parsing.",
+  host: "The Direct guest's platform selects between two fixed platform refusals. It produces no refusal of its own here.",
   super: "Parent module's closed error constructor.",
 };
 

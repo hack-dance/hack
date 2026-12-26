@@ -9,6 +9,7 @@ pub(super) fn write(dir: &Path, routed: bool) {
     "storage":{"work":{"kind":"persistent","scope":"worktree"}},
     "services":{
         "web":{"profiles":["ui"],"image":"oven/bun:1.4.4-slim",
+            "working_directory":"/tmp",
             "command":{"exec":["/bin/sh","-ec",r#"
                         test -z "${SOURCE+x}"
                         test "$DEST" = "$SECOND"

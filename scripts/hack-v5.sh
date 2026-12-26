@@ -1,5 +1,6 @@
 #!/bin/sh
 # hack-candidate-selection-v1
+# hack-candidate-lease-v1
 # Relocatable frontend for an explicitly selected candidate bundle.
 #
 # Backend selection: an unset or empty HACK_RUNTIME_BACKEND proposes the native

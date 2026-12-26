@@ -3,7 +3,10 @@
 //! home, and confirms the mapping before any image, volume or VM operation.
 //! Neither a failed launch nor a stopped VM releases that ownership.
 use super::{
-    direct_vmm::{DirectVmmRuntime, DirectVmmServiceSpec, compile_stack_manifest_with_agent},
+    direct_vmm::{
+        DirectVmmRuntime, DirectVmmServiceSpec, compile_stack_manifest_with_agent,
+        host::{self, Limits},
+    },
     graph,
     image_policy::ImagePolicy,
     lifecycle, state,
@@ -35,15 +38,16 @@ mod stack;
 /// Do not repair, adopt or upgrade a damaged or older provider installation.
 pub fn prepare_home(home: &std::path::Path) -> Result<(), CandidateError> {
     use super::setup::{self, InstallationState};
+    host::guest_platform()?;
+    // The inspection's host answer describes the shared pool. A Direct VM has
+    // its own host rule, but must not adopt a home in any other state.
     let inspection = setup::inspect_home(home)?;
-    if !inspection.supported_host
-        || !matches!(
-            inspection.state,
-            InstallationState::NotSetUp
-                | InstallationState::PartialResumable
-                | InstallationState::Ready
-        )
-    {
+    if !matches!(
+        inspection.installation_state,
+        InstallationState::NotSetUp
+            | InstallationState::PartialResumable
+            | InstallationState::Ready
+    ) {
         return Err(CandidateError::new(
             "direct_home_unavailable",
             "Unable to prepare the selected native home for Direct VMM.",
@@ -51,6 +55,7 @@ pub fn prepare_home(home: &std::path::Path) -> Result<(), CandidateError> {
     }
     let candidate = setup::create_home(home)?;
     let runtime = DirectVmmRuntime::resolve(&candidate)?;
+    // Preparing a home starts no VM, and a pull may never need one.
     lifecycle::current_boot_agent(&candidate, runtime.vmm().binary())?;
     Ok(())
 }
@@ -67,6 +72,12 @@ fn hex(value: &str, len: usize) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The CLI can be killed during a request. It shares its project lock with this
+/// process, so that no other command changes the project before the request ends.
+pub fn keep_frontend_claim() -> Result<(), CandidateError> {
+    super::claim::adopt().map_err(|_| invalid())
 }
 
 #[derive(Deserialize)]
@@ -188,19 +199,33 @@ impl Request {
     }
 }
 
-fn preflight(candidate: &Candidate, req: &Request, bytes: &[u8]) -> Result<bool, CandidateError> {
+fn preflight(
+    candidate: &Candidate,
+    req: &Request,
+    bytes: &[u8],
+    limits: Limits,
+) -> Result<bool, CandidateError> {
     if ownership::exists(candidate, &req.scope)? {
         return Err(changed());
     }
     if graph::has_pool_history(candidate, &req.scope.namespace)? {
         return Ok(false);
     }
-    Ok(req.compile_for(candidate, bytes, false)?.is_some())
+    let (_, https) = req.plan()?;
+    Ok(req
+        .compile_for(candidate, bytes, false)?
+        .is_some_and(|prepared| prepared.admitted(limits, https)))
 }
 
-fn select(candidate: &Candidate, req: &Request, bytes: &[u8]) -> Result<Value, CandidateError> {
-    let eligible = preflight(candidate, req, bytes)?;
+fn select(
+    candidate: &Candidate,
+    req: &Request,
+    bytes: &[u8],
+    limits: Limits,
+) -> Result<Value, CandidateError> {
+    let eligible = preflight(candidate, req, bytes, limits)?;
     if !eligible
+        && limits.builds()
         && let Some(input) = &req.input
         && plan::offers_builder(candidate, req.options(bytes)?, input)?
         && !graph::has_pool_history(candidate, &req.scope.namespace)?
@@ -210,9 +235,14 @@ fn select(candidate: &Candidate, req: &Request, bytes: &[u8]) -> Result<Value, C
     Ok(json!({"eligible": eligible}))
 }
 
-fn enroll(candidate: &Candidate, req: &Request, bytes: &[u8]) -> Result<Value, CandidateError> {
+fn enroll(
+    candidate: &Candidate,
+    req: &Request,
+    bytes: &[u8],
+    limits: Limits,
+) -> Result<Value, CandidateError> {
     let fresh = !ownership::exists(candidate, &req.scope)?;
-    if fresh && !preflight(candidate, req, bytes)? {
+    if fresh && !preflight(candidate, req, bytes, limits)? {
         return Err(changed());
     }
     let enrollment = Enrollment::open(candidate, &req.scope, fresh)?;
@@ -246,7 +276,8 @@ fn launch(
 ) -> Result<Value, CandidateError> {
     let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
     let (plan_id, https) = req.plan()?;
-    let mut prepared = req.compile(candidate, bytes)?.ok_or_else(|| {
+    let prepared = req.compile(candidate, bytes)?;
+    let mut prepared = prepared.filter(|p| p.admitted(Limits::current(), https)).ok_or_else(|| {
         CandidateError::new("direct_project_unsupported", "This project owns direct VM data. Restore a compatible configuration before starting it.")
     })?;
     if graph::has_pool_history(candidate, &req.scope.namespace)? {
@@ -260,6 +291,10 @@ fn launch(
         }
     } else if project.owner.phase != Phase::Idle || !before.absent() || restart {
         return Err(changed());
+    }
+    // An in-place restart keeps the running VM and needs no new boot.
+    if !live {
+        runtime.check_host()?;
     }
     let original = prepared.execution_id(https)?;
     let built = prepared
@@ -363,8 +398,8 @@ pub fn dispatch(
     policy: &ImagePolicy,
 ) -> Result<Value, CandidateError> {
     match action {
-        "check" => return select(candidate, req, normalized),
-        "enroll" => return enroll(candidate, req, normalized),
+        "check" => return select(candidate, req, normalized, Limits::current()),
+        "enroll" => return enroll(candidate, req, normalized, Limits::current()),
         "up" | "restart" | "down" | "ps" | "exec" | "logs" => (),
         _ => return Err(invalid()),
     }
@@ -512,7 +547,7 @@ mod dockerfile_tests {
 
         fn query(&self) -> Result<Value, CandidateError> {
             let request = Request::read(self.data.to_string().as_bytes(), "check")?;
-            select(&self.candidate, &request, &self.normalized)
+            select(&self.candidate, &request, &self.normalized, Limits::ALL)
         }
 
         // Check can inspect the artifact but cannot trust or execute it. A
@@ -550,7 +585,7 @@ mod dockerfile_tests {
             json!({"eligible":false,"oci_builds":true})
         );
         let req = Request::read(f.data.to_string().as_bytes(), "enroll").unwrap();
-        assert!(enroll(&f.candidate, &req, &f.normalized).is_err());
+        assert!(enroll(&f.candidate, &req, &f.normalized, Limits::ALL).is_err());
         f.data["input"]["builds"] = json!({"api":{"context":"api","dockerfile":"Dockerfile","args":{},"target":null,"policy":"missing"}});
         assert_eq!(f.query().unwrap(), json!({"eligible":true}));
         let req = Request::read(f.data.to_string().as_bytes(), "up").unwrap();
@@ -597,7 +632,7 @@ mod dockerfile_tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(enroll(&f.candidate, &enrollment, &f.normalized).is_err());
+        assert!(enroll(&f.candidate, &enrollment, &f.normalized, Limits::ALL).is_err());
         assert!(!f.candidate.state_root.join("direct").exists());
     }
 

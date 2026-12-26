@@ -42,7 +42,7 @@ fn project_key(ctx: &Context, plan: &mut Plan) -> Outcome<Zeroizing<String>> {
     {
         return Err(refuse());
     }
-    let key = match Request::default()
+    let key = match Request::Edit
         .resolve(root, ctx.signal)
         .ok_or(Failure::Transfer)?
     {

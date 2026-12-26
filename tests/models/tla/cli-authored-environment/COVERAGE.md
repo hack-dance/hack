@@ -10,6 +10,7 @@ is the selector record. The fingerprint only advises about drift.
 | Property | Implementation and regression | Negative controls |
 | --- | --- | --- |
 | `NoGuess`, `Refusal`, `Explain`, `Proceed` | [Admission](../../../../packages/hack-cli/src/authored/environment.rs) checks the run, selected layer names and eligibility. [Selection tests](../../../../packages/hack-cli/src/authored/tests/selection.rs) exercise missing, foreign, ambiguous and unreadable inputs. | `negative`, `foreign`, `primary`, `name`, `uncertain`, `eligibility`, `current` |
+| `Proceed`, `Fresh` | The [nested checkout regression](../../../../packages/hack-cli/src/authored/tests/delivery.rs) checks an empty project inside a linked worktree. A primary layer alone has no effect. Changing the Git file, return path or nearest checkout, or adding a local layer invalidates the decision. The [terminal test](../../../../packages/hack-cli/src/authored/tests/interactive.rs) checks one dispatch with an empty frame. | `nested`, `nested-checkout`, `nested-layer` |
 | `Fresh` | [The plan](../../../../packages/hack-cli/src/config/plan/service.rs) and [session](../../../../packages/hack-cli/src/authored.rs) recheck input roles, directory identities, the receipt and runtime. [Delivery tests](../../../../packages/hack-cli/src/authored/tests/delivery.rs) change the record, layers, tracked role and [reader key](../../../../packages/hack-cli/src/config/environment/keys.rs) before dispatch. | `record`, `receipt`, `binary`, `checkout`, `layer`, `role`, `reader`, `cancel` |
 | `ValueFree`, `NoSend`, `Terminal` | [Service command](../../../../packages/hack-cli/src/authored/command.rs) refuses an unknown selection with layer names before resolving values, dispatching or attaching a terminal. [Selection tests](../../../../packages/hack-cli/src/authored/tests/selection.rs) exercise both forms of exec and a one-off. | `read`, `send`, `attach` |
 | `Private`, `SourceKeys`, `Advice` | The [delivery regression](../../../../packages/hack-cli/src/authored/tests/delivery.rs) decodes a [private frame](../../../../packages/runtime-core/src/provider/managed_environment/service.rs) with two destinations for the same source. The frame excludes the reader key. The advisory check counts that source once after confirmed exec. | `extra`, `credential`, `empty`, `remap`, `warn` |
@@ -25,8 +26,9 @@ The finite instance covers three pool commands, Direct VM startup,
 bounded exec, interactive exec, one-off run, persistent host commands and detached shutdown handoff.
 It includes four record states,
 four layer selections shared by both engines, eligibility and five outcomes
-after dispatch. A Direct VM can also isolate the checkout or reject an
-unverified Git pair. The recheck covers nine observations for the pool,
+after dispatch. With a missing or foreign record the pool also covers
+a nested project without local layers. A Direct VM can isolate the checkout.
+Both paths reject an unverified Git pair. The recheck covers nine observations for the pool,
 twelve for Direct startup and bounded exec, and thirteen for an admitted
 stream. Selecting a Direct primary adds a possible change to its Git return
 link. The first exchange carries identifiers only. Cancellation can require
@@ -37,7 +39,7 @@ winning layer prevents delivery. The guest never receives that slot.
 [Direct project ownership](../cli-direct-project/COVERAGE.md) covers phase
 ordering and recovery after a lost reply.
 
-TLC reaches 2,254 distinct states. Each of the 52 negative controls must violate
+TLC reaches 2,482 distinct states. Each of the 55 negative controls must violate
 its registered invariant with the expected witness.
 
 The model abstracts a complete compiler plan and readable inputs into

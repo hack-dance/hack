@@ -133,5 +133,27 @@ for variant in current dynamic create ipv6 logging bound;do
     for path in caddy/Corefile caddy/docker-compose.yml schemas; do diff -qr "$a/$path" "$b/$path";done
     if [ "$variant" = logging ];then diff -qr "$a/logging" "$b/logging";fi
 done
-echo "Matched the installed files, the port advice and the original proxy failure."
+# Follow the advice after the refused bind. The Rust mount has no companion.
+# The fake engine still fails, so each explicit retry must report its one start.
+BOUND=
+for address in 127.0.0.1 ::1;do
+    host="$address"
+    if [ "$address" = ::1 ];then host='[::1]';fi
+    for tool in ref rust;do
+        export HACK_HOME="$HOME/bound-$tool"
+        "/opt/$tool/hack" --no-interactive config set --global proxy.bind_address "$address" >out 2>err
+        : >"$HOME/trace"
+        exit_code=0
+        "/opt/$tool/hack" --no-interactive global install >out 2>err || exit_code=$?
+        echo "rebind $address $tool $exit_code"
+        test "$exit_code" = 37
+        test "$(grep -c ' up -d' "$HOME/trace")" = 1
+        test ! -e "$HACK_HOME/.global-install-version"
+        for port in 80 443;do
+            grep -Fq "\"$host:$port:$port\"" "$HACK_HOME/caddy/docker-compose.yml"
+        done
+    done
+    diff -qr "$HOME/bound-ref/caddy/docker-compose.yml" "$HOME/bound-rust/caddy/docker-compose.yml"
+done
+echo "Matched the installed files, port advice, changed bindings and original proxy failure."
 PEER

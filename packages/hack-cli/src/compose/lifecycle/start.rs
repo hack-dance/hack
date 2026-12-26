@@ -93,7 +93,7 @@ impl Start {
         requested: &[&str],
         name: &str,
         signal: &AtomicUsize,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, Error>> {
         let interactive_dns = cmd.path == "up"
             && crate::prompt::available(cmd)?
             && selection
@@ -114,16 +114,19 @@ impl Start {
         {
             return None;
         }
-        let mut files = Startup::prepare(selection, requested, name, signal)?;
+        let mut files = match Startup::prepare(selection, requested, name, signal)? {
+            Ok(files) => files,
+            Err(error) => return Some(Err(error)),
+        };
         if !requested.is_empty() && attached(cmd) {
             files.attached_service(selection)?;
         }
-        Some(Self {
+        Some(Ok(Self {
             interactive_dns,
             completion: completion::Rules::prepare(selection, cmd, requested)?,
             budgets: Budgets::select(selection)?,
             files,
-        })
+        }))
     }
 
     pub(super) fn validate_services(scope: &Scope) -> Result<(), Error> {

@@ -11,7 +11,7 @@
  * asserts that:
  *
  * - the fake stable `hack` was never run;
- * - the started hackd's executable is the bundle's `hack-cli`;
+ * - the started hackd runs the bundle's own `hack-cli` executable;
  * - `version --json`, the start result, `daemon status --json` (CLI and
  *   hackd API) all report one version, and it is `<version>` when given.
  *
@@ -147,10 +147,12 @@ async function checkOne(opts: {
   readonly marker: "hack-next" | "hack-v5";
   readonly expectedVersion: string | null;
 }): Promise<string> {
+  const launcher = join(opts.bundle, "hack-v5");
+  // Both single-file and split bundles launch hackd through hack-cli.
+  // The compatibility companion can report the same version.
+  const cli = realpathSync(join(opts.bundle, "hack-cli"));
   // A short root: hackd's unix socket path must fit the platform limit.
   const root = realpathSync(await mkdtemp("/tmp/hack-cdi-"));
-  const launcher = join(opts.bundle, "hack-v5");
-  const cli = realpathSync(join(opts.bundle, "hack-cli"));
   const stableLog = join(root, "stable-hack.log");
   const stableBin = join(root, "stable-bin");
   const home = join(root, "home");
@@ -221,7 +223,7 @@ async function checkOne(opts: {
     }
 
     await checkStatusAgrees({ run, cliVersion });
-    return `${opts.marker}: hackd pid ${startedPid} runs the bundle's hack-cli; CLI and hackd report ${cliVersion} (daemon start took ${startMs} ms)`;
+    return `${opts.marker}: hackd pid ${startedPid} runs the bundle's own CLI; CLI and hackd report ${cliVersion} (daemon start took ${startMs} ms)`;
   } catch (error) {
     // Gathered before the cleanup below stops hackd and removes its home.
     const diagnostics = await failureDiagnostics({
@@ -242,7 +244,7 @@ async function checkOne(opts: {
       what: "daemon stop",
     }).catch(() => undefined);
     if (startedPid !== null) {
-      // Only a process proven to run this bundle's hack-cli is signalled.
+      // Only a process proven to run this bundle's daemon executable is signalled.
       const still = await processExecutable(startedPid).catch(() => null);
       if (still !== null && realpathOrSelf(still) === cli) {
         process.kill(startedPid, "SIGKILL");

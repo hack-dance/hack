@@ -64,7 +64,7 @@ pub(super) fn shutdown_environment(
     selection: &Selection,
 ) -> Option<(super::managed::Values, Option<Generated>)> {
     ordinary(selection)?;
-    References::prepare(selection)?.shutdown()
+    References::prepare(selection)?.ok()?.shutdown()
 }
 
 pub(crate) fn ordinary_config(config: &Value) -> Option<()> {
@@ -220,7 +220,7 @@ impl<'a> Run<'a> {
         signal: &'a AtomicUsize,
         selection: Selection,
         service: &'a str,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, Error>> {
         ordinary(&selection)?;
         let name = selection.log_project()?;
         let usage = selection.usage()?;
@@ -231,7 +231,10 @@ impl<'a> Run<'a> {
         )?;
         let generated = metadata::render(&selection, &name)?.prepare(&selection)?;
         let internal = Internal::prepare(&selection)?;
-        let references = References::prepare(&selection)?;
+        let references = match References::prepare(&selection)? {
+            Ok(references) => references,
+            Err(error) => return Some(Err(error)),
+        };
         let exclude = Addition::for_selection(&selection.project, signal)?;
         let project = selection.target(&selection.client(signal), None).ok()?.name;
         let run = Self {
@@ -259,7 +262,7 @@ impl<'a> Run<'a> {
         if let Some(env) = &run.references.file {
             env.ready()?;
         }
-        Some(run)
+        Some(Ok(run))
     }
 
     fn commands(&self, env: &super::managed::Values) -> Option<(Commands, Option<Commands>)> {
@@ -577,7 +580,8 @@ pub fn one_off(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
             return Some(Ok(code));
         }
         match ready {
-            Some(run) => {
+            Some(Err(error)) => Some(error.show(cmd.flag("json"), "run", &signals.status)),
+            Some(Ok(run)) => {
                 crate::standard::notice();
                 let (mut commands, mut without_internal) = run.commands(&run.references.env)?;
                 if run.selection.delivery_active() {

@@ -9,6 +9,10 @@ pub(super) enum Error {
     Compose(String),
     Reported(&'static str, String),
     Usage(String),
+    EnvironmentSize {
+        message: String,
+        detail: serde_json::Value,
+    },
     Prerequisite {
         code: &'static str,
         message: String,
@@ -40,6 +44,9 @@ impl Error {
             Self::Reported(code, message) => (*code, message.as_str(), None, 1),
             Self::Compose(message) => ("E_COMPOSE_FAILED", message.as_str(), None, 1),
             Self::Usage(message) => ("E_USAGE", message.as_str(), None, 1),
+            Self::EnvironmentSize { message, detail } => {
+                ("E_ENV_TOO_LARGE", message.as_str(), Some(detail), 1)
+            }
             Self::Prerequisite {
                 code,
                 message,

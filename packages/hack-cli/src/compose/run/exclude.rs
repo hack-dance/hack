@@ -1,7 +1,12 @@
 //! Protect generated files without editing a tracked .gitignore. Add only
-//! the selected project's block. A damaged or outdated block needs the
-//! complete merge logic, so hand it off before making any change.
-use crate::{inputs, project::Project, saved::Directory, settings, worktree};
+//! the selected project's block or refresh it within its own markers.
+use crate::{
+    inputs,
+    private_files::{IgnoreFile, merge_ignore_block},
+    project::Project,
+    saved::Directory,
+    worktree,
+};
 use hack_config_compiler::MAX_INPUT_BYTES;
 use std::{
     io,
@@ -111,24 +116,10 @@ impl Addition {
         }
         let info = Directory::hold(&parent, false)?;
         let prior = inputs::document(&path)?;
-        let mut text = String::new();
-        if let Some(current) = prior.as_deref() {
-            let begin = block.lines().next()?;
-            if let Some((offset, _)) = current.match_indices(begin).next() {
-                return ((offset == 0 || current[..offset].ends_with('\n'))
-                    && current[offset..].starts_with(&block)
-                    && current.ends_with('\n'))
-                .then_some(None);
-            }
-            text.push_str(current);
-            if !current.ends_with('\n') {
-                text.push('\n');
-            }
-            if !settings::trim(current).is_empty() {
-                text.push('\n');
-            }
+        let text = merge_ignore_block(prior.as_deref(), &block, IgnoreFile::SharedExclude)?;
+        if prior.as_deref() == Some(text.as_str()) {
+            return Some(None);
         }
-        text.push_str(&block);
         let permissions = permission(&path, prior.is_some())?;
         if let Some((mode, _)) = permissions {
             if mode & 0o222 == 0 {

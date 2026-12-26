@@ -24,6 +24,7 @@ const EXECUTOR = `#include <stdio.h>
 #include <string.h>
 #include <signal.h>
 #include <unistd.h>
+#include <fcntl.h>
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "--candidate-root") == 0) {
     char kind_buffer[32] = "";
@@ -39,6 +40,13 @@ int main(int argc, char **argv) {
     puts("{\\"phase\\":\\"uninitialized\\",\\"process_alive\\":false}"); return 0;
   }
   if (argc > 1 && strcmp(argv[1], "wait-for-signal") == 0) { puts("ready"); fflush(stdout); pause(); return 9; }
+  if (argc == 3 && strcmp(argv[1], "native") == 0) {
+    const char *fd = getenv("HACK_CANDIDATE_LEASE_FD");
+    const char *disabled = getenv("HACK_DAEMON_AUTOSTART_DISABLE");
+    if (getpid() != atoi(argv[2]) || !fd || atoi(fd) < 3 || fcntl(atoi(fd), F_GETFD) != 0) return 91;
+    if (!disabled || strcmp(disabled, "1") != 0) return 92;
+    if (fcntl(9, F_GETFD) != -1) return 93;
+  }
   printf("fixture-cli:%s:%s\\n", getenv("HACK_RUNTIME_BACKEND"), getenv("HACK_HOME"));
   printf("selectors:%s:%s:%s\\n", getenv("HACK_NATIVE_BINARY") ? getenv("HACK_NATIVE_BINARY") : "<absent>", getenv("HACK_NATIVE_HOME") ? getenv("HACK_NATIVE_HOME") : "<absent>", getenv("HACK_GLOBAL_CONFIG_PATH") ? getenv("HACK_GLOBAL_CONFIG_PATH") : "<absent>");
   return argc > 1 && strcmp(argv[1], "exit-seven") == 0 ? 7 : 0;
@@ -116,7 +124,9 @@ test.skipIf(!supported)(
         ];
         writeFileSync(
           join(bundle, "hack-v5"),
-          '#!/bin/sh\nexec "$(dirname "$0")/hack-cli" "$@"\n',
+          version === "5.0.0-next.2"
+            ? readFileSync(join(import.meta.dir, "../scripts/hack-v5.sh"))
+            : '#!/bin/sh\nexec "$(dirname "$0")/hack-cli" "$@"\n',
           { mode: 0o755 }
         );
         writeFileSync(join(bundle, "hack-relay-guest"), "fixture guest", {
@@ -374,10 +384,20 @@ test.skipIf(!supported)(
         selected: "5.0.0-next.2",
         native_home: selectedHome,
       });
-      const afterUpgrade = Bun.spawnSync([launcher, "hello"], {
-        env: { ...nativeEnv, HACK_NATIVE_HOME: selectedHome },
-        timeout: 30_000,
-      });
+      // The old launcher above stays supported. The marked replacement
+      // must go straight to the installed CLI, including explicit native
+      // commands from a shell that normally uses Compose.
+      const afterUpgrade = Bun.spawnSync(
+        ["/bin/sh", "-c", 'exec "$0" native "$$" 9>"$TMPDIR/caller"', launcher],
+        {
+          env: {
+            ...nativeEnv,
+            HACK_NATIVE_HOME: selectedHome,
+            HACK_RUNTIME_BACKEND: "compose",
+          },
+          timeout: 30_000,
+        }
+      );
       expect(afterUpgrade.exitCode).toBe(0);
       expect(afterUpgrade.stdout.toString()).toContain(
         `selectors:${channel}/versions/5.0.0-next.2/bundle/hack-native:${selectedHome}:<absent>`

@@ -56,6 +56,12 @@ The [install guide](install.md#check-the-selected-engine) explains when
 Hack can fall back before startup. Hack never moves volumes or retries a
 failed start on the other engine.
 
+Direct VM now enters the working directory as the service user, including
+for `exec` and `run`. If an image starts in a home directory the user cannot
+enter, choose an accessible path with `working_dir` in Compose or
+`working_directory` in your existing native project file.
+See [Direct VM limits](native/limits.md#direct-vm-projects).
+
 ### Other upgrade changes
 
 | Change | What to do |

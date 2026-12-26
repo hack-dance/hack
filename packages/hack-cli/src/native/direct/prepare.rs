@@ -359,6 +359,23 @@ fn retained_selectors(cmd: &Invocation, retained: Option<&Run>) -> Option<Select
     Some(Selectors { overlay, profiles })
 }
 
+/// The profiles this start would use, including a selection from the project's
+/// environment, with a wildcard already expanded.
+pub(super) fn active_profiles(
+    cmd: &Invocation,
+    client: &Client<'_>,
+    retained: Option<&Run>,
+) -> Option<Vec<String>> {
+    let selected = retained_selectors(cmd, retained)?;
+    input::profiles(
+        client.project,
+        &crate::native::selected_cli_home()?,
+        selected.overlay,
+        selected.profiles.as_deref(),
+        client.signal,
+    )
+}
+
 /// Before preparing a home, settle the same profile and managed-file
 /// selection used for review. Keep no values from this preliminary read.
 pub(super) struct BuildPlan {

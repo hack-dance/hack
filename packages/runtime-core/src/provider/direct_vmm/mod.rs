@@ -5,9 +5,13 @@
 //! `~11 ms` `exec`, `~1.7 ms` freeze / `~0.1 ms` thaw) using content-addressed EROFS layers
 //! from `hack-image-store` and `AF_VSOCK` port forwarding into Hack's `.hack` HTTPS router.
 //!
+//! The shared pool requires Apple Silicon. A direct VM can also use KVM on Linux, where
+//! `host` selects the guest platform and refuses features that no guest has proved there.
+//!
 //! The project planner resolves supported Dockerfiles in a separate offline VM before
 //! compiling a service stack. Only a new project may select the pool on ineligibility.
 
+pub mod host;
 pub mod image_ingest;
 mod settle;
 pub use settle::wait_for_launch;
@@ -354,23 +358,33 @@ impl DirectVmmRuntime {
         )
     }
 
+    /// Start every `hack-vmm stack` command here. This process can be killed while one
+    /// runs. The command could then still start, change or stop the VM, so it keeps the
+    /// caller's project lock for its own lifetime.
+    pub(crate) fn stack_command(&self) -> std::process::Command {
+        let mut command = process::clean_command(self.vmm.binary());
+        if let Some(parent) = self.vmm.libkrun_path().and_then(Path::parent) {
+            #[cfg(target_os = "macos")]
+            command.env("DYLD_LIBRARY_PATH", parent);
+            #[cfg(not(target_os = "macos"))]
+            command.env("LD_LIBRARY_PATH", parent);
+        }
+        crate::provider::claim::pass_on(&mut command);
+        command
+    }
+
     fn invoke_json(
         &self,
         args: &[String],
         timeout: Duration,
     ) -> Result<serde_json::Value, CandidateError> {
-        let mut cmd = process::clean_command(self.vmm.binary());
-        if let Some(libkrun) = self.vmm.libkrun_path() {
-            if let Some(parent) = libkrun.parent() {
-                #[cfg(target_os = "macos")]
-                cmd.env("DYLD_LIBRARY_PATH", parent);
-                #[cfg(not(target_os = "macos"))]
-                cmd.env("LD_LIBRARY_PATH", parent);
-            }
-        }
+        let mut cmd = self.stack_command();
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = process::capture(cmd.args(&arg_refs), timeout)?;
         if !output.status.success() {
+            if let Some(error) = uncertain_owner(&output.stderr) {
+                return Err(error);
+            }
             let stderr = String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(8192)]);
             return Err(CandidateError::new(
                 "direct_vmm_command_failed",
@@ -388,6 +402,37 @@ impl DirectVmmRuntime {
             )
         })
     }
+}
+
+/// The VMM found a record from an older Linux development build whose process
+/// it cannot tie to this stack. It changed nothing.
+pub(super) const OWNER_UNCERTAIN: &str = "direct_owner_uncertain";
+
+/// Accept only the closed refusal and what it names: process numbers, or a socket
+/// lock whose holder the record does not identify.
+pub(super) fn uncertain_owner(stderr: &[u8]) -> Option<CandidateError> {
+    let named = std::str::from_utf8(stderr)
+        .ok()?
+        .strip_prefix("error: VMM supervisor error while stack_owner_uncertain: ")?
+        .split_once(';')?
+        .0;
+    let mut processes = Vec::new();
+    for item in named.split(',') {
+        if processes.len() == 3 {
+            return None;
+        }
+        if item == "lock=held" {
+            processes.push(item.to_owned());
+            continue;
+        }
+        let (role, pid) = item.split_once('=')?;
+        let pid: u32 = pid.parse().ok()?;
+        if !matches!(role, "worker" | "proxy") {
+            return None;
+        }
+        processes.push(format!("{role}={pid}"));
+    }
+    Some(CandidateError::new(OWNER_UNCERTAIN, processes.join(",")))
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), CandidateError> {
@@ -459,6 +504,42 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CandidateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_uncertain_owner_passes_on_only_roles_and_process_numbers() {
+        let refusal = |named: &str| {
+            uncertain_owner(
+                format!(
+                    "error: VMM supervisor error while stack_owner_uncertain: {named}; private\n"
+                )
+                .as_bytes(),
+            )
+            .map(|error| (error.code, error.message))
+        };
+        for named in [
+            "worker=12",
+            "proxy=3",
+            "worker=12,proxy=3",
+            "lock=held",
+            "lock=held,proxy=3",
+            "worker=12,lock=held,proxy=3",
+        ] {
+            assert_eq!(refusal(named), Some((OWNER_UNCERTAIN, named.into())));
+        }
+        for named in [
+            "",
+            "worker",
+            "worker=x",
+            "lock=4",
+            "worker=held",
+            "other=1",
+            "worker=-1",
+            "worker=1,lock=held,proxy=2,proxy=3",
+        ] {
+            assert_eq!(refusal(named), None, "{named}");
+        }
+        assert!(uncertain_owner(b"error: other: worker=1; text").is_none());
+    }
 
     #[test]
     fn project_id_validation_rejects_traversal_and_empty() {

@@ -4,16 +4,19 @@ use super::{Failure, Task, process};
 use std::{sync::atomic::AtomicUsize, time::Duration};
 
 pub(super) fn visible(failed: &[Failure], signal: &AtomicUsize) -> Option<Vec<String>> {
+    let text = listener_listing(signal)?;
+    Some(conflicts(failed, &text, cfg!(target_os = "macos")))
+}
+
+pub(crate) fn listener_listing(signal: &AtomicUsize) -> Option<String> {
     let mac = cfg!(target_os = "macos");
-    let mut tool = if mac {
-        let mut cmd = process::tool("lsof");
-        cmd.args(["-nP", "-iTCP", "-sTCP:LISTEN"]);
-        cmd
+    let file = crate::host::Program::on_path(if mac { "lsof" } else { "ss" })?;
+    let mut tool = process::tool(file);
+    if mac {
+        tool.args(["-nP", "-iTCP", "-sTCP:LISTEN"]);
     } else {
-        let mut cmd = process::tool("ss");
-        cmd.arg("-Hltnp");
-        cmd
-    };
+        tool.arg("-Hltnp");
+    }
     let result = Task::capture_bounded(
         &mut tool,
         &[],
@@ -26,11 +29,7 @@ pub(super) fn visible(failed: &[Failure], signal: &AtomicUsize) -> Option<Vec<St
     if !result.status.success() {
         return None;
     }
-    Some(conflicts(
-        failed,
-        std::str::from_utf8(&result.stdout).ok()?,
-        mac,
-    ))
+    String::from_utf8(result.stdout).ok()
 }
 
 fn listener(line: &str, mac: bool) -> Option<(&str, u16, &str)> {

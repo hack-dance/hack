@@ -291,6 +291,20 @@ describe("macOS hack-vmm signing, entitlements, and candidate staging contract",
     expect(stableArchiveSyntax.exitCode).toBe(0);
   });
 
+  test("stable qualification checks both installers on first install and reinstall", async () => {
+    const script = await Bun.file(
+      join(repoRoot, "scripts/check-stable-native-archive.sh")
+    ).text();
+    const check = 'bash scripts/check-installed-release-cli.sh "$release"';
+    const calls = script
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith(check));
+    const slim = `${check} "$HACK_INSTALL_BIN/hack-real"`;
+    const standard = `${check} "$HACK_INSTALL_BIN/hack"`;
+    expect(calls).toEqual([slim, slim, standard, standard]);
+  });
+
   test("build-native-candidate.sh stages hack-vmm, hack-image-store, and hack-vm-agent by default with compatible opt-out", async () => {
     const script = await Bun.file(
       join(repoRoot, "scripts/build-native-candidate.sh")

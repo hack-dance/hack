@@ -3528,7 +3528,9 @@ mod tests {
         command.arg("30");
         bind_worker_to_parent(&mut command);
         let child = command.spawn().unwrap();
-        println!("owned-worker:{}", child.id());
+        // With one test thread, libtest leaves its progress line open before a test
+        // runs. Start the marker on its own line so the parent can find it.
+        println!("\nowned-worker:{}", child.id());
         std::io::stdout().flush().unwrap();
         let mut guard = ChildGuard::new(child);
         let _ = guard.wait_graceful(Duration::from_secs(30));

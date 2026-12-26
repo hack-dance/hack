@@ -26,15 +26,18 @@
 //!   with atomic persistence, deterministic vsock bridging, and verified worker management.
 //! - [`stack_runner`]: multi-service direct EROFS microVM stack runner (`hack-vmm stack`)
 //!   with topological startup, VirtioFS shares, and detached TCP-to-vsock port proxying.
+//! - [`claim`]: the CLI project lock that transient commands share.
 //! - [`supervisor`]: end-to-end [`supervisor::VmmSupervisor`] orchestrating the
 //!   Hack v5.1 owned-VMM control plane over `hack-vm-protocol` v2 sessions and
 //!   optional live VMM control sockets.
 
 use std::{fmt, path::PathBuf};
 
+pub mod claim;
 pub mod config;
 pub mod control_client;
 pub mod fs_watch;
+pub mod host;
 pub mod initramfs;
 pub mod krun;
 pub mod live_boot;

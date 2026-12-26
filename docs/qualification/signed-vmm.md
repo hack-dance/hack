@@ -72,8 +72,13 @@ use a separate disposable copy of the bundle. Omit `hack-vmm` or change one
 byte of `hack-vm-agent` and require the check to fail. Never edit the managed
 copy. Use `bun test tests/installer-vmm-payload.test.ts` for manifest and
 notarization controls. A signed **stable** archive has a different layout.
-Run [the stable installer check](../../scripts/check-stable-native-archive.sh)
-on its verified tarball and repeat the project pass with its installed CLI.
+
+From the repository root, run [the stable installer check](../../scripts/check-stable-native-archive.sh)
+on the verified tarball. It compares the installed binaries with the archive
+after each install and reinstall. The standard installer puts `hack-rust` at
+`bin/hack`. The slim installer puts it at `bin/hack-real` behind a wrapper.
+Both install the archive's `hack` as `bin/hack-cli-compat`. Repeat the project
+pass with the installed CLI.
 
 ## Run the project in the reserved VM window
 

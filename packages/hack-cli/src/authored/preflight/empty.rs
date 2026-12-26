@@ -45,7 +45,13 @@ impl Answer {
         cmd: &Invocation,
         signal: &AtomicUsize,
     ) -> bool {
-        inspect(project, cmd, signal).as_ref() == Some(&self.snapshot)
+        inspect(project, cmd, signal).is_some_and(|next| {
+            if cmd.path == "ps" {
+                self.snapshot.status_matches(next)
+            } else {
+                self.snapshot == next
+            }
+        })
     }
 
     pub(super) fn show(

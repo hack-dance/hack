@@ -67,6 +67,7 @@ fn process_owner(frontend: Option<Frontend>, peer: Option<Peer>) {
     if let Some(peer) = &peer {
         doc["services"]["api"] = json!({
             "profiles":["ui"],"image":"oven/bun:1.4.4-slim",
+            "working_directory":"/tmp",
             "command":{"exec":["bun","-e","Bun.serve({hostname:'0.0.0.0',port:8091,fetch:()=>new Response('sibling')})"]},
             "readiness":{"kind":"exec","command":{"exec":["bun","-e","if(await (await fetch('http://127.0.0.1:8091')).text()!=='sibling')process.exit(1)"]},
                 "interval":"1s","timeout":"2s","retries":12}
@@ -79,8 +80,12 @@ fn process_owner(frontend: Option<Frontend>, peer: Option<Peer>) {
             doc["requires"] = json!({
                 "local":{"tools":["local"],"check":["false"],"login":["false"]}
             });
+            // Give the guest service user read access even under a private host umask.
             fs::create_dir(&source).unwrap();
-            fs::write(source.join("probe"), b"before").unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+            let probe = source.join("probe");
+            fs::write(&probe, b"before").unwrap();
+            fs::set_permissions(probe, fs::Permissions::from_mode(0o644)).unwrap();
             doc["source"] = json!({"root":".","mode":"host-mounted"});
             doc["services"]["api"]["mounts"] = json!([
                 {"source":"guest-src","target":"/srv/code","access":"read-only"}

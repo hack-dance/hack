@@ -523,7 +523,12 @@ fn finish(client: &Client<'_>, store: &mut Store, owner: Monitor, attached: bool
     if !attached || !monitor(store, &owner, client.signal)? {
         let until = Instant::now() + Duration::from_secs(60);
         while !store.stopped()? {
-            if let Some(held) = store.acquire() {
+            // The launch command can have been killed while it held the project.
+            crate::saved::direct::settle(client.project, client.branch);
+            if let Some(mut held) = store.acquire() {
+                if owner.shutdown.is_some() {
+                    held.uncover()?;
+                }
                 return stop_owner(client, store, &held, owner);
             }
             if Instant::now() >= until {

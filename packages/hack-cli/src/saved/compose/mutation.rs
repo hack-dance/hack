@@ -77,7 +77,7 @@ impl<'a> Mutation<'a> {
         let instance = Some(Instance {
             branch: self.branch.as_deref(),
             signal: self.signal,
-            writer: Some(&self.lock),
+            access: super::Access::Writer(&self.lock),
         });
         let selected = if let Some(p) = &self.projection {
             p.check(&self.value["pending"])?;

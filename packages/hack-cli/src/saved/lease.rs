@@ -33,17 +33,20 @@ pub(super) fn boot(signal: &AtomicUsize) -> Option<String> {
             .ok()?;
         text.trim().to_owned()
     };
+    valid_boot(&value).then_some(value)
+}
+
+fn valid_boot(value: &str) -> bool {
     let mut parts = value.split('-');
-    ([8, 4, 4, 4, 12]
+    [8, 4, 4, 4, 12]
         .into_iter()
         .all(|n| parts.next().is_some_and(|p| live_stop::hex(p, n)))
         && parts.next().is_none()
-        && value.bytes().any(|c| c != b'0' && c != b'-'))
-    .then_some(value)
+        && value.bytes().any(|c| c != b'0' && c != b'-')
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Owner {
     version: u8,
     token: String,
@@ -77,6 +80,25 @@ impl Owner {
             birth,
         })
     }
+}
+
+/// Pin the published writer record without acquiring or recovering its lease.
+/// This identifies a stable owner file. It does not prove process liveness.
+pub(super) fn observe_mutation(path: &Path) -> Option<(Directory, Record)> {
+    let dir = Directory::hold(path, true)?;
+    let record = Record::read(&path.join("owner"), 1024)?;
+    let owner: Owner = serde_json::from_slice(record.contents()).ok()?;
+    if owner.version != 1
+        || !live_stop::hex(&owner.token, 32)
+        || owner.pid == 0
+        || owner.uid != record.observed().uid()
+        || !valid_boot(&owner.boot_id)
+        || !live_stop::valid_birth(&owner.birth)
+    {
+        return None;
+    }
+    dir.check()?;
+    Some((dir, record))
 }
 
 impl Record {
@@ -222,4 +244,36 @@ impl Drop for Lease {
             let _ = self.release();
         }
     }
+}
+
+#[test]
+fn observing_a_stop_does_not_own_or_release_the_writer() {
+    let (_fixture, _, home) = super::direct::tests::fixture();
+    let parent = Directory::hold(&home, true).unwrap();
+    let mut writer = Lease::mutation(&parent, &AtomicUsize::new(0)).unwrap();
+    let path = home.join("mutation.lock");
+    let (dir, record) = observe_mutation(&path).unwrap();
+    assert!(writer.check().is_some());
+    drop((dir, record));
+    writer.check().unwrap();
+    let (dir, record) = observe_mutation(&path).unwrap();
+    writer.release().unwrap();
+    assert!(dir.check().is_none() && record.unchanged().is_none());
+    assert!(observe_mutation(&path).is_none());
+}
+
+#[test]
+fn an_invalid_writer_file_is_not_a_status_snapshot() {
+    use std::os::unix::fs::DirBuilderExt;
+    let (_fixture, _, home) = super::direct::tests::fixture();
+    let path = home.join("mutation.lock");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .unwrap();
+    let parent = Directory::hold(&path, true).unwrap();
+    assert!(observe_mutation(&path).is_none());
+    let record = Record::create(&parent, c"owner", b"{}", 1024).unwrap();
+    assert!(observe_mutation(&path).is_none());
+    record.unchanged().unwrap();
 }

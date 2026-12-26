@@ -275,6 +275,7 @@ fn lower(
         if let Some(intent) = inputs.route.as_ref().filter(|r| &r.service == name) {
             for host in &intent.routing.hostnames {
                 routes.push(Route {
+                    project_host: Some(host.clone()),
                     service: name.clone(),
                     hostname: host.clone(),
                     target: intent.routing.port,

@@ -285,6 +285,85 @@ fn read_owner_registry(
     Ok(store)
 }
 
+impl Resource {
+    /// Join a committed Unix publication to its current bridge and ready
+    /// container. No engine request, lease acquisition or publication here.
+    pub(in crate::provider) fn published_route(
+        candidate: &Candidate,
+        owner: &state::Owner,
+        slot: u8,
+        run: &str,
+        reservation: &str,
+        hosts: &[String],
+    ) -> Option<Self> {
+        let store = read_owner_registry(
+            candidate,
+            &owner.token,
+            owner.application_bridge?.slots,
+            false,
+        )
+        .ok()?;
+        let assignment = store.slots.get(&slot)?;
+        if assignment.run != run || assignment.reservation != reservation {
+            return None;
+        }
+        assignment.published_route(
+            candidate,
+            &owner.token,
+            owner.guest_boot_id.as_deref()?,
+            hosts,
+        )
+    }
+}
+
+impl Assignment {
+    pub(super) fn published_route(
+        &self,
+        candidate: &Candidate,
+        owner: &str,
+        boot: &str,
+        hosts: &[String],
+    ) -> Option<Resource> {
+        if self.phase != "running" || self.loopback_port.is_some() || self.boot_id != boot {
+            return None;
+        }
+        let relay = self.relay.as_ref()?;
+        let resource = self.ready_resource(candidate, owner)?;
+        let route = resource.routing.as_ref()?;
+        (resource.kind == Kind::Container
+            && resource.key == self.service
+            && resource.id.as_ref() == Some(&self.container_id)
+            && resource.phase == "started"
+            && relay.transport == relay::Transport::ReservationV1
+            && route.port == relay.port
+            && route.hostnames == hosts)
+            .then_some(resource)
+    }
+
+    fn ready_resource(&self, candidate: &Candidate, owner: &str) -> Option<Resource> {
+        // As in native_targets, even a damaged Compose journal takes
+        // precedence over a native journal with the same run id.
+        #[cfg(feature = "native-config-plan")]
+        if !compose_journal_exists(candidate, &self.run) {
+            return native::published_resource(
+                candidate,
+                owner,
+                &self.boot_id,
+                &self.run,
+                &self.service,
+            );
+        }
+        let root = directory(candidate, &self.run).ok()?;
+        let (mut receipt, root) = load_at(root, &self.run, owner).ok()?;
+        if receipt.phase != "ready-observed" || has_pending_journal(&root).ok()? {
+            return None;
+        }
+        receipt
+            .resources
+            .remove(&format!("container:{}", self.service))
+    }
+}
+
 /// The endpoint a bridge forwards to: the route/probe endpoint, or for a
 /// loopback publication the container's endpoint at that publication's target.
 fn bridge_endpoint<'s>(snapshot: &'s Snapshot, a: &Assignment) -> Option<&'s GuestEndpoint> {
@@ -3316,6 +3395,7 @@ mod tests {
     #[test]
     fn declared_route_publication_requires_complete_normalized_names_and_unix() {
         let route = crate::project::RoutingPlan {
+            project_host: None,
             hostnames: vec![
                 "search.example.hack".into(),
                 "search.example.localhost".into(),

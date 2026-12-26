@@ -258,6 +258,7 @@ mod tests {
             vec!["*.example".into()],
         ] {
             assert!(!valid_intent(&RoutingPlan {
+                project_host: None,
                 hostnames: hosts,
                 port: 6980
             }));

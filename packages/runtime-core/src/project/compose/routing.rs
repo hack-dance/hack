@@ -30,6 +30,43 @@ fn refused() -> CandidateError {
     )
 }
 
+pub(in crate::project) fn declares_dev_host(environment: Option<&Value>) -> bool {
+    match environment {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(map)) => map.contains_key("HACK_DEV_HOST"),
+        Some(Value::Array(list)) => list.iter().any(|v| {
+            v.as_str()
+                .is_none_or(|s| s.split('=').next() == Some("HACK_DEV_HOST"))
+        }),
+        _ => true,
+    }
+}
+
+/// Match Hack's qualified runtime host to a public label. Save only a
+/// suffix from that label, never a value supplied by the environment.
+pub(super) fn project_host(route: &RoutingPlan, environment: Option<&Value>) -> Option<String> {
+    let dev = match environment? {
+        Value::Object(map) => map.get("HACK_DEV_HOST")?.as_str()?,
+        Value::Array(list) => {
+            let mut values = list
+                .iter()
+                .filter_map(|v| v.as_str()?.strip_prefix("HACK_DEV_HOST="));
+            let value = values.next()?;
+            if values.next().is_some() {
+                return None;
+            }
+            value
+        }
+        _ => return None,
+    };
+    let dev = crate::provider::publication::normalize_hostname(dev).ok()?;
+    route
+        .hostnames
+        .iter()
+        .find_map(|host| super::super::localhost::project_site(host, Some(&dev)))
+        .map(str::to_owned)
+}
+
 /// Reads only routing labels and leaves unrelated declarations untouched. Indexed
 /// Caddy sites/directives are deliberately outside this subset. No filesystem,
 /// environment interpolation, Caddy configuration or network effects occur here.
@@ -106,6 +143,7 @@ pub(crate) fn declaration(value: Option<&Value>) -> Result<Option<Declaration>, 
         .filter(|port| *port != 0)
         .ok_or_else(refused)?;
     Ok(Some(Declaration::Route(RoutingPlan {
+        project_host: None,
         hostnames: hosts.into_iter().collect(),
         port,
     })))
@@ -118,6 +156,32 @@ mod tests {
 
     fn labels(hosts: &str, port: &str) -> Value {
         json!({"caddy":hosts,"caddy.reverse_proxy":format!("{{{{upstreams {port}}}}}"),"caddy.tls":"internal"})
+    }
+
+    #[test]
+    fn qualified_host_must_be_bound_to_a_public_site() {
+        let route = parse(Some(&labels("web.shop.hack.local, shop.hack.gy", "3000")))
+            .unwrap()
+            .unwrap();
+        for dev in ["shop.hack.local", "web.shop.hack.local"] {
+            for env in [
+                json!({"HACK_DEV_HOST":dev}),
+                json!([format!("HACK_DEV_HOST={dev}")]),
+            ] {
+                assert_eq!(project_host(&route, Some(&env)).as_deref(), Some(dev));
+            }
+        }
+        for env in [
+            json!({}),
+            json!({"HACK_DEV_HOST":"shop.hack.gy"}),
+            json!({"HACK_DEV_HOST":"other.hack.local"}),
+            json!([
+                "HACK_DEV_HOST=shop.hack.local",
+                "HACK_DEV_HOST=web.shop.hack.local"
+            ]),
+        ] {
+            assert_eq!(project_host(&route, Some(&env)), None);
+        }
     }
 
     #[test]

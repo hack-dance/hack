@@ -24,6 +24,8 @@ use std::{
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Claim {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_host: Option<String>,
     namespace: String,
     run: String,
     token: String,
@@ -129,6 +131,7 @@ pub(super) fn prepare(
             return Err(changed());
         }
         let claim = Claim {
+            project_host: route.project_host.clone(),
             namespace: owner.namespace.clone(),
             token: owner.token.clone(),
             run: owner.run.clone().ok_or_else(changed)?,
@@ -207,7 +210,12 @@ pub(in crate::provider) fn local_routes(
 ) -> Result<crate::provider::hostname_authority::aliases::Aliases, CandidateError> {
     let mut names = crate::provider::hostname_authority::aliases::Aliases::default();
     for (host, claim) in load(candidate)? {
-        names.add(host, Some(&claim.service), &claim.run);
+        names.add(
+            host,
+            Some(&claim.service),
+            &claim.run,
+            claim.project_host.as_deref(),
+        );
     }
     Ok(names)
 }
@@ -226,6 +234,7 @@ pub(crate) fn lookup(candidate: &Candidate, value: &str) -> Result<Value, Candid
         || record.plan.as_ref() != Some(&claim.plan)
         || !record.routes.iter().any(|route| {
             route.hostname == name
+                && route.project_host == claim.project_host
                 && route.service == claim.service
                 && route.target == claim.guest_port
         })

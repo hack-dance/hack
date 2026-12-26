@@ -349,6 +349,43 @@ mod tests {
     }
 
     #[test]
+    fn derived_project_site_survives_journaling_without_changing_execution_identity() {
+        let mut fixture = Fixture::new();
+        let original = "services:\n  web:\n    image: alpine:3.21\n    labels: {caddy: web.shop.hack.local, caddy.reverse_proxy: '{{upstreams 3000}}', caddy.tls: internal}\n";
+        let normalized =
+            format!("{original}    environment: {{HACK_DEV_HOST: web.shop.hack.local}}\n");
+        for (source, expected) in [
+            (original.to_owned(), Some("web.shop.hack.local")),
+            (
+                format!("{original}    environment: [HACK_DEV_HOST=shop.hack.local]\n"),
+                None,
+            ),
+        ] {
+            fs::write(fixture.project.join(".hack/compose.yml"), &source).unwrap();
+            fixture.hash = format!("{:x}", crate::Hex(Sha256::digest(source.as_bytes())));
+            let report =
+                plan_normalized(&fixture.candidate, fixture.options(normalized.as_bytes()))
+                    .unwrap();
+            let route = report.plan.services["web"].routing.as_ref().unwrap();
+            assert_eq!(route.project_host.as_deref(), expected);
+            let restored: project::RoutingPlan =
+                serde_json::from_value(serde_json::to_value(route).unwrap()).unwrap();
+            assert_eq!(restored.project_host.as_deref(), expected);
+            let mut legacy = report.plan.clone();
+            let old = legacy
+                .services
+                .get_mut("web")
+                .unwrap()
+                .routing
+                .as_mut()
+                .unwrap();
+            old.project_host = None;
+            assert_eq!(route, &*old);
+            assert_eq!(project::identity(&legacy).unwrap(), report.plan_id);
+        }
+    }
+
+    #[test]
     fn changed_input_changes_fingerprint_without_modifying_original() {
         let fixture = Fixture::new();
         let a = plan_normalized(&fixture.candidate, fixture.options(ORIGINAL.as_bytes())).unwrap();

@@ -553,6 +553,7 @@ fn https_only_acknowledges_the_complete_reviewed_route_set() {
     let mut store = Store::open(&p, &h, None, true).unwrap();
     let run = running(&mut store);
     let route = |host: &str| RoutingPlan {
+        project_host: None,
         hostnames: vec![host.into()],
         port: 81,
     };

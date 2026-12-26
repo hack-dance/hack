@@ -1214,20 +1214,20 @@ pub(super) fn local_routes(
         .into_values()
         .filter(|entry| entry.unix)
     {
-        #[cfg(feature = "native-config-plan")]
-        let service = owner.guest_boot_id.as_deref().and_then(|boot| {
-            super::graph::native::published_service(
-                c,
-                &owner.token,
-                boot,
-                &entry.run,
-                &entry.hostnames,
-            )
-        });
-        #[cfg(not(feature = "native-config-plan"))]
-        let service = None::<String>;
+        let resource = super::graph::Resource::published_route(
+            c,
+            &owner,
+            entry.slot,
+            &entry.run,
+            &entry.reservation,
+            &entry.hostnames,
+        );
+        let service = resource.as_ref().map(|r| r.key.as_str());
+        let project = resource
+            .as_ref()
+            .and_then(|r| r.routing.as_ref()?.project_host.as_deref());
         for name in entry.hostnames {
-            names.add(name, service.as_deref(), &entry.run);
+            names.add(name, service, &entry.run, project);
         }
     }
     Ok(names)

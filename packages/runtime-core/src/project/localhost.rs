@@ -5,14 +5,32 @@ use crate::provider::publication::normalize_hostname;
 
 /// Preserve the instance prefix already selected by the compiler. Custom
 /// origins and OAuth aliases do not define a project namespace here.
+fn stem(dev: &str) -> Option<&str> {
+    dev.strip_suffix(".hack.local")
+        .or_else(|| dev.strip_suffix(".hack"))
+}
+
 pub fn alias(service: &str, dev: &str) -> Option<String> {
-    let stem = dev
-        .strip_suffix(".hack.local")
-        .or_else(|| dev.strip_suffix(".hack"))?;
+    let stem = stem(dev)?;
     if service.contains('.') || service.is_empty() {
         return None;
     }
     normalize_hostname(&format!("{service}.{stem}.localhost")).ok()
+}
+
+/// Only a declared project site or one of its subdomains can supply
+/// the managed project name. Never infer a branch from a service key.
+pub(crate) fn project_site<'a>(host: &'a str, project: Option<&str>) -> Option<&'a str> {
+    let labels = stem(host)?;
+    match project {
+        Some(dev) if host == dev => Some(host),
+        Some(dev) => host
+            .split_once('.')
+            .map(|(_, suffix)| suffix)
+            .filter(|suffix| *suffix == dev && stem(dev).is_some_and(|s| !s.is_empty())),
+        None if !labels.contains('.') => Some(host),
+        None => None,
+    }
 }
 
 #[cfg(test)]

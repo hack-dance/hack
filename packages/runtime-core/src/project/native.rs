@@ -409,6 +409,7 @@ pub fn route_intent(
     Ok(Some(RouteIntent {
         service: resolved.service.clone(),
         routing: super::RoutingPlan {
+            project_host: None,
             hostnames: hostnames.into_iter().collect(),
             port: resolved.port,
         },

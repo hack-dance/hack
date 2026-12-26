@@ -28,20 +28,27 @@ pub(super) use runtime::{recorded, verify_removed_ended_boot};
 
 /// Bind an observed Unix publication to the service in its current ready
 /// journal. This is a local read, without engine inspection or a new lease.
-pub(in crate::provider) fn published_service(
+pub(super) fn published_resource(
     candidate: &Candidate,
     owner: &str,
     boot: &str,
     run: &str,
-    hosts: &[String],
-) -> Option<String> {
-    let (receipt, _) = journal::load(candidate, run, owner, boot).ok()?;
+    service: &str,
+) -> Option<Resource> {
+    let (mut receipt, _) = journal::load(candidate, run, owner, boot).ok()?;
     if receipt.phase != Phase::ReadyObserved {
         return None;
     }
-    receipt.resources.values().find_map(|resource| {
-        (resource.routing.as_ref()?.hostnames == hosts).then(|| resource.key.clone())
-    })
+    let mut resource = receipt.resources.remove(&format!("container:{service}"))?;
+    // Native authored sites are always project origins, never service
+    // subdomains. The optional OAuth host cannot define a local name.
+    let route = resource.routing.as_mut()?;
+    route.project_host = route
+        .hostnames
+        .iter()
+        .find(|host| crate::project::localhost::alias(service, host).is_some())
+        .cloned();
+    Some(resource)
 }
 
 /// True only when this pool owner's run has fully retired: its journal passes the

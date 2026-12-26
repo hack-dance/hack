@@ -626,6 +626,102 @@ fn prepare_routed(project: Value) -> native_input::Prepared {
 }
 
 #[test]
+fn shared_aliases_require_the_current_bridge_and_ready_journal_of_either_format() {
+    use super::super::{bridges::Assignment, tests::Fixture};
+    use crate::provider::hostname_authority::aliases::Aliases;
+    let fixture = Fixture::new();
+    let candidate = Candidate::discover(&fixture.0).unwrap();
+    state::private_directory(&candidate.state_root).unwrap();
+    state::private_directory(&candidate.state_root.join("run")).unwrap();
+    let boot = "12345678-abcd-abcd-abcd-123456789abc";
+    let prepared = prepare_routed(json!({"schema_version":1,"name":"fixture",
+        "services":{"web":{"image":image()},"api":{"image":image()}},
+        "routes":{"http":{"web":{"service":"web","port":80,"hostname":"project"}}}}));
+    let config = configuration(&prepared, OWNER).unwrap();
+    let mut native = Receipt::preparing(&config, OWNER, boot).unwrap();
+    let native_root = journal::reserve(&candidate, &native).unwrap();
+    native.phase = Phase::ReadyObserved;
+    for (index, r) in native.resources.values_mut().enumerate() {
+        r.id = Some(format!("{:064x}", index + 1));
+        r.phase = if r.kind == Kind::Container {
+            "started"
+        } else {
+            "created"
+        }
+        .into();
+    }
+    journal::save(&native_root, &native).unwrap();
+
+    let run = "a".repeat(32);
+    let compose_root = directory(&candidate, &run).unwrap();
+    state::private_directory(&compose_root).unwrap();
+    let compose: super::super::Receipt = serde_json::from_value(json!({
+        "version":1,"run":run,"owner":OWNER,"namespace":"c".repeat(64),
+        "plan_id":"d".repeat(64),"phase":"ready-observed","readiness":{"web":"started"},
+        "resources":{"container:web":{"key":"web","kind":"container",
+            "name":format!("hkg-{run}-container-0"),"id":"e".repeat(64),
+            "phase":"started","image":image(),"routing":{"port":80,
+            "hostnames":["web.shop.hack.local"],"project_host":"shop.hack.local"}}}
+    }))
+    .unwrap();
+    state::write(&compose_root.join("state.json"), &compose).unwrap();
+    let mut names = Aliases::default();
+    for (run, root, resource) in [
+        (
+            native.review.scope().run,
+            native_root,
+            &native.resources["container:web"],
+        ),
+        (
+            run.as_str(),
+            compose_root,
+            &compose.resources["container:web"],
+        ),
+    ] {
+        let assignment = Assignment {
+            run: run.into(),
+            reservation: "f".repeat(32),
+            service: "web".into(),
+            generation: "c".repeat(64),
+            container_id: resource.id.clone().unwrap(),
+            network_id: "e".repeat(64),
+            boot_id: boot.into(),
+            phase: "running".into(),
+            loopback_port: None,
+            relay: Some(relay::Relay {
+                transport: relay::Transport::ReservationV1,
+                launch_serial: 1,
+                target_pid: 42,
+                target_start: 123,
+                binary_sha256: "f".repeat(64),
+                port: 80,
+            }),
+        };
+        let hosts = &resource.routing.as_ref().unwrap().hostnames;
+        let read = |owner: &str, boot: &str, hosts: &[String]| {
+            assignment.published_route(&candidate, owner, boot, hosts)
+        };
+        let found = read(OWNER, boot, hosts).unwrap();
+        let route = found.routing.unwrap();
+        names.add(
+            hosts[0].clone(),
+            Some(&found.key),
+            run,
+            route.project_host.as_deref(),
+        );
+        assert!(read(&"d".repeat(32), boot, hosts).is_none());
+        assert!(read(OWNER, "87654321-abcd-abcd-abcd-123456789abc", hosts).is_none());
+        assert!(read(OWNER, boot, &["wrong.hack.local".into()]).is_none());
+        fs::write(root.join("state.pending"), b"pending").unwrap();
+        assert!(read(OWNER, boot, hosts).is_none());
+    }
+    assert_eq!(
+        names.names(),
+        ["web.fixture.localhost", "web.shop.localhost"]
+    );
+}
+
+#[test]
 fn a_publishing_owners_route_reaches_its_resource_and_a_valid_receipt() {
     let routed = json!({"schema_version":1,"name":"fixture",
         "services":{"web":{"image":image()},"api":{"image":image()}},
@@ -633,6 +729,7 @@ fn a_publishing_owners_route_reaches_its_resource_and_a_valid_receipt() {
     let prepared = prepare_routed(routed);
     let config = configuration(&prepared, OWNER).unwrap();
     let expected = crate::project::RoutingPlan {
+        project_host: None,
         hostnames: vec!["fixture.hack.local".into()],
         port: 80,
     };
@@ -652,14 +749,17 @@ fn a_publishing_owners_route_reaches_its_resource_and_a_valid_receipt() {
     assert!(second.validate(&run, OWNER).is_err());
     for broken in [
         crate::project::RoutingPlan {
+            project_host: None,
             hostnames: vec![],
             port: 80,
         },
         crate::project::RoutingPlan {
+            project_host: None,
             hostnames: vec!["Fixture.hack.local".into()],
             port: 80,
         },
         crate::project::RoutingPlan {
+            project_host: None,
             hostnames: vec!["fixture.hack.local".into()],
             port: 0,
         },

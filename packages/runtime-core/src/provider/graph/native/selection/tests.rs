@@ -653,13 +653,7 @@ fn a_publishing_source_selects_the_route_under_the_frontends_global_domain() {
     };
     let (default_review, default_hosts) = hostname(None);
     let (global_review, global_hosts) = hostname(Some("dev.test"));
-    assert_eq!(
-        default_hosts,
-        vec![
-            "fixture.hack.local".to_owned(),
-            "web.fixture.localhost".to_owned()
-        ]
-    );
+    assert_eq!(default_hosts, vec!["fixture.hack.local".to_owned()]);
     assert_eq!(global_hosts, vec!["fixture.dev.test".to_owned()]);
     // The domain is part of the reviewed resolution, so the two reviews differ.
     assert_ne!(default_review, global_review);

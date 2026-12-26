@@ -1,5 +1,5 @@
-//! Browser-only alternative for a managed project origin. The caller must
-//! publish this name on the same route before offering it to a browser.
+//! Derive the alternative browser name from an already published managed
+//! project origin. The name alone does not authorize a request.
 
 use crate::provider::publication::normalize_hostname;
 

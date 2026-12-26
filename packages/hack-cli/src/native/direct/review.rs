@@ -534,39 +534,6 @@ services:
     }
 
     #[test]
-    fn native_https_reviews_the_local_alias_without_replacing_the_primary() {
-        let (_base, project, home) = fixture();
-        example(&project);
-        let candidate = Candidate::discover_installed(&home).unwrap();
-        let signal = AtomicUsize::new(0);
-        let mut opts = options(&project, home.parent().unwrap());
-        opts.https = Some(18443);
-        for branch in [None, Some("work")] {
-            opts.branch = branch;
-            let review = opts.review(&candidate, &signal).unwrap();
-            let prefix = branch.map_or_else(String::new, |b| format!("{b}."));
-            let primary = format!("{prefix}shop.hack.local");
-            let local = format!("web.{prefix}shop.localhost");
-            let mut hosts = [primary.clone(), local.clone()];
-            hosts.sort();
-            assert_eq!(review.routes["web"].hostnames, hosts);
-            let doc: serde_json::Value =
-                serde_json::from_slice(&review.input.compose().unwrap().normalized).unwrap();
-            let env = &doc["services"]["web"]["environment"];
-            assert_eq!(env["HACK_SERVICE_URL"], format!("https://{primary}:18443"));
-            assert_eq!(env["HACK_DEV_HOST"], primary);
-            assert_eq!(
-                serde_json::from_str::<Vec<String>>(env["HACK_SERVICE_URLS"].as_str().unwrap())
-                    .unwrap(),
-                [
-                    format!("https://{primary}:18443"),
-                    format!("https://{local}:18443")
-                ]
-            );
-        }
-    }
-
-    #[test]
     #[ignore = "requires the TypeScript reference and pinned Bun"]
     fn public_metadata_matches_the_typescript_frontend() {
         let (_base, p, h) = fixture();
@@ -579,9 +546,8 @@ services:
             .unwrap();
             let mut reference = doc.clone();
             if branch.is_some() {
-                reference["services"]["web"]["labels"]["caddy"] = serde_yaml_ng::Value::String(
-                    "work.shop.hack.local, web.work.shop.localhost".into(),
-                );
+                reference["services"]["web"]["labels"]["caddy"] =
+                    serde_yaml_ng::Value::String("work.shop.hack.local".into());
             }
             NativeIdentity {
                 project: &p,

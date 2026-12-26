@@ -1,4 +1,5 @@
 //! Foreground private routing authority; its owner must retain a pipe on stdin.
+pub(in crate::provider) mod aliases;
 pub mod certificates;
 mod exit_watch;
 mod index;
@@ -203,6 +204,30 @@ fn parse_request_full(bytes: &[u8], mode: RequestMode) -> Result<ParsedRequest, 
         keep_alive,
     })
 }
+fn local_routes(candidate: &Candidate, direct: bool) -> Result<aliases::Aliases, CandidateError> {
+    if direct {
+        super::direct_project::routes::local_routes(candidate)
+    } else {
+        publication::local_routes(candidate)
+    }
+}
+
+/// Bind a potential browser fallback to this exact run. This check alone
+/// does not prove that the listener, application or certificate is ready.
+pub fn owns_alias(
+    candidate: &Candidate,
+    direct: bool,
+    name: &str,
+    service: &str,
+    run: &str,
+) -> bool {
+    local_routes(candidate, direct).is_ok_and(|routes| {
+        routes
+            .source(name)
+            .is_some_and(|source| source.service == service && source.run == run)
+    })
+}
+
 fn answer(
     candidate: &Candidate,
     bytes: &[u8],
@@ -210,35 +235,53 @@ fn answer(
     cache: &mut publication::PublicationLookupCache,
 ) -> (Vec<u8>, bool) {
     let direct = budget.as_ref().is_some_and(|b| b.direct(candidate));
-    let mut lookup = |name: &str| {
+    let managed = budget.is_some();
+    let mut published = |host: &str| {
         if direct {
-            super::direct_project::routes::lookup(candidate, name)
+            super::direct_project::routes::lookup(candidate, host)
         } else {
-            publication::lookup_hostname_cached(candidate, name, cache)
+            publication::lookup_hostname_cached(candidate, host, cache)
         }
     };
-    if budget.is_some() && bytes.starts_with(b"GET /projects ") {
+    if managed && bytes.starts_with(b"GET /projects ") {
         let Some(port) = index::port(bytes) else {
             return (response(403, b"{}", None, false), false);
-        };
-        let names = if direct {
-            super::direct_project::routes::claimed_names(candidate)
-        } else {
-            publication::claimed_names(candidate)
         };
         // This is a single-threaded authority. Bound discovery work so a
         // large registry cannot monopolize ordinary routing requests.
         let deadline = Instant::now() + REQUEST_TIMEOUT / 2;
-        let page = names.ok().and_then(|names| {
-            index::page(port, names, |host| {
-                (Instant::now() < deadline).then(|| lookup(host).is_ok())
-            })
+        let page = local_routes(candidate, direct).ok().and_then(|routes| {
+            let page = index::page(port, routes.names(), |name| {
+                (Instant::now() < deadline).then(|| match routes.source(name) {
+                    Some(source) => published(&source.host).is_ok_and(|v| v["run"] == source.run),
+                    None => published(name).is_ok(),
+                })
+            })?;
+            (routes == local_routes(candidate, direct).ok()?).then_some(page)
         });
         return (
             page.unwrap_or_else(|| response(503, b"{}", None, false)),
             false,
         );
     }
+    // Resolve the optional name through its actual publication and check
+    // the mapping again after the socket and process observations.
+    let mut lookup = |name: &str| {
+        if managed
+            && name.ends_with(".localhost")
+            && let Some(source) = local_routes(candidate, direct)?.source(name)
+        {
+            let mut found = published(&source.host)?;
+            if found["run"] != source.run
+                || local_routes(candidate, direct)?.source(name) != Some(source)
+            {
+                return Err(error());
+            }
+            found["hostname"] = name.into();
+            return Ok(found);
+        }
+        published(name)
+    };
     if let Some(budget) = budget
         && let Ok(req) = parse_request_full(bytes, RequestMode::Certificate)
     {

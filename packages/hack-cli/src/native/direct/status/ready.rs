@@ -50,17 +50,7 @@ impl LifecycleReport<'_> {
                 .filter(|p| p.published)
                 .map(|p| format!("127.0.0.1:{}", p.host_port)),
         );
-        // The reviewed names are sorted. A new alias may sort ahead of
-        // the existing primary, but must not become the startup address.
-        let primary = status
-            .routes
-            .iter()
-            .position(|r| !r.hostname.ends_with(".localhost"));
-        let address = https
-            .and(primary)
-            .and_then(|i| endpoints.get(i))
-            .or_else(|| endpoints.first())
-            .map(String::as_str);
+        let address = endpoints.first().map(String::as_str);
         let unserved = https.is_none() && !status.routes.is_empty();
         let mut completed = status.completed.clone();
         let mut started: Vec<_> = status

@@ -53,8 +53,9 @@ local routes on that listener.
 
 When the resolver has no answer for a managed dev name, `hack open` can use the
 running service's published localhost address. Explicit hostnames, `--prefer dev`
-and OAuth aliases keep their selected origin. Browsers keep cookies separate
-between origins, so use the registered OAuth callback address for sign-in.
+and OAuth aliases keep their selected origin. Cookies scoped to a managed
+dev domain do not follow you to localhost. Use the registered callback
+address for sign-in.
 The fallback uses the existing native HTTPS certificate authority.
 
 ## Backends

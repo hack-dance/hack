@@ -94,11 +94,15 @@ impl Lookup {
         backend: Backend<'_>,
         serving: Option<bool>,
         port: Option<u16>,
+        verify: impl FnOnce(&str, &str, u16) -> bool,
     ) -> Option<String> {
-        let Backend::Native(_, Some(alias)) = backend else {
+        let Backend::Native(_, Some((alias, run))) = backend else {
             return None;
         };
-        if !matches!(self, Self::Missing) || serving != Some(true) {
+        if !matches!(self, Self::Missing)
+            || serving != Some(true)
+            || !verify(alias, run, port.unwrap_or(443))
+        {
             return None;
         }
         Some(match port {
@@ -137,7 +141,7 @@ mod tests {
     use super::*;
     #[test]
     fn missing_dns_uses_only_the_live_native_alias_and_listener_port() {
-        let native = Backend::Native("shop.hack.local", Some("web.shop.localhost"));
+        let native = Backend::Native("shop.hack.local", Some(("web.shop.localhost", "current")));
         for (port, expected) in [
             (Some(18443), "https://web.shop.localhost:18443"),
             (Some(9443), "https://web.shop.localhost:9443"),
@@ -145,17 +149,29 @@ mod tests {
         ] {
             assert_eq!(
                 Lookup::Missing
-                    .fallback(native, Some(true), port)
+                    .fallback(native, Some(true), port, |host, run, p| host
+                        == "web.shop.localhost"
+                        && run == "current"
+                        && p == port.unwrap_or(443))
                     .as_deref(),
                 Some(expected)
             );
         }
+        assert!(
+            Lookup::Missing
+                .fallback(native, Some(true), Some(18443), |_, _, _| false)
+                .is_none()
+        );
         for lookup in [
             Lookup::Unknown,
             Lookup::Found(vec!["127.0.0.1".into()]),
             Lookup::Found(vec!["192.0.2.1".into()]),
         ] {
-            assert!(lookup.fallback(native, Some(true), None).is_none());
+            assert!(
+                lookup
+                    .fallback(native, Some(true), None, |_, _, _| panic!())
+                    .is_none()
+            );
         }
         for backend in [
             Backend::Native("shop.hack.local", None),
@@ -163,12 +179,16 @@ mod tests {
         ] {
             assert!(
                 Lookup::Missing
-                    .fallback(backend, Some(true), None)
+                    .fallback(backend, Some(true), None, |_, _, _| panic!())
                     .is_none()
             );
         }
         for state in [None, Some(false)] {
-            assert!(Lookup::Missing.fallback(native, state, None).is_none());
+            assert!(
+                Lookup::Missing
+                    .fallback(native, state, None, |_, _, _| panic!())
+                    .is_none()
+            );
         }
     }
     #[test]

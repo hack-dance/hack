@@ -27,8 +27,8 @@ https://:@HTTPS@ {
  route {
   @local host localhost
   route @local {
-   @forwarded header Forwarded
-   @forwarded_host header X-Forwarded-Host
+   @forwarded header Forwarded *
+   @forwarded_host header X-Forwarded-Host *
    respond @forwarded 400
    respond @forwarded_host 400
    @index {
@@ -40,6 +40,9 @@ https://:@HTTPS@ {
     header_up Host {hostport}
     header_up X-Hack-HTTPS-Port @HTTPS@
     header_up -X-Forwarded-Host
+    header_up -Cookie
+    header_up -Authorization
+    header_up -Referer
    }
    respond 404
   }

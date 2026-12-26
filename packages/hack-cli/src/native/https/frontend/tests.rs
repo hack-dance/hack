@@ -81,9 +81,9 @@ fn isolated_tls_requires_the_upstream_response_and_never_forwards_the_nonce() {
         }
         thread::sleep(Duration::from_millis(20));
     };
-    let host = "web.fixture.localhost";
-    let mut authorized = false;
-    for status in [404, 503] {
+    let host = "fixture.hack.local";
+    let mut authorized = std::collections::BTreeSet::new();
+    for (host, status) in [(host, 404), ("web.fixture.localhost", 503), (host, 200)] {
         let mut delivered = false;
         let mut routed = false;
         let reply = thread::scope(|scope| {
@@ -96,7 +96,7 @@ fn isolated_tls_requires_the_upstream_response_and_never_forwards_the_nonce() {
                     let line = request(&mut peer, until);
                     let extra = if line.starts_with("get /ask?") {
                         assert!(line.contains(host));
-                        authorized = true;
+                        authorized.insert(host);
                         String::new()
                     } else {
                         assert!(line.starts_with("get /route "));
@@ -124,8 +124,8 @@ fn isolated_tls_requires_the_upstream_response_and_never_forwards_the_nonce() {
             probe.join().unwrap()
         });
         assert!(
-            authorized && routed && delivered,
-            "ask {authorized}, route {routed}, upstream {delivered}"
+            authorized.contains(host) && routed && delivered,
+            "ask {authorized:?}, route {routed}, upstream {delivered}"
         );
         let answer = reply.expect("verified response");
         assert_eq!(answer.status, status);
@@ -144,7 +144,10 @@ fn isolated_tls_requires_the_upstream_response_and_never_forwards_the_nonce() {
     let mut indexed = 0;
     for (headers, allowed) in [
         (
-            format!("Host: localhost:{port}\r\nX-Hack-HTTPS-Port: 1"),
+            format!(
+                "Host: localhost:{port}\r\nX-Hack-HTTPS-Port: 1\r\nCookie: session={}\r\nAuthorization: ignored\r\nReferer: ignored",
+                "x".repeat(5000)
+            ),
             true,
         ),
         (format!("Host: {host}:{port}"), false),
@@ -173,6 +176,11 @@ fn isolated_tls_requires_the_upstream_response_and_never_forwards_the_nonce() {
                         assert!(line.contains(&format!("\r\nhost: localhost:{port}\r\n")));
                         assert!(line.contains(&format!("\r\nx-hack-https-port: {port}\r\n")));
                         assert!(!line.contains("x-forwarded-host:"));
+                        assert!(
+                            !line.contains("cookie:")
+                                && !line.contains("authorization:")
+                                && !line.contains("referer:")
+                        );
                         indexed += 1;
                     }
                     peer.write_all(

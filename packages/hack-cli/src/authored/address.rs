@@ -14,13 +14,6 @@ pub(super) struct Address {
 pub(crate) fn url(route: &RoutingPlan, port: u16, preferred: Option<&str>) -> Option<String> {
     let host = preferred
         .filter(|host| route.hostnames.iter().any(|published| published == host))
-        .or_else(|| {
-            route
-                .hostnames
-                .iter()
-                .find(|h| !h.ends_with(".localhost"))
-                .map(String::as_str)
-        })
         .or_else(|| route.hostnames.first().map(String::as_str))?;
     Some(if port == 443 {
         format!("https://{host}")

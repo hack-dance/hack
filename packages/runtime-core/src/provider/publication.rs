@@ -1205,12 +1205,32 @@ pub(super) fn check_hostname_change(
 }
 
 /// Snapshot for discovery only. Each name still needs a live lookup.
-pub(super) fn claimed_names(c: &Candidate) -> Result<Vec<String>, CandidateError> {
+pub(super) fn local_routes(
+    c: &Candidate,
+) -> Result<super::hostname_authority::aliases::Aliases, CandidateError> {
     let owner = state::Owner::load(c)?;
-    Ok(load_registry(c, &owner.token, RegistryRead::Committed)?
+    let mut names = super::hostname_authority::aliases::Aliases::default();
+    for entry in load_registry(c, &owner.token, RegistryRead::Committed)?
         .into_values()
-        .flat_map(|entry| entry.hostnames)
-        .collect())
+        .filter(|entry| entry.unix)
+    {
+        #[cfg(feature = "native-config-plan")]
+        let service = owner.guest_boot_id.as_deref().and_then(|boot| {
+            super::graph::native::published_service(
+                c,
+                &owner.token,
+                boot,
+                &entry.run,
+                &entry.hostnames,
+            )
+        });
+        #[cfg(not(feature = "native-config-plan"))]
+        let service = None::<String>;
+        for name in entry.hostnames {
+            names.add(name, service.as_deref(), &entry.run);
+        }
+    }
+    Ok(names)
 }
 
 /// Durable claims only: consumers must independently verify live publication readiness.

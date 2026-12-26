@@ -202,8 +202,14 @@ fn owner(candidate: &Candidate, namespace: &str) -> Result<Owner, CandidateError
     Ok(owner)
 }
 
-pub(crate) fn claimed_names(candidate: &Candidate) -> Result<Vec<String>, CandidateError> {
-    Ok(load(candidate)?.into_keys().collect())
+pub(in crate::provider) fn local_routes(
+    candidate: &Candidate,
+) -> Result<crate::provider::hostname_authority::aliases::Aliases, CandidateError> {
+    let mut names = crate::provider::hostname_authority::aliases::Aliases::default();
+    for (host, claim) in load(candidate)? {
+        names.add(host, Some(&claim.service), &claim.run);
+    }
+    Ok(names)
 }
 
 pub(crate) fn lookup(candidate: &Candidate, value: &str) -> Result<Value, CandidateError> {

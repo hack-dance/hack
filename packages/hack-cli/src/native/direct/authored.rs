@@ -578,9 +578,7 @@ pub(super) fn open(
     };
     let status = client.status(store, run)?;
     let serving = status.serves(client, run, &target);
-    let local = target
-        .local_alias(cmd)
-        .filter(|name| serving && status.owns_alias(&target, name));
+    let local = target.local_alias(cmd);
     client.check(store)?;
     if resolve()?.ok()? != target {
         return None;
@@ -590,7 +588,10 @@ pub(super) fn open(
         service: Some(&target.service),
         serving: Some(serving),
         direct: None,
-        backend: Backend::Native(&target.dev, local.as_deref()),
+        backend: Backend::Native(
+            &target.dev,
+            local.as_deref().map(|name| (name, run.run.as_str())),
+        ),
     }
     .show(json, None, client.signal)
 }

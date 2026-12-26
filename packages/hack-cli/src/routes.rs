@@ -244,7 +244,7 @@ fn launch(program: Program, url: &str, signal: &AtomicUsize) -> io::Result<ExitC
 #[derive(Clone, Copy)]
 pub(crate) enum Backend<'a> {
     Compose(Option<&'a str>),
-    Native(&'a str, Option<&'a str>),
+    Native(&'a str, Option<(&'a str, &'a str)>),
 }
 
 impl Backend<'_> {
@@ -311,7 +311,19 @@ impl Route<'_> {
         {
             return Some(reply);
         }
-        let fallback = resolution.fallback(self.backend, self.serving, parsed.port());
+        let fallback = resolution.fallback(
+            self.backend,
+            self.serving,
+            parsed.port(),
+            |alias, run, port| {
+                self.service.is_some_and(|service| {
+                    crate::native::https::serves_alias(alias, run, service, port, signal).is_some()
+                })
+            },
+        );
+        if let Some(code) = interrupted_exit(signal) {
+            return Some(Ok(code));
+        }
         let url = fallback.as_deref().unwrap_or(url);
         let mut tips = Vec::new();
         let (dns, resolved_addresses) = if fallback.is_some() {
@@ -387,5 +399,18 @@ impl Route<'_> {
                 _ => launch(opener, url, signal),
             }
         })())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_branch_keeps_the_base_resolver_domain() {
+        assert_eq!(
+            Backend::Native("shop.example.test", None).fix("work.shop.example.test"),
+            "hack global dns activate --domain example.test"
+        );
     }
 }

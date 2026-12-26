@@ -26,6 +26,24 @@ pub use runtime::{Snapshot, cleanup, inspect, run};
 #[cfg(target_os = "macos")]
 pub(super) use runtime::{recorded, verify_removed_ended_boot};
 
+/// Bind an observed Unix publication to the service in its current ready
+/// journal. This is a local read, without engine inspection or a new lease.
+pub(in crate::provider) fn published_service(
+    candidate: &Candidate,
+    owner: &str,
+    boot: &str,
+    run: &str,
+    hosts: &[String],
+) -> Option<String> {
+    let (receipt, _) = journal::load(candidate, run, owner, boot).ok()?;
+    if receipt.phase != Phase::ReadyObserved {
+        return None;
+    }
+    receipt.resources.values().find_map(|resource| {
+        (resource.routing.as_ref()?.hostnames == hosts).then(|| resource.key.clone())
+    })
+}
+
 /// True only when this pool owner's run has fully retired: its journal passes the
 /// strict same-owner read, no staging file or data-tool intent remains, and its phase
 /// is `Removed`, which already requires every owned resource to be removed. Such a run

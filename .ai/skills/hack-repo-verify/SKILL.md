@@ -287,7 +287,7 @@ candidate/compiler checks while deferring macOS. Protected CI inputs retain full
 Linux/Docker/build tiers. Apart from the native-authored tests and guest crate
 exception, ready PRs defer macOS unless labeled `ci:mac` or `ci:full` or targeting
 `main`, which retains Intel. Ready PRs that change env storage, init or
-the E2E harness run four Docker E2E shards. Global install inputs also select
+the E2E harness run six Docker E2E shards. Global install inputs also select
 a Linux pass with Docker absent from `PATH` in `test focus`. The required
 `test` check waits for both when selected. On integration pushes and merge
 groups, `test` waits for the Docker shards and `docker-e2e` reports their

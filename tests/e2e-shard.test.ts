@@ -14,6 +14,7 @@ import {
 
 const repoRoot = resolve(import.meta.dir, "..");
 const runner = resolve(import.meta.dir, "e2e/run.ts");
+const CI_SHARD_COUNT = 6;
 const defaultNames = selectScenarios({ scenarios: ALL_SCENARIOS }).map(
   (scenario) => scenario.name
 );
@@ -122,7 +123,10 @@ describe("e2e shard selection", () => {
     for (const name of LONG_SCENARIOS) {
       expect(defaultNames).toContain(name);
     }
-    const shards = partitionScenarios({ names: defaultNames, count: 4 });
+    const shards = partitionScenarios({
+      names: defaultNames,
+      count: CI_SHARD_COUNT,
+    });
     const home = (name: string) =>
       shards.findIndex((shard) => shard.includes(name));
     const networkHomes = NETWORK_PARTS.map(home);
@@ -195,7 +199,7 @@ describe("docker-e2e CI fan-in", () => {
     const shardJob = (await ciWorkflow()).jobs["docker-e2e-shard"];
     const matrix = shardJob?.strategy?.matrix?.shard ?? [];
     const count = matrix.length;
-    expect(count).toBeGreaterThanOrEqual(3);
+    expect(count).toBe(CI_SHARD_COUNT);
     expect(matrix).toEqual(Array.from({ length: count }, (_, i) => i + 1));
     expect(shardJob?.strategy?.["fail-fast"]).toBe(false);
     expect(shardJob?.name).toBe(
@@ -215,10 +219,10 @@ describe("docker-e2e CI fan-in", () => {
     expect(capsule?.with?.name).toBe(
       "process-policy-capsules-shard-${{ matrix.shard }}"
     );
-    for (let shard = 1; shard <= count; shard += 1) {
-      expect(
-        shardScenarioNames({ index: shard, count }).length
-      ).toBeGreaterThan(0);
+    const shards = matrix.map((index) => shardScenarioNames({ index, count }));
+    expectExactPartition({ shards, names: defaultNames });
+    for (const shard of shards) {
+      expect(shard.length).toBeGreaterThan(0);
     }
   });
 

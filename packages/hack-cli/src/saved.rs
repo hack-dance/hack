@@ -1,6 +1,7 @@
 //! Pinned handles for the authored run store. Keep the original directories
 //! and files open through a request. A name reused for a different inode, a
-//! changed record, a recovery intent or an active mutation invalidates the read.
+//! changed record or a recovery intent invalidates the read. Only Compose
+//! status may observe a pinned stop while its writer holds the lock.
 mod admission;
 pub(crate) mod direct;
 pub(crate) mod legacy;
@@ -10,8 +11,10 @@ pub(crate) fn instance_key(branch: Option<&str>) -> Option<String> {
         Hex(Sha256::digest(serde_json::to_vec(&branch).ok()?))
     ))
 }
+mod claim;
 mod files;
 mod lease;
+pub(crate) use claim::Holder;
 pub(crate) use lease::Lease;
 #[cfg(target_os = "linux")]
 pub(crate) fn login_boot(signal: &std::sync::atomic::AtomicUsize) -> Option<String> {

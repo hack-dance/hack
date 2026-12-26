@@ -91,10 +91,11 @@ pub fn run(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
     let config = config::legacy::read(&project.dir)?.ok()?;
     let signals = QuitSignals::listen().ok()?;
     let signal = &signals.status;
-    let instance = compose::Instance::select(cmd, &project, &config, signal)?;
+    let instance = compose::Instance::select(cmd, &project, &config, signal);
     if let Some(exit) = interrupted_exit(signal) {
         return Some(Ok(exit));
     }
+    let instance = instance?;
     let home = settings::activated_cli_home()
         .ok()?
         .or_else(settings::home)?;

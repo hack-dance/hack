@@ -120,7 +120,7 @@ fn check_snapshot(project: &Project, reference: &Path, name: &str, running: bool
             !rows.is_empty() && rows.iter().all(|row| row["serving"] == true)
         }));
         let runtime = |cli: &Path| {
-            cli.with_file_name("assets")
+            installed_assets(cli)
                 .join("native/hack-native")
                 .canonicalize()
         };
@@ -405,6 +405,34 @@ fn check_boot_settings(project: &Project, name: &str, boot: &str, initial: i64) 
     assert!(result.status.success(), "explicit default restart failed");
 }
 
+// Keep the parent and .hack private. The unprivileged guest reads these
+// copies even when the caller's umask or the source checkout is restrictive.
+const WEB_SOURCES: &[&str] = &["bun.lock", "package.json", "src", "src/server.ts"];
+const MULTI_SOURCES: &[&str] = &[
+    "api",
+    "api/src",
+    "api/src/server.ts",
+    "migrate",
+    "migrate/migrate.ts",
+    "web",
+    "web/server.ts",
+    "worker",
+    "worker/worker.ts",
+];
+
+fn guest_access(root: &Path, sources: &[&str], private: bool) {
+    assert!(root.symlink_metadata().unwrap().is_dir());
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+    for name in sources {
+        let path = root.join(name);
+        let metadata = path.symlink_metadata().unwrap();
+        assert!(metadata.is_dir() || metadata.is_file());
+        let shared = if metadata.is_dir() { 0o755 } else { 0o644 };
+        let mode = if private { shared & 0o700 } else { shared };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
 fn cycle(case: Case) {
     let (source, name) = match case {
         Case::Web | Case::Granted => (fixture::WEB, "web-postgres"),
@@ -415,9 +443,11 @@ fn cycle(case: Case) {
     let local = matches!(case, Case::Local | Case::PullThenOffline);
     assert_eq!((env::consts::OS, env::consts::ARCH), ("macos", "aarch64"));
     let mut project = Project::configured(name, |root| {
-        fixture::copy(source, root, !matches!(case, Case::Web | Case::Granted));
+        let web = matches!(case, Case::Web | Case::Granted);
+        fixture::copy(source, root, !web);
+        guest_access(root, if web { WEB_SOURCES } else { MULTI_SOURCES }, false);
         match case {
-            Case::Web | Case::Granted => (),
+            Case::Web | Case::Granted => {}
             Case::Prebuilt => fixture::use_prebuilt_api(root),
             Case::Local | Case::PullThenOffline => build::generate(root),
         }
@@ -655,10 +685,11 @@ fn installed_routed_owner_handoff() {
     // startup path takes Compose input. Exercise both owners on that path.
     let name = "web-postgres";
     let mut project = Project::configured(name, |root| fixture::copy(fixture::WEB, root, false));
+    guest_access(&project.root.join("project"), WEB_SOURCES, false);
     project.frontend = Some(authored::Frontend::selected().expect("verified Caddy"));
     let reference = project.reference().expect("TypeScript CLI path");
     // A binary override outside the selected bundle disables automatic selection.
-    let assets = project.hack.with_file_name("assets");
+    let assets = installed_assets(&project.hack);
     assert!(assets.join("native/hack-native").is_file());
     let peer = |args: &[&str]| {
         let output = project
@@ -810,10 +841,7 @@ fn installed_pull_then_first_offline_build() {
 pub(super) fn assert_pull_receipts(project: &Project, output: &[u8], expected: &[&str]) {
     // Ask a fresh runtime process what it can resolve without a guest.
     // A successful archive receipt alone doesn't guarantee an offline start.
-    let binary = project
-        .hack
-        .with_file_name("assets")
-        .join("native/hack-native");
+    let binary = installed_assets(&project.hack).join("native/hack-native");
     let status = project
         .command_at(&binary, &["--candidate-root"])
         .arg(project.root.join("n"))
@@ -1036,22 +1064,8 @@ fn installed_failed_first_start_preserves_database() {
     let mut project = Project::configured(name, |root| fixture::copy(fixture::WEB, root, false));
     project.frontend = Some(authored::Frontend::selected().expect("verified Caddy"));
     let sources = project.root.join("project");
-    let set_access = |private: bool| {
-        // Restrict only the disposable fixture's workload inputs. The guest's
-        // dependency installer fails while its sibling is running initdb.
-        for (file, shared) in [
-            ("bun.lock", 0o644),
-            ("package.json", 0o644),
-            ("src", 0o755),
-            ("src/server.ts", 0o644),
-        ] {
-            let path = sources.join(file);
-            assert!(!path.symlink_metadata().unwrap().is_symlink());
-            let mode = if private { shared & 0o700 } else { shared };
-            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-        }
-    };
-    set_access(true);
+    // Fail the dependency installer while its sibling is running initdb.
+    guest_access(&sources, WEB_SOURCES, true);
     let failed = project.command(&["up", "-d", "--json"]).output().unwrap();
     assert_eq!(failed.status.code(), Some(1));
     let result: Value = serde_json::from_slice(&failed.stdout).unwrap();
@@ -1060,7 +1074,7 @@ fn installed_failed_first_start_preserves_database() {
     project.run(&["down", "--json"]);
     project.quiet();
     let before = postgres_volume(&project);
-    set_access(false);
+    guest_access(&sources, WEB_SOURCES, false);
     project.run(&["up", "-d", "--json"]);
     let first = confirmed_boot(&project, name);
     assert_eq!(postgres_volume(&project), before);

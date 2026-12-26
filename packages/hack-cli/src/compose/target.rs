@@ -570,8 +570,17 @@ pub(super) fn with_environment(
         if !selected.environment.legacy_contract() {
             return run();
         }
-        if matches!(cmd.path.as_str(), "up" | "restart" | "down") {
-            super::lifecycle::before_migration(&selected, cmd, signal)?;
+        // A legacy contract delivers each value under its own name. Its
+        // interpolation map is already the complete child environment.
+        if matches!(cmd.path.as_str(), "exec" | "run")
+            && let Err(error) = super::managed::check(&selected.globals)?
+        {
+            return Some(error.show(cmd.flag("json"), &cmd.path, signal));
+        }
+        if matches!(cmd.path.as_str(), "up" | "restart" | "down")
+            && let Err(error) = super::lifecycle::before_migration(&selected, cmd, signal)?
+        {
+            return Some(error.show(cmd.flag("json"), &cmd.path, signal));
         }
         selected.recheck(cmd, signal)?;
         selected.environment.confirm(cmd, signal, run)

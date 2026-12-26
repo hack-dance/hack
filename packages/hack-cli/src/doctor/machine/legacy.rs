@@ -2,6 +2,8 @@
 //! document for static diagnostics and never start a project or a builder.
 mod backend;
 mod data;
+mod direct;
+pub(super) use direct::review;
 mod origins;
 mod wrappers;
 use super::*;
@@ -16,6 +18,7 @@ use crate::{
 pub(super) struct Check<'a> {
     pub source: &'static str,
     project: &'a Project,
+    name: String,
     config: Value,
     doc: Value,
     info: Overview,
@@ -39,6 +42,19 @@ fn label<'a>(labels: &'a Value, key: &str) -> Option<&'a str> {
         })
 }
 
+/// Where the Native selection for this project came from.
+pub(super) fn source(config: &Value) -> Option<&'static str> {
+    Some(if settings::var("HACK_RUNTIME_BACKEND")? == "native" {
+        "environment"
+    } else if config.pointer("/runtime/engine").is_some() {
+        "project"
+    } else if config::configured_engine(None)?.is_some() {
+        "global"
+    } else {
+        "default"
+    })
+}
+
 impl<'a> Check<'a> {
     pub(super) fn prepare(
         project: &'a Project,
@@ -59,15 +75,7 @@ impl<'a> Check<'a> {
         }
         let config = compose.settings;
         config::legacy::validate(&config).ok()?;
-        let source = if settings::var("HACK_RUNTIME_BACKEND")? == "native" {
-            "environment"
-        } else if config.pointer("/runtime/engine").is_some() {
-            "project"
-        } else if config::configured_engine(None)?.is_some() {
-            "global"
-        } else {
-            "default"
-        };
+        let source = source(&config)?;
         if !settings::pending_candidate()
             && config::selected_engine(Some((&config, &project.root)))? != Engine::Native
         {
@@ -90,6 +98,7 @@ impl<'a> Check<'a> {
         Some(Self {
             project,
             source,
+            name: compose.name,
             config,
             doc,
             info,
@@ -109,7 +118,7 @@ impl<'a> Check<'a> {
         self.backend(audit);
         data::observe(audit, &self.doc);
         self.emulation(audit);
-        self.origins(audit);
+        self.origins(audit, true);
         wrappers::observe(audit, &self.doc, self.aliases);
     }
 }

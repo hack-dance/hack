@@ -144,6 +144,82 @@ fn respond(root: &Path, script: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn an_unconfirmed_service_start_suggests_a_cause_only_after_a_confirmed_stop() {
+    const CODE: &str = r#"{"code":"direct_service_unconfirmed","message":"private text"}"#;
+    // What `up` prints for this action, runtime error and later saved phase.
+    let message = |action: &str, reply: &str, phase: Phase| {
+        let (_base, p, h) = fixture();
+        let mut store = Store::open(&p, &h, None, true).unwrap();
+        let mut run = running(&mut store);
+        if action == "up" {
+            run.direct.phase = Phase::Idle;
+            run.direct.boot = None;
+            store.save(run.clone()).unwrap();
+            run.run = "5".repeat(32);
+            run.direct.phase = Phase::Starting;
+            store.save(run.clone()).unwrap();
+        }
+        fs::write(p.root.join("reply"), reply).unwrap();
+        let path = respond(&p.root, "cat > request\ncat reply >&2\nexit 2");
+        let signal = AtomicUsize::new(0);
+        let client = Client {
+            project: &p,
+            branch: None,
+            home: &h,
+            binary: &path,
+            pin: RuntimeFile::executable(&path, true).unwrap().0,
+            signal: &signal,
+            validate: &|| Some(()),
+            authority: &|| Some(()),
+        };
+        let call = Call {
+            action,
+            details: Details::default(),
+            flags: &[],
+            timeout_ms: 60_000,
+            held: None,
+        };
+        let sent: Option<Value> = client.send(&store, &run, call, || Some(()));
+        assert!(sent.is_none() && p.root.join("request").exists());
+        if run.direct.phase != phase {
+            run.direct.phase = phase;
+            run.direct.boot = None;
+            store.save(run).unwrap();
+        }
+        refusal(Some(&store), false)
+    };
+    let text = message("up", CODE, Phase::Idle);
+    assert_eq!(text, UNCONFIRMED);
+    for part in [
+        "cannot tell why",
+        "One possible cause",
+        "image's default directory",
+        "working_dir in Compose",
+        "working_directory in the native project file",
+        "missing working directory",
+        "hack up again",
+        "user",
+    ] {
+        assert!(text.contains(part));
+    }
+    assert!(!text.contains("private") && !text.contains('/'));
+    // The stop was not confirmed.
+    assert_eq!(message("up", CODE, Phase::Starting), REFUSED);
+    // An in-place restart has its own recovery, whatever is saved later.
+    assert_eq!(message("restart", CODE, Phase::Running), REFUSED);
+    assert_eq!(message("restart", CODE, Phase::Idle), REFUSED);
+    for other in [
+        r#"{"code":"direct_project_changed","message":""}"#,
+        r#"{"code":"direct_stack_failed","message":"direct_service_unconfirmed"}"#,
+        r#"{"code":"direct_guest_capabilities","message":""}"#,
+        "direct_service_unconfirmed",
+        "",
+    ] {
+        assert_eq!(message("up", other, Phase::Idle), REFUSED, "{other}");
+    }
+}
+
+#[test]
 fn snapshot_keeps_streams_and_rechecks_process_identity_before_output() {
     let (_base, p, h) = fixture();
     let mut store = Store::open(&p, &h, Some("topic-a"), true).unwrap();

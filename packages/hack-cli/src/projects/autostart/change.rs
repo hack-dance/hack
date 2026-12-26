@@ -139,6 +139,10 @@ pub(crate) fn primary(root: &Path, signal: &AtomicUsize) -> Option<bool> {
     Some(true)
 }
 
+fn primary_pair(cwd: &Path, repo: &Path, signal: &AtomicUsize) -> Option<bool> {
+    Some(primary(cwd, signal)? && primary(repo, signal)?)
+}
+
 pub(crate) fn valid_marker(marker: &Value) -> bool {
     parse_marker(marker).is_some()
         && marker
@@ -196,7 +200,9 @@ pub fn change(cmd: &Invocation) -> Option<Outcome> {
     let mut edit = Edit::begin(&root, &directory)?;
     let path = root.join("projects.json");
     let checked = if inputs::absent(&path) { &root } else { &path };
-    inputs::trusted(checked, signal)?;
+    if inputs::trusted(checked, signal).is_none() {
+        return interrupted_exit(signal).map(Ok);
+    }
     let mut check_root = None;
     let mut write = true;
     let chosen = if all {
@@ -222,7 +228,11 @@ pub fn change(cmd: &Invocation) -> Option<Outcome> {
             }
             Change::Add => {
                 let repo = std::path::PathBuf::from(row["repoRoot"].as_str()?);
-                if !primary(&cwd, signal)? || !primary(&repo, signal)? {
+                let allowed = primary_pair(&cwd, &repo, signal);
+                if let Some(exit) = interrupted_exit(signal) {
+                    return Some(Ok(exit));
+                }
+                if !allowed? {
                     return Some(usage(PRIMARY));
                 }
                 let branch = match cmd.value("branch").map(project::selector).transpose() {
@@ -266,9 +276,9 @@ pub fn change(cmd: &Invocation) -> Option<Outcome> {
         && edit
             .publish(|| {
                 inputs::trusted(checked, signal).is_some()
-                    && check_root.as_ref().is_none_or(|repo| {
-                        primary(&cwd, signal) == Some(true) && primary(repo, signal) == Some(true)
-                    })
+                    && check_root
+                        .as_ref()
+                        .is_none_or(|repo| primary_pair(&cwd, repo, signal) == Some(true))
                     && interrupted_exit(signal).is_none()
             })
             .is_err()

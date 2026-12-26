@@ -2,6 +2,7 @@
 //! profiles, managed values and local branch selection do not participate.
 mod admin;
 pub(crate) mod archive;
+pub(crate) use observe::default_dns;
 #[cfg(target_os = "linux")]
 pub(crate) use observe::installation_dns;
 mod cert;
@@ -13,6 +14,7 @@ mod observe;
 pub(super) use observe::logging_enabled;
 mod stop;
 mod up;
+pub(crate) use up::install::networks::subnet as has_subnet;
 
 use crate::{
     cli::Invocation,
@@ -234,6 +236,9 @@ pub(crate) fn run(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> 
                 },
                 signal,
             );
+        }
+        if cmd.path == "global status" && cmd.only(&["json", "no-interactive"]) {
+            return observe::status::run(cmd, home, signal);
         }
         let mutating = matches!(cmd.path.as_str(), "global down" | "global logs-reset")
             && cmd.only(&["no-interactive"]);

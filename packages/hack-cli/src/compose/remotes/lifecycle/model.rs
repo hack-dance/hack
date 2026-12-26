@@ -206,7 +206,8 @@ impl Targets {
             effective.extend(
                 managed::Bindings::resolve(sel, Some(service), |_, _, _| Some(()))
                     .ok_or(CHANGED)?
-                    .current,
+                    .current
+                    .ok_or(CHANGED)?,
             );
             let mut spec = json!({"labels":labels});
             for (key, value) in self.bindings(&effective, None, false)? {

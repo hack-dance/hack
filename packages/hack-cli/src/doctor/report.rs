@@ -1,7 +1,20 @@
 //! Timed machine records share the check metadata exported by the CLI spec.
 //! Repair decisions never come from the display message or its suggested argv.
+mod terminal;
 use super::*;
 use std::{io::Write, sync::LazyLock};
+pub(super) use terminal::Progress;
+
+const GROUPS: [&str; 8] = [
+    "Dependencies",
+    "Global runtime & agents",
+    "Browser access",
+    "Resolver & DNS",
+    "Project & env",
+    "Dev performance",
+    "Sessions",
+    "Other checks",
+];
 
 static METADATA: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../doctor.json")).expect("doctor metadata")
@@ -54,6 +67,13 @@ impl Audit {
         }
     }
 
+    /// The last mixed check covered only this machine.
+    pub(super) fn machine_scope(&mut self) {
+        if let Some(last) = self.rows.last_mut() {
+            last["scope"] = json!("machine");
+        }
+    }
+
     pub(super) fn observe(&mut self, id: &str, check: impl FnOnce() -> (bool, String)) {
         let started = Instant::now();
         let (ok, detail) = check();
@@ -74,16 +94,7 @@ impl Audit {
 
     fn groups(&self, detailed: bool) -> Vec<String> {
         let mut lines = Vec::new();
-        for group in [
-            "Dependencies",
-            "Global runtime & agents",
-            "Browser access",
-            "Resolver & DNS",
-            "Project & env",
-            "Dev performance",
-            "Sessions",
-            "Other checks",
-        ] {
+        for group in GROUPS {
             let members = self
                 .rows
                 .iter()
@@ -268,6 +279,8 @@ fn category(id: &str) -> &'static str {
         | "global files"
         | "mcp config"
         | "docker daemon"
+        | "gateway config"
+        | "gateway tokens"
         | "grafana"
         | "proxy ports"
         | "proxy network"
@@ -282,7 +295,7 @@ fn category(id: &str) -> &'static str {
         | "superseded caddy roots" => "Global runtime & agents",
         _ if id.starts_with("network:") => "Global runtime & agents",
         "browser local network" => "Browser access",
-        "native hack.local route" | "coredns forwarding" | "local ca trust" | "linux dns route" => {
+        "DEV_HOST" | "native hack.local route" | "coredns forwarding" | "linux dns route" => {
             "Resolver & DNS"
         }
         _ if id.starts_with("dns:")

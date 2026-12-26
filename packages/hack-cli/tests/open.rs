@@ -72,6 +72,64 @@ fn json_preserves_service_route_diagnostics_without_opening() {
 }
 
 #[test]
+fn dns_ignores_an_empty_search_entry_before_the_resolver() {
+    let f = fixture();
+    let tools = f.path.join("tools");
+    fs::create_dir(&tools).unwrap();
+    f.script("getent", r#": >"$HOME/unexpected"; exit 2"#);
+    f.script("tools/getent", "echo '192.0.2.22 STREAM api'");
+    let out = f
+        .cmd()
+        .args(["open", "api", "--json"])
+        .env(
+            "PATH",
+            format!(":{}:{}:/usr/bin:/bin", tools.display(), f.path.display()),
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!f.path.join("unexpected").exists());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["resolved_addresses"], json!(["192.0.2.22"]));
+}
+
+#[test]
+fn loopback_warning_ignores_a_docker_executable_in_an_empty_path_entry() {
+    let f = fixture();
+    let tools = f.path.join("tools");
+    fs::create_dir(&tools).unwrap();
+    fs::rename(f.path.join("docker"), tools.join("engine")).unwrap();
+    f.script(
+        "tools/docker",
+        r#"if [ "$1 $2" = "ps -q" ]; then
+    : >"$HOME/checked-caddy"
+    exit 0
+fi
+if [ "$1 $2" = "ps --quiet" ]; then
+    : >"$HOME/checked-proxy"
+    exit 0
+fi
+exec "$HOME/tools/engine" "$@""#,
+    );
+    f.script("docker", r#": >"$HOME/unexpected"; exit 7"#);
+    f.script("tools/getent", "echo '127.0.0.1 STREAM api'");
+    let out = f
+        .cmd()
+        .args(["open", "api", "--json"])
+        .env("PATH", format!(":{}:/usr/bin:/bin", tools.display()))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!f.path.join("unexpected").exists());
+    assert!(f.path.join("checked-caddy").is_file());
+    assert!(f.path.join("checked-proxy").is_file());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["serving"], true);
+    assert_eq!(report["dns"], "resolves");
+    assert!(report.get("resolved_addresses").is_none());
+}
+
+#[test]
 fn opens_once_only_for_an_eligible_route() {
     let f = fixture();
     let run = |args: &[&str]| f.cmd().arg("open").args(args).output().unwrap();

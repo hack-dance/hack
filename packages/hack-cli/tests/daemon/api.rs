@@ -814,6 +814,207 @@ fn compare_service_ownership_drift_and_unavailable_manager() {
     detached(&f);
 }
 
+/// Synthetic managers in their own directory. PATH names nothing else, so
+/// neither client can reach the host's tools.
+#[cfg(target_os = "linux")]
+struct Managers {
+    f: Fixture,
+    h: Home,
+}
+
+#[cfg(target_os = "linux")]
+impl Managers {
+    const TOOLS: [&str; 2] = ["systemctl", "loginctl"];
+
+    fn new() -> Self {
+        let f = isolated();
+        for dir in ["safe", "open"] {
+            fs::create_dir(f.path.join(dir)).unwrap();
+            Self::mode(&f.path.join(dir), 0o755);
+            for tool in Self::TOOLS {
+                let file = f.path.join(dir).join(tool);
+                let reply = if tool == "systemctl" {
+                    "LoadState=not-found\\nActiveState=inactive\\nMainPID=0"
+                } else {
+                    "yes"
+                };
+                fs::write(
+                    &file,
+                    format!("#!/bin/sh\n: >\"$HOME/ran-{tool}\"\nprintf '{reply}\\n'\n"),
+                )
+                .unwrap();
+                Self::mode(&file, 0o755);
+            }
+        }
+        Self { f, h: Home::new() }
+    }
+    fn mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    /// The status, and which of the two tools ran.
+    fn status(&self, exe: &Path, args: &[&str]) -> (Output, [bool; 2]) {
+        self.status_in(&self.f.path.join("safe"), exe, args)
+    }
+    fn status_in(&self, dir: &Path, exe: &Path, args: &[&str]) -> (Output, [bool; 2]) {
+        let markers = Self::TOOLS.map(|tool| self.f.path.join(format!("ran-{tool}")));
+        for marker in &markers {
+            let _ = fs::remove_file(marker);
+        }
+        let out = self
+            .h
+            .command(&self.f, exe, args)
+            .env("PATH", dir)
+            .env("HACK_SYSTEMD_ALLOW_ISOLATED_HOME", "1")
+            .output()
+            .unwrap();
+        (out, markers.map(|marker| marker.exists()))
+    }
+    /// Every way a tool can be trusted or replaceable, and which may run.
+    fn each(&self, check: impl Fn(&str, [bool; 2])) {
+        let safe = self.f.path.join("safe");
+        let open = self.f.path.join("open");
+        check("owned", [true, true]);
+        for mode in [0o775, 0o757, 0o777] {
+            Self::mode(&safe, mode);
+            check("replaceable directory", [false, false]);
+        }
+        Self::mode(&safe, 0o1777);
+        check("sticky directory", [true, true]);
+        Self::mode(&safe, 0o755);
+        for (index, tool) in Self::TOOLS.into_iter().enumerate() {
+            let file = safe.join(tool);
+            let mut ran = [true, true];
+            ran[index] = false;
+            Self::mode(&file, 0o775);
+            check("replaceable file", ran);
+            let kept = safe.join("kept");
+            fs::rename(&file, &kept).unwrap();
+            Self::mode(&kept, 0o755);
+            std::os::unix::fs::symlink(open.join(tool), &file).unwrap();
+            check("link to an owned file", [true, true]);
+            Self::mode(&open, 0o777);
+            check("link into a replaceable directory", ran);
+            Self::mode(&open, 0o755);
+            fs::remove_file(&file).unwrap();
+            // The reason names the file without the link's own "./".
+            std::os::unix::fs::symlink("./kept", &file).unwrap();
+            check("relative link", [true, true]);
+            Self::mode(&kept, 0o777);
+            check("relative link to a replaceable file", ran);
+            Self::mode(&kept, 0o755);
+            fs::remove_file(&file).unwrap();
+            check("missing", ran);
+            fs::write(&file, b"\x7fELF\0").unwrap();
+            Self::mode(&file, 0o755);
+            check("invalid executable", ran);
+            fs::rename(&kept, &file).unwrap();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn status_runs_only_a_manager_no_other_account_can_replace() {
+    use std::os::unix::fs::MetadataExt;
+    let m = Managers::new();
+    m.each(|case, expected| {
+        let (out, ran) = m.status(&m.f.binary, &["status", "--json"]);
+        // An unavailable systemctl leaves nothing else to ask it.
+        assert_eq!(ran, expected, "{case}: {out:?}");
+        let service = &normalized(out, "stopped")["service"];
+        assert_eq!(service["available"], expected[0], "{case}");
+        let summary = service["summary"].as_str().unwrap();
+        assert_eq!(
+            summary.contains("refusing to run") && summary.contains("chmod go-w"),
+            !expected[0] && !matches!(case, "missing" | "invalid executable"),
+            "{case}: {summary}"
+        );
+        if !expected[0] && case == "invalid executable" {
+            assert!(summary.contains("systemctl was not found"), "{summary}");
+        }
+    });
+    // The host's own tools belong to root. Stand in with a harmless one.
+    let root = Path::new("/usr/bin/true");
+    if root.metadata().is_ok_and(|m| m.uid() == 0) {
+        let tool = m.f.path.join("safe/systemctl");
+        fs::remove_file(&tool).unwrap();
+        std::os::unix::fs::symlink(root, &tool).unwrap();
+        let (out, _) = m.status(&m.f.binary, &["status", "--json"]);
+        assert_eq!(normalized(out, "stopped")["service"]["available"], true);
+    }
+    detached(&m.f);
+}
+
+/// A lossy spelling of the checked path names a different directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn status_runs_the_exact_non_unicode_file_it_checked() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let m = Managers::new();
+    let exact = m.f.path.join(OsStr::from_bytes(b"safe-\xff"));
+    let lossy = PathBuf::from(exact.to_string_lossy().into_owned());
+    assert_ne!(exact, lossy);
+    fs::rename(m.f.path.join("safe"), &exact).unwrap();
+    let decoy = |mode| {
+        fs::create_dir(&lossy).unwrap();
+        for tool in Managers::TOOLS {
+            let file = lossy.join(tool);
+            fs::write(&file, "#!/bin/sh\n: >\"$HOME/unexpected\"\n").unwrap();
+            Managers::mode(&file, 0o755);
+        }
+        Managers::mode(&lossy, mode);
+    };
+    let check = |available: bool| {
+        let (out, ran) = m.status_in(&exact, &m.f.binary, &["status", "--json"]);
+        assert_eq!(ran, [available; 2], "{out:?}");
+        // The decoy and the companion leave these files behind.
+        detached(&m.f);
+        let service = &normalized(out, "stopped")["service"];
+        assert_eq!(service["available"], available);
+        assert_eq!(
+            service["summary"]
+                .as_str()
+                .unwrap()
+                .contains("refusing to run"),
+            !available
+        );
+    };
+    check(true);
+    // Neither a trusted nor a replaceable decoy changes what was checked.
+    for mode in [0o755, 0o777] {
+        decoy(mode);
+        check(true);
+        Managers::mode(&exact, 0o777);
+        check(false);
+        Managers::mode(&exact, 0o755);
+        fs::remove_dir_all(&lossy).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a compiled TypeScript reference"]
+fn compare_which_managers_status_may_run() {
+    let m = Managers::new();
+    let ts = reference();
+    m.each(|case, expected| {
+        let json = |exe: &Path| {
+            let (out, ran) = m.status(exe, &["status", "--json"]);
+            (normalized(out, "stopped"), ran)
+        };
+        let rust = json(&m.f.binary);
+        assert_eq!(rust, json(&ts), "{case}");
+        assert_eq!(rust.1, expected, "{case}");
+        let (rust, reference) = (
+            m.status(&m.f.binary, &["status"]),
+            m.status(&ts, &["status"]),
+        );
+        assert_eq!(rust.1, reference.1, "{case}");
+        compare(rust.0, reference.0);
+    });
+    detached(&m.f);
+}
+
 #[test]
 fn a_stalled_api_times_out_or_cancels_without_another_connection() {
     let f = isolated();

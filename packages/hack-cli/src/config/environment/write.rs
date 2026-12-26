@@ -29,42 +29,8 @@ fn block() -> String {
 }
 
 pub(crate) fn merged(text: Option<&str>) -> Option<String> {
-    let block = block();
-    let Some(text) = text else {
-        return Some(format!("{block}\n"));
-    };
-    let lines: Vec<_> = text.split('\n').collect();
-    let mut result = if let Some(begin) = lines.iter().position(|s| settings::trim(s) == BEGIN) {
-        let end = lines
-            .iter()
-            .enumerate()
-            .skip(begin + 1)
-            .find(|(_, s)| settings::trim(s) == END)?
-            .0;
-        if lines[begin + 1..end]
-            .iter()
-            .any(|s| settings::trim(s) == BEGIN)
-        {
-            return None;
-        }
-        let mut next = lines[..begin].to_vec();
-        next.push(&block);
-        next.extend_from_slice(&lines[end + 1..]);
-        next.join("\n")
-    } else {
-        let mut next = text.to_owned();
-        if !next.ends_with('\n') {
-            next.push('\n');
-        }
-        if !settings::trim(text).is_empty() {
-            next.push('\n');
-        }
-        next + &block
-    };
-    if !result.ends_with('\n') {
-        result.push('\n');
-    }
-    Some(result)
+    use crate::private_files::{IgnoreFile, merge_ignore_block};
+    merge_ignore_block(text, &block(), IgnoreFile::Project)
 }
 
 pub(super) use crate::inputs::Prior;
@@ -165,8 +131,12 @@ impl<'a> Write<'a> {
         if let Some(owner) = &self.authority {
             owner.check(&self.selected.project.root, signal)?;
         }
+        let root = &self.selected.project.root;
         if self.destination.private() {
-            worktree::untracked(&self.selected.project.root, &self.path, signal)?;
+            worktree::untracked(root, &self.path, signal)?;
+        } else if self.path.ends_with("hack.env.local.yaml") && !legacy_local(root, signal)? {
+            // Protect must not publish a shared overlay after it becomes a local base.
+            return None;
         }
         if bundle::interrupted(signal).is_some()
             || Selection::read(self.cmd, signal)? != self.selected
@@ -334,5 +304,18 @@ impl<'a> Write<'a> {
                 validate,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BEGIN, END, merged};
+
+    #[test]
+    fn a_project_ignore_file_recognizes_only_its_own_markers() {
+        let old = format!("{BEGIN}\n# end managed by hack: /other/.hack/\n{END}");
+        assert_eq!(merged(Some(&old)), merged(None));
+        let repeated = format!("{BEGIN}\n{BEGIN}\n{END}");
+        assert!(merged(Some(&repeated)).is_none());
     }
 }

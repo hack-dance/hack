@@ -8,6 +8,8 @@ mod common;
 mod pty;
 #[path = "global/start.rs"]
 mod start;
+#[path = "global/status.rs"]
+mod status;
 #[cfg(target_os = "macos")]
 #[path = "global/trust.rs"]
 mod trust;

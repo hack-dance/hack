@@ -1067,10 +1067,14 @@ pub(super) fn direct_image(
     candidate: &Candidate,
     reference: &str,
     policy: &ImagePolicy,
+    platform: ImagePlatform,
     present: impl FnOnce(&str) -> Result<bool, CandidateError>,
     import: ArchiveConsumer,
 ) -> Result<String, CandidateError> {
-    if let Some(identity) = warm_identity(candidate, reference, policy, PlatformPolicy::Native)?
+    // A direct guest runs its own CPU's images without translation. Admit
+    // exactly that platform, and never substitute another published one.
+    let selected = PlatformPolicy::exact(platform);
+    if let Some(identity) = warm_identity(candidate, reference, policy, selected)?
         && present(&identity.config)?
     {
         return Ok(identity.config);
@@ -1084,7 +1088,7 @@ pub(super) fn direct_image(
         candidate,
         reference,
         policy,
-        PlatformPolicy::Native,
+        selected,
         false,
         (&cache, None, None),
     )?

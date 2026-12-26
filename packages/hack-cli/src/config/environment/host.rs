@@ -20,23 +20,54 @@ use std::{
     sync::atomic::AtomicUsize,
 };
 
+enum Checkout {
+    GitFile(worktree::GitFileCheckout),
+    Repository(worktree::Repository),
+    OutsideGit,
+}
+
+impl Checkout {
+    fn still_bound(&self, root: &Path) -> bool {
+        match self {
+            Self::GitFile(file) => file.still_bound(),
+            Self::Repository(repo) => repo.primary_still_bound(),
+            Self::OutsideGit => root
+                .ancestors()
+                .all(|dir| super::inputs::absent(&dir.join(".git"))),
+        }
+    }
+}
+
 pub struct HostEnv {
     selected: Selection,
+    checkout: Option<Box<Checkout>>,
     layers: Layers,
     legacy: Option<super::migration::Legacy>,
     values: BTreeMap<String, String>,
 }
 
-fn eligible(selected: &Selection) -> Option<()> {
+fn eligible(selected: &Selection, include_root: bool) -> Option<Option<&Path>> {
     let root = &selected.project.root;
-    if worktree::enclosing(root)?.is_some_and(|dir| dir != root) {
-        return None;
-    }
+    let parent = worktree::enclosing(root)?;
     if let Some(primary) = &selected.primary {
         execution::no_legacy(&primary.join(".hack"))?;
     }
     execution::no_legacy(&selected.project.dir)
-        .or_else(|| super::migration::local_inputs(&selected.project.dir))
+        .or_else(|| super::migration::local_inputs(&selected.project.dir))?;
+    Some(parent.filter(|dir| selected.authored && (include_root || *dir != root)))
+}
+
+fn current(
+    selected: &Selection,
+    layers: &Layers,
+    checkout: Option<&Checkout>,
+    signal: &AtomicUsize,
+) -> Option<()> {
+    layers.recheck(signal)?;
+    selected.unchanged()?;
+    checkout
+        .is_none_or(|owner| owner.still_bound(&selected.project.root))
+        .then_some(())
 }
 
 impl HostEnv {
@@ -99,12 +130,13 @@ impl HostEnv {
         overlay: Option<String>,
         run: impl FnOnce(Self) -> Option<io::Result<ExitCode>>,
     ) -> Option<io::Result<ExitCode>> {
-        let (mut layers, _) = Layers::inspect(
+        let (mut layers, _) = Layers::inspect_project(
             &selected.project.root,
             selected.primary.as_deref(),
             overlay.as_deref(),
             signal,
         )?;
+        let mut checkout = None;
         let legacy = if !selected.authored
             && layers.files().is_empty()
             && !super::mutate::modern(&selected)?
@@ -117,7 +149,6 @@ impl HostEnv {
                 None,
             )?)
         } else {
-            eligible(&selected)?;
             None
         };
         if legacy.is_none()
@@ -137,12 +168,32 @@ impl HostEnv {
             .filter_map(|(name, winner)| Some((*name, winner.reference?)))
             .collect::<Vec<_>>();
         let attempted = !refs.is_empty();
+        if legacy.is_none()
+            && let Some(parent) = eligible(&selected, attempted)?
+        {
+            let file = worktree::GitFileCheckout::inspect(parent, &selected.project.root, signal)?;
+            checkout = Some(Box::new(Checkout::GitFile(file)));
+        }
         if attempted {
             if let Some(message) = external::controls(refs.iter().map(|(name, _)| *name)) {
                 return Some(output::closed(false, &message));
             }
-            layers.recheck(signal)?;
-            selected.unchanged()?;
+            // A provider reference alone needs no encryption key. Only probe
+            // shared key support when an encrypted winner also needs it.
+            if selected.authored {
+                let root = &selected.project.root;
+                if checkout.is_none() {
+                    let repo = worktree::selected_repository(root, signal)?;
+                    checkout = Some(Box::new(
+                        repo.map_or(Checkout::OutsideGit, Checkout::Repository),
+                    ));
+                } else if entries.values().any(|w| w.secret && w.reference.is_none())
+                    && super::inputs::absent(&root.join(super::keys::FILE))
+                {
+                    worktree::selected_repository(root, signal)?;
+                }
+            }
+            current(&selected, &layers, checkout.as_deref(), signal)?;
             let resolved = external::resolve(&selected.project.root, refs, signal);
             if process::interrupted_exit(signal).is_some() {
                 drop(resolved);
@@ -158,16 +209,16 @@ impl HostEnv {
         // A provider may have asked for approval. Recheck before reading a
         // key or constructing the command, and never transfer after that call.
         let reply = (|| {
-            layers.recheck(signal)?;
-            selected.unchanged()?;
+            current(&selected, &layers, checkout.as_deref(), signal)?;
             // Match resolveEnvInjection. Only a winning external source
             // switches the resolver to the single requested target.
+            let request = super::keys::Request::SelectedCheckout;
             if attempted || layers.winning_reference()? {
                 layers.unlock_targets(
                     &selected.project.root,
                     [(scope, dedicated)],
                     signal,
-                    &super::keys::Request::default(),
+                    &request,
                 )?;
             } else {
                 let scopes = selected
@@ -179,11 +230,12 @@ impl HostEnv {
                     .into_iter()
                     .map(str::to_owned)
                     .collect::<Vec<_>>();
-                layers.unlock(
+                layers.unlock_with(
                     &selected.project.root,
                     scopes.iter().map(String::as_str),
                     !selected.services.contains("host"),
                     signal,
+                    &request,
                 )?;
             }
             let mut values = match &legacy {
@@ -203,6 +255,7 @@ impl HostEnv {
             execution::trust(&selected.home, &mut values)?;
             run(Self {
                 selected,
+                checkout,
                 layers,
                 legacy,
                 values,
@@ -246,14 +299,20 @@ impl HostEnv {
                 return None;
             }
             env.check()?;
-        } else {
-            eligible(&self.selected)?;
+        } else if eligible(&self.selected, self.checkout.is_some())?.is_some()
+            != matches!(self.checkout.as_deref(), Some(Checkout::GitFile(_)))
+        {
+            return None;
         }
-        self.layers.recheck(signal)?;
         if self.legacy.is_none() && !self.selected.authored {
             execution::no_legacy_backend(&self.selected.project.dir, &self.layers)?;
         }
-        self.selected.unchanged()
+        current(
+            &self.selected,
+            &self.layers,
+            self.checkout.as_deref(),
+            signal,
+        )
     }
 }
 

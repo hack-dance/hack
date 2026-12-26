@@ -4,7 +4,7 @@
 use super::*;
 use crate::config::legacy::{self, Family};
 use crate::project;
-use std::{os::unix::process::CommandExt, process::Command};
+use std::process::Command;
 
 fn target(cmd: &Invocation) -> Option<Result<Project, io::Result<ExitCode>>> {
     let json = cmd.flag("json");
@@ -135,7 +135,7 @@ pub fn apply(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
     if let Some(code) = crate::process::interrupted_exit(&signal.status) {
         return Some(Ok(code));
     }
-    let _ = restart.exec();
+    let _ = crate::candidate_lease::replace(&mut restart);
     Some(output::failure(
         json,
         "E_LIFECYCLE_FAILED",

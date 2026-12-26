@@ -164,6 +164,7 @@ fn ready(dir: &Path) -> (Ready, UnixStream) {
         forwards: vec![],
         provisional: false,
         admitted_manifest_sha256: None,
+        host_boot_id: crate::machine::host_boot_id().unwrap(),
     };
     write_atomic_json_file(&dir.join("stack-state.json"), &state, 0o600).unwrap();
     let (stream, peer) = UnixStream::pair().unwrap();

@@ -7,7 +7,7 @@ use std::path::Path;
 
 #[derive(Serialize, PartialEq, Debug)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Guidance {
+pub(crate) struct Guidance {
     temporary_breakage: Vec<&'static str>,
     configuration_repair: Vec<&'static str>,
     choices: Vec<String>,
@@ -20,6 +20,18 @@ fn add<T: PartialEq>(items: &mut Vec<T>, item: T) {
     if !items.contains(&item) {
         items.push(item)
     }
+}
+
+fn repairable(name: &str) -> bool {
+    matches!(name, "caddy local ca" | "dns:hack" | "dns:hack.gy")
+}
+
+fn actionable(name: &str, message: &str) -> bool {
+    !(name == "agent integrations"
+        || message == "Not found (optional)"
+        || message.starts_with("Skipped (")
+        || (name == "project" && message.contains("run 'hack init' in a repo"))
+        || (name == "gateway tokens" && message.contains("No active tokens")))
 }
 
 fn scope(command: &str, root: Option<&Path>) -> String {
@@ -88,12 +100,7 @@ impl Guidance {
     }
     fn manual(&mut self, item: &str) {
         let (name, message) = item.split_once(": ").unwrap_or(("doctor follow-up", item));
-        if name == "agent integrations"
-            || message == "Not found (optional)"
-            || message.starts_with("Skipped (")
-            || (name == "project" && message.contains("run 'hack init' in a repo"))
-            || (name == "gateway tokens" && message.contains("No active tokens"))
-        {
+        if !actionable(name, message) {
             return;
         }
         if name == "secret integrity" && message.contains("hack secrets retire-store") {
@@ -104,11 +111,46 @@ impl Guidance {
         } else if message.contains("hack daemon restart") {
             add(&mut self.temporary_breakage, "hack daemon restart");
             return;
-        } else if matches!(name, "caddy local ca" | "dns:hack" | "dns:hack.gy") {
+        } else if repairable(name) {
             add(&mut self.configuration_repair, "hack doctor --fix");
             return;
         }
         add(&mut self.follow_up, format!("{name}: {message}"));
+    }
+    /// A doctor row asks for one action: the first its message names. The
+    /// captured logs above can list several.
+    pub(crate) fn finding(&mut self, name: &str, message: &str) {
+        if !actionable(name, message) {
+            return;
+        }
+        for action in [
+            "hack global up",
+            "hack restart",
+            "hack down",
+            "hack projects prune",
+            "hack env materialize",
+            "hack daemon clear",
+            "hack daemon restart",
+            "hack daemon start",
+        ] {
+            if !message.contains(action) {
+                continue;
+            }
+            if action == "hack env materialize" {
+                add(&mut self.configuration_repair, action);
+            } else {
+                add(&mut self.temporary_breakage, action);
+            }
+            if action == "hack daemon clear" {
+                add(&mut self.temporary_breakage, "hack daemon start");
+            }
+            return;
+        }
+        if message.contains("hack doctor --fix") || repairable(name) {
+            add(&mut self.configuration_repair, "hack doctor --fix");
+        } else {
+            self.follow_up.push(format!("{name}: {message}"));
+        }
     }
     pub fn observe(&mut self, name: &str, status: i32, out: &str, err: &str) {
         let global = name == "hack_global_status";
@@ -161,12 +203,38 @@ impl Guidance {
     /// The JSON carries unscoped guidance and concrete next steps. The text
     /// groups those same steps by restart, repair, verification and capture.
     pub fn render(&self, root: Option<&Path>) -> (Vec<String>, String) {
+        let (steps, lines) = self.workflow(root, true);
+        (
+            steps,
+            lines
+                .into_iter()
+                .map(|s| output::label(&s))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    /// Doctor itself already classified the findings. None means that no
+    /// finding needs an action.
+    pub(crate) fn after_doctor(&self) -> Option<Vec<String>> {
+        let idle = self.temporary_breakage.is_empty()
+            && self.configuration_repair.is_empty()
+            && self.choices.is_empty()
+            && self.follow_up.is_empty();
+        (!idle).then(|| self.workflow(None, false).1)
+    }
+
+    fn workflow(&self, root: Option<&Path>, classify: bool) -> (Vec<String>, Vec<String>) {
         let doctor = scope(self.verify[0], root);
-        let mut steps = vec![format!(
-            "Run `{doctor}` to classify restart versus repair work."
-        )];
-        let mut lines = vec!["1. Classify:".to_owned(), format!("   - `{doctor}`")];
-        let mut number = 1;
+        let mut steps = Vec::new();
+        let mut lines = Vec::new();
+        if classify {
+            steps.push(format!(
+                "Run `{doctor}` to classify restart versus repair work."
+            ));
+            lines.extend(["1. Classify:".to_owned(), format!("   - `{doctor}`")]);
+        }
+        let mut number = usize::from(classify);
         let mut group = |name: &str, items: Vec<String>| {
             if !items.is_empty() {
                 number += 1;
@@ -214,13 +282,6 @@ impl Guidance {
             capture[0]
         ));
         group("If it still fails", capture);
-        (
-            steps,
-            lines
-                .into_iter()
-                .map(|s| output::label(&s))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
+        (steps, lines)
     }
 }

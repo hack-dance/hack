@@ -97,7 +97,7 @@ pub(crate) fn layer_problems(
             ""
         };
         let key = key.get_or_init(|| {
-            keys::Request::default()
+            keys::Request::SelectedCheckout
                 .resolve(&project.root, signal)
                 .flatten()
         });

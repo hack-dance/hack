@@ -5,6 +5,8 @@ mod common;
 mod completion;
 #[path = "common/launch.rs"]
 mod launch;
+#[path = "compose_lifecycle/lease.rs"]
+mod lease;
 #[path = "common/pty.rs"]
 mod pty;
 #[path = "compose_lifecycle/resources.rs"]
@@ -1128,15 +1130,19 @@ fn attached_interrupt_waits_for_survivors_when_compose_exits_early() {
                 .replace(
                     "test -f .internal/compose.env.override.yml.lock || exit 82",
                     r#"
+                stopping=0
                 interrupt() {
-                    if test -f "$HOME/wait-for-second" && ! test -f "$HOME/stopping"; then
-                        touch "$HOME/stopping"
+                    if test -f "$HOME/wait-for-second" && test "$stopping" = 0; then
+                        stopping=1
                     else
                         exit 0
                     fi
                 }
                 trap interrupt INT
                 echo 'attached and running' >&2
+                while test "$stopping" = 0; do sleep .05; done
+                # macOS sh can drop a second INT inside the first trap.
+                : > "$HOME/stopping"
                 while :; do sleep .05; done"#,
                 )
                 .replace(
@@ -1245,11 +1251,12 @@ fn attached_compose_owns_slow_shutdown_and_receives_a_second_interrupt() {
                         exit 42
                     fi
                     stopping=1
-                    touch "$HOME/stopping"
                 }
                 trap interrupt INT TERM
                 echo 'compose interrupt listener' >&2
                 while test "$stopping" = 0;do sleep .1;done
+                # Signal readiness only after the first trap has returned.
+                : > "$HOME/stopping"
                 i=0
                 while test "$i" -lt 40;do sleep .1;i=$((i+1));done
                 echo graceful > "$HOME/result"

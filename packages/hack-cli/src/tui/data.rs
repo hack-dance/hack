@@ -214,9 +214,12 @@ impl Rows {
 impl Snapshot {
     pub fn waiting_for_start(&self) -> bool {
         self.backend == Backend::NotStarted
-            || (self.backend == Backend::Native
-                && self.services.is_empty()
-                && matches!(self.status.as_str(), "runtime_not_set_up" | "not_started"))
+            || (self.services.is_empty()
+                && matches!(
+                    (self.backend, self.status.as_str()),
+                    (Backend::Native, "runtime_not_set_up" | "not_started")
+                        | (Backend::Authored, "stopped")
+                ))
     }
 
     /// A nonzero status never certifies a running service. Only a precise
@@ -508,6 +511,22 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_empty_service_list_alone_cannot_confirm_shutdown() {
+        for (pending, stopped, waiting) in [
+            (false, true, true),
+            (true, true, false),
+            (true, false, false),
+            (false, false, false),
+        ] {
+            let response = serde_json::json!({"ok":true,"data":{
+                "composeProject":"orchard","pending":pending,"stopped":stopped,"services":[]
+            }});
+            let snapshot = Snapshot::parse(&serde_json::to_vec(&response).unwrap(), "app").unwrap();
+            assert_eq!(snapshot.waiting_for_start(), waiting);
+        }
+    }
+
     #[test]
     fn parses_both_status_contracts_without_treating_failures_as_a_stopped_project() {
         assert!(Snapshot::parse(br#"{"ok":false,"items":[]}"#, "demo").is_none());

@@ -2,7 +2,7 @@ use std::{
     env,
     ffi::OsString,
     fs, io,
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -47,7 +47,7 @@ pub(crate) fn activate_candidate(
         }
     }
     if pin.check(exe).is_some() {
-        let _ = command.exec();
+        let _ = crate::candidate_lease::replace(&mut command);
     }
     Some(output::failure(
         json,
@@ -207,7 +207,7 @@ pub fn compatibility(exe: &Path, argv: &[OsString], command: Option<&str>) -> io
                 }
             }
             crate::cpu::transfer(&mut cmd);
-            cmd.exec()
+            crate::candidate_lease::replace(&mut cmd)
         }
         Err(e) => e,
     }

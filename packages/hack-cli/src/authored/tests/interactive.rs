@@ -215,7 +215,8 @@ fn foreground_control_and_terminal_restore() {
     if let Ok(mode) = env::var(CHILD) {
         return frontend(&mode);
     }
-    for mode in [
+    for scenario in [
+        "nested",
         "complete",
         "managed",
         "managed-refused",
@@ -235,7 +236,12 @@ fn foreground_control_and_terminal_restore() {
         "cancel",
         "paused",
     ] {
-        let store = Store::new();
+        let (mode, store, _primary) = if scenario == "nested" {
+            let (store, primary) = super::delivery::nested();
+            ("success", store, Some(primary))
+        } else {
+            (scenario, Store::new(), None)
+        };
         prepare(&store, mode);
         let mut cmd = Command::new(env::current_exe().unwrap());
         cmd.args([

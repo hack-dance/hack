@@ -152,7 +152,11 @@ async function ensureUncached(opts: {
     return;
   }
   const current = existing.kind === "text" ? existing.text : null;
-  const next = mergeManagedGitignoreBlock({ existing: current, ...block });
+  const next = mergeManagedGitignoreBlock({
+    existing: current,
+    ...block,
+    sharedExclude: true,
+  });
   if (next === current) {
     return;
   }
@@ -174,7 +178,7 @@ async function ensureUncached(opts: {
     dir: infoDir,
     path: excludePath,
     text: next,
-    mode: existing.kind === "text" ? existing.mode : 0o644,
+    previousMode: existing.kind === "text" ? existing.mode : null,
   });
 }
 
@@ -262,7 +266,7 @@ async function replaceNoFollow(opts: {
   readonly dir: string;
   readonly path: string;
   readonly text: string;
-  readonly mode: number;
+  readonly previousMode: number | null;
 }): Promise<void> {
   const temp = join(
     opts.dir,
@@ -274,12 +278,15 @@ async function replaceNoFollow(opts: {
       constants.O_CREAT |
       constants.O_EXCL |
       constants.O_NOFOLLOW,
-    opts.mode
+    opts.previousMode ?? 0o644
   );
   try {
     try {
       await handle.writeFile(opts.text, { encoding: "utf8" });
-      await handle.chmod(opts.mode);
+      // Only restore an existing mode. A new file keeps the caller's umask.
+      if (opts.previousMode !== null) {
+        await handle.chmod(opts.previousMode);
+      }
     } finally {
       await handle.close();
     }

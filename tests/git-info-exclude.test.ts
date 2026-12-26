@@ -96,6 +96,52 @@ test("adds one block per project dir, keeps user lines and is idempotent", async
   expect(await readFile(exclude, "utf8")).toBe(first);
 });
 
+test("a new exclude respects the umask and a repair preserves the existing mode", async () => {
+  const exclude = join(repo, ".git", "info", "exclude");
+  const projectDir = join(repo, ".hack");
+  const previous = process.umask(0o077);
+  try {
+    await ensureHackGitInfoExclude({ projectDir });
+    expect((await lstat(exclude)).mode & 0o777).toBe(0o600);
+
+    await writeFile(exclude, "# user rule\n");
+    await chmod(exclude, 0o640);
+    resetHackGitInfoExcludeCacheForTests();
+    await ensureHackGitInfoExclude({ projectDir });
+    expect(await readFile(exclude, "utf8")).toContain("/.hack/.internal/");
+    expect((await lstat(exclude)).mode & 0o777).toBe(0o640);
+  } finally {
+    process.umask(previous);
+  }
+});
+
+test("a damaged block cannot consume user or sibling exclusions", async () => {
+  const path = join(repo, ".git", "info", "exclude");
+  const projectDir = join(repo, ".hack");
+  const begin =
+    "# managed by hack — machine-local generated files under /.hack/ (do not edit between markers)";
+  const end = "# end managed by hack: /.hack/";
+  const sibling =
+    "# managed by hack — machine-local generated files under /b/.hack/ (do not edit between markers)\r\n/b/.hack/.env\r\n# end managed by hack: /b/.hack/";
+  for (const original of [
+    `${begin}\n# user rule\nkeep`,
+    `${begin}\nold\n${sibling}\n${end}\nafter\n`,
+    `${begin}\n# end managed by hack: /other/.hack/\n${end}`,
+    `${end}\nkeep`,
+  ]) {
+    await writeFile(path, original);
+    resetHackGitInfoExcludeCacheForTests();
+    await ensureHackGitInfoExclude({ projectDir });
+    const repaired = await readFile(path, "utf8");
+    expect(repaired.startsWith(original)).toBe(true);
+    expect(repaired.endsWith(`${end}\n`)).toBe(true);
+    await git(["check-ignore", "-q", ".hack/.env"], repo);
+    resetHackGitInfoExcludeCacheForTests();
+    await ensureHackGitInfoExclude({ projectDir });
+    expect(await readFile(path, "utf8")).toBe(repaired);
+  }
+});
+
 test("caller Git settings cannot redirect the exclude update", async () => {
   const other = join(root, "other");
   await mkdir(other);

@@ -18,18 +18,6 @@ pub(super) struct Runtime {
     full: String,
 }
 
-fn resolver(name: &str) -> Command {
-    if cfg!(target_os = "macos") {
-        let mut c = process::tool("/usr/bin/dscacheutil");
-        c.args(["-q", "host", "-a", "name", name]);
-        c
-    } else {
-        let mut c = process::tool("getent");
-        c.args(["ahosts", name]);
-        c
-    }
-}
-
 fn addresses(raw: &str) -> Vec<IpAddr> {
     let mut result = vec![];
     for name in raw.lines().filter_map(|line| {
@@ -170,18 +158,21 @@ impl Runtime {
         let Some(trust) = &self.trust else {
             return Look::Unknown(MISSING.into());
         };
-        let resolved = Task::capture_bounded(
-            &mut resolver(name),
-            &[],
-            r.signal,
-            Duration::from_millis(500),
-            16 * 1024,
-            1024,
-        )
-        .ok()
-        .filter(|v| v.status.success())
-        .map(|v| addresses(&String::from_utf8_lossy(&v.stdout)))
-        .unwrap_or_default();
+        let resolved = crate::routes::resolver(name)
+            .and_then(|mut command| {
+                Task::capture_bounded(
+                    &mut command,
+                    &[],
+                    r.signal,
+                    Duration::from_millis(500),
+                    16 * 1024,
+                    1024,
+                )
+                .ok()
+            })
+            .filter(|v| v.status.success())
+            .map(|v| addresses(&String::from_utf8_lossy(&v.stdout)))
+            .unwrap_or_default();
         let fallback = resolved.is_empty();
         let targets = if fallback { &self.published } else { &resolved };
         if targets.is_empty() {

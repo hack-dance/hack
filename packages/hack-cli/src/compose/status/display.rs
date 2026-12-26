@@ -4,7 +4,7 @@ use unicode_width::UnicodeWidthStr;
 
 /// Only render plain, single-line values from an external engine. Neither
 /// terminal escape sequences nor control strings are table contents.
-pub(super) fn plain(input: &str) -> String {
+pub(crate) fn plain(input: &str) -> String {
     #[derive(Default)]
     struct Text {
         value: String,

@@ -6,8 +6,8 @@ for execution. The 25 group entries without a handler render help. The
 Every path appears once. The source column names files under
 [the TypeScript commands directory](../../src/commands).
 
-* **Rust** covers 25 entry points. A screen can still call another command.
-* **Mixed** covers 121 entries with Rust handling for some inputs. The final
+* **Rust** covers 26 entry points. A screen can still call another command.
+* **Mixed** covers 120 entries with Rust handling for some inputs. The final
   column summarizes the implemented cases and important transfer conditions.
   See the [handler notes](README.md#dispatch-and-output) for narrower limits.
 * **Excluded** covers 48 retained or unsupported entries outside the local
@@ -21,7 +21,8 @@ Every path appears once. The source column names files under
 | Mixed | `run`, `exec` | [project](../../src/commands/project.ts), [project-exec-native](../../src/commands/project-exec-native.ts) | [Exec and one-off runs](#exec-and-one-off-runs) cover managed values, interactive terminals, private delivery, detached commands and when a saved launch is required. |
 | Mixed | `ps`, `logs` | [project](../../src/commands/project.ts) | [Service status and logs](#service-status-and-logs) cover worktrees, saved services, lifecycle events and live streams. Some log providers and recovery cases still transfer. |
 | Mixed | `exec-sessions`, `native setup`, `native prepare-share`, `native recover`, `native temp-aliases`, `native disk-usage` | [native](../../src/commands/native.ts), [exec-sessions](../../src/commands/exec-sessions.ts) | Platform and bundle selection, installed setup, share preparation, recovery, retained sessions, disk use and alias cleanup. Setup handles online, offline and reuse paths, including separate terminal consent for downloads and checkout access. Custom installers, transports and unsupported checkout selections transfer before prompting. |
-| Mixed | `activity`, `log-pipe`, `daemon logs` | [activity](../../src/commands/activity.ts), [log-pipe](../../src/commands/log-pipe.ts), [daemon](../../src/commands/daemon.ts) | Local stream formatting, bounded action history and daemon tails. Unsupported output or log selections transfer. |
+| Rust | `log-pipe` | [log-pipe](../../src/commands/log-pipe.ts) | Check the input format and output stream before reading stdin. Format each line once on the selected stream. |
+| Mixed | `activity`, `daemon logs` | [activity](../../src/commands/activity.ts), [daemon](../../src/commands/daemon.ts) | Read recent actions and daemon logs, including older UTF-16LE logs. Historical activity formats, changing files and daemon tails that exceed the read window can transfer before output. |
 | Mixed | `status`, `projects`, `autostart list` | [projects](../../src/commands/projects.ts), [autostart](../../src/commands/autostart.ts) | [Project status and listings](#project-status-and-listings) cover registered checkouts, branches, daemon observations and saved instances. Pool observations and some recovery cases still transfer. |
 | Mixed | `autostart add`, `autostart remove`, `autostart pause`, `autostart resume`, `autostart run` | [autostart](../../src/commands/autostart.ts) | Machine and project marker updates, engine wait, per-boot claims, input and path checks, live service inspection, and unattended starts from local images. Ambiguous selectors and legacy repair can transfer. |
 | Mixed | `project owner show`, `project target`, `project task list`, `project task inspect` | [project-target](../../src/commands/project-target.ts), [project-task](../../src/commands/project-task.ts) | Exact checkout and task pins. Mixed input families, dynamic configuration or unsupported recipes transfer. |
@@ -46,15 +47,15 @@ Every path appears once. The source column names files under
 | Mixed | `dev` | [dev](../../src/commands/dev.ts) | Standard runs stay on the host. Candidates resolve the project engine and activate the corresponding home before starting the validated runner with its inherited terminal. Login runs isolate Git configuration. Debug diagnostics for invalid declarations can transfer before launch. |
 | Mixed | `open` | [project](../../src/commands/project.ts) | Direct VM project routes, authored Native endpoints, classic Compose route status, installed global Grafana and explicit HTTP(S) targets outside the project. On the Compose backend, authored projects distinguish missing starts, interrupted effects, invalid receipts and saved generations without ingress. Routed generations use only declared URLs whose ownership, sites, service labels and networks agree with the private publication. For container-only adoptions, the reader checks original ownership before reporting a missing route and preserves the rollback instructions for a changed candidate. Default ports use the running proxy identity, matching loopback publications and a bounded connection check. Adoptions with retained routing can still transfer. |
 | Mixed | `init` | [project](../../src/commands/project.ts) | Automatic and interactive creation, workspace discovery, manual services and both formats and engines. Compose agent handoff. Interactive Compose updates require confirmation and recheck the project and individual files before writing. Unusual inputs can transfer before prompting. |
-| Mixed | `global status`, `global logs`, `global ca`, `global cert` | [global](../../src/commands/global.ts) | Read-only JSON observations, live Compose logs, verified Caddy root export and mkcert. Candidate launches select the configured engine before switching homes. Global Native starts on the standard installation direct users to `hack native setup`. Classic status, backend startup and missing Mac tools can transfer. |
+| Mixed | `global status`, `global logs`, `global ca`, `global cert` | [global](../../src/commands/global.ts) | Ordinary status on a running local stack, read-only JSON observations, live Compose logs, verified Caddy root export and mkcert. Candidate launches select the configured engine before switching homes. Global Native starts on the standard installation direct users to `hack native setup`. Backend startup, legacy integration settings and missing Mac tools can transfer. |
 | Mixed | `global down`, `global logs-reset`, `global authorize` | [global](../../src/commands/global.ts) | Stop logging and Caddy under the shared proxy writer protocol. A terminal must confirm log volume removal against unchanged inputs and Docker identity. Non-Mac authorization reports unsupported. Privileged DNS, remote bridges, Mac authorization and starting an unavailable Docker backend transfer before mutation. |
 | Mixed | `global up` | [global](../../src/commands/global.ts) | Local Linux and Mac Compose startup, proxy repair, service readiness, DNS and HTTPS checks, per-home logging including first enablement and generation updates. Mac recovery, login, customized missing assets, conflict repair, custom transports and remote bridges can transfer. |
-| Mixed | `global install` | [global](../../src/commands/global.ts) | Install fresh local Linux Compose homes. Show and confirm the Linux DNS plan on a terminal, or print pending steps in non-interactive mode. Check managed Mutagen and the global session mux before changing networks. Render shared proxy and logging files, ensure networks, check DNS, HTTPS and startup and record successful installation. Read-only Linux and macOS installation plans. Without Docker, check optional tools on both systems and ask before installing missing Homebrew packages. Custom files, backend activation and macOS proxy installation can transfer. |
+| Mixed | `global install` | [global](../../src/commands/global.ts) | Install local Linux Compose homes and apply an explicit proxy address on reinstall when the existing file matches a Hack template. Show and confirm the Linux DNS plan on a terminal, or print pending steps in non-interactive mode. Check managed Mutagen and the global session mux before changing networks. Render shared proxy and logging files, ensure networks, check DNS, HTTPS and startup and record successful installation. Read-only Linux and macOS installation plans. Without Docker, check optional tools on both systems and ask before installing missing Homebrew packages. Migrating a restricted address when the setting is missing, custom files, backend activation and macOS proxy installation can transfer. |
 | Mixed | `global trust` | [global](../../src/commands/global.ts) | Linux preview, verified CA refresh, system trust instructions and confirmed commands, NSS updates and host bundles. Native and slim modes refuse trust changes. macOS previews compare the export and running Caddy before checking System keychain trust. Actual macOS trust setup can transfer. |
 | Mixed | `global dns preview`, `global dns activate`, `global dns deactivate` | [global](../../src/commands/global.ts) | Select the machine engine and suffix, handle usage and platform errors, check a scoped macOS preview and inspect the hack.local route and its shared HTTPS owner. Privileged activation, rollback, non-shared owners and live resolver verification can transfer. |
 | Mixed | `usage` | [usage](../../src/commands/usage.ts) | Project, service, container and host process samples, JSON and watch. Ambiguous project registrations, nonstandard Compose layouts and unsupported host command stores can transfer before sampling. |
 | Mixed | `projects prune` | [projects](../../src/commands/projects.ts) | Preview missing roots and worktrees. Recheck under the registry lock and verify orphan identities before asking Docker to remove containers. Standard releases handle automatic machine selection. A custom VM transport or unreadable engine settings can still transfer. |
-| Mixed | `use` | [use](../../src/commands/use.ts) | Native refusal before changing a remote, checkout target selection, active-copy checks and observed source labels for literal Compose projects. Dynamic names and unsupported project layouts can transfer. A save that needs the companion to update Git exclusions transfers before locking or inspecting services. Git discovery for `use` ignores the caller’s repository overrides for both service inspection and exclusions. A transfer keeps that checkout selection. Cancellation and later failures never trigger a retry. |
+| Mixed | `use` | [use](../../src/commands/use.ts) | Native refusal before changing a remote, checkout target selection, active-copy checks and observed source labels for literal Compose projects. Dynamic names and unsupported project layouts can transfer. Rust refreshes complete Git exclusion blocks. A save with unsupported exclusions transfers before locking or inspecting services. Git discovery for `use` ignores the caller’s repository overrides for both service inspection and exclusions. A transfer keeps that checkout selection. Cancellation and later failures never trigger a retry. |
 | Rust | `resources remove` | [resources](../../src/commands/resources.ts) | Review tokens, receipts, checkout history and reference checks. Removal repeats the checks under the project lock. |
 | Rust | `resources list` | [resources](../../src/commands/resources.ts) | Compose attachments, launch receipts, retained volumes and Native graph owners. Missing observations stay explicit. |
 | Mixed | `commands read`, `commands show`, `commands cancel` | [commands](../../src/commands/commands.ts) | Version 1 journals shared by detached Compose and Direct VM commands. Scoped reads, bounded capture, recovery, retention and verified cancellation. Unresolved project and instance selectors transfer. |
@@ -218,18 +219,27 @@ caches without replaying the launch when a reader stops.
 
 For local Compose startup, restart and one-off runs, Rust updates the
 selected checkout’s Git exclusions even when a hook exports paths for a
-different repository. Unsupported exclusion files still transfer before
-any project writes. For automatic linked starts and restarts, Rust reports
+different repository. Rust replaces an outdated block between the selected
+project's markers and preserves user lines, sibling projects and the file
+mode. If another Hack marker interrupts the block or the end marker is
+missing, Hack keeps the damaged lines and looks for the next complete block
+for that project. If none exists, it appends one. Older patterns can remain
+active. Unsupported file types can still transfer before any project writes.
+
+For automatic linked starts and restarts, Rust reports
 the selected instance once and warns about other active instances in the
 same checkout. JSON output stays on stdout. Explicit branch selection
 suppresses both notices. The standard release checks the same selection
 before dispatch when the project leaves its engine unset.
 
-For Compose-format projects, service environments on either engine and
-Direct VM hooks use the selected repository for shared and primary
-checkout keys. They recheck the key source before launch. Detached or
-ambiguous worktrees and projects nested below the repository root can
-still need the compatibility resolver.
+For Compose-format projects, service environments on either engine,
+Direct VM hooks and host commands use the selected repository for shared
+and primary checkout keys. A nested project can use the repository key
+without inheriting a parent project's local layers. Both engines and host
+commands use the selected checkout's Git index to distinguish a tracked
+`local` overlay from a private override. Hack rechecks the key source
+before launch. Detached or ambiguous worktrees, workspace sessions and
+some environment edits can still need the compatibility resolver.
 
 Startup resolves service references once, omits them from hooks and updates Caddy
 OAuth aliases conditionally. Finite Compose project hooks run outside the writer
@@ -396,8 +406,13 @@ Engine-bound generations with images, builds, source mounts or service aliases o
 default and named bridges support status, plain logs and JSON logs with a read
 lease. Saved HTTP routes require matching labels and ingress endpoints. Wide
 status lists all origins. Saved reads verify named volume ownership and retained
-creation times. Unfinished storage enrollment, other external networks and
-recovery can transfer.
+creation times. During a normal stop of the current generation, `ps` can
+report the draining services with `pending: true` under the existing writer.
+It pins the writer and receipt and never takes over the stop. If the stop
+finishes during inspection, the original pending snapshot is still valid
+only for that generation and its matching final receipt. This does not
+permit concurrent exec, logs or recovery. Unfinished storage enrollment,
+other external networks and recovery can transfer.
 
 Native JSON follow errors use stderr. Status and logs omit external answers. Loki,
 historical queries outside the supported window, unknown ownership and other
@@ -473,9 +488,21 @@ selection and the registry. Authored projects add configuration validation, key
 status and source size. Compose input on Native adds stored secret checks and
 static backend, retained data, emulation, settings, process and builder reports.
 
+On Linux, Rust also runs the full Compose audit outside a project while the
+Hack home is unused, which is the first `doctor` before global setup. An existing
+global config, registry, proxy, logging, daemon or managed tool transfers the
+audit before its first probe. Tool path overrides, an unusable `HOME` or `PATH`
+and login service inputs that Rust cannot read safely also transfer.
+
+With a Direct VM bundle on Linux, Rust runs the ordinary audit of an explicitly
+Native Compose-file project. It asks no runtime for setup, pool, builder or trust
+state, and reports unreadable project files as an incomplete review. A named
+runtime, candidate, release build, component override or `--fix` keeps its earlier
+owner.
+
 Captured source during preflight, advanced settings, custom transports, Compose
-machine and global checks, migrations, repairs and some project diagnostics can
-transfer.
+machine mode, the Compose audit of a configured home, migrations, repairs and
+some project diagnostics can transfer.
 
 ## Cross-cutting transfers
 

@@ -17,6 +17,16 @@ import {
   TTY_SUPERVISOR_ARGUMENT,
 } from "./src/lib/tty-supervisor.ts";
 
+if (process.env.HACK_CANDIDATE_LEASE_FD !== undefined) {
+  const lease = process.env.HACK_CANDIDATE_LEASE_FD;
+  Reflect.deleteProperty(process.env, "HACK_CANDIDATE_LEASE_FD");
+  const { retainCandidateLease } = await import("./src/lib/candidate-lease.ts");
+  if (!retainCandidateLease(lease)) {
+    process.stderr.write("Could not retain the candidate launch lock.\n");
+    process.exit(1);
+  }
+}
+
 if (Bun.argv[2] === NATIVE_DETACHED_OWNER_ARGUMENT) {
   process.exit(
     await runNativeDetachedOwner({

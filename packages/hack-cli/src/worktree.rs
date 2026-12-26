@@ -98,7 +98,7 @@ fn directory(path: &Path) -> Option<(u64, u64)> {
 #[derive(PartialEq, Eq)]
 enum Marker {
     File(u64, u64, i64, i64),
-    Directory(u64, u64, Option<(u64, u64, i64, i64)>),
+    Directory(u64, u64, Option<FileStamp>),
 }
 
 // A Git file can be retargeted in place. For a directory, check its
@@ -113,14 +113,21 @@ fn marker(root: &Path) -> Option<Marker> {
     if !m.is_dir() {
         return None;
     }
-    let index = match path.join("index").symlink_metadata() {
-        Ok(entry) if entry.is_file() => {
-            Some((entry.dev(), entry.ino(), entry.ctime(), entry.ctime_nsec()))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        _ => return None,
-    };
-    Some(Marker::Directory(m.dev(), m.ino(), index))
+    Some(Marker::Directory(m.dev(), m.ino(), index_stamp(&path)?))
+}
+
+type FileStamp = (u64, u64, i64, i64, u64);
+
+fn index_stamp(admin: &Path) -> Option<Option<FileStamp>> {
+    file_stamp(&admin.join("index"))
+}
+
+fn file_stamp(path: &Path) -> Option<Option<FileStamp>> {
+    match path.symlink_metadata() {
+        Ok(entry) if entry.is_file() => Some(Some(crate::inputs::identity(&entry))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(None),
+        _ => None,
+    }
 }
 
 fn identity(root: &Path, signal: &AtomicUsize) -> Option<Identity> {
@@ -179,6 +186,7 @@ pub fn enclosing(root: &Path) -> Option<Option<&Path>> {
 /// uses its own project prefix and the verified primary's common info dir.
 pub(crate) struct Repository {
     pub root: PathBuf,
+    project: PathBuf,
     id: Identity,
 }
 
@@ -187,10 +195,31 @@ impl Repository {
         &self.id.admin
     }
 
+    // A nested checkout created after selection must not redirect this project.
+    fn nearest(&self) -> bool {
+        self.project
+            .ancestors()
+            .take_while(|dir| *dir != self.root)
+            .all(|dir| crate::inputs::absent(&dir.join(".git")))
+    }
+
+    /// For a provider wait, only the enclosing directory's identity matters.
+    /// Layer selection checks any relevant index entry separately. Writers
+    /// and owners continue to use still_bound, including the index stamp.
+    pub(crate) fn primary_still_bound(&self) -> bool {
+        let git = self.root.join(".git");
+        self.id.admin == git
+            && self.id.common == git
+            && crate::inputs::absent(&git.join("commondir"))
+            && directory(&git) == Some(self.id.dirs[0])
+            && self.nearest()
+    }
+
     /// Repeat the filesystem portion of an earlier Git check while a
     /// registry lock is held. No external program runs in this section.
     pub(crate) fn still_bound(&self) -> bool {
-        marker(&self.root).as_ref() == Some(&self.id.marker)
+        self.nearest()
+            && marker(&self.root).as_ref() == Some(&self.id.marker)
             && directory(&self.id.admin) == Some(self.id.dirs[0])
             && directory(&self.id.common) == Some(self.id.dirs[1])
     }
@@ -200,8 +229,134 @@ impl Repository {
     }
 
     pub fn unchanged(&self, signal: &AtomicUsize) -> bool {
-        identity(&self.root, signal).is_some_and(|now| now == self.id)
+        identity(&self.root, signal).is_some_and(|now| now == self.id) && self.nearest()
     }
+}
+
+/// Validate a Git file once. Before a send or a host command, catch a
+/// nearer checkout or a changed return path without spawning Git.
+pub(crate) struct GitFileCheckout {
+    repository: Repository,
+    files: CheckoutFiles,
+}
+
+#[derive(PartialEq, Eq)]
+enum CheckoutFiles {
+    Linked {
+        gitdir: FileStamp,
+        commondir: FileStamp,
+    },
+    Separate {
+        config: FileStamp,
+        worktree: Option<FileStamp>,
+    },
+}
+
+impl CheckoutFiles {
+    fn inspect(id: &Identity) -> Option<Self> {
+        let admin = &id.admin;
+        if *admin == id.common {
+            Some(Self::Separate {
+                config: file_stamp(&admin.join("config"))??,
+                worktree: file_stamp(&admin.join("config.worktree"))?,
+            })
+        } else {
+            Some(Self::Linked {
+                gitdir: file_stamp(&admin.join("gitdir"))??,
+                commondir: file_stamp(&admin.join("commondir"))??,
+            })
+        }
+    }
+}
+
+impl GitFileCheckout {
+    pub(crate) fn inspect(root: &Path, project: &Path, signal: &AtomicUsize) -> Option<Self> {
+        if !project.starts_with(root) {
+            return None;
+        }
+        let id = identity(root, signal)?;
+        if !matches!(id.marker, Marker::File(..)) {
+            return None;
+        }
+        let files = CheckoutFiles::inspect(&id)?;
+        let id = if matches!(files, CheckoutFiles::Separate { .. }) {
+            // A top-level project already passed identity's top-level check.
+            // A nested project must also prove that the containing checkout
+            // is the intended owner of the separate Git directory.
+            if root != project {
+                // Git must point back at this checkout. With system and global
+                // config disabled by inspection(), and no includes, only config
+                // and an enabled config.worktree can supply the return path.
+                let target = git(
+                    root,
+                    &[
+                        "config",
+                        "--no-includes",
+                        "--null",
+                        "--get",
+                        "core.worktree",
+                    ],
+                    signal,
+                )?;
+                if id
+                    .admin
+                    .join(target.strip_suffix('\0')?)
+                    .canonicalize()
+                    .ok()?
+                    != root
+                {
+                    return None;
+                }
+            }
+            id
+        } else {
+            verified_link(root, id, signal)?.here
+        };
+        let repository = Repository {
+            root: root.into(),
+            project: project.into(),
+            id,
+        };
+        let binding = Self { repository, files };
+        binding.still_bound().then_some(binding)
+    }
+
+    pub(crate) fn still_bound(&self) -> bool {
+        self.repository.still_bound()
+            && CheckoutFiles::inspect(&self.repository.id).as_ref() == Some(&self.files)
+    }
+}
+
+/// A nested project needs the nearest repository and the role of one path.
+/// Other staged changes between probes do not change that role.
+#[derive(PartialEq, Eq)]
+pub(crate) struct LocalRole {
+    pub(crate) tracked: Option<bool>,
+    checkout: Option<(PathBuf, Identity)>,
+}
+
+pub(crate) fn project_local_role(root: &Path, signal: &AtomicUsize) -> Option<LocalRole> {
+    let Some(repo) = index_repository(root, signal)? else {
+        return Some(LocalRole {
+            tracked: None,
+            checkout: None,
+        });
+    };
+    // Pin the index for this one query, including a linked checkout's
+    // per-worktree index. Keep the Git directory identities across queries.
+    let index = index_stamp(repo.admin())?;
+    let tracked = local_index_entry(root, signal)?;
+    if !repo.unchanged(signal) || index_stamp(repo.admin())? != index {
+        return None;
+    }
+    let mut id = repo.id;
+    if let Marker::Directory(_, _, stamp) = &mut id.marker {
+        *stamp = None;
+    }
+    Some(LocalRole {
+        tracked: Some(tracked),
+        checkout: Some((repo.root, id)),
+    })
 }
 
 pub(crate) const DISCOVERY_OVERRIDES: [&str; 5] = [
@@ -219,26 +374,50 @@ pub(crate) fn repository(root: &Path, signal: &AtomicUsize) -> Option<Option<Rep
     {
         return None;
     }
-    selected_repository(root, signal)
+    let repo = selected_repository(root, signal)?;
+    // Editors and workspace ownership still require a top-level linked project.
+    if let Some(repo) = &repo
+        && repo.root != root
+        && repo.id.admin != repo.id.common
+    {
+        return None;
+    }
+    Some(repo)
 }
 
 /// Resolve only the selected checkout. Every Git probe uses inspection(),
 /// including linked worktree and common directory validation.
 pub(crate) fn selected_repository(root: &Path, signal: &AtomicUsize) -> Option<Option<Repository>> {
+    let repository = index_repository(root, signal)?;
+    if let Some(repo) = &repository
+        && repo.id.admin == repo.id.common
+        && repo.id.admin != repo.root.join(".git")
+    {
+        // A separate Git directory does not authorize shared keys or writes.
+        return None;
+    }
+    Some(repository)
+}
+
+/// Reading an index entry only needs the checkout identity. Keep this
+/// separate from permission to use files in its common directory.
+fn index_repository(root: &Path, signal: &AtomicUsize) -> Option<Option<Repository>> {
     for parent in root.ancestors() {
         let git = parent.join(".git");
         if !crate::inputs::absent(&git) {
             let id = identity(parent, signal)?;
-            if id.common != git || id.admin != git {
+            if id.admin != id.common {
                 let checkout = linked(parent, signal)??;
-                if parent != root || checkout.here != id || !checkout.unchanged(parent, signal) {
+                if checkout.here != id || !checkout.unchanged(parent, signal) {
                     return None;
                 }
             }
-            return Some(Some(Repository {
+            let repo = Repository {
                 root: parent.into(),
+                project: root.into(),
                 id,
-            }));
+            };
+            return repo.nearest().then_some(Some(repo));
         }
     }
     Some(None)
@@ -251,6 +430,11 @@ pub fn tracked_local(root: &Path, signal: &AtomicUsize) -> Option<Option<bool>> 
         return Some(None);
     }
     let before = identity(root, signal)?;
+    let tracked = local_index_entry(root, signal)?;
+    (identity(root, signal)? == before).then_some(Some(tracked))
+}
+
+fn local_index_entry(root: &Path, signal: &AtomicUsize) -> Option<bool> {
     let result = git(
         root,
         &[
@@ -264,12 +448,9 @@ pub fn tracked_local(root: &Path, signal: &AtomicUsize) -> Option<Option<bool>> 
         ],
         signal,
     )?;
-    if identity(root, signal)? != before {
-        return None;
-    }
     match result.as_str() {
-        "" => Some(Some(false)),
-        ".hack/hack.env.local.yaml\0" => Some(Some(true)),
+        "" => Some(false),
+        ".hack/hack.env.local.yaml\0" => Some(true),
         _ => None,
     }
 }
@@ -306,6 +487,10 @@ pub fn linked(root: &Path, signal: &AtomicUsize) -> Option<Option<Checkout>> {
     if here.admin == here.common {
         return Some(None);
     }
+    verified_link(root, here, signal).map(Some)
+}
+
+fn verified_link(root: &Path, here: Identity, signal: &AtomicUsize) -> Option<Checkout> {
     if here.common.file_name()? != ".git" || here.admin.parent()? != here.common.join("worktrees") {
         return None;
     }
@@ -321,12 +506,12 @@ pub fn linked(root: &Path, signal: &AtomicUsize) -> Option<Option<Checkout>> {
             return None;
         }
     }
-    Some(Some(Checkout {
+    Some(Checkout {
         primary,
         here,
         there,
         listing,
-    }))
+    })
 }
 
 impl Checkout {

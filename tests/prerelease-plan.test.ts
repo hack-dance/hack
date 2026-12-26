@@ -113,10 +113,12 @@ const jobNames = [
   "Candidate core (macos-latest)",
   "secret-scan",
   "runtime-images",
-  "docker-e2e shard 1/4",
-  "docker-e2e shard 2/4",
-  "docker-e2e shard 3/4",
-  "docker-e2e shard 4/4",
+  "docker-e2e shard 1/6",
+  "docker-e2e shard 2/6",
+  "docker-e2e shard 3/6",
+  "docker-e2e shard 4/6",
+  "docker-e2e shard 5/6",
+  "docker-e2e shard 6/6",
   "docker-e2e",
   "test shard 1/8",
   "test shard 2/8",
@@ -725,13 +727,16 @@ describe("prerelease decision boundary", () => {
       ).toThrow(`Exact-head CI job did not succeed: ${name}`);
     }
     // The docker-e2e fan-in alone is not enough: every shard must have succeeded.
-    expect(() =>
-      requireExactHeadCi({
-        run: ciRun,
-        jobs: jobs.filter((job) => job.name !== "docker-e2e shard 3/4"),
-        sourceRevision: sha,
-      })
-    ).toThrow("Exact-head CI job did not succeed: docker-e2e shard 3/4");
+    for (let shard = 1; shard <= 6; shard += 1) {
+      const name = `docker-e2e shard ${shard}/6`;
+      expect(() =>
+        requireExactHeadCi({
+          run: ciRun,
+          jobs: jobs.filter((job) => job.name !== name),
+          sourceRevision: sha,
+        })
+      ).toThrow(`Exact-head CI job did not succeed: ${name}`);
+    }
   });
 
   test.each([

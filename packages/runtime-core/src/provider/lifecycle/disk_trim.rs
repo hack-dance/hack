@@ -143,8 +143,11 @@ fn follow_schedule(candidate: &Candidate, root: &Path, started: Instant) -> bool
         }
         if now_unix_ms() >= due {
             match trim_scheduled(candidate) {
-                // Trimmed or dropped, which ends the schedule, or moved, which does not.
-                Ok(()) => continue,
+                Ok(()) => {
+                    if let Some(settled) = settled(root) {
+                        return settled;
+                    }
+                }
                 Err(error) if error.code == "provider_busy" && tries < LEASE_TRIES => tries += 1,
                 Err(_) => return false,
             }
@@ -154,12 +157,26 @@ fn follow_schedule(candidate: &Candidate, root: &Path, started: Instant) -> bool
     true
 }
 
+/// What an attempt left behind: `true` when the trim ran or was dropped, `None` when a
+/// cleanup moved it, and `false` when it is still due. The last one means that the record
+/// could not be written, for example on a full disk, and trying again would never end.
+fn settled(root: &Path) -> Option<bool> {
+    match ready_at(root) {
+        None => Some(true),
+        Some(at) if at <= now_unix_ms() => Some(false),
+        Some(_) => None,
+    }
+}
+
 /// When the scheduled trim may run: once it is due, and after a memory return that a last
 /// project's stop scheduled, which gives up on a busy lease sooner than this worker does.
 fn ready_at(root: &Path) -> Option<u64> {
     let due = scheduled(root)?;
     let grace = MEMORY_RETURN_GRACE.as_millis() as u64;
-    Some(memory_return::scheduled_due(root).map_or(due, |first| due.max(first + grace)))
+    Some(
+        memory_return::scheduled_due(root)
+            .map_or(due, |first| due.max(first.saturating_add(grace))),
+    )
 }
 
 /// Run the scheduled trim under a lease taken without waiting. The schedule is read again
@@ -601,6 +618,23 @@ mod tests {
             storage.before_removal(Some(Instant::now() + 10 * MEASURE_BUDGET));
             assert!(storage.load().unwrap().is_some());
         });
+    }
+
+    #[test]
+    fn a_worker_gives_up_when_its_attempt_could_not_be_recorded() {
+        let guest = Guest::new(1024 * MIB);
+        assert_eq!(settled(&guest.root), Some(true));
+        for (due, expected) in [(0, Some(false)), (now_unix_ms() + 3_600_000, None)] {
+            let record = Record {
+                version: VERSION,
+                owner: "pool".into(),
+                low_free_bytes: 0,
+                due_unix_ms: Some(due),
+                last_attempt: None,
+            };
+            replace_record(&guest.root, FILE, &record).unwrap();
+            assert_eq!(settled(&guest.root), expected);
+        }
     }
 
     #[test]

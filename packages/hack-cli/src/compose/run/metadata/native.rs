@@ -33,7 +33,11 @@ fn references_name(value: &Value) -> bool {
     }
 }
 
-fn sites(service: &mut Value, branch: Option<&Branch<'_>>) -> Option<(Vec<String>, bool)> {
+fn sites(
+    service: &mut Value,
+    branch: Option<&Branch<'_>>,
+    local: Option<(&str, &str)>,
+) -> Option<(Vec<String>, bool)> {
     let all = labels(service, false)?;
     let upstream = all.iter().any(|(name, _)| *name == "caddy.reverse_proxy");
     let mut caddy = all.iter().filter(|(name, _)| *name == "caddy");
@@ -61,12 +65,30 @@ fn sites(service: &mut Value, branch: Option<&Branch<'_>>) -> Option<(Vec<String
             None => host,
         });
     }
-    if branch.is_some() {
-        let joined = hosts
+    // Append to the reviewed label, leaving the primary URL and OAuth
+    // identity in declaration order. Never replace an explicit eighth name.
+    let before = hosts.len();
+    if upstream
+        && hosts.len() < 8
+        && let Some((key, dev)) = local
+        && hosts
             .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
+            .any(|h| h == dev || h.strip_suffix(dev).is_some_and(|p| p.ends_with('.')))
+        && let Some(name) = hack_runtime_core::project::localhost::alias(key, dev)
+    {
+        hosts.insert(name);
+    }
+    if branch.is_some() || hosts.len() != before {
+        let joined = if branch.is_some() {
+            hosts
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            // Retain invalid or duplicate input for the runtime to reject.
+            format!("{sites}, {}", hosts.last()?)
+        };
         let target = service.get_mut("labels")?;
         if let Some(map) = target.as_mapping_mut() {
             *map.get_mut("caddy")? = Value::String(joined);
@@ -100,9 +122,17 @@ impl NativeIdentity<'_> {
             None => None,
         };
         let mut result = vec![];
+        let dev = match &branch {
+            Some(b) => b.host(&hosts.dev)?,
+            None => hosts.dev.to_ascii_lowercase(),
+        };
         for (key, service) in doc.get_mut("services")?.as_mapping_mut()? {
             let name = key.as_str()?;
-            let (names, _) = sites(service, branch.as_ref())?;
+            let (names, _) = sites(
+                service,
+                branch.as_ref(),
+                self.https.map(|_| (name, dev.as_str())),
+            )?;
             let labels = labels(service, false)?;
             for host in names {
                 let url = match self.https {
@@ -115,6 +145,7 @@ impl NativeIdentity<'_> {
                     dev: hosts.dev.clone(),
                     upstream: ports::upstream(&labels, &host),
                     notice: None,
+                    local: None,
                 });
             }
         }
@@ -166,7 +197,11 @@ impl NativeIdentity<'_> {
         // Keep service order stable in the JSON value exposed to workloads.
         for (key, service) in services.iter_mut() {
             let key = key.as_str()?;
-            let (names, upstream) = sites(service, branch.as_ref())?;
+            let (mut names, upstream) = sites(
+                service,
+                branch.as_ref(),
+                self.https.map(|_| (key, metadata.hosts.dev.as_str())),
+            )?;
             if !names.is_empty() {
                 metadata.services.insert(
                     key,
@@ -175,6 +210,8 @@ impl NativeIdentity<'_> {
                     },
                 );
                 if upstream {
+                    // The runtime compares canonical sets, not display order.
+                    names.sort();
                     routes.insert(key.to_owned(), names);
                 }
             }

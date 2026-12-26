@@ -334,8 +334,8 @@ fn origin_hostname(origin: &str) -> Result<&str, CandidateError> {
 /// graph publishes: exactly one `routes.http` entry, on the project hostname,
 /// to a plain-HTTP port of a selected service, on an HTTPS origin with the
 /// default port. With `oauth.enabled` the route also has the alias origin the
-/// compiler derives (HACK-3048), so its hostnames are the project host and
-/// the alias host, sorted; see [`derived_alias_origin`].
+/// compiler derives (HACK-3048). Managed dev origins also publish a service
+/// hostname under localhost. Keep all names sorted. See [`derived_alias_origin`].
 ///
 /// A branch instance (HACK-3048) has the same shape on its own hosts: the
 /// compiler qualifies the project origin and the derived alias with the
@@ -398,11 +398,19 @@ pub fn route_intent(
     }
     let alias = derived_alias_origin(plan, resolution, resolved)?;
     // Sorted and distinct, as the publication and the frontend require them.
-    let hostnames: BTreeSet<String> = [Some(resolved.origin.as_str()), alias]
+    let mut hostnames: BTreeSet<String> = [Some(resolved.origin.as_str()), alias]
         .into_iter()
         .flatten()
         .map(|origin| origin_hostname(origin).map(str::to_owned))
         .collect::<Result<_, _>>()?;
+    if hostnames.contains("localhost") {
+        return Err(refused());
+    }
+    if let Some(local) =
+        super::localhost::alias(&resolved.service, origin_hostname(&resolved.origin)?)
+    {
+        hostnames.insert(local);
+    }
     Ok(Some(RouteIntent {
         service: resolved.service.clone(),
         routing: super::RoutingPlan {

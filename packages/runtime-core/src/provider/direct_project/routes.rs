@@ -202,6 +202,10 @@ fn owner(candidate: &Candidate, namespace: &str) -> Result<Owner, CandidateError
     Ok(owner)
 }
 
+pub(crate) fn claimed_names(candidate: &Candidate) -> Result<Vec<String>, CandidateError> {
+    Ok(load(candidate)?.into_keys().collect())
+}
+
 pub(crate) fn lookup(candidate: &Candidate, value: &str) -> Result<Value, CandidateError> {
     let name = publication::normalize_hostname(value)?;
     let claims = load(candidate)?;

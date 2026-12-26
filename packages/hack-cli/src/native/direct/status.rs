@@ -171,6 +171,13 @@ impl Status {
     }
 
     #[cfg(direct_authored)]
+    pub(super) fn owns_alias(&self, site: &crate::config::routes::Endpoint, alias: &str) -> bool {
+        self.routes.iter().any(|route| {
+            route.service == site.service && route.target == site.target && route.hostname == alias
+        })
+    }
+
+    #[cfg(direct_authored)]
     pub(super) fn serves(
         &self,
         client: &super::Client<'_>,
@@ -553,7 +560,7 @@ impl Report {
             service,
             serving,
             direct,
-            backend: crate::routes::Backend::Native(&site.dev),
+            backend: crate::routes::Backend::Native(&site.dev, None),
         }
     }
 }
@@ -594,6 +601,15 @@ impl Report {
             if !live {
                 result.serving = Some(false);
                 result.direct = None;
+            } else if let Some(local) = site.local.as_deref()
+                && self.routes.iter().any(|route| {
+                    route.hostname == local
+                        && Some(route.service.as_str()) == site.service.as_deref()
+                        && site.upstream.as_ref()
+                            == Some(&crate::compose::ports::Upstream::http(route.target))
+                })
+            {
+                result.backend = crate::routes::Backend::Native(&site.dev, Some(local));
             }
         }
         result
@@ -618,6 +634,7 @@ mod route_tests {
             dev: "shop.test".into(),
             upstream: Some(Upstream::http(8080)),
             notice: None,
+            local: None,
         };
         assert!(compose_binding(&routes, &site, 9443));
         assert!(!compose_binding(&routes, &site, 443));

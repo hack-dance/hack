@@ -58,7 +58,7 @@ impl Status {
                         service: Some(&item.service),
                         serving: Some(item.state == "running"),
                         direct: None,
-                        backend: Backend::Native(parsed.host_str()?),
+                        backend: Backend::Native(parsed.host_str()?, None),
                     },
                     signal,
                 )?);
@@ -85,7 +85,7 @@ impl Status {
                         service: Some(&site.service),
                         serving,
                         direct: None,
-                        backend: Backend::Native(&site.dev),
+                        backend: Backend::Native(&site.dev, None),
                     },
                     signal,
                 )?);

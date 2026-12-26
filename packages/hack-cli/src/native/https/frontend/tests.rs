@@ -81,7 +81,7 @@ fn isolated_tls_requires_the_upstream_response_and_never_forwards_the_nonce() {
         }
         thread::sleep(Duration::from_millis(20));
     };
-    let host = "fixture.hack.test";
+    let host = "web.fixture.localhost";
     let mut authorized = false;
     for status in [404, 503] {
         let mut delivered = false;
@@ -138,4 +138,54 @@ fn isolated_tls_requires_the_upstream_response_and_never_forwards_the_nonce() {
             .verify(host, port, until, |_| Some(()), || false)
             .is_none()
     );
+
+    // Run the bare origin and hostile requests through the actual TLS
+    // listener, including Caddy's Host parsing and forward-header handling.
+    let mut indexed = 0;
+    for (headers, allowed) in [
+        (
+            format!("Host: localhost:{port}\r\nX-Hack-HTTPS-Port: 1"),
+            true,
+        ),
+        (format!("Host: {host}:{port}"), false),
+        (
+            "Host: evil.example\r\nX-Forwarded-Host: localhost".into(),
+            false,
+        ),
+        (
+            "Host: localhost\r\nForwarded: host=evil.example".into(),
+            false,
+        ),
+        (
+            "Host: localhost\r\nX-Forwarded-Host: localhost".into(),
+            false,
+        ),
+        ("Host: localhost\r\nHost: localhost".into(), false),
+    ] {
+        let status = thread::scope(|scope| {
+            let probe = scope.spawn(|| trust.index_status(port, &headers, until));
+            while !probe.is_finished() {
+                assert!(Instant::now() < until);
+                if let Ok((mut peer, _)) = lookup.accept() {
+                    let line = request(&mut peer, until);
+                    if !line.starts_with("get /ask?domain=localhost ") {
+                        assert!(allowed && line.starts_with("get /projects "));
+                        assert!(line.contains(&format!("\r\nhost: localhost:{port}\r\n")));
+                        assert!(line.contains(&format!("\r\nx-hack-https-port: {port}\r\n")));
+                        assert!(!line.contains("x-forwarded-host:"));
+                        indexed += 1;
+                    }
+                    peer.write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .unwrap();
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            probe.join().unwrap().expect("HTTP status")
+        });
+        assert_eq!(status == 200, allowed);
+        assert!(allowed || (400..500).contains(&status));
+    }
+    assert_eq!(indexed, 1);
 }

@@ -87,6 +87,26 @@ fn container(address: &str) -> bool {
 }
 
 impl Lookup {
+    /// Only a definitive miss may select a second, already published
+    /// origin. A timeout or an unexpected answer keeps its diagnostic.
+    pub fn fallback(
+        &self,
+        backend: Backend<'_>,
+        serving: Option<bool>,
+        port: Option<u16>,
+    ) -> Option<String> {
+        let Backend::Native(_, Some(alias)) = backend else {
+            return None;
+        };
+        if !matches!(self, Self::Missing) || serving != Some(true) {
+            return None;
+        }
+        Some(match port {
+            None | Some(443) => format!("https://{alias}"),
+            Some(port) => format!("https://{alias}:{port}"),
+        })
+    }
+
     pub fn needs_proxy(&self) -> bool {
         matches!(self,Self::Found(v) if v.len()<=16 && v.iter().all(|addr|loopback(addr)))
     }
@@ -99,7 +119,7 @@ impl Lookup {
             Self::Missing => ("unconfigured", None),
             Self::Found(all)
                 if all.iter().all(|addr| match backend {
-                    Backend::Native(_) => addr == "127.0.0.1",
+                    Backend::Native(..) => addr == "127.0.0.1",
                     Backend::Compose(proxy) => {
                         loopback(addr) || proxy.map_or_else(|| container(addr), |ip| ip == addr)
                     }
@@ -115,6 +135,42 @@ impl Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_dns_uses_only_the_live_native_alias_and_listener_port() {
+        let native = Backend::Native("shop.hack.local", Some("web.shop.localhost"));
+        for (port, expected) in [
+            (Some(18443), "https://web.shop.localhost:18443"),
+            (Some(9443), "https://web.shop.localhost:9443"),
+            (None, "https://web.shop.localhost"),
+        ] {
+            assert_eq!(
+                Lookup::Missing
+                    .fallback(native, Some(true), port)
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        for lookup in [
+            Lookup::Unknown,
+            Lookup::Found(vec!["127.0.0.1".into()]),
+            Lookup::Found(vec!["192.0.2.1".into()]),
+        ] {
+            assert!(lookup.fallback(native, Some(true), None).is_none());
+        }
+        for backend in [
+            Backend::Native("shop.hack.local", None),
+            Backend::Compose(None),
+        ] {
+            assert!(
+                Lookup::Missing
+                    .fallback(backend, Some(true), None)
+                    .is_none()
+            );
+        }
+        for state in [None, Some(false)] {
+            assert!(Lookup::Missing.fallback(native, state, None).is_none());
+        }
+    }
     #[test]
     fn resolver_answers_preserve_order_and_reject_partial_agreement() {
         let response = parse(

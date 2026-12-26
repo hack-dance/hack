@@ -1149,7 +1149,7 @@ fn one_project_hostname_route_lowers_to_the_compose_routing_shape() {
         Some(RouteIntent {
             service: "web".into(),
             routing: crate::project::RoutingPlan {
-                hostnames: vec!["fixture.hack.local".into()],
+                hostnames: vec!["fixture.hack.local".into(), "web.fixture.localhost".into()],
                 port: 80,
             },
         })
@@ -1166,7 +1166,7 @@ fn one_project_hostname_route_lowers_to_the_compose_routing_shape() {
 }
 
 #[test]
-fn the_alias_derived_from_oauth_is_the_second_host_of_the_route() {
+fn the_alias_derived_from_oauth_is_published_alongside_dev_and_localhost() {
     // HACK-3048: the project host and the derived alias host, sorted.
     let aliased = route(&routed(json!({"oauth":{"enabled":true}})))
         .unwrap()
@@ -1177,7 +1177,8 @@ fn the_alias_derived_from_oauth_is_the_second_host_of_the_route() {
         aliased.routing.hostnames,
         vec![
             "fixture.hack.gy".to_owned(),
-            "fixture.hack.local".to_owned()
+            "fixture.hack.local".to_owned(),
+            "web.fixture.localhost".to_owned()
         ]
     );
     // Another alias suffix is still the one derived alias.
@@ -1189,14 +1190,18 @@ fn the_alias_derived_from_oauth_is_the_second_host_of_the_route() {
             .hostnames,
         vec![
             "fixture.hack.dev".to_owned(),
-            "fixture.hack.local".to_owned()
+            "fixture.hack.local".to_owned(),
+            "web.fixture.localhost".to_owned()
         ]
     );
     // `oauth` that is off, or absent, derives nothing.
     for extra in [json!({"oauth":{"enabled":false}}), json!({"oauth":{}})] {
         assert_eq!(
             route(&routed(extra)).unwrap().unwrap().routing.hostnames,
-            vec!["fixture.hack.local".to_owned()]
+            vec![
+                "fixture.hack.local".to_owned(),
+                "web.fixture.localhost".to_owned()
+            ]
         );
     }
     // An alias equal to the project origin is the same host, claimed once.
@@ -1234,7 +1239,7 @@ fn a_derived_alias_is_bound_to_the_authored_plan_and_to_the_route() {
             .routing
             .hostnames
             .len(),
-        2
+        3
     );
     // A plan without oauth never takes an alias from another resolution.
     assert_eq!(
@@ -1250,7 +1255,10 @@ fn a_derived_alias_is_bound_to_the_authored_plan_and_to_the_route() {
             .unwrap()
             .routing
             .hostnames,
-        vec!["fixture.hack.local".to_owned()]
+        vec![
+            "fixture.hack.local".to_owned(),
+            "web.fixture.localhost".to_owned()
+        ]
     );
 }
 
@@ -1308,7 +1316,10 @@ fn a_branch_instance_routes_on_its_own_branch_qualified_hosts() {
         Some(RouteIntent {
             service: "web".into(),
             routing: crate::project::RoutingPlan {
-                hostnames: vec!["feature-one.fixture.hack.local".into()],
+                hostnames: vec![
+                    "feature-one.fixture.hack.local".into(),
+                    "web.feature-one.fixture.localhost".into()
+                ],
                 port: 80,
             },
         })
@@ -1322,12 +1333,13 @@ fn a_branch_instance_routes_on_its_own_branch_qualified_hosts() {
         hosts(&routed(json!({"dev_host":"web.example.test"}))),
         vec!["feature-one.web.example.test".to_owned()]
     );
-    // The derived OAuth alias is qualified too: two hosts, neither the base's.
+    // The derived OAuth alias is qualified too: none of these hosts belong to the base.
     assert_eq!(
         hosts(&routed(json!({"oauth":{"enabled":true}}))),
         vec![
             "feature-one.fixture.hack.gy".to_owned(),
-            "feature-one.fixture.hack.local".to_owned()
+            "feature-one.fixture.hack.local".to_owned(),
+            "web.feature-one.fixture.localhost".to_owned()
         ]
     );
     // A pinned routes.origin stays pinned for every instance, as on Compose.
@@ -1383,11 +1395,17 @@ fn a_branch_resolution_never_admits_another_instance_hosts() {
     };
     assert_eq!(
         host(&base, &base_resolution),
-        vec!["fixture.hack.local".to_owned()]
+        vec![
+            "fixture.hack.local".to_owned(),
+            "web.fixture.localhost".to_owned()
+        ]
     );
     assert_eq!(
         host(&branched, &branch_resolution),
-        vec!["feature-one.fixture.hack.local".to_owned()]
+        vec![
+            "feature-one.fixture.hack.local".to_owned(),
+            "web.feature-one.fixture.localhost".to_owned()
+        ]
     );
     // Each resolution names its own instance.
     assert_eq!(base_resolution.as_deref().unwrap().branch, None);
@@ -1522,7 +1540,8 @@ fn only_a_publishing_owner_admits_the_supported_route_into_native_inputs() {
         with_alias.route.as_ref().unwrap().routing.hostnames,
         vec![
             "fixture.hack.gy".to_owned(),
-            "fixture.hack.local".to_owned()
+            "fixture.hack.local".to_owned(),
+            "web.fixture.localhost".to_owned()
         ]
     );
     assert_ne!(with_alias.review_identity(), inputs.review_identity());
@@ -1773,7 +1792,10 @@ fn default_init_plain_node_project_passes_native_plan_review() {
     );
     assert_eq!(
         reviewed.route.as_ref().unwrap().routing.hostnames,
-        vec!["node-demo.hack.local".to_owned()]
+        vec![
+            "node-demo.hack.local".to_owned(),
+            "node-demo.node-demo.localhost".to_owned()
+        ]
     );
     reviewed.pin_images(&pin).unwrap();
     assert_eq!(
@@ -1791,6 +1813,7 @@ fn default_init_plain_node_project_passes_native_plan_review() {
         vec![
             "node-demo.hack.gy".to_owned(),
             "node-demo.hack.local".to_owned(),
+            "node-demo.node-demo.localhost".to_owned()
         ]
     );
     oauth_reviewed.pin_images(&pin).unwrap();

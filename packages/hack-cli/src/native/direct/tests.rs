@@ -615,6 +615,7 @@ fn opening_a_site_uses_observed_publications_for_only_the_selected_service() {
         dev: "web.hack.test".into(),
         upstream: None,
         notice: None,
+        local: None,
     };
     let status: status::Status = serde_json::from_value(view()).unwrap();
     status.check(&run).unwrap();

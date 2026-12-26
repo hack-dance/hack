@@ -90,7 +90,7 @@ pub(crate) fn declaration(value: Option<&Value>) -> Result<Option<Declaration>, 
     for host in routing.get("caddy").ok_or_else(refused)?.split(',') {
         let host =
             crate::provider::publication::normalize_hostname(host.trim()).map_err(|_| refused())?;
-        if !hosts.insert(host) || hosts.len() > 8 {
+        if (!inert && host == "localhost") || !hosts.insert(host) || hosts.len() > 8 {
             return Err(refused());
         }
     }
@@ -253,6 +253,7 @@ mod tests {
         for hosts in [
             "",
             "x.example,",
+            "LOCALHOST.",
             "x.example,X.EXAMPLE.",
             "*.example",
             "https://x.example",

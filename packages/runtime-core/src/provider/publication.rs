@@ -1204,6 +1204,15 @@ pub(super) fn check_hostname_change(
     Ok(())
 }
 
+/// Snapshot for discovery only. Each name still needs a live lookup.
+pub(super) fn claimed_names(c: &Candidate) -> Result<Vec<String>, CandidateError> {
+    let owner = state::Owner::load(c)?;
+    Ok(load_registry(c, &owner.token, RegistryRead::Committed)?
+        .into_values()
+        .flat_map(|entry| entry.hostnames)
+        .collect())
+}
+
 /// Durable claims only: consumers must independently verify live publication readiness.
 pub fn inspect_claims(c: &Candidate) -> Result<serde_json::Value, CandidateError> {
     let _lock = state::Lock::acquire(&c.state_root.join("run/smolvm"))?;

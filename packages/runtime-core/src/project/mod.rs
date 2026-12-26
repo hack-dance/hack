@@ -10,6 +10,7 @@ mod generated;
 mod hostname_change;
 pub mod inputs;
 pub mod live_source;
+pub mod localhost;
 #[cfg(feature = "native-config-plan")]
 pub mod native;
 pub(crate) mod private_files;

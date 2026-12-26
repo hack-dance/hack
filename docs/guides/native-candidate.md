@@ -1978,6 +1978,12 @@ The byte count measures guest free space gained during reclaim. Host allocation
 can fall by a different amount. A failed or interrupted trim does not undo
 reclaim. The automatic `--best-effort` path does not trim.
 
+Hack also trims without being asked when free guest space has grown by at least
+256 MiB since the last trim: after a cleanup removes containers, volumes or images,
+and in `runtime down` before the pool stops. Each trim has a 30-second limit, and a
+trim that fails or times out never fails the cleanup or the stop. Hack never trims on a
+timer or while a project starts.
+
 ### Network tool packages
 
 Before startup, network-tool preparation additionally requires all four pinned

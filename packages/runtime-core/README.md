@@ -1876,12 +1876,14 @@ known points, each under its verified operation lease:
 - `runtime down`, right before the guest stops.
 
 The last two trim only when free guest space has grown by at least 256 MiB over the
-lowest value seen since the last trim. `run/smolvm/disk-trim.json` keeps that value and
-the last trim's duration and error code. A cleanup never trims under its own lease,
-because its caller may still owe a reply: it starts a detached
-`--internal-disk-trim-worker`, which waits 20 seconds and then trims under a separate
-lease. It retries a busy lease for about 10 seconds, then leaves the trim to the next
-cleanup or the stop. A project start only records free space; it never schedules a trim.
+lowest value seen since the last trim. `run/smolvm/disk-trim.json` keeps that value, a
+scheduled trim, and the last trim's duration and error code. A cleanup never trims under
+its own lease, because its caller may still owe a reply. It schedules the trim and starts
+a detached `--internal-disk-trim-worker`, which trims under a separate lease 20 seconds
+after the last such cleanup, and after any scheduled memory return. Like a scheduled
+memory return, the trim is cancelled when a project start or other work begins, or when
+the pool stops; a running image build also prevents it. The freed space stays on record,
+so the next cleanup that removes something, or the stop, trims instead.
 
 Each trim runs `sync`, because ext4 discards removed blocks only after its journal
 commits, then `fstrim /storage`. The free-space reading and the trim share one 30-second

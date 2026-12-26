@@ -8,8 +8,10 @@
 //!
 //! - after a cleanup connection that removed something. The connection only schedules it
 //!   (`OwnedGuest::drop`): its caller may still owe a client a reply, and other projects may
-//!   be waiting for its lease. A detached worker trims [`SETTLE`] later under a lease of its
-//!   own, which it takes only when free. A connection that starts work never schedules one;
+//!   be waiting for its lease. A detached worker trims once [`SETTLE`] has passed since the
+//!   last such cleanup, under a lease of its own that it takes only when free. As with a
+//!   scheduled memory return, a start or any other work-admitting connection cancels it, and
+//!   an image build prevents it; the next cleanup or the stop then trims;
 //! - in `runtime down`, right before the guest stops, under the stop's own lease.
 //!
 //! The low mark, not the free space right after the last trim, is what growth is measured
@@ -22,12 +24,12 @@
 //! same boot; only the stop retries it. Nothing here runs periodically: automatic disk trim
 //! stays off (`SMOLVM_DISK_TRIM=0`).
 use super::{
-    super::{
-        engine::Engine,
-        image_build::{STORAGE_AVAILABLE_SCRIPT, parse_storage_available},
+    super::image_build::{
+        STORAGE_AVAILABLE_SCRIPT, parse_storage_available, require_no_active_build,
     },
+    OwnedGuest,
     guest_memory_peak::replace_record,
-    memory_return::try_acquire_worker_lock,
+    memory_return::{self, now_unix_ms, try_acquire_worker_lock},
     root,
     state::{self, Owner},
 };
@@ -50,12 +52,16 @@ const MEASURE_BUDGET: Duration = Duration::from_secs(2);
 /// ext4 counts a removed file's blocks as free at once but discards them only after the
 /// journal commits, so a trim right after a removal must `sync` first.
 const TRIM_SCRIPT: &str = "sync\nfstrim /storage";
-/// How long the worker waits before it trims: past the rest of the command that removed
-/// something, and past the 15-second memory return that a last project's stop schedules.
+/// How long the pool must go without another storage-freeing cleanup or new work before the
+/// worker trims.
 const SETTLE: Duration = Duration::from_secs(20);
-/// Tries, one second apart, for a lease that another operation holds. After that the next
+/// How often the worker looks whether its trim was cancelled, moved or became due.
+const POLL: Duration = Duration::from_millis(500);
+/// Tries, one [`POLL`] apart, for a lease that another operation holds. After that the next
 /// cleanup or the stop trims.
-const LEASE_TRIES: u32 = 10;
+const LEASE_TRIES: u32 = 20;
+/// Hard cap on one worker's lifetime.
+const MAX_WORKER_LIFE: Duration = Duration::from_secs(600);
 /// The hidden argument that starts [`run_disk_trim_worker`].
 #[cfg(not(test))]
 const WORKER: &str = "--internal-disk-trim-worker";
@@ -75,38 +81,106 @@ pub(in crate::provider) fn frees_storage(method: &Method, path: &str) -> bool {
     }
 }
 
-/// Start the detached worker that trims once the caller's lease is long released.
-pub(super) fn schedule(candidate: &Candidate) {
+/// Start the detached worker for a trim that [`Storage::schedule_if_due`] scheduled.
+pub(super) fn start_worker(candidate: &Candidate) {
     #[cfg(not(test))]
     super::memory_return::spawn_worker(candidate, WORKER);
     #[cfg(test)]
-    super::super::engine::fixture::trim_scheduled(candidate);
+    super::super::engine::fixture::trim_worker_started(candidate);
 }
 
-/// Entry point for `--internal-disk-trim-worker <candidate-root>`. One worker runs per
-/// home; a pool that stopped meanwhile has already been trimmed by its stop.
-pub fn run_disk_trim_worker(candidate: &Candidate) {
-    let Some(_worker) = try_acquire_worker_lock(&root(candidate), WORKER_LOCK_FILE) else {
-        return;
-    };
-    std::thread::sleep(SETTLE);
-    for _ in 0..LEASE_TRIES {
-        match trim_scheduled(candidate) {
-            Err(error) if error.code == "provider_busy" => {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            _ => return,
-        }
+/// Forget a scheduled trim, because work or a stop begins. The caller holds the operation
+/// lease. The freed space stays on record for the next cleanup or the stop.
+pub(super) fn cancel(root: &Path) {
+    if let Ok(Some(mut record)) = load(root)
+        && record.due_unix_ms.take().is_some()
+    {
+        let _ = replace_record(root, FILE, &record);
     }
 }
 
-/// Trim once if it is still due, under a lease taken without waiting.
+/// When the scheduled trim is due, if there is one.
+pub(super) fn scheduled(root: &Path) -> Option<u64> {
+    load(root).ok()??.due_unix_ms
+}
+
+/// Entry point for `--internal-disk-trim-worker <candidate-root>`. One worker runs per home
+/// and follows the schedule until it trims, or the trim is cancelled or given up.
+pub fn run_disk_trim_worker(candidate: &Candidate) {
+    let root = root(candidate);
+    let started = Instant::now();
+    // Checked again after each release: a cleanup may have scheduled a trim whose own
+    // worker found the lock still held.
+    while scheduled(&root).is_some() {
+        let Some(worker) = try_acquire_worker_lock(&root, WORKER_LOCK_FILE) else {
+            return;
+        };
+        if !follow_schedule(candidate, &root, started) {
+            return;
+        }
+        drop(worker);
+    }
+}
+
+/// `false` when the worker gives up a trim that is still scheduled.
+fn follow_schedule(candidate: &Candidate, root: &Path, started: Instant) -> bool {
+    let mut tries = 0;
+    while let Some(due) = scheduled(root) {
+        if started.elapsed() >= MAX_WORKER_LIFE {
+            return false;
+        }
+        // A last project's stop also schedules a memory return, which gives up on a busy
+        // lease sooner than this does; it goes first.
+        if now_unix_ms() >= due && !memory_return::scheduled(root) {
+            match trim_scheduled(candidate) {
+                Ok(()) => return true,
+                Err(error) if error.code == "provider_busy" && tries < LEASE_TRIES => tries += 1,
+                Err(_) => return false,
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+    true
+}
+
+/// Run the scheduled trim under a lease taken without waiting. Under that lease it is
+/// dropped if it was cancelled meanwhile or an image build is running.
 pub(in crate::provider) fn trim_scheduled(candidate: &Candidate) -> Result<(), CandidateError> {
-    let engine = Engine::connect_cleanup(candidate)?;
-    engine
-        .guest()
-        .with_storage(|storage| storage.trim_if_due(false));
+    let trim = |guest: &OwnedGuest<'_>| {
+        let root = root(candidate);
+        if scheduled(&root).is_some() {
+            if require_no_active_build(candidate).is_ok() {
+                guest.with_storage(|storage| storage.trim_if_due(false));
+            }
+            cancel(&root);
+        }
+    };
+    #[cfg(test)]
+    if super::super::engine::fixture::active(candidate) {
+        trim(super::super::engine::Engine::connect_cleanup(candidate)?.guest());
+        return Ok(());
+    }
+    // The guest connection only: an engine check could hold the lease past `TRIM_BUDGET`.
+    trim(&OwnedGuest::connect_cleanup(candidate)?);
     Ok(())
+}
+
+/// The home's record. Absent or undecodable is `None`; a file that is not safely this
+/// user's own is an error.
+fn load(root: &Path) -> Result<Option<Record>, CandidateError> {
+    let path = root.join(FILE);
+    if let Err(error) = std::fs::symlink_metadata(&path) {
+        return if error.kind() == std::io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(state::io(error))
+        };
+    }
+    match state::read_bounded::<Record>(&path, MAX_RECORD_BYTES) {
+        Ok(record) => Ok((record.version == VERSION).then_some(record)),
+        Err(error) if error.code == "invalid_receipt" => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -116,6 +190,9 @@ struct Record {
     /// The pool incarnation the mark belongs to; another pool's record is ignored.
     owner: String,
     low_free_bytes: u64,
+    /// When the worker may trim; absent when no trim is scheduled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    due_unix_ms: Option<u64>,
     last_attempt: Option<Attempt>,
 }
 
@@ -166,10 +243,18 @@ impl<'a> Storage<'a> {
         }
     }
 
-    /// Whether a removal should schedule a trim: enough space was freed, and no trim has
-    /// failed in this boot.
-    pub(super) fn trim_is_due(&self) -> bool {
-        self.due(false, Instant::now() + MEASURE_BUDGET).is_some()
+    /// After a removal, schedule a trim or move the scheduled one, if enough space was freed
+    /// and no trim has failed in this boot. The caller then starts the worker.
+    pub(super) fn schedule_if_due(&self) -> bool {
+        if self.due(false, Instant::now() + MEASURE_BUDGET).is_none() {
+            return false;
+        }
+        let Ok(Some(mut record)) = self.load() else {
+            return false;
+        };
+        record.due_unix_ms = Some(now_unix_ms() + SETTLE.as_millis() as u64);
+        self.save(&record);
+        true
     }
 
     /// Trim before the pool stops if enough space was freed.
@@ -220,6 +305,7 @@ impl<'a> Storage<'a> {
                     version: VERSION,
                     owner: self.owner.to_owned(),
                     low_free_bytes,
+                    due_unix_ms: None,
                     last_attempt: Some(Attempt {
                         boot_id: self.boot_id.to_owned(),
                         milliseconds,
@@ -244,6 +330,7 @@ impl<'a> Storage<'a> {
             version: VERSION,
             owner: self.owner.to_owned(),
             low_free_bytes: free,
+            due_unix_ms: None,
             last_attempt: None,
         });
         record.low_free_bytes = record.low_free_bytes.min(free);
@@ -257,21 +344,7 @@ impl<'a> Storage<'a> {
     /// be replaced. A symlink, a file with another link or one that is not private to this
     /// user is an error, and is left in place.
     fn load(&self) -> Result<Option<Record>, CandidateError> {
-        let path = self.root.join(FILE);
-        if let Err(error) = std::fs::symlink_metadata(&path) {
-            return if error.kind() == std::io::ErrorKind::NotFound {
-                Ok(None)
-            } else {
-                Err(state::io(error))
-            };
-        }
-        match state::read_bounded::<Record>(&path, MAX_RECORD_BYTES) {
-            Ok(record) => {
-                Ok((record.version == VERSION && record.owner == self.owner).then_some(record))
-            }
-            Err(error) if error.code == "invalid_receipt" => Ok(None),
-            Err(error) => Err(error),
-        }
+        Ok(load(self.root)?.filter(|record| record.owner == self.owner))
     }
 
     fn save(&self, record: &Record) {
@@ -334,9 +407,11 @@ mod tests {
             self.with("pool", |storage| {
                 storage.before_removal(None);
                 self.free.set(self.free.get() + bytes);
-                if storage.trim_is_due() {
+                if storage.schedule_if_due() {
+                    assert!(scheduled(&self.root).is_some());
                     storage.trim_if_due(false);
                 }
+                assert_eq!(scheduled(&self.root), None);
             });
         }
 
@@ -451,7 +526,7 @@ mod tests {
             exec: &exec,
         };
         storage.before_removal(None);
-        assert!(!storage.trim_is_due());
+        assert!(!storage.schedule_if_due());
         storage.before_stop();
         assert!(!guest.root.join(FILE).exists());
     }
@@ -506,6 +581,37 @@ mod tests {
             storage.before_removal(Some(Instant::now() + 10 * MEASURE_BUDGET));
             assert!(storage.load().unwrap().is_some());
         });
+    }
+
+    /// The worker ends soon after its trim is cancelled, so a stopped or removed home keeps
+    /// no process for the rest of the wait.
+    #[test]
+    fn the_worker_ends_when_its_trim_is_cancelled() {
+        let guest = Guest::new(1024 * MIB);
+        let checkout = guest.root.join("checkout");
+        state::private_directory(&checkout).unwrap();
+        let candidate = Candidate::discover(&checkout).unwrap();
+        let root = root(&candidate);
+        state::private_directory(&root).unwrap();
+        let record = Record {
+            version: VERSION,
+            owner: "pool".into(),
+            low_free_bytes: 0,
+            due_unix_ms: Some(now_unix_ms() + 3_600_000),
+            last_attempt: None,
+        };
+        replace_record(&root, FILE, &record).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_disk_trim_worker(&candidate));
+            std::thread::sleep(POLL / 2);
+            assert!(!worker.is_finished());
+            cancel(&root);
+            let cancelled = Instant::now();
+            worker.join().unwrap();
+            assert!(cancelled.elapsed() < Duration::from_secs(10));
+        });
+        // The freed space is still on record.
+        assert_eq!(load(&root).unwrap().unwrap().low_free_bytes, 0);
     }
 
     /// `down` cannot run here without a provider, so this holds its order: a refused idle

@@ -1983,7 +1983,8 @@ Hack also trims without being asked when free guest space has grown by at least
 containers, volumes or images, and in `runtime down` right before the pool stops. Each
 trim has a 30-second limit, and a trim that fails or times out never fails the cleanup or
 the stop. A command that needs the pool while a trim runs can wait for it or be refused
-as busy. Hack never trims periodically, and a project start never triggers a trim.
+as busy. A project start or other new work cancels a background trim that has not begun;
+the next cleanup or the pool stop then does it. Hack never trims periodically.
 
 ### Network tool packages
 

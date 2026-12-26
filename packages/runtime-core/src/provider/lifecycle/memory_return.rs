@@ -530,7 +530,7 @@ pub enum StartHold {
 /// Best effort: it never waits for the lease and never fails the start.
 pub fn cancel_for_start(candidate: &Candidate) -> StartHold {
     let provider_root = root(candidate);
-    if !scheduled(&provider_root) {
+    if !scheduled(&provider_root) && super::disk_trim::scheduled(&provider_root).is_none() {
         return StartHold::NonePending;
     }
     let Ok(lock) = state::Lock::acquire_existing(&provider_root) else {
@@ -539,6 +539,8 @@ pub fn cancel_for_start(candidate: &Candidate) -> StartHold {
     if lock.verify_path(&provider_root).is_err() {
         return StartHold::Busy;
     }
+    // A scheduled disk trim would hold the lease this start is about to need.
+    super::disk_trim::cancel(&provider_root);
     if !scheduled(&provider_root) {
         return StartHold::NonePending;
     }
@@ -546,7 +548,7 @@ pub fn cancel_for_start(candidate: &Candidate) -> StartHold {
     StartHold::Cancelled
 }
 
-fn scheduled(provider_root: &Path) -> bool {
+pub(super) fn scheduled(provider_root: &Path) -> bool {
     matches!(
         load_record(provider_root),
         RecordState::Valid(Request {

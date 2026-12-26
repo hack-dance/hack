@@ -156,7 +156,7 @@ pub(in crate::provider) fn storage_observed(candidate: &Candidate) -> bool {
         .contains_key(&candidate.state_root)
 }
 
-pub(in crate::provider) fn trim_scheduled(candidate: &Candidate) {
+pub(in crate::provider) fn trim_worker_started(candidate: &Candidate) {
     if let Some(count) = storage_observers()
         .lock()
         .unwrap_or_else(|p| p.into_inner())

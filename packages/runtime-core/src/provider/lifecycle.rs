@@ -925,6 +925,9 @@ impl<'a> OwnedGuest<'a> {
         } else {
             memory_return::on_connect(&root(candidate), &current, enforce_budget)?;
         }
+        if enforce_budget {
+            disk_trim::cancel(&root(candidate));
+        }
         let lease_root = fs::symlink_metadata(root(candidate)).map_err(io)?;
         let had_live_runs_at_connect = !enforce_budget
             && pool_users::live_graph_runs(&candidate.state_root)
@@ -1151,9 +1154,9 @@ impl Drop for OwnedGuest<'_> {
         // Only scheduled here: the caller may still owe a reply, and another project's
         // cleanup may be waiting for this lease.
         if self.removal.get() == Some(&true)
-            && self.with_storage(|storage| storage.trim_is_due()) == Some(true)
+            && self.with_storage(|storage| storage.schedule_if_due()) == Some(true)
         {
-            disk_trim::schedule(self.candidate);
+            disk_trim::start_worker(self.candidate);
         }
         #[cfg(all(test, target_os = "macos"))]
         if self.owner.process.is_none() || super::engine::fixture::active(self.candidate) {
@@ -3773,6 +3776,7 @@ fn down_observed(
     let exec = |script: &str, deadline: Instant| {
         storage_exec_until(candidate, &owner, script, &[], deadline)
     };
+    disk_trim::cancel(&pool_root);
     if let Some(storage) = disk_trim::Storage::of(&pool_root, &owner, &exec) {
         storage.before_stop();
     }

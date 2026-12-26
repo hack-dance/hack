@@ -7245,6 +7245,57 @@ mod parallel_wave_review_tests {
         })
     }
 
+    #[test]
+    fn a_scheduled_trim_yields_to_an_image_build_a_start_and_a_stopped_pool() {
+        use crate::provider::engine::fixture::StorageObserver;
+        use crate::provider::lifecycle::{cancel_memory_return_for_start, trim_scheduled};
+        for case in ["build", "start", "stopped"] {
+            let f = PortableFixture::new();
+            let observer = StorageObserver::new(&f.candidate);
+            let free_kib = Arc::new(AtomicUsize::new(1024 * 1024));
+            let guest_free = Arc::clone(&free_kib);
+            with_concurrent_provider(
+                &f.candidate,
+                move |method, path, _| match (&method, path) {
+                    (&Method::GET, "/version") => Ok(version_json()),
+                    (&Method::DELETE, _) => {
+                        free_kib.fetch_add(512 * 1024, Ordering::SeqCst);
+                        Ok(Value::Null)
+                    }
+                    _ => panic!("unexpected engine request {method} {path}"),
+                },
+                move |script, _, _| {
+                    assert!(script.starts_with("df "), "the pool must not be trimmed");
+                    Ok(format!("{}\n", guest_free.load(Ordering::SeqCst)))
+                },
+                || {
+                    let engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                    engine
+                        .request(Method::DELETE, "/v1.53/volumes/data", None)
+                        .unwrap();
+                    drop(engine);
+                    assert_eq!(observer.scheduled(), 1);
+                    let _build = (case == "build").then(|| {
+                        crate::provider::image_build::image_fence(&f.candidate, libc::LOCK_SH)
+                            .unwrap()
+                    });
+                    match case {
+                        "start" => {
+                            cancel_memory_return_for_start(&f.candidate);
+                        }
+                        "stopped" => {
+                            let mut owner = f.owner.clone();
+                            owner.phase = "stopped".into();
+                            owner.save(&f.candidate).unwrap();
+                        }
+                        _ => {}
+                    }
+                    let _ = trim_scheduled(&f.candidate);
+                },
+            );
+        }
+    }
+
     /// Removals through a real connection: a cleanup that frees enough schedules one trim
     /// and never runs it under its own lease, a start schedules none, and the worker's later
     /// connection trims once.

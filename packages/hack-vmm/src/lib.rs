@@ -12,23 +12,21 @@
 //!   validation, boot-readiness evaluation, and RAII-guarded context launcher.
 //! - [`control_client`]: bounded, timeout-guarded `libkrun` control-socket
 //!   client (`ControlTransport`, [`control_client::UnixControlClient`],
-//!   [`control_client::MockControlClient`]) supporting newline-delimited JSON
-//!   and HTTP-over-Unix control requests.
+//!   [`control_client::MockControlClient`]) using plain text for libkrun.
+//!   Custom peers can opt into newline-delimited JSON or HTTP over Unix.
 //! - [`initramfs`]: zero-dependency pure-Rust SVR4 `070701` `newc` CPIO
 //!   initramfs builder, atomic publisher, and verifier (with optional
 //!   deterministic gzip compression).
-//! - [`memory_controller`]: deterministic live memory return and elastic vCPU
-//!   controller consuming `hack-vm-protocol` v2 `CAP_MEMORY` telemetry plus
-//!   host memory pressure.
+//! - [`memory_controller`]: memory and vCPU policy exercised by supervisor tests
+//!   with guest `CAP_MEMORY` telemetry and host memory pressure.
 //! - [`power`]: deterministic idle freeze/thaw and post-thaw `CAP_POWER` clock
 //!   synchronization state machine.
 //! - [`machine`]: persistent named microVM machine lifecycle (`hack-vmm machine`)
 //!   with atomic persistence, deterministic vsock bridging, and verified worker management.
 //! - [`stack_runner`]: multi-service direct EROFS microVM stack runner (`hack-vmm stack`)
 //!   with topological startup, VirtioFS shares, and detached TCP-to-vsock port proxying.
-//! - [`supervisor`]: end-to-end [`supervisor::VmmSupervisor`] orchestrating the
-//!   Hack v5.1 owned-VMM control plane over `hack-vm-protocol` v2 sessions and
-//!   optional live VMM control sockets.
+//! - [`supervisor`]: [`supervisor::VmmSupervisor`] exercises the memory and power
+//!   policies over v2 sessions in tests. Machine and stack runners do not start it.
 
 use std::{fmt, path::PathBuf};
 

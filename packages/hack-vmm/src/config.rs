@@ -144,8 +144,8 @@ pub struct ShareSpec {
     pub tag: String,
     /// Host directory path exposed via VirtioFS (never walked before boot).
     pub host_path: PathBuf,
-    /// Set when `run_stack_worker` must watch `host_path` for host edits: the project
-    /// directory that owns the hot-reload skip rules. Not used by `machine` workers.
+    /// Set when the VM worker must watch `host_path` for host edits: the project directory
+    /// that owns the hot-reload skip rules. `machine` workers select their own shares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot_reload_root: Option<PathBuf>,
 }

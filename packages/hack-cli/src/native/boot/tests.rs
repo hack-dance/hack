@@ -96,37 +96,58 @@ fn reclaim_is_opt_in_scoped_to_pool_requests_and_pinned_by_the_owner() {
 }
 
 #[test]
-fn direct_keeps_explicit_watcher_settings_and_receives_them_only_at_boot() {
-    let boot = PoolBoot::parse(
-        Some("on".into()),
-        Some("dist, !apps/web/dist".into()),
-        Some("600".into()),
-    )
-    .unwrap();
-    assert!(boot.needs_pool(false));
-    assert!(!boot.needs_pool(true));
+fn direct_receives_watcher_settings_only_at_boot() {
+    const CHILD: &str = "HACK_TEST_DIRECT_BOOT_SETTINGS";
+    const NAME: &str = "native::boot::tests::direct_receives_watcher_settings_only_at_boot";
+    let Some(mode) = env::var_os(CHILD) else {
+        for (mode, reload) in [("valid", "on"), ("invalid", "true")] {
+            let result = Command::new(env::current_exe().unwrap())
+                .env_clear()
+                .env(CHILD, mode)
+                .env(hot_reload::SETTING, reload)
+                .env(hot_reload::SKIP_SETTING, "dist, !apps/web/dist")
+                .env(admission::REUSE_SETTING, "600")
+                .args(["--nocapture", "--exact", NAME])
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && out.contains("1 passed"),
+                "{mode}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        return;
+    };
     let sent = |action| {
         let mut child = Command::new("hack-native");
         child.env_clear();
-        boot.apply_direct(&mut child, action);
-        child
-            .get_envs()
-            .map(|(key, value)| (key.to_owned(), value.unwrap().to_owned()))
-            .collect::<Vec<_>>()
+        forward_direct(&mut child, action).map(|()| {
+            child
+                .get_envs()
+                .map(|(key, value)| (key.to_owned(), value.unwrap().to_owned()))
+                .collect::<Vec<_>>()
+        })
     };
+    for action in ["check", "enroll", "restart", "ps", "exec", "logs", "down"] {
+        assert_eq!(sent(action), Ok(vec![]), "{action}");
+    }
+    if mode == "invalid" {
+        assert_eq!(sent("up"), Err(RELOAD));
+        return;
+    }
     assert_eq!(
         sent("up"),
-        [
+        Ok(vec![
             (hot_reload::SETTING.into(), "on".into()),
             (
                 hot_reload::SKIP_SETTING.into(),
                 "dist,!apps/web/dist".into()
             ),
-        ]
+        ])
     );
-    for action in ["check", "enroll", "restart", "ps", "exec", "logs", "down"] {
-        assert!(sent(action).is_empty(), "{action}");
-    }
+    let boot = PoolBoot::read().unwrap();
+    assert!(boot.needs_pool(false) && !boot.needs_pool(true));
 }
 
 #[test]

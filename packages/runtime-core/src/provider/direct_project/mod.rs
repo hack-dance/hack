@@ -548,6 +548,48 @@ mod dockerfile_tests {
     }
 
     #[test]
+    fn skip_rules_reach_the_vmm_only_on_the_request_that_boots_it() {
+        use crate::provider::{
+            direct_vmm::image_ingest::ImageStoreCli, vm_backend::HackVmmBackend,
+        };
+        const CHILD: &str = "HACK_TEST_DIRECT_SKIP_RULES";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .env(hot_reload::SKIP_SETTING, "dist, /src/generated")
+                .args(["--nocapture", "--exact", "provider::direct_project::dockerfile_tests::skip_rules_reach_the_vmm_only_on_the_request_that_boots_it"])
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && out.contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let f = Fixture::new();
+        let stub = f.root.join("hack-vmm");
+        fs::write(
+            &stub,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"skip\":\"%s\"}' \"$HACK_VMM_HOT_RELOAD_SKIP\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let runtime = DirectVmmRuntime::from_parts(
+            HackVmmBackend::from_paths(&stub, None).unwrap(),
+            ImageStoreCli::from_binary(stub.clone()),
+        );
+        let req = Request::read(f.data.to_string().as_bytes(), "up").unwrap();
+        let project = Enrollment::open(&f.candidate, &req.scope, true).unwrap();
+        for (action, skip) in [("up", "dist,/src/generated"), ("restart", ""), ("ps", "")] {
+            let sent =
+                stack::invoke(&f.candidate, &runtime, &project, action, &[], &[], 1000).unwrap();
+            assert_eq!(sent, json!({"skip": skip}), "{action}");
+        }
+    }
+
+    #[test]
     fn hot_reload_covers_source_binds_and_never_named_volumes() {
         use crate::provider::direct_vmm::stack_plan::CompiledStackService;
         use plan::{Share, Source};

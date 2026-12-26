@@ -41,6 +41,15 @@ pub(super) fn apply_reclaim(
     Ok(())
 }
 
+/// Send boot settings with the request that boots a Direct VM. No other
+/// request reads them: an invalid value must never block `hack down`.
+pub(super) fn forward_direct(child: &mut Command, action: &str) -> Result<(), &'static str> {
+    if action == "up" {
+        PoolBoot::read()?.apply_direct(child);
+    }
+    Ok(())
+}
+
 #[derive(Default, PartialEq, Eq, Serialize)]
 pub(crate) struct PoolBoot {
     reload: Option<String>,
@@ -113,12 +122,9 @@ impl PoolBoot {
         !direct && (self.skip.is_some() || matches!(self.reload.as_deref(), Some("on" | "off")))
     }
 
-    /// A Direct VM selects its watcher when it boots. It has no pool
-    /// admission sample to reuse, and an in-place restart keeps the watcher.
-    pub(super) fn apply_direct(&self, command: &mut Command, action: &str) {
-        if action != "up" {
-            return;
-        }
+    /// A Direct VM has no pool admission sample to reuse. An in-place
+    /// restart keeps the watcher that the VM started with.
+    fn apply_direct(&self, command: &mut Command) {
         for (key, value) in [
             (hot_reload::SETTING, &self.reload),
             (hot_reload::SKIP_SETTING, &self.skip),

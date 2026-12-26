@@ -2002,13 +2002,8 @@ pub(crate) fn spawn_detached_worker_with_inherited_fds(
     }
     let fd_count = inherit_fds.len();
 
-    let stdout_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(log_path)
-        .map_err(|source| VmmError::Io {
+    let stdout_file =
+        crate::live_boot::open_worker_log(log_path).map_err(|source| VmmError::Io {
             context: "creating detached worker log file",
             source,
         })?;

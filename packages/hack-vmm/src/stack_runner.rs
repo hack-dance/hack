@@ -30,14 +30,12 @@ use crate::{
         AgentLaunchSpec, DEFAULT_SHARE_UMASK, DiskSpec, MAX_DISKS, MAX_SHARES, MAX_VSOCK_BRIDGES,
         MIN_MEMORY_MIB, ShareSpec, VmConfig, VsockBridge,
     },
-    fs_watch::{WatchedShare, is_hot_reload_disabled, spawn_share_watcher},
     krun::DiskFormat,
     live_boot::{
         ContainerSummaryReport, DEFAULT_BOOT_TIMEOUT, DEFAULT_CONTAINER_MAX_OUTPUT_BYTES,
         DEFAULT_CONTAINER_WORKDIR, DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_POLL_INTERVAL,
         DEFAULT_SHUTDOWN_TIMEOUT, HostFootprintSample, MemoryStatsSummary,
-        build_library_search_path, read_bounded_config, run_vmm_worker, sample_process_footprint,
-        stage_minimal_rootfs,
+        build_library_search_path, run_vmm_worker, sample_process_footprint, stage_minimal_rootfs,
     },
     machine::{
         AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, MAX_MACHINE_MEMORY_MIB,
@@ -2427,38 +2425,8 @@ pub fn run_port_proxy_with_ready_fd(
 /// Entrypoint for `--internal-vmm-stack-worker --state-dir <dir> --libkrun <path>`.
 pub fn run_stack_worker(state_dir: &Path, libkrun_path: &Path) -> Result<(), VmmError> {
     let _ = validate_absolute_host_path("state_dir", state_dir)?;
-    with_stack_share_watcher(state_dir, |vm_config_path| {
-        run_vmm_worker(vm_config_path, libkrun_path, None)
-    })
-}
-
-/// Run `boot` while host edits to the stack's hot-reload shares are forwarded to its agent.
-///
-/// Read-only shares are included: the guest cannot write them, but the host can.
-/// A watcher that cannot start never prevents the VM from booting.
-fn with_stack_share_watcher(
-    state_dir: &Path,
-    boot: impl FnOnce(&Path) -> Result<(), VmmError>,
-) -> Result<(), VmmError> {
     let vm_config_path = state_dir.join("vm-config.json");
-    let shares: Vec<WatchedShare> = read_bounded_config(&vm_config_path)?
-        .shares
-        .into_iter()
-        .filter(|share| share.hot_reload_root.is_some())
-        .map(|share| WatchedShare {
-            tag: share.tag,
-            host_root: share.host_path,
-            rules_root: share.hot_reload_root,
-        })
-        .collect();
-    let expected = !shares.is_empty() && !is_hot_reload_disabled();
-    let watcher = spawn_share_watcher(shares, state_dir.join("agent.sock"));
-    if expected && watcher.is_none() {
-        eprintln!(
-            "hack-vmm: warning: the host file watcher did not start; file watchers in this VM will not see host edits"
-        );
-    }
-    boot(&vm_config_path)
+    run_vmm_worker(&vm_config_path, libkrun_path, None)
 }
 
 // ============================================================================
@@ -7643,6 +7611,7 @@ mod tests {
     mod startup_rollback;
 
     use super::*;
+    use crate::{krun::KrunCallRecord, live_boot::run_configured_worker};
     use hack_vm_agent::{
         Agent,
         bootstrap::BootstrapOps,
@@ -7888,11 +7857,22 @@ mod tests {
         })
         .into();
         let (config, _) = build_stack_vm_config(&manifest, &dir, Path::new("/tmp/rootfs")).unwrap();
-        write_atomic_json_file(&dir.join("vm-config.json"), &config, 0o600).unwrap();
         let events = record_invalidations(&dir.join("agent.sock"));
 
-        with_stack_share_watcher(&dir, |config| {
-            assert_eq!(config, dir.join("vm-config.json"));
+        let api = crate::krun::MockKrunApi::new();
+        thread::scope(|scope| {
+            // Dropping `running` ends the VM, also when an assertion below fails.
+            let (running, stopped) = std::sync::mpsc::channel();
+            api.run_until_disconnected(stopped);
+            let worker = scope.spawn(|| run_configured_worker(&api, &config, None));
+            let entered = |call: &KrunCallRecord| matches!(call, KrunCallRecord::StartEnter { .. });
+            while !api.calls().iter().any(entered) {
+                assert!(
+                    !worker.is_finished(),
+                    "the worker stopped before the VM ran"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
             let edit = |save: &dyn Fn()| {
                 while events.try_recv().is_ok() {}
                 fs::write(volume.join("row"), "guest data").unwrap();
@@ -7927,9 +7907,9 @@ mod tests {
                 fs::write(&next, "atomic save").unwrap();
                 fs::rename(&next, project.join("src/app.ts")).unwrap();
             });
-            Ok(())
-        })
-        .unwrap();
+            drop::<std::sync::mpsc::Sender<()>>(running);
+            worker.join().unwrap().unwrap();
+        });
         fs::remove_dir_all(dir).unwrap();
     }
 

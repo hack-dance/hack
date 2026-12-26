@@ -147,7 +147,7 @@ pub(super) fn report(project: &Enrollment, mut status: Status) -> Result<Value, 
     }))
 }
 
-fn invoke(
+pub(super) fn invoke(
     candidate: &Candidate,
     runtime: &DirectVmmRuntime,
     project: &Enrollment,

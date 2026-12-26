@@ -33,6 +33,7 @@
 use crate::{
     VmmError,
     config::{UmaskGuard, VmConfig, VmmLauncher, VsockBridge, evaluate_boot_readiness},
+    fs_watch::{ShareWatcherHandle, WatchedShare, is_hot_reload_disabled, spawn_share_watcher},
     krun::{DlopenKrunApi, KrunApi},
 };
 use hack_vm_protocol::{
@@ -503,7 +504,7 @@ fn claim_worker_sockets(cfg: &VmConfig) -> Result<Vec<UnixSocketClaim>, VmmError
     Ok(claims)
 }
 
-pub(crate) fn read_bounded_config(config_path: &Path) -> Result<VmConfig, VmmError> {
+fn read_bounded_config(config_path: &Path) -> Result<VmConfig, VmmError> {
     let file = File::open(config_path).map_err(|source| VmmError::Io {
         context: "opening worker VmConfig file",
         source,
@@ -531,6 +532,18 @@ pub(crate) fn read_bounded_config(config_path: &Path) -> Result<VmConfig, VmmErr
     Ok(cfg)
 }
 
+/// Open a worker's console log, emptied. The worker's own stderr and the guest console hold
+/// separate descriptions of this file, so both must append or they overwrite each other.
+pub(crate) fn open_worker_log(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_len(0)?;
+    Ok(file)
+}
+
 fn attach_worker_console(api: &dyn KrunApi, ctx_id: u32, log_path: &Path) -> Result<(), VmmError> {
     if let Some(parent) = log_path.parent()
         && !parent.as_os_str().is_empty()
@@ -547,16 +560,10 @@ fn attach_worker_console(api: &dyn KrunApi, ctx_id: u32, log_path: &Path) -> Res
             context: "opening /dev/null for guest console input",
             source,
         })?;
-    let log_file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(log_path)
-        .map_err(|source| VmmError::Io {
-            context: "opening guest console log file",
-            source,
-        })?;
+    let log_file = open_worker_log(log_path).map_err(|source| VmmError::Io {
+        context: "opening guest console log file",
+        source,
+    })?;
     if api.supports_virtio_console_default() {
         api.add_virtio_console_default(
             ctx_id,
@@ -570,7 +577,38 @@ fn attach_worker_console(api: &dyn KrunApi, ctx_id: u32, log_path: &Path) -> Res
     Ok(())
 }
 
-fn run_configured_worker(
+/// Forward host edits under the config's hot-reload shares to the guest agent.
+///
+/// Read-only shares are included: the guest cannot write them, but the host can.
+/// A watcher that cannot start never prevents the VM from booting.
+fn watch_hot_reload_shares(cfg: &VmConfig) -> Option<ShareWatcherHandle> {
+    let shares: Vec<WatchedShare> = cfg
+        .shares
+        .iter()
+        .filter(|share| share.hot_reload_root.is_some())
+        .map(|share| WatchedShare {
+            tag: share.tag.clone(),
+            host_root: share.host_path.clone(),
+            rules_root: share.hot_reload_root.clone(),
+        })
+        .collect();
+    if shares.is_empty() || is_hot_reload_disabled() {
+        return None;
+    }
+    let watcher = cfg
+        .vsock_bridges
+        .iter()
+        .find(|bridge| bridge.port == DEFAULT_CONTROL_VSOCK_PORT)
+        .and_then(|bridge| spawn_share_watcher(shares, bridge.host_socket_path.clone()));
+    if watcher.is_none() {
+        eprintln!(
+            "hack-vmm: warning: the host file watcher did not start; file watchers in this VM will not see host edits"
+        );
+    }
+    watcher
+}
+
+pub(crate) fn run_configured_worker(
     api: &dyn KrunApi,
     cfg: &VmConfig,
     console_log_override: Option<&Path>,
@@ -585,6 +623,9 @@ fn run_configured_worker(
         attach_worker_console(api, ctx.ctx_id(), log_path)?;
     }
 
+    // Start this last: FSEvents limits its paths by the raised `RLIMIT_NOFILE`, and
+    // attaching the console empties the log that receives watcher warnings.
+    let _watcher = watch_hot_reload_shares(cfg);
     if let Err(err) = api.krun_start_enter(ctx.ctx_id()) {
         if let Some(detail) = api.get_last_error() {
             return Err(VmmError::supervisor(
@@ -4105,6 +4146,21 @@ mod tests {
         ));
         drop(inherited);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worker_warnings_survive_the_guest_console_sharing_their_log() {
+        let dir = temp_test_dir("hack-vmm-worker-log");
+        let path = dir.join("console.log");
+        fs::write(&path, "previous boot\n").unwrap();
+        let mut stderr = open_worker_log(&path).unwrap();
+        writeln!(stderr, "early").unwrap();
+        let mut guest = open_worker_log(&path).unwrap();
+        writeln!(stderr, "warning").unwrap();
+        writeln!(guest, "guest").unwrap();
+        writeln!(stderr, "late").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "warning\nguest\nlate\n");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

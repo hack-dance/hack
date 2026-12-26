@@ -108,6 +108,22 @@ start budget defaults to 300 seconds. `HACK_NATIVE_START_TIMEOUT_SECONDS`
 accepts 60 to 600 seconds for `up`. An in-place restart takes at most
 300 seconds of that budget.
 
+`hack down` waits for the running project's frontend to acknowledge
+the stop and keeps named volumes for the next start. If the images are
+already cached, use `hack up -d --offline` to reopen the project without
+checking image tags online. Direct VM projects refuse `down --remove-data`.
+If Hack reports incomplete helper cleanup, check `hack ps --json`, correct
+the reported problem and retry `hack down` from the same checkout.
+
+If a service fails during a fresh start, Hack stops launching dependents.
+A database that has already started on a writable mount can finish its
+timed command health check before Hack shuts down the VM. Hack allows
+up to 10 seconds for these checks and up to 5 seconds to stop ready
+services, within the original start timeout. A timeout or interruption
+can still leave data partly initialized. Hack preserves the volume and
+does not repair it. If the database cannot reopen it after you fix the
+startup error, follow the database's recovery instructions.
+
 ### Hot reload in a Direct VM
 
 When you save a file on the Mac, Hack notifies file watchers inside the
@@ -127,22 +143,6 @@ a new project to the shared pool. The pool's limit of 100,000 files does not
 apply to a Direct VM. A Direct VM reads the rules and settings when it boots.
 `hack restart` keeps the VM running, so use `hack down` and `hack up` to apply
 a change. Do the same once for a VM started by an older build of Hack.
-
-`hack down` waits for the running project's frontend to acknowledge
-the stop and keeps named volumes for the next start. If the images are
-already cached, use `hack up -d --offline` to reopen the project without
-checking image tags online. Direct VM projects refuse `down --remove-data`.
-If Hack reports incomplete helper cleanup, check `hack ps --json`, correct
-the reported problem and retry `hack down` from the same checkout.
-
-If a service fails during a fresh start, Hack stops launching dependents.
-A database that has already started on a writable mount can finish its
-timed command health check before Hack shuts down the VM. Hack allows
-up to 10 seconds for these checks and up to 5 seconds to stop ready
-services, within the original start timeout. A timeout or interruption
-can still leave data partly initialized. Hack preserves the volume and
-does not repair it. If the database cannot reopen it after you fix the
-startup error, follow the database's recovery instructions.
 
 ## Other limits
 

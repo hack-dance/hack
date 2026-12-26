@@ -183,8 +183,8 @@ Details and the exact checks:
   gitignore rules: it cannot re-include a path inside an ignored parent folder
   unless that parent is negated first (for example `!.cache` before
   `.cache/babel`). Rules past the 64-rule cap, unreachable negations, inline
-  comments, or malformed ignore files produce a warning on `hack up` and
-  `hack doctor`. Changes apply on the next virtual machine start.
+  comments, or malformed ignore files produce a warning from `hack doctor`, and
+  from `hack up` when it uses the shared pool. Changes apply on the next virtual machine start.
 - **The wait before the virtual machine starts.** Before native starts the
   virtual machine it checks the Mac's resources twice, at least one second
   apart. When a check that passed is on record from the last 60 seconds (a

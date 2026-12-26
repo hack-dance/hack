@@ -548,14 +548,19 @@ pub fn cancel_for_start(candidate: &Candidate) -> StartHold {
     StartHold::Cancelled
 }
 
-pub(super) fn scheduled(provider_root: &Path) -> bool {
-    matches!(
-        load_record(provider_root),
-        RecordState::Valid(Request {
-            phase: Phase::Scheduled,
-            ..
-        })
-    )
+fn scheduled(provider_root: &Path) -> bool {
+    scheduled_due(provider_root).is_some()
+}
+
+/// When a `scheduled` reclaim is due. Its worker may have given up on a busy lease and left
+/// the record behind, so a past time does not mean that it will still run.
+pub(super) fn scheduled_due(provider_root: &Path) -> Option<u64> {
+    match load_record(provider_root) {
+        RecordState::Valid(request) if request.phase == Phase::Scheduled => {
+            Some(request.due_unix_ms)
+        }
+        _ => None,
+    }
 }
 
 /// Clear any memory-return record after the guest VM boot has provably ended (clean stop,

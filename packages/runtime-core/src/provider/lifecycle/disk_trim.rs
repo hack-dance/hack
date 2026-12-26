@@ -60,6 +60,9 @@ const POLL: Duration = Duration::from_millis(500);
 /// Tries, one [`POLL`] apart, for a lease that another operation holds. After that the next
 /// cleanup or the stop trims.
 const LEASE_TRIES: u32 = 20;
+/// How long past its due time a scheduled memory return still goes first. Its worker gives up
+/// on a busy lease after 5 seconds and may leave its schedule behind.
+const MEMORY_RETURN_GRACE: Duration = Duration::from_secs(10);
 /// Hard cap on one worker's lifetime.
 const MAX_WORKER_LIFE: Duration = Duration::from_secs(600);
 /// The hidden argument that starts [`run_disk_trim_worker`].
@@ -104,6 +107,15 @@ pub(super) fn scheduled(root: &Path) -> Option<u64> {
     load(root).ok()??.due_unix_ms
 }
 
+/// Let the scheduled trim run now instead of after [`SETTLE`].
+#[cfg(test)]
+pub(in crate::provider) fn make_due(candidate: &Candidate) {
+    let root = root(candidate);
+    let mut record = load(&root).unwrap().unwrap();
+    record.due_unix_ms = record.due_unix_ms.map(|_| 0);
+    replace_record(&root, FILE, &record).unwrap();
+}
+
 /// Entry point for `--internal-disk-trim-worker <candidate-root>`. One worker runs per home
 /// and follows the schedule until it trims, or the trim is cancelled or given up.
 pub fn run_disk_trim_worker(candidate: &Candidate) {
@@ -125,15 +137,14 @@ pub fn run_disk_trim_worker(candidate: &Candidate) {
 /// `false` when the worker gives up a trim that is still scheduled.
 fn follow_schedule(candidate: &Candidate, root: &Path, started: Instant) -> bool {
     let mut tries = 0;
-    while let Some(due) = scheduled(root) {
+    while let Some(due) = ready_at(root) {
         if started.elapsed() >= MAX_WORKER_LIFE {
             return false;
         }
-        // A last project's stop also schedules a memory return, which gives up on a busy
-        // lease sooner than this does; it goes first.
-        if now_unix_ms() >= due && !memory_return::scheduled(root) {
+        if now_unix_ms() >= due {
             match trim_scheduled(candidate) {
-                Ok(()) => return true,
+                // Trimmed or dropped, which ends the schedule, or moved, which does not.
+                Ok(()) => continue,
                 Err(error) if error.code == "provider_busy" && tries < LEASE_TRIES => tries += 1,
                 Err(_) => return false,
             }
@@ -143,12 +154,21 @@ fn follow_schedule(candidate: &Candidate, root: &Path, started: Instant) -> bool
     true
 }
 
-/// Run the scheduled trim under a lease taken without waiting. Under that lease it is
-/// dropped if it was cancelled meanwhile or an image build is running.
+/// When the scheduled trim may run: once it is due, and after a memory return that a last
+/// project's stop scheduled, which gives up on a busy lease sooner than this worker does.
+fn ready_at(root: &Path) -> Option<u64> {
+    let due = scheduled(root)?;
+    let grace = MEMORY_RETURN_GRACE.as_millis() as u64;
+    Some(memory_return::scheduled_due(root).map_or(due, |first| due.max(first + grace)))
+}
+
+/// Run the scheduled trim under a lease taken without waiting. The schedule is read again
+/// under that lease: a cleanup may have moved it, and then it stays. It is dropped if an
+/// image build is running.
 pub(in crate::provider) fn trim_scheduled(candidate: &Candidate) -> Result<(), CandidateError> {
     let trim = |guest: &OwnedGuest<'_>| {
         let root = root(candidate);
-        if scheduled(&root).is_some() {
+        if ready_at(&root).is_some_and(|at| now_unix_ms() >= at) {
             if require_no_active_build(candidate).is_ok() {
                 guest.with_storage(|storage| storage.trim_if_due(false));
             }
@@ -581,6 +601,33 @@ mod tests {
             storage.before_removal(Some(Instant::now() + 10 * MEASURE_BUDGET));
             assert!(storage.load().unwrap().is_some());
         });
+    }
+
+    #[test]
+    fn an_abandoned_memory_return_delays_a_trim_only_briefly() {
+        let guest = Guest::new(1024 * MIB);
+        let record = |due| Record {
+            version: VERSION,
+            owner: "pool".into(),
+            low_free_bytes: 0,
+            due_unix_ms: Some(due),
+            last_attempt: None,
+        };
+        replace_record(&guest.root, FILE, &record(1_000)).unwrap();
+        assert_eq!(ready_at(&guest.root), Some(1_000));
+        let request = memory_return::Request {
+            version: 1,
+            phase: memory_return::Phase::Scheduled,
+            owner_token: "pool".into(),
+            guest_boot_id: "boot-1".into(),
+            generation: 1,
+            due_unix_ms: 5_000,
+            post_start_run: None,
+        };
+        replace_record(&guest.root, "memory-return.json", &request).unwrap();
+        assert_eq!(ready_at(&guest.root), Some(15_000));
+        replace_record(&guest.root, FILE, &record(90_000)).unwrap();
+        assert_eq!(ready_at(&guest.root), Some(90_000));
     }
 
     /// The worker ends soon after its trim is cancelled, so a stopped or removed home keeps

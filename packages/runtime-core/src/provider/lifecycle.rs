@@ -39,9 +39,9 @@ use super::{
 };
 use crate::{Candidate, CandidateError, reject_aliased_state};
 pub use disk_trim::run_disk_trim_worker;
-#[cfg(test)]
-pub(super) use disk_trim::trim_scheduled;
 pub(super) use disk_trim::{TRIM_MIN_BYTES, frees_storage};
+#[cfg(test)]
+pub(super) use disk_trim::{make_due, trim_scheduled};
 pub(super) use memory_return::reclaim_after_cold_phase_if_idle;
 pub use memory_return::{
     StartHold, cancel_for_start as cancel_memory_return_for_start, run_memory_return_worker,

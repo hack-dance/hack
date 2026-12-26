@@ -7248,7 +7248,9 @@ mod parallel_wave_review_tests {
     #[test]
     fn a_scheduled_trim_yields_to_an_image_build_a_start_and_a_stopped_pool() {
         use crate::provider::engine::fixture::StorageObserver;
-        use crate::provider::lifecycle::{cancel_memory_return_for_start, trim_scheduled};
+        use crate::provider::lifecycle::{
+            cancel_memory_return_for_start, make_due, trim_scheduled,
+        };
         for case in ["build", "start", "stopped"] {
             let f = PortableFixture::new();
             let observer = StorageObserver::new(&f.candidate);
@@ -7275,6 +7277,7 @@ mod parallel_wave_review_tests {
                         .unwrap();
                     drop(engine);
                     assert_eq!(observer.scheduled(), 1);
+                    make_due(&f.candidate);
                     let _build = (case == "build").then(|| {
                         crate::provider::image_build::image_fence(&f.candidate, libc::LOCK_SH)
                             .unwrap()
@@ -7302,7 +7305,7 @@ mod parallel_wave_review_tests {
     #[test]
     fn a_cleanup_connection_schedules_the_trim_that_a_later_lease_runs() {
         use crate::provider::engine::fixture::StorageObserver;
-        use crate::provider::lifecycle::trim_scheduled;
+        use crate::provider::lifecycle::{make_due, trim_scheduled};
         const GIB_KIB: u64 = 1024 * 1024;
         for (cleanup, freed_kib, trim_fails, expected) in [
             (true, 256 * 1024, false, 1),
@@ -7360,6 +7363,10 @@ mod parallel_wave_review_tests {
                     // The caller's lease is free before any trim runs.
                     assert_eq!((trims(&calls), observer.scheduled()), (0, expected));
                     if expected == 1 {
+                        // Not due yet, as when a later cleanup moved it: it stays scheduled.
+                        trim_scheduled(&f.candidate).unwrap();
+                        assert_eq!(trims(&calls), 0);
+                        make_due(&f.candidate);
                         // The worker gives way to another holder of the lease.
                         let holder = Engine::connect_cleanup(&f.candidate).unwrap();
                         assert_eq!(

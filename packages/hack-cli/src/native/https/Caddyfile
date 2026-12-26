@@ -25,11 +25,33 @@ https://:@HTTPS@ {
   on_demand
  }
  route {
+  @local host localhost
+  route @local {
+   @forwarded header Forwarded *
+   @forwarded_host header X-Forwarded-Host *
+   respond @forwarded 400
+   respond @forwarded_host 400
+   @index {
+    method GET
+    path /
+   }
+   reverse_proxy @index @AUTHORITY@ {
+    rewrite /projects?
+    header_up Host {hostport}
+    header_up X-Hack-HTTPS-Port @HTTPS@
+    header_up -X-Forwarded-Host
+    header_up -Cookie
+    header_up -Authorization
+    header_up -Referer
+   }
+   respond 404
+  }
   vars native_probe {http.request.header.X-Hack-Probe-Request}
   request_header -X-Hack-Probe-Request
   request_header -X-Hack-Endpoint
   forward_auth @AUTHORITY@ {
    uri /route?
+   header_up Host {hostport}
    copy_headers X-Hack-Endpoint
   }
   reverse_proxy unix/{http.request.header.X-Hack-Endpoint} {

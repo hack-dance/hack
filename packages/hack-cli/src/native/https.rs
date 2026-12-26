@@ -24,6 +24,35 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A localhost name is optional. Only probe it on a resolver miss, after
+/// startup has succeeded on the declared hosts. A failed probe, collision
+/// or exhausted certificate budget leaves the original route intact.
+pub(crate) fn serves_alias(
+    alias: &str,
+    run: &str,
+    service: &str,
+    port: u16,
+    signal: &std::sync::atomic::AtomicUsize,
+) -> Option<()> {
+    use hack_runtime_core::provider::hostname_authority::owns_alias;
+    use std::time::{Duration, Instant};
+    let home = super::selected_home()?;
+    let store = storage::Store::open(&home)?;
+    let binding = &store.config.binding;
+    if binding.https_port != port {
+        return None;
+    }
+    let candidate = graph::candidate(binding)?;
+    let until = Instant::now() + Duration::from_secs(5);
+    let active = || crate::process::interrupted_exit(signal).is_none();
+    let owned = || active() && owns_alias(&candidate, binding.pool.direct(), alias, service, run);
+    let listener = active::Active::read(binding, until)?;
+    owned().then_some(())?;
+    let reply = listener.ask(binding, alias, until, active)?;
+    store.check()?;
+    (reply.serving() && owned()).then_some(())
+}
+
 /// A DNS observation can reuse an existing verified shared owner. This
 /// path never launches an owner, creates a lease, or installs a runtime.
 pub(crate) fn verified_relay(home: &Path, binary: &Path) -> Option<Option<u16>> {

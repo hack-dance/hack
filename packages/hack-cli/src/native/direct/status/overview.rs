@@ -261,6 +261,7 @@ impl Report {
             dev: site.dev.clone(),
             upstream: Some(crate::compose::ports::Upstream::http(site.target)),
             notice: None,
+            local: None,
         });
     }
 

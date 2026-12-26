@@ -22,6 +22,32 @@ pub(crate) struct Trust {
 }
 
 impl Trust {
+    /// Test the actual adapter with a fixed SNI and independently chosen
+    /// HTTP headers. Production probes always construct their own Host.
+    #[cfg(test)]
+    pub(super) fn index_status(&self, port: u16, headers: &str, until: Instant) -> Option<u16> {
+        let name = ServerName::try_from("localhost").ok()?;
+        let mut session = ClientConnection::new(self.config.clone(), name).ok()?;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let io = TcpStream::connect_timeout(&addr, until.checked_duration_since(Instant::now())?)
+            .ok()?;
+        let mut socket = Socket {
+            io,
+            until,
+            active: &|| true,
+        };
+        let mut tls = Stream::new(&mut session, &mut socket);
+        write!(
+            tls,
+            "GET / HTTP/1.1\r\n{headers}\r\nConnection: close\r\n\r\n"
+        )
+        .ok()?;
+        tls.flush().ok()?;
+        let mut status = [0; 12];
+        tls.read_exact(&mut status).ok()?;
+        std::str::from_utf8(&status[9..]).ok()?.parse().ok()
+    }
+
     pub fn parse(pem: &[u8]) -> Option<Self> {
         let b64 = std::str::from_utf8(pem)
             .ok()?

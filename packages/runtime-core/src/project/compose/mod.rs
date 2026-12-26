@@ -55,10 +55,9 @@ pub(super) fn identifier(value: &str) -> Result<(), CandidateError> {
 pub(super) fn original_environment_files(
     project: &Path,
     base: &Path,
-    original: &[u8],
+    original: &Value,
 ) -> Result<std::collections::BTreeSet<String>, CandidateError> {
-    let value = super::yaml::parse(original)?;
-    let root = object(&value)?;
+    let root = object(original)?;
     let Some(services) = root.get("services") else {
         return Ok(Default::default());
     };

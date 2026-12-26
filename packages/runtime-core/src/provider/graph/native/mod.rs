@@ -26,6 +26,31 @@ pub use runtime::{Snapshot, cleanup, inspect, run};
 #[cfg(target_os = "macos")]
 pub(super) use runtime::{recorded, verify_removed_ended_boot};
 
+/// Bind an observed Unix publication to the service in its current ready
+/// journal. This is a local read, without engine inspection or a new lease.
+pub(super) fn published_resource(
+    candidate: &Candidate,
+    owner: &str,
+    boot: &str,
+    run: &str,
+    service: &str,
+) -> Option<Resource> {
+    let (mut receipt, _) = journal::load(candidate, run, owner, boot).ok()?;
+    if receipt.phase != Phase::ReadyObserved {
+        return None;
+    }
+    let mut resource = receipt.resources.remove(&format!("container:{service}"))?;
+    // Native authored sites are always project origins, never service
+    // subdomains. The optional OAuth host cannot define a local name.
+    let route = resource.routing.as_mut()?;
+    route.project_host = route
+        .hostnames
+        .iter()
+        .find(|host| crate::project::localhost::alias(service, host).is_some())
+        .cloned();
+    Some(resource)
+}
+
 /// True only when this pool owner's run has fully retired: its journal passes the
 /// strict same-owner read, no staging file or data-tool intent remains, and its phase
 /// is `Removed`, which already requires every owned resource to be removed. Such a run

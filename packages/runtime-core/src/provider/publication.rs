@@ -1204,6 +1204,35 @@ pub(super) fn check_hostname_change(
     Ok(())
 }
 
+/// Snapshot for discovery only. Each name still needs a live lookup.
+pub(super) fn local_routes(
+    c: &Candidate,
+) -> Result<super::hostname_authority::aliases::Aliases, CandidateError> {
+    let owner = state::Owner::load(c)?;
+    let mut names = super::hostname_authority::aliases::Aliases::default();
+    for entry in load_registry(c, &owner.token, RegistryRead::Committed)?
+        .into_values()
+        .filter(|entry| entry.unix)
+    {
+        let resource = super::graph::Resource::published_route(
+            c,
+            &owner,
+            entry.slot,
+            &entry.run,
+            &entry.reservation,
+            &entry.hostnames,
+        );
+        let service = resource.as_ref().map(|r| r.key.as_str());
+        let project = resource
+            .as_ref()
+            .and_then(|r| r.routing.as_ref()?.project_host.as_deref());
+        for name in entry.hostnames {
+            names.add(name, service, &entry.run, project);
+        }
+    }
+    Ok(names)
+}
+
 /// Durable claims only: consumers must independently verify live publication readiness.
 pub fn inspect_claims(c: &Candidate) -> Result<serde_json::Value, CandidateError> {
     let _lock = state::Lock::acquire(&c.state_root.join("run/smolvm"))?;

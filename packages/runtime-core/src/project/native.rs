@@ -403,9 +403,13 @@ pub fn route_intent(
         .flatten()
         .map(|origin| origin_hostname(origin).map(str::to_owned))
         .collect::<Result<_, _>>()?;
+    if hostnames.contains("localhost") {
+        return Err(refused());
+    }
     Ok(Some(RouteIntent {
         service: resolved.service.clone(),
         routing: super::RoutingPlan {
+            project_host: None,
             hostnames: hostnames.into_iter().collect(),
             port: resolved.port,
         },

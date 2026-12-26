@@ -115,6 +115,7 @@ impl NativeIdentity<'_> {
                     dev: hosts.dev.clone(),
                     upstream: ports::upstream(&labels, &host),
                     notice: None,
+                    local: None,
                 });
             }
         }

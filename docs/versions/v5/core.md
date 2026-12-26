@@ -45,6 +45,19 @@ New projects get `https://<project>.hack.local` with per-service subdomains such
 custom domains keep working. Use `hack open` to find an instance's URL rather than
 guessing a port or hostname.
 
+With native HTTPS, a routed service can also use
+`https://<service>.<project>.localhost:18443`. A branch adds its name before the
+project, as in `https://web.preview.shop.localhost:18443`. Use the configured
+HTTPS port if it differs. Open `https://localhost:18443/` to see the active
+local routes on that listener.
+
+When the resolver has no answer for a managed dev name, `hack open` can use the
+running service's published localhost address. Explicit hostnames, `--prefer dev`
+and OAuth aliases keep their selected origin. Cookies scoped to a managed
+dev domain do not follow you to localhost. Use the registered callback
+address for sign-in.
+The fallback uses the existing native HTTPS certificate authority.
+
 ## Backends
 
 A **backend** runs the containers. Published stable Hack (`v4.3.1`) uses the

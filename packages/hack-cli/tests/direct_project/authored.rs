@@ -81,7 +81,7 @@ impl Frontend {
                         command.env(
                             "HACK_NATIVE_BINARY",
                             fs::canonicalize(
-                                fixture.hack.with_file_name("assets/native/hack-native"),
+                                installed_assets(&fixture.hack).join("native/hack-native"),
                             )
                             .unwrap(),
                         );
@@ -396,6 +396,17 @@ impl Project {
         ps["data"]["run"].clone()
     }
 
+    fn check_web_working_directory(&self) {
+        self.run(&[
+            "exec",
+            "web",
+            "--",
+            "/bin/sh",
+            "-ec",
+            r#"test "$(id -u)" = 65534 && test "$PWD" = /tmp && test -e /tmp/alpha"#,
+        ]);
+    }
+
     fn check_authored_idle(&self) {
         self.quiet();
         let ps = self.observe();
@@ -617,6 +628,7 @@ fn installed_authored_first_restart() {
     let project = Project::create();
     let (fixture, _) = project.authored_fixture(false);
     let first = fixture.first_authored_restart();
+    fixture.check_web_working_directory();
     let down: Value = serde_json::from_slice(&fixture.run(&["down", "--json"])).unwrap();
     assert_eq!(down["status"], "stopped");
     assert_eq!(down["run"], first);
@@ -643,6 +655,47 @@ fn installed_authored_first_restart() {
             .join("project/.hack/docker-compose.yml")
             .exists()
     );
+}
+
+#[test]
+#[ignore = "requires an isolated Apple Silicon installation and access to the fixture registry"]
+fn installed_inaccessible_image_directory_stops_first_start() {
+    assert_eq!((env::consts::OS, env::consts::ARCH), ("macos", "aarch64"));
+    let parent = Project::create();
+    let (fixture, _) = parent.authored_fixture(false);
+    let file = fixture.root.join("project/.hack/hack.project.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    // Pin the Bun image whose default directory is under a mode 0700 home.
+    // Entering it as guest root before dropping to the service user would work.
+    let web = &mut doc["services"]["web"];
+    web["image"] = json!(
+        "docker.io/oven/bun@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3e0b5af1db187d9a4"
+    );
+    web.as_object_mut().unwrap().remove("working_directory");
+    fs::write(&file, doc.to_string()).unwrap();
+    let output = fixture
+        .command(&["restart", "--profile", "ui", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["error"]["code"], "E_UNEXPECTED");
+    let message = report["error"]["message"].as_str().unwrap();
+    assert!(message.contains("Hack stopped the VM"));
+    assert!(message.contains("working_directory"));
+    assert!(!message.contains('/'));
+    assert!(!fixture.root.join("home/action").exists());
+    fixture.check_authored_idle();
+
+    // Recover on the same image without changing its permissions or the user.
+    doc["services"]["web"]["working_directory"] = json!("/tmp");
+    fs::write(file, doc.to_string()).unwrap();
+    let retry = fixture.run(&["up", "-d", "--profile", "ui", "--offline", "--json"]);
+    let ready: Value = serde_json::from_slice(&retry).unwrap();
+    assert_eq!(ready["data"]["readiness"], "ready");
+    fixture.check_web_working_directory();
+    fixture.run(&["down", "--json"]);
+    fixture.check_authored_idle();
 }
 
 #[test]

@@ -238,6 +238,10 @@ fn directory(path: &Path) -> Option<(u64, u64)> {
 /// Return None for an unsafe selection and Some(None) only for proven absence.
 /// Do not trust a preflight stat after opening, or follow a redirected name.
 pub fn document(path: &Path) -> Option<Option<String>> {
+    document_with_limit(path, MAX_INPUT_BYTES)
+}
+
+pub(crate) fn document_with_limit(path: &Path, limit: usize) -> Option<Option<String>> {
     let parent = path.parent()?;
     let dir = directory(parent)?;
     let observed = match path.symlink_metadata() {
@@ -248,7 +252,7 @@ pub fn document(path: &Path) -> Option<Option<String>> {
         Err(_) => return None,
     };
     if !observed.is_file()
-        || observed.size() > MAX_INPUT_BYTES as u64
+        || observed.size() > limit as u64
         || observed.mode() & 0o444 == 0
         || path.canonicalize().ok()? != path
     {

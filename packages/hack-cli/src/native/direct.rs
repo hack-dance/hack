@@ -7,6 +7,7 @@ mod directories;
 mod environment;
 mod exec;
 pub(crate) use exec::empty_selection;
+pub(crate) mod host;
 mod input;
 mod intent;
 pub(crate) use input::inventory_dotenv;
@@ -39,6 +40,9 @@ use std::{io, path::Path, process::ExitCode, sync::atomic::AtomicUsize, time::Du
 
 const REFUSED: &str = "The direct VM did not confirm the selected project or boot. Check hack ps and the original native home before retrying.";
 
+/// The runtime reports the step, not the cause, so suggest and never assert one.
+const UNCONFIRMED: &str = "The direct VM did not confirm that a service started, so Hack stopped the VM. Hack cannot tell why. One possible cause is a missing working directory or one the service user cannot enter. Check the command, user and the image's default directory. If needed, set working_dir in Compose or working_directory in the native project file. Check hack ps and the original native home before running hack up again.";
+
 #[derive(Serialize)]
 struct Scope<'a> {
     project: &'a Path,
@@ -70,6 +74,8 @@ struct Call<'a, D> {
     details: D,
     flags: &'a [String],
     timeout_ms: u64,
+    /// The project lock that this request works under.
+    held: Option<&'a crate::saved::direct::Operation>,
 }
 
 struct Client<'a> {
@@ -115,7 +121,7 @@ impl Client<'_> {
         action: &str,
         details: Details<'_>,
     ) -> Option<T> {
-        self.request_checked(store, run, action, details, || Some(()))
+        self.request_checked(store, run, action, details, None, || Some(()))
     }
     fn request_checked<T: DeserializeOwned>(
         &self,
@@ -123,6 +129,7 @@ impl Client<'_> {
         run: &Run,
         action: &str,
         details: impl Serialize,
+        held: Option<&crate::saved::direct::Operation>,
         confirm: impl FnOnce() -> Option<()>,
     ) -> Option<T> {
         self.send(
@@ -133,6 +140,7 @@ impl Client<'_> {
                 details,
                 flags: &[],
                 timeout_ms: if action == "down" { 45_000 } else { 30_000 },
+                held,
             },
             confirm,
         )
@@ -150,6 +158,7 @@ impl Client<'_> {
             details,
             flags,
             timeout_ms,
+            held,
         } = call;
         if action == "check" {
             if store.run().is_some()
@@ -194,6 +203,9 @@ impl Client<'_> {
             .ok()?;
             command.current_dir(&self.project.root);
             command.args(flags);
+            if let Some(held) = held {
+                held.share(&mut command);
+            }
             self.check(store)?;
             confirm()?;
             if action == "exec" {
@@ -218,6 +230,10 @@ impl Client<'_> {
         let result = output?;
         self.check(store)?;
         if !result.status.success() {
+            host::explain_uncertain_owner(&result, self.home, &run.owner);
+            if action == "up" && host::unconfirmed_service(&result) {
+                store.unconfirmed();
+            }
             return None;
         }
         serde_json::from_slice(&result.stdout).ok()
@@ -396,12 +412,51 @@ fn before_start(
             _ => return None,
         };
         Some(if before == "runtime_not_set_up" {
-            status::NOT_SET_UP
+            status::not_set_up()
         } else {
             missing
         })
     })?;
     Some(closed(cmd, message))
+}
+
+const SETTLED: &str = "An earlier hack command ended without releasing its lock on this project. Hack released the lock.";
+
+/// Say which lock stopped this command. Use this only for a command that has not acted
+/// yet, and never suggest removing a lock.
+fn locked(holder: crate::saved::Holder) -> &'static str {
+    use crate::saved::Holder;
+    match holder {
+        Holder::Working => {
+            "Another hack command is still changing this project, or a request that it started is still running. This command did not start, stop or change the VM. Wait for the other one to finish, then retry."
+        }
+        Holder::Unknown => {
+            "This project is locked, and the lock does not show whether its owner still runs. Hack kept the lock and did not start, stop or change the VM. Let every other hack command for this project finish, then retry. If the lock remains, leave .hack/.internal as it is: a VM or a lifecycle command can still be running."
+        }
+    }
+}
+
+/// Name the next step only when the command stopped at a known point.
+fn refusal(store: Option<&Store>, stop: bool) -> &'static str {
+    use crate::saved::direct::Refused;
+    match store.and_then(Store::refused) {
+        Some(Refused::Locked(holder)) => locked(holder),
+        Some(Refused::Interrupted) if stop => {
+            "The first start of this project was interrupted before it could start a VM, so there is nothing to stop. Run hack up to finish it."
+        }
+        Some(Refused::Interrupted) => {
+            "An earlier start of this project was interrupted. Run hack down first, then hack up. The project's data is kept."
+        }
+        // The saved run is idle only after the runtime confirmed that this VM stopped.
+        Some(Refused::Unconfirmed)
+            if store
+                .and_then(Store::run)
+                .is_some_and(|run| run.direct.phase == Phase::Idle) =>
+        {
+            UNCONFIRMED
+        }
+        Some(Refused::Unconfirmed) | None => REFUSED,
+    }
 }
 
 fn closed(cmd: &Invocation, message: &str) -> io::Result<ExitCode> {
@@ -572,9 +627,23 @@ fn selected(
             return None;
         }
     }
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if host::pool() {
+        return on_host(cmd, exe, dashboard, shell, request, delivery);
+    }
+    if !host::available(exe) || host::selects_compose_project(cmd) != Some(true) {
         return unsupported_host(cmd);
     }
+    on_host(cmd, exe, dashboard, shell, request, delivery).or_else(|| host::refuse_pool(cmd))
+}
+
+fn on_host(
+    cmd: &Invocation,
+    exe: &Path,
+    dashboard: Option<&str>,
+    shell: Option<&str>,
+    request: crate::tui::Request<'_>,
+    delivery: Option<&crate::background::direct::Delivery>,
+) -> Option<io::Result<ExitCode>> {
     let since = std::time::Instant::now();
     let refusal = exec::selection_refusal(cmd);
     let invalid = options::Refusal::select(cmd);
@@ -626,11 +695,15 @@ fn selected(
         let select = |signal: &AtomicUsize| {
             #[cfg(direct_authored)]
             if definition::authored(&settings) {
-                return Instance::authored(cmd);
+                return Instance::authored(cmd).map(Ok);
             }
-            Instance::select(cmd, &project, &settings, signal)
+            Instance::select_direct(cmd, &project, &settings, signal)
         };
-        let instance = select(signal)?;
+        let instance = match select(signal)? {
+            Ok(instance) => instance,
+            Err(_) if host::pool() => return None,
+            Err(message) => return Some(output::usage(cmd.flag("json"), &cmd.path, message)),
+        };
         let branch = instance.branch.as_deref();
         let authority = || {
             standard_transport()?;
@@ -647,7 +720,7 @@ fn selected(
             (Project::select_direct(cmd)? == project
                 && definition::settings(&project, start)? == settings
                 && config::selected_engine(Some((&settings, &project.root)))? == Engine::Native
-                && select(&AtomicUsize::new(0))? == instance)
+                && select(&AtomicUsize::new(0))?.ok()? == instance)
                 .then_some(())
         };
         let Some(pin) = RuntimeFile::pin_executable(&binary, true) else {
@@ -662,6 +735,13 @@ fn selected(
             signal,
             validate: &validate,
             authority: &authority,
+        };
+        // These commands decline before they act. Without a shared pool, no other engine
+        // can say that a lock is the reason.
+        let explain = || {
+            let holder = (!host::pool() && !definition::authored(&settings))
+                .then(|| crate::saved::direct::holder(&project, branch))??;
+            Some(closed(cmd, locked(holder)))
         };
         #[cfg(direct_authored)]
         let initial_restart = if definition::authored(&settings) {
@@ -753,7 +833,7 @@ fn selected(
             ));
         }
         if cmd.path == "pull" {
-            return pull::run(cmd, &client);
+            return pull::run(cmd, &client).or_else(explain);
         }
         if cmd.path == "open" {
             let store = store?;
@@ -797,11 +877,14 @@ fn selected(
         } else if let Some(operation) = operation {
             operation
         } else {
-            return lifecycle::run(cmd, exe, &client, since, dashboard, initial_restart);
+            return lifecycle::run(cmd, exe, &client, since, dashboard, initial_restart)
+                .or_else(explain);
         };
         let mut timing = crate::authored::timings::Finite::prepare(cmd, &home)?;
         if matches!(operation, Operation::Ps) && store.as_ref().and_then(Store::run).is_none() {
-            let report = status::Report::before_start(&client, store.as_ref(), cmd)?;
+            let Some(report) = status::Report::before_start(&client, store.as_ref(), cmd) else {
+                return explain();
+            };
             return Some(timing.finish(Some(signal), false, || {
                 Reply::Ps(Box::new(report)).print(cmd, signal)
             }));

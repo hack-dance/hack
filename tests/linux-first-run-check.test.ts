@@ -35,11 +35,11 @@ const FIXTURE_SECRETS = [
 ] as const;
 
 test.skipIf(process.platform !== "linux").each([
-  ["initial install", false],
-  ["bind-address retry", true],
+  ["initial install", false, 127],
+  ["bind-address retry", true, 1],
 ] as const)(
   "reports a failed %s with redacted tails and the real error (HACK-2798)",
-  async (_scenario, retry) => {
+  async (_scenario, retry, doctorExit) => {
     const dir = await mkdtemp(join(tmpdir(), "first-run-failure-"));
     try {
       const bin = join(dir, "bin");
@@ -56,6 +56,7 @@ test.skipIf(process.platform !== "linux").each([
         `#!/bin/sh
 case "$*" in
   --version) echo fixture;;
+  doctor) exit ${doctorExit};;
   "global install --plan --json") echo '{}'; exit 3;;
   "global install")
     if ! docker compose version; then
@@ -122,6 +123,10 @@ esac
       const stderr = result.stderr.toString();
       const report = await Bun.file(join(scratch, "report.md")).text();
       expect(result.exitCode).toBe(1);
+      const doctorResult = doctorExit === 127 ? "FAIL" : "INFO";
+      expect(stderr).toContain(
+        `${doctorResult} 2 doctor (fresh) (exit ${doctorExit},`
+      );
       const installResult = retry ? "info" : "fail";
       expect(stderr).toContain(
         `${installResult.toUpperCase()} 2 global install (exit 7,`

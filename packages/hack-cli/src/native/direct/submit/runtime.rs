@@ -4,22 +4,28 @@
 use super::super::{Request, Scope};
 use super::*;
 use crate::saved::direct::tests::{fixture, sample};
-use hack_runtime_core::provider::direct_project;
+use hack_runtime_core::provider::{direct_project, direct_vmm};
 
 #[path = "../../../../tests/common/direct_examples.rs"]
 mod examples;
 use examples::{MULTI, WEB};
 
 enum Example {
+    /// Registry images only, with a published port and no shares.
+    Images,
     Web,
     Prebuilt,
     Local,
 }
 fn project_case(case: Example) {
-    let images = !matches!(case, Example::Web);
+    let images = matches!(case, Example::Prebuilt | Example::Local);
     let source = if images { MULTI } else { WEB };
     let (_base, project, home) = fixture();
-    examples::copy(source, &project.root, images);
+    if matches!(case, Example::Images) {
+        examples::images_only(&project.root);
+    } else {
+        examples::copy(source, &project.root, images);
+    }
     if images {
         assert_eq!(super::super::input::supported(&project), Some(false));
         assert!(!project.dir.join(".internal/native-runs").exists());
@@ -49,7 +55,12 @@ fn project_case(case: Example) {
     let reviewed = options
         .review(&candidate, &signal)
         .expect("existing project should admit a public plan");
-    assert_eq!(reviewed.input.services.len(), if images { 6 } else { 3 });
+    let expected = match case {
+        Example::Images => 2,
+        Example::Web => 3,
+        Example::Prebuilt | Example::Local => 6,
+    };
+    assert_eq!(reviewed.input.services.len(), expected);
     let mut run = sample(&store);
     run.plan_id = reviewed.id.clone();
     let doc = Document::publish(&home, &reviewed).unwrap();
@@ -115,10 +126,19 @@ fn project_case(case: Example) {
             &policy,
         )
     };
+    // Shares are qualified only where the pool also runs. Elsewhere the real
+    // dispatcher must refuse this project before it records any ownership.
+    let guest = direct_vmm::host::guest_platform().is_ok();
+    let admitted = guest && (matches!(case, Example::Images) || super::super::host::pool());
     assert_eq!(
         dispatch("check").expect("runtime eligibility")["eligible"],
-        true
+        admitted
     );
+    if !admitted {
+        assert!(dispatch("enroll").is_err());
+        assert!(!home.join(".hack-local/direct").exists());
+        return;
+    }
     assert_eq!(
         dispatch("enroll").expect("new enrollment")["enrolled"],
         true
@@ -136,6 +156,10 @@ fn project_case(case: Example) {
     assert!(!home.join(".hack-local/pool").exists());
 }
 
+#[test]
+fn runtime_enrolls_registry_images_without_shares_on_every_direct_host() {
+    project_case(Example::Images);
+}
 #[test]
 fn runtime_accepts_the_unmodified_web_postgres_example() {
     project_case(Example::Web);

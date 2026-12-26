@@ -2,9 +2,16 @@
 # Opt-in Linux integration test. Requires a local Docker daemon and a cached image.
 set -euo pipefail
 umask 077
-if [[ ($# != 3 && ($# != 4 || (${4:-} != --storage && ${4:-} != --storage-default))) || ! -f $1 || ! -x $1 || ! -f $3 || ! -x $3 || $(uname -s) != Linux ]]; then
-  echo "Usage: bash tests/e2e/rust-cli-native-compose-live.sh RUST_CLI LOCAL_IMAGE REFERENCE_CLI [--storage|--storage-default]" >&2
+usage() {
+  echo "Usage: bash tests/e2e/rust-cli-native-compose-live.sh RUST_CLI LOCAL_IMAGE REFERENCE_CLI [--linked|--pending-stop|--storage|--storage-default]" >&2
   exit 2
+}
+[[ ($# = 3 || $# = 4) && -f $1 && -x $1 && -f $3 && -x $3 && $(uname -s) = Linux ]] || usage
+if (( $# == 4 )); then
+  case "$4" in
+    --linked | --pending-stop | --storage | --storage-default) ;;
+    *) usage ;;
+  esac
 fi
 # With --storage-default the reference still enrolls the volume explicitly.
 # Install a standard Rust build alone and let the receipt select Compose.
@@ -83,12 +90,70 @@ DOC
   started=0
 }
 
+# Hold one service in SIGTERM long enough to observe the same generation
+# from both clients. Neither reader owns or completes the pending down.
+pending_stop() {
+  cat >.hack/hack.project.json <<DOC
+{
+  "schema_version": 1, "name": "$name",
+  "worktree": {"auto_branch": false},
+  "services": {
+    "web": {
+      "image": "$image", "pull_policy": "never", "init": true,
+      "command": {"exec": ["/bin/sh", "-c", "trap 'echo draining; sleep 6; exit 0' TERM; echo ready; while :; do sleep 0.1; done"]}
+    }
+  }
+}
+DOC
+  started=1
+  run_cli start "$writer" up -d --json
+  scope=$(jq -er 'select(.ok and .data.status == "ready") | .data.composeProject' "$base/start.out")
+  [[ "$scope" =~ ^hack-nc-[0-9a-f]{32}$ ]]
+  first=$(observed)
+  [[ "$first" =~ ^[0-9a-f]{64}$ ]]
+  wait_for_log ready
+  run_cli stop "$reader" down --json &
+  stopping=$!
+  wait_for_log draining
+  local side
+  for side in rust ref; do
+    run_cli "$side-pending" "$side" ps --json
+    jq -e --arg scope "$scope" '.ok and .data.composeProject == $scope and
+      .data.pending and (.data.stopped == false) and
+      (.data.services | map(.service) == ["web"])' "$base/$side-pending.out" >/dev/null
+    jq -S '.data' "$base/$side-pending.out" >"$base/$side-data"
+  done
+  cmp "$base/rust-data" "$base/ref-data"
+  unchanged
+  step=stop
+  wait "$stopping"
+  stopping=
+  jq -e '.ok and .data.status == "stopped"' "$base/stop.out" >/dev/null
+  started=0
+  run_cli settled rust ps --json
+  jq -e '.ok and .data.stopped and (.data.pending == false) and
+    (.data.services | length == 0)' "$base/settled.out" >/dev/null
+}
+
+wait_for_log() {
+  step="wait-$1"
+  local i
+  for ((i = 0; i < 100; i++)); do
+    if docker_local logs "$first" | grep -Fxq "$1"; then
+      return
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
 trial() (
   writer=$1
   reader=$2
   base=$(mktemp -d /tmp/hack-live.XXXXXXXX)
   step=prepare
   scope=
+  stopping=
   started=0
   # Use the same local daemon as the programs under test. Ignore the caller's
   # Docker context, credentials, project overrides and Hack home.
@@ -122,6 +187,9 @@ trial() (
   finish() {
     local rc=$? last=$step containers networks volumes=
     trap - EXIT
+    if [[ -n $stopping ]] && wait "$stopping"; then
+      started=0
+    fi
     if [[ $started = 1 ]]; then
       if [[ $mode = --storage ]]; then
         # --recover always keeps data. Use the same explicit teardown as
@@ -168,10 +236,26 @@ trial() (
     retained_storage
     return
   fi
+  # A versioned Rust CLI checks its sibling compiler before editing an
+  # authored environment. Keep the TypeScript CLI in the reference tree.
+  install -m 700 "$compiler" ../user/.hack/bin/hack-config-compiler
+  if [[ $mode = --pending-stop ]]; then
+    pending_stop
+    return
+  fi
+  local linked=false primary_digest
+  if [[ $mode = --linked ]]; then
+    linked=true
+    # Commit the empty tree before creating any managed inputs.
+    "${isolated[@]}" git init -q -b primary
+    "${isolated[@]}" git -c user.name=Fixture -c user.email=fixture@example.invalid \
+      commit -q --allow-empty -m 'test: initialize the worktree fixture'
+    "${isolated[@]}" git worktree add -q -b feature-linked "$base/linked"
+  fi
   cat >.hack/hack.project.json <<DOC
 {
   "schema_version": 1, "name": "$name", "profiles": ["dev"],
-  "worktree": {"auto_branch": false},
+  "worktree": {"auto_branch": $linked},
   "services": {
     "web": {
       "image": "$image", "pull_policy": "never", "init": true,
@@ -184,6 +268,14 @@ trial() (
 DOC
   run_cli layer rust env overlay add qa --json
   run_cli initial rust env set --local --env qa --service web --value-stdin ORIGIN <<<violet
+  if [[ $mode = --linked ]]; then
+    primary_digest=$(sha256sum "$base/project/.hack/hack.env.qa.local.yaml")
+    mkdir "$base/linked/.hack"
+    # Share the authored inputs. Only Git discovery can find the primary local layer.
+    cp .hack/hack.project.json .hack/hack.env.qa.yaml "$base/linked/.hack/"
+    cd "$base/linked"
+    test ! -e .hack/hack.env.qa.local.yaml
+  fi
   started=1
   run_cli start "$writer" up -d --profile dev --env qa --json
   scope=$(jq -er 'select(.ok and .data.status == "ready") | .data.composeProject' "$base/start.out")
@@ -237,12 +329,19 @@ DOC
   test "$(grep -Ec '^[0-9a-f]{64}$' "$base/creates")" = 4
   test "$(sort -u "$base/creates" | wc -l)" = 4
 
+  if [[ $mode = --linked ]]; then
+    test ! -e .hack/hack.env.qa.local.yaml
+  fi
   run_cli update rust env set --local --env qa --service web --value-stdin ORIGIN <<<amber
   run_cli restart "$reader" restart --env qa --profile dev --json
   jq -e '.ok and .data.status == "ready"' "$base/restart.out" >/dev/null
   second=$(observed)
   [[ "$second" =~ ^[0-9a-f]{64}$ && "$second" != "$first" ]]
   run_cli updated "$writer" exec web -- /bin/sh -ec 'test "$FRONT" = amber; test -z "${ORIGIN+x}"'
+  if [[ $mode = --linked ]]; then
+    test -f .hack/hack.env.qa.local.yaml
+    test "$(sha256sum "$base/project/.hack/hack.env.qa.local.yaml")" = "$primary_digest"
+  fi
   run_cli down "$writer" down --json
   jq -e '.ok' "$base/down.out" >/dev/null
   started=0
@@ -251,6 +350,12 @@ DOC
 if [[ $mode = --storage ]]; then
   trial ref rust
   echo "TypeScript volume survived Rust stop and TypeScript reopen"
+  exit 0
+fi
+if [[ $mode = --pending-stop ]]; then
+  trial rust ref
+  trial ref rust
+  echo "Both status readers agreed while each client stopped a project"
   exit 0
 fi
 trial rust ref

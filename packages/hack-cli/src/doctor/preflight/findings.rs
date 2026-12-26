@@ -60,13 +60,16 @@ impl<'a> Finding<'a> {
                 "A service build uses a field native builds do not implement.",
                 "Keep build to context, dockerfile, target and args, without image beside it; or run this project on the Compose backend.",
             ),
-            Issue::ForeignPlatform(name) => (
-                "foreign_platform",
-                Some(name.as_str()),
-                Some("platform"),
-                "A service asks for a platform other than linux/arm64.",
-                "Remove platform, use an arm64 image, or opt the service in to amd64 emulation in .hack/native/adaptation.json.",
-            ),
+            Issue::ForeignPlatform(name, guest) => {
+                let (message, fix) = guest.platform_advice();
+                (
+                    "foreign_platform",
+                    Some(name.as_str()),
+                    Some("platform"),
+                    message,
+                    fix,
+                )
+            }
             Issue::MissingImage(name) => (
                 "missing_image",
                 Some(name.as_str()),

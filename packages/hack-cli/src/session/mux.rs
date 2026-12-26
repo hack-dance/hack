@@ -146,7 +146,6 @@ impl<'a> Mux<'a> {
     }
 
     pub fn attach(&self, name: &str) -> io::Result<std::process::ExitCode> {
-        use std::os::unix::process::CommandExt;
         let target = exact(name);
         let mut command = self.command();
         if env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
@@ -157,10 +156,10 @@ impl<'a> Mux<'a> {
         if self.signal.load(Ordering::Relaxed) != 0 {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        // The interactive client owns the terminal, signals and exit
-        // status. Never fall through to a second attach after exec.
-        let _ = command.args(["-t", &target]).exec();
-        super::error(false, "Could not attach to the workspace.")
+        // The interactive client owns the terminal and exit status.
+        // Never fall through to a second attach.
+        crate::candidate_lease::external(command.args(["-t", &target]))
+            .or_else(|_| super::error(false, "Could not attach to the workspace."))
     }
 
     fn command(&self) -> Command {

@@ -66,3 +66,38 @@ fn compare_file_checks() {
     }
     assert_eq!(failures, 0);
 }
+
+#[test]
+fn platform_findings_follow_the_guest_that_would_run_the_service() {
+    use ImagePlatform::{LinuxAmd64, LinuxArm64};
+    for (platform, direct, declared, emulated, foreign) in [
+        (LinuxArm64, false, "linux/arm64/v8", false, false),
+        (LinuxArm64, false, "linux/amd64", false, true),
+        (LinuxArm64, false, "linux/amd64", true, false),
+        (LinuxArm64, true, "linux/arm64", false, false),
+        (LinuxArm64, true, "linux/amd64", true, true),
+        (LinuxAmd64, true, "linux/amd64", false, false),
+        (LinuxAmd64, true, "linux/arm64", false, true),
+        (LinuxAmd64, true, "linux/riscv64", false, true),
+    ] {
+        let guest = Guest { platform, direct };
+        let mut policy = Policy {
+            guest,
+            ..Policy::default()
+        };
+        if emulated {
+            policy.emulated.insert("web".into());
+        }
+        let service = json!({"image":"app","platform":declared});
+        assert_eq!(
+            services::foreign_platform("web", &service, &policy),
+            foreign,
+            "{declared} on {guest:?}"
+        );
+        let (message, fix) = guest.platform_advice();
+        assert!(message.contains(platform.name()));
+        assert_eq!(fix.contains("emulation"), !direct);
+    }
+    // A test binary has no Direct bundle, so advice stays with Apple Silicon.
+    assert_eq!(Guest::current(), Guest::default());
+}

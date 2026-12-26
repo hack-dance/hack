@@ -4,7 +4,7 @@ use super::{
     Candidate, CandidateError, DirectVmmRuntime, Enrollment, Phase, Request, changed, invalid,
 };
 use crate::provider::{
-    direct_vmm::{DirectVmmStackManifest, project_stack_dir},
+    direct_vmm::{DirectVmmStackManifest, OWNER_UNCERTAIN, project_stack_dir, uncertain_owner},
     process,
 };
 use serde::{Deserialize, Serialize};
@@ -75,12 +75,22 @@ fn failed() -> CandidateError {
     )
 }
 
+/// Only a closed ownership refusal has its own recovery. Never pass on another
+/// VMM diagnostic, which can contain guest output.
+fn closed(error: CandidateError) -> CandidateError {
+    if error.code == OWNER_UNCERTAIN {
+        error
+    } else {
+        failed()
+    }
+}
+
 pub(super) fn status(
     candidate: &Candidate,
     runtime: &DirectVmmRuntime,
     project: &Enrollment,
 ) -> Result<Status, CandidateError> {
-    let result = runtime.ps(candidate, &project.id).map_err(|_| failed())?;
+    let result = runtime.ps(candidate, &project.id).map_err(closed)?;
     let value: Status = serde_json::from_value(result).map_err(|_| failed())?;
     if value.state_dir != project_stack_dir(candidate, &project.id)?
         || value.name.as_ref().is_some_and(|id| id != &project.id)
@@ -147,6 +157,19 @@ pub(super) fn report(project: &Enrollment, mut status: Status) -> Result<Value, 
     }))
 }
 
+/// The guest was ready, but its reply to a service start was not a confirmation.
+/// Many causes share this reply, so the code names the step and never a cause.
+/// Accept the VMM's exact error only. Anything else keeps the general failure.
+fn unconfirmed_service(stderr: &[u8]) -> Option<CandidateError> {
+    const REPLY: &[u8] = b"error: guest protocol error while starting stack service container: guest protocol Invalid\n";
+    (stderr == REPLY).then(|| {
+        CandidateError::new(
+            "direct_service_unconfirmed",
+            "The direct VM did not confirm that a service started.",
+        )
+    })
+}
+
 fn invoke(
     candidate: &Candidate,
     runtime: &DirectVmmRuntime,
@@ -156,21 +179,15 @@ fn invoke(
     bytes: &[u8],
     timeout_ms: u64,
 ) -> Result<Value, CandidateError> {
-    let mut command = process::clean_command(runtime.vmm().binary());
+    let mut command = runtime.stack_command();
     command
         .args(["stack", action, "--state-dir"])
         .arg(project_stack_dir(candidate, &project.id)?)
         .arg("--json");
-    if let Some(libkrun) = runtime.vmm().libkrun_path() {
-        if let Some(parent) = libkrun.parent() {
-            #[cfg(target_os = "macos")]
-            command.env("DYLD_LIBRARY_PATH", parent);
-            #[cfg(not(target_os = "macos"))]
-            command.env("LD_LIBRARY_PATH", parent);
-        }
-        if action == "up" {
-            command.arg("--libkrun").arg(libkrun);
-        }
+    if action == "up"
+        && let Some(libkrun) = runtime.vmm().libkrun_path()
+    {
+        command.arg("--libkrun").arg(libkrun);
     }
     command.args(args);
     let result =
@@ -178,6 +195,14 @@ fn invoke(
     // The guest's output can include managed values. It is only returned
     // through a successful, explicit exec/logs request, never as a diagnostic.
     if !result.status.success() {
+        if let Some(error) = uncertain_owner(&result.stderr) {
+            return Err(error);
+        }
+        if action == "up"
+            && let Some(error) = unconfirmed_service(&result.stderr)
+        {
+            return Err(error);
+        }
         if result
             .stderr
             .starts_with(b"error: guest session missing required v2 capabilities:")
@@ -295,7 +320,7 @@ pub(super) fn stop(
     super::routes::withdraw(candidate, &project)?;
     let result = runtime
         .down(candidate, &project.id, timeout_ms)
-        .map_err(|_| failed())?;
+        .map_err(closed)?;
     let after = status(candidate, runtime, &project)?;
     if !confirms_stop(
         &project.id,
@@ -391,6 +416,34 @@ mod tests {
     use super::*;
     use hack_vmm::stack_runner::{StackDownOptions, stack_down, stack_ps};
     use std::{fs, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn only_an_unconfirmed_service_start_gets_its_own_code() {
+        use hack_vm_protocol::Error;
+        use hack_vmm::{VmmError, stack_runner::SERVICE_START};
+        let line = |context, source| format!("error: {}\n", VmmError::Protocol { context, source });
+        // Built from the VMM's own types, so a change there fails here.
+        let exact = line(SERVICE_START, Error::Invalid);
+        let error = unconfirmed_service(exact.as_bytes()).unwrap();
+        assert_eq!(error.code, "direct_service_unconfirmed");
+        assert_ne!(error.code, changed().code);
+        assert_ne!(error.code, failed().code);
+        for other in [
+            line(SERVICE_START, Error::Deadline),
+            line(SERVICE_START, Error::Closed),
+            line(SERVICE_START, Error::StaleHandle),
+            line("restarting stack service container", Error::Invalid),
+            line("starting stack TCP port forward", Error::Invalid),
+            line("verifying guest architecture", Error::Invalid),
+            format!("{exact}{exact}"),
+            format!("private text\n{exact}"),
+            exact.trim_end().to_owned(),
+            exact.replace("Invalid", "Invalid private text"),
+            String::new(),
+        ] {
+            assert!(unconfirmed_service(other.as_bytes()).is_none(), "{other}");
+        }
+    }
 
     #[test]
     fn cancelled_launch_may_retire_between_observation_and_locked_down() {

@@ -791,6 +791,36 @@ fn empty_git_template_leaves_a_late_directory_alone_and_refuses_a_link_without_r
 }
 
 #[test]
+fn broken_exclusions_keep_user_rules_and_never_allow_an_unignored_dotenv_write() {
+    let damaged = "# managed by hack — machine-local generated files under /.hack/ (do not edit between markers)\n# user\nkeep\n";
+    for mode in [0o640, 0o444] {
+        let f = compose();
+        let file = checkout::init_with_exclude(&f.path, damaged, mode);
+        f.script("hack-cli-compat", "touch replay; exit 81");
+        let out = pipe(
+            &f,
+            &["set", "--env", "qa", "--value-stdin", "SHADE"],
+            b"blue\n",
+        );
+        let ignored = fs::read_to_string(&file).unwrap();
+        assert!(ignored.starts_with(damaged));
+        let path = f.path.join(".hack/.env.qa");
+        if mode == 0o444 {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert_eq!(ignored, damaged);
+            assert!(!path.exists());
+        } else {
+            assert!(out.status.success(), "{out:?}");
+            checkout::git(&f.path, &["check-ignore", "-q", ".hack/.env.qa"]);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "SHADE=blue\n");
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        }
+        assert!(!f.path.join("replay").exists());
+        assert!(!f.path.join(".hack/.gitignore").exists());
+    }
+}
+
+#[test]
 fn empty_git_template_keeps_a_read_only_unignored_dotenv_private() {
     // SAFETY: geteuid has no preconditions. Root can write despite mode 0555.
     if unsafe { libc::geteuid() } == 0 {
@@ -1635,6 +1665,81 @@ fn hydrate_checks_even_replaced_ciphertext_and_refuses_plain_downgrade() {
     assert!(!wrong.to_string().contains("fixture-private"));
     assert!(fs::read(&file).unwrap() == bytes);
     assert!(!f.path.join("replay").exists());
+}
+
+#[test]
+fn nested_compose_reads_and_materializes_the_same_local_role() {
+    let f = compose();
+    let nested = f.path.join("apps/site");
+    fs::create_dir_all(&nested).unwrap();
+    let dir = nested.join(".hack");
+    fs::rename(f.path.join(".hack"), &dir).unwrap();
+    checkout::init_with_exclude(&f.path, "", 0o600);
+    f.script("hack-cli-compat", r#"touch "$HOME/transferred"; exit 81"#);
+    let write = |name, shade| {
+        let path = dir.join(name);
+        fs::write(
+            &path,
+            format!(
+                "version: 1\nsecretsprovider: project_key\nvalues:\n  global:\n    SHADE: {shade}\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write("hack.env.default.yaml", "ordinary");
+    write("hack.env.local.yaml", "different");
+    let run = |args: &[&str]| {
+        let result = f
+            .cmd()
+            .current_dir(&nested)
+            .arg("env")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "env {} exited with {}",
+            args[0],
+            result.status
+        );
+        result.stdout
+    };
+    assert_eq!(run(&["get", "SHADE"]), b"different");
+    checkout::git(
+        &nested,
+        &["add", "--force", "--", ".hack/hack.env.local.yaml"],
+    );
+    assert_eq!(run(&["get", "SHADE"]), b"ordinary");
+    assert_eq!(run(&["get", "SHADE", "--env", "local"]), b"different");
+    let listed = run(&["list", "--json", "--plaintext-values"]);
+    let listed = std::str::from_utf8(&listed).unwrap();
+    assert!(listed.contains("ordinary") && !listed.contains("different"));
+    let overlays = run(&["overlay", "list", "--json"]);
+    assert!(
+        std::str::from_utf8(&overlays)
+            .unwrap()
+            .contains("\"local\"")
+    );
+    run(&["materialize"]);
+    let output = fs::read_to_string(dir.join(".env")).unwrap();
+    assert!(output.lines().any(|line| line == "SHADE=ordinary"));
+    assert!(!output.contains("different"));
+    assert!(!f.path.join("transferred").exists());
+
+    // A private edit must never write into the tracked named overlay.
+    let overlay = dir.join("hack.env.local.yaml");
+    let before = fs::read(&overlay).unwrap();
+    let edit = f
+        .cmd()
+        .current_dir(&nested)
+        .args(["env", "set", "--local", "SHADE", "new"])
+        .output()
+        .unwrap();
+    assert_eq!(edit.status.code(), Some(81));
+    assert!(f.path.join("transferred").exists());
+    assert_eq!(fs::read(&overlay).unwrap(), before);
+    assert!(!dir.join("hack.env.default.local.yaml").exists());
 }
 
 #[test]

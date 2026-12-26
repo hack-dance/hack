@@ -3189,7 +3189,7 @@ mod linux_runtime {
     const STAGE_CHDIR_ROOT: u8 = 5;
     const STAGE_CHROOT: u8 = 6;
     const STAGE_MOUNT_PROC: u8 = 7;
-    const STAGE_WORKDIR: u8 = 8;
+    pub(super) const STAGE_WORKDIR: u8 = 8;
     pub(super) const STAGE_EXEC: u8 = 9;
     const STAGE_SETNS: u8 = 10;
     const STAGE_PRIVILEGES: u8 = 11;
@@ -5510,6 +5510,29 @@ mod linux_runtime {
         }
     }
 
+    /// Drop to the workload's credentials, then enter its working directory with them.
+    ///
+    /// As guest root, `chdir` would also accept a directory that the workload's user cannot
+    /// reach, and give the workload access to whatever is readable below it. Until this call
+    /// the current directory is the container's root.
+    ///
+    /// # Safety
+    /// Same requirements as [`apply_workload_privileges`], after `chroot` and `chdir("/")`.
+    pub(super) unsafe fn enter_workload(
+        policy: WorkloadPrivilegePolicy,
+        monitor_pidfd: Option<libc::c_int>,
+        workdir: &CStr,
+        err_w: libc::c_int,
+    ) {
+        // SAFETY: Async-signal-safe syscalls on pre-allocated data in a post-fork child.
+        unsafe {
+            apply_workload_privileges(policy, monitor_pidfd, err_w);
+            if libc::chdir(workdir.as_ptr()) != 0 {
+                report_err_and_exit(err_w, STAGE_WORKDIR);
+            }
+        }
+    }
+
     /// Async-signal-safe helper invoked only inside a post-fork child before exit.
     unsafe fn report_raw_errno_and_exit(err_w: libc::c_int, stage: u8, errno: i32) -> ! {
         let errno_bytes = errno.to_be_bytes();
@@ -5554,6 +5577,23 @@ mod linux_runtime {
             STAGE_BIND_MOUNT => "mount(bind)",
             _ => "setup",
         }
+    }
+
+    /// Exit code and message for a workload that never started. The message names only the
+    /// stage and the system error, because the command, its path and its environment are
+    /// private.
+    fn launch_failure(stage: u8, errno: i32) -> (i32, String) {
+        let exit_code = match (stage, errno) {
+            (STAGE_EXEC, libc::ENOENT) => 127,
+            (STAGE_EXEC, libc::EACCES) => 126,
+            _ => 125,
+        };
+        let message = format!(
+            "container {} failed: {}\n",
+            stage_name(stage),
+            io::Error::from_raw_os_error(errno)
+        );
+        (exit_code, message)
     }
 
     /// Execute the workload as container PID 2 while container PID 1 acts as a minimal signal
@@ -6097,21 +6137,11 @@ mod linux_runtime {
         } else if err_buf.len() >= 5 {
             let stage = err_buf[0];
             let errno = i32::from_be_bytes([err_buf[1], err_buf[2], err_buf[3], err_buf[4]]);
+            let (exit_code, message) = launch_failure(stage, errno);
             if stderr_buf.is_empty() {
-                let msg = format!(
-                    "container {} failed: {}\n",
-                    stage_name(stage),
-                    io::Error::from_raw_os_error(errno)
-                );
-                stderr_buf.extend_from_slice(msg.as_bytes());
+                stderr_buf.extend_from_slice(message.as_bytes());
             }
-            if stage == STAGE_EXEC && errno == libc::ENOENT {
-                127
-            } else if stage == STAGE_EXEC && errno == libc::EACCES {
-                126
-            } else {
-                125
-            }
+            exit_code
         } else if let Some(st) = child_status {
             decode_wait_status(st)
         } else {
@@ -7151,10 +7181,6 @@ mod linux_runtime {
                             STAGE_FORK2,
                         );
 
-                        if libc::chdir(workdir_cstr.as_ptr()) != 0 {
-                            report_err_and_exit(err_pipe_w_fd, STAGE_WORKDIR);
-                        }
-
                         if let Some(link) = &link {
                             link.child(out_w_fd, err_stream_w_fd, err_pipe_w_fd);
                         } else {
@@ -7182,9 +7208,10 @@ mod linux_runtime {
                         let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
                         let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
 
-                        apply_workload_privileges(
+                        enter_workload(
                             privilege_policy,
                             Some(monitor_self_pidfd),
+                            &workdir_cstr,
                             err_pipe_w_fd,
                         );
                         let _ = libc::close(monitor_self_pidfd);
@@ -7464,10 +7491,6 @@ mod linux_runtime {
 
                         mount_pinned_proc_in_chroot(err_pipe_w_fd);
 
-                        if libc::chdir(workdir_cstr.as_ptr()) != 0 {
-                            report_err_and_exit(err_pipe_w_fd, STAGE_WORKDIR);
-                        }
-
                         if let Some(link) = &link {
                             link.child(out_w_fd, err_stream_w_fd, err_pipe_w_fd);
                         } else {
@@ -7495,9 +7518,10 @@ mod linux_runtime {
                         let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
                         let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
 
-                        apply_workload_privileges(
+                        enter_workload(
                             privilege_policy,
                             Some(monitor_self_pidfd),
+                            &workdir_cstr,
                             err_pipe_w_fd,
                         );
                         if template.is_some_and(|service| service.init) {
@@ -7846,10 +7870,6 @@ mod linux_runtime {
 
                         mount_pinned_proc_in_chroot(err_w_fd);
 
-                        if libc::chdir(workdir_cstr.as_ptr()) != 0 {
-                            report_err_and_exit(err_w_fd, STAGE_WORKDIR);
-                        }
-
                         if out_w_fd <= 2 {
                             let moved = libc::fcntl(out_w_fd, libc::F_DUPFD_CLOEXEC, 3);
                             if moved >= 0 {
@@ -7887,9 +7907,10 @@ mod linux_runtime {
                         let _ = libc::signal(libc::SIGTERM, libc::SIG_DFL);
                         let _ = libc::signal(libc::SIGCHLD, libc::SIG_DFL);
 
-                        apply_workload_privileges(
+                        enter_workload(
                             privilege_policy,
                             Some(monitor_self_pidfd),
+                            &workdir_cstr,
                             err_w_fd,
                         );
 
@@ -14232,6 +14253,102 @@ sentinel-grp:x:4294967295:
 
         drainer.shutdown();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_workload_enters_only_a_directory_that_its_own_user_can_reach() {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt, chown, symlink};
+        use std::time::Duration;
+
+        // Changing the user needs root. The installed VM tests cover the whole launch.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("hack-workdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let policy = WorkloadPrivilegePolicy::default_unprivileged();
+        let mkdir = |name: &str, mode: u32, owner: u32| {
+            let path = base.join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            chown(&path, Some(owner), Some(owner)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mkdir("", 0o755, 0);
+        mkdir("shared", 0o755, 0);
+        mkdir("own", 0o700, policy.uid);
+        mkdir("private", 0o700, 0);
+        // Open to everyone, but only below a directory that is not.
+        mkdir("private/open", 0o755, 0);
+        symlink("own", base.join("to-own")).unwrap();
+        symlink("private/open", base.join("to-private")).unwrap();
+
+        let sh = CString::new("/bin/sh").unwrap();
+        let dash_c = CString::new("-c").unwrap();
+        let script = CString::new("test \"$(id -u) $(pwd -P)\" = \"65534 $0\"").unwrap();
+        let path = CString::new("PATH=/usr/bin:/bin").unwrap();
+        let env = [path.as_ptr(), std::ptr::null()];
+        for (name, refused) in [
+            ("shared", None),
+            ("own", None),
+            ("to-own", None),
+            ("private", Some(libc::EACCES)),
+            ("private/open", Some(libc::EACCES)),
+            ("to-private", Some(libc::EACCES)),
+            ("missing", Some(libc::ENOENT)),
+        ] {
+            let workdir = CString::new(base.join(name).to_str().unwrap()).unwrap();
+            let real = base.join(name).canonicalize().unwrap_or_default();
+            let real = CString::new(real.to_str().unwrap()).unwrap();
+            let argv = [
+                sh.as_ptr(),
+                dash_c.as_ptr(),
+                script.as_ptr(),
+                real.as_ptr(),
+                std::ptr::null(),
+            ];
+            let (err_r, err_w) = linux_runtime::create_cloexec_pipe().unwrap();
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                unsafe {
+                    linux_runtime::enter_workload(policy, None, &workdir, err_w.as_raw_fd());
+                    linux_runtime::exec_container_candidates(
+                        std::slice::from_ref(&sh),
+                        &argv,
+                        &env,
+                        err_w.as_raw_fd(),
+                    );
+                }
+            }
+            drop(err_w);
+            let report = match unix_helpers::read_fd_until_eof_outcome(
+                err_r.as_raw_fd(),
+                8,
+                Duration::from_secs(5),
+            ) {
+                unix_helpers::PipeReadOutcome::Eof(bytes) => bytes,
+                other => panic!("{name}: {other:?}"),
+            };
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+            let exit_code = linux_runtime::decode_wait_status(status);
+            match refused {
+                None => assert_eq!((report.as_slice(), exit_code), (&[][..], 0), "{name}"),
+                Some(errno) => {
+                    let stage = [linux_runtime::STAGE_WORKDIR];
+                    assert_eq!(
+                        report,
+                        [&stage[..], &errno.to_be_bytes()].concat(),
+                        "{name}"
+                    );
+                    assert_eq!(exit_code, 125, "{name}");
+                }
+            }
+        }
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[cfg(target_os = "linux")]

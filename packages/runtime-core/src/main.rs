@@ -621,6 +621,7 @@ fn run() -> Result<(), CandidateError> {
         }
         ["direct-vmm", "project", action, "--json", flags @ ..] => {
             use hack_runtime_core::provider::direct_project;
+            direct_project::keep_frontend_claim()?;
             disable_core_dumps()?;
             let candidate = discover_candidate(&requested)?;
             let request = direct_project::Request::read(std::io::stdin().lock(), action)?;

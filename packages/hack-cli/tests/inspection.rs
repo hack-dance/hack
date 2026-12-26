@@ -887,21 +887,55 @@ fn bundled_setup_check_neither_executes_the_installer_nor_creates_a_home() {
     .unwrap();
     f.script("hack-native", "touch \"$HOME/setup\"; exit 1");
     let home = f.path.join("fresh-runtime");
-    let out = f
-        .cmd()
-        .env("HACK_RUNTIME_BACKEND", "native")
-        .env("HACK_NATIVE_BINARY", f.path.join("hack-native"))
-        .env("HACK_NATIVE_HOME", &home)
-        .args(["doctor", "--native-preflight", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let data = &report["data"];
-    assert_eq!(data["runtime_review"]["code"], "native_setup_incomplete");
-    assert_eq!(data["blockers"][0]["code"], "native_runtime_setup");
-    assert_eq!(data["ready"], false);
-    assert!(!home.exists() && !f.path.join("setup").exists());
+    // The candidate launcher keeps the pool protocol even on a Direct-only
+    // host. An explicit path to the adjacent binary does not select a pool.
+    for (candidate, grant) in [(false, false), (false, true), (true, false)] {
+        let mut cmd = f.cmd();
+        cmd.env("HACK_RUNTIME_BACKEND", "native")
+            .env("HACK_NATIVE_BINARY", f.path.join("hack-native"))
+            .env("HACK_NATIVE_HOME", &home);
+        if candidate {
+            cmd.env("HACK_CANDIDATE_DEFAULT", "native")
+                .env("HACK_CANDIDATE_ENTRYPOINT", f.path.join("hack"));
+        }
+        if grant {
+            cmd.env("HACK_NATIVE_SHARED_SOURCE", "1");
+        }
+        let out = cmd
+            .args(["doctor", "--native-preflight", "--json"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let data = &report["data"];
+        assert_eq!(report["ok"], true);
+        assert_eq!(data["ready"], false);
+        assert_eq!(data["runtime_review"]["status"], "skipped");
+        if !candidate
+            && cfg!(all(
+                target_os = "linux",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            ))
+        {
+            assert_eq!(out.status.code(), Some(if grant { 0 } else { 1 }));
+            assert_eq!(data["runtime_setup"]["state"], "unavailable");
+            assert_eq!(data["runtime_setup"]["code"], "direct_setup_not_required");
+            assert_eq!(data["runtime_review"]["code"], "direct_review_unavailable");
+            assert_eq!(data["blockers"], json!([]));
+            if grant {
+                assert_eq!(data["consent_needed"], json!([]));
+            } else {
+                assert_eq!(
+                    data["consent_needed"][0]["code"],
+                    "shared_source_grant_required"
+                );
+            }
+        } else {
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(data["runtime_review"]["code"], "native_setup_incomplete");
+            assert_eq!(data["blockers"][0]["code"], "native_runtime_setup");
+        }
+        assert!(!home.exists() && !f.path.join("setup").exists());
+    }
 }
 
 #[test]

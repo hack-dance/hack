@@ -10,6 +10,7 @@ mod services;
 
 use super::machine;
 use crate::{inputs, project::Project, settings};
+use hack_runtime_core::provider::image_platform::ImagePlatform;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, env, path::Path};
@@ -33,6 +34,7 @@ struct Policy {
     invalid_platforms: bool,
     isolated: BTreeSet<String>,
     emulated: BTreeSet<String>,
+    guest: Guest,
 }
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
@@ -53,7 +55,7 @@ pub(crate) enum Issue {
     ExternalNetwork,
     ExternalVolume,
     UnsupportedBuild,
-    ForeignPlatform(String),
+    ForeignPlatform(String, Guest),
     MissingImage(String),
     BuildForm(String),
     Logging(String),
@@ -143,6 +145,7 @@ fn machine_policy(root: &Path, name: &str) -> Option<Policy> {
             invalid_settings: true,
             shared: true,
             builds: env::var_os("HACK_NATIVE_BUILDS").is_none_or(|v| v != "0"),
+            guest: Guest::current(),
             ..Policy::default()
         });
     };
@@ -186,9 +189,57 @@ fn machine_policy(root: &Path, name: &str) -> Option<Policy> {
         dependencies: env::var_os("HACK_NATIVE_DEPENDENCIES").is_some()
             || doc.get("dependencies").is_some(),
         builds: env::var_os("HACK_NATIVE_BUILDS").is_none_or(|v| v != "0"),
+        guest: Guest::current(),
         ..Policy::default()
     })
 }
+
+/// The guest that Native would run for this command. A Direct host has no pool,
+/// so it can never translate amd64 images.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Guest {
+    pub platform: ImagePlatform,
+    pub direct: bool,
+}
+
+impl Guest {
+    /// Without a bundle for this host, Native means the pool on Apple Silicon.
+    /// A project check on an ordinary Linux install keeps that advice.
+    fn current() -> Self {
+        let direct = env::current_exe().is_ok_and(|exe| super::direct::host::without_pool(&exe));
+        let platform = if direct {
+            hack_runtime_core::provider::direct_vmm::host::guest_platform().unwrap_or_default()
+        } else {
+            ImagePlatform::default()
+        };
+        Self { platform, direct }
+    }
+
+    fn admits(self, declared: &str, emulated: bool) -> bool {
+        self.platform
+            .admits_declared(declared, emulated && !self.direct)
+    }
+
+    /// The finding and fix for a service whose platform this guest cannot run.
+    /// The preflight and a refused start give the same answer.
+    pub(crate) fn platform_advice(self) -> (&'static str, &'static str) {
+        match (self.direct, self.platform) {
+            (false, _) => (
+                "A service asks for a platform other than linux/arm64.",
+                "Remove platform, use an arm64 image, or opt the service in to amd64 emulation in .hack/native/adaptation.json.",
+            ),
+            (true, ImagePlatform::LinuxArm64) => (
+                "A service asks for a platform other than linux/arm64, which this host's Direct VM runs.",
+                "Remove platform, or set it to linux/arm64 and use an image that publishes that platform.",
+            ),
+            (true, ImagePlatform::LinuxAmd64) => (
+                "A service asks for a platform other than linux/amd64, which this host's Direct VM runs.",
+                "Remove platform, or set it to linux/amd64 and use an image that publishes that platform.",
+            ),
+        }
+    }
+}
+
 fn emulation(value: &Value, services: &Value) -> Option<(BTreeSet<String>, usize)> {
     if !value
         .as_object()?
@@ -339,6 +390,17 @@ fn adapt(dir: &Path, doc: &Value, policy: &mut Policy) -> Option<bool> {
         });
     }
     Some(valid && !policy.invalid_networks && !policy.invalid_platforms)
+}
+
+/// Native validates every build declaration, even on a service whose profile
+/// is inactive, and needs its Dockerfile. HACK_NATIVE_BUILDS does not change
+/// this answer.
+pub(crate) fn admits_build(project: &Project, service: &Value) -> bool {
+    service.get("image").is_none()
+        && build::admit(&project.root, &project.dir, &service["build"])
+            // The runtime also resolves `..` before it opens the file.
+            .and_then(|found| settings::absolute(&found.context.join(found.dockerfile)))
+            .is_some_and(|file| file.starts_with(&project.root) && file.is_file())
 }
 
 /// Unsupported dynamic inputs keep the existing reader before any

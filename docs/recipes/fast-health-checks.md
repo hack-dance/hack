@@ -80,6 +80,7 @@ itself ignores it and the stop takes the full 10 seconds.
 ```yaml
   web:
     image: oven/bun:1.4.4-slim
+    working_dir: /app      # use the path where the project is mounted
     init: true             # a small init process passes SIGTERM to the server
     stop_grace_period: 2s  # and kills it if it is still running after 2s
     command: ["bun", "run", "dev"]

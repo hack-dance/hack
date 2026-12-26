@@ -9,7 +9,7 @@ pub(super) fn reconcile(
     signal: &AtomicUsize,
 ) -> Option<Result<Layers, String>> {
     let root = &selected.project.root;
-    let (mut base, _) = Layers::inspect(root, selected.primary.as_deref(), None, signal)?;
+    let (mut base, _) = Layers::inspect_project(root, selected.primary.as_deref(), None, signal)?;
     if base.has_references() {
         return None;
     }

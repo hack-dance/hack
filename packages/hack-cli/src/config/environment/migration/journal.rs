@@ -23,6 +23,12 @@ impl FileState {
         }
     }
     pub fn load(path: &Path) -> Outcome<(Self, Option<Zeroizing<String>>)> {
+        Self::load_with_limit(path, hack_config_compiler::MAX_INPUT_BYTES)
+    }
+    pub fn load_with_limit(
+        path: &Path,
+        limit: usize,
+    ) -> Outcome<(Self, Option<Zeroizing<String>>)> {
         if inputs::absent(path) {
             return Ok((
                 Self {
@@ -35,7 +41,11 @@ impl FileState {
             ));
         }
         let before = path.symlink_metadata().map_err(|_| refuse())?;
-        let text = Zeroizing::new(inputs::document(path).flatten().ok_or_else(refuse)?);
+        let text = Zeroizing::new(
+            inputs::document_with_limit(path, limit)
+                .flatten()
+                .ok_or_else(refuse)?,
+        );
         let after = path.symlink_metadata().map_err(|_| refuse())?;
         if inputs::identity(&after) != inputs::identity(&before)
             || after.mode() != before.mode()

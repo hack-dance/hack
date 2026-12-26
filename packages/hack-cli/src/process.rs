@@ -110,7 +110,19 @@ pub(crate) fn restrict_login_git(cmd: &mut Command) {
     ]);
 }
 
-pub fn tool(name: &str) -> Command {
+/// A file on PATH can still fail to start. Name that error as the
+/// reference client does. None is a failure after the program started.
+pub(crate) fn spawn_failure(error: &io::Error, program: &str) -> Option<String> {
+    let reason = match error.raw_os_error()? {
+        libc::ENOENT => "ENOENT: no such file or directory",
+        libc::EACCES => "EACCES: permission denied",
+        libc::ENOEXEC => "ENOEXEC: unknown error",
+        _ => return None,
+    };
+    Some(format!("{reason}, posix_spawn '{program}'"))
+}
+
+pub fn tool(name: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(name);
     for key in KEY_MATERIAL {
         cmd.env_remove(key);

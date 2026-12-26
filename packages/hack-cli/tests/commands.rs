@@ -1611,6 +1611,126 @@ fn explain_has_distinct_host_and_service_precedence_and_no_value_field() {
 }
 
 #[test]
+fn log_pipe_checks_candidate_ownership_before_options_or_input() {
+    let f = Fixture::new();
+    let mut pipe = f.cmd();
+    pipe.env("HACK_CANDIDATE_DEFAULT", "native")
+        .env("HACK_CANDIDATE_ENTRYPOINT", "hack-next")
+        .env("HACK_NATIVE_BINARY", f.path.join("hack-native"))
+        .env("HACK_CANDIDATE_CLI_HOME", f.path.join("cli"))
+        .args(["log-pipe", "--format", "invalid"]);
+    let out = pipe.output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        out.stderr,
+        b"ERROR: E_CONFIG_INVALID: Invalid candidate home selection.\n"
+    );
+    let out = pipe
+        .env("HACK_CANDIDATE_NATIVE_HOME", f.path.join("native"))
+        .env("HACK_NATIVE_HOME", f.path.join("other"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.starts_with(
+        b"ERROR: E_CONFIG_INVALID: hack-next requires its receipt-owned native home."
+    ));
+    assert!(!f.path.join("native").exists() && !f.path.join("cli").exists());
+}
+
+#[test]
+fn log_readers_honor_override_precedence_before_opening_paths() {
+    let f = Fixture::new();
+    let launch = || {
+        let mut cmd = f.cmd();
+        cmd.env("HACK_CANDIDATE_DEFAULT", "native")
+            .env("HACK_CANDIDATE_ENTRYPOINT", "hack-v5")
+            .env("HACK_NATIVE_BINARY", f.path.join("hack-native"))
+            .env("HACK_HOME", "relative-cli");
+        cmd
+    };
+    for (override_path, name) in [
+        (" relative-native ", "HACK_NATIVE_HOME"),
+        ("  ", "HACK_HOME"),
+    ] {
+        let mut cmd = launch();
+        cmd.env("HACK_NATIVE_HOME", override_path);
+        let out = cmd.args(["log-pipe", "--format", "bad"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            format!("ERROR: {name} must be an absolute path.\n").as_bytes()
+        );
+    }
+    let native = f.path.join("absolute-native");
+    let client = || {
+        let mut cmd = launch();
+        cmd.env("HACK_NATIVE_HOME", &native);
+        cmd
+    };
+    // Choosing the native runtime does not make a relative CLI log path safe.
+    let out = client().arg("log-pipe").output().unwrap();
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    let out = client().args(["daemon", "logs"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr, b"ERROR: HACK_HOME must be an absolute path.\n");
+    let out = client().args(["activity", "--json"]).output().unwrap();
+    assert_eq!(json_output(out, 1)["error"]["code"], "E_PATH_CONFLICT");
+    let out = launch().args(["activity", "--json"]).output().unwrap();
+    assert_eq!(json_output(out, 1)["error"]["code"], "E_UNEXPECTED");
+    for mut cmd in [client(), launch()] {
+        let out = cmd
+            .env("HACK_CANDIDATE_CLI_HOME", f.path.join(".hack"))
+            .env("HACK_CANDIDATE_NATIVE_HOME", &native)
+            .arg("log-pipe")
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty());
+    }
+    let out = launch()
+        .env("HACK_RUNTIME_BACKEND", "compose")
+        .env("HACK_NATIVE_HOME", "relative-native")
+        .arg("log-pipe")
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty());
+    assert!(!native.exists() && !f.path.join("relative-cli").exists());
+}
+
+#[test]
+fn log_pipe_rejects_invalid_options_before_consuming_input() {
+    use std::io::Seek;
+
+    let f = Fixture::new();
+    let source = f.path.join("input");
+    fs::write(&source, "untouched\n").unwrap();
+    let mut input = fs::File::open(source).unwrap();
+    for (format, stream, message) in [
+        (" other ", "unknown", "Invalid --format: other"),
+        (" plain ", " \u{feff}stderr2 ", "Invalid --stream: stderr2"),
+        ("auto", "out\u{1b}[2J", "Invalid --stream: out\\u{1b}[2J"),
+    ] {
+        let out = f
+            .cmd()
+            .env("PATH", "")
+            .args(["log-pipe", "--stream", stream, "--format", format])
+            .stdin(input.try_clone().unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(input.stream_position().unwrap(), 0);
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            format!("ERROR: {message}\nSee `hack log-pipe --help` for usage.\n").as_bytes()
+        );
+    }
+}
+
+#[test]
 fn log_pipe_preserves_line_boundaries_and_stdout_stderr_ownership() {
     use std::{io::Write, process::Stdio};
     let f = Fixture::new();

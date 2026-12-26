@@ -15,6 +15,7 @@ use crate::{
     project::Project,
     settings,
 };
+pub(crate) use display::plain as plain_line;
 use environment::{Observation, Report};
 use error::Error;
 pub(super) fn engine_failure(

@@ -9,6 +9,8 @@ pub(super) fn generate(root: &Path) {
         .env("PATH", env::var_os("PATH").unwrap())
         .args(["-e", r#"
             import { materializeMultiFileTree } from "./scripts/lib/native-perf-bench.ts";
+            // Only this child writes the disposable guest inputs.
+            process.umask(0o022);
             const base = process.argv[1];
             for (const [path, dirCount, filesPerDir] of [
                 ["shared/generated", 30, 50], ["api/src/generated", 10, 30]
@@ -26,10 +28,7 @@ pub(super) fn prepare(project: &Project) {
     let archive =
         PathBuf::from(env::var_os("HACK_TEST_DIRECT_BUILDKIT").expect("pinned BuildKit archive"));
     assert!(archive.is_absolute() && archive.symlink_metadata().unwrap().is_file());
-    let binary = project
-        .hack
-        .with_file_name("assets")
-        .join("native/hack-native");
+    let binary = installed_assets(&project.hack).join("native/hack-native");
     // Use the same offline installer and verification as an operator. A
     // project start may use an installed archive but must not fetch it.
     for args in [

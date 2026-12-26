@@ -45,10 +45,12 @@ mkdir -p "$HOME"
 # The slim installer skips host dependency setup and installs the same relative
 # runtime files as the standard archive installer. Verify the installed bytes.
 bash "$release/install-codex-slim.sh"
+bash scripts/check-installed-release-cli.sh "$release" "$HACK_INSTALL_BIN/hack-real"
 test "$(stat -f %Lp "$HACK_INSTALL_ASSETS/native/hack-vm-agent")" = 755
 # Install a second time: a reinstall must replace the installed files, including
 # the witness that has no owner write permission, and keep bytes and modes.
 bash "$release/install-codex-slim.sh"
+bash scripts/check-installed-release-cli.sh "$release" "$HACK_INSTALL_BIN/hack-real"
 for name in hack-native hack-relay-guest hack-storage-root-witness hack-vmm hack-image-store hack-vm-agent SHA256SUMS native-storage-tool.json provider-pins.json libkrun.dylib libkrunfw.5.dylib storage-template.ext4.zst overlay-template.ext4.zst agent-rootfs.tar.gz; do
   cmp "$release/assets/native/$name" "$HACK_INSTALL_ASSETS/native/$name"
   mode=$(stat -f %Lp "$release/assets/native/$name")
@@ -87,6 +89,7 @@ check_default() {
       .data.engine == $expected and .data.engine_source == "default"
       and .data.engine_reason == $reason and .data.native_available'
 }
+check_default "$release/hack-rust"
 check_default "$release/hack"
 check_default "$hack"
 check_default "$HACK_INSTALL_BIN/hack"
@@ -103,6 +106,7 @@ standard="$work/standard"
     unset HACK_INSTALL_NONINTERACTIVE
   fi
   PATH="$HACK_INSTALL_BIN:/usr/bin:/bin" /bin/bash "$release/install.sh" <<< n > "$work/install-output"
+  bash scripts/check-installed-release-cli.sh "$release" "$HACK_INSTALL_BIN/hack"
   if [ "$expected" = native ]; then
     grep -Fxq 'Next: hack native setup' "$work/install-output"
     if grep -q 'global install did not finish' "$work/install-output"; then
@@ -115,7 +119,7 @@ standard="$work/standard"
   HACK_INSTALL_NONINTERACTIVE=1 HACK_RUNTIME_BACKEND=native \
     PATH="$HACK_INSTALL_BIN:/usr/bin:/bin" /bin/bash "$release/install.sh" > "$work/install-native"
   grep -Fxq 'Next: hack native setup' "$work/install-native"
-  cmp "$release/hack" "$HACK_INSTALL_BIN/hack"
+  bash scripts/check-installed-release-cli.sh "$release" "$HACK_INSTALL_BIN/hack"
   cmp "$release/assets/native/SHA256SUMS" "$HACK_INSTALL_ASSETS/native/SHA256SUMS"
   check_default "$HACK_INSTALL_BIN/hack"
   test ! -e "$HACK_HOME/native-runtime"

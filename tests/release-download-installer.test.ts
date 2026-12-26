@@ -611,6 +611,35 @@ exit 1
         "{}\n"
       );
       expect(await Bun.file(join(assets, ".marker")).text()).toBe("dotfile\n");
+
+      const frontend = join(bin, kind === "slim" ? "hack-real" : "hack");
+      const companion = join(bin, "hack-cli-compat");
+      const verifyCli = () =>
+        Bun.spawn(
+          [
+            "bash",
+            resolve(
+              import.meta.dir,
+              "../scripts/check-installed-release-cli.sh"
+            ),
+            bundle,
+            frontend,
+          ],
+          { stdout: "ignore", stderr: "ignore" }
+        ).exited;
+      expect(await verifyCli()).toBe(0);
+
+      // Change only the bytes of one installed file at a time. Both files
+      // must stay executable so the comparisons detect a wrong copy.
+      const rust = await readFile(frontend);
+      const compat = await readFile(companion);
+      expect(rust.equals(compat)).toBe(false);
+      await writeFile(frontend, compat);
+      expect(await verifyCli()).toBe(1);
+      await writeFile(frontend, rust);
+      expect(await verifyCli()).toBe(0);
+      await writeFile(companion, rust);
+      expect(await verifyCli()).toBe(1);
     } finally {
       runtime?.kill("SIGKILL");
       await runtime?.exited;

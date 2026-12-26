@@ -176,7 +176,7 @@ esac"#,
     let checked = direct_project::Request::read(&bytes[..], "check").unwrap();
     let policy = ImagePolicy::from_flags(&[]).unwrap();
     let result = direct_project::dispatch(&candidate, "check", &checked, &[], &policy).unwrap();
-    assert_eq!(result["eligible"], true);
+    assert_eq!(result["eligible"], crate::native::direct::host::pool());
     assert!(
         store
             .environment_record()
@@ -483,7 +483,8 @@ esac"#,
         &ImagePolicy::from_flags(&[]).unwrap(),
     )
     .unwrap();
-    assert_eq!(result["eligible"], true);
+    // Authored projects still need the pool's host. The check stays read-only.
+    assert_eq!(result["eligible"], crate::native::direct::host::pool());
     assert!(!candidate.state_root.exists());
     installed::select(&p.dir, "beta");
     assert!(graph.check(&signal).is_none());

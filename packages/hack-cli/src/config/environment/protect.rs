@@ -173,7 +173,7 @@ fn commit(
 ) -> Option<Result<(), authority::Refusal>> {
     let root = &selection.project.root;
     let dir = &selection.project.dir;
-    let reader = keys::Request::default().resolve(root, signal)?;
+    let reader = keys::Request::Edit.resolve(root, signal)?;
     if reader.is_none() && layers.iter().any(|l| l.doc.has_secrets()) {
         return Some(Err(authority::Refusal::AlreadyEncrypted));
     }

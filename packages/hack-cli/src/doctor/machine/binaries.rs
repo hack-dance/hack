@@ -128,6 +128,8 @@ struct Inventory<'a> {
     until: Instant,
     binaries: Vec<Binary>,
     mismatch: bool,
+    /// Whether to ask a program that an MCP client names for its version.
+    probe_clients: bool,
 }
 fn cellar_version(target: &Path) -> Option<String> {
     let word = target
@@ -314,6 +316,31 @@ pub(super) fn observe(
     signal: &AtomicUsize,
     project: Option<&Path>,
 ) {
+    inventory(audit, exe, user, home, signal, project, true);
+}
+
+/// A client's command can be any program, such as Docker. Report what the
+/// configuration names, with a version only when PATH discovery found it.
+pub(super) fn observe_installs(
+    audit: &mut Audit,
+    exe: &Path,
+    user: &Path,
+    home: &Path,
+    signal: &AtomicUsize,
+    project: &Path,
+) {
+    inventory(audit, exe, user, home, signal, Some(project), false);
+}
+
+fn inventory(
+    audit: &mut Audit,
+    exe: &Path,
+    user: &Path,
+    home: &Path,
+    signal: &AtomicUsize,
+    project: Option<&Path>,
+    probe_clients: bool,
+) {
     let start = Instant::now();
     let mut inventory = Inventory {
         user,
@@ -325,6 +352,7 @@ pub(super) fn observe(
         until: start + Duration::from_secs(15),
         binaries: Vec::new(),
         mismatch: false,
+        probe_clients,
     };
     let Some(check) = inventory.inspect(home) else {
         audit.record(

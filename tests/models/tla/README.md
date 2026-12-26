@@ -2464,6 +2464,12 @@ checks, finite hooks and retained data across two attempts. A persistent
 host process needs a ready receipt from the same attempt. An in-place restart
 requires a live session. TLC checks 2,450 states and 41 negative controls.
 
+The [project lock model](cli-direct-lock/COVERAGE.md) kills up to three
+competing frontends between any two steps. It covers older frontends, a
+runtime request and a VMM command that outlive their ancestors, and lifecycle
+commands. A second instance follows four generations of one lock. TLC checks
+471,286 and 431,233 states and ten negative controls.
+
 The [routed resume model](cli-direct-resume/COVERAGE.md) follows a
 repeated `up` or in-place `restart` when another installed client can own
 the HTTPS lease. It checks rejection before dispatch, loss of a reply and
@@ -2478,7 +2484,8 @@ TLC checks 276 states and ten negative controls.
 ## Native service command environment selection
 
 The [environment model](cli-authored-environment/COVERAGE.md) checks
-selection for exec and one-off commands, including inherited layers,
+selection for exec and one-off commands, including inherited layers at
+the checkout root, local layers in a nested project,
 changes to the reader key before dispatch, service-only delivery, source-key
 fingerprints, terminal restoration and a lost reply. Direct VM startup sends the
 selected source keys to the compiler. Exec sends the resolved destinations. The
@@ -2487,7 +2494,7 @@ isolated checkout skips primary inputs. An unverified or changed Git link stops
 delivery. A shutdown worker checks the launch owner and accepts the selected
 hook values by slot. The guest receives only its workload inputs.
 A host process receives managed values in its private command frame.
-TLC explores 2,254 states and checks 52 negative controls.
+TLC explores 2,482 states and checks 55 negative controls.
 
 ## Native status and stop timelines
 

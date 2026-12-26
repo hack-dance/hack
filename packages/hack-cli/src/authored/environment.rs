@@ -148,22 +148,39 @@ fn layer_names(dir: &Path, primary: bool) -> Option<bool> {
     Some(found)
 }
 
-fn has_layers(project: &Project, signal: &AtomicUsize) -> Option<bool> {
+fn without_selection(project: &Project, signal: &AtomicUsize) -> Option<Admission> {
     use crate::worktree;
-    use hack_config_compiler::{CompileResult, compile};
 
     if signal.load(Ordering::Relaxed) != 0 {
         return None;
     }
     if layer_names(&project.dir, false)? {
-        return Some(true);
+        return Some(Admission::Unrecorded);
     }
-    let Some(root) = worktree::enclosing(&project.root)? else {
-        return Some(false);
+    let source = match worktree::enclosing(&project.root)? {
+        // Only an authored project at the checkout root inherits primary-local
+        // layers. Pin the enclosing checkout once, then recheck its identity
+        // and the nested project's own layer names before each delivery.
+        Some(root) if root != project.root => {
+            let repo = worktree::GitFileCheckout::inspect(root, &project.root, signal)?;
+            if layer_names(&project.dir, false)? {
+                return Some(Admission::Unrecorded);
+            }
+            Source::Nested(Box::new(repo))
+        }
+        Some(root) if primary_layers(root, signal)? => return Some(Admission::Unrecorded),
+        _ => Source::Empty,
     };
-    if root != project.root {
-        return None;
-    }
+    Some(Admission::Ready(Inputs {
+        source,
+        private: None,
+    }))
+}
+
+fn primary_layers(root: &Path, signal: &AtomicUsize) -> Option<bool> {
+    use crate::worktree;
+    use hack_config_compiler::{CompileResult, compile};
+
     if !worktree::enabled() {
         return Some(false);
     }
@@ -186,8 +203,14 @@ pub(super) enum Admission {
     Ready(Inputs),
 }
 
+enum Source {
+    Recorded(Box<ServicePlan>),
+    Empty,
+    Nested(Box<crate::worktree::GitFileCheckout>),
+}
+
 pub(super) struct Inputs {
-    plan: Option<Box<ServicePlan>>,
+    source: Source,
     pub(super) private: Option<ServiceInput>,
 }
 
@@ -209,15 +232,7 @@ impl Inputs {
         let entry = match selected {
             Some(None) => return None,
             Some(Some(entry)) if &entry.run == session.saved.run.as_ref()? => entry,
-            _ => {
-                if has_layers(project, signal)? {
-                    return Some(Admission::Unrecorded);
-                }
-                return Some(Admission::Ready(Self {
-                    plan: None,
-                    private: None,
-                }));
-            }
+            _ => return without_selection(project, signal),
         };
         let plan = entry.selection.plan(project, branch, service, signal)?;
         if let Some(issue) = plan.external_issue() {
@@ -233,7 +248,7 @@ impl Inputs {
             Some(ServiceInput::prepare(review, &entry.run, service, values).ok()?)
         };
         let inputs = Self {
-            plan: Some(Box::new(plan)),
+            source: Source::Recorded(Box::new(plan)),
             private,
         };
         inputs.check(project, signal)?;
@@ -243,7 +258,12 @@ impl Inputs {
     /// Recheck both absence (or a foreign run) and the presence of a
     /// local or inherited layer. A concurrent publication gets a fresh selection.
     pub(super) fn still_unrecorded(session: &Session, signal: &AtomicUsize) -> Option<()> {
-        has_layers(&session.project, signal)?.then_some(())?;
+        if !matches!(
+            without_selection(&session.project, signal)?,
+            Admission::Unrecorded
+        ) {
+            return None;
+        }
         session.check()
     }
 
@@ -251,9 +271,19 @@ impl Inputs {
         if signal.load(Ordering::Relaxed) != 0 {
             return None;
         }
-        match &self.plan {
-            Some(plan) => plan.check(signal),
-            None => (!has_layers(project, signal)?).then_some(()),
+        match &self.source {
+            Source::Recorded(plan) => plan.check(signal),
+            Source::Nested(repo) => {
+                (!layer_names(&project.dir, false)? && repo.still_bound()).then_some(())
+            }
+            Source::Empty => matches!(
+                without_selection(project, signal)?,
+                Admission::Ready(Self {
+                    source: Source::Empty,
+                    ..
+                })
+            )
+            .then_some(()),
         }
     }
 }

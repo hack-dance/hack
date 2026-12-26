@@ -96,7 +96,7 @@ fn read_scoped(
     selected: Option<&Path>,
     routes: Option<&mut Vec<crate::routes::Ready>>,
 ) -> Option<Observation> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if !super::host::available(exe) {
         return None;
     }
     standard_transport()?;

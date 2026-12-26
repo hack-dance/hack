@@ -1868,12 +1868,34 @@ and must be included in capacity and performance comparisons.
 
 Candidate `hack-vmm` launches keep automatic periodic guest disk trim disabled,
 including across restart and recovery; ambient environment values cannot enable it.
-Automatic discard paths can truncate backing files and conflict with the candidate's
-exact retained disk-size identity. Explicit image reclaim can request a single
-discard of guest storage under its verified operation lease after freeing at least
-256 MiB. Periodic trim remains disabled. This does not relax disk identity checks
-or repair previously shortened files, and does not change the separate
-memory-reclamation policy.
+A timer cannot know that no other pool operation is under way, so the pool trims only at
+known points, each under its verified operation lease:
+
+- explicit image reclaim, after it frees at least 256 MiB;
+- after a cleanup that removed a container, volume or image;
+- `runtime down`, right before the guest stops.
+
+The last two trim only when free guest space has grown by at least 256 MiB over the
+lowest value seen since the last trim. `run/smolvm/disk-trim.json` keeps that value, a
+scheduled trim, and the last trim's duration and error code. A cleanup never trims under
+its own lease, because its caller may still owe a reply. It schedules the trim and starts
+a detached `--internal-disk-trim-worker`, which trims under a separate lease 20 seconds
+after the last such cleanup, and after any scheduled memory return. Like a scheduled
+memory return, the trim is cancelled when a project start or other work begins, or when
+the pool stops; a running image build also prevents it. The freed space stays on record,
+so the next cleanup that removes something, or the stop, trims instead.
+
+Each trim runs `sync`, because ext4 discards removed blocks only after its journal
+commits, then `fstrim /storage`. The free-space reading and the trim share one 30-second
+limit. A failed or timed-out trim never fails the removal or the stop. Later removals in
+the same boot do not retry it; the stop does. While a trim runs it holds the operation
+lease, so a command that waits less than that for the lease, such as `runtime down`
+(5 seconds), can be refused as busy.
+
+The pinned libkrun answers a discard by punching holes and keeps the disk file's length,
+so the exact retained disk-size identity still matches; every lease and stop checks it.
+Trimming does not relax disk identity checks or repair previously shortened files, and
+does not change the separate memory-reclamation policy.
 
 ### Memory reclamation
 

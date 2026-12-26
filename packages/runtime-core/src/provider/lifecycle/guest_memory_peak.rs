@@ -179,31 +179,35 @@ fn not_found(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
 }
 
-/// Write `history` through a temporary file this call creates and nothing else names, then
-/// rename it over the record. Nothing that existed before the call is removed: a temporary
+/// Write `record` through a temporary file this call creates and nothing else names, then
+/// rename it over `file` in `root`. Nothing that existed before the call is removed: a temporary
 /// file is removed only by the call that created it, when its write fails.
-fn replace(root: &Path, history: &History) -> Result<(), CandidateError> {
+pub(super) fn replace_record(
+    root: &Path,
+    file: &str,
+    record: &impl Serialize,
+) -> Result<(), CandidateError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let bytes = serde_json::to_vec_pretty(history)
+    let bytes = serde_json::to_vec_pretty(record)
         .map_err(|e| CandidateError::new("invalid_receipt", e.to_string()))?;
     let temporary = root.join(format!(
-        "{FILE}.{}.{}.new",
+        "{file}.{}.{}.new",
         std::process::id(),
         SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let mut file = fs::OpenOptions::new()
+    let mut output = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&temporary)
         .map_err(state::io)?;
-    let written = file
+    let written = output
         .write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temporary, path(root)));
+        .and_then(|()| output.sync_all())
+        .and_then(|()| fs::rename(&temporary, root.join(file)));
     if let Err(error) = written {
         let _ = fs::remove_file(&temporary);
         return Err(state::io(error));
@@ -243,7 +247,7 @@ pub(super) fn record(root: &Path, boot: Boot) -> Result<Vec<Boot>, CandidateErro
         version: VERSION,
         boots,
     };
-    replace(root, &history)?;
+    replace_record(root, FILE, &history)?;
     Ok(history.boots)
 }
 
@@ -438,7 +442,7 @@ mod tests {
             version: VERSION,
             boots: Vec::new(),
         };
-        assert!(replace(root, &history).is_err());
+        assert!(replace_record(root, FILE, &history).is_err());
         assert_eq!(names(root), ["guest-memory-peaks.json"]);
     }
 

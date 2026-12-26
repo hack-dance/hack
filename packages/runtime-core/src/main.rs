@@ -174,14 +174,25 @@ fn main() {
             },
         );
     }
-    if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new("--internal-memory-return-worker"))
+    let pool_worker: Option<fn(&Candidate)> = match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|a| a.to_str())
     {
+        Some("--internal-memory-return-worker") => {
+            Some(hack_runtime_core::provider::run_memory_return_worker)
+        }
+        Some("--internal-disk-trim-worker") => {
+            Some(hack_runtime_core::provider::run_disk_trim_worker)
+        }
+        _ => None,
+    };
+    if let Some(run) = pool_worker {
         let code = match std::env::args_os().nth(2) {
             Some(root) => resolve_candidate_root(Path::new(&root))
                 .and_then(|resolved| discover_candidate(&resolved))
                 .map(|candidate| {
-                    hack_runtime_core::provider::run_memory_return_worker(&candidate);
+                    run(&candidate);
                     0
                 })
                 .unwrap_or(1),

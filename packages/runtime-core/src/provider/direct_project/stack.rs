@@ -147,7 +147,7 @@ pub(super) fn report(project: &Enrollment, mut status: Status) -> Result<Value, 
     }))
 }
 
-fn invoke(
+pub(super) fn invoke(
     candidate: &Candidate,
     runtime: &DirectVmmRuntime,
     project: &Enrollment,
@@ -156,7 +156,7 @@ fn invoke(
     bytes: &[u8],
     timeout_ms: u64,
 ) -> Result<Value, CandidateError> {
-    let mut command = process::clean_command(runtime.vmm().binary());
+    let mut command = runtime.command();
     command
         .args(["stack", action, "--state-dir"])
         .arg(project_stack_dir(candidate, &project.id)?)

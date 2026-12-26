@@ -221,3 +221,26 @@ fn compare_pool_boot_settings_with_the_typescript_client() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn balloon_setting_reaches_only_direct_vm_requests_unchanged() {
+    let sent = |family: &str, raw: Option<&str>| {
+        let mut command = Command::new("hack-native");
+        command.env_clear();
+        apply_balloon(&mut command, OsStr::new(family), raw.map(OsStr::new));
+        command
+            .get_envs()
+            .map(|(key, value)| (key.to_owned(), value.unwrap().to_owned()))
+            .collect::<Vec<_>>()
+    };
+    for raw in ["0", "false", "off", "1"] {
+        assert_eq!(
+            sent("direct-vmm", Some(raw)),
+            [("SMOLVM_BALLOON_RECLAIM".into(), raw.into())]
+        );
+        for family in ["runtime", "graph", "project"] {
+            assert_eq!(sent(family, Some(raw)), [], "{family}");
+        }
+    }
+    assert_eq!(sent("direct-vmm", None), []);
+}

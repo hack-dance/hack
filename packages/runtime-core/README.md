@@ -1877,6 +1877,11 @@ memory-reclamation policy.
 
 ### Memory reclamation
 
+`hack-vmm stack up` sets `SMOLVM_BALLOON_RECLAIM=1` on a Direct VM's worker, so
+`libkrun` unmaps and purges pages that the guest reports as free. The caller can
+turn it off with `0`, `false`, `off` or `no`; the CLIs and this runtime forward the
+value on Direct requests only. Pools ignore it and use the policy in their receipt.
+
 Managed pools set `SMOLVM_IDLE_RECLAIM=0` even for old receipts with an idle
 threshold. The VMM also refuses to start its CPU-idle monitor on machines labeled
 `hack-local.owner`. Quiet CPU does not prove the absence of a live run, session,

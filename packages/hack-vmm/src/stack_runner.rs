@@ -38,12 +38,12 @@ use crate::{
         build_library_search_path, run_vmm_worker, sample_process_footprint, stage_minimal_rootfs,
     },
     machine::{
-        AGENT_VSOCK_PORT, DetachedStartupGuard, DirectoryLock, MAX_MACHINE_MEMORY_MIB,
-        MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard, VerifiedProcessState,
-        connect_ready_agent, connect_ready_agent_until, inspect_verified_process_state,
-        is_worker_live, library_path_env_var, now_unix_ms, process_start_token,
-        read_bounded_json_file, remove_owned_stale_socket, spawn_detached_worker,
-        spawn_detached_worker_with_inherited_fds, startup_interrupted,
+        AGENT_VSOCK_PORT, BALLOON_RECLAIM_ENV, DetachedStartupGuard, DirectoryLock,
+        MAX_MACHINE_MEMORY_MIB, MAX_MACHINE_VCPUS, MAX_PERSISTED_JSON_BYTES, StartupInterruptGuard,
+        VerifiedProcessState, balloon_reclaim_off, connect_ready_agent, connect_ready_agent_until,
+        inspect_verified_process_state, is_worker_live, library_path_env_var, now_unix_ms,
+        process_start_token, read_bounded_json_file, remove_owned_stale_socket,
+        spawn_detached_worker, spawn_detached_worker_with_inherited_fds, startup_interrupted,
         validate_absolute_guest_path, validate_absolute_host_path, validate_machine_name,
         validate_unix_socket_path, verify_process_alive, wait_for_unverified_worker_exit,
         wait_or_terminate_verified_process, with_ready_agent_session, write_atomic_json_file,
@@ -67,7 +67,9 @@ use hack_vm_protocol::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     os::{
@@ -5909,6 +5911,39 @@ fn load_admitted_manifest(
     Ok(manifest)
 }
 
+/// Build the detached worker command for one stack boot.
+///
+/// `libkrun` returns freed guest pages to the host only when the setting is exactly `1`, and
+/// treats a missing value as off. A stack turns it on unless the caller turned it off.
+fn stack_worker_command(
+    exe: &Path,
+    options: &StackUpOptions,
+    balloon_reclaim: Option<&OsStr>,
+) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .arg("--internal-vmm-stack-worker")
+        .arg("--state-dir")
+        .arg(&options.state_dir)
+        .arg("--libkrun")
+        .arg(&options.libkrun_path)
+        .env(
+            BALLOON_RECLAIM_ENV,
+            if stack_balloon_reclaim_enabled(balloon_reclaim) {
+                "1"
+            } else {
+                "0"
+            },
+        );
+    command
+}
+
+fn stack_balloon_reclaim_enabled(caller: Option<&OsStr>) -> bool {
+    !caller
+        .and_then(OsStr::to_str)
+        .is_some_and(balloon_reclaim_off)
+}
+
 /// Launch a multi-service direct EROFS stack in a detached microVM worker (+ detached
 /// TCP-to-vsock port-proxy when service ports are declared).
 pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
@@ -5996,14 +6031,8 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
         context: "resolving current hack-vmm executable",
         source,
     })?;
-    let mut worker_cmd = Command::new(&exe);
-    worker_cmd
-        .arg("--internal-vmm-stack-worker")
-        .arg("--state-dir")
-        .arg(&options.state_dir)
-        .arg("--libkrun")
-        .arg(&options.libkrun_path);
-
+    let mut worker_cmd =
+        stack_worker_command(&exe, options, env::var_os(BALLOON_RECLAIM_ENV).as_deref());
     if manifest.internet {
         worker_cmd.env("SMOLVM_EGRESS_FLOOR", "strict");
     }
@@ -6283,7 +6312,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
 fn stack_hint_free_enabled() -> bool {
     !env::var_os("HACK_VMM_STACK_HINT_FREE").is_some_and(|v| v == "0" || v == "false")
         && !env::var_os("HACK_VMM_STACK_COMPACT").is_some_and(|v| v == "0" || v == "false")
-        && !env::var_os("SMOLVM_BALLOON_RECLAIM").is_some_and(|v| v == "0" || v == "false")
+        && stack_balloon_reclaim_enabled(env::var_os(BALLOON_RECLAIM_ENV).as_deref())
 }
 
 /// Parse a `libkrun` control-socket `HINT_FREE` reply (`"OK hinted <bytes> bytes in <ms> ms"`).
@@ -12551,6 +12580,42 @@ mod tests {
         assert!(stop_started.elapsed() < Duration::from_secs(1));
         backend.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stack_worker_returns_guest_memory_unless_the_caller_turned_it_off() {
+        // `-` is the private project launch; a path is the manifest-file launch.
+        for manifest in ["-", "/tmp/stack-request-manifest.json"] {
+            let options = StackUpOptions {
+                manifest_path: manifest.into(),
+                state_dir: "/tmp/stack".into(),
+                libkrun_path: "/tmp/libkrun.dylib".into(),
+                timeout: Duration::from_secs(1),
+            };
+            for (caller, sent) in [
+                (None, "1"),
+                (Some(""), "1"),
+                (Some("1"), "1"),
+                (Some("true"), "1"),
+                (Some("on"), "1"),
+                (Some("0"), "0"),
+                (Some("false"), "0"),
+                (Some("off"), "0"),
+                (Some("OFF"), "0"),
+                (Some(" no "), "0"),
+            ] {
+                let command = stack_worker_command(
+                    Path::new("/tmp/hack-vmm"),
+                    &options,
+                    caller.map(OsStr::new),
+                );
+                assert_eq!(
+                    command.get_envs().collect::<Vec<_>>(),
+                    [(OsStr::new("SMOLVM_BALLOON_RECLAIM"), Some(OsStr::new(sent)))],
+                    "{manifest} {caller:?}"
+                );
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

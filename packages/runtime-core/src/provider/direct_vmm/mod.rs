@@ -31,6 +31,8 @@ pub use stack_plan::{
 };
 
 const STACK_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Caller override for returning freed guest memory to the host. Pools use their own policy.
+pub const BALLOON_RECLAIM_ENV: &str = "SMOLVM_BALLOON_RECLAIM";
 const STACK_CMD_TIMEOUT_HEADROOM: Duration = Duration::from_secs(15);
 
 fn command_supervisor_timeout(timeout_ms: u64) -> Duration {
@@ -127,6 +129,17 @@ impl DirectVmmRuntime {
 
     pub fn vmm(&self) -> &HackVmmBackend {
         &self.vmm
+    }
+
+    /// A `hack-vmm` command with a clean environment. It keeps only the caller's
+    /// guest-memory setting, so `stack up` can honor an explicit off. `hack-vmm`
+    /// owns the default and the accepted values.
+    pub(in crate::provider) fn command(&self) -> std::process::Command {
+        let mut command = process::clean_command(self.vmm.binary());
+        if let Some(value) = std::env::var_os(BALLOON_RECLAIM_ENV) {
+            command.env(BALLOON_RECLAIM_ENV, value);
+        }
+        command
     }
 
     /// Start a per-project direct EROFS `hack-vmm` stack from a compiled manifest.
@@ -359,7 +372,7 @@ impl DirectVmmRuntime {
         args: &[String],
         timeout: Duration,
     ) -> Result<serde_json::Value, CandidateError> {
-        let mut cmd = process::clean_command(self.vmm.binary());
+        let mut cmd = self.command();
         if let Some(libkrun) = self.vmm.libkrun_path() {
             if let Some(parent) = libkrun.parent() {
                 #[cfg(target_os = "macos")]

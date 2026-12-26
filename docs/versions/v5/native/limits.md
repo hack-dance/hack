@@ -240,4 +240,7 @@ off when state is steady and reset immediately on observed changes:
   memory-return loop continues watching for quiet periods (60 s idle watch,
   90 s quiet window) and can compact and return free guest memory repeatedly
   while the pool stays idle.
+- **Direct VM memory release.** A Direct VM returns memory that the guest frees
+  to the Mac by default, as the shared pool does. To turn this off for one start,
+  run `SMOLVM_BALLOON_RECLAIM=0 hack up`. The setting applies until that VM stops.
 

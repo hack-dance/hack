@@ -107,8 +107,11 @@ or SIGTERM. Concurrent worktrees therefore do not share unpacked standard module
 No credentials or running VM are needed.
 
 Checks run one at a time by default. `bun run test:models --jobs=4` runs up to four at
-once, each with its own `java.io.tmpdir`, and is what CI uses. The first failure stops
-the others. Allow about 1 GiB of memory per job.
+once, each with its own `java.io.tmpdir`, and is what CI uses. In parallel runs,
+the runner saves the `start-graph` and `runtime-service` positive checks for last
+and runs them one at a time. This keeps other Java processes from competing for
+CPU during the two longest searches. The first failure stops the other checks.
+Allow about 1 GiB of memory per job.
 
 Run `bun run test:models:concurrent <other-worktree>` to check failure and
 signal cleanup with one job and with four, then run three pairs of complete gates with

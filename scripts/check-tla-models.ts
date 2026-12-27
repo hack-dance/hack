@@ -3,7 +3,11 @@ import { execFile } from "node:child_process";
 import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { parseModelJobs, runModelChecks } from "./lib/tla-model-pool.ts";
+import {
+  type ModelCheck,
+  parseModelJobs,
+  runModelPlan,
+} from "./lib/tla-model-pool.ts";
 import {
   verifyAdmissionModelResult,
   verifyBalloonReuseModelResult,
@@ -91,16 +95,20 @@ function controlsOf(model: (typeof models)[number]) {
 }
 
 async function runModels() {
-  const checks: ((lane: number) => Promise<void>)[] = [];
+  const checks: ModelCheck[] = [];
   for (const model of models) {
     const source = resolve(import.meta.dir, "../tests/models/tla", model.name);
     const directory = resolve(scratch, model.name, "source");
     await cp(source, directory, { recursive: true });
     for (const control of controlsOf(model)) {
-      checks.push((lane) => checkControl({ model, control, directory, lane }));
+      checks.push({
+        model: model.name,
+        control: control.name,
+        run: (lane) => checkControl({ model, control, directory, lane }),
+      });
     }
   }
-  await runModelChecks({ checks, jobs, controller });
+  await runModelPlan({ checks, jobs, controller });
 }
 
 async function checkControl(opts: {

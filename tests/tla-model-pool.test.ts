@@ -1,8 +1,89 @@
 import { describe, expect, test } from "bun:test";
 import {
+  type ModelCheck,
   parseModelJobs,
   runModelChecks,
+  runModelPlan,
 } from "../scripts/lib/tla-model-pool.ts";
+
+describe("model scheduling", () => {
+  const cases = [
+    ["start-graph", "positive"],
+    ["start-graph", "negative"],
+    ["runtime-service", "positive"],
+    ["runtime-service", "negative"],
+    ["start-graph", "positive-reboot"],
+    ["step-store", "positive"],
+  ] as const;
+
+  function plan(
+    run: (index: number, lane: number) => Promise<void>
+  ): ModelCheck[] {
+    return cases.map(([model, control], index) => ({
+      model,
+      control,
+      run: (lane) => run(index, lane),
+    }));
+  }
+
+  test("only the two longest positive controls run alone after the pool drains", async () => {
+    const started: number[] = [];
+    let running = 0;
+    let peak = 0;
+    const checks = plan(async (index, lane) => {
+      if (index === 0 || index === 2) {
+        expect(running).toBe(0);
+        expect(lane).toBe(0);
+      }
+      started.push(index);
+      running += 1;
+      peak = Math.max(peak, running);
+      await Promise.resolve();
+      running -= 1;
+    });
+    await runModelPlan({ checks, jobs: 4, controller: new AbortController() });
+    expect(peak).toBe(4);
+    expect(started).toEqual([1, 3, 4, 5, 0, 2]);
+    expect(running).toBe(0);
+  });
+
+  test("one job keeps the original order", async () => {
+    const started: number[] = [];
+    const checks = plan(async (index) => {
+      started.push(index);
+    });
+    await runModelPlan({ checks, jobs: 1, controller: new AbortController() });
+    expect(started).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  for (const index of [1, 0]) {
+    test(`failure or cancellation at check ${index} stops later exclusive work`, async () => {
+      for (const fail of [true, false]) {
+        const controller = new AbortController();
+        const started: number[] = [];
+        const checks = plan(async (id) => {
+          started.push(id);
+          if (id === index) {
+            if (fail) {
+              throw new Error("control failed");
+            }
+            controller.abort();
+          }
+        });
+        const result = runModelPlan({ checks, jobs: 4, controller });
+        if (fail) {
+          await expect(result).rejects.toThrow("control failed");
+        } else {
+          await result;
+        }
+        expect(started).toContain(index);
+        expect(started.includes(0)).toBe(index === 0);
+        expect(started).not.toContain(2);
+        expect(controller.signal.aborted).toBe(true);
+      }
+    });
+  }
+});
 
 describe("TLA model pool", () => {
   test("runs one check at a time unless --jobs says otherwise", () => {

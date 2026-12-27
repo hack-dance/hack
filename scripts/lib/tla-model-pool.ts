@@ -13,6 +13,42 @@ export function parseModelJobs(args: readonly string[]): number {
   return Number(match[1]);
 }
 
+export type ModelCheck = {
+  readonly model: string;
+  readonly control: string;
+  readonly run: (lane: number) => Promise<void>;
+};
+
+/**
+ * These two exhaustive searches can exceed their 120s limit when concurrent
+ * JVMs compete for CPU. Drain the other lanes before starting either one.
+ * A serial run keeps the original model and control order.
+ */
+export async function runModelPlan(opts: {
+  readonly checks: readonly ModelCheck[];
+  readonly jobs: number;
+  readonly controller: AbortController;
+}): Promise<void> {
+  const { jobs, controller } = opts;
+  const regular: ModelCheck["run"][] = [];
+  const exclusive: ModelCheck["run"][] = [];
+  for (const { model, control, run } of opts.checks) {
+    if (
+      jobs > 1 &&
+      control === "positive" &&
+      (model === "start-graph" || model === "runtime-service")
+    ) {
+      exclusive.push(run);
+    } else {
+      regular.push(run);
+    }
+  }
+  await runModelChecks({ checks: regular, jobs, controller });
+  if (exclusive.length > 0 && !controller.signal.aborted) {
+    await runModelChecks({ checks: exclusive, jobs: 1, controller });
+  }
+}
+
 /**
  * Run every check with at most `jobs` at once, starting them in list order.
  * Each check receives its lane, `0 <= lane < jobs`. No two running checks share

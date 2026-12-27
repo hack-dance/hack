@@ -4,11 +4,15 @@ import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import {
+  type ModelCheck,
+  parseModelJobs,
+  runModelPlan,
+} from "./lib/tla-model-pool.ts";
+import {
   verifyAdmissionModelResult,
   verifyBalloonReuseModelResult,
   verifyRestoreHistoryModelResult,
 } from "./lib/tla-result.ts";
-
 import {
   runtimeModelControlConfig,
   runtimeModels,
@@ -47,9 +51,11 @@ const models = [
     verify: verifyBalloonReuseModelResult,
   },
 ];
+const jobs = parseModelJobs(process.argv.slice(2));
 const scratch = await mkdtemp(resolve(tmpdir(), "hack-tla-"));
 const controller = new AbortController();
-const javaTmp = resolve(scratch, "java");
+// TLC unpacks its standard modules here, so running checks cannot share one.
+const javaTmp = (lane: number) => resolve(scratch, `java-${lane}`);
 const onInterrupt = () => {
   process.exitCode = 130;
   controller.abort();
@@ -61,7 +67,9 @@ const onTerminate = () => {
 process.once("SIGINT", onInterrupt);
 process.once("SIGTERM", onTerminate);
 try {
-  await mkdir(javaTmp, { mode: 0o700 });
+  for (let lane = 0; lane < jobs; lane += 1) {
+    await mkdir(javaTmp(lane), { mode: 0o700 });
+  }
   await runModels();
 } finally {
   await rm(scratch, { recursive: true, force: true });
@@ -71,7 +79,7 @@ try {
 
 /**
  * The checks of one model: its positive and its negative configuration, then
- * its named controls. A model may pin its negative control to one TLC worker.
+ * its named controls. Negative controls run with one TLC worker.
  */
 function controlsOf(model: (typeof models)[number]) {
   return [
@@ -87,62 +95,79 @@ function controlsOf(model: (typeof models)[number]) {
 }
 
 async function runModels() {
+  const checks: ModelCheck[] = [];
   for (const model of models) {
     const source = resolve(import.meta.dir, "../tests/models/tla", model.name);
     const directory = resolve(scratch, model.name, "source");
     await cp(source, directory, { recursive: true });
     for (const control of controlsOf(model)) {
-      if (controller.signal.aborted) {
-        return;
-      }
-      const { negative, name } = control;
-      const module =
-        "module" in control && typeof control.module === "string"
-          ? control.module
-          : negative && "negativeModule" in model
-            ? (model.negativeModule ?? model.module)
-            : model.module;
-      const result = await runJava(
-        process.env.JAVA_BIN ?? "java",
-        [
-          "-Xmx512m",
-          `-Djava.io.tmpdir=${javaTmp}`,
-          "-cp",
-          jar,
-          "tlc2.TLC",
-          "-workers",
-          String("workers" in control && control.workers ? control.workers : 2),
-          "-metadir",
-          resolve(scratch, model.name, name),
-          "-config",
-          resolve(directory, runtimeModelControlConfig(name)),
-          resolve(directory, `${module}.tla`),
-        ],
-        {
-          cwd: directory,
-          encoding: "utf8",
-          timeout: 120_000,
-          maxBuffer: 1024 * 1024,
-          signal: controller.signal,
-          killSignal: "SIGKILL",
-        }
-      );
-      if (controller.signal.aborted) {
-        return;
-      }
-      const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
-      if (
-        result.error ||
-        !control.verify({ negative, exitCode: result.status, output })
-      ) {
-        process.stderr.write(output);
-        throw new Error(
-          `${model.name} ${name} control failed (${result.error?.message ?? result.status}).`
-        );
-      }
-      process.stdout.write(`${model.name} ${name}: verified\n`);
+      checks.push({
+        model: model.name,
+        control: control.name,
+        run: (lane) => checkControl({ model, control, directory, lane }),
+      });
     }
   }
+  await runModelPlan({ checks, jobs, controller });
+}
+
+async function checkControl(opts: {
+  readonly model: (typeof models)[number];
+  readonly control: ReturnType<typeof controlsOf>[number];
+  readonly directory: string;
+  readonly lane: number;
+}) {
+  const { model, control, directory, lane } = opts;
+  const { negative, name } = control;
+  const module =
+    "module" in control && typeof control.module === "string"
+      ? control.module
+      : negative && "negativeModule" in model
+        ? (model.negativeModule ?? model.module)
+        : model.module;
+  const result = await runJava(
+    process.env.JAVA_BIN ?? "java",
+    [
+      "-Xmx512m",
+      `-Djava.io.tmpdir=${javaTmp(lane)}`,
+      "-cp",
+      jar,
+      "tlc2.TLC",
+      "-workers",
+      // One worker makes breadth-first search report the same counterexample
+      // on every run. Two workers can report another one on a busy host.
+      String(("workers" in control && control.workers) || (negative ? 1 : 2)),
+      "-metadir",
+      // Apart from the copied source: a control may itself be named "source".
+      resolve(scratch, model.name, "meta", name),
+      "-config",
+      resolve(directory, runtimeModelControlConfig(name)),
+      resolve(directory, `${module}.tla`),
+    ],
+    {
+      cwd: directory,
+      encoding: "utf8",
+      timeout: 120_000,
+      maxBuffer: 1024 * 1024,
+      signal: controller.signal,
+      killSignal: "SIGKILL",
+    }
+  );
+  // Another check failed or the gate was interrupted: this result is moot.
+  if (controller.signal.aborted) {
+    return;
+  }
+  const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+  if (
+    result.error ||
+    !control.verify({ negative, exitCode: result.status, output })
+  ) {
+    process.stderr.write(output);
+    throw new Error(
+      `${model.name} ${name} control failed (${result.error?.message ?? result.status}).`
+    );
+  }
+  process.stdout.write(`${model.name} ${name}: verified\n`);
 }
 
 type JavaResult = {

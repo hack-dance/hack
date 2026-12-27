@@ -544,8 +544,9 @@ jobs:
           TLA2TOOLS_JAR: ${{ runner.temp }}/tla2tools.jar
         run: |
           python3 -m unittest discover -s .ai/skills/hack-repo-tla/tests
-          bun test tests/tla-result.test.ts
-          bun run test:models
+          bun test tests/tla-result.test.ts tests/tla-model-pool.test.ts
+          # The two longest searches run alone after the shorter checks.
+          bun run test:models --jobs=4
       - name: Check prepared-base benchmark harness controls
         run: python3 -m unittest discover -s tests/python -p test_prepared_base_benchmark.py
       - name: Check native Compose overhead harness controls

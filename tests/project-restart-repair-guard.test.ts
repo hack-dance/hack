@@ -28,6 +28,8 @@ test("a superseded restart repair cleans up and starts no container", async () =
   const result = await repairFailedRestart({
     budgets,
     upCode: 1,
+    onRepaired: () =>
+      Promise.reject(new Error("must not publish an unconfirmed repair")),
     composePhase: "start",
     assertCurrent: () => Promise.reject(new SharedHelperSupersededError()),
     cleanup: () => {
@@ -54,6 +56,9 @@ test("a current restart repair runs guarded and reports the original failure", a
   const result = await repairFailedRestart({
     budgets,
     upCode: 3,
+    onRepaired: async () => {
+      checks.push("receipts");
+    },
     composePhase: "start",
     assertCurrent: (check) => {
       checks.push(check ?? "before-start");
@@ -68,7 +73,11 @@ test("a current restart repair runs guarded and reports the original failure", a
     },
   });
   expect(result).toEqual({ code: 3, phase: "compose", composePhase: "start" });
-  expect(checks).toEqual(["before-start", { servicesStarted: true }]);
+  expect(checks).toEqual([
+    "before-start",
+    { servicesStarted: true },
+    "receipts",
+  ]);
 });
 
 test("a failed repair keeps the shared helpers when containers may run, before cleanup", async () => {
@@ -76,6 +85,8 @@ test("a failed repair keeps the shared helpers when containers may run, before c
   const result = await repairFailedRestart({
     budgets,
     upCode: 1,
+    onRepaired: () =>
+      Promise.reject(new Error("must not publish an unconfirmed repair")),
     composePhase: "start",
     assertCurrent: () => Promise.resolve(),
     cleanup: () => {

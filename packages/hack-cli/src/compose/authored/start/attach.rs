@@ -28,7 +28,10 @@ impl Start {
         signal: &AtomicUsize,
     ) -> (io::Result<ExitCode>, Option<&'static str>) {
         let State::Generation(g) = &snapshot.state else {
-            return (Error::State.show(cmd), Some(Error::State.diagnostics().0));
+            return (
+                Error::State.show(cmd, signal),
+                Some(Error::State.diagnostics().0),
+            );
         };
         let branch = cmd.value("branch");
         let current = || self.slot.check(signal).is_some();
@@ -80,7 +83,7 @@ impl Start {
             // A second interrupt can leave an owned stop unfinished. Preserve the
             // pending operation and the same recovery diagnostic as the reference.
             Ok(code) if interrupted_exit(signal) == Some(code) && pending_stop().is_some() => (
-                Error::Uncertain.show(cmd),
+                Error::Uncertain.show(cmd, signal),
                 Some(Error::Uncertain.diagnostics().0),
             ),
             _ => (stopped, failure),

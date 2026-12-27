@@ -49,4 +49,9 @@ For a PR to `next` that changes `packages/hack-cli/`, use `ci:mac` or `ci:full` 
 the macOS compiler job. Before squashing, verify that
 `Config compiler (macos-latest)` passed on the final PR head.
 
+The release rehearsal gives the Rust CLI build 45 minutes on Intel Macs,
+30 on Apple Silicon and 15 on Linux. Each job allows another 15 minutes for setup and
+installed-package checks. If a build stops, compare the elapsed time and exit
+status with the CLI limit before changing the job timeout.
+
 See [CI test selection](../docs/reference/ci-test-selection.md) for the full list of jobs.

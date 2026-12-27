@@ -3,8 +3,11 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rename,
   rm,
+  symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -29,11 +32,16 @@ test.skipIf(process.platform !== "linux" || !Bun.which("docker"))(
   "lists two live projects and confirms detached-volume removal",
   async () => {
     const root = await mkdtemp(join(tmpdir(), "hack-resources-"));
-    const hackHome = join(root, "state");
+    // Registry writes require a physical, private home. Keep the selected
+    // checkout path separate so the CLI must still handle its alias.
+    const hackHome = join(await realpath(root), "state");
     const names = ["alpha", "beta", "detached"];
     const prefix = `hack-resource-${crypto.randomUUID()}`;
     const project = (tag: string) => `${prefix}-${tag}`;
     const checkout = (tag: string) => join(root, tag);
+    const alias = join(root, "linked-project");
+    const web = join(root, "web-alias");
+    const betaName = `${project("beta")}-redis-1`;
     const compose = (tag: string) =>
       tag === "detached" ? `${project(tag)}--review` : project(tag);
     const volume = (tag: string) => `${compose(tag)}_data`;
@@ -70,7 +78,14 @@ test.skipIf(process.platform !== "linux" || !Bun.which("docker"))(
           join(dir, "docker-compose.yml"),
           `name: ${project(tag)}\nservices:\n  redis:\n    image: redis:7-alpine\n    volumes:\n      - data:/data\n${tag === "alpha" ? "  init:\n    image: redis:7-alpine\n    volumes:\n      - data:/data\n" : ""}volumes:\n  data: {}\n`
         );
+        let path = checkout(tag);
+        if (tag === "beta") {
+          path = web;
+          await symlink(checkout(tag), path, "dir");
+        }
         if (tag === "detached") {
+          path = alias;
+          await symlink(checkout(tag), path, "dir");
           await writeFile(
             join(dir, "hack.config.json"),
             JSON.stringify({ dev_host: `${project(tag)}.test` })
@@ -81,11 +96,61 @@ test.skipIf(process.platform !== "linux" || !Bun.which("docker"))(
           "--detach",
           "--json",
           "--path",
-          checkout(tag),
+          path,
           ...branchArgs(tag),
         ]);
         expect(up.exitCode, JSON.parse(up.stdout).error?.message).toBe(0);
       }
+      // The mounted checkout owns the resources. Its alias still names the
+      // development host when no dev_host or legacy DEV_HOST was supplied.
+      const checkWeb = () => {
+        expect(
+          docker([
+            "exec",
+            betaName,
+            "printenv",
+            "HACK_DEV_HOST",
+            "HACK_DEV_URL",
+          ])
+        ).toBe("web-alias.hack\nhttps://web-alias.hack");
+      };
+      expect(
+        docker([
+          "container",
+          "inspect",
+          betaName,
+          "--format",
+          '{{index .Config.Labels "com.docker.compose.project.working_dir"}}',
+        ])
+      ).toBe(await realpath(join(checkout("beta"), ".hack")));
+      const betaId = () =>
+        docker(["container", "inspect", betaName, "--format", "{{.Id}}"]);
+      const engine = await readDockerDaemonIdentity({
+        cwd: root,
+        env: projectDockerTransportEnvironment(),
+      });
+      if (engine.kind !== "verified") {
+        throw new Error("Expected a verified Docker engine");
+      }
+      const containerReceipt = (id: string) => {
+        const key = new Bun.CryptoHasher("sha256")
+          .update(JSON.stringify([engine.id, "container", id]))
+          .digest("hex");
+        return Bun.file(join(hackHome, "resource-receipts", `${key}.json`));
+      };
+      checkWeb();
+      const original = betaId();
+      expect(await containerReceipt(original).exists()).toBe(true);
+      const restarted = await cli(["restart", "--json", "--path", web]);
+      expect(
+        restarted.exitCode,
+        JSON.parse(restarted.stdout).error?.message
+      ).toBe(0);
+      checkWeb();
+      const oldBeta = betaId();
+      expect(oldBeta).not.toBe(original);
+      expect(await containerReceipt(original).exists()).toBe(false);
+      expect(await containerReceipt(oldBeta).exists()).toBe(true);
       expect(
         (
           await cli([
@@ -97,17 +162,22 @@ test.skipIf(process.platform !== "linux" || !Bun.which("docker"))(
           ])
         ).exitCode
       ).toBe(0);
-      await rename(checkout("detached"), checkout("moved"));
+      const detached = await realpath(checkout("detached"));
       const selection = [
         "resources",
         "remove",
         `volume:${volume("detached")}`,
         "--json",
       ];
+      // Retargeting the alias cannot prove the launching checkout is gone.
+      await unlink(alias);
+      await symlink(checkout("beta"), alias, "dir");
+      reason(await cli([...selection, "--dry-run"]), "registry_reference");
+      await rename(checkout("detached"), checkout("moved"));
       const missingCheckout = await cli([...selection, "--dry-run"]);
       reason(missingCheckout, "registry_unknown");
       expect(JSON.parse(missingCheckout.stdout).error.message).toContain(
-        checkout("detached")
+        detached
       );
       expect(JSON.parse(missingCheckout.stdout).error.message).toContain(
         "hack projects prune"
@@ -187,13 +257,6 @@ test.skipIf(process.platform !== "linux" || !Bun.which("docker"))(
       );
       docker(["volume", "rm", foreign]);
 
-      const engine = await readDockerDaemonIdentity({
-        cwd: root,
-        env: projectDockerTransportEnvironment(),
-      });
-      if (engine.kind !== "verified") {
-        throw new Error("Expected a verified Docker engine");
-      }
       const receiptPath = (daemon: string) =>
         join(
           hackHome,
@@ -210,23 +273,6 @@ test.skipIf(process.platform !== "linux" || !Bun.which("docker"))(
         receiptPath(engine.id)
       );
 
-      const betaName = `${project("beta")}-redis-1`;
-      const oldBeta = docker([
-        "container",
-        "inspect",
-        betaName,
-        "--format",
-        "{{.Id}}",
-      ]);
-      const oldBetaKey = new Bun.CryptoHasher("sha256")
-        .update(JSON.stringify([engine.id, "container", oldBeta]))
-        .digest("hex");
-      const oldBetaReceipt = join(
-        hackHome,
-        "resource-receipts",
-        `${oldBetaKey}.json`
-      );
-      expect(await Bun.file(oldBetaReceipt).exists()).toBe(true);
       const betaCompose = join(checkout("beta"), ".hack", "docker-compose.yml");
       await writeFile(
         betaCompose,
@@ -246,10 +292,8 @@ test.skipIf(process.platform !== "linux" || !Bun.which("docker"))(
         recreated.exitCode,
         JSON.parse(recreated.stdout).error?.message
       ).toBe(0);
-      expect(
-        docker(["container", "inspect", betaName, "--format", "{{.Id}}"])
-      ).not.toBe(oldBeta);
-      expect(await Bun.file(oldBetaReceipt).exists()).toBe(false);
+      expect(betaId()).not.toBe(oldBeta);
+      expect(await containerReceipt(oldBeta).exists()).toBe(false);
 
       const active = docker([
         "container",

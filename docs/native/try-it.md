@@ -133,10 +133,13 @@ each command.
 
 For a project with a native-format `.hack/hack.config.json`, run
 `"$HOME/.hack-next/bin/hack-next" config validate` in the project directory.
-The following preflight checks a project that uses a Compose file.
+On Apple Silicon, check a Compose project against the Native runtime with
+this read-only command. The override applies only to this check. It lets you
+inspect compatibility even when automatic selection cannot establish who
+owns existing resources. It leaves the project's engine and data unchanged.
 
 ```sh
-"$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project
+HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project --json
 ```
 
 Stable Hack (`v4.3.1`) uses Docker Compose. With the .39 manager and

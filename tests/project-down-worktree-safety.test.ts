@@ -4,11 +4,15 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { dockerEngineSelectionFingerprint } from "../src/lib/docker-helper-environment.ts";
+import { upsertProjectRuntimeStateEntry } from "../src/lib/project-runtime-state.ts";
 import { fixtureGitEnv } from "./helpers/fixture-git.ts";
 
 type CapturedRunResult = {
@@ -441,7 +445,9 @@ test("desktop Start pins the resolved name of a never-started Compose copy", asy
 
 test("service Stop reports confirmed replicas on failure and uses the Compose working directory", async () => {
   const fixture = await createWorktreeFixture();
-  const projectDir = join(fixture.worktreeRoot, ".hack");
+  const projectDir = await realpath(join(fixture.worktreeRoot, ".hack"));
+  const alias = join(fixture.primaryRoot, "linked-checkout");
+  await symlink(fixture.worktreeRoot, alias, "dir");
   const dockerConfig = join(projectDir, "relative-docker-config");
   await mkdir(dockerConfig);
   await writeFile(
@@ -474,10 +480,27 @@ test("service Stop reports confirmed replicas on failure and uses the Compose wo
       }))
     )
   );
+  // A launch records Docker's relative config under the physical checkout.
+  // Stopping via its alias must verify that same selection.
+  const launchId = crypto.randomUUID();
+  await upsertProjectRuntimeStateEntry({
+    projectDir,
+    entry: {
+      composeProject: "downsafe--feature-current",
+      envName: "default",
+      updatedAt: new Date().toISOString(),
+      launchId,
+      dockerEngineSelection: await dockerEngineSelectionFingerprint({
+        cwd: projectDir,
+        env: { DOCKER_CONFIG: "relative-docker-config" },
+        launchId,
+      }),
+    },
+  });
   const result = await runCliWithCapturedOutput([
     "down",
     "--path",
-    fixture.worktreeRoot,
+    alias,
     "--branch",
     "feature-current",
     "--service",

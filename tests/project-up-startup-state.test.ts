@@ -6,7 +6,15 @@ import {
   expect,
   test,
 } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { YAML } from "bun";
@@ -1007,6 +1015,49 @@ test("up lifecycle hooks receive host overrides while compose keeps global value
   expect(exitCode).toBe(0);
   expect(await readFile(markerFile, "utf8")).toBe("host|host-only");
   expect(upEnvs).toEqual([{ SHARED_MODE: "compose" }]);
+});
+
+test("linked checkout uses its alias for the unnamed launch and retarget warning", async () => {
+  const checkout = await createProject();
+  const dir = await realpath(resolve(checkout, ".hack"));
+  const parent = await mkdtemp(resolve(tmpdir(), "hack-selected-"));
+  tempDirs.add(parent);
+  const projectRoot = resolve(parent, "selected");
+  await symlink(checkout, projectRoot, "dir");
+  await writeFile(
+    resolve(dir, PROJECT_CONFIG_FILENAME),
+    JSON.stringify({
+      dev_host: "selected.hack",
+      internal: { dns: false, tls: false },
+    })
+  );
+  await writeFile(
+    resolve(dir, PROJECT_COMPOSE_FILENAME),
+    "services:\n  api:\n    image: alpine:3.20\n"
+  );
+  autoBranch = "new-branch";
+  runtimeProjects = [
+    {
+      project: "sibling--old-branch",
+      workingDir: dir,
+      isGlobal: false,
+      services: new Map([
+        ["api", { service: "api", containers: [{ state: "running" }] }],
+      ]),
+    },
+  ];
+  psRows.push(
+    JSON.stringify({ Service: "api", State: "running", ExitCode: 0 })
+  );
+  expect(await runDetachedUp({ projectRoot })).toBe(0);
+  const up = runtimeCalls.find((call) => call.kind === "up");
+  expect(up?.opts.cwd).toBe(dir);
+  expect(up?.opts.composeProject).toBe("selected--new-branch");
+  expect(
+    warnMessages.some((message) =>
+      message.includes('auto-targeting new instance "selected--new-branch"')
+    )
+  ).toBe(true);
 });
 
 test("up warns before an auto-derived branch retargets the same worktree", async () => {

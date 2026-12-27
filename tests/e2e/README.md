@@ -919,6 +919,14 @@ storage, host mounts, DNS or trust are declared. Locally,
 `HACK_E2E_ENDPOINT_SETTLE_RUNS=1..50` bounds a shorter debugging run; acceptance
 uses the default 50.
 
+The [compiled startup comparison](rust-cli-native-start.sh) injects stalls
+into a simulated Docker client for both executables. It checks retry counts,
+fresh inventory reads, owner drift, cancellation, a nonzero read exit and
+explicit recovery without replaying Compose. The retry diagnostics include
+the read, elapsed and remaining milliseconds, attempt number and up to eight
+short IDs or volume fingerprints. A timeout between reads has no child details.
+This comparison and the live 50-cycle scenario cover different failure modes.
+
 ![Endpoint settlement](../../docs/diagrams/compose-endpoint-settlement.svg)
 
 [Diagram source](../../docs/diagrams/compose-endpoint-settlement.mmd).

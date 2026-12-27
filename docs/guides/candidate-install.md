@@ -252,12 +252,17 @@ components. `compose` needs no native home and uses your own Hack home.
 
 ### Prepare the native runtime once
 
-Use `hack-next` for setup. In a project with a Compose file, run
+Use `hack-next` for setup. For a Compose project on Apple Silicon, run
 
 ```sh
 "$HOME/.hack-next/bin/hack-next" native setup
-"$HOME/.hack-next/bin/hack-next" doctor --native-preflight
+HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" doctor --native-preflight --json
 ```
+
+The override selects Native only for the read-only preflight. It does not
+change the engine for the next start. If automatic selection cannot verify
+ownership, resolve that first. A successful preflight checks compatibility
+and does not transfer existing resources.
 
 For a native-format `.hack/hack.config.json`, run `native setup` and then
 `"$HOME/.hack-next/bin/hack-next" config validate` instead of the preflight.

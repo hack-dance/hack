@@ -100,7 +100,7 @@ pub(crate) fn down(
     }
     match outcome {
         Ok(result) => (result, None),
-        Err(error) => (error.show(cmd), Some(error.diagnostics().0)),
+        Err(error) => (error.show(cmd, signal), Some(error.diagnostics().0)),
     }
 }
 

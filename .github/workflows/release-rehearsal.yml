@@ -26,20 +26,24 @@ jobs:
   build:
     name: Stable package (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    # Intel covers setup, the 30-minute Rust CLI limit and package checks.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 45 || 30 }}
+    # Allow 15 minutes for setup and package qualification beyond the CLI build.
+    timeout-minutes: ${{ matrix.job_minutes }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: linux-x86_64
+            job_minutes: 30
           - os: ubuntu-24.04-arm
             target: linux-arm64
+            job_minutes: 30
           - os: macos-15
             target: darwin-arm64
+            job_minutes: 45
           - os: macos-15-intel
             target: darwin-x86_64
+            job_minutes: 60
     env:
       RELEASE_VERSION: ${{ inputs.version || '5.0.0' }}
       RELEASE_TARGET: ${{ matrix.target }}

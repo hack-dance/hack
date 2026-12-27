@@ -7,7 +7,7 @@ pub(super) mod render;
 use super::{
     Client, Engine, Error, Result, compose, hooks,
     inventory::{self, Inspection, Observation, Purpose},
-    routes, stop,
+    readiness, routes, stop,
 };
 use crate::{
     cli::Invocation,
@@ -318,6 +318,7 @@ impl Start {
         signal: &AtomicUsize,
         admitted: impl Fn() -> bool,
     ) -> (io::Result<ExitCode>, Option<&'static str>) {
+        let mut wait = readiness::Wait::default();
         let result = (|| {
             if !admitted() {
                 return Err(Error::State);
@@ -349,7 +350,7 @@ impl Start {
             }
             let mut writer = self.slot.acquire(snapshot, signal).ok_or(Error::State)?;
             let operation = self
-                .launch(cmd, &mut writer, signal, &admitted)
+                .launch(cmd, &mut writer, signal, &admitted, &mut wait)
                 .and_then(|code| {
                     let committed = if cmd.path != "run" && !cmd.flag("json") {
                         Some(writer.inspect().ok_or(Error::State)?)
@@ -361,6 +362,7 @@ impl Start {
             writer.release().ok_or(Error::State)?;
             operation
         })();
+        wait.report(signal);
         if cmd.path == "up"
             && !cmd.flag("detach")
             && let Ok((_, Some(committed))) = &result
@@ -373,7 +375,7 @@ impl Start {
         match result {
             Ok((code, _)) if cmd.path == "run" => (Ok(ExitCode::from(code)), None),
             Ok((_, committed)) => (self.report(cmd, committed.as_ref(), signal), None),
-            Err(error) => (error.show(cmd), Some(error.diagnostics().0)),
+            Err(error) => (error.show(cmd, signal), Some(error.diagnostics().0)),
         }
     }
 
@@ -383,6 +385,7 @@ impl Start {
         writer: &mut Mutation,
         signal: &AtomicUsize,
         admitted: &dyn Fn() -> bool,
+        wait: &mut readiness::Wait,
     ) -> Result<u8> {
         if cmd.path == "run"
             && !self
@@ -489,18 +492,20 @@ impl Start {
         let inspect = |writer: &Mutation,
                        engine: &Engine,
                        end: Instant,
-                       retrying: &BTreeSet<String>|
+                       retrying: &BTreeSet<String>,
+                       read: Option<readiness::Read>|
          -> Result<Inspection> {
             writer.check().ok_or(Error::State)?;
             current(engine).ok_or(Error::State)?;
-            let state = inventory::read_pair(engine, Purpose::Strict, end, retrying)
-                .map_err(Error::effect)?;
-            current(engine).ok_or(Error::State)?;
-            writer.check().ok_or(Error::State)?;
-            Ok(state)
+            let state = inventory::read_pair(engine, Purpose::Strict, end, retrying, read);
+            if state.is_ok() || matches!(state, Err(Error::ReadTimeout(_))) {
+                current(engine).ok_or(Error::State)?;
+                writer.check().ok_or(Error::State)?;
+            }
+            state.map_err(Error::effect)
         };
         let check = |writer: &Mutation, engine: &Engine, end: Instant| -> Result<Observation> {
-            inspect(writer, engine, end, &BTreeSet::new())?
+            inspect(writer, engine, end, &BTreeSet::new(), None)?
                 .settled()
                 .map_err(Error::effect)
         };
@@ -588,7 +593,7 @@ impl Start {
                 // still in restart backoff remains unready.
                 if transient
                     && matches!(
-                        inspect(writer, &engine, until(), &retrying).map_err(after_start)?,
+                        inspect(writer, &engine, until(), &retrying, None).map_err(after_start)?,
                         Inspection::Transient
                     )
                 {
@@ -596,7 +601,11 @@ impl Start {
                 }
                 return Err(Error::Startup);
             }
-            let observed = inspect(writer, &engine, deadline, &retrying).map_err(after_start)?;
+            let observed = wait
+                .acquire(deadline, |read| {
+                    inspect(writer, &engine, deadline, &retrying, Some(read))
+                })
+                .map_err(after_start)?;
             transient = matches!(observed, Inspection::Transient);
             if let Inspection::Settled(state) = observed
                 && self.ready(g, &state)?
@@ -763,7 +772,7 @@ impl Start {
         };
         let elapsed = output::duration(self.started.elapsed().as_secs_f64());
         let Some(State::Generation(g)) = snapshot.map(|s| &s.state) else {
-            return Error::State.show(cmd);
+            return Error::State.show(cmd, signal);
         };
         let mut addresses = indexmap::IndexMap::<&str, Vec<&str>>::new();
         if let Some(ingress) = &g.ingress {

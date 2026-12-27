@@ -54,12 +54,7 @@ import {
 } from "../lib/project-remote-selection.ts";
 import { projectRemoteStatuses } from "../lib/project-remote-status.ts";
 import { ensurePublicTrustFileReadable } from "../lib/public-trust-file-mode.ts";
-import {
-  type CheckoutWitness,
-  readComposeContainerIds,
-  recordComposeResourceReceipts,
-  recordResourceCheckout,
-} from "../lib/resource-receipts.ts";
+import { createComposeResourceRecorder } from "../lib/resource-receipts.ts";
 import {
   activeRuntimeEngine,
   selectRuntimeEngine,
@@ -640,10 +635,12 @@ import {
 } from "../lib/open-host.ts";
 import { openUrl, urlOpenerAvailable } from "../lib/os.ts";
 import {
+  buildProjectContext,
   defaultProjectDevHost,
   defaultProjectSlugFromPath,
   findProjectContext,
   findRepoRootForInit,
+  type ProjectContext,
   type ProjectLifecycleCommand,
   parseOauthTld,
   readProjectConfig,
@@ -4699,6 +4696,21 @@ export async function resolveRuntimeHostMetadataOverride(opts: {
   return overridePath;
 }
 
+// Compose writes its working directory verbatim into resource labels.
+// Resolve it once, before reading configuration or running user hooks.
+async function pinComposeCheckout(
+  project: ProjectContext
+): Promise<ProjectContext> {
+  const root = await realpath(project.projectRoot);
+  if (root === project.projectRoot) {
+    return project;
+  }
+  return {
+    ...buildProjectContext(root, project.projectDirName),
+    selectedRoot: project.projectRoot,
+  };
+}
+
 async function resolveRuntimeDevHost(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly branch: string | null;
@@ -4708,7 +4720,7 @@ async function resolveRuntimeDevHost(opts: {
   }
   return (
     (await readProjectDevHost(opts.project)) ??
-    defaultProjectDevHost(opts.project.projectRoot)
+    defaultProjectDevHost(opts.project.selectedRoot ?? opts.project.projectRoot)
   );
 }
 
@@ -9851,6 +9863,7 @@ async function runUpCommand({
     }
     throw error;
   }
+  project = await pinComposeCheckout(project);
   const cfg = await readProjectConfig(project);
   const choices = await prepareRemoteChoices({
     projectDir: project.projectDir,
@@ -9910,7 +9923,9 @@ async function runUpCommand({
       return emitRemoteLifecycleJson({
         action: "up",
         exitCode: remoteUpCode,
-        project: defaultProjectSlugFromPath(project.projectRoot),
+        project: defaultProjectSlugFromPath(
+          project.selectedRoot ?? project.projectRoot
+        ),
         branch,
         startedAtMs,
       });
@@ -10635,61 +10650,21 @@ async function runResolvedComposeUp({
     return 1;
   }
 
+  const { recordLaunchCheckout, recordResourceReceipts } =
+    createComposeResourceRecorder({
+      project,
+      projectName,
+      composeProject: lifecycleComposeProject,
+      branch,
+      env: envOverrides.env,
+      capture: engine.capture,
+    });
+  let foregroundReceipts: Promise<void> | undefined;
+  const foregroundReceiptStop = new AbortController();
+
   // Set right before Compose may start containers. A signal from then on
   // keeps the shared helpers: a start still in flight can start services
   // after any snapshot, so no probe could prove them absent.
-  let priorResourceContainers:
-    | { daemon: string; ids: readonly string[] }
-    | undefined;
-  let cleanupCheckouts: readonly CheckoutWitness[] | undefined;
-  let foregroundReceipts: Promise<void> | undefined;
-  const foregroundReceiptStop = new AbortController();
-  const recordLaunchCheckout = async () => {
-    if (cleanupCheckouts) {
-      return;
-    }
-    try {
-      cleanupCheckouts = await recordResourceCheckout(
-        lifecycleComposeProject,
-        project.projectRoot
-      );
-      const captured = await engine.capture();
-      if (captured.daemon.kind === "verified") {
-        const ids = await readComposeContainerIds({
-          projectDir: project.projectDir,
-          composeProject: lifecycleComposeProject,
-          env: envOverrides.env,
-        });
-        if (ids) {
-          priorResourceContainers = { daemon: captured.daemon.id, ids };
-        }
-      }
-    } catch {
-      // Receipt capture is optional and must not block Compose startup.
-    }
-  };
-  const recordResourceReceipts = async () => {
-    try {
-      const captured = await engine.capture();
-      if (cleanupCheckouts && captured.daemon.kind === "verified") {
-        await recordComposeResourceReceipts({
-          projectDir: project.projectDir,
-          composeFile: project.composeFile,
-          checkout: project.projectRoot,
-          project: projectName,
-          composeProject: lifecycleComposeProject,
-          branch,
-          launch: captured.launchId,
-          daemon: captured.daemon.id,
-          checkouts: cleanupCheckouts,
-          priorContainers: priorResourceContainers,
-          env: envOverrides.env,
-        });
-      }
-    } catch {
-      // Receipts are optional evidence. Startup success does not depend on them.
-    }
-  };
   let containerStartBegun = false;
   const foregroundTermination: {
     guard: ReturnType<typeof installForegroundTerminationGuard> | null;
@@ -11850,12 +11825,13 @@ async function handleServiceDown({
         "down --service only stops a service on the local Compose backend."
       );
     }
-    const project = await resolveProjectForArgs({
+    const selected = await resolveProjectForArgs({
       ctx,
       pathOpt: args.options.path,
       projectOpt: args.options.project,
       touchRegistration: false,
     });
+    const project = await pinComposeCheckout(selected);
     const target = await resolveProjectLifecycleTarget({
       project,
       requestedTarget: args.options.target,
@@ -12950,11 +12926,12 @@ async function runDownCommand({
   readonly admission?: ComposeHookAdmission;
 }): Promise<number> {
   const startedAt = performance.now();
-  const project = await resolveProjectForArgs({
+  const selected = await resolveProjectForArgs({
     ctx,
     pathOpt: args.options.path,
     projectOpt: args.options.project,
   });
+  const project = await pinComposeCheckout(selected);
   const lockedTarget = args.resolvedAutostartBranch?.compose;
   if (lockedTarget && lockedTarget.projectDir !== project.projectDir) {
     const [lockedDir, currentDir] = await Promise.all([
@@ -13019,7 +12996,7 @@ async function runDownCommand({
       return emitRemoteLifecycleJson({
         action: "down",
         exitCode: remoteDownCode,
-        project: defaultProjectSlugFromPath(project.projectRoot),
+        project: defaultProjectSlugFromPath(selected.projectRoot),
         branch,
         startedAtMs,
       });
@@ -13748,6 +13725,7 @@ export async function repairFailedRestart(opts: {
   readonly retainHelpersIfContainersMayRun?: () => Promise<void>;
   readonly discardAbsentLaunch: () => Promise<void>;
   readonly up: (beforeStart?: () => Promise<void>) => Promise<number>;
+  readonly onRepaired?: () => Promise<void>;
 }): Promise<{
   readonly code: number;
   readonly phase: "compose" | "lifecycle";
@@ -13771,6 +13749,9 @@ export async function repairFailedRestart(opts: {
     });
   }
   if (repair.code === 0) {
+    // A repair can replace the container even though restart returns the
+    // original failure. Only a verified, successful repair can publish it.
+    await opts.onRepaired?.();
     logger.warn({
       message:
         "Restart failed, but Hack repaired the Compose runtime to a startable state.",
@@ -13970,6 +13951,7 @@ async function runRestartUpPhase(opts: {
   readonly isCurrentLaunch: () => Promise<boolean>;
   readonly assertEngine: () => Promise<void>;
   readonly publishLaunch: () => Promise<void>;
+  readonly resources: ReturnType<typeof createComposeResourceRecorder>;
   readonly onCreateDispatched: () => void;
   readonly publicationSettled: Promise<void>;
   readonly settlePublication: () => Promise<void>;
@@ -14210,6 +14192,7 @@ async function runRestartUpPhase(opts: {
             await verifyOwnership();
             cancellation.signal.throwIfAborted();
             await opts.publishLaunch();
+            await opts.resources.recordLaunchCheckout();
             await opts.assertEngine();
           },
           onCreateDispatched: opts.onCreateDispatched,
@@ -14256,12 +14239,14 @@ async function runRestartUpPhase(opts: {
         cleanup: lifecycleCleanup,
         retainHelpersIfContainersMayRun,
         discardAbsentLaunch: opts.discardAbsentLaunch,
+        onRepaired: opts.resources.recordResourceReceipts,
         up: (beforeStart) =>
           restartComposeUp({
             beforeCreate: async () => {
               await verifyOwnership();
               cancellation.signal.throwIfAborted();
               await opts.publishLaunch();
+              await opts.resources.recordLaunchCheckout();
               await opts.assertEngine();
             },
             onCreateDispatched: opts.onCreateDispatched,
@@ -14293,6 +14278,7 @@ async function runRestartUpPhase(opts: {
       detachedComposeSucceeded = true;
       // The containers now run: a later failure keeps their helpers.
       keepSharedHelpers?.();
+      await opts.resources.recordResourceReceipts();
     }
     const observationBudgetMs = Math.max(
       0,
@@ -14855,11 +14841,12 @@ async function runRestartCommand({
   readonly json: boolean;
   readonly startedAtMs?: number;
 }): Promise<number> {
-  const project = await resolveProjectForArgs({
+  const selected = await resolveProjectForArgs({
     ctx,
     pathOpt: args.options.path,
     projectOpt: args.options.project,
   });
+  const project = await pinComposeCheckout(selected);
   const cfg = await readProjectConfig(project);
   refuseRemoteStart(cfg.prerequisites?.config?.selected, "hack restart");
   if (
@@ -14908,7 +14895,7 @@ async function runRestartCommand({
       return emitRemoteLifecycleJson({
         action: "restart",
         exitCode: remoteRestartCode,
-        project: defaultProjectSlugFromPath(project.projectRoot),
+        project: defaultProjectSlugFromPath(selected.projectRoot),
         branch,
         startedAtMs,
       });
@@ -15295,6 +15282,14 @@ async function runLocalRestart({
     isCurrentLaunch,
     assertEngine,
     publishLaunch,
+    resources: createComposeResourceRecorder({
+      project,
+      projectName,
+      composeProject: nextLifecycleKey,
+      branch,
+      env: preflightEnv.env,
+      capture: engine.capture,
+    }),
     onCreateDispatched,
     publicationSettled: publicationSettled.promise,
     settlePublication,
@@ -16579,12 +16574,13 @@ async function handleRun({
   }
   const native = resolveNativeRuntimeSelection();
   const selection = runBackendSelection(Boolean(native), args);
-  const project = await resolveProjectForArgs({
+  const selected = await resolveProjectForArgs({
     ctx,
     pathOpt: args.options.path,
     projectOpt: args.options.project,
     touchRegistration: false,
   });
+  const project = native ? selected : await pinComposeCheckout(selected);
   const branch = await resolveEffectiveBranchForCommand({
     project,
     branchOption: args.options.branch,
@@ -16928,12 +16924,13 @@ async function handleExec({
       message: NATIVE_EXEC_SELECTION_REFUSAL,
     });
   }
-  const project = await resolveProjectForArgs({
+  const selected = await resolveProjectForArgs({
     ctx,
     pathOpt: args.options.path,
     projectOpt: args.options.project,
     touchRegistration: false,
   });
+  const project = native ? selected : await pinComposeCheckout(selected);
   const branch = await resolveEffectiveBranchForCommand({
     project,
     branchOption: args.options.branch,

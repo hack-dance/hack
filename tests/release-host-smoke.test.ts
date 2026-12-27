@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { rustCliBuildTimeoutMs } from "../scripts/build-rust-cli.ts";
 import { COMPILER_HOSTS } from "../scripts/ci-change-scope.ts";
 
 /**
@@ -28,6 +29,7 @@ interface Step {
   readonly with?: Record<string, unknown>;
 }
 interface Job {
+  readonly "timeout-minutes"?: string;
   readonly permissions?: Record<string, string>;
   readonly strategy?: { readonly matrix?: { readonly include?: unknown } };
   readonly steps: readonly Step[];
@@ -164,6 +166,7 @@ test("the rehearsal qualifies all publishing hosts and retains packages without 
   const rehearsal = await job("release-rehearsal.yml", "build");
   const release = await job("release.yml", "build");
   const include = rehearsal.strategy?.matrix?.include as readonly {
+    job_minutes: number;
     os: string;
     target: string;
   }[];
@@ -173,7 +176,23 @@ test("the rehearsal qualifies all publishing hosts and retains packages without 
   expect(include.map((entry) => entry.os).sort()).toEqual(
     releaseHosts.map((entry) => entry.os).sort()
   );
-  for (const { os, target } of include) {
+  expect(rehearsal["timeout-minutes"]).toBe("${{ matrix.job_minutes }}");
+  const expectedMinutes: Record<string, number> = {
+    "darwin-arm64": 30,
+    "darwin-x86_64": 45,
+    "linux-arm64": 15,
+    "linux-x86_64": 15,
+  };
+  for (const { os, target, job_minutes: jobMinutes } of include) {
+    const platform = target.startsWith("darwin-") ? "darwin" : "linux";
+    const arch = target.endsWith("-x86_64") ? "x64" : "arm64";
+    const buildMinutes = rustCliBuildTimeoutMs(platform, arch) / 60_000;
+    const limit = expectedMinutes[target];
+    if (limit === undefined) {
+      throw new Error(`Missing build budget for ${target}`);
+    }
+    expect(buildMinutes).toBe(limit);
+    expect(jobMinutes).toBeGreaterThanOrEqual(buildMinutes + 15);
     expect(target).toBe(
       RELEASE_HOST_TARGETS[os]?.replace("/", "-").replace("-x64", "-x86_64") ??
         ""

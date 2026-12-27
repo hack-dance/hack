@@ -167,6 +167,19 @@ const fixtureManager = async (output: string) => {
 const FIXTURE_CLI = `#!/bin/sh
 if [ "\${1-}" = --version ]; then echo "hack v${VERSION}"; exit 0; fi
 if [ "\${1-}" = write-umask ]; then umask > "$2"; : > "$2.created"; exit 0; fi
+if [ "\${1-}" = launch-probe ]; then
+  # The terminal and a caller targeting the launcher must reach the same PID.
+  test "$$" = "$2" || exit 91
+  test "$3" = "" && test "$4" = "two words" || exit 92
+  test "/proc/$$/fd/\${HACK_CANDIDATE_LEASE_FD-absent}" -ef "$HOME/.hack-next/.manager.lock" || exit 93
+  for open in /proc/$$/fd/*; do
+    if test "$open" -ef "$HOME/.hack-next/bin"; then exit 96; fi
+    if test "$open" -ef "$TMPDIR/caller"; then exit 97; fi
+  done
+  if "$HOME/.hack-next/bin/hack-next" --manager stable 2>"$TMPDIR/refusal"; then exit 94; fi
+  grep -q "Another candidate manager or launcher is active" "$TMPDIR/refusal" || exit 95
+  exit 17
+fi
 printf 'backend=%s\\n' "\${HACK_RUNTIME_BACKEND-<unset>}"
 printf 'entrypoint=%s\\n' "\${HACK_CANDIDATE_ENTRYPOINT-<unset>}"
 printf 'native_binary=%s\\n' "\${HACK_NATIVE_BINARY-<unset>}"
@@ -2081,6 +2094,15 @@ test.skipIf(linuxHost === null || linuxHost === "darwin-arm64")(
     expect(run([launcher, "--version"]).stdout.toString()).toBe(
       `hack v${VERSION}\n`
     );
+    // A separate manager in the foreground group would receive a copy of
+    // every terminal interrupt and forward it to the selected CLI again.
+    const owner = run([
+      "/bin/sh",
+      "-c",
+      'exec "$0" launch-probe "$$" "" "two words" 9>"$TMPDIR/caller"',
+      launcher,
+    ]);
+    expect(owner.exitCode).toBe(17);
     // HACK-2381: through the real launcher and compiled manager, the CLI gets
     // the caller's umask, not the manager's 077, while the manager's own
     // files stay private.

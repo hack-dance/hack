@@ -248,14 +248,61 @@ impl Plan {
         verify: impl Fn() -> bool,
     ) -> Reply {
         let result = self.submit(cmd, skip, signal, verify);
-        if let Some(exit) = interrupted_exit(signal) {
-            return Ok(exit);
+        reply(result, cmd.flag("json"), signal)
+    }
+}
+
+fn reply(result: Result<(Journal, bool), Failure>, machine: bool, signal: &AtomicUsize) -> Reply {
+    if let Some(exit) = interrupted_exit(signal) {
+        // The signal may have arrived after the supervisor acknowledged
+        // launch, while we recorded the audit event. Never cancel a command
+        // that a different request already started with the same key.
+        if let Ok((journal, false)) = result {
+            journal.mark_cancel()?;
         }
-        let machine = cmd.flag("json");
-        match result {
-            Ok((journal, true)) => journal.reply(machine),
-            Ok((journal, false)) => journal.meta.started(machine, false, "accepted"),
-            Err(error) => error.show(machine),
+        return Ok(exit);
+    }
+    match result {
+        Ok((journal, true)) => journal.reply(machine),
+        Ok((journal, false)) => journal.meta.started(machine, false, "accepted"),
+        Err(error) => error.show(machine),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::saved::Directory;
+    use std::{fs, os::unix::fs::DirBuilderExt, process::ExitCode};
+
+    #[test]
+    fn interrupted_after_acknowledgement_cancels_only_a_new_command() {
+        let (_scratch, project, root) = crate::saved::direct::tests::fixture();
+        let id = "cmd_abcdefghijklmnopqrstuvwxyz";
+        let dir = root.join(id);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let meta = serde_json::json!({
+            "commandId": id, "generation": "a1b2c3d4", "projectId": "sample",
+            "projectRoot": project.root, "instanceId": "@base", "service": "web",
+            "backend": "native", "operation": "exec", "argv": ["true"],
+            "caller": "cli", "requestKey": "same-request", "fingerprint": "fixture",
+            "writerVersion": VERSION, "formatVersion": 1, "workdir": null,
+            "timeoutMs": 60000, "stallAfterMs": 0, "retentionMs": 60000,
+            "capture": "metadata", "liveOutput": "unavailable",
+            "stallDetection": "unavailable", "redaction": {"values": 0},
+            "acceptedAt": output::now()
+        });
+        Directory::hold(&dir, true)
+            .unwrap()
+            .create_record(c"meta.json", &serde_json::to_vec(&meta).unwrap(), || Ok(()))
+            .unwrap();
+        let cancel = dir.join("cancel.json");
+        for reused in [true, false] {
+            let journal = Journal::load(&root, id).ok().unwrap();
+            let signal = AtomicUsize::new(libc::SIGINT as usize);
+            let exit = reply(Ok((journal, reused)), true, &signal).unwrap();
+            assert_eq!(exit, ExitCode::from(130));
+            assert_eq!(cancel.exists(), !reused);
         }
     }
 }

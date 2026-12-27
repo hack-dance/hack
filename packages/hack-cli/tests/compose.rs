@@ -1,9 +1,16 @@
 //! Exercise the installed command boundary. None of these fixtures can start
 //! the real Docker client, even if it happens to be installed on the host.
 mod common;
+#[path = "common/repository.rs"]
+mod repository;
 use common::Fixture;
 use serde_json::{Value, json};
-use std::{fs, process::Command};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 const PROJECT: &str = "name: apples
 services:
@@ -239,6 +246,143 @@ echo '[{"Service":"migrate","State":"running","ID":"1234"},{"Service":"api","Sta
     assert_eq!(
         fs::read_to_string(f.path.join("calls")).unwrap(),
         "compose\n"
+    );
+}
+
+const PAUSE_GIT: &str = r#"echo git >> "$HOME/calls"
+if test -e "$HOME/selecting"; then exit 83; fi
+touch "$HOME/selecting"
+exec sleep 6"#;
+
+fn interrupt_selection(f: &Fixture, mut cmd: Command, args: &[&str], signal: i32) {
+    f.script(
+        "hack-cli-compat",
+        r#"echo transfer >> "$HOME/calls"; exit 85"#,
+    );
+    let mut child = cmd
+        .env("HACK_HOME", f.path.join("profile"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !f.path.join("selecting").exists() {
+        assert!(
+            child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "{args:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: the CLI is our own unreaped child.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(128 + signal), "{args:?} {out:?}");
+    assert!(
+        out.stdout.is_empty() && out.stderr.is_empty(),
+        "{args:?} {out:?}"
+    );
+}
+
+#[test]
+fn interrupted_worktree_selection_never_retries_or_transfers() {
+    const ID: &str = "cmd_abcdefghijklmnopqrstuvwxyz";
+    const NONCE: &str = "1234567890abcdef1234567890abcdef";
+    for args in [
+        &["commands", "show", ID, "--json"][..],
+        &["commands", "read", ID],
+        &["commands", "cancel", ID],
+        &["exec", "--detach", "--request-key=one", "api", "echo"],
+        &["run", "--detach", "--request-key=one", "api", "echo"],
+        &["open", "--json"],
+        &["data", "export", "--json"],
+        &["data", "import", ".", "--json"],
+        &["data", "cleanup", "--nonce", NONCE, "--json"],
+        &["files", "ls", "--json", "api", "."],
+        &["files", "cat", "--json", "api", "/demo"],
+        &["config", "show", "--json"],
+        &["config", "show", "--json", "--branch", "feature"],
+        &["autostart", "add", "--json"],
+        &["env", "fix-perms", "--json"],
+        &["doctor", "--json"],
+    ] {
+        let f = project(PROJECT);
+        fs::write(f.path.join(".git"), "gitdir: .fixture/worktree\n").unwrap();
+        f.script("git", PAUSE_GIT);
+        f.script("docker", r#"echo docker >> "$HOME/calls"; exit 84"#);
+        let mut cmd = f.cmd();
+        cmd.env("HACK_RUNTIME_BACKEND", "compose");
+        if args[0] == "doctor" {
+            fs::write(f.path.join(".hack/hack.config.json"), r#"{"name":"app"}"#).unwrap();
+            fs::create_dir(f.path.join("runtime")).unwrap();
+            f.script("native", r#"echo native >> "$HOME/calls"; exit 86"#);
+            cmd.env("HACK_RUNTIME_BACKEND", "native")
+                .env("HACK_NATIVE_HOME", f.path.join("runtime"))
+                .env("HACK_NATIVE_BINARY", f.path.join("native"));
+        }
+        let registry = f.path.join("profile/projects.json");
+        let rows = json!({"version":1,"projects":[{
+            "id":"id-app","name":"app","repoRoot":f.path,
+            "projectDir":f.path.join(".hack"),"projectDirName":".hack","createdAt":"2026-01-01T00:00:00Z"
+        }]}).to_string();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(f.path.join("profile"))
+            .unwrap();
+        fs::write(&registry, &rows).unwrap();
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o600)).unwrap();
+        let env = f.path.join(".hack/.env");
+        if args[0] == "env" {
+            fs::write(&env, "").unwrap();
+            fs::set_permissions(&env, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        interrupt_selection(&f, cmd, args, libc::SIGINT);
+        assert_eq!(
+            fs::read_to_string(f.path.join("calls")).unwrap(),
+            "git\n",
+            "{args:?}"
+        );
+        assert_eq!(fs::read_to_string(&registry).unwrap(), rows);
+        assert!(!registry.with_extension("json.lock").exists());
+        if args[0] == "env" {
+            assert_eq!(env.metadata().unwrap().permissions().mode() & 0o777, 0o644);
+        }
+        assert!(!f.path.join("profile/commands").exists());
+        assert!(!f.path.join(".hack/.internal").exists());
+    }
+}
+
+#[test]
+fn open_interrupted_during_final_checkout_check_never_transfers() {
+    let f = Fixture::new();
+    let primary = f.path.join("primary");
+    let linked = f.path.join("linked");
+    fs::create_dir(&primary).unwrap();
+    repository::git(&primary, &["init", "-q", "-b", "main"]);
+    repository::git(&primary, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    repository::git(
+        &primary,
+        &["worktree", "add", "-q", "-b", "topic", "../linked"],
+    );
+    fs::create_dir(linked.join(".hack")).unwrap();
+    fs::write(
+        linked.join(".hack/hack.config.json"),
+        r#"{"name":"app","dev_host":"app.hack"}"#,
+    )
+    .unwrap();
+    fs::write(linked.join(".hack/docker-compose.yml"), PROJECT).unwrap();
+    // Let Git resolve the linked branch. Pause only on the recheck
+    // after Hack has asked for the current containers.
+    f.script("git", &format!("if ! test -e \"$HOME/calls\"; then PATH=/usr/bin:/bin; exec git \"$@\"; fi\n{PAUSE_GIT}"));
+    f.script("docker", r#"echo docker >> "$HOME/calls"; exit 1"#);
+    let mut cmd = f.cmd();
+    cmd.current_dir(&linked)
+        .env("HACK_RUNTIME_BACKEND", "compose");
+    interrupt_selection(&f, cmd, &["open", "api", "--json"], libc::SIGTERM);
+    assert_eq!(
+        fs::read_to_string(f.path.join("calls")).unwrap(),
+        "docker\ngit\n"
     );
 }
 

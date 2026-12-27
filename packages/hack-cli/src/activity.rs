@@ -157,19 +157,23 @@ pub fn show(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
             "--limit must be a whole number from 1 to 10000.",
         ));
     };
+    let unreadable = || {
+        Some(error(
+            json,
+            "E_PATH_CONFLICT",
+            "Cannot read the activity log (it is not this user's regular file, or it could not be read).",
+        ))
+    };
+    if managed.is_none() && settings::cli_home_error().is_some() {
+        return unreadable();
+    }
     let home = managed.or_else(settings::home)?;
     let filter = cmd
         .value("project")
         .map(|s| project::slug(&s.to_lowercase()));
     let entries = match read::recent(&home.join(FILE), limit, filter) {
         Ok(entries) => entries?,
-        Err(_) => {
-            return Some(error(
-                json,
-                "E_PATH_CONFLICT",
-                "Cannot read the activity log (it is not this user's regular file, or it could not be read).",
-            ));
-        }
+        Err(_) => return unreadable(),
     };
     #[derive(Serialize)]
     struct Activity {

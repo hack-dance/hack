@@ -2,8 +2,10 @@
 //! machine path never discovers or consults a project.
 mod aliases;
 mod binaries;
+pub(super) mod direct;
 mod hygiene;
 mod legacy;
+pub(super) mod outside;
 mod pool;
 mod source;
 mod trust;
@@ -95,6 +97,16 @@ pub(super) enum Scope<'a> {
 }
 pub(super) fn run(cmd: &Invocation, exe: &Path, scope: Scope<'_>) -> Option<io::Result<ExitCode>> {
     let signals = QuitSignals::listen().ok()?;
+    let result = inspect(cmd, exe, scope, &signals);
+    result.or_else(|| interrupted_exit(&signals.status).map(Ok))
+}
+
+fn inspect(
+    cmd: &Invocation,
+    exe: &Path,
+    scope: Scope<'_>,
+    signals: &QuitSignals,
+) -> Option<io::Result<ExitCode>> {
     let signal = &signals.status;
     let machine = cmd.flag("machine");
     let cwd = if machine {

@@ -512,6 +512,33 @@ fn local_git_exclusions_preserve_existing_lines_and_permissions_without_editing_
 }
 
 #[test]
+fn stale_git_exclusions_update_only_the_selected_project_without_replaying_a_run() {
+    let f = setup();
+    let sibling = "# managed by hack — machine-local generated files under /other/.hack/ (do not edit between markers)\r\n/other/.hack/local\r\n# end managed by hack: /other/.hack/\r\n";
+    let begin = "# managed by hack — machine-local generated files under /.hack/ (do not edit between markers)";
+    let end = "# end managed by hack: /.hack/";
+    let old = format!("{sibling}  {begin}\r\n/.hack/obsolete\r\n{end} \r\n# user\r\nkeep");
+    let path = checkout::init_with_exclude(&f.path, &old, 0o640);
+    let run = || {
+        let out = cmd(&f, "0").arg("api").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        fs::read_to_string(&path).unwrap()
+    };
+    let current = run();
+    assert!(current.starts_with(&format!("{sibling}{begin}\n")));
+    assert!(current.ends_with(&format!("{end}\n# user\r\nkeep\n")));
+    assert!(!current.contains("obsolete"));
+    assert_eq!(current.matches("/.hack/.internal/\n").count(), 1);
+    checkout::git(&f.path, &["check-ignore", "-q", ".hack/.internal/test"]);
+    let info = path.metadata().unwrap();
+    assert_eq!(info.mode() & 0o777, 0o640);
+    assert_eq!(run(), current);
+    assert_eq!(path.metadata().unwrap().ino(), info.ino());
+    assert!(!f.path.join(".hack/.gitignore").exists());
+    calls(&f, "ps\nrun\nps\nrun\n");
+}
+
+#[test]
 fn empty_git_template_creates_one_local_exclusion_block() {
     let f = setup();
     checkout::git(&f.path, &["init", "-q", "--template="]);
@@ -558,12 +585,15 @@ fn unsupported_git_exclusions_defer_before_listing_or_launch() {
 
 #[test]
 fn read_only_exclusions_are_preserved_even_for_a_privileged_caller() {
-    let f = setup();
-    let path = checkout::init_with_exclude(&f.path, "# local\n", 0o444);
-    let out = cmd(&f, "0").arg("api").output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(fs::read_to_string(path).unwrap(), "# local\n");
-    calls(&f, "ps\nrun\n");
+    let stale = "# managed by hack — machine-local generated files under /.hack/ (do not edit between markers)\nold\n# end managed by hack: /.hack/\n";
+    for prior in ["# local\n", stale] {
+        let f = setup();
+        let path = checkout::init_with_exclude(&f.path, prior, 0o444);
+        let out = cmd(&f, "0").arg("api").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read_to_string(path).unwrap(), prior);
+        calls(&f, "ps\nrun\n");
+    }
 }
 
 #[test]

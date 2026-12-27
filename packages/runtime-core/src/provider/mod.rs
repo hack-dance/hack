@@ -12,6 +12,7 @@ mod boot_history;
 mod bridge;
 pub mod build_policy;
 pub mod build_scan;
+pub mod claim;
 mod config_audit;
 mod dependency_socket;
 mod go_json;

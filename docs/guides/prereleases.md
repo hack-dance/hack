@@ -42,8 +42,11 @@ both architectures. The release workflow starts the CLI, lifecycle supervisor
 and config compiler on Ubuntu 22.04. Building the CLI requires Zig 0.15.2 for
 the embedded guest helpers. Installed CLIs do not require Zig.
 
-A Linux archive holds the CLI, the launcher, the config compiler and its schemas,
-the lifecycle supervisor, the install guide, checksums and provenance. It has no
+The .39 Linux archives include the Rust CLI (`hack-cli`), the bundled Bun
+compatibility executable (`hack-cli-compat`), the launcher, the config compiler
+and its schemas, the lifecycle supervisor, the install guide, checksums and
+provenance. The companion handles commands the Rust CLI still delegates.
+You do not need to install Bun. A Linux archive has no
 native executor, guest relay, storage witness, provider pins or MCP bundle, and
 its executables are not code signed. On Linux `hack-next` runs Compose by default;
 `HACK_RUNTIME_BACKEND=native` refuses, and `hack-next native setup` reports
@@ -254,9 +257,18 @@ its manifest and schemas (`0600`), and the config compiler (`0755`). The witness
 manifest must match the witness bytes and the planned source revision.
 
 Verify the archive checksum and every bundled file before running the prerelease.
-The macOS executable signatures are ad-hoc code-integrity checks. They do not
-establish a publisher identity or Apple notarization. The pinned official GitHub
-release is the distribution source.
+For the .39 Apple Silicon archive, the release workflow signs the Rust CLI,
+Bun companion, native executor, config compiler, lifecycle supervisor, VMM,
+image store and both libkrun libraries with Developer ID. It requires Apple to
+accept the notarization submission for all nine files before packaging.
+
+The standalone macOS manager has an ad-hoc signature. The manager checks
+the integrity of bundle signatures but does not authenticate the publisher.
+Use the installer from the pinned official GitHub release. It verifies the
+manager digest before running it.
+For release qualification, `scripts/check-installed-prerelease-vmm.ts` compares
+the installed files with the archive and checks the Developer ID signatures
+and the Apple submission result retained by the same build.
 
 ## Prepare and publish
 
@@ -343,6 +355,13 @@ architecture's manager, installs them through the installer into a clean home
 without `sudo`, and runs `scripts/linux-first-run-check.ts` through the installed
 `hack-next`. The macOS job then verifies both architectures' files, lists them in
 `SHA256SUMS-linux` and renders the one installer.
+
+On Linux and macOS, the release check starts `hackd` twice through `hack-v5`
+in separate temporary homes. The first run sets the `hack-next` marker that
+the channel manager supplies. The second uses the launcher's default marker.
+Both runs verify that the process uses the bundle's `hack-cli` and that the
+CLI and daemon report the release version. A `hack-cli-compat` process fails
+this check even if it reports the same version.
 
 Before anything is published, the build job also checks that an existing channel
 can take the new prerelease. It installs the previous published prerelease into a fresh
@@ -471,6 +490,12 @@ can install a bundle and switch new launches while existing commands keep
 running on their original versions. Check `hack-next --manager status` for
 the selected version and running processes.
 
+With the .39 manager and a matching Rust bundle, `hack-next up` runs in
+the launcher's process. A single Ctrl-C asks Compose to stop gracefully.
+A second Ctrl-C can force shutdown. Wait for the command to exit and check
+`hack-next ps` before starting the project again. Older managers can forward
+a terminal interrupt twice. Upgrade the manager as well as the bundle.
+
 Even with online upgrades, `select`, `rollback`, `stable` and `uninstall --apply`
 require launchers to exit and affected native runtimes to be idle. If a check
 times out or ownership is uncertain, keep the current selection and inspect
@@ -519,10 +544,11 @@ it beside `libexec/hack`. Source installs prepare it with
 `bun run build:lifecycle-supervisor` (Rust 1.97.1, locked dependencies).
 The slim runtime image includes the same sibling executable.
 
-Stable archives build it for macOS arm64/x86_64 and Linux arm64/x86_64. The macOS
-prerelease bundle's supervisor is ad-hoc signed and covered by the bundle
-checksums. The Compose-only Linux prerelease bundles carry it unsigned, covered by
-the bundle checksums. Retained managers accept older bundles without this helper. Packaging does not change the lifecycle runner default.
+Stable archives build it for macOS arm64/x86_64 and Linux arm64/x86_64. The
+.39 Apple Silicon prerelease includes the supervisor in the signed and notarized
+set. The Compose-only Linux prereleases carry it unsigned. Bundle checksums
+cover the supervisor on both platforms. Retained managers accept older bundles
+without this helper. Packaging leaves the lifecycle runner default unchanged.
 
 Self-upgrades stage the helper before publishing the CLI, retain its previous
 bytes and SHA-256 in the backup, and restore it if publication fails.

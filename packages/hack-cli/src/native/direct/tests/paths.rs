@@ -101,7 +101,7 @@ fn exec_reselects_the_checkout_after_preparing_private_input() {
     };
     let calls = project.root.join("received");
     let send = |confirm: fn(&Path)| -> Option<Value> {
-        client.request_checked(&store, &run, "exec", json!({"service":"web"}), || {
+        client.request_checked(&store, &run, "exec", json!({"service":"web"}), None, || {
             confirm(&child);
             Some(())
         })

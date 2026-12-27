@@ -1,6 +1,6 @@
 use super::*;
 
-pub(in crate::compose::global) fn subnet(value: &[u8]) -> bool {
+pub(crate) fn subnet(value: &[u8]) -> bool {
     serde_json::from_slice::<Vec<Value>>(value).is_ok_and(|items| {
         items.iter().any(|v| {
             v.pointer("/IPAM/Config")

@@ -2,7 +2,7 @@
 //! exists, never replay the request in another executable.
 mod probe;
 mod reader;
-mod recovery;
+pub(crate) mod recovery;
 use crate::{
     cli::Invocation,
     config::legacy::{self, Family},

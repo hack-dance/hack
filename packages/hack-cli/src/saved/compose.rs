@@ -34,6 +34,7 @@ pub(crate) enum State<T = Generation> {
 pub(crate) struct Snapshot<T = Generation> {
     pub state: State<T>,
     receipt: Option<(Id, [u8; 32])>,
+    stop: Option<Box<StopStatus>>,
 }
 
 impl<T> Snapshot<T> {
@@ -41,15 +42,66 @@ impl<T> Snapshot<T> {
         Self {
             state: State::Absent,
             receipt: None,
+            stop: None,
         }
     }
+}
+
+// Status keeps the instant of its original observation, including pending.
+// A concurrent stop can finish between two Docker reads. Only the matching
+// final receipt and release of the same writer can cross that boundary.
+#[derive(PartialEq)]
+struct StopStatus {
+    writer: Option<(Id, Id, [u8; 32])>,
+    settled: [u8; 32],
+}
+
+impl StopStatus {
+    fn accepts_completion(&self, next: &Self) -> bool {
+        self.writer.is_some()
+            && (next.writer.is_none() || self.writer == next.writer)
+            && self.settled == next.settled
+    }
+}
+
+impl Snapshot {
+    pub(crate) fn status_matches(&self, mut next: Self) -> bool {
+        if self == &next {
+            return true;
+        }
+        let (Some(start), Some(end)) = (&self.stop, &next.stop) else {
+            return false;
+        };
+        let (State::Generation(prior), State::Generation(latest)) = (&self.state, &mut next.state)
+        else {
+            return false;
+        };
+        if !start.accepts_completion(end) || !latest.stopped || latest.pending.is_some() {
+            return false;
+        }
+        // A writer releasing an already completed stop cannot replace the
+        // receipt again. Check every other generation field and pinned inode.
+        if prior.stopped {
+            return self.receipt == next.receipt && prior == latest;
+        }
+        latest.stopped = false;
+        latest.pending.clone_from(&prior.pending);
+        prior == latest
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Access<'a> {
+    Idle,
+    Status,
+    Writer(&'a super::Lease),
 }
 
 #[derive(Clone, Copy)]
 struct Instance<'a> {
     branch: Option<&'a str>,
     signal: &'a AtomicUsize,
-    writer: Option<&'a super::Lease>,
+    access: Access<'a>,
 }
 
 // The lease and checkout checks are the same for all readers. A saved address
@@ -70,7 +122,7 @@ pub(crate) fn inspect_routes(
         Some(Instance {
             branch,
             signal,
-            writer: None,
+            access: Access::Idle,
         }),
     )
 }
@@ -83,7 +135,7 @@ pub(crate) fn observe(root: &Path, branch: Option<&str>, signal: &AtomicUsize) -
         Some(Instance {
             branch,
             signal,
-            writer: None,
+            access: Access::Idle,
         }),
     )
 }
@@ -94,13 +146,18 @@ pub(crate) fn observe_services(
     root: &Path,
     branch: Option<&str>,
     signal: &AtomicUsize,
+    status_only: bool,
 ) -> Option<Snapshot> {
     select::<generation::ServiceRead>(
         root,
         Some(Instance {
             branch,
             signal,
-            writer: None,
+            access: if status_only {
+                Access::Status
+            } else {
+                Access::Idle
+            },
         }),
     )
 }
@@ -206,7 +263,7 @@ fn read_instance<T: Decode>(
             branch,
             name: &name,
         };
-        identity.load::<T>(&path, instance.writer)?
+        identity.load::<T>(&path, instance.access)?
     };
     ignore.unchanged()?;
     dir.check()?;
@@ -240,42 +297,88 @@ fn marker(root: &Path) -> Option<Option<Id>> {
     Some(Some(Id::from(&path.symlink_metadata().ok()?)))
 }
 
+// Restrict concurrent reads to a normal down of the published generation.
+// The regular decoder still verifies the complete receipt and manifest.
+fn settled_receipt(mut row: Value) -> Option<[u8; 32]> {
+    if !generation::ServiceRead::supported(&row) || !row["beforeHooks"].is_null() {
+        return None;
+    }
+    let pending = &row["pending"];
+    if row["stopped"] == false
+        && pending["operation"] == "down"
+        && pending.get("recoveryToken").is_none()
+    {
+        row["pending"] = Value::Null;
+        row["stopped"] = true.into();
+    } else if row["stopped"] != true || !pending.is_null() {
+        return None;
+    }
+    Some(Sha256::digest(serde_json::to_vec(&row).ok()?).into())
+}
+
 impl Location<'_> {
-    fn load<T: Decode>(
-        &self,
-        path: &Path,
-        writer: Option<&super::Lease>,
-    ) -> Option<Snapshot<T::Record>> {
+    fn load<T: Decode>(&self, path: &Path, access: Access<'_>) -> Option<Snapshot<T::Record>> {
         let held = [
             Directory::hold(path, true)?,
             Directory::hold(&path.join("generations"), true)?,
             Directory::hold(&path.join("leases"), true)?,
         ];
-        // A lock owner or interrupted recovery can still be changing the receipt.
-        let idle = || {
-            if let Some(lease) = writer {
-                return lease.check().is_some();
-            }
-            ["mutation.lock", "recovery.lock"]
-                .iter()
-                .all(|name| absent(&path.join(name)))
+        let lock = path.join("mutation.lock");
+        let recovery = path.join("recovery.lock");
+        // Like the TypeScript status reader, ps can lease the generation a
+        // stop is draining. Never infer that the service has already stopped.
+        let observer = if matches!(access, Access::Status) && !absent(&lock) {
+            Some(super::lease::observe_mutation(&lock)?)
+        } else {
+            None
         };
-        if !idle() {
-            return None;
-        }
+        let check = || {
+            if let Access::Writer(lease) = access {
+                return lease.check();
+            }
+            absent(&recovery).then_some(())?;
+            if let Some((dir, owner)) = &observer {
+                dir.check()?;
+                owner.unchanged()
+            } else {
+                absent(&lock).then_some(())
+            }
+        };
+        check()?;
         let git = marker(&self.project.path)?;
         let file = path.join("receipt.json");
         let saved = if let Some(record) = Record::read(&file, RECORD_LIMIT) {
             let bytes = record.contents();
+            let mut stop = None;
             let state = match serde_json::from_slice::<Value>(bytes) {
-                Ok(value) => self.state::<T>(&value, &git, path, &held[2])?,
+                Ok(value) => {
+                    let state = self.state::<T>(&value, &git, path, &held[2])?;
+                    if matches!(access, Access::Status) && matches!(state, State::Generation(_)) {
+                        stop = settled_receipt(value).map(|settled| {
+                            let writer = observer.as_ref().map(|(dir, owner)| {
+                                (
+                                    dir.id.clone(),
+                                    Id::from(owner.observed()),
+                                    Sha256::digest(owner.contents()).into(),
+                                )
+                            });
+                            Box::new(StopStatus { writer, settled })
+                        });
+                    }
+                    state
+                }
                 Err(_) => State::Invalid,
             };
             let receipt = Some((Id::from(record.observed()), Sha256::digest(bytes).into()));
             record.unchanged()?;
-            Snapshot { state, receipt }
+            Snapshot {
+                state,
+                receipt,
+                stop,
+            }
         } else {
             Snapshot {
+                stop: None,
                 state: if absent(&file) {
                     State::MissingReceipt
                 } else {
@@ -287,7 +390,11 @@ impl Location<'_> {
         for dir in held {
             dir.check()?;
         }
-        (idle() && marker(&self.project.path)? == git).then_some(saved)
+        check()?;
+        if observer.is_some() && saved.stop.is_none() {
+            return None;
+        }
+        (marker(&self.project.path)? == git).then_some(saved)
     }
 
     fn state<T: Decode>(
@@ -418,4 +525,55 @@ pub(crate) fn private_mode_problem(
         parents.push(Directory::hold(&path, true)?);
     }
     None
+}
+
+#[test]
+fn concurrent_status_accepts_release_but_not_a_replacement_writer_or_other_receipt() {
+    let status = |writer: Option<u8>, value| StopStatus {
+        writer: writer.map(|x| (Id { dev: 1, ino: 2 }, Id { dev: 1, ino: 3 }, [x; 32])),
+        settled: [value; 32],
+    };
+    let start = status(Some(1), 2);
+    let released = status(None, 2);
+    assert!(start.accepts_completion(&start));
+    assert!(start.accepts_completion(&released));
+    assert!(!start.accepts_completion(&status(Some(3), 2)));
+    assert!(!start.accepts_completion(&status(None, 3)));
+    assert!(!released.accepts_completion(&start));
+}
+
+#[test]
+fn concurrent_status_only_observes_a_normal_stop_of_the_current_generation() {
+    let row = json!({
+        "version": 4, "stopped": false, "beforeHooks": null,
+        "current":{"generationId":"one"},
+        "pending":{"operation":"down","generationId":"one"}
+    });
+    let digest = settled_receipt(row.clone()).unwrap();
+    let mut done = row.clone();
+    done["pending"] = Value::Null;
+    done["stopped"] = true.into();
+    assert_eq!(settled_receipt(done.clone()), Some(digest));
+    done["current"]["generationId"] = "two".into();
+    assert_ne!(settled_receipt(done), Some(digest));
+    for (field, value) in [
+        ("version", json!(3)),
+        ("stopped", json!(true)),
+        ("beforeHooks", json!({"phase":"down-before"})),
+        ("current", Value::Null),
+        ("pending", Value::Null),
+        (
+            "pending",
+            json!({"operation":"restart","generationId":"one"}),
+        ),
+        ("pending", json!({"operation":"down","generationId":"two"})),
+        (
+            "pending",
+            json!({"operation":"down","generationId":"one","recoveryToken":"claim"}),
+        ),
+    ] {
+        let mut changed = row.clone();
+        changed[field] = value;
+        assert!(settled_receipt(changed).is_none());
+    }
 }

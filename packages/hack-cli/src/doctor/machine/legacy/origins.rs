@@ -43,7 +43,8 @@ fn routed_without_probe(service: &Value) -> bool {
 }
 
 impl Check<'_> {
-    pub(super) fn origins(&self, audit: &mut Audit) {
+    /// A Direct VM on Linux has no routes, so probe advice does not apply.
+    pub(super) fn origins(&self, audit: &mut Audit, routed: bool) {
         let start = Instant::now();
         let info = &self.info;
         let project = info.project_adaptation;
@@ -107,7 +108,7 @@ impl Check<'_> {
             .as_object()
             .expect("validated services")
             .values()
-            .filter(|s| routed_without_probe(s))
+            .filter(|s| routed && routed_without_probe(s))
             .count();
         if routes > 0 {
             warn(

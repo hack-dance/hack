@@ -1,5 +1,8 @@
 use super::*;
-use crate::provider::direct_project::{Request, preflight};
+use crate::provider::{
+    direct_project::{Request, preflight},
+    direct_vmm::host::Limits,
+};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf};
 
@@ -175,7 +178,7 @@ fn authored_review_produces_a_direct_stack_without_compose_or_pool_side_effects(
         "routes":{"http":{"site":{"service":"web","port":8080,"hostname":"project"}}}}));
     let mut body = f.payload(json!({"web":{},"seed":{}}), true);
     let req = Request::read(body.to_string().as_bytes(), "check").unwrap();
-    assert!(preflight(&f.candidate, &req, &[]).unwrap());
+    assert!(preflight(&f.candidate, &req, &[], Limits::ALL).unwrap());
     let mut slow = body.clone();
     slow["timeout_ms"] = json!(600000);
     assert!(Request::read(slow.to_string().as_bytes(), "check").is_err());

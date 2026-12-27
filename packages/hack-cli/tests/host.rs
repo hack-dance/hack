@@ -1,5 +1,9 @@
 //! A login shell is a fixture executable. Never start a user's real profile.
 mod common;
+#[path = "common/compiler.rs"]
+mod compiler;
+#[path = "host/nested.rs"]
+mod nested;
 #[path = "common/repository.rs"]
 mod repository;
 use common::Fixture;
@@ -339,7 +343,7 @@ exit 9"#,
 }
 
 #[test]
-fn linked_project_inherits_primary_before_checkout_and_declines_nested_selection() {
+fn linked_project_inherits_primary_only_at_the_exact_project_root() {
     let f = project();
     let primary = f.path.join("primary");
     let linked = f.path.join("linked");
@@ -370,7 +374,229 @@ fn linked_project_inherits_primary_before_checkout_and_declines_nested_selection
     let nested = linked.join("apps/api");
     fs::create_dir_all(nested.join(".hack")).unwrap();
     fs::write(nested.join(".hack/docker-compose.yml"), COMPOSE).unwrap();
-    assert_eq!(read(&nested).status.code(), Some(42));
+    private(
+        &nested.join(".hack/hack.env.default.yaml"),
+        "version: 1\nsecretsprovider: project_key\nvalues:\n  global:\n    LAYER: base\n",
+    );
+    assert_eq!(read(&nested).stdout, b"base\n");
+    local(&nested, "nested");
+    assert_eq!(read(&nested).stdout, b"nested\n");
+    let local_path = ".hack/hack.env.local.yaml";
+    git(&nested, &["add", "--force", "--", local_path]);
+    let out = shell(&f, "host")
+        .env("GIT_DIR", primary.join(".git"))
+        .env("GIT_WORK_TREE", &primary)
+        .current_dir(&nested)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "nested host exited with {}",
+        out.status
+    );
+    assert_eq!(out.stdout, b"base\n");
+}
+
+fn native_project(root: &Path, value: &str) {
+    let dir = root.join(".hack");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("hack.config.json"),
+        br#"{"schema_version":1,"name":"site","services":{"web":{"image":"example/web:1"}}}"#,
+    )
+    .unwrap();
+    private(
+        &dir.join("hack.env.default.yaml"),
+        &format!(
+            "version: 1\nsecretsprovider: project_key\nvalues:\n  global:\n    DEMO: {value}\n"
+        ),
+    );
+}
+
+fn native_provider(root: &Path) {
+    native_project(root, "{ref: op://fixture/alpha/text}");
+}
+
+fn approve_after_staging(f: &Fixture, root: &Path) {
+    native_provider(root);
+    f.script(
+        "op",
+        r#"cd "$STAGE"
+printf x >> calls
+printf ok > unrelated
+git add -- unrelated
+printf fixture-answer"#,
+    );
+    let result = f
+        .cmd()
+        .current_dir(root)
+        .env("STAGE", root)
+        .env("HACK_OP_PATH", f.path.join("op"))
+        .args([
+            "env",
+            "exec",
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"test "$DEMO" = fixture-answer && printf y >> child"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "env exec exited with {}",
+        result.status
+    );
+    git(root, &["ls-files", "--error-unmatch", "--", "unrelated"]);
+    assert_eq!(fs::read(root.join("calls")).unwrap(), b"x");
+    assert_eq!(fs::read(root.join("child")).unwrap(), b"y");
+    assert!(result.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&result.stderr).contains("fixture-answer"));
+}
+
+#[test]
+fn native_provider_allows_unrelated_staging() {
+    let f = Fixture::new();
+    compiler::protocol(&f);
+    let primary = f.path.join("primary");
+    fs::create_dir(&primary).unwrap();
+    git(&primary, &["init", "-q", "-b", "main", "--template="]);
+    let nested = primary.join("apps/site");
+    fs::create_dir_all(&nested).unwrap();
+    approve_after_staging(&f, &nested);
+    approve_after_staging(&f, &primary);
+}
+
+#[test]
+fn native_provider_at_separate_git_root_needs_no_repository_key() {
+    let f = Fixture::new();
+    compiler::protocol(&f);
+    let metadata = f.path.join("metadata");
+    git(
+        &f.path,
+        &[
+            "init",
+            "-q",
+            "--template=",
+            "--separate-git-dir",
+            metadata.to_str().unwrap(),
+            "site",
+        ],
+    );
+    approve_after_staging(&f, &f.path.join("site"));
+}
+
+#[test]
+fn nested_native_provider_cannot_retarget_the_checkout_or_replay() {
+    let f = Fixture::new();
+    compiler::protocol(&f);
+    let primary = f.path.join("primary");
+    let linked = f.path.join("linked");
+    fs::create_dir(&primary).unwrap();
+    git(&primary, &["init", "-q", "-b", "main", "--template="]);
+    git(&primary, &["commit", "--allow-empty", "-qm", "fixture"]);
+    git(
+        &primary,
+        &["worktree", "add", "-q", "-b", "topic", "../linked"],
+    );
+    for parent in [linked, primary, f.path.join("standalone")] {
+        let nested = parent.join("apps/site");
+        native_provider(&nested);
+        // The test provider creates a nearer Git root during the approval window.
+        f.script(
+            "op",
+            r#"printf x >> "$MARK"
+git init -q --template= "$NEARER"
+printf fixture-answer"#,
+        );
+        let result = f
+            .cmd()
+            .current_dir(&nested)
+            .env("HACK_OP_PATH", f.path.join("op"))
+            .env("NEARER", parent.join("apps"))
+            .env("MARK", parent.join("calls"))
+            .args([
+                "env",
+                "exec",
+                "--",
+                "/bin/sh",
+                "-c",
+                r#"touch "$MARK.child""#,
+            ])
+            .output()
+            .unwrap();
+        assert!(parent.join("apps/.git").is_dir());
+        assert_eq!(fs::read(parent.join("calls")).unwrap(), b"x");
+        assert!(!parent.join("calls.child").exists());
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains("No provider request was replayed"));
+        assert!(!error.contains("fixture-answer"));
+    }
+}
+
+#[test]
+fn nested_plain_host_needs_no_git_probe_without_an_ambiguous_layer() {
+    let f = project();
+    git(&f.path, &["init", "-q", "-b", "main"]);
+    let nested = f.path.join("packages/example");
+    fs::create_dir_all(&nested).unwrap();
+    fs::rename(f.path.join(".hack"), nested.join(".hack")).unwrap();
+    f.script("hack-cli-compat", "exit 42");
+    f.script("login", r#"echo "$LAYER""#);
+    f.script("git", r#"touch "$HOME/unexpected-probe"; exit 12"#);
+    let out = shell(&f, "host").current_dir(&nested).output().unwrap();
+    assert!(
+        out.status.success(),
+        "nested host exited with {}",
+        out.status
+    );
+    assert_eq!(out.stdout, b"host\n");
+    assert!(!f.path.join("unexpected-probe").exists());
+}
+
+#[test]
+fn nested_index_cancellation_cannot_launch_or_transfer() {
+    use std::time::{Duration, Instant};
+    let f = project();
+    git(&f.path, &["init", "-q", "-b", "main"]);
+    let nested = f.path.join("apps/example");
+    fs::create_dir_all(&nested).unwrap();
+    fs::rename(f.path.join(".hack"), nested.join(".hack")).unwrap();
+    private(&nested.join(".hack/hack.env.local.yaml"), BASE);
+    f.script("login", r#"touch "$HOME/launched""#);
+    f.script("hack-cli-compat", r#"touch "$HOME/transferred"; exit 81"#);
+    f.script(
+        "git",
+        r#"case "$*" in
+      *ls-files*) touch "$HOME/query"; exec sleep 10 ;;
+    esac
+    exec /usr/bin/git "$@""#,
+    );
+    let mut child = shell(&f, "host")
+        .current_dir(&nested)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !f.path.join("query").is_file() {
+        if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the nested Git query never started");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: the wrapper is our own unreaped test child.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let start = Instant::now();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(!f.path.join("launched").exists());
+    assert!(!f.path.join("transferred").exists());
 }
 
 #[test]

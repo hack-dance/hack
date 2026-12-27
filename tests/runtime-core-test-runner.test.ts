@@ -149,16 +149,28 @@ test("Linux census wrapper preserves local test arguments and propagates isolati
   expect(local.exitCode).toBe(73);
   expect(local.stdout.toString()).toBe("--exact\ntest with spaces\n");
 
-  // A failed container launch must never run the test on the host as a fallback.
+  // For a build under /tmp the nested mount point must already belong to
+  // the caller before Docker starts. Launch failure must never run it locally.
   await writeFile(
     join(root, "bin", "docker"),
-    '#!/bin/sh\nprintf "%s\\n" "$@"\nexit 125\n',
+    `#!/bin/sh
+case "$FIXTURE_DEBUG" in
+  /tmp/*) test -d "$TMPDIR"/hack-census.*"$FIXTURE_DEBUG" || exit 126 ;;
+esac
+printf "%s\\n" "$@"
+exit 125
+`,
     {
       mode: 0o700,
     }
   );
   const isolated = spawnSyncBounded(["/bin/bash", wrapper, ...args], {
-    env: { ...env, HACK_LINUX_CENSUS_ISOLATION: "1", TMPDIR: root },
+    env: {
+      ...env,
+      FIXTURE_DEBUG: debug,
+      HACK_LINUX_CENSUS_ISOLATION: "1",
+      TMPDIR: root,
+    },
   });
   expect(isolated.exitCode, isolated.stderr.toString()).toBe(125);
   const command = isolated.stdout.toString().trim().split("\n");

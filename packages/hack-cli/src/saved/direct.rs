@@ -1,7 +1,7 @@
 //! The classic project mapping is shared with the original native frontend.
 //! An idle direct mapping still owns the project's data. Never reinterpret a
 //! missing boot, an interrupted reservation or a stale home as a fresh project.
-use super::{Directory, Id, Record, live_stop::hex};
+use super::{Directory, Holder, Id, Record, claim::Claim, live_stop::hex};
 use crate::{inputs::absent, project::Project, settings};
 use hack_runtime_core::{Candidate, Hex};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
@@ -174,6 +174,19 @@ pub(crate) struct Store {
     scope: Scope,
     pub namespace: String,
     selected: Option<(Record, Run)>,
+    refused: std::cell::Cell<Option<Refused>>,
+}
+
+/// Why a command stopped. Record a reason only where it is certain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Refused {
+    /// Another owner has the operation lock. Nothing was changed.
+    Locked(Holder),
+    /// Under the lock, the saved run is a start that only another command can continue.
+    /// Nothing was changed.
+    Interrupted,
+    /// The VM started, but it did not confirm that a service did. The cause is unknown.
+    Unconfirmed,
 }
 
 impl Store {
@@ -241,6 +254,7 @@ impl Store {
             scope,
             namespace,
             selected: None,
+            refused: std::cell::Cell::default(),
         };
         let path = store.path("json");
         if !absent(&path) {
@@ -265,6 +279,11 @@ impl Store {
     pub fn vacant(&self) -> Option<()> {
         self.check()?;
         if self.run().is_some() {
+            return None;
+        }
+        let lock = format!("{}.restart.lock.operation", self.key);
+        if let Some(holder) = Claim::holder(&self.root, &lock) {
+            self.refused.set(Some(Refused::Locked(holder)));
             return None;
         }
         let prefix = format!("{}.", self.key);
@@ -434,7 +453,12 @@ impl Store {
             return None;
         }
         self.check()?;
-        let lock = self.root.claim_child(&format!("{}.lock", self.key))??;
+        // No child runs under this short claim, so only this process can hold it.
+        let lock = Claim::take(
+            &self.root,
+            &format!("{}.lock", self.key),
+            !self.scope.authored,
+        )??;
         let write = (|| {
             guard()?;
             lock.check()?;
@@ -456,7 +480,7 @@ impl Store {
             let record = Record::read(&self.path("json"), LIMIT)?;
             (record.contents() == bytes).then_some(record)
         })();
-        self.root.retire_child(&lock)?;
+        lock.retire(&self.root)?;
         self.selected = Some((write?, run));
         self.check()
     }
@@ -528,7 +552,7 @@ impl Store {
 }
 mod lifetime;
 pub(crate) use lifetime::Lifetime;
-pub(crate) use operation::Operation;
+pub(crate) use operation::{Operation, holder, settle};
 impl Store {
     pub(crate) fn environment_owner(&self) -> &'static str {
         if self.authored() { "authored" } else { "image" }
@@ -591,7 +615,7 @@ mod operation {
     /// check is against the acquired directory, not just its path.
     pub(crate) struct Operation {
         root: Directory,
-        lock: Option<Directory>,
+        lock: Option<Claim>,
         admission: Option<crate::saved::Lease>,
     }
 
@@ -611,12 +635,23 @@ mod operation {
         }
         pub fn release(&mut self) -> Option<()> {
             if let Some(held) = self.lock.take() {
-                self.root.retire_child(&held)?;
+                held.retire(&self.root)?;
             }
             if let Some(mut admission) = self.admission.take() {
                 admission.release()?;
             }
             Some(())
+        }
+        /// Lifecycle commands, host processes and shared helpers can outlive this
+        /// command without its descriptor. After them, a dead owner proves nothing.
+        pub fn uncover(&mut self) -> Option<()> {
+            self.lock.as_mut()?.uncover()
+        }
+        /// A runtime request can outlive this command and still change the project.
+        pub fn share(&self, command: &mut std::process::Command) {
+            if let Some(lock) = &self.lock {
+                lock.share(command);
+            }
         }
     }
 
@@ -642,7 +677,14 @@ mod operation {
             } else {
                 None
             };
-            let lock = root.claim_child(&format!("{}.restart.lock.operation", self.key))??;
+            // An authored project records its owner in the admission lease instead.
+            let name = operation(&self.key);
+            let Some(lock) = Claim::take(&root, &name, !self.scope.authored)? else {
+                // Observe it now. Later, another command can have the lock.
+                self.refused
+                    .set(Claim::holder(&root, &name).map(Refused::Locked));
+                return None;
+            };
             let held = Operation {
                 root,
                 lock: Some(lock),
@@ -651,15 +693,84 @@ mod operation {
             self.check()?;
             held.check()?;
             hooks::Journal::available(self)?;
-            for journal in ["restart", "lost-removal"] {
-                for kind in ["lock", "json"] {
-                    if !absent(&self.path(&format!("{journal}.{kind}"))) {
-                        return None;
-                    }
-                }
-            }
+            journals_absent(&self.root, &self.key)?;
             Some(held)
         }
+    }
+
+    fn operation(key: &str) -> String {
+        format!("{key}.restart.lock.operation")
+    }
+
+    fn journals_absent(root: &Directory, key: &str) -> Option<()> {
+        ["restart", "lost-removal"]
+            .iter()
+            .flat_map(|journal| ["lock", "json"].map(|kind| format!("{key}.{journal}.{kind}")))
+            .all(|name| absent(&root.path().join(name)))
+            .then_some(())
+    }
+
+    fn runs(project: &Project, branch: Option<&str>) -> Option<(Directory, String)> {
+        let path = project.dir.join(".internal/native-runs");
+        Some((
+            Directory::hold(&path, true)?,
+            crate::saved::instance_key(branch)?,
+        ))
+    }
+
+    /// Remove the locks of a command that was killed, and nothing else. The saved run
+    /// stays as it was, so the next command still decides how to continue. Without
+    /// proof for every lock that is present, all of them stay.
+    pub(crate) fn settle(project: &Project, branch: Option<&str>) -> bool {
+        (|| {
+            let (root, key) = runs(project, branch)?;
+            let (outer, short) = (operation(&key), format!("{key}.lock"));
+            // A command that could not release its short lock can still have released
+            // its operation. Take a new one then, so this is always the sole owner.
+            let alone = absent(&root.path().join(&outer));
+            let held = if alone {
+                drop(Claim::abandoned(&root, &short)?);
+                Claim::take_marked(&root, &outer)?
+            } else {
+                Claim::abandoned(&root, &outer)?
+            };
+            let settled = (|| {
+                // Read these only as the sole owner. A journal has its own recovery.
+                journals_absent(&root, &key)?;
+                absent(&root.path().join(format!("{key}.down-hooks.lock"))).then_some(())?;
+                if !absent(&root.path().join(&short)) {
+                    // It is only ever taken under the operation that is gone.
+                    Claim::abandoned(&root, &short)?.retire(&root)?;
+                }
+                Some(())
+            })();
+            if alone || settled.is_some() {
+                held.retire(&root)?;
+            }
+            settled
+        })()
+        .is_some()
+    }
+
+    impl Store {
+        pub(crate) fn refused(&self) -> Option<Refused> {
+            self.refused.get()
+        }
+        /// Call this only under the operation lock, before any change.
+        pub(crate) fn interrupted(&self) {
+            self.refused.set(Some(Refused::Interrupted));
+        }
+        /// Call this only for the runtime's own closed code.
+        pub(crate) fn unconfirmed(&self) {
+            self.refused.set(Some(Refused::Unconfirmed));
+        }
+    }
+
+    /// Which lock keeps a project from being opened, if one does.
+    pub(crate) fn holder(project: &Project, branch: Option<&str>) -> Option<Holder> {
+        let (root, key) = runs(project, branch)?;
+        Claim::holder(&root, &operation(&key))
+            .or_else(|| Claim::holder(&root, &format!("{key}.lock")))
     }
 }
 #[cfg(test)]
@@ -928,6 +1039,320 @@ pub(crate) mod tests {
         assert!(store.check().is_none());
         assert!(Store::open(&p, &h, None, false).is_some());
     }
+    /// A process that holds the project until it is killed, also when a test fails.
+    struct Owner {
+        child: std::process::Child,
+        // The request reads this pipe, so no test signals a process it cannot name.
+        request: PathBuf,
+    }
+    impl Owner {
+        fn kill(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        fn end_request(&self) -> bool {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Without a reader this fails at once. Closing it ends the request.
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&self.request)
+                .is_ok()
+        }
+    }
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            self.kill();
+            self.end_request();
+        }
+    }
+
+    /// Start a real process that holds the project at the given step until it is killed.
+    fn start_holder(p: &Project, h: &std::path::Path, step: &str) -> Owner {
+        use std::{
+            io::{BufRead, BufReader},
+            os::unix::ffi::OsStrExt,
+        };
+        let request = h.join("request");
+        let name = CString::new(request.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the name is a valid path in this fixture.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "saved::direct::tests::a_killed_owner_leaves_a_project_that_settles",
+                "--nocapture",
+            ])
+            .env("HACK_TEST_LOCK_ROOT", &p.root)
+            .env("HACK_TEST_LOCK_HOME", h)
+            .env("HACK_TEST_LOCK_STEP", step)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let owner = Owner { child, request };
+        assert!(lines.any(|line| line.unwrap().contains("holding")));
+        owner
+    }
+
+    #[expect(clippy::zombie_processes, reason = "the test kills this process")]
+    fn hold_for_parent() -> ! {
+        let root = PathBuf::from(std::env::var_os("HACK_TEST_LOCK_ROOT").unwrap());
+        let home = PathBuf::from(std::env::var_os("HACK_TEST_LOCK_HOME").unwrap());
+        let p = Project::exact(&root, &root.join(".hack")).unwrap();
+        let mut store = Store::open(&p, &home, None, true).unwrap();
+        let mut lock = store.acquire().unwrap();
+        let step = std::env::var("HACK_TEST_LOCK_STEP").unwrap();
+        let _short;
+        match step.as_str() {
+            "reserving" => store.publish(&lock, sample(&store)).unwrap(),
+            "write" => {
+                let name = format!("{}.lock", store.key);
+                _short = Claim::take(&store.root, &name, true).unwrap().unwrap();
+            }
+            "lifecycle" => lock.uncover().unwrap(),
+            "request" => {
+                let mut request = std::process::Command::new("/bin/cat");
+                request
+                    .arg(home.join("request"))
+                    .stdout(std::process::Stdio::null());
+                lock.share(&mut request);
+                request.spawn().unwrap();
+            }
+            _ => {}
+        }
+        println!("\nholding");
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[test]
+    fn a_killed_owner_leaves_a_project_that_settles() {
+        if std::env::var_os("HACK_TEST_LOCK_STEP").is_some() {
+            hold_for_parent();
+        }
+        for step in ["operation", "reserving", "write", "lifecycle"] {
+            let (_base, p, h) = fixture();
+            let mut owner = start_holder(&p, &h, step);
+            // While it runs, nothing changes its locks.
+            assert!(!settle(&p, None), "{step}");
+            let expected = if step == "lifecycle" {
+                Holder::Unknown
+            } else {
+                Holder::Working
+            };
+            assert_eq!(holder(&p, None), Some(expected), "{step}");
+            let saved = fs::read(p.dir.join(format!(
+                ".internal/native-runs/{}.json",
+                crate::saved::instance_key(None).unwrap()
+            )))
+            .ok();
+            assert_eq!(saved.is_some(), step == "reserving");
+            owner.kill();
+            let settled = (0..400).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                settle(&p, None)
+            });
+            // Work that the claim did not cover can still run. Keep that lock.
+            assert_eq!(settled, step != "lifecycle", "{step}");
+            if !settled {
+                assert_eq!(holder(&p, None), Some(Holder::Unknown));
+                // Both the first read of an empty project and a claim name the reason.
+                let expected = Some(Refused::Locked(Holder::Unknown));
+                let store = Store::open(&p, &h, None, false).unwrap();
+                assert!(store.refused().is_none() && store.vacant().is_none());
+                assert_eq!(store.refused(), expected);
+                let store = Store::open(&p, &h, None, false).unwrap();
+                assert!(store.acquire().is_none());
+                assert_eq!(store.refused(), expected);
+                continue;
+            }
+            assert_eq!(holder(&p, None), None);
+            let store = Store::open(&p, &h, None, false).unwrap();
+            assert_eq!(
+                store.run().map(|run| run.direct.phase.clone()),
+                saved.as_ref().map(|_| Phase::Reserving)
+            );
+            let mut lock = store.acquire().unwrap();
+            lock.release().unwrap();
+            if let Some(bytes) = saved {
+                assert_eq!(fs::read(store.path("json")).unwrap(), bytes);
+            }
+            assert!(!settle(&p, None));
+        }
+    }
+
+    #[test]
+    fn a_request_that_outlives_its_killed_owner_keeps_the_project() {
+        let (_base, p, h) = fixture();
+        let mut owner = start_holder(&p, &h, "request");
+        owner.kill();
+        for _ in 0..40 {
+            assert!(!settle(&p, None));
+            assert_eq!(holder(&p, None), Some(Holder::Working));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let store = Store::open(&p, &h, None, false).unwrap();
+        assert!(store.acquire().is_none());
+        assert!((0..400).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            owner.end_request()
+        }));
+        assert!((0..400).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            settle(&p, None)
+        }));
+        assert!(store.acquire().is_some());
+    }
+
+    #[test]
+    fn settling_never_follows_or_changes_a_swapped_run_record() {
+        let (base, p, h) = fixture();
+        start_holder(&p, &h, "reserving").kill();
+        let key = crate::saved::instance_key(None).unwrap();
+        let record = p.dir.join(format!(".internal/native-runs/{key}.json"));
+        let moved = base.0.join("moved.json");
+        fs::rename(&record, &moved).unwrap();
+        symlink(&moved, &record).unwrap();
+        let bytes = fs::read(&moved).unwrap();
+        assert!((0..400).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            settle(&p, None)
+        }));
+        // Only the proven lock is gone. The unsafe record still stops every command.
+        assert!(Store::open(&p, &h, None, false).is_none());
+        assert!(record.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(fs::read(&moved).unwrap(), bytes);
+    }
+
+    #[test]
+    fn settling_needs_proof_for_every_lock_and_no_journal() {
+        let abandon = |store: &Store, suffix: &str| {
+            let name = format!("{}.{suffix}", store.key);
+            drop(Claim::take(&store.root, &name, true).unwrap().unwrap());
+        };
+        for case in [
+            "legacy operation",
+            "legacy write",
+            "live write",
+            "write under a live operation",
+            "write alone and journal",
+            "legacy write alone",
+            "restart.lock",
+            "restart.json",
+            "lost-removal.lock",
+            "lost-removal.json",
+            "down-hooks.lock",
+            "other branch",
+        ] {
+            let (_base, p, h) = fixture();
+            let store = Store::open(&p, &h, None, true).unwrap();
+            let make = |suffix: &str| {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(store.path(suffix))
+                    .unwrap();
+            };
+            let mut live = None;
+            match case {
+                "legacy operation" => make("restart.lock.operation"),
+                "legacy write" => {
+                    abandon(&store, "restart.lock.operation");
+                    make("lock");
+                }
+                "write under a live operation" => {
+                    abandon(&store, "lock");
+                    let name = format!("{}.restart.lock.operation", store.key);
+                    live = Claim::take(&store.root, &name, true).unwrap();
+                }
+                "write alone and journal" => {
+                    abandon(&store, "lock");
+                    fs::write(store.path("restart.json"), "kept").unwrap();
+                }
+                "legacy write alone" => make("lock"),
+                "live write" => {
+                    abandon(&store, "restart.lock.operation");
+                    let name = format!("{}.lock", store.key);
+                    live = Claim::take(&store.root, &name, true).unwrap();
+                }
+                "other branch" => abandon(&store, "restart.lock.operation"),
+                journal => {
+                    abandon(&store, "restart.lock.operation");
+                    fs::write(store.path(journal), "kept").unwrap();
+                }
+            }
+            let entries = || {
+                let mut names: Vec<_> = fs::read_dir(store.root.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            };
+            let before = entries();
+            let branch = (case == "other branch").then_some("topic");
+            for _ in 0..20 {
+                assert!(!settle(&p, branch), "{case}");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(entries(), before, "{case}");
+            drop(live);
+        }
+    }
+
+    #[test]
+    fn a_short_lock_that_could_not_be_released_settles() {
+        use crate::saved::claim::{FAULT, Fault};
+        let (_base, p, h) = fixture();
+        let mut store = Store::open(&p, &h, None, true).unwrap();
+        let mut lock = store.acquire().unwrap();
+        // The attributes cannot be read from the last check of the write on.
+        let run = sample(&store);
+        let guard = || {
+            if store_has_short_lock(&p) {
+                FAULT.set(Some(Fault::Read));
+            }
+            Some(())
+        };
+        assert!(store.write(run, guard).is_none());
+        FAULT.set(None);
+        assert!(store_has_short_lock(&p));
+        // The command that failed still has the project until it ends.
+        assert!(!settle(&p, None));
+        lock.release().unwrap();
+        // Another test can share the descriptor until its child runs.
+        assert!((0..400).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            holder(&p, None) == Some(Holder::Unknown)
+        }));
+        // Without a marked operation lock, recovery leaves only what it found.
+        for fault in [Fault::Mark, Fault::Rename] {
+            FAULT.set(Some(fault));
+            for _ in 0..20 {
+                assert!(!settle(&p, None), "{fault:?}");
+                assert!(store_has_short_lock(&p));
+                assert!(absent(&store.path("restart.lock.operation")));
+            }
+            FAULT.set(None);
+        }
+        assert!((0..400).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            settle(&p, None)
+        }));
+        assert_eq!(holder(&p, None), None);
+        assert!(!settle(&p, None));
+        let store = Store::open(&p, &h, None, true).unwrap();
+        assert!(store.acquire().is_some());
+    }
+
+    fn store_has_short_lock(p: &Project) -> bool {
+        let key = crate::saved::instance_key(None).unwrap();
+        p.dir
+            .join(format!(".internal/native-runs/{key}.lock"))
+            .exists()
+    }
+
     #[test]
     #[ignore = "needs the Direct VMM TypeScript reference checkout and its pinned Bun"]
     fn typescript_and_rust_can_resume_each_others_mapping() {

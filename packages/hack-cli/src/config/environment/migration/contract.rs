@@ -117,6 +117,15 @@ fn dotenv(
     vars: &[Entry],
     overlays: &[String],
 ) -> Outcome<dotenv::Files> {
+    read_dotenv(dir, vars, overlays, |path| plan.read(path))
+}
+
+fn read_dotenv(
+    dir: &Path,
+    vars: &[Entry],
+    overlays: &[String],
+    mut read: impl FnMut(&Path) -> Outcome<Option<Zeroizing<String>>>,
+) -> Outcome<dotenv::Files> {
     let mut files = dotenv::Files::new();
     for file in
         std::iter::once(".env".to_owned()).chain(overlays.iter().map(|s| format!(".env.{s}")))
@@ -128,7 +137,7 @@ fn dotenv(
                 "{name} is a symlink, and this migration must not pull another file's values into this project's env layers. Replace the link with a regular file, or remove it, then retry."
             )));
         }
-        let raw = plan.read(&path)?.unwrap_or_default();
+        let raw = read(&path)?.unwrap_or_default();
         let mut values = crate::legacy_env::parse(&raw).ok_or(Failure::Transfer)?;
         values.retain(|key, _| vars.iter().any(|v| v.key == *key));
         files.insert(file, values);

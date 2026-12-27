@@ -1412,6 +1412,11 @@ fn exported_image_pins_are_checked_before_store_mutation() {
 
 #[test]
 fn direct_image_inspection_distinguishes_loss_from_invalid_state_without_writing() {
+    // A Direct VM runs the host's CPU. Only that platform's cache entry counts.
+    let Some(host) = hack_image_store::oci_manifest::OciPlatform::host_linux() else {
+        return;
+    };
+    let arch = host.strip_prefix("linux/").unwrap();
     let root = temp_dir("image-presence");
     let path = root.join("cache");
     let probe = |dir: &std::path::Path, config: &str| {
@@ -1440,7 +1445,7 @@ fn direct_image_inspection_distinguishes_loss_from_invalid_state_without_writing
         &archive,
         build_oci_layout_tar_gz(
             "linux",
-            "arm64",
+            arch,
             &[(OCI_LAYER_TAR_MEDIA_TYPE, layer, id)],
             "app:test",
         ),
@@ -1449,7 +1454,7 @@ fn direct_image_inspection_distinguishes_loss_from_invalid_state_without_writing
     let store = ErofsLayerStore::open(&path).unwrap();
     let ingest = |name: &str| {
         let mut opts = OciIngestOptions::with_block_size(name, ErofsBlockSize::Kib4);
-        opts.platform = Some("linux/arm64".into());
+        opts.platform = Some(host.into());
         opts.squash = true;
         ingest_oci_archive_tar(&store, &archive, opts).unwrap()
     };
@@ -1464,10 +1469,12 @@ fn direct_image_inspection_distinguishes_loss_from_invalid_state_without_writing
     let mut recorded: Value = serde_json::from_slice(&bytes).unwrap();
     let key = format!("{config}@4k");
     for (platform, accepted) in [
-        ("linux/arm64/v8", true),
+        ("linux/arm64", arch == "arm64"),
+        ("linux/arm64/v8", arch == "arm64"),
         ("linux/arm64/v9", false),
-        ("linux/amd64", false),
         ("linux/arm64/", false),
+        ("linux/amd64", arch == "amd64"),
+        ("linux/amd64/v3", false),
     ] {
         recorded["images"][&key]["platform"] = json!(platform);
         let changed = serde_json::to_vec(&recorded).unwrap();

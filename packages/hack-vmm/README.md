@@ -11,6 +11,7 @@ integration gaps, see the [Linux development runbook](../../docs/native/linux-kv
 | --- | --- |
 | `src/krun.rs` | `KrunApi` trait wrapping the core `libkrun` C ABI plus optional elastic/control/snapshot extensions (`krun_set_control_socket`, `krun_set_live_resize`, `krun_get_guest_ram`, `krun_set_snapshot`), `DlopenKrunApi` dynamic loader using `libc::dlopen`/`dlsym`/`dlclose`, ABI symbol inspector, and deterministic `MockKrunApi` for host unit tests. |
 | `src/config.rs` | Typed `VmConfig`, `VmmBuilder`, strict boundary validation, `UmaskGuard` (`0o077`), `evaluate_boot_readiness` dry-run feature check, and `VmmLauncher::configure` with RAII context cleanup (`krun_free_ctx` on any error). |
+| `src/host.rs` | The supported host table, guest CPU and image platform selection, KVM access, and the agent's ELF and reported architecture checks (`hack-vmm host-check`). |
 | `src/control_client.rs` | Bounded, timeout-guarded `libkrun` control-socket client (`ControlTransport` trait, `UnixControlClient` / `ControlSocketClient` supporting newline-delimited JSON and HTTP-over-Unix, and deterministic `MockControlClient`) for `resize_memory_mib`, `resize_vcpus`, `query_memory_mib`, `pause`, `resume`, and `snapshot`. |
 | `src/initramfs.rs` | Pure-Rust SVR4 `070701` `newc` CPIO initramfs builder (`InitramfsBuilder`, `build_agent_initramfs`), deterministic gzip compression (`.cpio.gz` with `mtime = 0`), atomic temp-file + `sync_all` + rename publication, FIPS 180-4 SHA-256 reporting, and strict archive verifier (`verify_newc_cpio`). |
 | `src/memory_controller.rs` | Pure deterministic `MemoryController` state machine consuming `hack-vm-protocol` v2 `CAP_MEMORY` telemetry + host memory pressure (with macOS Mach `host_statistics64` / `vm_statistics64` sampler). |
@@ -59,6 +60,24 @@ bytes it hashed while holding `vm.lock`. A digest failure leaves the previous
 root filesystem in place. The worker uses the staged root filesystem, and
 the agent selection is never written back to the machine. Standalone starts
 without this option still use the saved specification.
+
+`machine delete`, with or without `--force`, removes a machine only when its recorded
+worker is known to be gone. If the worker cannot be identified, or a stop leaves it
+unconfirmed, the record and files stay. `stop` and `delete` also keep them while a live
+process holds the machine's `vm.lock` or `.agent.sock.lock`, even if the record is
+missing or names an older worker. A forced delete can end the recorded worker before it
+finds another holder. End that process, then run the command again. A standalone
+`machine start` with a new `--data-dir` refuses in the same way while the previous
+directory is in use. A managed start checks only the directory that it is given.
+
+An external data directory can be missing after a clean stop, for example when a reboot
+removes the alias to it. Its locks then cannot be checked, so `delete` goes on when no
+record names a live or unidentified worker. A directory that cannot be inspected for
+another reason, such as its permissions, still refuses.
+
+macOS hides other users' processes, and one of them can have the old PID after a reboot.
+There `machine stop` still clears such a record when neither lock is held. Run it before
+`machine delete`.
 
 ## Verification
 

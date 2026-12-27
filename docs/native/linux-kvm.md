@@ -1,11 +1,241 @@
 # Linux KVM development runtime
 
-The owned v5.1 `hack-vmm` and `hack-vm-agent` can run EROFS-backed containers on
-Linux x86_64 with KVM, without dockerd in the guest. This is a development
-component path, **not full Linux qualification of the native project CLI**.
-The installed preview workflow still targets Apple Silicon macOS.
+On Linux x86_64 and arm64, the development build can run a Direct VM with KVM.
+`hack-vmm` starts the VM and `hack-vm-agent` runs EROFS-backed containers
+inside it without `dockerd`. Published Linux previews still use Compose. They
+do not include the Native runtime.
+
+## Host and guest selection
+
+libkrun runs the guest on the host's CPU and never emulates another one. The host
+therefore selects the guest and the only image platform it can run:
+
+| Host | Hypervisor | Guest images | Project commands | Evidence |
+| --- | --- | --- | --- | --- |
+| macOS arm64 | Hypervisor.framework | `linux/arm64` | Direct VM and shared pool | Existing qualification |
+| Linux x86_64 | KVM | `linux/amd64` | Direct VM only | Live project cycles and component trials below. |
+| Linux arm64 | KVM | `linux/arm64` | Direct VM only | Live project cycles with nested KVM on Apple Silicon. |
+| macOS x86_64 | None | None | Refused | libkrun has no Hypervisor.framework backend for Intel Macs |
+
+Every other host is refused. `packages/hack-vmm/src/host.rs` owns this table.
+Run `hack-vmm host-check --json` to see the selection and whether this user can
+open `/dev/kvm`. It exits 3 when no VM can start.
+
+Four checks protect a start. The runtime and `hack-vmm` must select the same guest.
+The cached image must record that platform. The staged agent's ELF header must
+name that CPU. After boot, the agent must report the same architecture before any
+service starts. Checks that need the hypervisor apply only to a new boot, so
+`hack ps`, `hack logs`, `hack pull` and `hack down` still work after access is lost.
+
+An Intel Mac needs a different VMM backend, not another entry in this table.
+Virtualization.framework can boot an x86_64 Linux guest with virtio block, VirtioFS
+and vsock devices, so the agent and image store can stay the same. That backend would
+have to replace the `KrunApi` launch and control-socket operations.
+
+## Run a project
+
+Build libkrun, supply its firmware, then assemble a private bundle. Neither script
+installs anything or starts a VM:
+
+```sh
+scripts/build-linux-libkrun.sh /absolute/new/libkrun
+scripts/build-linux-direct-bundle.sh /absolute/new/bundle \
+  --libkrun /absolute/new/libkrun/libkrun.so \
+  --libkrunfw /absolute/path/to/libkrunfw.so.5.5.0
+```
+
+The first script builds the libkrun commit that the macOS provider recipe pins, with
+Hack's patch and one later upstream fix, `39cd605e05e18541f23e153b339f5d184d0828f5`.
+**That fix is required on x86_64.** The firmware splits guest memory into regions that
+touch. Without the fix, libkrun drops a disk read that crosses such a boundary, and the
+service that needs it waits forever. Before the fix, 5 of 30 boots stalled in one
+baseline run.
+
+The December 23 and 24 project cycles used guest Linux 6.18.60. Choose the
+[smolvm v1.35.4](https://github.com/smol-machines/smolvm/releases/tag/v1.35.4)
+archive for your CPU. Verify the archive and the firmware inside it with
+`sha256sum` before passing the firmware to the bundle script.
+
+| File | SHA-256 |
+| --- | --- |
+| `smolvm-1.35.4-linux-x86_64.tar.gz` | `1099f272c1dedba1b02ebe4bed0ee29912e977e6715eb1f85dbe74d99fe33c71` |
+| x86_64 `lib/libkrunfw.so.5.5.0` | `5623a0dcfb2c3184bd047ccf07750b2844f892ff1a4c5e3fc88bb9224891cfba` |
+| `smolvm-1.35.4-linux-arm64.tar.gz` | `25ffae4bbe65ae7aecef9b78b4075242e2ecc74d4af73af79bfde17f83fad984` |
+| arm64 `lib/libkrunfw.so.5.5.0` | `d11cba2c8300ce986edeb026810c99babab06642581dcbd927d6ead09fc0e2e4` |
+
+Use the `libkrun.so` built by the first script. The x86_64 archive's own
+`libkrun.so` needs a virgl library missing from the archive. The bundle script
+refuses that library.
+
+Select Native for the project with `"runtime": {"engine": "native"}` in
+`.hack/hack.config.json`. The default on Linux is still Compose. Use private homes so
+that the trial cannot read or change your normal Hack state. For long Native
+home paths, Hack places only the stack's Unix sockets and their locks in a
+private directory under `/tmp`. Project state stays in `HACK_NATIVE_HOME`.
+Run later commands in the same mount namespace. A service with a private
+`/tmp` cannot reach sockets created outside that service.
+
+```sh
+export HACK_HOME=/var/tmp/hack-trial/home HACK_NATIVE_HOME=/var/tmp/hack-trial/native
+export HACK_NATIVE_SHARED_SOURCE=1
+/absolute/new/bundle/hack up --detach
+/absolute/new/bundle/hack ps
+/absolute/new/bundle/hack exec web -- uname -m
+/absolute/new/bundle/hack down
+```
+
+In a linked Git worktree, pass the same `--branch <name>` to each command.
+With automatic branches enabled, text commands such as `up`, `restart` and
+`down` ask for a branch before contacting the runtime. The JSON form can
+resolve the branch automatically from the linked checkout.
+
+Run `hack doctor` in the project, with or without `--json`, to check this host and the
+project's files. It starts no VM, runs no runtime or Docker command and opens no key or
+stored secret:
+
+| Check | What it reports on Linux |
+| --- | --- |
+| `native runtime setup` | An error when a bundle program is missing, the guest agent is built for another CPU, the Native home is unsafe, or this user cannot open `/dev/kvm` |
+| `native start capacity` | Always a warning with the state `unknown`. It lists what doctor did not check, such as memory, disk, libkrun, keys, secrets and a running VM. |
+| `compose backend features` | Features that a Direct VM on Linux refuses, with the service that uses each one. `hack up` checks the remaining service options. The review says when it is incomplete. |
+| `native settings` | Where each setting comes from, and a missing project share grant |
+
+The report also has the usual installation, MCP and registry checks, but it does not run
+the program that an MCP client names. An error returns exit code 1. A report without
+errors does not prove that the project will start. `hack doctor --native-preflight`
+suggests a fix for each blocker that it finds, but it does not know every Linux limit.
+
+This report needs a `docker-compose.yml` project that selects Native in the project, the
+global config or `HACK_RUNTIME_BACKEND`. With `HACK_NATIVE_BINARY`, a runtime component
+override, `--fix` or `--machine`, doctor keeps its earlier behavior and can need the
+compatibility executable, which the development bundle does not include.
+
+Linux has no shared pool, so a project that the Direct VM cannot run is refused with
+`E_UNSUPPORTED_PLATFORM`. Hack does not start Compose instead. These features are
+refused on Linux before anything is enrolled:
+
+- `build:` services. The BuildKit archive, Dockerfile scan and base images are
+  pinned to arm64.
+- A service that declares a platform for another CPU. `hack up` and
+  `hack doctor --native-preflight` name the service and the platform to use.
+- Volumes and bind mounts. On macOS, VirtioFS stores guest ownership in an extended
+  attribute. Linux passes host ownership through, and no trial has shown that a
+  non-root service can use those files.
+- Authored `hack.project.json` projects. Their host processes need macOS identity
+  checks.
+- Hack's HTTPS routes. Published ports on `127.0.0.1` do not need them.
+
+### December 23, 2026 project cycles
+
+Linux 7.3.6 x86_64, Intel i9-10850K, two vCPUs and 2 GiB of guest memory. The
+project had a Redis service with a health check and a Bun service that used it, both
+from `linux/amd64` registry images without shares. The guest had no dockerd.
+
+| Check | Result |
+| --- | --- |
+| `up --detach`, HTTP response, `down` | 30 of 30 cycles, then 20 of 20 on a bundle rebuilt with both scripts. No process or socket was left behind. |
+| `hack-vmm stack` boot and HTTP response | 200 of 200 boots, before the rebuild and with the same libkrun source |
+| `up --detach` with cached images | 1.9 s in one run |
+| `down` with the VM worker frozen by `SIGSTOP` | The worker was killed after its identity was verified. The command took 11 s and reported that the stop was not graceful. |
+| `exec` as the image's unprivileged user, `logs`, in-place `restart` | Passed |
+
+These runs do not cover arm64, shares, builds, HTTPS routes or other hosts.
+
+### December 24, 2026 project cycles on arm64
+
+An Ubuntu 24.04 arm64 VM on Apple Silicon exposed KVM to Hack. The
+cross-compiled development bundle ran a Linux arm64 guest with two vCPUs
+and 2 GiB of memory. A local registry served the test image.
+
+All 20 cycles started a web service, fetched its response and stopped the VM.
+Each cycle produced a distinct guest boot ID. In a separate check, the web
+service and `hack exec` reported the same boot ID, different from the one in
+the outer VM. In the main checkout, `hack restart` restarted the project in
+place. In a linked Git worktree, `hack up --detach --json` selected the
+worktree branch, `hack ps --branch topic` showed the service running and
+`hack down --json` stopped it.
+
+This trial used nested virtualization. It did not test a physical Linux arm64
+host, native builds with the two scripts above or pulls from a public registry.
+
+### After a killed command
+
+`hack up`, `down` or `restart` can be killed with `SIGKILL` while it holds the project
+lock. For a `hack.config.json` project, the next `up`, `down` or `restart` proves that the
+owner is gone and releases the lock. `pull` does so too. The saved run and its data stay
+as they were. Use the steps below to recover.
+
+- A runtime request that the killed command started can still run and finish its own
+  change to the VM. Until it ends, no later command takes over. Wait, then retry.
+- After an interrupted start, `up` asks for `hack down` first. This can also happen when
+  no VM was started yet.
+- After an interrupted first start, `down` can ask for `hack up` instead.
+- After an interrupted `down`, `up` and `restart` can refuse to proceed even if the VM
+  has stopped. Run `hack down` again, then `hack up`.
+- If a foreground `hack up` was killed, the first `hack down` can stop the VM and still
+  report that it could not confirm this. Run `hack down` again.
+
+The proof is a kernel lock that the command, its runtime requests and their VMM commands
+share until the last one exits, with a mark on the lock directory that names that exact
+directory. The marked directory appears and disappears in one step each, so a kill cannot
+separate them. Hack keeps a lock that has no such proof:
+
+- An older build or the TypeScript frontend took it. Their lock is an empty directory.
+- The command could run lifecycle commands, host processes or shared helpers. They can
+  outlive the command without its kernel lock.
+- The host was restarted, or another machine shares the project directory.
+- The file system lacks kernel locks, extended attributes, creation times or exclusive
+  renames.
+- The project uses `hack.project.json`.
+
+Commands that change the VM then refuse. For a `hack.config.json` project they say that
+the lock does not show whether its owner still runs. Let all other `hack` commands for the
+project finish, then retry. If the lock remains, leave `.hack/.internal` as it is. This
+version has no command that can release such a lock safely, and a VM can still be running.
+
+Releasing the lock does not repair a saved run. If the kill landed while the first record
+of the project was written, that record can stay unreadable and every command refuses it.
+
+### Records from older development builds
+
+Some development builds recorded a VM without the host boot. After a reboot, an unrelated
+process can have the same PID and start time. Before it changes anything, this build
+settles both the recorded VM worker and the recorded port proxy. Each must be in one of
+these states:
+
+- It is gone.
+- It shows that it serves this stack. A worker has the stack's exact launch arguments and
+  holds the lock beside its agent socket, and a guest that answers there is the recorded
+  one. A proxy has its exact launch arguments and writes both output streams to the
+  stack's `proxy.log`.
+
+Otherwise `up`, `ps` and `down` refuse, keep the record and signal nothing. The message
+names every recorded process that still runs. Check them with
+`ps -o pid,lstart,args -p PID,PID`:
+
+1. If one is this project's `hack-vmm`, end that process with `kill`, then run `hack down`
+   again. The record still identifies the other process.
+2. Only when none of them is this project's `hack-vmm`, move `stack-state.json` out of
+   `<native home>/.hack-local/run/hack-vmm/stacks/d<first 16 characters of the owner>/`,
+   then run `hack down` again. The message prints the full path.
+
+Do not move the record while either process is in doubt. It is the only link to a proxy
+that may still run.
+
+A process that the record does not identify can also hold the stack's `.agent.sock.lock`.
+The message says so. Find that process with
+`lslocks --notruncate --output PID,COMMAND,PATH`. If it is this project's `hack-vmm`, end
+it with `kill`, then run `hack down` again. Never move the record while the lock is held.
+
+A guest that does not answer the first check is checked again on each connection that
+would use it. `down` does this before it stops the proxy. If the guest never answers,
+`down` sends it no request and stops only the two host processes that have shown their
+role.
 
 ## Prerequisites and build
+
+The commands and images below target Linux x86_64. For the arm64 bundle and
+firmware, see [Run a project](#run-a-project).
 
 Use the repository-pinned Rust, Zig and Bun versions. The host must provide a
 writable `/dev/kvm`; the worker opens it read/write and requires KVM API version
@@ -155,7 +385,7 @@ results. Cross-host M5 numbers are context, not a controlled hardware comparison
 ## Remaining integration work
 
 - Runtime-core can observe Linux process birth, executable, UID, RSS, zombies and
-  host memory telemetry. Its supported-host admission and graph execution remain
+  host memory telemetry. The shared pool's admission and its graph execution remain
   macOS-specific. Authoring fixture tests on Linux do not prove live project up.
   Linux birth uses monotonic start ticks plus a persisted boot UUID, never wall
   clock btime. Legacy Linux records without a boot UUID remain uncertain while
@@ -168,7 +398,10 @@ results. Cross-host M5 numbers are context, not a controlled hardware comparison
   UUID-based host-boot integration.
   VM network-update `pid_start_time` and relay/dependency ancestor start
   selections likewise need explicit Linux monotonic/boot-UUID contracts before
-  their macOS execution gates can open. Linux termination uses a pidfd, then
+  their macOS execution gates can open. Runtime-core and `hack-vmm` both stop a Linux
+  process through a pidfd. For project stacks, `hack-vmm` records the
+  host boot UUID beside the start time and treats a record from another boot as exited. It
+  sends nothing when it cannot verify an identity. Runtime-core opens a pidfd, then
   revalidates the full retained identity before signalling that pinned target.
   Kernels or seccomp profiles without pidfd support fail with `stop_uncertain`;
   there is no fallback to a PID-only signal.
@@ -180,12 +413,13 @@ results. Cross-host M5 numbers are context, not a controlled hardware comparison
   credentials, event notifications and host boot identity implementations in
   place of libproc, getpeereid, kqueue and sysctl. Opening graph CLI cfg gates
   without those implementations is not a port.
-- Runtime-core's lifecycle drives `hack-vmm` through its VM backend interface,
-  while its graph layer still speaks the existing engine API. Replacing the guest
-  engine layer with direct `hack-vm-agent` protocol operations needs an adapter
-  and lifecycle integration, not removal of platform checks alone.
+- The shared pool's graph layer still speaks the existing engine API. The Direct
+  project path does not use it. A Linux pool would need its own adapter and
+  lifecycle integration, not removal of platform checks alone.
 - The TypeScript project platform policy still assumes native arm64, and installed
   Linux selection, routing, DNS and HTTPS trust are not qualified by these trials.
+- Hack has no pinned or published Linux libkrun and libkrunfw build. A release
+  needs one for each architecture before it can include this path.
 - The Linux PSI/meminfo sampler is observed by the live benchmark. This does not
   qualify an automatic pressure-driven resize loop. It samples host-wide signals,
   not a containing cgroup's memory.pressure/current/max; missing/malformed VMM

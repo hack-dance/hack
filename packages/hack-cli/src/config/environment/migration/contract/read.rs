@@ -4,6 +4,11 @@ use super::*;
 use crate::config::environment::Selection;
 use journal::FileState;
 
+// A declared Compose environment can exceed the ordinary document limit.
+// Read only the base dotenv and selected overlay with enough headroom to
+// diagnose even the largest Linux ARG_MAX. Migration writes stay unchanged.
+const COMPOSE_DOTENV_BYTES: usize = 8 * 1024 * 1024;
+
 pub(in crate::config::environment) struct Legacy {
     sources: BTreeMap<PathBuf, FileState>,
     rows: Vec<(Entry, Option<Zeroizing<String>>)>,
@@ -50,7 +55,14 @@ impl Legacy {
         {
             return None;
         }
-        Self::load(project, &selected.home, overlay, signal, only)
+        Self::load(
+            project,
+            &selected.home,
+            overlay,
+            signal,
+            only,
+            hack_config_compiler::MAX_INPUT_BYTES,
+        )
     }
     fn load(
         project: &Project,
@@ -58,6 +70,7 @@ impl Legacy {
         overlay: Option<&str>,
         signal: &AtomicUsize,
         only: Option<&str>,
+        dotenv_limit: usize,
     ) -> Option<Self> {
         let ctx = Context {
             selected: project,
@@ -97,7 +110,10 @@ impl Legacy {
         plan.read(&dir.join("hack.config.json")).ok()?;
         let config = legacy::read(dir)?.ok()?;
         let mut names = overlay.into_iter().map(str::to_owned).collect::<Vec<_>>();
-        let files = dotenv(&mut plan, dir, &entries, &names).ok()?;
+        let files = read_dotenv(dir, &entries, &names, |path| {
+            plan.read_with_limit(path, dotenv_limit)
+        })
+        .ok()?;
         let store =
             store::Entries::prepare(&ctx, &mut plan, &config, &entries, &mut names, false).ok()?;
         let rows = entries
@@ -117,7 +133,11 @@ impl Legacy {
 
     pub(in crate::config::environment) fn check(&self) -> Option<()> {
         for source in self.sources.values() {
-            if &FileState::read(&source.path).ok()? != source {
+            if &FileState::load_with_limit(&source.path, source.size)
+                .ok()?
+                .0
+                != source
+            {
                 return None;
             }
         }
@@ -191,7 +211,7 @@ impl Legacy {
         overlay: Option<&str>,
         signal: &AtomicUsize,
     ) -> Option<Self> {
-        let read = Self::load(project, home, overlay, signal, None)?;
+        let read = Self::load(project, home, overlay, signal, None, COMPOSE_DOTENV_BYTES)?;
         let mut seen = BTreeSet::new();
         if read.rows.iter().any(|(v, value)| {
             v.required && value.is_none()
@@ -204,7 +224,7 @@ impl Legacy {
         // Compose also reads the base dotenv for its own CLI settings. Leave
         // project-name, profile and engine overrides to the full resolver.
         let path = project.dir.join(".env");
-        if let Some(text) = inputs::document(&path)? {
+        if let Some(text) = inputs::document_with_limit(&path, COMPOSE_DOTENV_BYTES)? {
             let text = Zeroizing::new(text);
             // A Compose dotenv can use "export NAME=" or "NAME: value".
             // Neither spelling may retarget our probes between selection and launch.

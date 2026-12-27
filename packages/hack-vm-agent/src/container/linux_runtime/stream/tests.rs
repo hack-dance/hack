@@ -15,6 +15,8 @@ fn fixture(
     // Keep the fixture's service live unless a test supplies an expiring pidfd.
     fixture_with_service(
         tty,
+        c"/",
+        c"/bin/sh",
         script,
         pidfd_open_cloexec(std::process::id() as libc::pid_t)?,
         drive,
@@ -23,6 +25,8 @@ fn fixture(
 
 fn fixture_with_service(
     tty: bool,
+    workdir: &CStr,
+    program: &CStr,
     script: &'static CStr,
     service: OwnedFd,
     drive: impl FnOnce(UnixStream) + Send + 'static,
@@ -48,14 +52,17 @@ fn fixture_with_service(
                 stderr_w.as_raw_fd(),
                 err_w.as_raw_fd(),
             );
+            if libc::chdir(workdir.as_ptr()) != 0 {
+                report_err_and_exit(err_w.as_raw_fd(), STAGE_WORKDIR);
+            }
             libc::execl(
-                c"/bin/sh".as_ptr(),
+                program.as_ptr(),
                 c"sh".as_ptr(),
                 c"-c".as_ptr(),
                 script.as_ptr(),
                 std::ptr::null::<libc::c_char>(),
             );
-            libc::_exit(120);
+            report_err_and_exit(err_w.as_raw_fd(), STAGE_EXEC);
         }
     }
     drop((stdout_w, stderr_w, err_w));
@@ -167,6 +174,77 @@ fn controlling_terminal_accepts_resize_before_input() {
 }
 
 #[test]
+fn a_command_that_cannot_start_is_explained_once_without_its_path() {
+    let missing = "container execve failed: No such file or directory (os error 2)";
+    let denied = "container execve failed: Permission denied (os error 13)";
+    let no_workdir = "container chdir(workdir) failed: No such file or directory (os error 2)";
+    let file_workdir = "container chdir(workdir) failed: Not a directory (os error 20)";
+    for tty in [false, true] {
+        for (workdir, program, exit, message) in [
+            (c"/", c"/private-name/missing", 127, missing),
+            // A regular file without any execute permission, also for root.
+            (c"/", c"/etc/passwd", 126, denied),
+            // The program exists, but it must not run anywhere else.
+            (c"/private-name", c"/bin/sh", 125, no_workdir),
+            (c"/etc/passwd", c"/bin/sh", 125, file_workdir),
+        ] {
+            let service = pidfd_open_cloexec(std::process::id() as libc::pid_t).unwrap();
+            let status =
+                fixture_with_service(tty, workdir, program, c"echo ran", service, move |host| {
+                    let (out, err) = replies(&host, exit);
+                    let (shown, other, end) = if tty {
+                        (out, err, "\r\n")
+                    } else {
+                        (err, out, "\n")
+                    };
+                    assert_eq!(String::from_utf8(shown).unwrap(), format!("{message}{end}"));
+                    assert!(other.is_empty());
+                });
+            assert_eq!(status.unwrap(), exit);
+        }
+        // A command that did run owns these exit codes and all of its output.
+        for (script, exit, text) in [
+            (c"exit 127", 127, ""),
+            (c"exit 125", 125, ""),
+            (c"printf own >&2; exit 126", 126, "own"),
+        ] {
+            let status = fixture(tty, script, move |host| {
+                let (out, err) = replies(&host, exit);
+                let (shown, other) = if tty { (out, err) } else { (err, out) };
+                assert_eq!(shown, text.as_bytes());
+                assert!(other.is_empty());
+            });
+            assert_eq!(status.unwrap(), exit);
+        }
+    }
+}
+
+#[test]
+fn only_a_complete_report_that_nothing_ran_is_explained() {
+    let report = |stage, errno: i32| [&[stage][..], &errno.to_be_bytes()].concat();
+    for (stage, errno, expected) in [
+        (STAGE_EXEC, libc::ENOEXEC, 125),
+        // Only a missing or denied program has its own exit code.
+        (STAGE_WORKDIR, libc::ENOENT, 125),
+        (STAGE_WORKDIR, libc::EACCES, 125),
+    ] {
+        let (exit_code, _) = start_failure(&report(stage, errno)).unwrap();
+        assert_eq!(exit_code, expected);
+    }
+    // The client still learns about these as an unconfirmed launch.
+    let whole = report(STAGE_WORKDIR, libc::ENOENT);
+    for other in [
+        report(STAGE_INIT_SETUP, libc::EIO),
+        report(0, libc::ENOENT),
+        whole[..4].to_vec(),
+        [&whole[..], &[0]].concat(),
+        Vec::new(),
+    ] {
+        assert!(start_failure(&other).is_none(), "{other:?}");
+    }
+}
+
+#[test]
 fn disconnect_and_cancel_reap_even_under_backpressure() {
     for cancel in [false, true] {
         let started = Instant::now();
@@ -193,7 +271,8 @@ fn stopping_the_original_service_ends_a_job_even_when_its_peer_is_still_live() {
         .spawn()
         .unwrap();
     let pidfd = pidfd_open_cloexec(service.id() as libc::pid_t).unwrap();
-    let result = fixture_with_service(false, c"echo hello; exec sleep 10", pidfd, move |host| {
+    let script = c"echo hello; exec sleep 10";
+    let result = fixture_with_service(false, c"/", c"/bin/sh", script, pidfd, move |host| {
         assert!(matches!(
             read_frame::<AttachOutput>(&host).unwrap().message,
             AttachOutput::Data { .. }

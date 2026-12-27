@@ -1,8 +1,29 @@
 use super::*;
+use crate::{daemon::paths, host::Program};
 use std::{fs, os::unix::fs::MetadataExt};
 const INSTALL: &str = "hack daemon install";
 const RESTART: &str = "hack daemon restart";
 const TEMPLATE: &str = include_str!("../../../hackd.service.in");
+
+/// Status and control must run the exact tool they checked, even when
+/// its path is not Unicode. Only diagnostics use a printable spelling.
+pub(in crate::daemon) fn query(
+    program: &str,
+    args: &[&str],
+    signal: &AtomicUsize,
+) -> (i32, String, String) {
+    let Some(path) = Program::on_path(program) else {
+        return (127, String::new(), format!("{program} not found"));
+    };
+    if let Err(reason) = paths::trusted(&path) {
+        return (
+            126,
+            String::new(),
+            format!("refusing to run {}: {reason}", path.display()),
+        );
+    }
+    read(&path, args, signal)
+}
 
 // Parse only the absolute program spelling used by the supported unit.
 // Never pass an ExecStart expression to the shell.
@@ -129,13 +150,13 @@ impl Plan {
         let unit = settings::read_regular(&self.path, 1024 * 1024)
             .ok()
             .and_then(|b| String::from_utf8(b).ok());
-        let (code, _, err) = read(
+        let (code, _, err) = query(
             "systemctl",
             &["--user", "--no-pager", "show", "--property=Version"],
             signal,
         );
         let uid = unsafe { libc::getuid() }.to_string();
-        let (linger, stdout, _) = read(
+        let (linger, stdout, _) = query(
             "loginctl",
             &["show-user", &uid, "--property=Linger", "--value"],
             signal,
@@ -159,7 +180,7 @@ impl Plan {
             service.summary =
                 format!("unavailable: {why}. hackd runs detached and stops at logout or reboot");
         } else {
-            let (rc, props, _) = read(
+            let (rc, props, _) = query(
                 "systemctl",
                 &[
                     "--user",

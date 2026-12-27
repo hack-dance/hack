@@ -8,7 +8,11 @@ pub(super) use dns::valid_interface;
 pub(crate) fn installation_dns(signal: &AtomicUsize) -> Value {
     dns::inspect(None, signal)
 }
+pub(crate) fn default_dns(signal: &AtomicUsize) -> Value {
+    dns::inspect_built_in(signal)
+}
 mod proxy;
+pub(super) mod status;
 use super::*;
 use crate::inputs;
 use serde_json::{Value, json};
@@ -78,6 +82,9 @@ impl Client<'_> {
         else {
             return networks_missing("docker network ls gave output that could not be read");
         };
+        Self::networks_from_rows(&rows)
+    }
+    fn networks_from_rows(rows: &[Value]) -> Value {
         let names = [INGRESS, LOGGING];
         let networks:Vec<_>=rows.iter().filter(|r|names.contains(&value(r,"Name"))).map(|r|
             json!({"name":r["Name"],"id":value(r,"ID"),"driver":value(r,"Driver"),"scope":value(r,"Scope")})
@@ -89,14 +96,18 @@ impl Client<'_> {
         json!({"ok":missing.is_empty(),"error":null,"networks":networks,"missing":missing})
     }
 
-    fn logging_off(&self) -> Value {
-        let raw = self.read(self.stack.command().args([
-            "ps",
-            "--filter",
-            "label=com.docker.compose.project=hack-logging",
-            "--format",
-            "{{.ID}}\t{{.Label \"com.docker.compose.project.working_dir\"}}",
-        ]));
+    fn logging_off(&self, limit: Duration) -> Value {
+        let raw = Task::inspect(
+            self.stack.command().args([
+                "ps",
+                "--filter",
+                "label=com.docker.compose.project=hack-logging",
+                "--format",
+                "{{.ID}}\t{{.Label \"com.docker.compose.project.working_dir\"}}",
+            ]),
+            self.signal,
+            limit,
+        );
         let Some(lines) = raw.as_ref().and_then(|b| std::str::from_utf8(b).ok()) else {
             return json!({"ok":UNKNOWN,"error":"Could not ask Docker for the logging stack's containers","enabled":false,"services":[]});
         };
@@ -118,7 +129,7 @@ impl Client<'_> {
     }
     fn logging(&self) -> Value {
         match logging_enabled(&self.stack.home) {
-            Some(false) => self.logging_off(),
+            Some(false) => self.logging_off(READ_LIMIT),
             Some(true) => self.stack_status("logging").0,
             None => missing(UNREADABLE),
         }
@@ -173,13 +184,16 @@ impl Client<'_> {
                 network,
             );
         };
+        (Self::services(&rows), network)
+    }
+    fn services(rows: &[Value]) -> Value {
         let ok = !rows.is_empty()
             && rows.iter().all(|r| {
                 let status = value(r, "Status").to_lowercase();
                 status.contains("up") || status.contains("running")
             });
-        let services=rows.iter().map(|r|json!({"service":r["Service"],"name":value(r,"Name"),"status":r["Status"],"ports":value(r,"Ports")})).collect::<Vec<_>>();
-        (json!({"ok":ok,"error":null,"services":services}), network)
+        let services=rows.iter().map(|r|json!({"service":value(r,"Service"),"name":value(r,"Name"),"status":value(r,"Status"),"ports":value(r,"Ports")})).collect::<Vec<_>>();
+        json!({"ok":ok,"error":null,"services":services})
     }
 }
 

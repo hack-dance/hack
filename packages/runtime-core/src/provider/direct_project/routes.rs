@@ -86,7 +86,11 @@ fn socket(
     }
     let dir = project_stack_dir(candidate, &format!("d{}", &token[..16]))?;
     state::check_private_directory(&dir)?;
-    let path = dir.join(format!("f{port}.sock"));
+    let sockets = hack_vm_protocol::stack_sockets::directory(&dir).map_err(state::io)?;
+    if sockets != dir {
+        state::check_private_directory(&sockets)?;
+    }
+    let path = sockets.join(format!("f{port}.sock"));
     let meta = path.symlink_metadata().map_err(state::io)?;
     if !meta.file_type().is_socket()
         || meta.uid() != unsafe { libc::geteuid() }
@@ -317,5 +321,39 @@ pub fn https(candidate: &Candidate, args: &[&str]) -> Result<Value, CandidateErr
             Ok(json!({"verified":true}))
         }
         _ => Err(invalid()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn managed_home_requires_the_current_stacks_private_forward_socket() {
+        let root = crate::private_test_root(
+            &std::env::temp_dir().canonicalize().unwrap(),
+            "direct-route",
+        );
+        let home = root.join("versions/5.0.0-next.1/native-home");
+        state::private_directory(&home).unwrap();
+        let candidate = Candidate::discover(&home).unwrap();
+        let token = state::scratch_id().unwrap();
+        let stack = project_stack_dir(&candidate, &format!("d{}", &token[..16])).unwrap();
+        state::private_directory(&stack).unwrap();
+        let dir = hack_vm_protocol::stack_sockets::prepare(&stack).unwrap();
+        assert_ne!(dir, stack);
+        let path = dir.join("f6000.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (address, meta) = socket(&candidate, &token, 6000).unwrap();
+        assert_eq!(address, path);
+        assert_eq!(meta.ino(), path.symlink_metadata().unwrap().ino());
+        assert!(socket(&candidate, &token, 6001).is_err());
+        drop(listener);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        assert!(socket(&candidate, &token, 6000).is_err());
+        assert!(!dir.exists(), "routing must not create the directory");
+        fs::remove_dir_all(root).unwrap();
     }
 }

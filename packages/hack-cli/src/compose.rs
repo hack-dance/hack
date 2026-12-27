@@ -2,6 +2,7 @@
 //! name for local settings. The running Compose project can have a different
 //! name after environment interpolation, branch selection or a -p override.
 pub(super) const NO_COMPOSE: &str = "Docker is running, but `docker compose version` failed: Hack needs the Docker Compose v2 plugin. Install it (on Ubuntu or Debian, the `docker-compose-v2` or `docker-compose-plugin` package), check with `docker compose version`, then retry.";
+pub(super) const NO_DOCKER: &str = "This machine has no `docker` command, and Hack's Compose runtime needs Docker Engine with Docker Compose v2. Install them, or turn on the Docker option of the cloud or sandbox environment you are in, then check with `docker info` and `docker compose version` and retry. Without a container engine, Hack still resolves the project's env and runs host commands with it: `hack env exec --service <service> -- <command>` and `hack env explain <key> --service <service>`. See https://hack.foo/docs/v5/guides/cloud-environments";
 mod aliases;
 pub(crate) mod authored;
 pub(crate) use aliases::project_aliases;
@@ -50,6 +51,7 @@ pub(crate) use open::{NativeSite, caddy, native_site, ports};
 pub(crate) use status::environment::{
     Report as EnvironmentReport, direct_freshness, listing as listing_env,
 };
+pub(crate) use status::plain_line;
 pub(crate) fn route_labels(service: &serde_yaml_ng::Value) -> Vec<(String, String)> {
     run::metadata::labels(service, false)
         .into_iter()
@@ -223,6 +225,17 @@ impl Instance {
         config: &Value,
         signal: &std::sync::atomic::AtomicUsize,
     ) -> Option<Self> {
+        Self::resolve(cmd, project, config, signal, false)?.ok()
+    }
+
+    /// A host without a shared pool must explain a missing branch to the
+    /// caller. Other dispatchers can defer to the full project resolver.
+    pub(crate) fn select_direct(
+        cmd: &crate::cli::Invocation,
+        project: &Project,
+        config: &Value,
+        signal: &std::sync::atomic::AtomicUsize,
+    ) -> Option<Result<Self, &'static str>> {
         Self::resolve(cmd, project, config, signal, false)
     }
 
@@ -235,7 +248,7 @@ impl Instance {
         signal: &std::sync::atomic::AtomicUsize,
     ) -> Option<Self> {
         let text_start = matches!(cmd.path.as_str(), "up" | "restart");
-        Self::resolve(cmd, project, config, signal, text_start)
+        Self::resolve(cmd, project, config, signal, text_start)?.ok()
     }
 
     fn resolve(
@@ -244,7 +257,7 @@ impl Instance {
         config: &Value,
         signal: &std::sync::atomic::AtomicUsize,
         text_start: bool,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, &'static str>> {
         let explicit = cmd
             .value("branch")
             .map(settings::trim)
@@ -278,7 +291,9 @@ impl Instance {
                             | "commands cancel"
                     )
                 {
-                    return None;
+                    return Some(Err(
+                        "Linked Git worktree detected. Pass --branch <name> to select the project instance.",
+                    ));
                 }
                 automatic = true;
                 let branch = crate::worktree::linked(root, signal)??.branch(root, signal)?;
@@ -290,7 +305,7 @@ impl Instance {
                 None
             }
         };
-        Some(Self { branch, automatic })
+        Some(Ok(Self { branch, automatic }))
     }
 
     fn name(&self, base: &str) -> String {
@@ -313,6 +328,55 @@ impl Instance {
         if let Some(message) = self.notice_text() {
             crate::output::diagnostic(&message);
         }
+    }
+}
+
+/// The start preflight's plugin diagnosis without a project. There are no
+/// managed values to redact from an engine diagnostic.
+pub(crate) fn doctor_plugin(
+    file: Option<&std::path::Path>,
+    signal: &std::sync::atomic::AtomicUsize,
+) -> Result<String, String> {
+    use std::{
+        io::ErrorKind,
+        time::{Duration, Instant},
+    };
+    const HUNG: &str = "docker compose version did not finish within Hack's inspection time limit, so it was stopped. The Docker engine may be hung or heavily loaded; check `docker info` and retry.";
+    let Some(file) = file else {
+        return Err("docker not found in PATH".into());
+    };
+    let mut command = docker::command_at(file);
+    command.args(["compose", "version", "--short"]);
+    match docker::read(
+        &mut command,
+        signal,
+        Instant::now() + Duration::from_secs(8),
+    ) {
+        Ok(reply) if reply.code == 0 => {
+            let version = crate::settings::trim(&reply.stdout);
+            Ok(if version.is_empty() {
+                "docker compose version succeeded".into()
+            } else {
+                version.to_owned()
+            })
+        }
+        Ok(reply) => {
+            let (code, message) = status::engine_failure(&reply, &[]);
+            Err(
+                if code == "E_DOCKER_UNAVAILABLE"
+                    || message.starts_with("Permission denied connecting")
+                {
+                    message.replacen("docker compose ps did", "docker compose version did", 1)
+                } else {
+                    NO_COMPOSE.into()
+                },
+            )
+        }
+        Err(e) => Err(match e.kind() {
+            ErrorKind::TimedOut => HUNG.into(),
+            ErrorKind::NotFound | ErrorKind::PermissionDenied => NO_DOCKER.into(),
+            _ => crate::process::spawn_failure(&e, "docker").unwrap_or_else(|| NO_COMPOSE.into()),
+        }),
     }
 }
 

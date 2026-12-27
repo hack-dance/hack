@@ -1,7 +1,14 @@
 //! A running VM alone doesn't establish service readiness. Validate the reply
 //! against the selected plan and boot before projecting the user-facing rows.
-pub(super) const NOT_SET_UP: &str =
-    "The native runtime is not set up yet. Run hack native setup, then try again.";
+/// Native setup prepares the shared pool. A Direct VM prepares its own home on
+/// the first start, so hosts without a pool have no setup command to run.
+pub(super) fn not_set_up() -> &'static str {
+    if super::host::pool() {
+        "The native runtime is not set up yet. Run hack native setup, then try again."
+    } else {
+        "No project has started in this native home yet. Run hack up to start one."
+    }
+}
 mod overview;
 mod ready;
 use crate::{
@@ -413,7 +420,7 @@ impl Report {
             );
         }
         match self.status {
-            "runtime_not_set_up" => writeln!(out, "{NOT_SET_UP}")?,
+            "runtime_not_set_up" => writeln!(out, "{}", not_set_up())?,
             "not_started" => writeln!(out, "Native project has not been started.")?,
             "runtime_not_running" => writeln!(
                 out,

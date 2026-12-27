@@ -1,7 +1,7 @@
 //! Render references for the entire service graph. The only inputs to this
 //! renderer are the effective variable names and their winning scopes.
 //! Plaintext values go directly to the child environment.
-use super::{Generated, Selection};
+use super::{Error, Generated, Selection};
 use crate::{
     compose::managed::{self, Bindings, Values},
     inputs,
@@ -126,7 +126,7 @@ pub(super) struct References {
 }
 
 impl References {
-    pub fn prepare(selection: &Selection) -> Option<Self> {
+    pub fn prepare(selection: &Selection) -> Option<Result<Self, Error>> {
         let mut layout = Layout {
             legacy: selection.environment.legacy_contract(),
             ..Layout::default()
@@ -164,12 +164,12 @@ impl References {
             }
             Some(file)
         };
-        Some(Self {
-            env: bindings.checked()?,
+        Some(bindings.checked()?.map(|env| Self {
+            env,
             file,
             include,
             literal,
-        })
+        }))
     }
 
     pub fn shutdown(mut self) -> Option<(Values, Option<Generated>)> {

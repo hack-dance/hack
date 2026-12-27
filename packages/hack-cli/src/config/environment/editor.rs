@@ -102,11 +102,10 @@ impl Writer {
         })
     }
     pub fn prepare(root: &Path, signal: &AtomicUsize) -> Option<Self> {
-        let reader = Request::default().resolve(root, signal)?;
+        let reader = Request::Edit.resolve(root, signal)?;
         let install = if authority::install_required(root, reader.as_ref(), signal)? {
             Some(Box::new(
-                keys::Install::prepare(root, Request::default().resolve(root, signal)?, signal)?
-                    .ok()?,
+                keys::Install::prepare(root, Request::Edit.resolve(root, signal)?, signal)?.ok()?,
             ))
         } else {
             authority::eligible(reader.as_ref()?, root, signal)?.ok()?;
@@ -119,7 +118,7 @@ impl Writer {
     // their census under the journal lock, without adopting a different key.
     pub fn migrated(&mut self, root: &Path, signal: &AtomicUsize) -> Option<()> {
         if self.reader.is_none() && self.install.is_some() {
-            if Request::default().resolve(root, signal)?.is_some() {
+            if Request::Edit.resolve(root, signal)?.is_some() {
                 return None;
             }
             self.install = Some(Box::new(keys::Install::prepare(root, None, signal)?.ok()?));
@@ -132,7 +131,7 @@ impl Writer {
         signal: &AtomicUsize,
         check: impl Fn() -> Option<()>,
     ) -> Option<()> {
-        if Request::default().resolve(root, signal)? != self.reader {
+        if Request::Edit.resolve(root, signal)? != self.reader {
             return None;
         }
         if let Some(job) = self.install.take() {
@@ -149,7 +148,7 @@ impl Writer {
         self.check(root, signal)
     }
     pub fn check(&self, root: &Path, signal: &AtomicUsize) -> Option<()> {
-        if Request::default().resolve(root, signal)? != self.reader {
+        if Request::Edit.resolve(root, signal)? != self.reader {
             return None;
         }
         authority::eligible(self.reader.as_ref()?, root, signal)?.ok()

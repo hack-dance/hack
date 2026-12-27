@@ -153,6 +153,7 @@ fn stage_sources(
             batch.candidate,
             pin,
             &batch.policy,
+            ImagePlatform::LinuxArm64,
             |_| Ok(false),
             Box::new(move |archive, config| {
                 if config != expected {

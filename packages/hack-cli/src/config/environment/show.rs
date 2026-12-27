@@ -84,7 +84,7 @@ impl<'a> Request<'a> {
             key,
             requested,
             target,
-            source: keys::Request::parse(cmd)?,
+            source: keys::Request::SelectedCheckout.with_overrides(cmd)?,
             disclosure: plain::Disclosure::parse(cmd)?,
         })
     }
@@ -346,7 +346,9 @@ impl<'a> Report<'a> {
 
 pub fn inspect(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
     if cmd.path == "env get"
-        && (keys::Request::parse(cmd).is_none()
+        && (keys::Request::SelectedCheckout
+            .with_overrides(cmd)
+            .is_none()
             || cmd.value("@key").is_some_and(|key| !layers::variable(key)))
     {
         return Some(plain::refused());
@@ -386,7 +388,7 @@ pub fn inspect(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
         .unwrap_or(&selected.overlay)
         .as_deref();
     let default = selected.project.dir.join("hack.env.default.yaml");
-    let loaded = Layers::inspect_checked(
+    let loaded = Layers::inspect_project_checked(
         &selected.project.root,
         selected.primary.as_deref(),
         effective,

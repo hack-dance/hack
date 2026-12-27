@@ -289,14 +289,23 @@ test("socket replacement while a response is in flight refuses its otherwise val
   await refusal(observe);
   expect(requests).toHaveLength(1);
 });
+
+async function replaceSameTargetLink(alias: string, target: string) {
+  // Keep the first inode allocated. A rapid unlink and symlink can reuse
+  // both the inode and timestamps, leaving no observable replacement.
+  const original = `${alias}.original`;
+  await rename(alias, original);
+  await symlink(target, alias);
+  expect((await lstat(alias)).ino).not.toBe((await lstat(original)).ino);
+}
+
 test("a stable socket symlink is supported but replacement of that link refuses", async () => {
   const alias = join(root, "alias.sock");
   await symlink("engine.sock", alias);
   environment.DOCKER_HOST = `unix://${alias}`;
   const observe = await observer();
   expect(await observe()).toBe(ENGINE);
-  await unlink(alias);
-  await symlink("engine.sock", alias);
+  await replaceSameTargetLink(alias, "engine.sock");
   await refusal(observe);
   expect(requests).toHaveLength(1);
 });
@@ -305,8 +314,7 @@ test("ancestor symlink rebinding to the same target refuses", async () => {
   await symlink(root, alias);
   environment.DOCKER_HOST = `unix://${join(alias, "engine.sock")}`;
   const observe = await observer();
-  await unlink(alias);
-  await symlink(root, alias);
+  await replaceSameTargetLink(alias, root);
   await refusal(observe);
   expect(requests).toHaveLength(0);
 });
@@ -627,10 +635,7 @@ test("pure socket path binding refuses ancestor rebinding even to the same targe
   const alias = join(root, "pure-parent");
   await symlink(root, alias);
   const bound = bindNativeComposeEngineSocketPath(join(alias, "engine.sock"));
-  const original = join(root, "original-pure-parent");
-  await rename(alias, original);
-  await symlink(root, alias);
-  expect((await lstat(alias)).ino).not.toBe((await lstat(original)).ino);
+  await replaceSameTargetLink(alias, root);
   expect(() => bound.assertFresh()).toThrow(NativeComposeEngineIdentityError);
   expect(requests).toHaveLength(0);
 });

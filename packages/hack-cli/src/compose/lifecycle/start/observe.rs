@@ -1,8 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const NO_DOCKER: &str = "This machine has no `docker` command, and Hack's Compose runtime needs Docker Engine with Docker Compose v2. Install them, or turn on the Docker option of the cloud or sandbox environment you are in, then check with `docker info` and `docker compose version` and retry. Without a container engine, Hack still resolves the project's env and runs host commands with it: `hack env exec --service <service> -- <command>` and `hack env explain <key> --service <service>`. See https://hack.foo/docs/v5/guides/cloud-environments";
-use crate::compose::NO_COMPOSE;
+use crate::compose::{NO_COMPOSE, NO_DOCKER};
 
 /// A missing inventory suppresses the advisory, never changes the target.
 pub(super) fn retarget_warning(scope: &Scope) -> Option<String> {

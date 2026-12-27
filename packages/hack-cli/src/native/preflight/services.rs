@@ -35,8 +35,11 @@ pub(super) fn networks(doc: &Value, policy: &Policy) -> (bool, bool) {
 pub(super) fn foreign_platform(name: &str, service: &Value, policy: &Policy) -> bool {
     let platform = &service["platform"];
     !(platform.is_null()
-        || matches!(platform.as_str(), Some("linux/arm64" | "linux/arm64/v8"))
-        || (platform == "linux/amd64" && policy.emulated.contains(name)))
+        || platform.as_str().is_some_and(|declared| {
+            policy
+                .guest
+                .admits(declared, policy.emulated.contains(name))
+        }))
 }
 
 fn label(name: &str, one_shot: bool) -> (bool, bool) {
@@ -119,7 +122,7 @@ pub(super) fn blockers(doc: &Value, root: &Path, dir: &Path, policy: &Policy) ->
         let valid = word(name);
         if foreign_platform(name, service, policy) {
             if valid {
-                foreign.push(Issue::ForeignPlatform(name.clone()))
+                foreign.push(Issue::ForeignPlatform(name.clone(), policy.guest))
             } else {
                 foreign_invalid = true
             }

@@ -353,6 +353,15 @@ impl NativeHooks {
         Ok(())
     }
 
+    /// Nothing runs on the host for this project.
+    pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(direct_authored)]
+        if self.1.is_some() {
+            return false;
+        }
+        matches!(self.0, Binding::Empty)
+    }
+
     pub(crate) fn has_after(&self) -> bool {
         #[cfg(direct_authored)]
         if let Binding::Authored(hooks) = &self.0 {

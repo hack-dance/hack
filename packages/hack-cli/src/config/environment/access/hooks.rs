@@ -79,7 +79,7 @@ impl Layers {
         }
         let mut access = Access {
             root: root.to_owned(),
-            credential: Credential::Launcher,
+            credential: Credential::Launcher(keys::Request::SelectedCheckout),
             entries: BTreeMap::new(),
         };
         let mut budget = MAX_INPUT_BYTES;

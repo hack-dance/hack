@@ -17,7 +17,7 @@ use super::{environment, legacy, resolve};
 use crate::{
     cli::Invocation,
     inputs, output,
-    process::QuitSignals,
+    process::{QuitSignals, interrupted_exit},
     project::{Project, slug},
     settings, worktree,
 };
@@ -441,6 +441,11 @@ pub fn show(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
     }
     let signals = QuitSignals::listen().ok()?;
     let signal = &signals.status;
+    let result = show_selected(cmd, signal);
+    result.or_else(|| interrupted_exit(signal).map(Ok))
+}
+
+fn show_selected(cmd: &Invocation, signal: &AtomicUsize) -> Option<io::Result<ExitCode>> {
     let data = match selected(cmd, signal)? {
         legacy::Family::Native => return Some(inputs::legacy_only(true)),
         legacy::Family::Conflict => return Some(inputs::conflict(true)),
@@ -449,14 +454,16 @@ pub fn show(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
         }
         legacy::Family::Compose(project) => {
             let Some(saved) = Snapshot::capture(cmd, project, signal) else {
-                return read_error(cmd, signal);
+                return interrupted_exit(signal)
+                    .map(Ok)
+                    .or_else(|| read_error(cmd, signal));
             };
             let view = saved.view()?;
             saved.current(cmd, signal)?;
             view
         }
     };
-    if let Some(exit) = crate::process::interrupted_exit(signal) {
+    if let Some(exit) = interrupted_exit(signal) {
         return Some(Ok(exit));
     }
     Some(output::result(data).map(|()| ExitCode::SUCCESS))

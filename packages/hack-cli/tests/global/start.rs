@@ -367,6 +367,41 @@ fn a_running_proxy_must_not_be_reported_as_its_own_port_conflict() {
     assert_eq!(remaining(&f), [id]);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn listener_check_ignores_an_empty_search_entry_before_the_tool() {
+    let f = setup();
+    fs::write(f.path.join("fail"), "").unwrap();
+    leave(&f, &[]);
+    listening(&f);
+    let tools = f.path.join("tools");
+    fs::create_dir(&tools).unwrap();
+    fs::rename(f.path.join("ss"), tools.join("ss")).unwrap();
+    f.script("ss", r#": >"$HOME/unexpected"; exit 1"#);
+    let out = f
+        .cmd()
+        .env("HACK_HOME", f.path.join("global"))
+        .env("HACK_HOST_PROBES_DISABLE", "0")
+        .env(
+            "PATH",
+            format!(":{}:{}:/usr/bin:/bin", tools.display(), f.path.display()),
+        )
+        .args(["--no-interactive", "global", "up", "--json", "--no-logging"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert!(!f.path.join("unexpected").exists());
+    let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        data["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("vpn (pid 42)")
+    );
+    assert_eq!(ops(&f).matches(" up -d --remove-orphans").count(), 1);
+    settled(&f);
+}
+
 #[test]
 fn a_visible_listener_is_named_only_when_it_holds_the_published_address() {
     let f = setup();
@@ -622,6 +657,58 @@ fn fresh_global_install_materializes_once_and_records_only_a_ready_generation() 
     assert!(!fs::read_to_string(&marker).unwrap().trim().is_empty());
     assert_eq!(ops(&f).matches(" up -d --remove-orphans").count(), 2);
     settled(&f);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reinstall_applies_an_explicit_proxy_address_only_to_managed_files() {
+    let f = fresh();
+    let home = f.path.join("global");
+    let config = home.join("hack.config.json");
+    let proxy = home.join("caddy/docker-compose.yml");
+    let install = || super::cmd(&f, "install").output().unwrap();
+    assert!(install().status.success());
+    let initial = fs::read_to_string(&proxy).unwrap();
+    assert!(initial.contains("\"443:443\""));
+    for (address, prefix) in [("127.0.0.1", "127.0.0.1"), ("::1", "[::1]")] {
+        let before = fs::read(&proxy).unwrap();
+        let set = f
+            .cmd()
+            .env("HACK_HOME", &home)
+            .args(["config", "set", "--global", "proxy.bind_address", address])
+            .output()
+            .unwrap();
+        assert!(set.status.success(), "{set:?}");
+        assert_eq!(fs::read(&proxy).unwrap(), before);
+        let result = install();
+        assert!(result.status.success(), "{result:?}");
+        let expected = initial
+            .replace("\"80:80\"", &format!("\"{prefix}:80:80\""))
+            .replace("\"443:443\"", &format!("\"{prefix}:443:443\""));
+        assert_eq!(fs::read_to_string(&proxy).unwrap(), expected);
+        settled(&f);
+    }
+    assert_eq!(ops(&f).matches(" up -d --remove-orphans").count(), 3);
+
+    // With no setting, a restricted file needs a separate binding migration.
+    // An edited file needs the owner's backup path even with a new address.
+    let restricted = fs::read_to_string(&proxy).unwrap();
+    let configured = r#"{"proxy":{"bind_address":"127.0.0.1"}}"#;
+    let mixed = restricted.replace("[::1]:80:80", "127.0.0.1:80:80");
+    assert_ne!(mixed, restricted);
+    for (settings, file) in [
+        ("{}", restricted.clone()),
+        (configured, format!("{restricted}# keep\n")),
+        (configured, mixed),
+    ] {
+        fs::write(&config, settings).unwrap();
+        fs::write(&proxy, &file).unwrap();
+        fs::write(f.path.join("ops"), "").unwrap();
+        assert_eq!(install().status.code(), Some(42));
+        assert_eq!(fs::read_to_string(&proxy).unwrap(), file);
+        assert_eq!(fs::read_to_string(&config).unwrap(), settings);
+        assert!(!ops(&f).contains(" up -d"));
+    }
 }
 
 #[cfg(target_os = "linux")]

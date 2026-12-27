@@ -6,7 +6,7 @@
 use super::{Problem, Runner};
 use crate::{
     compose::global::observe,
-    process::{self, Task, interrupted_exit},
+    process::{Task, interrupted_exit},
     settings,
 };
 use serde_json::Value;
@@ -106,7 +106,7 @@ fn cause(found: Option<&[Caddy]>) -> Cause {
 
 /// The address in the generated file, not the setting, is what Docker used.
 /// No address means Docker's default.
-fn published(file: &str) -> Option<&str> {
+pub(super) fn published(file: &str) -> Option<&str> {
     file.lines()
         .find_map(|line| {
             let entry = line
@@ -387,28 +387,8 @@ impl Runner<'_> {
             return None;
         }
         let mac = cfg!(target_os = "macos");
-        let mut tool = if mac {
-            let mut cmd = process::tool("lsof");
-            cmd.args(["-nP", "-iTCP", "-sTCP:LISTEN"]);
-            cmd
-        } else {
-            let mut cmd = process::tool("ss");
-            cmd.arg("-Hltnp");
-            cmd
-        };
-        let out = Task::capture_bounded(
-            &mut tool,
-            &[],
-            self.signal,
-            Duration::from_secs(3),
-            1024 * 1024,
-            16384,
-        )
-        .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Some(conflicts(std::str::from_utf8(&out.stdout).ok()?, mac, bind))
+        let listing = crate::proxy::listener_listing(self.signal)?;
+        Some(conflicts(&listing, mac, bind))
     }
 }
 

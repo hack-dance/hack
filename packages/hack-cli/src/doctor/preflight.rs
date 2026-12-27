@@ -22,6 +22,9 @@ use std::time::Duration;
 use std::{io, path::Path, process::ExitCode};
 
 const SETUP: &str = "Select Native (preview) on an Apple Silicon Mac to check its runtime setup.";
+pub(super) const DIRECT_SETUP: &str =
+    "Nothing to set up. A Direct VM prepares its own home on the first hack up.";
+const DIRECT_SETUP_CODE: &str = "direct_setup_not_required";
 const CONSENT: &str = "Native shares the whole project directory with its VM, including ignored files, and needs your consent first.";
 const GRANT: &str = r#"Set HACK_NATIVE_SHARED_SOURCE=1, or "sharedSource": true in the native machine settings for this project."#;
 
@@ -90,13 +93,20 @@ pub(super) fn run(
         .map(|notice| Finding::notice(notice, file))
         .collect::<Vec<_>>();
     let selection = engine == Engine::Native;
+    let direct = selection && native::direct::host::without_pool(exe);
     let mut setup = Setup {
         state: State::Unavailable,
         installation_state: None,
-        code: "native_selection_unavailable",
-        fix: SETUP.into(),
+        code: if direct {
+            DIRECT_SETUP_CODE
+        } else {
+            "native_selection_unavailable"
+        },
+        fix: if direct { DIRECT_SETUP } else { SETUP }.into(),
     };
-    let mut review = if selection {
+    let mut review = if direct {
+        Review::Direct
+    } else if selection {
         Review::Incomplete
     } else {
         Review::Unselected
@@ -109,7 +119,12 @@ pub(super) fn run(
             "The project changed during Native preflight. Run the check again.",
         ))
     };
-    if selection && let Some(binary) = native::observation_binary(exe) {
+    // The runtime review inspects the pool's setup, which a Direct host lacks
+    // even when its own bundled runtime is selected by path.
+    if selection
+        && !direct
+        && let Some(binary) = native::observation_binary(exe)
+    {
         native::standard_transport()?;
         let quit = QuitSignals::listen().ok()?;
         if native::bundled(exe).as_ref() == Some(&binary) {
@@ -254,6 +269,41 @@ pub(super) fn run(
     ))
 }
 
+/// One blocker from the file checks, without the preflight's fix. Some fixes
+/// apply only to the shared pool.
+pub(super) struct Refusal {
+    pub code: &'static str,
+    pub service: Option<String>,
+    pub message: String,
+}
+
+/// The same file checks for the ordinary report on a Direct host. The count
+/// covers blockers that have no public description.
+pub(super) fn refusals(project: &Project) -> Option<(Vec<Refusal>, usize)> {
+    let Assessment::Compose(counts) =
+        // The runtime validates every declaration, so no profile is left out.
+        preflight::inspect_selected(&project.root, &project.dir, Some("*"))?
+    else {
+        return None;
+    };
+    let named = counts
+        .issues
+        .iter()
+        // The preflight's JSON escapes any name. Text output must not get one
+        // that the project format does not allow. This message embeds its name.
+        .filter(|issue| !matches!(issue, Issue::Duplicate(name) if !native::service_name(name)))
+        .filter_map(Finding::from_issue)
+        .filter(|finding| finding.service.is_none_or(native::service_name))
+        .map(|finding| Refusal {
+            code: finding.code,
+            service: finding.service.map(str::to_owned),
+            message: finding.message,
+        })
+        .collect::<Vec<_>>();
+    let unnamed = counts.blockers.saturating_sub(named.len());
+    Some((named, unnamed))
+}
+
 #[derive(Serialize)]
 struct Setup {
     state: State,
@@ -265,6 +315,9 @@ struct Setup {
 
 impl Setup {
     fn label(&self) -> Option<String> {
+        if self.code == DIRECT_SETUP_CODE {
+            return Some("not required".into());
+        }
         Some(
             serde_json::to_value(self.state)
                 .ok()?
@@ -279,6 +332,7 @@ enum Review {
     Unavailable,
     NoStart,
     Incomplete,
+    Direct,
     Unselected,
     Setup,
 }
@@ -292,6 +346,7 @@ impl Review {
                 json!({"status":"unavailable","code":"native_start_review_unavailable"})
             }
             Self::Incomplete => json!({"status":"skipped","code":"native_selection_incomplete"}),
+            Self::Direct => json!({"status":"skipped","code":"direct_review_unavailable"}),
             Self::Setup => json!({"status":"skipped","code":"native_setup_incomplete"}),
             Self::Unselected => json!({"status":"skipped"}),
         }
@@ -307,6 +362,9 @@ impl Review {
             }
             Self::Incomplete => {
                 "Runtime review skipped. Install Hack with its bundled native runtime on Apple Silicon macOS for the full review."
+            }
+            Self::Direct => {
+                "Runtime review: skipped. A Direct VM on this host has no separate review yet. Only the CLI's own checks ran. hack up checks the rest, and refuses an unsupported project before it starts a VM."
             }
             Self::Setup => {
                 "Runtime review: skipped, because native setup is not complete. Only the CLI's own checks ran. Not checked: the runtime's review of each service (mount sources, healthchecks and route probes, restart policies, platforms, privileges, devices and capabilities), private environment delivery, and route admission. Finish setup and run the preflight again."

@@ -431,6 +431,10 @@ commands, the job log and the report's **Command failure details** section
 include the exit reason and separate, redacted stdout and stderr tails. The
 initial install failure is also captured when it leads to a bind-address retry.
 
+On a fresh host, `hack doctor` can report missing setup. The check records
+exit 0 or 1 as information. Other exits fail the step, including 126 when
+an executable cannot start and 127 when a required executable is missing.
+
 The fixture's one-shot service sleeps 150 seconds by default
 (`--one-shot-seconds`); it runs on the default Compose startup budget, so a
 one-shot dependency that keeps running past it is part of what the check proves.

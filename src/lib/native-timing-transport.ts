@@ -1,18 +1,19 @@
 /** Loaded only for explicitly requested timings; no filesystem/socket paths. */
 import { dlopen, ptr, FFIType as T } from "bun:ffi";
+import { closeOnExec, fcntl } from "./descriptor-flags.ts";
+
+export function protectTimingFd(fd: number): boolean {
+  return closeOnExec(fd);
+}
 
 const mac = process.platform === "darwin";
 const HOST_CLOCK = mac ? 8 : 1; // CLOCK_UPTIME_RAW / CLOCK_MONOTONIC
 const AF_UNIX = 1,
   SOCK_DGRAM = 2;
-const F_SETFD = 2,
-  FD_CLOEXEC = 1,
-  F_GETFL = 3,
+const F_GETFL = 3,
   F_SETFL = 4;
-const F_GETFD = 1;
 const O_NONBLOCK = mac ? 4 : 2048;
 const MSG_DONTWAIT = mac ? 0x80 : 0x40;
-const stackVararg = mac && process.arch === "arm64";
 const SOL_SOCKET = mac ? 0xff_ff : 1,
   SO_RCVBUF = mac ? 0x10_02 : 8;
 const { symbols: c } = dlopen(
@@ -20,10 +21,6 @@ const { symbols: c } = dlopen(
   {
     clock_gettime: { args: [T.i32, T.ptr], returns: T.i32 },
     socketpair: { args: [T.i32, T.i32, T.i32, T.ptr], returns: T.i32 },
-    fcntl: {
-      args: new Array<T>(stackVararg ? 9 : 3).fill(T.i32),
-      returns: T.i32,
-    },
     setsockopt: { args: [T.i32, T.i32, T.i32, T.ptr, T.u32], returns: T.i32 },
     getsockopt: { args: [T.i32, T.i32, T.i32, T.ptr, T.ptr], returns: T.i32 },
     send: { args: [T.i32, T.ptr, T.u64, T.i32], returns: T.i64 },
@@ -31,23 +28,10 @@ const { symbols: c } = dlopen(
     close: { args: [T.i32], returns: T.i32 },
   }
 );
-// Apple arm64 passes the variadic argument on the stack. Fill the eight
-// integer registers in the fixed FFI signature to place it there.
-function fcntl(fd: number, command: number, value = 0) {
-  return stackVararg
-    ? c.fcntl(fd, command, 0, 0, 0, 0, 0, 0, value)
-    : c.fcntl(fd, command, value);
-}
 /** A disconnected launcher or a full queue must never stall the owner. */
 export function sendTimingLine(fd: number, line: string): void {
   const bytes = Buffer.from(line);
   c.send(fd, ptr(bytes), bytes.length, MSG_DONTWAIT);
-}
-
-export function protectTimingFd(fd: number): boolean {
-  return (
-    fcntl(fd, F_SETFD, FD_CLOEXEC) === 0 && fcntl(fd, F_GETFD) === FD_CLOEXEC
-  );
 }
 
 export function hostMonotonicUs(): number | undefined {

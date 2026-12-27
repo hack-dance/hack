@@ -245,6 +245,7 @@ impl Start<'_> {
                 flags: &flags,
                 details,
                 timeout_ms,
+                held: Some(self.lock),
             },
             || {
                 self.current(store)?;

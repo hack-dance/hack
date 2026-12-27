@@ -11,7 +11,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const FILE: &str = ".hack.secret.key";
+pub(super) const FILE: &str = ".hack.secret.key";
 const VARIABLE: &str = "HACK_ENV_SECRET_KEY";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,11 +53,22 @@ pub(super) enum Request {
     /// Read-only execution and its rechecks bind to the selected project,
     /// even when a Git hook exported another checkout's discovery paths.
     SelectedCheckout,
+    /// Compare edits with the project reader before taking input. Keep the
+    /// stricter Git ownership checks and delegate primary-key adoption.
+    Edit,
     Explicit(Source),
 }
 
 impl Request {
-    pub(super) fn parse(cmd: &Invocation) -> Option<Self> {
+    pub(super) fn for_materialization(root: &Path) -> Self {
+        if super::nested_compose(root) {
+            Self::SelectedCheckout
+        } else {
+            Self::Discover
+        }
+    }
+
+    pub(super) fn with_overrides(self, cmd: &Invocation) -> Option<Self> {
         let source = match (cmd.value("key-file"), cmd.value("key-env")) {
             (None, None) => None,
             (Some(path), None) if !settings::trim(path).is_empty() => Some(Source::File(
@@ -70,7 +81,7 @@ impl Request {
             )),
             _ => return None,
         };
-        Some(source.map_or(Self::Discover, Self::Explicit))
+        Some(source.map_or(self, Self::Explicit))
     }
 
     pub(super) fn resolve(&self, root: &Path, signal: &AtomicUsize) -> Option<Option<Key>> {
@@ -90,9 +101,19 @@ impl Request {
         if let Some(repo) = repository(root, signal)? {
             let mut key = file(repo.common().join(FILE), Origin::Shared, signal)?;
             if key.is_none() && repo.common() != repo.root.join(".git") {
-                let linked = worktree::linked(root, signal)??;
+                let linked = worktree::linked(&repo.root, signal)??;
                 key = file(linked.primary.join(FILE), Origin::Primary, signal)?;
-                if !linked.unchanged(root, signal) {
+                if !linked.unchanged(&repo.root, signal) {
+                    return None;
+                }
+            } else if key.is_none() && repo.root != root {
+                let primary = repo.root.join(FILE);
+                if matches!(self, Self::SelectedCheckout | Self::Edit) {
+                    // A writer must also detect a conflict with this source, even
+                    // when the user supplied a different key explicitly.
+                    key = file(primary, Origin::Primary, signal)?;
+                } else if super::nested_compose(root) && !inputs::absent(&primary) {
+                    // Keep legacy contexts on the compatibility resolver.
                     return None;
                 }
             }

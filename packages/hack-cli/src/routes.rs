@@ -11,7 +11,7 @@ use crate::{
     output,
     process::{self, Inherited, interrupted_exit},
 };
-pub(crate) use dns::loopback;
+pub(crate) use dns::{addresses, loopback, resolver};
 use serde::Serialize;
 use std::{
     io,

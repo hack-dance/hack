@@ -43,6 +43,7 @@ import {
   syncDirectory,
   writeFile,
 } from "./integrity.ts";
+import { execCandidate } from "./launch.ts";
 import {
   isFreshInitializerStage,
   publishAndSync,
@@ -265,17 +266,18 @@ const UUID_HEX = /^[a-f0-9]{32}$/;
 export const MOVED_ROOT_MESSAGE =
   "The channel volume or directory identity changed. This can happen after copying or restoring a channel, building it into an image, or renumbering a device on a legacy install. Keep the original root intact. Install hack-next at run time into a fresh --root.";
 
-// Only a matching launcher and CLI understand deferred selection. Inspect
-// the verified bundle, never the installed manager's own release number.
-function supportsSelection(directory: string): boolean {
-  const marker = Buffer.from("#!/bin/sh\n# hack-candidate-selection-v1\n");
-  const header = Buffer.alloc(marker.length);
+// Capabilities belong to the verified bundle, not the manager's version.
+function launcherFeatures(directory: string) {
+  const selection = "#!/bin/sh\n# hack-candidate-selection-v1\n";
+  const lease = `${selection}# hack-candidate-lease-v1\n`;
+  const header = Buffer.alloc(lease.length);
   const fd = openSync(
     join(directory, "bundle/hack-v5"),
     constants.O_RDONLY | constants.O_NOFOLLOW
   );
   try {
-    return readSync(fd, header) === header.length && header.equals(marker);
+    const text = header.toString("utf8", 0, readSync(fd, header));
+    return { selection: text.startsWith(selection), lease: text === lease };
   } finally {
     closeSync(fd);
   }
@@ -368,6 +370,7 @@ export class Channel {
     { readonly directory: string; readonly checksum: string }
   > | null = null;
   private releaseSelectionLock: (() => void) | null = null;
+  private launchLease: number | undefined;
   state: State = {
     schema: "hack.prerelease-selection/v1",
     installed: {},
@@ -608,7 +611,13 @@ export class Channel {
       library.close();
       throw error;
     }
+    if (name === ".manager.lock" && shared && this.request?.command === "run") {
+      this.launchLease = fd;
+    }
     return () => {
+      if (this.launchLease === fd) {
+        this.launchLease = undefined;
+      }
       closeSync(fd);
       library.close();
     };
@@ -1668,11 +1677,8 @@ export class Channel {
         ? verified.directory
         : this.verifyVersion(version, checksum, this.homeOwner(version));
     this.signatures(join(directory, "bundle"));
-    if (
-      backend === "native" &&
-      !nativeCommand &&
-      supportsSelection(directory)
-    ) {
+    const features = launcherFeatures(directory);
+    if (backend === "native" && !nativeCommand && features.selection) {
       backend = "select";
     }
     if (backend === "native") {
@@ -1683,28 +1689,57 @@ export class Channel {
         `hack-next uses its receipt-owned native home for safe upgrades; for a custom HACK_NATIVE_HOME run the bundle's launcher directly: ${quoteShellWord(this.path(`versions/${version}/bundle/hack-v5`))}`
       );
     }
-    // The child takes its umask when it is spawned; the manager's own is put
-    // back straight after, before anything else can create a file.
+    const lease = features.lease ? this.launchLease : undefined;
+    const env = this.environment(version, backend);
+    // A marked bundle can go directly to the verified CLI even for explicit
+    // native commands. Preserve hack-v5's autostart policy and pass the
+    // receipt-owned homes, never an inherited native override.
+    const useScript = backend === "native" && lease === undefined;
+    if (backend === "native" && !useScript) {
+      env.HACK_DAEMON_AUTOSTART_DISABLE = "1";
+    }
+    return await this.launch({
+      executable: join(
+        directory,
+        useScript ? "bundle/hack-v5" : "bundle/hack-cli"
+      ),
+      arguments_,
+      childUmask,
+      env,
+      lease,
+    });
+  }
+
+  // Old bundles still use a supervised child.
+  // Restore the private umask if exec fails or the manager keeps running.
+  private async launch({
+    executable,
+    arguments_,
+    childUmask,
+    env,
+    lease,
+  }: {
+    readonly executable: string;
+    readonly arguments_: string[];
+    readonly childUmask: number | undefined;
+    readonly env: NodeJS.ProcessEnv;
+    readonly lease: number | undefined;
+  }) {
+    Reflect.deleteProperty(env, "HACK_CANDIDATE_LEASE_FD");
     const spawnChild = () =>
-      Bun.spawn(
-        [
-          join(
-            directory,
-            backend === "native" ? "bundle/hack-v5" : "bundle/hack-cli"
-          ),
-          ...arguments_,
-        ],
-        {
-          env: this.environment(version, backend),
-          stdin: "inherit",
-          stdout: "inherit",
-          stderr: "inherit",
-        }
-      );
+      Bun.spawn([executable, ...arguments_], {
+        env,
+        stdin: "inherit",
+        stdout: "inherit",
+        stderr: "inherit",
+      });
     const managerUmask =
       childUmask === undefined ? null : process.umask(childUmask);
     let child: ReturnType<typeof spawnChild>;
     try {
+      if (lease !== undefined) {
+        execCandidate({ executable, args: arguments_, env, lease });
+      }
       child = spawnChild();
       this.releaseSelectionLock?.();
     } finally {

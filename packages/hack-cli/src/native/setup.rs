@@ -10,11 +10,7 @@ use crate::{
 use hack_runtime_core::provider::setup::{self, Inspection, InstallationState as State};
 use serde_json::Value;
 use std::{
-    io::Write,
-    os::unix::process::{CommandExt, ExitStatusExt},
-    process::Command,
-    sync::atomic::Ordering,
-    thread,
+    io::Write, os::unix::process::ExitStatusExt, process::Command, sync::atomic::Ordering, thread,
     time::Duration,
 };
 
@@ -236,13 +232,13 @@ fn install(
     let mut installer = options.installer(binary, home);
     if options.json {
         // The runtime owns this JSON document, stderr and the exit status.
-        // Replacing the process also delivers interrupts directly to it.
-        let _ = installer.exec();
-        return output::failure(
-            true,
-            "E_STARTUP_INCOMPLETE",
-            "Could not start the native installer.",
-        );
+        return crate::candidate_lease::external(&mut installer).or_else(|_| {
+            output::failure(
+                true,
+                "E_STARTUP_INCOMPLETE",
+                "Could not start the native installer.",
+            )
+        });
     }
     let result = run_installer(installer, inspection, launcher, &signals)?;
     if result == ExitCode::SUCCESS

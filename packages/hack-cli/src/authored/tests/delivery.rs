@@ -233,6 +233,164 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "{args:?}");
 }
 
+fn run_worktree_cases(name: &str) -> bool {
+    // Never change CI or slim settings in the test runner's other threads.
+    const CHILD: &str = "HACK_TEST_SERVICE_WORKTREE";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let sandbox = Store::new();
+    for ci in ["0", "true"] {
+        let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", std::env::temp_dir())
+            .env("HOME", &sandbox.home)
+            .env(CHILD, "1")
+            .env("CI", ci)
+            .output()
+            .unwrap();
+        assert!(outcome.status.success(), "{ci}: {outcome:?}");
+        assert!(String::from_utf8_lossy(&outcome.stdout).contains("1 passed"));
+    }
+    true
+}
+
+pub(super) fn nested() -> (Store, Store) {
+    let primary = Store::new();
+    let base = &primary.project.root;
+    git(base, &["init", "-q", "-b", "main"]);
+    git(base, &["commit", "--allow-empty", "-qm", "fixture"]);
+    let store = Store::checkout(None, |project| {
+        let checkout = project.parent().unwrap().to_str().unwrap();
+        git(base, &["worktree", "add", "-q", "-b", "topic", checkout]);
+        mkdir(project);
+    });
+    let counterpart = base.join("work/.hack");
+    mkdir(&base.join("work"));
+    mkdir(&counterpart);
+    let project = json!({"schema_version":1,"name":"fixture","worktree":{"inherit_local":true},
+        "services":{"web":{"image":"web:1"}}});
+    for dir in [&store.dir, &primary.dir, &counterpart] {
+        fs::write(
+            dir.join("hack.project.json"),
+            serde_json::to_vec(&project).unwrap(),
+        )
+        .unwrap();
+    }
+    for dir in [&primary.dir, &counterpart] {
+        write(&dir.join("hack.env.local.yaml"), LOCAL.as_bytes());
+    }
+    (store, primary)
+}
+
+#[test]
+fn nested_unrecorded_run_uses_only_its_own_layers_and_pins_the_checkout() {
+    if run_worktree_cases(
+        "authored::tests::delivery::nested_unrecorded_run_uses_only_its_own_layers_and_pins_the_checkout",
+    ) {
+        return;
+    }
+    let (store, _primary) = nested();
+    store.save();
+    write(&store.home.join("hack-native"), b"never execute");
+    let signal = AtomicUsize::new(0);
+    let inputs = acquire(&mut store.session(), None).expect("no selection or nested layer");
+    assert!(inputs.private.is_none());
+    inputs.check(&store.project, &signal).unwrap();
+    let cancelled = AtomicUsize::new(libc::SIGTERM as usize);
+    assert!(inputs.check(&store.project, &cancelled).is_none());
+
+    let marker = store.root.join(".git");
+    fs::rename(&marker, store.root.join("original")).unwrap();
+    assert!(inputs.check(&store.project, &signal).is_none());
+    fs::rename(store.root.join("original"), &marker).unwrap();
+    let inputs = acquire(&mut store.session(), None).unwrap();
+    let original = fs::read(&marker).unwrap();
+    fs::write(&marker, b"gitdir: ../missing\n").unwrap();
+    assert!(inputs.check(&store.project, &signal).is_none());
+    assert!(acquire(&mut store.session(), None).is_none());
+    fs::write(&marker, original).unwrap();
+
+    let inputs = acquire(&mut store.session(), None).unwrap();
+    let admin =
+        crate::worktree::git(&store.root, &["rev-parse", "--absolute-git-dir"], &signal).unwrap();
+    let common = Path::new(admin.trim_end()).join("commondir");
+    let original = fs::read(&common).unwrap();
+    fs::write(&common, b"../missing\n").unwrap();
+    assert!(inputs.check(&store.project, &signal).is_none());
+    fs::write(&common, original).unwrap();
+
+    let inputs = acquire(&mut store.session(), None).unwrap();
+    let closer = store.project.root.join(".git");
+    mkdir(&closer);
+    assert!(inputs.check(&store.project, &signal).is_none());
+    fs::remove_dir(closer).unwrap();
+
+    let inputs = acquire(&mut store.session(), None).unwrap();
+    write(&store.dir.join("hack.env.local.yaml"), b"do not open");
+    assert!(inputs.check(&store.project, &signal).is_none());
+    assert!(matches!(
+        Inputs::acquire(&mut store.session(), None, "web", &signal),
+        Some(Admission::Unrecorded)
+    ));
+}
+
+#[test]
+fn nested_submodule_checks_the_git_file_and_its_return_path() {
+    // An absorbed submodule uses a Git file and a common directory with
+    // core.worktree pointing back at the submodule, not a linked primary.
+    let admin = Store::new();
+    let store = Store::new();
+    let dir = admin.root.join("module.git");
+    git(
+        &store.root,
+        &["init", "-q", "--separate-git-dir", dir.to_str().unwrap()],
+    );
+    git(
+        &store.root,
+        &["config", "core.worktree", store.root.to_str().unwrap()],
+    );
+    store.save();
+    write(&store.home.join("hack-native"), b"never execute");
+    let ready = acquire(&mut store.session(), None).expect("verified submodule");
+    assert!(ready.private.is_none());
+    let signal = AtomicUsize::new(0);
+    ready.check(&store.project, &signal).unwrap();
+    git(&store.root, &["config", "--unset", "core.worktree"]);
+    assert!(ready.check(&store.project, &signal).is_none());
+    assert!(acquire(&mut store.session(), None).is_none());
+
+    git(
+        &store.root,
+        &["config", "extensions.worktreeConfig", "true"],
+    );
+    git(
+        &store.root,
+        &[
+            "config",
+            "--worktree",
+            "core.worktree",
+            store.root.to_str().unwrap(),
+        ],
+    );
+    let ready = acquire(&mut store.session(), None).expect("verified per-worktree return path");
+    assert!(ready.private.is_none());
+    ready.check(&store.project, &signal).unwrap();
+    git(
+        &store.root,
+        &[
+            "config",
+            "--worktree",
+            "core.worktree",
+            admin.root.to_str().unwrap(),
+        ],
+    );
+    assert!(ready.check(&store.project, &signal).is_none());
+    assert!(acquire(&mut store.session(), None).is_none());
+}
+
 fn linked() -> (Store, PathBuf, PathBuf) {
     let store = Store::checkout(Some("topic"), |path| {
         let primary = path.with_file_name("primary");
@@ -279,24 +437,9 @@ fn automatic_native_rechecks_linked_checkout_without_adopting_a_compose_store() 
 
 #[test]
 fn inherited_inputs_keep_checkout_precedence_and_pin_primary_role() {
-    // Never change CI or slim settings in the test runner's other threads.
-    const CHILD: &str = "HACK_TEST_SERVICE_WORKTREE";
-    if std::env::var_os(CHILD).is_none() {
-        let sandbox = Store::new();
-        for ci in ["0", "true"] {
-            let outcome = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "authored::tests::delivery::inherited_inputs_keep_checkout_precedence_and_pin_primary_role", "--nocapture"])
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("TMPDIR", std::env::temp_dir())
-                .env("HOME", &sandbox.home)
-                .env(CHILD, "1")
-                .env("CI", ci)
-                .output()
-                .unwrap();
-            assert!(outcome.status.success(), "{ci}: {outcome:?}");
-            assert!(String::from_utf8_lossy(&outcome.stdout).contains("1 passed"));
-        }
+    if run_worktree_cases(
+        "authored::tests::delivery::inherited_inputs_keep_checkout_precedence_and_pin_primary_role",
+    ) {
         return;
     }
     let (store, primary, record) = linked();

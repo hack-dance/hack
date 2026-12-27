@@ -41,7 +41,12 @@ pub(crate) fn inspect(
 ) -> Option<Snapshot> {
     if matches!(cmd.path.as_str(), "ps" | "logs") || cmd.path == "down" && !cmd.flag("remove-data")
     {
-        let observed = compose::observe_services(&project.root, cmd.value("branch"), signal)?;
+        let observed = compose::observe_services(
+            &project.root,
+            cmd.value("branch"),
+            signal,
+            cmd.path == "ps",
+        )?;
         if cmd.path == "down"
             && let State::Generation(g) = &observed.state
             && g.volumes.pending

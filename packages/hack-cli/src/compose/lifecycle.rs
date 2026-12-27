@@ -192,7 +192,7 @@ pub(super) fn before_migration(
     selection: &Selection,
     cmd: &Invocation,
     signal: &AtomicUsize,
-) -> Option<()> {
+) -> Option<Result<(), Error>> {
     let requested = requested(cmd);
     Hooks::prepare(cmd, selection, requested.first().copied(), signal)?;
     let name = selection.log_project()?;
@@ -207,9 +207,9 @@ pub(super) fn before_migration(
             shutdown::Shutdown::prepare(selection, cmd)?;
         }
     } else {
-        start::Start::prepare(selection, cmd, &requested, &name, signal)?;
+        return Some(start::Start::prepare(selection, cmd, &requested, &name, signal)?.map(drop));
     }
-    Some(())
+    Some(Ok(()))
 }
 
 pub(crate) fn wait_refusal(cmd: &Invocation) -> Option<&'static str> {
@@ -396,9 +396,10 @@ pub fn scoped(cmd: &Invocation) -> Option<io::Result<ExitCode>> {
             super::run::wait_environment(&selection, signal)?;
         }
         let startup = if starting && !empty {
-            Some(start::Start::prepare(
-                &selection, cmd, &requested, &project, signal,
-            )?)
+            match start::Start::prepare(&selection, cmd, &requested, &project, signal)? {
+                Ok(startup) => Some(startup),
+                Err(error) => return Some(error.show(cmd.flag("json"), &cmd.path, signal)),
+            }
         } else {
             None
         };
@@ -612,7 +613,7 @@ fn finish(
         Ok(out) => (out, "E_COMPOSE_FAILED"),
         Err(err) => {
             let code = match &err {
-                Error::Usage(_) => "E_USAGE",
+                Error::Usage(_) | Error::EnvironmentSize { .. } => err.report().code,
                 Error::Prerequisite { code, .. }
                 | Error::Closed(code, _)
                 | Error::Reported(code, _) => *code,

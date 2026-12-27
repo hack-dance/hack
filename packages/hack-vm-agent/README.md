@@ -33,6 +33,20 @@ If the kernel refuses `close_range`, the monitor closes descriptors individually
 up to the smaller of the hard file limit and 1,048,576 (the default Linux
 `nr_open`). This fallback assumes descriptors stay below that bound.
 
+The child sets up mounts and namespaces as guest root and then drops to the workload's user.
+Only then does it enter the working directory, for a service, an exec or a one-off run. That
+user needs search permission on the directory and on every directory above it. This is
+stricter than Docker, which also accepts a working directory that only root can reach.
+
+When the working directory cannot be entered or `execve` fails, the child reports only that
+step and the system error. Bounded exec, attached exec and one-off runs all show the same
+line, such as `container execve failed: No such file or directory (os error 2)` or
+`container chdir(workdir) failed: No such file or directory (os error 2)`. It never contains
+the command, a path or the environment. The exit code is 127 for a missing program, 126
+when permission to run it is denied, and 125 for any other `execve` or working directory
+error. The line goes to stderr, or to the terminal when one is attached. A command that did
+start keeps its own output, even if it exits with one of these codes.
+
 The supervisor reserves the ID before spawning outside the registry lock. Each command leads its own
 process group. The supervisor observes terminal status with waitid(WNOWAIT)
 and keeps the leader unreaped through Release. Signal targets the pinned group,

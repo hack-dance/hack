@@ -334,7 +334,13 @@ pub(crate) fn preflight(cmd: &Invocation) -> Option<Reply> {
     cmd.value("request-key")?;
     let signals = QuitSignals::listen().ok()?;
     let signal = &signals.status;
-    let selected = compose::Instance::select(cmd, &project, &config, signal)?;
+    // A preflight miss allows a new launch. An interrupted Git probe
+    // must end this request before that decision, even with no journal.
+    let selected = compose::Instance::select(cmd, &project, &config, signal);
+    if let Some(exit) = interrupted_exit(signal) {
+        return Some(Ok(exit));
+    }
+    let selected = selected?;
     let request = Request::new(cmd, &project, selected.branch.as_deref())?;
     if inputs::absent(&request.root) {
         return None;

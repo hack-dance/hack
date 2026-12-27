@@ -15,6 +15,10 @@ on:
         description: "Exact git commit SHA to build"
         type: string
         required: true
+      reuse_verified:
+        description: "Smoke the recovered native layouts without rebuilding"
+        type: boolean
+        default: false
       push:
         description: "Push multi-arch images after native amd64 and arm64 smoke verification"
         type: boolean
@@ -82,6 +86,14 @@ jobs:
           bun-version: "1.4.4"
 
       - uses: docker/setup-buildx-action@v3
+        if: ${{ !inputs.reuse_verified }}
+
+      - name: Download the original pair for this architecture
+        if: ${{ inputs.reuse_verified }}
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-oci-${{ matrix.os }}
+          path: ${{ runner.temp }}/verified-images
 
       - name: Validate channel and version
         id: tags
@@ -99,11 +111,12 @@ jobs:
             --no-dockerhub \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: Build and smoke both native images
+      - name: Smoke both native images
         working-directory: source
         env:
           IMAGE_VERSION: ${{ steps.tags.outputs.version }}
           IMAGE_PLATFORM: ${{ matrix.platform }}
+          IMAGE_ACTION: ${{ inputs.reuse_verified && 'smoke' || 'build' }}
           IMAGE_REVISION: ${{ steps.source.outputs.commit }}
         run: |
           set -euo pipefail
@@ -111,19 +124,19 @@ jobs:
           root="$RUNNER_TEMP/verified-images"
           mkdir -p "$root"
           for variant in runtime slim; do
-            bash ../pipeline/scripts/runtime-image-oci.sh build "$variant" "$IMAGE_VERSION" "$IMAGE_REVISION" \
+            bash ../pipeline/scripts/runtime-image-oci.sh "$IMAGE_ACTION" "$variant" "$IMAGE_VERSION" "$IMAGE_REVISION" \
               "$IMAGE_PLATFORM" "$root/$variant" "hack-runtime-verify:$IMAGE_VERSION-$variant"
           done
 
       - name: Retain the smoke-tested images
+        if: ${{ !inputs.reuse_verified }}
         uses: actions/upload-artifact@v4
         with:
           name: runtime-oci-${{ matrix.os }}
           path: ${{ runner.temp }}/verified-images
           if-no-files-found: error
           compression-level: 0
-          overwrite: true
-          retention-days: 1
+          retention-days: 14
 
   dry-run:
     needs: verify

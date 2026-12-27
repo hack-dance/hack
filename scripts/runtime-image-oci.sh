@@ -22,16 +22,17 @@ check_config() {
 }
 
 build_native() {
-  local platform=$1 layout=$2 tag=$3
-  local arch=${platform#linux/}
-  [[ "$platform" == linux/amd64 || "$platform" == linux/arm64 ]]
-  [[ "$(git rev-parse HEAD)" == "$revision" ]]
+  local platform=$1 layout=$2
   [[ ! -e "$layout" ]]
   docker buildx build --platform "$platform" --file "$dockerfile" \
     --build-arg "HACK_VERSION=$version" --build-arg "VCS_REF=$revision" \
     --build-arg "BUILD_DATE=$(date -u +%FT%TZ)" \
     --provenance=mode=min --output "type=oci,tar=false,dest=$layout" .
-  check_config "$layout" "$arch"
+}
+
+smoke_native() {
+  local platform=$1 layout=$2 tag=$3
+  check_config "$layout" "${platform#linux/}"
   # Use the runner's Docker CLI to negotiate the current daemon API.
   # Only the original layout (including provenance) goes to the publisher.
   local archive="$RUNNER_TEMP/smoke-$variant.tar"
@@ -99,15 +100,20 @@ assemble() {
 }
 
 case "$1" in
-  build|assemble)
+  build|smoke|assemble)
     variant=$2 version=$3 revision=$4
     validate_variant "$variant"
     [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
-    if [[ "$1" == build ]]; then
-      build_native "$5" "$6" "$7"
-    else
+    if [[ "$1" == assemble ]]; then
       assemble "$5" "$6" "$7"
+    else
+      [[ "$5" == linux/amd64 || "$5" == linux/arm64 ]]
+      [[ "$(git rev-parse HEAD)" == "$revision" ]]
+      if [[ "$1" == build ]]; then
+        build_native "$5" "$6"
+      fi
+      smoke_native "$5" "$6" "$7"
     fi
     ;;
-  *) echo "Expected build or assemble" >&2; exit 2 ;;
+  *) echo "Expected build, smoke or assemble" >&2; exit 2 ;;
 esac

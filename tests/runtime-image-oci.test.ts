@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -116,6 +116,12 @@ test.skipIf(
         ...amd64,
         ...arm64,
       ]);
+      // A fresh dispatch must reproduce the same index bytes, including
+      // provenance, from a new copy of the two original layouts.
+      cpSync(join(root, "arm64"), join(root, "recovered"), { recursive: true });
+      const retry = assemble("recovered");
+      expect(retry.exitCode, retry.stderr.toString()).toBe(0);
+      expect(retry.stdout.toString()).toEqual(result.stdout.toString());
       expect(assemble("amd64").exitCode).not.toBe(0);
       expect(assemble("mismatched").exitCode).not.toBe(0);
       expect(assemble("arm64", "slim").exitCode).not.toBe(0);
@@ -124,4 +130,64 @@ test.skipIf(
     }
   },
   30_000
+);
+
+// Use real Skopeo conversion, but leave Docker and the image's own tests to
+// the native runners. A build or load before label verification must fail.
+test.skipIf(
+  process.platform !== "linux" || !Bun.which("skopeo") || !Bun.which("jq")
+)(
+  "recovery smoke checks source labels and loads the original archive without building",
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "hack-smoke-"));
+    try {
+      const arch = process.arch === "arm64" ? "arm64" : "amd64";
+      fixture(join(root, "runtime"), arch);
+      const run = (
+        expectedVersion: string,
+        expectedSha: string,
+        expectedArch: string
+      ) =>
+        spawnSyncBounded(
+          [
+            "bash",
+            "-c",
+            `
+          set -euo pipefail
+          export RUNNER_TEMP=$PWD
+          git() { [[ "$*" == "rev-parse HEAD" ]] && echo "${revision}"; }
+          docker() {
+            echo invoked
+            [[ "$1" == load && "$2" == --input && -s "$3" ]]
+          }
+          bun() { [[ "$1" == scripts/runtime-image-smoke.ts ]] && echo smoked; }
+          source "$0" "$@"
+        `,
+            join(import.meta.dir, "../scripts/runtime-image-oci.sh"),
+            "smoke",
+            "runtime",
+            expectedVersion,
+            expectedSha,
+            `linux/${expectedArch}`,
+            "runtime",
+            "hack-image:verified",
+          ],
+          { cwd: root, timeout: 10_000 }
+        );
+      for (const result of [
+        run("5.0.0-next.18", revision, arch),
+        run(version, "b".repeat(40), arch),
+        run(version, revision, arch === "amd64" ? "arm64" : "amd64"),
+      ]) {
+        expect(result.exitCode).not.toBe(0);
+        expect(result.stdout.toString()).not.toContain("invoked");
+      }
+      const ok = run(version, revision, arch);
+      expect(ok.exitCode, ok.stderr.toString()).toBe(0);
+      expect(ok.stdout.toString()).toContain("invoked\nsmoked");
+    } finally {
+      rmSync(root, { force: true, recursive: true });
+    }
+  },
+  45_000
 );

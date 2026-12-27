@@ -9,6 +9,8 @@ import {
 } from "../scripts/prerelease-plan.ts";
 import { publishRuntimeIndexes } from "../scripts/publish-runtime-images.ts";
 
+import { recoveryArchives } from "../scripts/recover-runtime-images.ts";
+
 test("a rerun cannot reuse approval for publication", () => {
   const fresh = {
     GITHUB_REF: "refs/heads/next",
@@ -130,6 +132,145 @@ test("image recovery refuses stale, moved, incomplete or unreviewed previews", a
   }
 });
 
+const sourcePath = "actions/runs/21";
+const oldSha = "a".repeat(40);
+const compare = `compare/${oldSha}...${revision}?per_page=1`;
+const nativeJobs = `${sourcePath}/attempts/1/jobs?per_page=100&page=1`;
+const nativeArtifacts = `${sourcePath}/artifacts?per_page=100&page=1`;
+const sourceRun = {
+  id: 21,
+  run_attempt: 1,
+  status: "completed",
+  conclusion: "failure",
+  event: "workflow_dispatch",
+  path: ".github/workflows/release.yml",
+  head_branch: "next",
+  head_sha: oldSha,
+  repository: { full_name: "hack-dance/hack" },
+  head_repository: { full_name: "hack-dance/hack" },
+};
+const pair = ["linux/amd64", "linux/arm64"].map((platform) => ({
+  name: `recover-images / verify (${platform})`,
+  run_id: 21,
+  head_sha: oldSha,
+  conclusion: "success",
+}));
+const firstArchive = {
+  id: 1,
+  expired: false,
+  name: "runtime-oci-ubuntu-24.04",
+  digest: `sha256:${"1".repeat(64)}`,
+  workflow_run: { id: 21, head_sha: oldSha },
+};
+const secondArchive = {
+  ...firstArchive,
+  id: 2,
+  name: `${firstArchive.name}-arm`,
+  digest: `sha256:${"2".repeat(64)}`,
+};
+function recover(
+  changes: Record<string, unknown> = {},
+  runId = "21",
+  finalRun: unknown = sourceRun
+) {
+  let reads = 0;
+  const replies: Record<string, unknown> = {
+    [sourcePath]: sourceRun,
+    [compare]: { status: "ahead" },
+    [nativeJobs]: { jobs: pair },
+    [nativeArtifacts]: { artifacts: [secondArchive, firstArchive] },
+    ...changes,
+  };
+  return recoveryArchives({
+    api: (path) => {
+      if (path === sourcePath) {
+        reads += 1;
+      }
+      return Promise.resolve(
+        path === sourcePath && reads > 1 ? finalRun : replies[path]
+      );
+    },
+    currentSha: revision,
+    currentRun: "23",
+    runId,
+  });
+}
+test("a partial publish can reuse both verified archives from one Release run", async () => {
+  const expected = [firstArchive, secondArchive].map(
+    ({ name, id, digest }) => ({ name, id, checksum: digest.slice(7) })
+  );
+  expect(await recover()).toEqual(expected);
+  expect(
+    await recover({
+      [nativeJobs]: {
+        jobs: pair.map((job) => ({
+          ...job,
+          name: job.name.replace(
+            "recover-images",
+            "prerelease / publish-images"
+          ),
+        })),
+      },
+    })
+  ).toEqual(expected);
+});
+test("a new attempt during archive selection invalidates the entire pair", async () => {
+  await expect(
+    recover({}, "21", { ...sourceRun, run_attempt: 2, status: "in_progress" })
+  ).rejects.toThrow("first attempt");
+  await expect(
+    recover({}, "21", { ...sourceRun, head_sha: revision })
+  ).rejects.toThrow("revision changed");
+});
+test("image recovery refuses a foreign, rerun, in-progress or unverified source", async () => {
+  for (const id of ["23", "21/attempts/1", "0", "1e1", "21?filter=latest"]) {
+    await expect(recover({}, id)).rejects.toThrow("previous Release");
+  }
+  for (const override of [
+    { run_attempt: 2 },
+    { head_branch: "main" },
+    { event: "pull_request" },
+    { head_repository: { full_name: "fork/hack" } },
+    { status: "in_progress" },
+    { path: ".github/workflows/ci.yml" },
+    { id: 22 },
+  ]) {
+    await expect(
+      recover({ [sourcePath]: { ...sourceRun, ...override } })
+    ).rejects.toThrow("on next");
+  }
+  await expect(recover({ [compare]: { status: "diverged" } })).rejects.toThrow(
+    "history"
+  );
+  for (const other of [
+    { conclusion: "failure" },
+    { head_sha: revision },
+    { run_id: 23 },
+    { name: "prerelease / publish-images / verify (linux/arm64)" },
+  ]) {
+    await expect(
+      recover({ [nativeJobs]: { jobs: [pair[0], { ...pair[1], ...other }] } })
+    ).rejects.toThrow("native verification");
+  }
+});
+test("a missing, ambiguous, expired or cross-run archive never falls back to building", async () => {
+  for (const artifacts of [
+    [firstArchive],
+    [firstArchive, secondArchive, secondArchive],
+    ...[
+      { expired: true },
+      { id: 1 },
+      { digest: "sha256:invalid" },
+      { workflow_run: { id: 22, head_sha: oldSha } },
+      { workflow_run: { id: 21, head_sha: revision } },
+    ].map((override) => [firstArchive, { ...secondArchive, ...override }]),
+  ]) {
+    await expect(
+      recover({ [nativeArtifacts]: { artifacts } })
+    ).rejects.toThrow();
+  }
+});
+
 type Job = {
   readonly if?: string;
   readonly concurrency?: { group: string; "cancel-in-progress": boolean };
@@ -144,6 +285,7 @@ type Job = {
     run?: string;
     with?: Record<string, unknown>;
     if?: string;
+    env?: Record<string, string>;
   }>;
 };
 async function jobs(name: string): Promise<Record<string, Job>> {
@@ -159,6 +301,24 @@ test("recovering images has no release write or signing access and skips publica
   expect(checkJob?.permissions?.actions).toBe("read");
   expect(checkJob?.if).toContain("github.ref == 'refs/heads/next'");
   expect(checkJob?.if).toContain("inputs.channel == 'prerelease-images'");
+  const importStep = checkJob?.steps?.find((step) =>
+    step.run?.includes("recover-runtime-images.ts")
+  );
+  expect(importStep?.if).toBe("${{ inputs.image_source_run != '' }}");
+  expect(importStep?.run).toMatch(
+    /recover-runtime-images[.]ts.*artifacts\/[$]id\/zip.*sha256sum --check.*unzip/s
+  );
+  const archives = checkJob?.steps?.filter((step) =>
+    step.uses?.startsWith("actions/upload-artifact")
+  );
+  expect(archives?.map((s) => s.with?.name)).toEqual([
+    firstArchive.name,
+    secondArchive.name,
+  ]);
+  for (const step of archives ?? []) {
+    expect(step.if).toBe(importStep?.if);
+    expect(step.with?.["if-no-files-found"]).toBe("error");
+  }
   const approve = releaseJobs["approve-image-recovery"];
   expect(approve?.needs).toBe("check-image-recovery");
   expect(approve?.environment).toBe("v5-prerelease");
@@ -177,6 +337,7 @@ test("recovering images has no release write or signing access and skips publica
   expect(retry?.with).toMatchObject({
     channel: "prerelease",
     push: "${{ inputs.publish_prerelease }}",
+    reuse_verified: "${{ inputs.image_source_run != '' }}",
     revision: "${{ inputs.source_revision }}",
   });
   for (const value of Object.values(retry?.secrets ?? {})) {
@@ -192,9 +353,25 @@ test("only native smoke-tested layouts reach the publisher", async () => {
   expect(workflow.verify?.permissions).toEqual({ contents: "read" });
   const verify = workflow.verify?.steps ?? [];
   const smoke = verify.findIndex((s) =>
-    s.run?.includes("runtime-image-oci.sh build")
+    s.run?.includes('runtime-image-oci.sh "$IMAGE_ACTION"')
   );
-  expect(smoke).toBeGreaterThan(-1);
+  const downloadIndex = verify.findIndex((s) =>
+    s.uses?.startsWith("actions/download-artifact")
+  );
+  expect(downloadIndex).toBeGreaterThan(-1);
+  expect(verify[downloadIndex]?.if).toBe("${{ inputs.reuse_verified }}");
+  expect(verify[downloadIndex]?.with?.name).toBe(
+    "runtime-oci-${{ matrix.os }}"
+  );
+  expect(smoke).toBeGreaterThan(downloadIndex);
+  expect(verify[smoke]?.env?.IMAGE_ACTION).toBe(
+    "${{ inputs.reuse_verified && 'smoke' || 'build' }}"
+  );
+  const retain = verify.find((s) =>
+    s.uses?.startsWith("actions/upload-artifact")
+  );
+  expect(retain?.if).toBe("${{ !inputs.reuse_verified }}");
+  expect(retain?.with?.["retention-days"]).toBe(14);
   expect(
     verify.findIndex((s) => s.uses?.startsWith("actions/upload-artifact"))
   ).toBeGreaterThan(smoke);

@@ -461,9 +461,22 @@ tested images and their provenance without recompiling under emulation.
 Running the image workflow directly only verifies the build. Publishing
 requires the Release workflow.
 
-After checking the dry run, start a fresh run with
-`publish_prerelease=true` and obtain the `v5-prerelease` environment
-review. The job verifies the versioned tags at each configured registry
+After checking the dry run, repeat the command with
+`-f image_source_run=<dry-run-id>` and `-f publish_prerelease=true`.
+Use the numeric run ID from the Actions URL. Obtain a new
+`v5-prerelease` environment review for this dispatch.
+
+If publication stops after writing a tag, use the run ID that produced
+those images for `image_source_run` on both the dry run and the fresh
+publish dispatch. Rebuilding can change the creation time and digest.
+Use a completed Release run on `next` with both native checks passing
+on its first and only attempt. The workflow retains both OCI archives
+for 14 days, verifies their checksums and repeats the native smoke tests
+against the requested version and commit. If either archive is missing
+or expired, stop and inspect the registry state. Never replace an
+existing version tag with a different build.
+
+The job verifies the versioned tags at each configured registry
 before moving `next` or `next-slim`. It stops on an existing version with
 a different digest. Registry writes are separate operations. If any write
 fails, inspect each tag and its digest before deciding how to proceed.

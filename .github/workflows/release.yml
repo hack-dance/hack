@@ -19,6 +19,10 @@ on:
         description: 'Full approved next commit SHA for the candidate or published preview'
         type: string
         required: false
+      image_source_run:
+        description: 'For prerelease-images, reuse verified OCI artifacts from this Release run ID'
+        type: string
+        required: false
       publish_prerelease:
         description: 'Request publication after exact-head CI and environment review (default prepares artifacts only)'
         type: boolean
@@ -85,6 +89,39 @@ jobs:
           IMAGE_REVISION: ${{ inputs.source_revision }}
           SHOULD_PUSH: ${{ inputs.publish_prerelease }}
         run: bun scripts/check-published-image.ts plan
+      - name: Retrieve both original archives by ID and verify each checksum
+        if: ${{ inputs.image_source_run != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_SOURCE_RUN: ${{ inputs.image_source_run }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          bun scripts/recover-runtime-images.ts > "$RUNNER_TEMP/images.tsv"
+          while IFS=$'\t' read -r name id checksum; do
+            archive="$RUNNER_TEMP/$name.zip"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$archive"
+            echo "$checksum  $archive" | sha256sum --check
+            unzip -q "$archive" -d "$RUNNER_TEMP/$name"
+          done < "$RUNNER_TEMP/images.tsv"
+      - name: Pass the original AMD64 layouts to native verification
+        if: ${{ inputs.image_source_run != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-oci-ubuntu-24.04
+          path: ${{ runner.temp }}/runtime-oci-ubuntu-24.04
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Pass the original ARM64 layouts to native verification
+        if: ${{ inputs.image_source_run != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-oci-ubuntu-24.04-arm
+          path: ${{ runner.temp }}/runtime-oci-ubuntu-24.04-arm
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
 
   approve-image-recovery:
     needs: check-image-recovery
@@ -123,6 +160,7 @@ jobs:
       channel: prerelease
       version: ${{ inputs.prerelease_version }}
       revision: ${{ inputs.source_revision }}
+      reuse_verified: ${{ inputs.image_source_run != '' }}
       push: ${{ inputs.publish_prerelease }}
     secrets:
       DOCKERHUB_USERNAME: ${{ inputs.publish_prerelease && secrets.DOCKERHUB_USERNAME || '' }}

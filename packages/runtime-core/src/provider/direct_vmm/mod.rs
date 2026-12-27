@@ -35,6 +35,8 @@ pub use stack_plan::{
 };
 
 const STACK_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Caller override for returning freed guest memory to the host. Pools use their own policy.
+pub const BALLOON_RECLAIM_ENV: &str = "SMOLVM_BALLOON_RECLAIM";
 const STACK_CMD_TIMEOUT_HEADROOM: Duration = Duration::from_secs(15);
 
 fn command_supervisor_timeout(timeout_ms: u64) -> Duration {
@@ -363,6 +365,10 @@ impl DirectVmmRuntime {
     /// caller's project lock for its own lifetime.
     pub(crate) fn stack_command(&self) -> std::process::Command {
         let mut command = process::clean_command(self.vmm.binary());
+        // Keep an explicit opt-out. The VMM owns the default and accepted values.
+        if let Some(value) = std::env::var_os(BALLOON_RECLAIM_ENV) {
+            command.env(BALLOON_RECLAIM_ENV, value);
+        }
         if let Some(parent) = self.vmm.libkrun_path().and_then(Path::parent) {
             #[cfg(target_os = "macos")]
             command.env("DYLD_LIBRARY_PATH", parent);

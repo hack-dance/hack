@@ -2216,13 +2216,8 @@ pub(crate) fn spawn_detached_worker_with_inherited_fds(
     }
     let fd_count = inherit_fds.len();
 
-    let stdout_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(log_path)
-        .map_err(|source| VmmError::Io {
+    let stdout_file =
+        crate::live_boot::open_worker_log(log_path).map_err(|source| VmmError::Io {
             context: "creating detached worker log file",
             source,
         })?;
@@ -2506,6 +2501,7 @@ pub fn build_vm_config(
         .map(|vol| ShareSpec {
             tag: vol.tag.clone(),
             host_path: vol.host_path.clone(),
+            hot_reload_root: None,
         })
         .collect();
     let mut read_only_share_tags: Vec<String> = spec
@@ -2521,6 +2517,7 @@ pub fn build_vm_config(
         shares.push(ShareSpec {
             tag: "rosetta".to_owned(),
             host_path: PathBuf::from(HOST_ROSETTA_DIR),
+            hot_reload_root: None,
         });
         read_only_share_tags.push("rosetta".to_owned());
     }
@@ -3555,7 +3552,7 @@ fn ensure_worker_metadata_markers(data_dir: &Path, spec: &MachineSpec) -> Result
 }
 
 /// Environment variable controlling guest memory reclamation (parity with `runtime-core`).
-const BALLOON_RECLAIM_ENV: &str = "SMOLVM_BALLOON_RECLAIM";
+pub(crate) const BALLOON_RECLAIM_ENV: &str = "SMOLVM_BALLOON_RECLAIM";
 /// Environment variable setting the idle reclaim minutes threshold (`0` disables).
 const IDLE_RECLAIM_ENV: &str = "SMOLVM_IDLE_RECLAIM";
 /// Optional explicit quiet-window override in seconds for idle memory reclaim (`0` disables).
@@ -3571,6 +3568,13 @@ const IDLE_RECLAIM_REARM_CPU_BPS: u64 = 1_000;
 const IDLE_RECLAIM_MIN_CACHE_KIB: u64 = 64 * 1024;
 /// Bounded timeout for one `CAP_MEMORY` RPC from the idle monitor.
 const IDLE_RECLAIM_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether a [`BALLOON_RECLAIM_ENV`] value turns guest memory reclamation off.
+pub(crate) fn balloon_reclaim_off(raw: &str) -> bool {
+    ["0", "false", "off", "no"]
+        .iter()
+        .any(|off| raw.trim().eq_ignore_ascii_case(off))
+}
 
 /// Parsed worker-side idle memory reclamation policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3596,15 +3600,8 @@ impl IdleReclaimPolicy {
         idle_minutes: Option<&str>,
         override_secs: Option<&str>,
     ) -> Option<Self> {
-        if let Some(raw) = balloon_reclaim {
-            let trimmed = raw.trim();
-            if trimmed == "0"
-                || trimmed.eq_ignore_ascii_case("false")
-                || trimmed.eq_ignore_ascii_case("off")
-                || trimmed.eq_ignore_ascii_case("no")
-            {
-                return None;
-            }
+        if balloon_reclaim.is_some_and(balloon_reclaim_off) {
+            return None;
         }
         let quiet_secs = if let Some(raw) = override_secs {
             let secs = raw.trim().parse::<u64>().ok()?;
@@ -3828,6 +3825,7 @@ pub fn run_machine_worker(machine_dir: &Path, libkrun_path: &Path) -> Result<(),
         .map(|vol| crate::fs_watch::WatchedShare {
             tag: vol.tag.clone(),
             host_root: vol.host_path.clone(),
+            rules_root: None,
         })
         .collect();
     let agent_sock = data_dir.join("agent.sock");

@@ -31,7 +31,7 @@ fn selected(root: &Path, name: &str, home: &Path, https: bool) -> Option<bool> {
     }
     // Other host settings have their own validation and refusal contracts.
     // Resolve them there before any status, stop, or share request.
-    if !default_vmm() || boot::PoolBoot::read().ok()?.needs_pool() {
+    if !default_vmm() || boot::PoolBoot::read().ok()?.needs_pool(https) {
         return None;
     }
     let shared = settings(root, name, https)?;

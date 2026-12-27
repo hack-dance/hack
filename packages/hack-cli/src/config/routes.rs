@@ -132,6 +132,16 @@ pub(crate) struct Endpoint {
     pub url: String,
 }
 
+impl Endpoint {
+    /// Only automatic dev-host opens can change origin. OAuth and explicit
+    /// preferences keep the URL the compiler selected.
+    pub(crate) fn local_alias(&self, cmd: &Invocation) -> Option<String> {
+        (cmd.value("prefer").unwrap_or("auto") == "auto"
+            && url::Url::parse(&self.url).ok()?.host_str()? == self.dev)
+            .then(|| hack_runtime_core::project::localhost::alias(&self.service, &self.dev))?
+    }
+}
+
 pub(crate) enum Refusal {
     Usage(&'static str),
     Unsupported(String),

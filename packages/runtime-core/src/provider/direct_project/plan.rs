@@ -53,6 +53,8 @@ pub struct Share {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Route {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) project_host: Option<String>,
     pub service: String,
     pub hostname: String,
     pub target: u16,
@@ -461,6 +463,7 @@ pub fn compile(
         if let Some(route) = &service.routing {
             for hostname in &route.hostnames {
                 routes.push(Route {
+                    project_host: route.project_host.clone(),
                     service: name.clone(),
                     hostname: hostname.clone(),
                     target: route.port,

@@ -2039,10 +2039,18 @@ impl<'a> BuildPool for LivePool<'a> {
 pub(super) fn guest_storage_available(
     engine: &super::engine::Engine<'_>,
 ) -> Result<u64, CandidateError> {
-    let output =
-        engine
+    parse_storage_available(
+        &engine
             .guest()
-            .execute("df -Pk /storage | awk 'NR == 2 { print $4 }'", &[], None)?;
+            .execute(STORAGE_AVAILABLE_SCRIPT, &[], None)?,
+    )
+}
+
+/// Prints the KiB free on `/storage`; read it with [`parse_storage_available`].
+pub(super) const STORAGE_AVAILABLE_SCRIPT: &str = "df -Pk /storage | awk 'NR == 2 { print $4 }'";
+
+/// The free bytes [`STORAGE_AVAILABLE_SCRIPT`] printed.
+pub(super) fn parse_storage_available(output: &str) -> Result<u64, CandidateError> {
     output
         .trim()
         .parse::<u64>()

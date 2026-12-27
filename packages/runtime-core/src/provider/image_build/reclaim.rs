@@ -31,6 +31,7 @@ use super::{
     BuildPool, CACHE_BUDGET, LivePool, Phase, RESERVED_LABEL_PREFIXES, Receipt, builds_root, hex64,
     image_fence, image_id, owner_label, refusal,
 };
+use crate::provider::lifecycle::TRIM_MIN_BYTES;
 use crate::{Candidate, CandidateError};
 use serde::Serialize;
 use serde_json::Value;
@@ -43,7 +44,6 @@ use std::{
     time::Instant,
 };
 
-const TRIM_MIN_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SCAN_ENTRIES: usize = 20_000;
 const MAX_SCAN_DEPTH: usize = 8;
 const MAX_SCAN_FILE: u64 = 16 * 1024 * 1024;
@@ -493,12 +493,7 @@ impl ReclaimPool for LivePool<'_> {
     }
 
     fn trim(&self, lease: &Self::Lease) -> Result<(), CandidateError> {
-        // execute_cleanup checks the live boot, owner and ext4 mount. Keep the
-        // same operation lease held across the guest command and its result.
-        lease
-            .guest()
-            .execute_cleanup("fstrim /storage", &[])
-            .map(drop)
+        lease.guest().trim_storage()
     }
 
     fn remove(&self, lease: &Self::Lease, image: &str) -> Result<bool, CandidateError> {

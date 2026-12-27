@@ -7245,6 +7245,146 @@ mod parallel_wave_review_tests {
         })
     }
 
+    #[test]
+    fn a_scheduled_trim_yields_to_an_image_build_a_start_and_a_stopped_pool() {
+        use crate::provider::engine::fixture::StorageObserver;
+        use crate::provider::lifecycle::{
+            cancel_memory_return_for_start, make_due, trim_scheduled,
+        };
+        for case in ["build", "start", "stopped"] {
+            let f = PortableFixture::new();
+            let observer = StorageObserver::new(&f.candidate);
+            let free_kib = Arc::new(AtomicUsize::new(1024 * 1024));
+            let guest_free = Arc::clone(&free_kib);
+            with_concurrent_provider(
+                &f.candidate,
+                move |method, path, _| match (&method, path) {
+                    (&Method::GET, "/version") => Ok(version_json()),
+                    (&Method::DELETE, _) => {
+                        free_kib.fetch_add(512 * 1024, Ordering::SeqCst);
+                        Ok(Value::Null)
+                    }
+                    _ => panic!("unexpected engine request {method} {path}"),
+                },
+                move |script, _, _| {
+                    assert!(script.starts_with("df "), "the pool must not be trimmed");
+                    Ok(format!("{}\n", guest_free.load(Ordering::SeqCst)))
+                },
+                || {
+                    let engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                    engine
+                        .request(Method::DELETE, "/v1.53/volumes/data", None)
+                        .unwrap();
+                    drop(engine);
+                    assert_eq!(observer.scheduled(), 1);
+                    make_due(&f.candidate);
+                    let _build = (case == "build").then(|| {
+                        crate::provider::image_build::image_fence(&f.candidate, libc::LOCK_SH)
+                            .unwrap()
+                    });
+                    match case {
+                        "start" => {
+                            cancel_memory_return_for_start(&f.candidate);
+                        }
+                        "stopped" => {
+                            let mut owner = f.owner.clone();
+                            owner.phase = "stopped".into();
+                            owner.save(&f.candidate).unwrap();
+                        }
+                        _ => {}
+                    }
+                    let _ = trim_scheduled(&f.candidate);
+                },
+            );
+        }
+    }
+
+    /// Removals through a real connection: a cleanup that frees enough schedules one trim
+    /// and never runs it under its own lease, a start schedules none, and the worker's later
+    /// connection trims once.
+    #[test]
+    fn a_cleanup_connection_schedules_the_trim_that_a_later_lease_runs() {
+        use crate::provider::engine::fixture::StorageObserver;
+        use crate::provider::lifecycle::{make_due, trim_scheduled};
+        const GIB_KIB: u64 = 1024 * 1024;
+        for (cleanup, freed_kib, trim_fails, expected) in [
+            (true, 256 * 1024, false, 1),
+            (true, 256 * 1024 - 1, false, 0),
+            (true, 256 * 1024, true, 1),
+            (false, 256 * 1024, false, 0),
+        ] {
+            let f = PortableFixture::new();
+            let observer = StorageObserver::new(&f.candidate);
+            let calls = Arc::new(Mutex::new((GIB_KIB, Vec::<String>::new())));
+            let (engine_calls, guest_calls) = (Arc::clone(&calls), Arc::clone(&calls));
+            with_concurrent_provider(
+                &f.candidate,
+                move |method, path, _| match (&method, path) {
+                    (&Method::GET, "/version") => Ok(version_json()),
+                    (&Method::DELETE, _) => {
+                        let mut calls = engine_calls.lock().unwrap();
+                        // The first removal frees everything.
+                        calls.0 = GIB_KIB + freed_kib;
+                        calls.1.push("delete".into());
+                        Ok(Value::Null)
+                    }
+                    _ => panic!("unexpected engine request {method} {path}"),
+                },
+                move |script, _, _| {
+                    let mut calls = guest_calls.lock().unwrap();
+                    if script.contains("fstrim /storage") {
+                        calls.1.push("trim".into());
+                        return if trim_fails {
+                            Err(error("agent_protocol_uncertain", "Trim timed out."))
+                        } else {
+                            Ok(String::new())
+                        };
+                    }
+                    assert!(script.starts_with("df "), "unexpected guest script");
+                    calls.1.push("df".into());
+                    Ok(format!("{}\n", calls.0))
+                },
+                || {
+                    let engine = if cleanup {
+                        Engine::connect_cleanup(&f.candidate).unwrap()
+                    } else {
+                        Engine::connect(&f.candidate).unwrap()
+                    };
+                    for path in ["/v1.53/volumes/data", "/v1.53/containers/web?v=true"] {
+                        engine.request(Method::DELETE, path, None).unwrap();
+                    }
+                    // One reading precedes the first removal; nothing else runs until close.
+                    assert_eq!(calls.lock().unwrap().1, ["df", "delete", "delete"]);
+                    drop(engine);
+                    let trims = |calls: &Mutex<(u64, Vec<String>)>| {
+                        let calls = calls.lock().unwrap();
+                        calls.1.iter().filter(|call| *call == "trim").count()
+                    };
+                    // The caller's lease is free before any trim runs.
+                    assert_eq!((trims(&calls), observer.scheduled()), (0, expected));
+                    if expected == 1 {
+                        // Not due yet, as when a later cleanup moved it: it stays scheduled.
+                        trim_scheduled(&f.candidate).unwrap();
+                        assert_eq!(trims(&calls), 0);
+                        make_due(&f.candidate);
+                        // The worker gives way to another holder of the lease.
+                        let holder = Engine::connect_cleanup(&f.candidate).unwrap();
+                        assert_eq!(
+                            trim_scheduled(&f.candidate).unwrap_err().code,
+                            "provider_busy"
+                        );
+                        drop(holder);
+                        trim_scheduled(&f.candidate).unwrap();
+                        assert_eq!(trims(&calls), 1);
+                        // Trimmed, or failed in this boot: neither runs again.
+                        trim_scheduled(&f.candidate).unwrap();
+                    }
+                    assert_eq!((trims(&calls), observer.scheduled()), (expected, expected));
+                },
+            );
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Finding 3: Probes — no unchecked process cache, retained old-digest check
     // across reboot + upgrade, and persistent v1 path rollback compatibility.

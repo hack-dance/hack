@@ -1782,6 +1782,7 @@ struct MockState {
     guest_ram_mib: BTreeMap<u32, u64>,
     retained_console_fds: BTreeMap<u32, Vec<OwnedFd>>,
     last_error: Option<String>,
+    stopped: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 /// Deterministic in-memory mock implementing [`KrunApi`] for host unit tests.
@@ -1808,6 +1809,16 @@ impl MockKrunApi {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.injected_errors.insert(symbol, code);
+    }
+
+    /// Keep the next `krun_start_enter` call running until `stopped`'s sender is dropped,
+    /// as a real VM does.
+    pub fn run_until_disconnected(&self, stopped: std::sync::mpsc::Receiver<()>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.stopped = Some(stopped);
     }
 
     /// Remove any injected error for `symbol`.
@@ -2185,6 +2196,11 @@ impl KrunApi for MockKrunApi {
                 .or_insert_with(|| u64::from(ram_mib));
         }
         state.calls.push(KrunCallRecord::StartEnter { ctx_id });
+        let stopped = state.stopped.take();
+        drop(state);
+        if let Some(stopped) = stopped {
+            let _ = stopped.recv();
+        }
         Ok(())
     }
 

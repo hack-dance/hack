@@ -172,6 +172,8 @@ pub(crate) struct NativeSite {
     pub dev: String,
     pub upstream: Option<ports::Upstream>,
     pub notice: Option<String>,
+    /// Candidate only. The running generation must also own this hostname.
+    pub local: Option<String>,
 }
 pub(crate) fn native_site(
     cmd: &Invocation,
@@ -233,10 +235,20 @@ pub(crate) fn native_site(
         Https::Port(port) if port != 443 => url.push_str(&format!(":{port}")),
         _ => (),
     }
+    let dev = run::selected_host(project, doc, None, "dev")??;
+    let qualified = run::selected_host(project, doc, instance.branch.as_deref(), "dev")??;
+    let local = service
+        .filter(|_| {
+            prefer == "auto"
+                && !raw.contains('.')
+                && matches!(run::selected_host(project, doc, None, "alias"), Some(None))
+        })
+        .and_then(|key| hack_runtime_core::project::localhost::alias(key, &qualified));
     Some(Ok(NativeSite {
         url,
         service: service.map(str::to_owned),
-        dev: run::selected_host(project, doc, None, "dev")??,
+        dev,
+        local,
         upstream,
         notice: instance.notice_text(),
     }))

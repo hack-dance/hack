@@ -5,7 +5,7 @@ use super::{
 };
 use crate::provider::{
     direct_vmm::{DirectVmmStackManifest, OWNER_UNCERTAIN, project_stack_dir, uncertain_owner},
-    process,
+    hot_reload, process,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -170,7 +170,7 @@ fn unconfirmed_service(stderr: &[u8]) -> Option<CandidateError> {
     })
 }
 
-fn invoke(
+pub(super) fn invoke(
     candidate: &Candidate,
     runtime: &DirectVmmRuntime,
     project: &Enrollment,
@@ -188,6 +188,11 @@ fn invoke(
         && let Some(libkrun) = runtime.vmm().libkrun_path()
     {
         command.arg("--libkrun").arg(libkrun);
+    }
+    if action == "up"
+        && let Some(skip) = hot_reload::SkipSetting::from_environment()?
+    {
+        command.env(hot_reload::PROVIDER_SKIP_SWITCH, skip);
     }
     command.args(args);
     let result =

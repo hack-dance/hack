@@ -142,6 +142,10 @@ pub struct ShareSpec {
     pub tag: String,
     /// Host directory path exposed via VirtioFS (never walked before boot).
     pub host_path: PathBuf,
+    /// Set when the VM worker must watch `host_path` for host edits: the project directory
+    /// that owns the hot-reload skip rules. `machine` workers select their own shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_reload_root: Option<PathBuf>,
 }
 
 /// Guest vsock port bridged to a host Unix domain socket.
@@ -735,6 +739,7 @@ impl VmmBuilder {
         self.config.shares.push(ShareSpec {
             tag: tag.into(),
             host_path: host_path.into(),
+            hot_reload_root: None,
         });
         self
     }
@@ -751,6 +756,7 @@ impl VmmBuilder {
         self.config.shares.push(ShareSpec {
             tag: tag.clone(),
             host_path: host_path.into(),
+            hot_reload_root: None,
         });
         self.config.read_only_share_tags.push(tag);
         self

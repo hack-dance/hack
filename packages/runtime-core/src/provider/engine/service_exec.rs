@@ -699,6 +699,7 @@ impl Engine<'_> {
         if method == Method::POST {
             self.guest.before_effect()?;
         }
+        self.before_removal(&method, path, Some(deadline));
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())

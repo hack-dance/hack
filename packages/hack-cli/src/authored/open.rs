@@ -1,5 +1,6 @@
 //! Authored addresses come from the selected compilation. Status is a
-//! bounded observation of that service, never a source for a replacement URL.
+//! bounded observation of that service. Only a matching receipt and live
+//! listener can enable the published localhost alternative.
 mod saved;
 use super::*;
 use crate::routes::{Backend, Route};
@@ -9,23 +10,23 @@ fn serving(
     project: &Project,
     exe: &Path,
     branch: Option<&str>,
-    service: &str,
+    site: &config::routes::Endpoint,
     signal: &AtomicUsize,
-) -> Option<bool> {
+) -> Option<(bool, Option<String>)> {
     if !cfg!(target_os = "macos") || native::platform_refusal().is_some() {
         return None;
     }
     let home = native::selected_home()?;
     let path = native::bundled(exe)?;
     if absent(&home) && no_native_state(&project.dir) {
-        return Some(false);
+        return Some((false, None));
     }
     let mut candidate = Candidate::discover_installed(&home).ok()?;
     candidate.executable = path.clone();
     let saved = Selection::inspect(project, &home, branch, &candidate)?;
     saved.check()?;
     let Some(receipt) = saved.receipt.as_ref() else {
-        return (!saved.pending()).then_some(false);
+        return (!saved.pending()).then_some((false, None));
     };
     let binary = RuntimeFile::open(&path)?;
     let run = saved.run.as_ref()?;
@@ -45,12 +46,22 @@ fn serving(
         return None;
     };
     match view.status {
-        "observed" => Some(
-            view.items
+        "observed" => {
+            let running = view
+                .items
                 .iter()
-                .any(|item| item.service == service && item.state == "running"),
-        ),
-        "runtime_not_running" | "runtime_not_set_up" | "not_started" => Some(false),
+                .any(|item| item.service == site.service && item.state == "running");
+            let eligible = running
+                && receipt
+                    .resources()
+                    .get(&format!("container:{}", site.service))
+                    .and_then(|resource| resource.routing.as_ref())
+                    .is_some_and(|route| {
+                        route.port == site.target && route.hostnames.contains(&site.dev)
+                    });
+            Some((running, eligible.then(|| run.clone())))
+        }
+        "runtime_not_running" | "runtime_not_set_up" | "not_started" => Some((false, None)),
         _ => None,
     }
 }
@@ -87,7 +98,7 @@ pub fn open(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
         Ok(_) => return None,
         Err(reason) => return Some(reason.print(json)),
     };
-    let serving = serving(&project, exe, cmd.value("branch"), &target.service, signal);
+    let observed = serving(&project, exe, cmd.value("branch"), &target, signal);
     let current = config::routes::endpoint(cmd, signal);
     if let Some(exit) = interrupted_exit(signal) {
         return Some(Ok(exit));
@@ -99,12 +110,18 @@ pub fn open(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> {
             "The selected project or route changed while checking service status. Run hack open again.",
         ));
     }
+    let local = target.local_alias(cmd);
     Route {
         url: &target.url,
         service: Some(&target.service),
-        serving,
+        serving: observed.as_ref().map(|(running, _)| *running),
         direct: None,
-        backend: Backend::Native(&target.dev),
+        backend: Backend::Native(
+            &target.dev,
+            local
+                .as_deref()
+                .zip(observed.as_ref().and_then(|(_, run)| run.as_deref())),
+        ),
     }
     .show(json, None, signal)
 }

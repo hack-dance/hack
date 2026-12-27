@@ -210,7 +210,29 @@ impl HotReloadSkipPolicy {
     /// Normalize a relative path under a share root into the safe UTF-8 string required by
     /// `Request::InvalidatePaths` (`"."` for the share root itself), or `None` if ignored
     /// or unsafe.
+    #[cfg(test)]
     fn normalize_relative_path(&self, rel: &Path) -> Option<String> {
+        self.normalize_under(Path::new(""), rel)
+    }
+
+    /// Like [`Self::normalize_relative_path`], for a share located at `prefix` below the
+    /// directory that owns the rules. Rules see the prefixed path; the result does not.
+    fn normalize_under(&self, prefix: &Path, rel: &Path) -> Option<String> {
+        let mut parts = Self::safe_parts(prefix)?;
+        let share_depth = parts.len();
+        parts.extend(Self::safe_parts(rel)?);
+        if self.is_ignored(&parts) {
+            return None;
+        }
+        let share_parts = &parts[share_depth..];
+        if share_parts.is_empty() {
+            Some(".".to_owned())
+        } else {
+            Some(share_parts.join("/"))
+        }
+    }
+
+    fn safe_parts(rel: &Path) -> Option<Vec<&str>> {
         let mut parts = Vec::new();
         for comp in rel.components() {
             match comp {
@@ -225,14 +247,7 @@ impl HotReloadSkipPolicy {
                 Component::CurDir => {}
             }
         }
-        if self.is_ignored(&parts) {
-            return None;
-        }
-        if parts.is_empty() {
-            Some(".".to_owned())
-        } else {
-            Some(parts.join("/"))
-        }
+        Some(parts)
     }
 }
 
@@ -580,13 +595,16 @@ fn load_project_skip_rules(share_root: &Path) -> Vec<SkipRule> {
     rules
 }
 
-/// A writable host VirtioFS share observed for hot-reload propagation.
+/// A host VirtioFS share observed for hot-reload propagation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchedShare {
     /// VirtioFS mount tag exposed inside the guest (e.g. `"share-0"`).
     pub tag: String,
     /// Absolute host directory root backing this share.
     pub host_root: PathBuf,
+    /// Directory whose `.hack/hot-reload-ignore` applies and that skip rules are relative
+    /// to. `None`, or a directory that does not contain `host_root`, selects `host_root`.
+    pub rules_root: Option<PathBuf>,
 }
 
 /// RAII handle owning the OS watcher and background dispatch thread.
@@ -635,6 +653,8 @@ struct RegisteredShare {
     tag: String,
     canonical_root: PathBuf,
     raw_root: PathBuf,
+    /// Location of this share below the directory that owns `skip_policy`.
+    rules_prefix: PathBuf,
     skip_policy: HotReloadSkipPolicy,
 }
 
@@ -651,36 +671,39 @@ fn is_ignored_editor_temp_name(name: &str) -> bool {
     name.ends_with(".swp") || name.ends_with(".swo") || name.ends_with('~')
 }
 
-/// Resolve an OS event path against registered shares, returning `(tag, rel_path, host_path)`.
-fn map_event_path(path: &Path, shares: &[RegisteredShare]) -> Option<WatchEvent> {
-    for share in shares {
-        if let Ok(rel) = path.strip_prefix(&share.canonical_root) {
-            let rel_str = share.skip_policy.normalize_relative_path(rel)?;
-            return Some(WatchEvent {
-                tag: share.tag.clone(),
-                rel_path: rel_str,
-                host_path: path.to_path_buf(),
-                share_root: share.canonical_root.clone(),
-            });
-        }
-        if share.raw_root != share.canonical_root
-            && let Ok(rel) = path.strip_prefix(&share.raw_root)
-        {
-            let rel_str = share.skip_policy.normalize_relative_path(rel)?;
-            let canonical_host_path = if rel.as_os_str().is_empty() {
-                share.canonical_root.clone()
-            } else {
-                share.canonical_root.join(rel)
-            };
-            return Some(WatchEvent {
-                tag: share.tag.clone(),
-                rel_path: rel_str,
-                host_path: canonical_host_path,
-                share_root: share.canonical_root.clone(),
-            });
-        }
-    }
-    None
+/// Resolve an OS event path against every registered share that contains it.
+///
+/// Shares can overlap (a project root and one of its subdirectories). Each is a separate
+/// guest filesystem with its own caches and watchers, so each needs its own invalidation.
+fn map_event_paths<'a>(
+    path: &'a Path,
+    shares: &'a [RegisteredShare],
+) -> impl Iterator<Item = WatchEvent> + 'a {
+    shares
+        .iter()
+        .filter_map(move |share| map_share_event(path, share))
+}
+
+fn map_share_event(path: &Path, share: &RegisteredShare) -> Option<WatchEvent> {
+    let (rel, host_path) = if let Ok(rel) = path.strip_prefix(&share.canonical_root) {
+        (rel, path.to_path_buf())
+    } else {
+        let rel = path.strip_prefix(&share.raw_root).ok()?;
+        let host_path = if rel.as_os_str().is_empty() {
+            share.canonical_root.clone()
+        } else {
+            share.canonical_root.join(rel)
+        };
+        (rel, host_path)
+    };
+    Some(WatchEvent {
+        tag: share.tag.clone(),
+        rel_path: share
+            .skip_policy
+            .normalize_under(&share.rules_prefix, rel)?,
+        host_path,
+        share_root: share.canonical_root.clone(),
+    })
 }
 
 fn read_file_stamp(host_path: &Path) -> FileStamp {
@@ -703,6 +726,10 @@ struct StampDeduplicator {
     seen: HashMap<PathBuf, (FileStamp, u64)>,
     order: VecDeque<(PathBuf, u64)>,
 }
+
+/// Delivered stamps by share tag. Overlapping shares receive the same host path, and a
+/// delivery to one must not suppress the other's.
+type ShareDeduplicators = HashMap<String, StampDeduplicator>;
 
 impl StampDeduplicator {
     fn new() -> Self {
@@ -950,7 +977,7 @@ fn register_watched_roots(
     Ok(())
 }
 
-/// Start a background host-to-guest hot-reload watcher for writable VirtioFS shares.
+/// Start a background host-to-guest hot-reload watcher for VirtioFS shares.
 ///
 /// Returns `None` if `shares` is empty, hot reload is disabled via environment, or the
 /// OS watcher cannot be initialized (never blocks or fails microVM boot).
@@ -971,12 +998,21 @@ pub fn spawn_share_watcher(
         }
         let canonical_root =
             fs::canonicalize(&share.host_root).unwrap_or_else(|_| share.host_root.clone());
-        let skip_policy = HotReloadSkipPolicy::load_for_share(&canonical_root, &env_rules);
+        let (rules_root, rules_prefix) = share
+            .rules_root
+            .and_then(|root| fs::canonicalize(root).ok())
+            .and_then(|root| {
+                let prefix = canonical_root.strip_prefix(&root).ok()?.to_path_buf();
+                Some((root, prefix))
+            })
+            .unwrap_or_else(|| (canonical_root.clone(), PathBuf::new()));
+        let skip_policy = HotReloadSkipPolicy::load_for_share(&rules_root, &env_rules);
         watch_roots.push(canonical_root.clone());
         registered.push(RegisteredShare {
             tag: share.tag,
             canonical_root,
             raw_root: share.host_root,
+            rules_prefix,
             skip_policy,
         });
     }
@@ -998,7 +1034,7 @@ pub fn spawn_share_watcher(
             return;
         }
         for path in &event.paths {
-            if let Some(mapped) = map_event_path(path, &callback_shares) {
+            for mapped in map_event_paths(path, &callback_shares) {
                 match callback_tx.try_send(mapped) {
                     Ok(()) | Err(TrySendError::Disconnected(_)) => {}
                     Err(TrySendError::Full(dropped)) => {
@@ -1076,7 +1112,7 @@ fn run_dispatch_loop_with_idle_timeout(
     overflow: Arc<OverflowTracker>,
     host_idle_timeout: Duration,
 ) {
-    let mut deduper = StampDeduplicator::new();
+    let mut dedupers = ShareDeduplicators::new();
     let mut coalescer = BurstCoalescer::new();
     let mut pending_replay: Option<(PendingBatch, bool)> = None;
 
@@ -1121,7 +1157,7 @@ fn run_dispatch_loop_with_idle_timeout(
                 }
                 break;
             }
-            if !flush_batches(&mut pending, &mut deduper, &mut session) {
+            if !flush_batches(&mut pending, &mut dedupers, &mut session) {
                 continue;
             }
             flushed_initial = true;
@@ -1136,7 +1172,7 @@ fn run_dispatch_loop_with_idle_timeout(
                     if had_overflow && !dirty.is_empty() {
                         coalescer.record_batch(added, true, Instant::now());
                         if is_stream_peer_closed(&stream)
-                            || !flush_batches(&mut dirty, &mut deduper, &mut session)
+                            || !flush_batches(&mut dirty, &mut dedupers, &mut session)
                         {
                             pending_replay = Some((dirty, false));
                             break;
@@ -1156,7 +1192,7 @@ fn run_dispatch_loop_with_idle_timeout(
                 let (mut burst, eof) = collect_burst(&rx, ev, &mut coalescer, &overflow);
                 disconnected = eof;
                 if is_stream_peer_closed(&stream)
-                    || !flush_batches(&mut burst, &mut deduper, &mut session)
+                    || !flush_batches(&mut burst, &mut dedupers, &mut session)
                 {
                     // Preserve the exact pending batch for immediate reconnect + replay.
                     pending_replay = Some((burst, disconnected));
@@ -1233,7 +1269,7 @@ fn collect_burst(
 
 fn flush_batches(
     pending: &mut PendingBatch,
-    deduper: &mut StampDeduplicator,
+    dedupers: &mut ShareDeduplicators,
     session: &mut Session<'_>,
 ) -> bool {
     let tags: Vec<String> = pending.paths_by_tag.keys().cloned().collect();
@@ -1241,6 +1277,9 @@ fn flush_batches(
         let Some(entries) = pending.paths_by_tag.get(&tag) else {
             continue;
         };
+        let deduper = dedupers
+            .entry(tag.clone())
+            .or_insert_with(StampDeduplicator::new);
         let force_root = pending.force_root_tags.contains(&tag);
         let mut changed: Vec<(String, PathBuf, FileStamp)> = Vec::new();
         for (rel_path, host_path) in entries {
@@ -1307,17 +1346,24 @@ mod tests {
             tag: "share-0".to_owned(),
             canonical_root: canonical.clone(),
             raw_root: dir.clone(),
+            rules_prefix: PathBuf::new(),
             skip_policy: HotReloadSkipPolicy::default(),
         }];
 
-        let src_ev = map_event_path(&canonical.join("web/src/token.ts"), &shares).unwrap();
+        let src_ev = map_event_paths(&canonical.join("web/src/token.ts"), &shares)
+            .next()
+            .unwrap();
         assert_eq!(src_ev.tag, "share-0");
         assert_eq!(src_ev.rel_path, "web/src/token.ts");
 
         // Atomic-save temp files in source directories MUST NOT be ignored.
-        let atomic_tmp = map_event_path(&canonical.join("web/src/.token.ts.tmp"), &shares).unwrap();
+        let atomic_tmp = map_event_paths(&canonical.join("web/src/.token.ts.tmp"), &shares)
+            .next()
+            .unwrap();
         assert_eq!(atomic_tmp.rel_path, "web/src/.token.ts.tmp");
-        let atomic_tmp2 = map_event_path(&canonical.join("src/foo.ts.tmp"), &shares).unwrap();
+        let atomic_tmp2 = map_event_paths(&canonical.join("src/foo.ts.tmp"), &shares)
+            .next()
+            .unwrap();
         assert_eq!(atomic_tmp2.rel_path, "src/foo.ts.tmp");
 
         // Regular source files and directories named `build`, `dist`, or `target`
@@ -1333,12 +1379,13 @@ mod tests {
             "build/output.js",
             "target/debug/hack-vmm",
         ] {
-            let ev = map_event_path(&canonical.join(kept), &shares)
+            let ev = map_event_paths(&canonical.join(kept), &shares)
+                .next()
                 .unwrap_or_else(|| panic!("expected '{kept}' to map for hot reload"));
             assert_eq!(ev.rel_path, kept);
         }
 
-        let root_ev = map_event_path(&canonical, &shares).unwrap();
+        let root_ev = map_event_paths(&canonical, &shares).next().unwrap();
         assert_eq!(root_ev.rel_path, ".");
 
         // Ignored VCS/dependency/framework-cache/editor-swap paths.
@@ -1359,11 +1406,17 @@ mod tests {
             "src/token.ts~",
         ] {
             assert!(
-                map_event_path(&canonical.join(ignored), &shares).is_none(),
+                map_event_paths(&canonical.join(ignored), &shares)
+                    .next()
+                    .is_none(),
                 "expected '{ignored}' to be ignored"
             );
         }
-        assert!(map_event_path(Path::new("/unrelated/path"), &shares).is_none());
+        assert!(
+            map_event_paths(Path::new("/unrelated/path"), &shares)
+                .next()
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1581,6 +1634,7 @@ mod tests {
             vec![WatchedShare {
                 tag: "share-0".to_owned(),
                 host_root: share_dir.clone(),
+                rules_root: None,
             }],
             sock_path.clone(),
         )
@@ -1832,12 +1886,14 @@ mod tests {
                 tag: "share-a".to_owned(),
                 canonical_root: fs::canonicalize(&share_a).unwrap(),
                 raw_root: share_a.clone(),
+                rules_prefix: PathBuf::new(),
                 skip_policy: policy_a,
             },
             RegisteredShare {
                 tag: "share-b".to_owned(),
                 canonical_root: fs::canonicalize(&share_b).unwrap(),
                 raw_root: share_b.clone(),
+                rules_prefix: PathBuf::new(),
                 skip_policy: policy_b,
             },
         ];
@@ -1845,44 +1901,69 @@ mod tests {
         // Share A: `dist/out.js` and `c#/obj.cs` skipped by project file, `apps/web/dist/app.js`
         // re-enabled, `src/build/config.ts` kept, `.cache/codegen/a.ts` kept, `.cache/babel/x.json`
         // skipped, `target` skipped by env.
-        assert!(map_event_path(&share_a.join("dist/out.js"), &shares).is_none());
-        assert!(map_event_path(&share_a.join("c#/obj.cs"), &shares).is_none());
+        assert!(
+            map_event_paths(&share_a.join("dist/out.js"), &shares)
+                .next()
+                .is_none()
+        );
+        assert!(
+            map_event_paths(&share_a.join("c#/obj.cs"), &shares)
+                .next()
+                .is_none()
+        );
         assert_eq!(
-            map_event_path(&share_a.join("apps/web/dist/app.js"), &shares)
+            map_event_paths(&share_a.join("apps/web/dist/app.js"), &shares)
+                .next()
                 .unwrap()
                 .rel_path,
             "apps/web/dist/app.js"
         );
         assert_eq!(
-            map_event_path(&share_a.join("src/build/config.ts"), &shares)
+            map_event_paths(&share_a.join("src/build/config.ts"), &shares)
+                .next()
                 .unwrap()
                 .rel_path,
             "src/build/config.ts"
         );
         assert_eq!(
-            map_event_path(&share_a.join(".cache/codegen/a.ts"), &shares)
+            map_event_paths(&share_a.join(".cache/codegen/a.ts"), &shares)
+                .next()
                 .unwrap()
                 .rel_path,
             ".cache/codegen/a.ts"
         );
-        assert!(map_event_path(&share_a.join(".cache/babel/x.json"), &shares).is_none());
-        assert!(map_event_path(&share_a.join("target/debug/bin"), &shares).is_none());
+        assert!(
+            map_event_paths(&share_a.join(".cache/babel/x.json"), &shares)
+                .next()
+                .is_none()
+        );
+        assert!(
+            map_event_paths(&share_a.join("target/debug/bin"), &shares)
+                .next()
+                .is_none()
+        );
 
         // Share B: symlinked `.hack/hot-reload-ignore` (containing `src`) was refused, so `src/index.ts`
         // still maps, `dist/out.js` still maps (isolated from Share A), while env rule `target` applies.
         assert_eq!(
-            map_event_path(&share_b.join("src/index.ts"), &shares)
+            map_event_paths(&share_b.join("src/index.ts"), &shares)
+                .next()
                 .unwrap()
                 .rel_path,
             "src/index.ts"
         );
         assert_eq!(
-            map_event_path(&share_b.join("dist/out.js"), &shares)
+            map_event_paths(&share_b.join("dist/out.js"), &shares)
+                .next()
                 .unwrap()
                 .rel_path,
             "dist/out.js"
         );
-        assert!(map_event_path(&share_b.join("target/debug/bin"), &shares).is_none());
+        assert!(
+            map_event_paths(&share_b.join("target/debug/bin"), &shares)
+                .next()
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

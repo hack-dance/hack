@@ -991,7 +991,10 @@ fn compile_services(
         let parsed_routing = super::routing::declaration(m.get("labels"));
         let routing_invalid = parsed_routing.is_err();
         let (routing, inert_route_labels) = match parsed_routing.ok().flatten() {
-            Some(super::routing::Declaration::Route(route)) => (Some(route), false),
+            Some(super::routing::Declaration::Route(mut route)) => {
+                route.project_host = super::routing::project_host(&route, m.get("environment"));
+                (Some(route), false)
+            }
             Some(super::routing::Declaration::Inert) => (None, true),
             None => (None, false),
         };

@@ -560,7 +560,7 @@ impl Report {
             service,
             serving,
             direct,
-            backend: crate::routes::Backend::Native(&site.dev),
+            backend: crate::routes::Backend::Native(&site.dev, None),
         }
     }
 }
@@ -601,6 +601,10 @@ impl Report {
             if !live {
                 result.serving = Some(false);
                 result.direct = None;
+            } else if let Some(local) = site.local.as_deref()
+                && let Some(run) = self.run.as_deref()
+            {
+                result.backend = crate::routes::Backend::Native(&site.dev, Some((local, run)));
             }
         }
         result
@@ -625,6 +629,7 @@ mod route_tests {
             dev: "shop.test".into(),
             upstream: Some(Upstream::http(8080)),
             notice: None,
+            local: None,
         };
         assert!(compose_binding(&routes, &site, 9443));
         assert!(!compose_binding(&routes, &site, 443));

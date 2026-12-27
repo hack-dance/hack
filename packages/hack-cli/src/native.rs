@@ -163,6 +163,11 @@ pub(crate) fn runtime_command(
             }
         }
         boot::apply_reclaim(&mut command, family, env::var_os(boot::RECLAIM).as_deref())?;
+        boot::apply_balloon(
+            &mut command,
+            family,
+            env::var_os(boot::BALLOON_RECLAIM_ENV).as_deref(),
+        );
     }
     command.args(args);
     Ok(command)

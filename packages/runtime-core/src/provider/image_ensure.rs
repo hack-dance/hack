@@ -687,7 +687,8 @@ pub fn ensure(
 
 /// [`ensure`] under an explicit platform policy. `Native` is the default and admits only
 /// Linux arm64. An opted-in policy may select Linux amd64, which is cached separately and
-/// imported only into a pool booted with x86_64 translation (`image_load::load_cached`).
+/// imported only into a pool booted with x86_64 translation
+/// (`image_load::load_cached_reporting_upload`).
 pub fn ensure_with(
     candidate: &Candidate,
     reference: &str,

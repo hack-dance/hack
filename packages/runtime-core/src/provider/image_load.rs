@@ -888,24 +888,6 @@ pub(super) struct CachedImportOutcome {
     pub uploaded: bool,
 }
 
-#[allow(dead_code)]
-pub(super) fn load_cached(
-    candidate: &Candidate,
-    archive: &CachedArchive<'_>,
-    policy: &ImagePolicy,
-    (observer, existing_engine): (&Observer<'_>, Option<&Engine<'_>>),
-    resolved_config: impl FnOnce() -> Result<String, CandidateError>,
-) -> Result<ImageReceipt, CandidateError> {
-    load_cached_reporting_upload(
-        candidate,
-        archive,
-        policy,
-        (observer, existing_engine),
-        resolved_config,
-    )
-    .map(|outcome| outcome.receipt)
-}
-
 pub(super) fn load_cached_reporting_upload(
     candidate: &Candidate,
     archive: &CachedArchive<'_>,

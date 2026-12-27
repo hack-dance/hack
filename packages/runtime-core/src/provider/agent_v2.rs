@@ -843,19 +843,6 @@ pub(super) fn release_guest_cache(
     Ok(())
 }
 
-/// Query guest memory & PSI telemetry directly over `hack-vm-protocol` v2 (`CAP_MEMORY`).
-#[allow(dead_code)]
-pub(super) fn memory_stats(path: &Path, timeout: Duration) -> Result<MemoryStats, CandidateError> {
-    let deadline = Instant::now() + timeout;
-    let stream = connect_until(path, deadline)?;
-    let rem = remaining_until(deadline, "Guest memory stats deadline exceeded.")?;
-    let mut session = Session::ready(&stream, rem)
-        .map_err(|err| protocol_uncertain(format!("hack-vm-agent handshake failed: {err:?}")))?;
-    session
-        .memory_stats()
-        .map_err(|err| protocol_uncertain(format!("Guest memory stats RPC failed: {err:?}")))
-}
-
 /// Request graceful guest shutdown over `hack-vm-protocol` v2 (`CAP_POWER`).
 #[allow(dead_code)]
 pub(super) fn shutdown(

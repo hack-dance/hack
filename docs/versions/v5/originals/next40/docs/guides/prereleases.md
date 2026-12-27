@@ -3,12 +3,13 @@
 Stable v4.3.1 uses Compose only. The Apple Silicon v5 preview includes
 [Hack VMM](../versions/v5/install.md#turn-on-the-native-engine-preview).
 The separate `hack-next` channel is for testing one prerelease build beside
-stable. On Apple Silicon the .38 launcher selects native unless you set
-`HACK_RUNTIME_BACKEND=compose`. When both the manager and the bundle support
-[project selection](candidate-install.md#project-selection-in-newer-builds),
-explicit engine choices take precedence. Without a setting, a new native-format
-project uses native and existing Compose data keeps the project on Compose. Linux
-candidates run Compose.
+stable. On Apple Silicon, the .39 manager and bundle support
+[project selection](candidate-install.md#project-selection-in-newer-builds).
+Explicit engine settings take precedence. Without a setting, new native-format
+projects use native and existing Compose data keeps a project on Compose.
+Linux candidates use Compose only. The .38 manager needs a
+[verified replacement](candidate-install.md#rollback-recovery-and-replacing-the-manager)
+before it can install .39.
 
 Installing a candidate leaves your stable `hack` in place. Installation
 does not start a VM, migrate project data or install DNS or certificate trust.
@@ -435,6 +436,52 @@ and [reusable workflow](https://docs.github.com/en/actions/how-tos/reuse-automat
 contracts. The Linux bundles build on `ubuntu-latest` and `ubuntu-24.04-arm`, and
 the release set is packaged on the Apple Silicon `macos-15` runner; application
 VM tests remain on a separately qualified native host.
+
+### Recover container images after a preview ships
+
+If a runtime image job fails after the CLI ships, check the published
+preview tag, its commit and the current Docker Hub and GHCR tags. Leave
+the CLI release and its assets in place. From protected `next`, ask the
+Release workflow to build just the images. For example, for preview .39
+the following command runs without publishing.
+
+```sh
+gh workflow run release.yml --ref next \
+  -f channel=prerelease-images \
+  -f prerelease_version=5.0.0-next.39 \
+  -f source_revision=e98db4077924976096452b637573dc5fc2f523ee \
+  -f publish_prerelease=false
+```
+
+Recovery accepts only the latest published preview. Use its version and
+full commit SHA. The workflow compares the tag, release and checksum of
+`prerelease.json` before building. AMD64 and ARM64 runners each build
+and smoke-test the full and slim images. The publisher combines the
+tested images and their provenance without recompiling under emulation.
+Running the image workflow directly only verifies the build. Publishing
+requires the Release workflow.
+
+After checking the dry run, repeat the command with
+`-f image_source_run=<dry-run-id>` and `-f publish_prerelease=true`.
+Use the numeric run ID from the Actions URL. Obtain a new
+`v5-prerelease` environment review for this dispatch.
+
+If publication stops after writing a tag, use the run ID that produced
+those images for `image_source_run` on both the dry run and the fresh
+publish dispatch. Rebuilding can change the creation time and digest.
+Use a completed Release run on `next` with both native checks passing
+on its first and only attempt. The workflow retains both OCI archives
+for 14 days, verifies their checksums and repeats the native smoke tests
+against the requested version and commit. If either archive is missing
+or expired, stop and inspect the registry state. Never replace an
+existing version tag with a different build.
+
+The job verifies the versioned tags at each configured registry
+before moving `next` or `next-slim`. It stops on an existing version with
+a different digest. Registry writes are separate operations. If any write
+fails, inspect each tag and its digest before deciding how to proceed.
+Verify both architectures and pull the versioned image from each registry
+before directing users to it.
 
 ## Install, upgrade and return to stable
 

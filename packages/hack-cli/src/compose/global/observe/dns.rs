@@ -6,6 +6,8 @@ use super::*;
 mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(any(test, target_os = "macos"))]
+mod question;
 
 pub(super) const PLATFORM: &str = if cfg!(target_os = "macos") {
     "darwin"

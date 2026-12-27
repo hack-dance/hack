@@ -105,7 +105,7 @@ fn inspect(
     let json = cmd.flag("json");
     let user = settings::absolute(Path::new(&settings::var("HOME")?))?;
     let cli_home = settings::absolute(&settings::home()?)?;
-    let global = settings::absolute(&settings::config_path()?)?;
+    let registry_home = registration::home()?;
     let native_home = native::selected_home();
     let mut audit = Audit::default();
     install::machine(&mut audit, cmd, exe, signal.clone())?;
@@ -117,7 +117,7 @@ fn inspect(
         },
         &|audit| {
             binaries::observe_installs(audit, exe, &user, &cli_home, signal, &project.root);
-            projects(audit, &global);
+            projects(audit, &registry_home);
         },
     ];
     for part in parts {

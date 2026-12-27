@@ -117,15 +117,22 @@ const ROUTING_CHECKS: [&str; 14] = [
 /// Prefixes Doctor classifies as `routing_dns`.
 const ROUTING_PREFIXES: [&str; 5] = ["network:", "resolver:", "dnsmasq.conf:", "dnsmasq:", "dns:"];
 
-fn is_routing_check(id: &str) -> bool {
+/// Both the snapshot and the completed Doctor view feed the sidebar.
+/// Native also reports the listener and per-project DNS and HTTPS checks
+/// outside the CLI's machine routing and certificate groups.
+#[must_use]
+pub fn is_routing_check(id: &str) -> bool {
     let id = id.trim().to_ascii_lowercase();
-    ROUTING_CHECKS.contains(&id.as_str()) || ROUTING_PREFIXES.iter().any(|p| id.starts_with(p))
+    ROUTING_CHECKS.contains(&id.as_str())
+        || ROUTING_PREFIXES.iter().any(|p| id.starts_with(p))
+        || matches!(
+            id.as_str(),
+            "native https owner" | "native https route" | "native host dns"
+        )
 }
 
 /// Routing and DNS state from Doctor's routing checks (worst wins). `None`
-/// when Doctor has reported none of them: the row shows a ring. The live app
-/// needs the core to expose this (follow-up); a structured category from
-/// Doctor would replace the name list.
+/// when Doctor has reported none of them. The row then shows a ring.
 #[must_use]
 pub fn routing_status<'a>(checks: impl Iterator<Item = (&'a str, &'a str)>) -> Option<Status> {
     let rank = |s: Status| match s {
@@ -820,6 +827,9 @@ mod tests {
             "host tls trust",
             "network:hack subnet",
             "dnsmasq:53",
+            "native https owner",
+            "native hack.local route",
+            "native root trust",
         ] {
             assert_eq!(
                 routing_status([("dns:hack", "ok"), (id, "error")].into_iter()),

@@ -29,6 +29,7 @@ struct Home {
     dir: PathBuf,
     user: PathBuf,
     config: PathBuf,
+    registry_home: PathBuf,
     source: &'static str,
     reason: Option<&'static str>,
     mux: (Mode, bool),
@@ -97,6 +98,7 @@ impl Home {
             dir,
             user,
             config,
+            registry_home: registration::home()?,
             source,
             reason,
             daemon_refusal,
@@ -271,7 +273,7 @@ impl Machine<'_> {
 
     fn installation(&mut self) {
         let home = self.home;
-        projects(&mut self.audit, &home.dir.join("hack.config.json"));
+        projects(&mut self.audit, &home.registry_home);
         self.check("global files", |_| {
             warn(format!(
                 "Missing compose files under {} (run: hack global install)",

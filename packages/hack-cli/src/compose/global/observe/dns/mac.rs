@@ -1,10 +1,7 @@
 //! Verify each resolver, dnsmasq rule and the same fixed DNS question as
 //! global status. Nothing here starts a resolver, Homebrew service or VM.
 use super::*;
-use std::{
-    net::{Ipv4Addr, UdpSocket},
-    time::Instant,
-};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 fn check(name: &str, outcome: &str, message: impl AsRef<str>) -> Value {
     json!({"name":name,"outcome":outcome,"message":message.as_ref()})
@@ -127,68 +124,6 @@ fn dnsmasq(
     }
 }
 
-const QUESTION: &[u8] = b"\x04logs\x04hack\0\0\x01\0\x01";
-
-fn answer(buf: &[u8], id: [u8; 2]) -> Option<Ipv4Addr> {
-    let header = buf.get(..12)?;
-    if header[..2] != id
-        || header[2] & 0xfa != 0x80
-        || header[3] & 0xf != 0
-        || header[4..6] != [0, 1]
-        || header[6..8] == [0, 0]
-    {
-        return None;
-    }
-    let record = buf[12..].strip_prefix(QUESTION)?;
-    let data = record
-        .strip_prefix(&[0xc0, 12])
-        .or_else(|| record.strip_prefix(&QUESTION[..QUESTION.len() - 4]))?;
-    if data.get(..4)? != [0, 1, 0, 1] || data.get(8..10)? != [0, 4] {
-        return None;
-    }
-    Some(Ipv4Addr::new(
-        *data.get(10)?,
-        *data.get(11)?,
-        *data.get(12)?,
-        *data.get(13)?,
-    ))
-}
-
-fn port53(signal: &AtomicUsize) -> Option<Ipv4Addr> {
-    let mut id = [0u8; 2];
-    getrandom::fill(&mut id).ok()?;
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
-    socket.connect((Ipv4Addr::LOCALHOST, 53)).ok()?;
-    let mut packet = vec![id[0], id[1], 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    packet.extend_from_slice(QUESTION);
-    if interrupted_exit(signal).is_some() {
-        return None;
-    }
-    socket.send(&packet).ok()?;
-    let mut buf = [0u8; 512];
-    let until = Instant::now() + Duration::from_millis(900);
-    while interrupted_exit(signal).is_none() {
-        let left = until.checked_duration_since(Instant::now())?;
-        socket
-            .set_read_timeout(Some(left.min(Duration::from_millis(100))))
-            .ok()?;
-        match socket.recv(&mut buf) {
-            Ok(n) => {
-                if let Some(ip) = answer(&buf[..n], id) {
-                    return Some(ip);
-                }
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(_) => return None,
-        }
-    }
-    None
-}
-
 pub(super) fn inspect(
     domains: &[String],
     client: Option<&Client<'_>>,
@@ -212,7 +147,7 @@ pub(super) fn inspect(
             .iter()
             .map(|d| dnsmasq(d, prefix.as_deref(), || (*address).clone())),
     );
-    checks.push(match port53(signal) {
+    checks.push(match question::logs(53, signal) {
         None => check(
             "dnsmasq:53",
             "missing",
@@ -220,7 +155,10 @@ pub(super) fn inspect(
         ),
         Some(ip) => check(
             "dnsmasq:53",
-            if ip == Ipv4Addr::LOCALHOST || ip == Ipv4Addr::new(172, 30, 0, 2) {
+            if ip == Ipv4Addr::LOCALHOST
+                || ip == Ipv6Addr::LOCALHOST
+                || ip == Ipv4Addr::new(172, 30, 0, 2)
+            {
                 "ok"
             } else {
                 "missing"
@@ -236,20 +174,4 @@ pub(super) fn inspect(
         ("configured", json!(true))
     };
     json!({"platform":PLATFORM,"state":state,"ok":ok,"checks":checks})
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn require_a_matching_dns_question_and_complete_ipv4_answer() {
-        let mut reply = vec![17, 21, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
-        reply.extend_from_slice(QUESTION);
-        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 127, 0, 0, 1]);
-        assert_eq!(answer(&reply, [17, 21]), Some(Ipv4Addr::LOCALHOST));
-        assert!(answer(&reply, [17, 20]).is_none());
-        for n in 0..reply.len() {
-            assert!(answer(&reply[..n], [17, 21]).is_none());
-        }
-    }
 }

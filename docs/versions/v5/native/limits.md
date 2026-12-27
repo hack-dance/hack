@@ -13,7 +13,7 @@ in the full table for the Compose capabilities that remain unavailable on native
 
 ## Direct VM projects
 
-On Apple Silicon, .39 checks eligible new native projects for Direct VM
+On Apple Silicon, .40 checks eligible new native projects for Direct VM
 support before starting the shared pool. Projects with pool data keep the
 pool. Choosing an engine does not move data.
 

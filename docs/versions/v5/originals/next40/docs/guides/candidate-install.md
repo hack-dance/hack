@@ -18,7 +18,7 @@ exact release tag over HTTPS, review it, then run it:
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.39/hack-next-install.sh \
   --output hack-next-install.sh
 less hack-next-install.sh
 sh hack-next-install.sh
@@ -41,7 +41,7 @@ Linux, it uses your regular Hack home by default.
 
 ### After a macOS restart
 
-New macOS channels created by the development manager (install receipt v3)
+New macOS channels created by the .39 manager (install receipt v3)
 record the volume UUID for the root and both private homes. A device number
 change alone needs no repair. Run `"$HOME/.hack-next/bin/hack-next" --manager status`.
 The manager still checks the directory identities, ownership, permissions,
@@ -54,7 +54,7 @@ Keep the old root and its data intact. Use the new installer with a fresh
 `--root` and run that root's launcher. This creates separate homes and does
 not migrate data. Never edit receipts to make a channel start.
 
-## Use the published 5.0.0-next.38 launcher
+## Check the selected launcher
 
 Use the full path so your shell runs the selected candidate.
 
@@ -64,16 +64,15 @@ Use the full path so your shell runs the selected candidate.
 "$HOME/.hack-next/bin/hack-next" --manager status
 ```
 
-On Apple Silicon macOS, `hack-next` selects native by default for all CLI
-commands, including `doctor` and `config`. It sets `HACK_NATIVE_BINARY` and
-uses the recorded `native-home` and `cli-home` for `HACK_NATIVE_HOME` and
-`HACK_HOME`. It clears `HACK_GLOBAL_CONFIG_PATH` and refuses a conflicting
-`HACK_NATIVE_HOME`. To run the same candidate on Compose,
-[stop stable hackd](#stop-stable-hackd-before-a-compose-run) and set
-`HACK_RUNTIME_BACKEND=compose`. Compose uses your regular Hack home. The
-macOS launcher also accepts `HACK_RUNTIME_BACKEND=native`. On supported Linux,
-`hack-next` uses Compose and refuses explicit native selection. Explicit native project
-adaptation, dependency, routing and source-sharing settings still reach the CLI, as
+With both the .39 manager and bundle, Apple Silicon uses
+[project selection](#project-selection-in-newer-builds). The .38 bundle
+keeps its previous native default unless overridden. When using native,
+the launcher sets `HACK_NATIVE_BINARY`, selects the recorded `native-home`
+and `cli-home` and rejects a conflicting `HACK_NATIVE_HOME`.
+[Stop stable hackd](#stop-stable-hackd-before-a-compose-run) before running
+the candidate on Compose. Compose uses your regular Hack home.
+On Linux, `hack-next` uses Compose and refuses explicit native selection.
+Native adaptation, dependency, routing and source-sharing settings still reach the CLI, as
 do the committed `.hack/native/adaptation.json` and the per-machine
 `~/.config/hack/native/<project>/settings.json`
 ([native settings files](native-candidate.md#native-settings-files)).
@@ -253,12 +252,17 @@ components. `compose` needs no native home and uses your own Hack home.
 
 ### Prepare the native runtime once
 
-Use `hack-next` for setup. In a project with a Compose file, run
+Use `hack-next` for setup. For a Compose project on Apple Silicon, run
 
 ```sh
 "$HOME/.hack-next/bin/hack-next" native setup
-"$HOME/.hack-next/bin/hack-next" doctor --native-preflight
+HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" doctor --native-preflight --json
 ```
+
+The override selects Native only for the read-only preflight. It does not
+change the engine for the next start. If automatic selection cannot verify
+ownership, resolve that first. A successful preflight checks compatibility
+and does not transfer existing resources.
 
 For a native-format `.hack/hack.config.json`, run `native setup` and then
 `"$HOME/.hack-next/bin/hack-next" config validate` instead of the preflight.
@@ -415,7 +419,7 @@ runtime before changing versions. Use `select` for a version you already
 installed. If the manager refuses a busy channel, keep the original home.
 Online upgrades require a newer manager than the one shipped in .38.
 
-If the target release includes `hack-cli-compat`, managers from
+The .39 bundle includes `hack-cli-compat`. Managers from
 `5.0.0-next.38` and earlier cannot install that file. First
 [replace the manager](#rollback-recovery-and-replacing-the-manager) using the
 download from the target release. Then run `upgrade` again. A fresh channel
@@ -527,7 +531,7 @@ release's checksums, then run the downloaded file against your channel root.
 | Linux x86_64 | `hack-next-manager-linux-x86_64` | `SHA256SUMS-linux` |
 | Linux arm64 | `hack-next-manager-linux-arm64` | `SHA256SUMS-linux` |
 
-The example names `v5.0.0-next.38`. Set `V` to the **target** release without
+The example names `v5.0.0-next.39`. Set `V` to the **target** release without
 the leading `v` before running either example. Both downloads and the upgrade
 use that setting. For a bundle with `hack-cli-compat`, use the newer manager
 from the release containing that file. The next.38 manager cannot add support
@@ -539,7 +543,7 @@ On Apple Silicon macOS, verify the checksum and signature before running the
 downloaded manager.
 
 ```sh
-V=5.0.0-next.38 &&
+V=5.0.0-next.39 &&
 release="https://github.com/hack-dance/hack/releases/download/v$V" &&
 dir=$(mktemp -d) && cd "$dir" &&
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
@@ -560,7 +564,7 @@ On Linux, choose the manager for your architecture and verify it against the
 Linux checksums.
 
 ```sh
-V=5.0.0-next.38 &&
+V=5.0.0-next.39 &&
 release="https://github.com/hack-dance/hack/releases/download/v$V" &&
 case "$(uname -m)" in
   x86_64) manager=hack-next-manager-linux-x86_64 ;;
@@ -596,13 +600,13 @@ if durability is reported as unknown, inspect the on-disk status before retrying
 
 If the manager stopped after publishing a version but before recording it,
 check `"$HOME/.hack-next/bin/hack-next" --manager status`. Retry the same
-`install` or `upgrade` with the same version and archive. The development
+`install` or `upgrade` with the same version and archive. The .39
 manager verifies a fresh copy against the retained bundle, signatures and
 original home identity. A match lets it finish without replacing the bundle
 or homes. It refuses a different archive, a different home owner or an
 unregistered independent home that already contains data. Older managers,
 including next.38, can refuse the retry. Keep the directory intact and use
-the reviewed manager upgrade procedure above when a fixed manager ships.
+the verified .39 manager upgrade procedure above.
 
 Retained bundles and homes are preserved. Old or foreign roots refuse; do not delete or rewrite a
 root to bypass ownership checks. If you previously exported native selectors in

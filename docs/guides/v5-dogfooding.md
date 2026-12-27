@@ -69,12 +69,41 @@ These commands do not establish that an arbitrary project can run natively.
    project. Keep other projects on stable `hack` (Compose) until their own acceptance passes. Client
    repositories and shared host services require their separately scoped rollout.
 
+## Check the app on each engine
+
+Use the same project revision and a disposable local database for each run.
+Record the installed version, the checkout and the engine that owns the live
+services. On Native, distinguish a Direct VM from the shared pool. A requested
+backend alone cannot establish which one served a request.
+
+- Open the project's HTTPS route in a browser. Sign in with a local test
+  account, save a unique test record and read it back after a reload. Match
+  the request to the intended local API. If the project has a mobile client,
+  repeat the read and an edit in its supported simulator. Confirm that the
+  browser sees the edit. A cached page can still render with the API offline.
+- Change a visible label in the disposable checkout. Confirm hot reload,
+  restore the original text and confirm the change again. Record any manual
+  refresh or restart you needed.
+- In the selected worktree, check a nonsecret service setting with `env list`
+  and `env explain KEY --service SERVICE --target compose`. Test the setting
+  inside the service without printing it. Where supported, try a one-off
+  `run` and an interactive `exec`.
+  Cancel the foreground command once and check the prompt, echo and exit
+  status. Confirm that it ran only once.
+- Compare the cold start with a warm start. Read the test record again
+  after restart and after a retaining stop and start. Confirm the previous
+  version still works with its own data before calling rollback complete.
+
+Keep account details, application logs and screenshots in the project's
+private test records. Report unsupported features and skipped checks
+separately from passes.
+
 ## Know the current boundaries
 
 | Surface | Qualification rule |
 | --- | --- |
 | Apple Silicon macOS | Supported native preview host; provider and app acceptance remain separate |
-| Authored native commands | Foreground `up`/`restart`, owner-mediated `down`, saved `ps`, finite logs and noninteractive exec; bounded one-off run refuses mounted members. See the [exact contract](../reference/native-authored-commands.md) |
+| Authored native commands | Foreground `up`/`restart`, owner-mediated `down`, saved `ps`, finite logs, command exec and interactive service shells. A one-off run allows only the service’s read-only environment launcher mount. Source, persistent data and env-file mounts prevent it. See the [exact contract](../reference/native-authored-commands.md) |
 | Compose-file native frontend | Has a separate [integration contract](native-candidate.md#frontend-integration-status); do not infer parity between frontends |
 | Environment changes | Do not assume changing a target, profile or overlay updates an already admitted graph |
 | Secrets | Keep keys and private artifacts out of public evidence. The [paired rotation protocol](../security/env-secret-rotation.md) is a proposal/model, not a production rotation command |

@@ -232,9 +232,10 @@ overlays and set values.
 
 ## A running project keeps its overlay
 
-`hack exec` and `hack run` act on a project that is already running. Without
-`--env`, they use the overlay the project was started with. `hack down` and
-`hack restart` do the same.
+For a Compose file on the Compose backend, `hack exec` and `hack run` use
+the running project's overlay when you omit `--env`. `hack down` and
+`hack restart` do the same. Projects with a native project document follow
+the separate rules below.
 
 ```mermaid
 ---
@@ -253,8 +254,22 @@ flowchart TD
   class Refuse fail
 ```
 
-So after `hack up --env qa`, plain `hack exec api -- env` shows the `qa` values.
-You do not repeat `--env qa`.
+After `hack up --env qa`, `hack exec` uses the running service's environment.
+You can verify one nonsecret setting without printing the environment. For
+example, if the `api` service has `APP_MODE=qa` in that overlay and includes
+`/bin/sh`, run these commands in the same checkout.
+
+```sh
+hack env list --env qa --service api
+hack env explain APP_MODE --env qa --service api --target compose
+hack exec api -- /bin/sh -ec 'test "$APP_MODE" = qa'
+```
+
+The first command lists the configured names and scopes. The second shows the
+source a service would use. `--target compose` excludes host overrides. The
+last command checks what the running service actually sees. Single quotes
+let the service shell expand `$APP_MODE`. After a file edit, the service can
+still have its previous value.
 
 If you pass an `--env` that differs from the running overlay, `exec` refuses and
 names both:
@@ -265,17 +280,24 @@ Omit --env to exec with the running env qa, or restart the stack with
 `hack restart --env base` first.
 ```
 
-`hack run` does not refuse. It uses the overlay you give. Its one-off container
-then does not reuse the running services, and Compose starts the dependencies
-it needs.
+With a Compose file on the Compose backend, `hack run` can use a different
+overlay. Compose decides which dependencies to start in the same project.
+Changing the overlay alone does not isolate those dependencies.
 
 `hack logs`, `hack ps` and `hack open` do not read an overlay at all.
 
-One exception: for a project with a native project document (`.hack/hack.config.json`
-with `schema_version`, or `.hack/hack.project.json`; an experimental format that
-covers a bounded subset of configuration) on the
-Compose backend, `hack run` without `--env` uses the default overlay, not the
-running one. Pass the running overlay with `--env`.
+### Native project document on the Compose backend
+
+If you use `.hack/hack.project.json` or `.hack/hack.config.json` with
+`schema_version`, pass the running overlay and profiles explicitly to
+`hack run`. Otherwise the defaults can select different inputs.
+
+For example, if you started `api` with `--env qa --profile dev`, use
+`hack run --env qa --profile dev api -- /bin/sh -ec 'test "$APP_MODE" = qa'`.
+If you change a setting that the service uses, `hack exec` still sees the
+running container's value. `hack run` can refuse to start because the inputs
+differ from the saved run. Use `hack restart --env qa --profile dev` to
+apply the change before retrying.
 
 ## Agents
 

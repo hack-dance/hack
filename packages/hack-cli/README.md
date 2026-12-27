@@ -41,6 +41,13 @@ If the inventory is inconclusive, the command reports the error without
 starting either engine. A config path inside a directory that doesn't exist
 yet can select its enclosing project. A write rechecks the destination.
 
+When a preview selects Native, `hack doctor` and `hack doctor --machine`
+check the preview's project registry, the same one used by
+`hack projects prune --dry-run`. A separate installation can still list
+projects in its own registry. Switching installations keeps both intact.
+Outside a Native preview, an explicit `HACK_GLOBAL_CONFIG_PATH` selects
+the registry next to that file, even before the config file exists.
+
 A standard `hack dev` runs the declared command on the host. A candidate
 selects the engine first so the command inherits the right home. A
 Compose selection keeps the caller's home and drops the candidate's

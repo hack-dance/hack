@@ -116,12 +116,25 @@ The choice is saved in `~/Library/Application Support/dance.hack.desktop/setting
 on macOS and `$XDG_CONFIG_HOME/hack-desktop/settings.json` elsewhere. No
 environment variable selects the CLI.
 
+The **Routing and DNS** dot reflects reported checks. A Native listener,
+route or trust warning also counts, even when it appears under Native in
+Doctor. A machine report without any routing or certificate check leaves
+the dot unknown. To verify a project, open its HTTPS URL in the browser
+you use for development.
+
 The app reads the hackd that the selected CLI reports
 (`hack daemon status --json` → `socket_path`), not a socket under `HACK_HOME`.
-`hack-next` keeps its own hackd and registry, so an empty list usually means
-the wrong CLI is selected. Start and Restart hackd run the selected CLI with
+`hack-next` keeps its own hackd and registry. If the list is empty, compare
+the selected CLI's `projects` output with the installation that started
+your projects. Start and Restart hackd run the selected CLI with
 `HACK_MCP_COMMAND` naming the same executable, so hackd is never started from
 another `hack` on `PATH`.
+
+If Start reports an error and you later start the selected daemon in a
+terminal, choose **Check again** on the hackd pane. A fresh running status
+with a healthy API and matching versions clears the old Start error.
+A running daemon alone cannot confirm a restart. Setup shows any error
+saving your CLI choice until you select a CLI successfully.
 
 Equal version strings match. Otherwise the app asks the CLI
 (`api_compatible`) once per version pair. An older hackd offers Restart hackd;

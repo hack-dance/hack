@@ -3,7 +3,7 @@
 Hack 5 keeps the v4 project model. Your `.hack/` folder, your encrypted env
 values, branch instances and lifecycle processes carry over. Published stable
 `v4.3.1` uses Docker Compose, and existing Compose users can keep Compose and
-their existing data in v5. The separate `v5.0.0-next.39` preview ships
+their existing data in v5. The separate `v5.0.0-next.40` preview ships
 the Rust CLI with its bundled compatibility executable. On Apple Silicon,
 eligible new native projects run in their own Direct VM. Existing pool
 projects keep their data in the shared pool. Existing Compose projects
@@ -11,8 +11,26 @@ with retained data use Compose by default. Stop stable `hackd` before
 using the same `~/.hack` home on Compose. Linux candidates use Compose.
 The stable v5 release is still being qualified.
 
-If you use the .38 manager, [replace it with the verified .39 manager](native/install.md#rollback-recovery-and-replacing-the-manager)
+If you use the .38 manager, [replace it with the verified .40 manager](native/install.md#rollback-recovery-and-replacing-the-manager)
 before upgrading. The old manager cannot install `hack-cli-compat`.
+
+### Changes in preview .40
+
+- Direct VM now [forwards Mac saves to file watchers](native/limits.md#hot-reload-in-a-direct-vm).
+  If your VM started on .39, replace it once from the project directory.
+  The `restart` command keeps the existing VM. With the default install, run
+
+  ```sh
+  "$HOME/.hack-next/bin/hack-next" down
+  "$HOME/.hack-next/bin/hack-next" up -d
+  ```
+- When a service exceeds its shutdown grace period, [`down --json`](guides/run-project.md)
+  lists confirmed Direct VM timeouts in `killTimeouts`. Older guests
+  cannot report them.
+- Compose command arguments now accept a regular expression ending in
+  `$/`. The escaped spelling `$$/` still works.
+- Automatic Native startup uses the [preview daemon directory](upgrade.md#check-the-daemon-after-upgrading).
+  Compose skips automatic daemon startup during `global up`.
 
 In short:
 

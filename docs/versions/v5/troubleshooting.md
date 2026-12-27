@@ -1,12 +1,12 @@
 # Troubleshooting
 
 If the lifecycle supervisor cannot confirm shutdown, Hack keeps ownership and
-dependencies so `hack down` can retry. In .39, Hack retries a recoverable
+dependencies so `hack down` can retry. In .40, Hack retries a recoverable
 `unknown` stop reply or a `stopped` reply when the final process check is
 inconclusive. The 40-second limit includes the supervisor’s stop work.
 Hack releases ownership only after confirming that no live or unknown
 process remains. Permanent refusal reasons fail promptly. See the
-[supervisor contract](https://github.com/hack-dance/hack/blob/v5.0.0-next.39/docs/lifecycle-supervisor.md).
+[supervisor contract](https://github.com/hack-dance/hack/blob/v5.0.0-next.40/docs/lifecycle-supervisor.md).
 
 Run `hack doctor` using the **same CLI, backend and home** as the command that
 failed. Check the reported engine and its source. Read the named finding before using `--fix`;
@@ -16,7 +16,7 @@ On `5.0.0-next.38`, use `hack doctor` for DNS problems. On Compose,
 `hack open --json` can add a `hint` and `dns: "unresolved"` or, on macOS,
 `dns: "unconfigured"` to the URL. The full
 [route and DNS report](guides/run-project.md#route-serving-and-dns-status)
-for `up`, `status` and `open` is available in .39. In that version, `hack open`
+for `up`, `status` and `open` is available in .40. In that version, `hack open`
 skips opening a project URL when it confirms that the route has stopped serving.
 
 `hack doctor --json` returns `{ok:true,data:{schema:1,engine,engine_source,checks,summary,counts}}`. Each check adds an area, machine/project scope and a fix category (`safe`, `admin` or `manual`), argv after `hack`, and a documentation URL. Empty argv means consult the docs. The audit remains read-only; `ok:true` means the audit ran, while error findings still exit 1. Unknown checks offer no runnable repair.

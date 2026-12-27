@@ -32,7 +32,7 @@ If you prefer not to grant the permission, use a name outside `.local`:
   project's `<project>.hack.gy` alias. `hack open` prefers it automatically;
   `hack open --prefer alias` requires it.
 - **Custom suffix:** choose a dedicated suffix under `hack.gy`, for example
-  `dev.hack.gy`. On Compose (the default), run
+  `dev.hack.gy`. On Compose, run
   `hack config set --global default_domain <suffix>` and then
   `hack global install` (see [Initialize a project](init-project.md)). On the
   native preview, run `hack global dns preview --domain dev.hack.gy` and then
@@ -94,6 +94,55 @@ ishikawa-beta
 Run `hack doctor` first. DNS, resolver, Caddy, project services and certificate trust
 have separate checks. The browser check remains unverified until you report an
 observation; Doctor does not read the browser's permissions or its private data.
+
+## Check the engine and the route
+
+Start with the installation and project that own the URL. An eligible Direct
+VM can run without OrbStack or Docker Desktop. A project already running on
+Compose still uses its selected Docker engine. Installing a second engine
+does not move the proxy, its routes or its certificates.
+
+For Compose, compare the active Docker context and the selected CLI's
+[read-only status](../reference/global-status-observe.md). Check any
+`DOCKER_CONTEXT` or `DOCKER_HOST` override in the calling shell. Keep the
+current context while investigating.
+
+```bash
+docker context show
+hack global status --json --observe
+dscacheutil -q host -a name admin.my-project.hack.local
+```
+
+Use your project's hostname. When the address matches Caddy's container
+IP, run `/sbin/route -n get <address>` with that IP. A Mac sending it over
+the ordinary internet default route has no specific bridge route to that
+container. A correct DNS answer alone cannot establish HTTPS reachability.
+
+- [OrbStack](https://docs.orbstack.dev/docker/network) supports direct
+  container access. Check its network bridge and any overlapping subnets.
+  Coordinate a restart with the owners of active workloads first.
+- [Docker Desktop on macOS](https://docs.docker.com/desktop/features/networking/networking-how-tos/)
+  uses published ports for access from the host to Linux containers. Check
+  which process owns port 443 and which address Caddy actually publishes.
+
+To isolate the bridge, make one request to the verified IPv4 address of
+this proxy's published HTTPS port. Set both values for your own local,
+unauthenticated, read-only endpoint.
+
+```bash
+host='admin.my-project.hack.local'
+ip='<published-ipv4>'
+curl --disable --noproxy "$host" --head --silent --show-error \
+  --connect-timeout 3 --max-time 5 --output /dev/null \
+  --resolve "$host:443:$ip" --write-out 'peer=%{remote_ip} status=%{http_code}\n' \
+  "https://$host/"
+```
+
+Check that the peer matches the address you supplied and the server returns
+the expected HTTP status. The request keeps hostname and certificate checks
+in place. If only this request works, check the normal resolver and bridge
+path before changing trust. Keep temporary VM addresses out of DNS and
+avoid sending every suffix to loopback.
 
 ## Compare the same URL
 

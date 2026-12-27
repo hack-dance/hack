@@ -12,7 +12,7 @@ mod trust;
 use super::*;
 use crate::{
     native::{self, inventory::Runtime},
-    project::{REGISTRY_LIMIT, registry},
+    project::{REGISTRY_LIMIT, registration, registry},
 };
 use hack_runtime_core::provider::setup::InstallationState;
 use std::{fs, path::Path};
@@ -53,9 +53,9 @@ fn stale(path: &Path) -> Option<usize> {
     (seen == rows.len()).then_some(count)
 }
 
-fn projects(audit: &mut Audit, global: &Path) {
+fn projects(audit: &mut Audit, registry_home: &Path) {
     let start = Instant::now();
-    let (level, message) = match stale(&global.with_file_name("projects.json")) {
+    let (level, message) = match stale(&registry_home.join("projects.json")) {
         Some(0) => ("ok", "No stale project entries.".to_owned()),
         Some(n) => (
             "warn",
@@ -146,6 +146,9 @@ fn inspect(
             .ok()?
             .or_else(settings::home)?,
     )?;
+    // Engine selection reads the caller's config. Once Native is selected,
+    // report the same registry that projects and its prune preview use.
+    let registry_home = registration::home()?;
     let global = settings::absolute(&settings::config_path()?)?;
     let unavailable = native::setup_guidance(exe, InstallationState::Unavailable)?;
     let mut audit = Audit::default();
@@ -201,7 +204,7 @@ fn inspect(
         return Some(Ok(code));
     }
     binaries::observe(&mut audit, exe, &user, &home, signal, root);
-    projects(&mut audit, &global);
+    projects(&mut audit, &registry_home);
     if machine {
         hygiene::observe(&mut audit, &global, signal);
     } else if cfg!(target_os = "macos") {

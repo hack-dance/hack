@@ -197,7 +197,12 @@ impl Runtime {
                 .map(|(ip, task)| (ip, task.join().unwrap_or(RouteStatus::Invalid)))
                 .collect::<Vec<_>>()
         });
-        match classify(&looks, name) {
+        let bridge_ips: &[IpAddr] = if cfg!(target_os = "macos") && !fallback {
+            &self.ips
+        } else {
+            &[]
+        };
+        match classify(&looks, name, bridge_ips) {
             Look::Refused(why) if fallback => Look::Unknown(format!(
                 "{name} has no address on this machine yet (hack global install sets up Hack's domains, and hack doctor shows the DNS checks); at the proxy's published loopback {why}, so HTTPS through the proxy was not checked"
             )),
@@ -206,7 +211,7 @@ impl Runtime {
     }
 }
 
-fn classify(looks: &[(IpAddr, RouteStatus)], name: &str) -> Look {
+fn classify(looks: &[(IpAddr, RouteStatus)], name: &str, bridge_ips: &[IpAddr]) -> Look {
     use RouteStatus::*;
     for expected in [Untrusted, Answered, Rejected, Unreachable] {
         if let Some((ip, _)) = looks.iter().find(|(_, v)| *v == expected) {
@@ -238,14 +243,41 @@ fn classify(looks: &[(IpAddr, RouteStatus)], name: &str) -> Look {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    Look::Unknown(format!(
+    let mut detail = format!(
         "HTTPS for {name} through port 443 on {ips} did not complete ({causes}), so it was not checked; hack doctor reports this path"
-    ))
+    );
+    if let Some((ip, _)) = looks.iter().find(|(ip, state)| {
+        *state == Timeout
+            && matches!(ip, IpAddr::V4(v) if v.is_private())
+            && bridge_ips.contains(ip)
+    }) {
+        detail.push_str(&format!(
+            ". The Mac resolved this name to the proxy container address. Check the host route with /sbin/route -n get {ip} and confirm the selected Docker engine supports direct container access before changing DNS or trust."
+        ));
+    }
+    Look::Unknown(detail)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suggest_checking_the_bridge_only_for_the_selected_proxy_timeout() {
+        let proxy = IpAddr::V4(Ipv4Addr::new(172, 30, 0, 2));
+        let other = IpAddr::V4(Ipv4Addr::new(172, 31, 0, 2));
+        let hint = |ip, status, observed: &[IpAddr]| {
+            let Look::Unknown(detail) = classify(&[(ip, status)], "logs.hack", observed) else {
+                panic!("the route is still unverified");
+            };
+            detail.contains("/sbin/route -n get 172.30.0.2")
+        };
+        assert!(hint(proxy, RouteStatus::Timeout, &[proxy]));
+        assert!(!hint(proxy, RouteStatus::Timeout, &[]));
+        assert!(!hint(proxy, RouteStatus::Timeout, &[other]));
+        assert!(!hint(proxy, RouteStatus::Invalid, &[proxy]));
+        assert!(!hint(other, RouteStatus::Timeout, &[proxy]));
+    }
+
     #[test]
     fn an_untrusted_endpoint_dominates_a_working_sibling() {
         let ips = published(
@@ -257,11 +289,19 @@ mod tests {
         );
         let good = (ips[0], RouteStatus::Answered);
         assert_eq!(
-            classify(&[good, (ips[1], RouteStatus::Timeout)], "schemas.example"),
+            classify(
+                &[good, (ips[1], RouteStatus::Timeout)],
+                "schemas.example",
+                &[]
+            ),
             Look::Answer
         );
         assert!(matches!(
-            classify(&[good, (ips[1], RouteStatus::Untrusted)], "schemas.example"),
+            classify(
+                &[good, (ips[1], RouteStatus::Untrusted)],
+                "schemas.example",
+                &[]
+            ),
             Look::Refused(_)
         ));
     }

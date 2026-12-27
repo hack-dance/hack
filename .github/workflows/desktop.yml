@@ -78,7 +78,7 @@ jobs:
         run: |
           cargo nextest run --locked -p hack-desktop --bin hack-desktop --features screenshots \
             --build-jobs 2 --config-file ../../.config/nextest.toml --profile ci \
-            -E 'test(env_view::tests::) | test(config_view::quit::tests::window::)'
+            -E 'test(env_view::tests::) | test(config_view::quit::tests::window::) | test(view::window_tests::)'
       - name: Build app
         run: cargo build --locked -p hack-desktop
 

@@ -15,9 +15,9 @@ type ModelContract = {
   readonly fields: WitnessFields;
   readonly alternativeWitnesses?: readonly WitnessFields[];
   /**
-   * TLC workers for the model's own `negative` control (default 2). One worker
-   * makes breadth-first search report the same shortest violation every time,
-   * for a control whose invariant several traces break.
+   * Requires one TLC worker for the model's own `negative` control, because
+   * several traces break its invariant. One worker, now the default for every
+   * negative control, makes breadth-first search report the same one each time.
    */
   readonly negativeWorkers?: 1;
   readonly additionalControls?: readonly {
@@ -37,9 +37,8 @@ type ModelContract = {
     readonly fields?: WitnessFields;
     readonly alternativeWitnesses?: readonly WitnessFields[];
     /**
-     * TLC workers for this control (default 2). One worker makes breadth-first
-     * search report the shortest violation, for a control whose invariant other
-     * longer traces also break.
+     * Requires one TLC worker for this control, because other traces also break
+     * its invariant. One worker is now the default for every negative control.
      */
     readonly workers?: 1;
   }[];

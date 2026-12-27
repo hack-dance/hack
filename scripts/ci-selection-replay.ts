@@ -348,7 +348,11 @@ export function replayJobAdmitted(opts: {
   ) {
     return coarse.suite;
   }
-  if (opts.name === "Runtime state models" || opts.name === "secret-scan") {
+  if (
+    opts.name === "Runtime state models" ||
+    opts.name === "CLI build smoke" ||
+    opts.name === "secret-scan"
+  ) {
     return true;
   }
   return null;
@@ -587,7 +591,8 @@ function isUnitJob(name: string): boolean {
   return /^test shard \d+\/\d+$/.test(name) || name === "test focus";
 }
 
-function isReplayFailureJob(job: Record<string, unknown>): boolean {
+/** Whether a failed hosted job holds test or build evidence the replay must account for. */
+export function isReplayFailureJob(job: Record<string, unknown>): boolean {
   if (
     typeof job.conclusion !== "string" ||
     !["failure", "timed_out", "cancelled"].includes(job.conclusion)
@@ -607,10 +612,14 @@ function isReplayFailureJob(job: Record<string, unknown>): boolean {
         ["failure", "timed_out", "cancelled"].includes(step.conclusion)
     );
   }
+  // The smoke job's evidence is its builds, which other jobs treat as setup.
+  const evidence =
+    name === "CLI build smoke"
+      ? /^Build /
+      : /test|verify|regression|check|docs/i;
   return steps.some(
     (step) =>
-      /test|verify|regression|check|docs/i.test(field(step, "name")) &&
-      step.conclusion === "failure"
+      evidence.test(field(step, "name")) && step.conclusion === "failure"
   );
 }
 

@@ -543,9 +543,12 @@ describe("CI workflow wiring", () => {
     expect(jobs["test-shard"]?.if).toBe(
       "${{ needs.changes.outputs.suite == 'true' }}"
     );
-    expect(jobs["state-models"]?.if).toBe(
-      "${{ needs.changes.outputs.build_smoke == 'true' }}"
-    );
+    for (const name of ["state-models", "build-smoke"]) {
+      expect(jobs[name]?.if, name).toBe(
+        "${{ needs.changes.outputs.build_smoke == 'true' }}"
+      );
+    }
+    expect(jobs.test?.needs).toContain("build-smoke");
     for (const name of ["secret-scan"]) {
       expect(jobs[name]?.needs, name).toBeUndefined();
       expect(jobs[name]?.if, name).toBeUndefined();

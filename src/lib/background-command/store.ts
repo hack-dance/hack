@@ -301,7 +301,7 @@ export async function acceptCommand(opts: {
             requestKey: input.requestKey,
           });
     const existing = keyPath
-      ? await findExistingRequest({ root, keyPath, fingerprint })
+      ? await findExistingRequest({ root, keyPath, fingerprint, scope: input })
       : null;
     if (existing) {
       return existing;
@@ -388,6 +388,10 @@ export async function acceptCommand(opts: {
  * is reported, and the command is never run again.
  */
 async function findExistingRequest(opts: {
+  readonly scope: Pick<
+    CommandMeta,
+    "projectRoot" | "instanceId" | "requestKey"
+  >;
   readonly root: string;
   readonly keyPath: string;
   readonly fingerprint: string;
@@ -418,11 +422,25 @@ async function findExistingRequest(opts: {
         "This requestKey belongs to a command whose result has expired. It is not run again; use a new requestKey.",
     });
   }
+  if (
+    meta.commandId !== existing.commandId ||
+    meta.fingerprint !== existing.fingerprint ||
+    meta.projectRoot !== opts.scope.projectRoot ||
+    meta.instanceId !== opts.scope.instanceId ||
+    meta.requestKey !== opts.scope.requestKey
+  ) {
+    throw new HackCliError({
+      code: "E_PERMISSION",
+      message:
+        "The background command record does not match this request. Nothing was started.",
+    });
+  }
   return { paths, meta, reused: true };
 }
 
 /** Read-only request-key lookup (no store lock: it never writes). */
 export async function lookupRequest(opts: {
+  readonly instanceId: string;
   readonly projectRoot: string;
   readonly requestKey: string;
   readonly fingerprintInputs: Record<string, unknown>;
@@ -436,6 +454,7 @@ export async function lookupRequest(opts: {
     return null;
   }
   const found = await findExistingRequest({
+    scope: opts,
     root,
     keyPath: requestKeyPath({
       root,

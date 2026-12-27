@@ -336,6 +336,80 @@ test("exec regenerates the overrides when they name a service the Compose file d
   expect(again.raw[0] ?? "").toContain(envOverride);
 }, 40_000);
 
+for (const operation of ["exec", "run"]) {
+  test(`detached ${operation} stays in scope through a checkout symlink`, async () => {
+    const link = join(root, "linked-checkout");
+    await symlink(project, link, "dir");
+    const args = [
+      operation,
+      "--path",
+      link,
+      "--detach",
+      "--request-key",
+      "one-job",
+      "--json",
+      "api",
+      "--",
+      "true",
+    ];
+    const start = await cli(args);
+    expect(start.exitCode).toBe(0);
+    const { commandId, reused } = JSON.parse(start.stdout).data;
+    expect(commandId).toMatch(/^cmd_[a-z0-9]+$/);
+    expect(reused).toBe(false);
+    const read = await cli([
+      "commands",
+      "read",
+      commandId,
+      "--path",
+      link,
+      "--follow",
+      "--wait-ms",
+      "10000",
+      "--json",
+    ]);
+    expect(read.exitCode).toBe(0);
+    const end = read.stdout.trim().split("\n").at(-1);
+    expect(JSON.parse(end ?? "null")).toMatchObject({
+      type: "read.end",
+      ended: true,
+      exitCode: 0,
+    });
+    const shown = await cli([
+      "commands",
+      "show",
+      commandId,
+      "--path",
+      project,
+      "--json",
+    ]);
+    expect(shown.exitCode).toBe(0);
+    expect(JSON.parse(shown.stdout).data).toMatchObject({
+      commandId,
+      ended: { outcome: "succeeded" },
+    });
+    const retry = await cli(args, { STUB_API_STOPPED: "1" });
+    expect(retry.exitCode).toBe(0);
+    expect(JSON.parse(retry.stdout).data).toMatchObject({
+      commandId,
+      reused: true,
+    });
+    expect(retry.raw).toEqual([]);
+    const wrong = await cli([
+      "commands",
+      "show",
+      commandId,
+      "--path",
+      link,
+      "--branch",
+      "other",
+      "--json",
+    ]);
+    expect(wrong.exitCode).not.toBe(0);
+    expect(JSON.parse(wrong.stdout).error.code).toBe("E_COMMAND_NOT_FOUND");
+  }, 30_000);
+}
+
 test("one project reached through a symlink and through its real path keeps one override", async () => {
   const link = join(root, "link-to-project");
   await symlink(project, link);

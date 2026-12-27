@@ -16,7 +16,16 @@ fn control(f: &Fixture, command: &str) -> Command {
     cmd
 }
 fn setup() -> Fixture {
-    let f = Fixture::new();
+    prepare(Fixture::new())
+}
+
+fn socket_setup() -> Fixture {
+    // These cases put the sockets beside the PID file. A long home would
+    // select the daemon's alternate socket directory instead.
+    prepare(Fixture::under(Path::new("/tmp")))
+}
+
+fn prepare(f: Fixture) -> Fixture {
     f.script(
         "hack-cli-compat",
         "echo transfer >> \"$HOME/transfers\"; exit 42",
@@ -55,7 +64,7 @@ fn stop_no_pid_and_clear_live_pid_do_not_transfer() {
 }
 #[test]
 fn refuse_linked_or_nonempty_socket_names_and_malformed_records() {
-    let f = setup();
+    let f = socket_setup();
     let dir = f.path.join(".hack/daemon");
     let file = dir.join("hackd.pid");
     let socket = dir.join("hackd.sock");
@@ -89,7 +98,7 @@ fn refuse_linked_or_nonempty_socket_names_and_malformed_records() {
 #[cfg(target_os = "linux")]
 #[test]
 fn stale_files_removed_only_after_socket_closes() {
-    let f = setup();
+    let f = socket_setup();
     let dir = f.path.join(".hack/daemon");
     let file = dir.join("hackd.pid");
     let socket = dir.join("hackd.sock");
@@ -240,7 +249,7 @@ fn preview(f: &Fixture) -> pty::Pty {
 
 #[test]
 fn install_repair_confirms_once_and_never_expands_to_newer_state() {
-    let f = setup();
+    let f = socket_setup();
     let root = f.path.join(".hack/daemon");
     let pid = root.join("hackd.pid");
     let socket = root.join("hackd.sock");

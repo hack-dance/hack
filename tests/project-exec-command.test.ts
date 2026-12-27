@@ -1,5 +1,13 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -20,6 +28,14 @@ const execCalls: Array<{
   readonly cmdArgs: readonly string[];
 }> = [];
 const psJsonByComposeProject = new Map<string, string>();
+function runningServicesFor(file: string | undefined): string {
+  const services = file ? psJsonByComposeProject.get(file) : undefined;
+  if (services === undefined) {
+    throw new Error("Unexpected Compose file in the service probe");
+  }
+  return services;
+}
+
 const psEnvs: Array<Record<string, string> | undefined> = [];
 /** The exit code the mocked `compose exec` returns (1: Compose refused). */
 let execExitCode = 0;
@@ -42,7 +58,7 @@ const runtimeBackendMock = await registerScopedModuleMock({
         psEnvs.push(opts.env ? { ...opts.env } : undefined);
         return {
           exitCode: 0,
-          stdout: psJsonByComposeProject.get(opts.composeFiles[0] ?? "") ?? "",
+          stdout: runningServicesFor(opts.composeFiles[0]),
           stderr: "",
         };
       },
@@ -266,6 +282,19 @@ test("exec validates env mismatch against the lifecycle compose key", async () =
     "The running stack uses env base, but this exec request asks for env qa. Omit --env to exec with the running env base, or restart the stack with `hack restart --env qa` first."
   );
   expect(execCalls).toHaveLength(0);
+});
+
+test("exec through a symlink preserves a running service command failure", async () => {
+  const projectRoot = await createProject({ runningServices: ["api"] });
+  const alias = resolve(projectRoot, "..", "linked-repo");
+  await symlink(projectRoot, alias, "dir");
+  execExitCode = 1;
+
+  expect(
+    await execCommand.handler(execInput({ projectRoot: alias, env: "qa" }))
+  ).toBe(1);
+  expect(execCalls).toHaveLength(1);
+  expect(psEnvs).toHaveLength(1);
 });
 
 test("exec rejects services that are not running", async () => {
@@ -580,7 +609,7 @@ async function createProject(input?: {
 
   const runningServices = input?.runningServices ?? ["api"];
   psJsonByComposeProject.set(
-    resolve(projectDir, PROJECT_COMPOSE_FILENAME),
+    await realpath(resolve(projectDir, PROJECT_COMPOSE_FILENAME)),
     runningServices
       .map((service) =>
         JSON.stringify({

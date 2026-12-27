@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
+
 const version = "5.0.0-next.17";
 const revision = "a".repeat(40);
 const indexType = "application/vnd.oci.image.index.v1+json";
@@ -89,8 +91,8 @@ test.skipIf(
       const arm64 = fixture(join(root, "arm64"), "arm64");
       fixture(join(root, "mismatched"), "arm64", true);
       const assemble = (arch: string, variant = "runtime") =>
-        Bun.spawnSync({
-          cmd: [
+        spawnSyncBounded(
+          [
             "bash",
             join(import.meta.dir, "../scripts/runtime-image-oci.sh"),
             "assemble",
@@ -101,16 +103,14 @@ test.skipIf(
             arch,
             `pair-${arch}-${variant}`,
           ],
-          cwd: root,
-          stdout: "pipe",
-          stderr: "pipe",
-        });
+          { cwd: root, timeout: 10_000 }
+        );
       const result = assemble("arm64");
       expect(result.exitCode, result.stderr.toString()).toBe(0);
-      const copy = Bun.spawnSync({
-        cmd: ["skopeo", "inspect", "--raw", "oci:pair-arm64-runtime-readback"],
-        cwd: root,
-      });
+      const copy = spawnSyncBounded(
+        ["skopeo", "inspect", "--raw", "oci:pair-arm64-runtime-readback"],
+        { cwd: root, timeout: 5000 }
+      );
       expect(copy.exitCode, copy.stderr.toString()).toBe(0);
       expect(JSON.parse(copy.stdout.toString()).manifests).toEqual([
         ...amd64,

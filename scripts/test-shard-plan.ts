@@ -578,6 +578,8 @@ export const BOTH_POOL_FILES: Readonly<Record<string, string>> = {
   "tests/ci-symlink-temp.test.ts":
     "The fixed-list workflow is checked on both hosts, and exact Linux routing is checked on Linux.",
   ...STATIC_GUARD_TESTS,
+  "tests/compose-foreground-signal.test.ts":
+    "The same socket path requires direct interrupt delivery on macOS and a relay on Linux.",
   "tests/lifecycle-fifo-retirement.test.ts":
     "FIFO retirement needs Linux process groups and macOS zombie-probe EPERM coverage",
   "tests/lifecycle-zombie-retirement.test.ts":

@@ -787,6 +787,7 @@ import { canReachLoki, requestLokiDelete } from "../ui/loki-logs.ts";
 import {
   backgroundCommandOptions,
   callerIdentity,
+  instanceIdFor,
   refuseDetachedCacheBootstrap,
   refuseDetachForAuthoredProject,
   runOrStartComposeCommand,
@@ -17088,6 +17089,18 @@ async function handleExec({
   return exitCode;
 }
 
+/**
+ * Compose and Rust journal the physical checkout. Older clients could record
+ * the exact spelling of --path. Only resolve the caller's selected checkout,
+ * never a path supplied by the journal.
+ */
+export async function backgroundProjectRoots(
+  project: ProjectContext
+): Promise<readonly string[]> {
+  const root = await realpath(project.projectRoot);
+  return root === project.projectRoot ? [root] : [root, project.projectRoot];
+}
+
 async function answerExistingBackgroundRequest(opts: {
   readonly ctx: CliContext;
   readonly args: RunArgs;
@@ -17104,23 +17117,31 @@ async function answerExistingBackgroundRequest(opts: {
     projectOpt: args.options.project,
     touchRegistration: false,
   });
-  return await answerExistingRequest({
-    request: opts.background,
-    projectRoot: project.projectRoot,
-    identity: callerIdentity({
-      request: opts.background,
-      operation: opts.operation,
-      projectRoot: project.projectRoot,
-      branch: await resolveEffectiveBranchForCommand({
-        project,
-        branchOption: args.options.branch,
-        noticeToStderr: true,
-      }),
-      service: args.positionals.service ?? "",
-      cmdArgs: args.positionals.cmd,
-      options: args.options,
-    }),
+  const branch = await resolveEffectiveBranchForCommand({
+    project,
+    branchOption: args.options.branch,
+    noticeToStderr: true,
   });
+  for (const projectRoot of await backgroundProjectRoots(project)) {
+    const result = await answerExistingRequest({
+      request: opts.background,
+      projectRoot,
+      instanceId: instanceIdFor(branch),
+      identity: callerIdentity({
+        request: opts.background,
+        operation: opts.operation,
+        projectRoot,
+        branch,
+        service: args.positionals.service ?? "",
+        cmdArgs: args.positionals.cmd,
+        options: args.options,
+      }),
+    });
+    if (result !== null) {
+      return result;
+    }
+  }
+  return null;
 }
 
 /**

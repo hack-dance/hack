@@ -764,6 +764,10 @@ runhack ps ps --json
 jq -e 'any(.items[]; .Service == "web" and .State == "running")' "$base/ps.out" >/dev/null
 runhack initialexec exec web /usr/bin/printenv UI_COLOR
 grep -qx violet "$base/initialexec.out"
+# The standalone client starts the command from the physical checkout.
+# Reopen it through the symlink for reads, cancellation and stopped retries.
+bg_link="$base/background-project"
+ln -s "$project" "$bg_link"
 for v in exec run; do
   # The service shell expands both variables.
   # shellcheck disable=SC2016
@@ -773,7 +777,7 @@ for v in exec run; do
   bgargs=("$v" --detach --request-key "first-$v" --json web /usr/bin/printenv BADGE)
   runhack "bg-$v" "${bgargs[@]}" </dev/null
   bgid=$(jq -er '.data | select(.reused == false) | .commandId' "$base/$step.out")
-  runhack "bg-follow-$v" commands read "$bgid" --follow --wait-ms 30000 --json
+  runhack "bg-follow-$v" commands read "$bgid" --path "$bg_link" --follow --wait-ms 30000 --json
   jq -se '
     ([.[] | select(.type == "command.output" and .payload.stream == "stdout") | .payload.text] | join("")) == "********\n" and
     ([.[] | select(.type == "command.ended") | .payload.outcome] == ["succeeded"]) and
@@ -788,14 +792,14 @@ for v in exec run; do
   # Acceptance or spawn alone cannot prove that cancellation reached it.
   runhack "long-$v" "$v" --detach --json --timeout-ms 30000 web /bin/sh -c 'echo started; exec sleep 45' </dev/null
   bgid=$(jq -er '.data.commandId' "$base/$step.out")
-  runhack "started-$v" commands read "$bgid" --wait-ms 500 --json
+  runhack "started-$v" commands read "$bgid" --path "$bg_link" --wait-ms 500 --json
   for attempt in {1..35}; do
     if jq -se 'any(.[]; .type == "command.output" and .payload.text == "started\n")' "$base/$step.out" >/dev/null; then break; fi
     sleep .2
-    runhack "started-$v-$attempt" commands read "$bgid" --json
+    runhack "started-$v-$attempt" commands read "$bgid" --path "$bg_link" --json
   done
   jq -se 'any(.[]; .type == "command.output" and .payload.text == "started\n")' "$base/$step.out" >/dev/null
-  runhack "cancel-$v" commands cancel "$bgid" --json
+  runhack "cancel-$v" commands cancel "$bgid" --path "$bg_link" --json
   jq -e '.data.outcome == "cancelled" and .data.confirmed.childExited and .data.confirmed.containerProcess == "stopped"' "$base/$step.out" >/dev/null
   runhack "after-$v" commands show "$bgid" --json
   jq -e '.data.ended.outcome == "cancelled"' "$base/$step.out" >/dev/null
@@ -829,6 +833,13 @@ saved_overlay
 life stop down --service web --env default
 saved_overlay
 intent false
+test -z "$(observed)"
+# A stopped service must neither hide an accepted request nor trigger a replay.
+for v in exec run; do
+  original=$(jq -er '.data.commandId' "$base/bg-$v.out")
+  runhack "stopped-reuse-$v" "$v" --path "$bg_link" --detach --request-key "first-$v" --json web /usr/bin/printenv BADGE </dev/null
+  jq -e --arg id "$original" '.data | .reused and .commandId == $id' "$base/$step.out" >/dev/null
+done
 test -z "$(observed)"
 life different up -d web --env default
 saved_overlay

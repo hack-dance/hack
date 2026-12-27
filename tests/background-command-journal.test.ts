@@ -755,6 +755,7 @@ describe("retention", () => {
     await Bun.sleep(5);
     expect(await lstat(due.paths.expired).catch(() => null)).toBeNull();
     const found = await lookupRequest({
+      instanceId: "@base",
       projectRoot: kept.meta.projectRoot,
       requestKey: "kept-key",
       fingerprintInputs: { argv: ["echo", "hi"], service: "api" },
@@ -2084,6 +2085,31 @@ describe("read bounds and run refusals", () => {
 });
 
 describe("request keys before runtime checks", () => {
+  test("a request key cannot return a different journal or instance", async () => {
+    const start = input({ requestKey: "owned" });
+    const accepted = await acceptCommand({ root, input: start });
+    const query = {
+      root,
+      projectRoot: start.projectRoot,
+      instanceId: start.instanceId,
+      requestKey: "owned",
+      fingerprintInputs: start.fingerprintInputs,
+    };
+    for (const changed of [
+      { projectRoot: "/fixture/unrelated" },
+      { instanceId: "other" },
+      { fingerprint: "0".repeat(64) },
+      { requestKey: "other-key" },
+    ]) {
+      await writeFile(
+        accepted.paths.meta,
+        JSON.stringify({ ...accepted.meta, ...changed })
+      );
+      await expectCode(lookupRequest(query), "E_PERMISSION");
+      await expectCode(acceptCommand({ root, input: start }), "E_PERMISSION");
+    }
+  });
+
   test("a retried key is found from caller inputs alone, before any runtime work", async () => {
     const identity = requestIdentity({
       request: { requestKey: "retry", json: true },
@@ -2098,6 +2124,7 @@ describe("request keys before runtime checks", () => {
     });
     expect(
       await lookupRequest({
+        instanceId: "@base",
         root,
         projectRoot: "/fixture/demo",
         requestKey: "retry",
@@ -2109,6 +2136,7 @@ describe("request keys before runtime checks", () => {
       root,
     });
     const found = await lookupRequest({
+      instanceId: "@base",
       root,
       projectRoot: "/fixture/demo",
       requestKey: "retry",
@@ -2117,6 +2145,7 @@ describe("request keys before runtime checks", () => {
     expect(found?.meta.commandId).toBe(accepted.meta.commandId);
     await expectCode(
       lookupRequest({
+        instanceId: "@base",
         root,
         projectRoot: "/fixture/demo",
         requestKey: "retry",

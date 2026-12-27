@@ -25,6 +25,7 @@ import { pruneStore } from "../lib/background-command/store.ts";
 import { emitCliResult, HackCliError, okResult } from "../lib/cli-result.ts";
 import { instanceIdFor } from "./background-command-start.ts";
 import {
+  backgroundProjectRoots,
   resolveEffectiveBranchForCommand,
   resolveProjectForArgs,
 } from "./project.ts";
@@ -131,11 +132,12 @@ async function loadScopedJournal(opts: {
     branchOption: opts.options.branch,
     noticeToStderr: true,
   });
+  const roots = await backgroundProjectRoots(project);
   await pruneStore();
   const journal = await loadJournal({
     commandId: opts.commandId,
     inScope: (meta) =>
-      meta.projectRoot === project.projectRoot &&
+      roots.includes(meta.projectRoot) &&
       meta.instanceId === instanceIdFor(branch),
   }).catch((error: unknown) => {
     if (error instanceof HackCliError && error.code === "E_USAGE") {

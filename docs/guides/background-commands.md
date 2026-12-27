@@ -437,3 +437,9 @@ instance with the same rules as `hack exec` (`--path`, `--project`, `--branch`,
 or the working directory) and report `E_COMMAND_NOT_FOUND` for an id from
 another project or instance, even when that command has expired. When output
 expires, the request's argv and workdir are removed too.
+
+For a detached Compose command, you can use the same checkout symlink
+or its physical directory with `--path`. Both select the same running
+command. Retrying the same request after the service stops returns the
+original command ID without starting the service or repeating the command.
+A different worktree or branch has its own command scope.

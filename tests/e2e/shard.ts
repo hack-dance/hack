@@ -36,7 +36,8 @@ export const DEFAULT_DURATION_HINT_SECONDS = 60;
  * successful runs when durations change. Hints only affect placement.
  */
 export const E2E_DURATION_HINTS_SECONDS: Readonly<Record<string, number>> = {
-  "native-config-networks-ingress": 831,
+  "native-config-networks-foreign-state": 760,
+  "native-config-networks-ingress": 760,
   "native-config-networks-lifecycle": 794,
   "native-config-networks-policy": 748,
   "native-config-compose": 628,

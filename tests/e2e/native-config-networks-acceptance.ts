@@ -1763,6 +1763,7 @@ async function qualifyArtifacts(
 export const NATIVE_NETWORK_FIXTURE_PARTS = [
   "lifecycle",
   "policy",
+  "foreign-state",
   "ingress",
 ] as const;
 export type NativeNetworkFixturePart =
@@ -1775,8 +1776,9 @@ const NATIVE_NETWORK_FIXTURE_SUMMARIES: Readonly<
     "custom bridge DNS/isolation, three worktrees, created recovery, warm reuse, restart and retained data",
   policy:
     "custom bridge disconnected-endpoint and topology refusals and outbound policy changes across three worktrees",
-  ingress:
-    "custom bridge foreign-endpoint and wrong-policy refusals and mixed routed ingress across three worktrees",
+  "foreign-state":
+    "custom bridge foreign-endpoint and wrong-policy refusals across three worktrees",
+  ingress: "custom bridge mixed routed ingress across three worktrees",
 };
 
 /** Actual native-only custom bridge qualification. Requires the root's exclusive Docker slot and exact artifact manifest. */
@@ -2784,7 +2786,7 @@ const nativeNetworkFixture = {
       await markers(primary);
       await continuity();
       ctx.log(
-        "Foreign endpoint and wrong-policy bridge refusals preserved owned state; checking mixed routed ingress"
+        "Foreign endpoint and wrong-policy bridge refusals preserved owned state"
       );
     };
     const ingress = async (): Promise<void> => {
@@ -3001,9 +3003,12 @@ const nativeNetworkFixture = {
           await startCheckouts();
           await policy();
           return;
-        case "ingress":
+        case "foreign-state":
           await startCheckouts();
           await foreignState();
+          return;
+        case "ingress":
+          await startCheckouts();
           await ingress();
           return;
         default:

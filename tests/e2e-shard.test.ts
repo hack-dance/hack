@@ -21,6 +21,7 @@ const defaultNames = selectScenarios({ scenarios: ALL_SCENARIOS }).map(
 const NETWORK_PARTS = [
   "native-config-networks-lifecycle",
   "native-config-networks-policy",
+  "native-config-networks-foreign-state",
   "native-config-networks-ingress",
 ];
 const LONG_SCENARIOS = [

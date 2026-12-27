@@ -55,8 +55,8 @@ the compiler, guest, process lifetime and resource jobs ran as planned.
 each scenario in the lightest shard, longest first, using the checked-in
 duration hints. Every scenario runs in exactly one shard, and
 `tests/e2e-shard.test.ts` proves that for the current list. The custom-network
-qualification runs as three parts (`native-config-networks-lifecycle`,
-`-policy`, `-ingress`), each with its own three-checkout startup and cleanup, so
+qualification runs as four parts (`native-config-networks-lifecycle`,
+`-policy`, `-foreign-state`, `-ingress`), each with its own three-checkout startup and cleanup, so
 the parts land on separate shards. With the current hints, `native-config-compose`
 runs on shard 4 and `native-config-routing` on shard 5.
 Shard 4 also runs `lifecycle-host-process` and

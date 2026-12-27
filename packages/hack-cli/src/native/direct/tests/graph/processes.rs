@@ -27,18 +27,6 @@ fn installed_tmux_process() {
     exercise("mux");
 }
 
-// Keep the writable descriptor out of the multi-threaded test process.
-// A concurrent fork can inherit it until exec, causing ETXTBSY on Linux.
-fn copy_binary(source: &std::path::Path, target: &std::path::Path) {
-    let status = Command::new("/bin/cp")
-        .env_clear()
-        .arg(source)
-        .arg(target)
-        .status()
-        .unwrap();
-    assert!(status.success());
-}
-
 fn exercise(mode: &str) {
     if std::env::var_os(CHILD).is_some() {
         run(mode);

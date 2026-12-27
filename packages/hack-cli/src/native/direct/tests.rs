@@ -136,9 +136,24 @@ fn only_a_matching_boot_plan_and_complete_service_graph_can_report_ready() {
     }
 }
 
+// Keep the writable descriptor out of the multi-threaded test process.
+// A concurrent fork can inherit it until exec, causing ETXTBSY on Linux.
+fn copy_binary(source: &std::path::Path, target: &std::path::Path) {
+    let status = std::process::Command::new("/bin/cp")
+        .env_clear()
+        .arg(source)
+        .arg(target)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 fn respond(root: &Path, script: &str) -> std::path::PathBuf {
     let path = root.join("fake-runtime");
-    fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+    let source = root.join("fake-runtime.source");
+    fs::write(&source, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+    copy_binary(&source, &path);
+    fs::remove_file(source).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     path
 }
@@ -180,7 +195,11 @@ fn an_unconfirmed_service_start_suggests_a_cause_only_after_a_confirmed_stop() {
             held: None,
         };
         let sent: Option<Value> = client.send(&store, &run, call, || Some(()));
-        assert!(sent.is_none() && p.root.join("request").exists());
+        assert!(sent.is_none(), "{action} unexpectedly succeeded");
+        assert!(
+            p.root.join("request").exists(),
+            "{action} did not reach the runtime"
+        );
         if run.direct.phase != phase {
             run.direct.phase = phase;
             run.direct.boot = None;

@@ -73,7 +73,8 @@ jobs:
           path: ${{ runner.temp }}/desktop-assets/
           compression-level: 0
           if-no-files-found: error
-          retention-days: 7
+          # Only `assemble` reads this, and it keeps every file in hack-desktop-*.
+          retention-days: 1
 
   macos-build:
     runs-on: ${{ matrix.os }}
@@ -187,7 +188,8 @@ jobs:
           path: ${{ runner.temp }}/desktop-assets/
           compression-level: 0
           if-no-files-found: error
-          retention-days: 7
+          # Only `assemble` reads this, and it keeps every file in hack-desktop-*.
+          retention-days: 1
 
   assemble:
     needs: [linux, macos-sign]

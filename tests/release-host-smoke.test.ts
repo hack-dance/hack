@@ -165,7 +165,7 @@ test("jobs install Zig before compiling the CLI and its guest helpers", async ()
   }
 });
 
-test("the rehearsal qualifies all publishing hosts and retains packages without release access", async () => {
+test("the rehearsal qualifies all publishing hosts and keeps evidence without release access", async () => {
   const workflow = Bun.YAML.parse(
     await Bun.file(".github/workflows/release-rehearsal.yml").text()
   ) as {
@@ -234,9 +234,23 @@ test("the rehearsal qualifies all publishing hosts and retains packages without 
     "bun scripts/check-release-lifecycle-supervisor.ts dist/release"
   );
   expect(commands).not.toContain("gh release");
-  const upload = rehearsal.steps.at(-1);
-  expect(upload?.uses).toBe("actions/upload-artifact@v4");
-  expect(upload?.with?.path).toContain("dist/release/package-files.txt");
-  expect(upload?.with?.path).toContain("dist/release/package-sha256.txt");
-  expect(upload?.with?.path).toContain("dist/release/source-revision.txt");
+  const [packages, inventory] = rehearsal.steps.slice(-2);
+  // A dispatch or a failed check keeps the archives; a passing PR does not.
+  expect(packages?.uses).toBe("actions/upload-artifact@v4");
+  expect(packages?.if).toBe(
+    "${{ !cancelled() && (github.event_name == 'workflow_dispatch' || failure()) }}"
+  );
+  expect(packages?.with?.path).toBe(
+    "dist/release/hack-*.tar.gz\ndist/release/hack-*install.sh\n"
+  );
+  expect(inventory?.uses).toBe("actions/upload-artifact@v4");
+  expect(inventory?.if).toBeUndefined();
+  expect(inventory?.with?.path).toBe(
+    [
+      "dist/release/package-files.txt",
+      "dist/release/package-sha256.txt",
+      "dist/release/source-revision.txt",
+      "",
+    ].join("\n")
+  );
 });

@@ -164,7 +164,9 @@ jobs:
           name: v5-prerelease-linux-${{ matrix.platform }}-${{ needs.plan.outputs.version }}
           path: ${{ runner.temp }}/prerelease-linux/*
           if-no-files-found: error
-          retention-days: 7
+          # `build` copies these into v5-prerelease-*, which publish downloads.
+          # Three days leave time to rerun a failed `build`.
+          retention-days: 3
 
   build:
     needs: [plan, build-linux]

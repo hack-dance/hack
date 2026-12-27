@@ -22,6 +22,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A new push to a pull request replaces its running rehearsal. Every dispatch
+  # has its own group, so a requested package always finishes.
+  group: release-rehearsal-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     name: Stable package (${{ matrix.target }})
@@ -79,15 +85,28 @@ jobs:
           tar -tzf "$archive" > package-files.txt
           shasum -a 256 "$archive" hack-*install.sh > package-sha256.txt
           git rev-parse HEAD > source-revision.txt
-      - uses: actions/upload-artifact@v4
+      - name: Retain the packages a dispatch asked for or a failed check needs
+        # About 130 MB per host. No job downloads them, so a passing pull
+        # request keeps only the inventory below.
+        if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || failure()) }}
+        uses: actions/upload-artifact@v4
         with:
           name: stable-package-${{ matrix.target }}
-          if-no-files-found: error
-          retention-days: 7
+          if-no-files-found: ignore
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 7 || 3 }}
           compression-level: 0
+          # A rerun of a failed job replaces the archive its first attempt kept.
+          overwrite: true
           path: |
             dist/release/hack-*.tar.gz
             dist/release/hack-*install.sh
+      - name: Retain the package inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-package-inventory-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
             dist/release/package-files.txt
             dist/release/package-sha256.txt
             dist/release/source-revision.txt

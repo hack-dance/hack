@@ -128,6 +128,10 @@ resource implementation, desktop resource files, or Docker inventory test.
 The required `test` fan-in accepts success when enabled and a skip when
 disabled. This job runs independently of the broader Docker suite.
 
+The `build_smoke` output enables the state models and `CLI build smoke`, a Linux
+job that builds the CLI and the release archive. `test` applies the same
+success-or-planned-skip rule to it, and the prerelease check requires it by name.
+
 No PR install script executes while computing scope. The base archive supplies
 the working directory, Bun configuration and dependency lockfile for the policy.
 PR metadata edits do not start CI. After retargeting, push a new revision or

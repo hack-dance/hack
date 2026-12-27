@@ -346,6 +346,8 @@ test("protected PR deferral passes the required fan-in only with successful sele
         LIFETIME_RESULT: "success",
         RESOURCE_ENABLED: outputs.resource_e2e,
         RESOURCE_RESULT: "success",
+        BUILD_ENABLED: outputs.build_smoke,
+        BUILD_RESULT: "success",
         PR_DOCKER_ENABLED: outputs.docker_suite,
         DOCKER_RESULT: docker,
       },

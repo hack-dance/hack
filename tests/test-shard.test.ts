@@ -1099,6 +1099,7 @@ type Workflow = {
         readonly run?: string;
         readonly uses?: string;
         readonly env?: Record<string, string>;
+        readonly with?: Readonly<Record<string, string>>;
       }[];
     }
   >;
@@ -1432,11 +1433,6 @@ describe("hosted test CI fan-in", () => {
     expect(steps[reportIndex]?.if).toBe(
       "matrix.shard == 8 && needs.changes.outputs.defer_macos == 'true'"
     );
-    for (const name of ["Build CLI", "Build release smoke (no tests)"]) {
-      expect(steps.find((step) => step.name === name)?.if).toBe(
-        "matrix.shard == 8 && needs.changes.outputs.build_smoke == 'true'"
-      );
-    }
     const run = steps.find((step) => step.name === "Tests (shard)");
     for (const step of [run, steps[reportIndex]]) {
       expect(step?.env?.HACK_TEST_AUTHORED_MACOS).toBe(
@@ -1462,7 +1458,6 @@ describe("hosted test CI fan-in", () => {
       "bun run turbo:typecheck",
       "bun run privacy:check",
       "bun run turbo:check",
-      "bun run build",
     ]) {
       expect(commands).toContain(command);
     }
@@ -1474,6 +1469,36 @@ describe("hosted test CI fan-in", () => {
         index <= POOLED_MACOS_SHARDS ? "macos" : "linux"
       );
     }
+  });
+
+  test("one gated Linux job builds the CLI and the release archive", async () => {
+    const { jobs } = await ciWorkflow();
+    const smoke = jobs["build-smoke"];
+    expect(smoke?.name).toBe("CLI build smoke");
+    expect(smoke?.needs).toBe("changes");
+    expect(smoke?.if).toBe(
+      "${{ needs.changes.outputs.build_smoke == 'true' }}"
+    );
+    expect(smoke?.["runs-on"]).toBe("ubuntu-latest");
+    const steps = smoke?.steps ?? [];
+    for (const [name, command] of [
+      ["Build CLI", "bun run build"],
+      [
+        "Build release smoke (no tests)",
+        "bun run build:release --skip-tests --no-clean --out=dist/release-ci",
+      ],
+    ]) {
+      const step = steps.find((candidate) => candidate.name === name);
+      expect(step?.run).toBe(command);
+      expect(step?.if).toBeUndefined();
+      expect(
+        jobs["test-shard"]?.steps?.some((candidate) => candidate.name === name)
+      ).toBe(false);
+    }
+    // Read only: the Linux Config compiler job saves this cache.
+    const cache = steps.find((step) => step.with?.kind === "compiler-cli");
+    expect(cache?.with?.save).toBe("manual");
+    expect(CI_JOBS as readonly string[]).toContain("CLI build smoke");
   });
 
   test("the focus job always checks Doctor classifications and scopes the remaining tests", async () => {
@@ -1536,6 +1561,7 @@ describe("hosted test CI fan-in", () => {
       "guest-protocol",
       "resource-e2e",
       "docker-e2e",
+      "build-smoke",
     ]);
     expect(fanIn?.if).toBe("${{ always() }}");
     const gate = fanIn?.steps.find(
@@ -1563,6 +1589,10 @@ describe("hosted test CI fan-in", () => {
     expect(gate?.env?.RESOURCE_RESULT).toBe("${{ needs.resource-e2e.result }}");
     expect(gate?.env?.RESOURCE_ENABLED).toBe(
       "${{ needs.changes.outputs.resource_e2e }}"
+    );
+    expect(gate?.env?.BUILD_RESULT).toBe("${{ needs.build-smoke.result }}");
+    expect(gate?.env?.BUILD_ENABLED).toBe(
+      "${{ needs.changes.outputs.build_smoke }}"
     );
     expect(gate?.env?.PR_DOCKER_ENABLED).toBe(
       "${{ github.event_name == 'pull_request' && needs.changes.outputs.docker_suite == 'true' }}"
@@ -1614,6 +1644,8 @@ describe("hosted test CI fan-in", () => {
           LIFETIME_RESULT: "skipped",
           RESOURCE_ENABLED: "false",
           RESOURCE_RESULT: "skipped",
+          BUILD_ENABLED: "false",
+          BUILD_RESULT: "skipped",
           PR_DOCKER_ENABLED: "false",
         },
         stdout: "ignore",
@@ -1635,7 +1667,13 @@ describe("hosted test CI fan-in", () => {
       ["false", "success", 1],
       ["", "skipped", 1],
     ] as const) {
-      for (const job of ["GUEST", "LIFETIME", "COMPILER", "RESOURCE"]) {
+      for (const job of [
+        "GUEST",
+        "LIFETIME",
+        "COMPILER",
+        "RESOURCE",
+        "BUILD",
+      ]) {
         const run = Bun.spawnSync(["bash", "-e", "-u", "-c", gate.run], {
           env: {
             PR_DRAFT: "false",
@@ -1652,6 +1690,8 @@ describe("hosted test CI fan-in", () => {
             RESOURCE_RESULT: "skipped",
             COMPILER_ENABLED: "false",
             COMPILER_RESULT: "skipped",
+            BUILD_ENABLED: "false",
+            BUILD_RESULT: "skipped",
             PR_DOCKER_ENABLED: "false",
             [`${job}_ENABLED`]: enabled,
             [`${job}_RESULT`]: result,

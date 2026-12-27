@@ -14,7 +14,6 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { connect, createServer, type Server, type Socket } from "node:net";
-import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
   listenPublishedUnixSocket,
@@ -37,7 +36,8 @@ afterEach(async () => {
 });
 
 async function privateDirectory(): Promise<string> {
-  const directory = await mkdtemp(join(await realpath(tmpdir()), "hk-usp-"));
+  // A long TMPDIR can exceed sun_path before the test adds its padding.
+  const directory = await mkdtemp(join(await realpath("/tmp"), "hk-usp-"));
   await chmod(directory, 0o700);
   directories.push(directory);
   return directory;

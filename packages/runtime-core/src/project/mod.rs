@@ -10,6 +10,7 @@ mod generated;
 mod hostname_change;
 pub mod inputs;
 pub mod live_source;
+pub mod localhost;
 #[cfg(feature = "native-config-plan")]
 pub mod native;
 pub(crate) mod private_files;
@@ -290,11 +291,37 @@ pub struct DependencyCachePlan {
     pub bootstrap: bool,
 }
 /// Public local HTTPS declarations; publication still requires a healthy owned endpoint.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingPlan {
+    /// A qualified project origin already present in, or immediately below,
+    /// a declared site. Older plans omit this disambiguation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_host: Option<String>,
     pub hostnames: Vec<String>,
     pub port: u16,
+}
+
+// Resource replay compares the mandatory sites and target. Discovery
+// metadata is derived from those sites and the already bound Compose bytes.
+// Older receipts without it must still match their original execution.
+impl PartialEq for RoutingPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.hostnames == other.hostnames && self.port == other.port
+    }
+}
+
+/// Only graph journals need the extra hint. Keep service plan fingerprints,
+/// live-source contracts and public review output byte-compatible.
+fn reviewed_routing<S: serde::Serializer>(
+    route: &Option<RoutingPlan>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut reviewed = route.clone();
+    if let Some(route) = &mut reviewed {
+        route.project_host = None;
+    }
+    reviewed.serialize(serializer)
 }
 
 /// A service's reviewed `x-hack-amd64-emulation` policy. The value is part of the plan, so
@@ -356,7 +383,11 @@ pub struct ServicePlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amd64_emulation: Option<Amd64Emulation>,
     pub labels: BTreeMap<String, RedactedText>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "reviewed_routing"
+    )]
     pub routing: Option<RoutingPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dependency_cache: Option<DependencyCachePlan>,
@@ -576,12 +607,37 @@ fn plan_input(
         .values()
         .flat_map(|service| service.environment_files.iter().cloned())
         .collect::<std::collections::BTreeSet<_>>();
-    if bytes != original.as_slice() {
+    let original_doc = (bytes != original.as_slice())
+        .then(|| yaml::parse(&original))
+        .transpose()?;
+    for (key, service) in &mut data.services {
+        if let Some(route) = &mut service.routing {
+            // User-declared overrides are workload data, never evidence of
+            // the project name selected by the frontend.
+            let generated = original_doc
+                .as_ref()
+                .and_then(|doc| doc.get("services")?.get(key))
+                .is_some_and(|original| {
+                    !compose::routing::declares_dev_host(original.get("environment"))
+                });
+            if !generated
+                || options.branch.is_some_and(|branch| {
+                    !route
+                        .project_host
+                        .as_ref()
+                        .is_some_and(|host| host.starts_with(&format!("{branch}.")))
+                })
+            {
+                route.project_host = None;
+            }
+        }
+    }
+    if let Some(original_doc) = original_doc {
         data.original_compose_sha256 = Some(format!("{:x}", crate::Hex(Sha256::digest(&original))));
         data.original_environment_files = compose::original_environment_files(
             source,
             path.parent().expect("compose parent"),
-            &original,
+            &original_doc,
         )?
         .difference(&environment_files)
         .cloned()

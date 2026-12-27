@@ -296,7 +296,26 @@ fn a_missing_grant_and_pool_settings_are_reported() {
 }
 
 #[test]
-fn settings_that_need_the_pool_or_https_are_refusals() {
+fn direct_watchers_do_not_require_the_pool() {
+    let f = fixture();
+    for mode in ["on", "off", "auto"] {
+        let data = report(
+            &f,
+            command(&f, &["--json"])
+                .env("HACK_NATIVE_HOT_RELOAD", mode)
+                .env("HACK_NATIVE_HOT_RELOAD_SKIP", "dist,/src/generated"),
+        );
+        let features = row(&data, "compose backend features");
+        assert_eq!(features["status"], "ok", "{mode}: {features}");
+        assert_eq!(
+            features["composeBackend"],
+            json!({"features":[],"reviewed":true})
+        );
+    }
+}
+
+#[test]
+fn invalid_watchers_and_settings_that_need_the_pool_or_https_are_refusals() {
     let f = fixture();
     let refusals = |key: &str, value: &str| {
         let data = report(&f, command(&f, &["--json"]).env(key, value));
@@ -306,15 +325,25 @@ fn settings_that_need_the_pool_or_https_are_refusals() {
         features["composeBackend"].clone()
     };
     for (key, value) in [
-        ("HACK_NATIVE_HOT_RELOAD", "on"),
-        ("HACK_NATIVE_ALLOW_HOSTS", "canary.example.com"),
+        ("HACK_NATIVE_HOT_RELOAD", "canary"),
+        ("HACK_NATIVE_HOT_RELOAD_SKIP", "../canary"),
     ] {
+        let data = report(&f, command(&f, &["--json"]).env(key, value));
+        let features = row(&data, "compose backend features");
+        assert_eq!(features["status"], "warn", "{key}");
+        assert_eq!(features["composeBackend"]["reviewed"], false, "{key}");
         assert_eq!(
-            refusals(key, value)["nativeUpRefusals"],
-            json!(["native_settings"]),
+            features["composeBackend"]["nativeUpRefusals"],
+            json!(["native_settings_invalid"]),
             "{key}"
         );
+        assert!(detail(&data, "compose backend features").contains(key));
+        assert!(!data.to_string().contains("canary"), "{key}");
     }
+    assert_eq!(
+        refusals("HACK_NATIVE_ALLOW_HOSTS", "canary.example.com")["nativeUpRefusals"],
+        json!(["native_settings"])
+    );
     // An unreadable setting hides the per-service rules. The pool's findings
     // for the same declarations must not take their place.
     compose(

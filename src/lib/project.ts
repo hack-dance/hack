@@ -46,6 +46,8 @@ export type ProjectDirName =
 
 export interface ProjectContext {
   readonly projectRoot: string;
+  /** A launch through a symlink keeps its original name. Never use this path for I/O. */
+  readonly selectedRoot?: string;
   readonly projectDirName: ProjectDirName;
   readonly projectDir: string;
   readonly composeFile: string;

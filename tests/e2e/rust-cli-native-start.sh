@@ -133,8 +133,9 @@ fi
 case "$1" in
   container|network|volume)
    case "$2" in ls|inspect)
+     mode=$(cat /tmp/mode)
      if [ "$1 $2" = "container ls" ];then
-       case "$(cat /tmp/mode)" in
+       case "$mode" in
          late-[1-6])
            # Each ownership check compares two listings. Inject a
            # malformed response at one edge after the only removal.
@@ -147,6 +148,24 @@ case "$1" in
        esac
      fi
      echo "$1 $2" >>/tmp/actions
+     # Faults apply only to observations after the single Compose mutation.
+     case "$mode" in
+       read-*)
+         if grep -qx "compose up" /tmp/actions;then
+           stalls=$(grep -cx stall /tmp/actions || :)
+           case "$mode:$1 $2:$stalls" in
+             "read-once:network ls:0"|"read-twice:container inspect:"[01]|\
+             "read-always:container inspect:"*|"read-drift:container inspect:0"|\
+             "read-cancel:container inspect:0")
+               echo stall >>/tmp/actions
+               exec sleep 45;;
+             "read-drift:container inspect:1")
+               sed 's/"owner":"[^"]*"/"owner":"foreign"/' /tmp/container-inspect
+               exit 0;;
+             "read-fail:container inspect:0") exit 1;;
+           esac
+         fi;;
+     esac
      if [ "$1" = volume ] || [ -f /tmp/stopped ];then exit 0;fi
      if [ -f "/tmp/$1-$2" ]; then cat "/tmp/$1-$2";fi
      exit 0;;
@@ -502,10 +521,49 @@ function verify(receipt) {
   check(service.environment.LITERAL === "vend-$$DOLLAR", "escaping");
 }
 
+// A stale generation can outlive the deadline between polls or during
+// a read. Check the exact refusal at that boundary and the same saved state.
+function checkStaleRestart(who, prior, receipt, rc, error, events) {
+  const observed = events.slice(events.indexOf("compose up") + 1);
+  const inspect = observed.indexOf("container inspect");
+  const second = observed.indexOf("container inspect", inspect + 1);
+  const network = observed.indexOf("network inspect", second + 1);
+  const recheck = observed.indexOf("container ls", network + 1);
+  check(
+    rc === 1 && !receipt.stopped && receipt.pending?.operation === "restart" &&
+    receipt.pending.generationId && receipt.pending.generationId !== prior &&
+    receipt.current?.generationId === prior &&
+    read("/tmp/container-inspect").generation === prior &&
+    inspect > 0 && observed.slice(0, inspect).includes("container ls") &&
+    second > inspect && observed.slice(inspect + 1, second).includes("network inspect") &&
+    network > second && recheck > network &&
+    observed.slice(recheck, recheck + 3).join() === "container ls,volume ls,network ls",
+    who + " stale inventory or generation changed",
+  );
+  if (error?.code === "E_STARTUP_INCOMPLETE") {
+    check(
+      error.detail === undefined &&
+      error.message === "Native Compose execution is incomplete; inspect saved state and use explicit owned stop recovery before retrying.",
+      who + " incomplete restart",
+    );
+    return;
+  }
+  const refusal = error?.detail?.native_compose_effect_refusal;
+  check(
+    error?.code === "E_RECOVERY_REQUIRED" &&
+    refusal?.stage === "compose-readiness" && refusal.reason === "probe-timeout" &&
+    (refusal.read === undefined || ["container ls", "container inspect",
+      "volume ls", "network ls", "network inspect"].includes(refusal.read)),
+    who + " stale restart timeout",
+  );
+}
+
 async function run(who, step, mode = "ok") {
+  const prior = mode === "old" ? state().current.generationId : null;
   if (existsSync("/tmp/different")) unlinkSync("/tmp/different");
   writeFileSync("/tmp/actions", "");
   writeFileSync("/tmp/mode", mode);
+  const readFault = mode.startsWith("read-");
   const start = step.startsWith("up") || step.startsWith("restart");
   const flags = start ? ["--profile", "dev", "--env", "qa"] : [];
   const child = Bun.spawn(
@@ -521,19 +579,19 @@ async function run(who, step, mode = "ok") {
       env: {
         ...process.env,
         HACK_RUNTIME_BACKEND: "compose",
-        HACK_COMPOSE_STARTUP_TIMEOUT_MS: mode === "old" ? "2500" : "16000",
+        HACK_COMPOSE_STARTUP_TIMEOUT_MS: readFault ? "6000" : mode === "old" ? "2500" : "16000",
       },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
     },
   );
-  if (mode === "wait" || mode === "bwait") {
+  if (mode === "wait" || mode === "bwait" || mode === "read-cancel") {
     for (
       let n = 0;
       n < 400 &&
       !readFileSync("/tmp/actions", "utf8").includes(
-        mode === "bwait" ? "build" : "compose up",
+        mode === "read-cancel" ? "stall" : mode === "bwait" ? "build" : "compose up",
       );
       ++n
     ) {
@@ -569,6 +627,61 @@ async function run(who, step, mode = "ok") {
   ].filter(Boolean)) {
     check(!(out + err).includes(value), "private input in diagnostics");
   }
+  if (readFault) {
+    const prefix = "Native Compose readiness retry: ";
+    const retries = err.split("\n").filter((line) => line.startsWith(prefix))
+      .map((line) => JSON.parse(line.slice(prefix.length)));
+    const stalls = events.flatMap((name, i) => name === "stall" ? [i] : []);
+    const expected = {
+      "read-once": 1, "read-twice": 2, "read-always": 3,
+      "read-drift": 1, "read-cancel": 1, "read-fail": 0,
+    }[mode];
+    check(calls.join() === "compose up" && stalls.length === expected, who + " " + mode + " stalled reads");
+    check(retries.length === (mode === "read-cancel" ? 0 : Math.min(expected, 2)), who + " " + mode + " retries");
+    let remaining = 6000;
+    for (const [i, retry] of retries.entries()) {
+      const list = mode === "read-once";
+      check(retry.attempt === i && retry.duration_ms > 0 &&
+        retry.remaining_ms > 0 && retry.remaining_ms < remaining &&
+        retry.read === (list ? "network ls" : "container inspect"),
+        who + " " + mode + " read facts");
+      check(list ? !retry.targets && !retry.target_count :
+        retry.target_count === 1 && retry.targets.join() === "c".repeat(12), "bounded targets");
+      check(events[stalls[i] + 1] === "container ls", who + " did not reacquire inventory");
+      remaining = retry.remaining_ms;
+    }
+    if (mode === "read-cancel") {
+      // The reference reports an uncertain mutation as a JSON error. The Rust
+      // CLI returns the signal status. Neither may claim success or start again.
+      if (who === "ref") {
+        const error = JSON.parse(out).error;
+        check(rc === 1 && error.code === "E_CONFIG_INVALID" &&
+          error.message.startsWith("Native Compose operation has an uncertain outcome;"),
+          "reference cancellation did not report an uncertain start");
+      } else {
+        check(rc === 143 && out === "", "Rust cancellation lost the signal status");
+      }
+      check(receipt.pending?.operation === "up" && stalls[0] === events.length - 1,
+        who + " cancelled read replayed");
+      return;
+    }
+    if (mode === "read-always") {
+      const error = JSON.parse(out).error;
+      const info = error?.detail?.native_compose_effect_refusal;
+      check(rc === 1 && receipt.pending?.operation === "up" &&
+        error.code === "E_RECOVERY_REQUIRED" && info?.stage === "compose-readiness" &&
+        info.reason === "probe-timeout" && info.attempt === 2 &&
+        info.read === "container inspect" && info.target_count === 1 &&
+        info.targets.join() === "c".repeat(12) && info.duration_ms > 0 &&
+        info.remaining_ms >= 0 && info.remaining_ms < remaining,
+        who + " readiness recovery details");
+    } else if (mode === "read-drift" || mode === "read-fail") {
+      check(rc === 1 && receipt.pending?.operation === "up" &&
+        JSON.parse(out).error.code === "E_CONFIG_INVALID", "read failed closed");
+    } else {
+      check(rc === 0, who + " did not recover a stalled read");
+    }
+  }
   if (mode === "wait") {
     check(
       rc === 143 &&
@@ -598,10 +711,14 @@ async function run(who, step, mode = "ok") {
     check(calls.join() === "compose up", "missing action");
     verify(receipt);
   }
+  if (mode === "old") {
+    check(calls.join() === "compose up", "stale restart dispatched more than once");
+    checkStaleRestart(who, prior, receipt, rc, result.error, events);
+  }
   return {
     rc,
     calls,
-    error: result.error,
+    error: mode === "old" ? "stale generation" : result.error,
     pending: receipt.pending?.operation,
     stopped: receipt.stopped,
     current: !!receipt.current,
@@ -994,6 +1111,17 @@ writeFileSync(location, before);
 await oneoff("rust", "wait");
 check(!(await run("ref", "down --recover")).rc, "reference run recovery");
 
+for (const who of ["ref", "rust"]) {
+  for (const fault of ["read-once", "read-twice", "read-always", "read-drift", "read-fail", "read-cancel"]) {
+    await run(who, "up -d", fault);
+    if (state().pending) {
+      const retry = await run(who, "up -d");
+      check(retry.rc === 1 && !retry.calls.length, who + " pending start replayed");
+    }
+    const stop = await run(who, "down --recover");
+    check(!stop.rc && stop.stopped && !stop.pending, who + " recovery " + fault);
+  }
+}
 await run("rust", "up -d --wait");
 const first = state().current.generationId;
 await run("ref", "up -d");
@@ -1022,7 +1150,12 @@ for (const mode of ["fail", "old", "edit", "switch"]) {
       "down --recover",
       "down --remove-data --yes",
     ]) {
+      const replay = step === "up -d" && state().pending?.operation === "restart";
       const result = await run(who, step, step === "restart" ? mode : "ok");
+      if (replay) {
+        check(result.rc === 1 && result.pending === "restart" &&
+          !result.calls.length, who + " pending restart replayed");
+      }
       if (step === "restart") {
         check(
           result.rc === 1 &&

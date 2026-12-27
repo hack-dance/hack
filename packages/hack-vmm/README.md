@@ -1,6 +1,8 @@
 # `hack-vmm`
 
-Hack-owned VMM crate for Hack v5.1 (`libkrun` FFI loader, typed VM configuration, live control-socket client, pure-Rust `newc` CPIO initramfs builder, elastic live memory return controller, and idle freeze/thaw power controller).
+Hack v5.1 uses this crate to load `libkrun`, configure VMs, build initramfs
+archives and run machines and stacks. The crate also contains memory and power
+policies exercised by tests.
 
 For real Linux x86_64 KVM setup, measured component boundaries and remaining CLI
 integration gaps, see the [Linux development runbook](../../docs/native/linux-kvm.md).
@@ -12,11 +14,11 @@ integration gaps, see the [Linux development runbook](../../docs/native/linux-kv
 | `src/krun.rs` | `KrunApi` trait wrapping the core `libkrun` C ABI plus optional elastic/control/snapshot extensions (`krun_set_control_socket`, `krun_set_live_resize`, `krun_get_guest_ram`, `krun_set_snapshot`), `DlopenKrunApi` dynamic loader using `libc::dlopen`/`dlsym`/`dlclose`, ABI symbol inspector, and deterministic `MockKrunApi` for host unit tests. |
 | `src/config.rs` | Typed `VmConfig`, `VmmBuilder`, strict boundary validation, `UmaskGuard` (`0o077`), `evaluate_boot_readiness` dry-run feature check, and `VmmLauncher::configure` with RAII context cleanup (`krun_free_ctx` on any error). |
 | `src/host.rs` | The supported host table, guest CPU and image platform selection, KVM access, and the agent's ELF and reported architecture checks (`hack-vmm host-check`). |
-| `src/control_client.rs` | Bounded, timeout-guarded `libkrun` control-socket client (`ControlTransport` trait, `UnixControlClient` / `ControlSocketClient` supporting newline-delimited JSON and HTTP-over-Unix, and deterministic `MockControlClient`) for `resize_memory_mib`, `resize_vcpus`, `query_memory_mib`, `pause`, `resume`, and `snapshot`. |
+| `src/control_client.rs` | Bounded Unix socket client for the pinned `libkrun` text protocol. Custom transports and `MockControlClient` exercise the wider `ControlTransport` contract. |
 | `src/initramfs.rs` | Pure-Rust SVR4 `070701` `newc` CPIO initramfs builder (`InitramfsBuilder`, `build_agent_initramfs`), deterministic gzip compression (`.cpio.gz` with `mtime = 0`), atomic temp-file + `sync_all` + rename publication, FIPS 180-4 SHA-256 reporting, and strict archive verifier (`verify_newc_cpio`). |
-| `src/memory_controller.rs` | Pure deterministic `MemoryController` state machine consuming `hack-vm-protocol` v2 `CAP_MEMORY` telemetry + host memory pressure (with macOS Mach `host_statistics64` / `vm_statistics64` sampler). |
-| `src/power.rs` | Pure deterministic `PowerController` managing `Running -> Quiescing -> Frozen -> Thawing { sync_clock_ns } -> Running` with `CAP_POWER` `SyncClock` on wake. |
-| `src/supervisor.rs` | End-to-end `VmmSupervisor` orchestrating all six `hack-vm-protocol` v2 capabilities (`CAP_BOOTSTRAP`, `CAP_SOCKETS`, `CAP_DAEMON`, `CAP_MEMORY`, `CAP_FS_NOTIFY`, `CAP_POWER`) over a live `Session` and automatically dispatching live `ControlTransport` resize/pause/resume/snapshot operations. |
+| `src/memory_controller.rs` | `MemoryController` computes reclaim, memory and vCPU actions from guest telemetry and host pressure in tests. |
+| `src/power.rs` | `PowerController` models idle freeze, thaw and clock sync in tests. |
+| `src/supervisor.rs` | `VmmSupervisor` exercises both policies with a guest session and an optional control transport in tests. |
 | `src/main.rs` | `hack-vmm` CLI (`version`, `inspect-abi`, `validate-config`, `build-initramfs`, `boot [--dry-run]`). |
 
 ## Key Invariants
@@ -27,9 +29,29 @@ integration gaps, see the [Linux development runbook](../../docs/native/linux-kv
 - `DlopenKrunApi` owns its `dlopen` handle in an RAII `DlHandle` guard (`dlclose` on drop) and validates all 13 required core `krun_*` symbols at load time. Optional elastic/control/snapshot symbols (`krun_set_control_socket`, `krun_set_live_resize`, `krun_get_guest_ram`, `krun_set_snapshot`) are resolved dynamically via `dlsym`, cleanly skipped when absent on older `libkrun` builds, and surfaced via `inspect_symbols(&self)`.
 - `VmmLauncher::configure_context` validates `VmConfig` before allocating a context, and wraps the allocated `ctx_id` in an RAII `KrunContext` guard that frees `ctx_id` (and releases any duplicated console descriptors) automatically on drop if any subsequent configuration, console setup, or `krun_start_enter` call fails.
 
-### 2. Bounded Live `libkrun` Control Socket
-- `UnixControlClient` (`ControlSocketClient`) enforces socket path validation (`<= 103` bytes on macOS), checked monotonic wall-clock deadlines covering non-blocking `connect` plus writes and reads, and strict response byte caps (`64 KiB` default, `4 MiB` ceiling) across both `JsonLines` and `HttpOverUnix` framing.
-- `VmmSupervisor` accepts an optional `ControlTransport` (via `with_control_transport` or per-call `*_with_control(..., Option<&dyn ControlTransport>, ...)`) and dispatches `resize_memory_mib` / `resize_vcpus` on `AdjustBalloon` / `ScaleVcpus` and `pause` / `resume` on `Frozen` / `Thawing` transitions alongside guest `CAP_MEMORY` / `CAP_POWER` RPCs.
+### 2. Bounded libkrun control socket
+
+`UnixControlClient` (also named `ControlSocketClient`) defaults to the
+[provider pinned in the build recipe](../runtime-core/provider-patches/hack-vmm.json).
+It sends one plain text command per connection. Each command and reply ends in
+LF. The provider closes the connection after replying. One deadline covers
+connect, write and read (five seconds by default). The response limit defaults
+to 64 KiB with a 4 MiB ceiling. A timeout leaves the outcome unknown.
+
+| Method | Request | Required success reply |
+| --- | --- | --- |
+| `pause()` | `PAUSE` | `OK paused` |
+| `resume()` | `RESUME` | `OK running` |
+| `set_balloon_mib(n)` | `BALLOON n` | `OK balloon target n MiB` |
+| `query_balloon_mib()` | `BALLOON` | `OK target=n actual=m` |
+
+Balloon sizes describe inflation in MiB. Zero requests full deflation.
+The guest's actual inflation can lag the acknowledged target. Neither value
+measures active guest RAM. The client rejects active-memory resize and query,
+online vCPU resize and snapshot requests before connecting. The provider's
+prototype growth commands require guest cooperation, and `SAVE` can leave a
+VM paused. JSON lines and HTTP over Unix require explicit selection for
+custom peers. The client never retries in another format.
 
 ### 3. Pure-Rust Deterministic `newc` CPIO Initramfs
 - Zero external tools (`cpio`, `gzip`, `find`) are invoked.
@@ -41,15 +63,25 @@ integration gaps, see the [Linux development runbook](../../docs/native/linux-kv
 - Strict boundary validation rejects empty tags/paths/IDs, `initial_memory_mib > max_memory_mib`, `initial_vcpus > max_vcpus`, duplicate disk IDs / share tags / vsock ports, reserved vsock port `0`, and Unix socket paths (`vsock_ports` and `control_socket`) exceeding macOS's `103`-byte `sockaddr_un.sun_path` limit.
 - `VmmLauncher::configure` never walks VirtioFS host directories before boot; shares are validated as strings and registered directly with `krun_add_virtiofs`.
 
-### 5. Live Memory Return & 15-Second Quiet-Grace Debounce
-- After `active_workloads` drops to `0` under `HostMemoryPressure::Normal`, `MemoryController` enforces a 15-second (`15_000 ms`) quiet-grace debounce so immediate warm restarts keep the guest's hot page cache intact. Returning `active_workloads > 0` before 15s cancels the grace window cleanly.
-- Once quiet grace expires under `Normal` host pressure: emits page-cache-only `Reclaim { sync_first: false, drop_caches: 1, compact: true }` and inflates the virtio-balloon toward the `256 MiB` active idle floor.
-- Under `Warn` or `Critical` host pressure: immediately bypasses quiet grace and escalates to `Reclaim { sync_first: true, drop_caches: 3, compact: true }` plus aggressive balloon inflation.
-- Under active workload pressure (`psi_some_avg10_x100 >= 500`, `psi_full_avg10_x100 > 0`, or `available_kib` below watermark): immediately deflates the balloon in `512 MiB` steps up to `max_memory_mib` and scales online vCPUs up to `max_vcpus`.
+### 5. Memory policy in tests
 
-### 6. Freeze / Thaw & Post-Thaw Clock Sync
-- After continuous `0` active workloads for `idle_freeze_delay_ms` (default `60_000 ms`), `PowerController` transitions `Running -> Quiescing -> Frozen`.
-- Incoming socket activity (`on_socket_activity`) while `Frozen` transitions immediately to `Thawing { sync_clock_ns }` and emits `ThawVcpus` followed by `SyncClock { host_unix_ns }` (`hack-vm-protocol` v2 `CAP_POWER`).
+The machine and stack builders set initial and maximum RAM to the same
+configured size. Neither runner starts `VmmSupervisor` or its controllers.
+The direct stack runner uses a separate `HINT_FREE` exchange to ask the guest
+to release free pages. That sweep does not set a balloon target.
+
+In tests, `MemoryController` waits 15 seconds after workloads stop under normal
+host pressure before requesting reclaim. Higher pressure can bypass the wait.
+The supervisor passes an **active memory** target to its transport. The test
+peers implement that contract. Sending the same number as a balloon target
+would reverse the intended direction of the adjustment.
+
+### 6. Power policy in tests
+
+`PowerController` models quiescing and freezing after an idle delay (60 seconds
+by default), then thawing and syncing the guest clock on socket activity.
+Tests drive those transitions and acknowledgements explicitly. The machine
+and stack runners do not automatically pause idle VMs through this policy.
 
 ### 7. Per-boot guest agent
 

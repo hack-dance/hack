@@ -149,12 +149,12 @@ All events have type start/log/error/end, ts:string (ISO), session:string. Pane 
 
 ## Native support limits
 
-Stable v4.3.1 runs Compose only. The separate v5.0.0-next.38 launcher
-`"$HOME/.hack-next/bin/hack-next"` selects native on Apple Silicon unless
-you set `HACK_RUNTIME_BACKEND=compose`. Linux uses Compose. Standard v5
-builds with [automatic selection](../install.md#check-the-selected-engine)
-prefer native on eligible Apple Silicon Macs, respect explicit engine
-choices and preserve Compose data. See [Try native](../native/start.md).
+Stable v4.3.1 runs Compose only. The .39 manager and bundle support
+[project selection](../native/install.md#project-selection-in-newer-builds) on Apple
+Silicon. Explicit settings take precedence. Existing Compose data stays
+on Compose by default. Check the selection in your checkout with
+`"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`.
+The Linux prerelease uses Compose only. See [Try native](../native/start.md).
 
 A listed flag is not proof of native admission. Authored native projects need the native backend selected and a prepared native runtime and home. The authored frontend admits whole-project up (foreground, or detached with `-d`, `--detach` or `--json`), whole-project restart (foreground, or detached with `--json`), owner-mediated down and explicit bounded recovery (each plain or with `--json`), saved-run ps, finite service logs with no-follow, noninteractive service exec and one-off run at source level. Restart refuses `--detach`; up and restart refuse service subsets. A detached up of an authored project that is already running and ready exits 0 with the same already-running result as a Compose-file project (JSON `data.alreadyRunning: true`); with `--env` or `--profile` it needs the selection the run started with, and a different or unrecorded selection refuses with `E_STARTUP_INCOMPLETE`. After a completed `down --recover`, ps reports `not_started` and exits 0. Refusals use two codes: a command form no native project accepts is `E_USAGE`, and a well-formed command authored projects do not support yet is `E_NATIVE_PROJECT_UNSUPPORTED`; the authored-command reference lists both per command. Source, storage, routing, network and lifecycle admission is bounded by [Native authored commands](../../reference/native-authored-commands.md). This is preview support, not Compose parity.
 

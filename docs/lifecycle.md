@@ -14,6 +14,9 @@ project, Hack stops the remaining containers by ID and checks again before
 exiting with code 130. A targeted `hack up web` only stops `web`. A second Ctrl-C
 requests a forced stop. If Hack cannot confirm shutdown, it warns you to check
 `hack ps`. Lifecycle process cleanup runs after Compose settles.
+On macOS, a long `TMPDIR` can prevent Docker from opening its Compose signal
+socket. When the socket path exceeds 103 bytes, Hack sends the interrupt to
+the isolated Docker process group. It leaves the project's environment intact.
 Use `hack down` to stop a detached `hack up -d` instance.
 Repeated interrupts during lifecycle cleanup wait for that cleanup to finish.
 An interrupted foreground start reports cancellation rather than a Compose startup

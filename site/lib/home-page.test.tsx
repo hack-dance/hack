@@ -52,14 +52,14 @@ function extractCssVar(block: string, name: string): string {
   return match[1];
 }
 
-test("homepage distinguishes stable v4.3.1 from candidate v5.0.0-next.38 and omits unverified claims", async () => {
+test("homepage distinguishes stable v4.3.1 from candidate v5.0.0-next.39 and omits unverified claims", async () => {
   const { default: Home } = await import("../app/page");
   const html = renderToStaticMarkup(createElement(Home));
   const visibleText = html.replace(htmlTags, "");
 
   // Stable and candidate paths stay distinct and current.
   expect(html).toContain("releases/tag/v4.3.1");
-  expect(html).toContain("releases/tag/v5.0.0-next.38");
+  expect(html).toContain("releases/tag/v5.0.0-next.39");
   expect(visibleText).toContain("brew install hack-dance/tap/hack");
   expect(html).not.toContain("hack-next-install.sh");
   expect(html).not.toContain("v5.0.0-next.36");

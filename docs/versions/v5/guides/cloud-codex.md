@@ -60,7 +60,7 @@ set -eu
 export HACK_NO_INTERACTIVE=1
 repo=$(pwd -P)
 tools="$(dirname "$repo")/.$(basename "$repo")-tools"
-hack_version=5.0.0-next.38
+hack_version=5.0.0-next.39
 hack="$tools/hack-next/bin/hack-next"
 mkdir -p "$tools"
 
@@ -71,10 +71,10 @@ else
   # The installer is checked against the release's INSTALLER-SHA256SUMS; it
   # then checks the manager it downloads and the bundle against their digests.
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.39/hack-next-install.sh \
     --output "$tmp/hack-next-install.sh"
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/INSTALLER-SHA256SUMS \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.39/INSTALLER-SHA256SUMS \
     --output "$tmp/INSTALLER-SHA256SUMS"
   (cd "$tmp" && grep ' hack-next-install.sh$' INSTALLER-SHA256SUMS | sha256sum --check --quiet)
   sh "$tmp/hack-next-install.sh" --root "$tools/hack-next"
@@ -105,8 +105,8 @@ install it from the npm registry (`@oven/bun-linux-<arch>`), which the preset
 allows, rather than from `bun.sh`, which it does not.
 
 If an environment accepts a custom base image, use
-`ghcr.io/hack-dance/hack:next-slim` (or `hackdance/hack:next-slim`, moving to
-`:slim` at v5.0.0) instead of running the installer on every setup. See
+`hackdance/hack:next-slim` from Docker Hub (`:slim` at v5.0.0) to avoid
+running the installer on every setup. See
 [Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
 
 - **Start skill:** keep the startup instructions in the repository's
@@ -213,8 +213,15 @@ The channel under `/workspace/.<repo>-tools/hack-next` records its directory's
 identity. If republishing or restoring an image gives that directory a new
 device or inode, `hack-next` refuses the installation receipt
 (`Foreign or malformed installation receipt...`), and offline tasks cannot
-reinstall it. If tasks show that refusal, republish the environment so the
-Install script runs again.
+reinstall it. Preserve the old directory. Republish from a fresh workspace so
+the Install script creates a new channel. Reusing the rejected directory
+will fail again. Do not edit the receipt.
+
+If the existing channel still works but reports .38, the setup script cannot
+replace its manager by reinstalling .39. Use a fresh workspace or follow the
+[manager replacement instructions](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#rollback-recovery-and-replacing-the-manager)
+with the channel path above. Verify `hack-next --version` before publishing
+the environment.
 
 ## Docker
 

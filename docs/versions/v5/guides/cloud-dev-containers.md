@@ -60,7 +60,7 @@ hack="$HOME/.hack-next/bin/hack-next"
 if ! "$hack" --version >/dev/null 2>&1; then
   tmp=$(mktemp -d)
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.39/hack-next-install.sh \
     --output "$tmp/hack-next-install.sh"
   sh "$tmp/hack-next-install.sh"
   rm -rf "$tmp"
@@ -98,8 +98,8 @@ case "$code" in 000|502|503|504) echo "hack: https://$host did not answer (HTTP 
 echo "hack: https://$host answers (HTTP $code)"
 ```
 
-Do not install Hack in a Dockerfile or an image feature: a `~/.hack-next`
-built into an image layer is refused when the container starts.
+Run the channel installer after the container is created. A `~/.hack-next`
+installation baked into an image layer fails its receipt check at startup.
 
 The key is not in the files. In Codespaces, add `HACK_ENV_SECRET_KEY` as a
 Codespaces secret for the repository (**Settings → Secrets and variables →
@@ -116,9 +116,10 @@ request branch in a fork (see GitHub's
 
 ## Alternative: the Hack Dev Container Feature or runtime image
 
-Instead of the two scripts, add the Hack Dev Container Feature
-(`ghcr.io/hack-dance/hack/features/hack:1`) alongside `docker-in-docker`, and
-run `hack` directly from `postStartCommand`:
+If you can pull `ghcr.io/hack-dance/hack/features/hack:1`, add it alongside
+`docker-in-docker` and run `hack` directly from `postStartCommand`. If GitHub
+Container Registry returns `401` or `denied`, use the two scripts above or the
+Docker Hub image below.
 
 ```json
 "features": {
@@ -128,12 +129,12 @@ run `hack` directly from `postStartCommand`:
 "postStartCommand": "hack config set --global proxy.bind_address 127.0.0.1 && hack global install --no-interactive && hack up --detach --no-interactive --json"
 ```
 
-The Feature verifies release checksums and installs `hack`,
-`hack-lifecycle-supervisor` and `hack-config-compiler` into `/usr/local/bin`
-without running `hack global install` during the image build (`"version":
-"next"` during v5 prereleases; `"latest"` or `"5.x"` once v5.0.0 ships).
+The Feature verifies checksums and installs a relocatable bundle. It exposes
+`hack`, `hack-lifecycle-supervisor` and `hack-config-compiler` in `/usr/local/bin`.
+Run `hack global install` after startup. Select `"next"` during the preview,
+then `"latest"` or `"5.x"` once v5.0.0 ships.
 
-For a prebuilt base image instead, use `"image": "ghcr.io/hack-dance/hack:next"`
+For a prebuilt base image, use `"image": "hackdance/hack:next"`
 (`:latest` at v5.0.0), which already includes `hack`, the Docker CLI, Compose
 v2 and `tmux`, paired with `docker-in-docker` or `docker-outside-of-docker`.
 That plain Debian image runs as `root` and creates no `vscode` user, so omit

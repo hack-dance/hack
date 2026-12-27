@@ -1179,7 +1179,9 @@ fn supervisor_dispatches_live_control_socket_on_scale_up_reclaim_freeze_and_thaw
 
 #[test]
 fn supervisor_dispatches_over_real_unix_control_socket_listener() {
-    use hack_vmm::control_client::{ControlCommand, ControlReply, ControlSocketClient};
+    use hack_vmm::control_client::{
+        ControlCommand, ControlProtocol, ControlReply, ControlSocketClient,
+    };
     use std::io::{BufRead, BufReader, Write};
 
     let harness = TestAgentHarness::start("owner-token-real-ctl");
@@ -1191,7 +1193,8 @@ fn supervisor_dispatches_over_real_unix_control_socket_listener() {
     let observed = Arc::new(Mutex::new(Vec::<ControlCommand>::new()));
     let srv_observed = Arc::clone(&observed);
 
-    // Expect 4 live control commands: ResizeMemory, ResizeVcpus, Pause, Resume.
+    // This JSON fixture implements the full supervisor contract, including
+    // active memory and online vCPU targets unavailable on pinned libkrun.
     let ctl_server = thread::spawn(move || {
         for _ in 0..4 {
             let (mut stream, _) = listener.accept().expect("accept control connection");
@@ -1221,6 +1224,7 @@ fn supervisor_dispatches_over_real_unix_control_socket_listener() {
     let client = Arc::new(
         ControlSocketClient::new(&ctl_path)
             .expect("valid control socket path")
+            .with_protocol(ControlProtocol::JsonLines)
             .with_timeout(Duration::from_secs(2))
             .unwrap(),
     );

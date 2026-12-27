@@ -206,6 +206,7 @@ impl Client<'_> {
             if let Some(held) = held {
                 held.share(&mut command);
             }
+            super::boot::forward_direct(&mut command, action).ok()?;
             self.check(store)?;
             confirm()?;
             if action == "exec" {

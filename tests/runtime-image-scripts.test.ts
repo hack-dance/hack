@@ -286,7 +286,7 @@ describe("Dockerfiles and image/feature workflows", () => {
         }
       >;
     };
-    expect(publishImages.on.workflow_dispatch.inputs.push?.default).toBe(false);
+    expect(publishImages.on.workflow_dispatch.inputs.push).toBeUndefined();
     expect(publishImages.jobs.verify?.strategy?.matrix?.include).toEqual([
       { os: "ubuntu-24.04", platform: "linux/amd64" },
       { os: "ubuntu-24.04-arm", platform: "linux/arm64" },

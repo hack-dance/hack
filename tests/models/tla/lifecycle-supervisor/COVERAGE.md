@@ -116,6 +116,10 @@ Live-guard admission snapshots are best-effort; a denied census does not prevent
 the guard-owned shutdown path. Orphan capture stays strict (unit-tested admission seam).
 
 The census-to-guard-loss handoff and multi-target timeout scheduling are native
-implementation boundaries, not modeled. guarded_live rechecks guard loss after
-a failed census. expired_target_does_not_abandon_other_recovery checks that one
+implementation boundaries. The native test
+`stop_waits_for_the_admitted_guard_without_scanning_unrelated_processes`
+checks that a matching live guard proves the wait should continue, even
+when a census would fail. A missing or zombie guard hands off to recovery.
+For a mismatched identity, `guarded_live` still rechecks guard loss after a
+failed census. expired_target_does_not_abandon_other_recovery checks that one
 paused guard timing out does not prevent another target from completing KILL.

@@ -32,7 +32,7 @@ impl Identity {
 }
 impl Journal {
     pub(super) fn owner(&self) -> Option<Option<Owner>> {
-        let Some(record) = files::entry(&self.path.join("owner.json"), &self.dir)? else {
+        let Some(record) = files::identity(&self.path.join("owner.json"), &self.dir)? else {
             return Some(None);
         };
         Some(
@@ -42,7 +42,7 @@ impl Journal {
         )
     }
     pub(super) fn child(&self) -> Option<Option<Identity>> {
-        let Some(record) = files::entry(&self.path.join("child.json"), &self.dir)? else {
+        let Some(record) = files::identity(&self.path.join("child.json"), &self.dir)? else {
             return Some(None);
         };
         Some(

@@ -1,4 +1,4 @@
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { childEnvironment } from "../lib/child-environment.ts";
 import { HackCliError } from "../lib/cli-result.ts";
 import { warnComposeBuildPrivacy } from "../lib/compose-build-privacy.ts";
@@ -533,6 +533,16 @@ async function watchStartProgress(input: {
   }
 }
 
+// Docker CLI 29 uses an abstract plugin socket on Linux. On Darwin the
+// socket is a file named docker_cli_ followed by 32 hex digits. A path
+// longer than 103 bytes silently disables the non-TTY interrupt relay.
+function needsComposeGroupSignal(env: Record<string, string>): boolean {
+  return (
+    process.platform === "darwin" &&
+    Buffer.byteLength(join(env.TMPDIR || "/tmp", "docker_cli_")) + 32 > 103
+  );
+}
+
 export const composeRuntimeBackend: RuntimeBackend = {
   name: "compose",
   async up(opts) {
@@ -680,11 +690,12 @@ export const composeRuntimeBackend: RuntimeBackend = {
       ...(opts.forceRecreate ? ["--force-recreate"] : []),
       ...(opts.services ?? []),
     ];
-    const env = mergeSpawnEnv(opts.env);
+    const env = childEnvironment(mergeSpawnEnv(opts.env));
+    const signalGroup = needsComposeGroupSignal(env);
     opts.signal?.throwIfAborted();
     const proc = Bun.spawn(cmd, {
       cwd: opts.cwd,
-      env: childEnvironment(env),
+      env,
       stdin: "inherit",
       stdout: "pipe",
       stderr: "pipe",
@@ -695,18 +706,26 @@ export const composeRuntimeBackend: RuntimeBackend = {
     opts.onCreateDispatched?.();
 
     let interrupted: number | null = null;
-    const forwardInterrupt = (): void => {
-      interrupted ??= 130;
-      if (proc.exitCode === null) {
-        proc.kill("SIGINT");
+    const forward = (signal: "SIGINT" | "SIGTERM"): void => {
+      interrupted ??= signal === "SIGINT" ? 130 : 143;
+      if (proc.exitCode !== null) {
+        return;
+      }
+      // Only the detached client owns this group. Never signal both routes.
+      if (signalGroup && proc.pid > 1) {
+        try {
+          process.kill(-proc.pid, signal);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+            throw error;
+          }
+        }
+      } else {
+        proc.kill(signal);
       }
     };
-    const forwardTerminate = (): void => {
-      interrupted ??= 143;
-      if (proc.exitCode === null) {
-        proc.kill("SIGTERM");
-      }
-    };
+    const forwardInterrupt = () => forward("SIGINT");
+    const forwardTerminate = () => forward("SIGTERM");
     process.on("SIGINT", forwardInterrupt);
     process.on("SIGTERM", forwardTerminate);
 

@@ -1,6 +1,8 @@
 //! Foreground private routing authority; its owner must retain a pipe on stdin.
+pub(in crate::provider) mod aliases;
 pub mod certificates;
 mod exit_watch;
+mod index;
 pub mod managed;
 pub mod ownership;
 use super::{publication, state};
@@ -82,7 +84,13 @@ enum RequestMode {
     Stop,
     Certificate,
 }
-fn parse_request_full(bytes: &[u8], mode: RequestMode) -> Result<ParsedRequest, ()> {
+struct Head<'a> {
+    path: &'a str,
+    headers: std::collections::BTreeMap<String, &'a str>,
+    keep_alive: bool,
+}
+
+fn head<'a>(bytes: &'a [u8], mode: &RequestMode) -> Result<Head<'a>, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
     if !text.is_ascii() || !text.ends_with("\r\n\r\n") {
         return Err(());
@@ -91,7 +99,7 @@ fn parse_request_full(bytes: &[u8], mode: RequestMode) -> Result<ParsedRequest, 
     let first = lines.next().ok_or(())?.split(' ').collect::<Vec<_>>();
     if first.len() != 3
         || first[0]
-            != if mode == RequestMode::Stop {
+            != if *mode == RequestMode::Stop {
                 "POST"
             } else {
                 "GET"
@@ -128,8 +136,21 @@ fn parse_request_full(bytes: &[u8], mode: RequestMode) -> Result<ParsedRequest, 
         val.split(',')
             .any(|token| token.trim().eq_ignore_ascii_case("close"))
     });
+    Ok(Head {
+        path: first[1],
+        headers,
+        keep_alive,
+    })
+}
+
+fn parse_request_full(bytes: &[u8], mode: RequestMode) -> Result<ParsedRequest, ()> {
+    let Head {
+        path,
+        headers,
+        keep_alive,
+    } = head(bytes, &mode)?;
     if mode == RequestMode::Stop {
-        let hash = first[1].strip_prefix("/stop?identity=").ok_or(())?;
+        let hash = path.strip_prefix("/stop?identity=").ok_or(())?;
         if hash.len() != 64
             || !hash
                 .bytes()
@@ -144,19 +165,22 @@ fn parse_request_full(bytes: &[u8], mode: RequestMode) -> Result<ParsedRequest, 
         });
     }
     if mode == RequestMode::Certificate {
-        let name = first[1].strip_prefix("/ask?domain=").ok_or(())?;
+        let name = path.strip_prefix("/ask?domain=").ok_or(())?;
         return Ok(ParsedRequest {
             target: publication::normalize_hostname(name).map_err(|_| ())?,
             route: false,
             keep_alive,
         });
     }
-    let (name, route) = if first[1] == "/route" {
-        let authority = headers.get("x-forwarded-host").ok_or(())?;
+    let (name, route) = if path == "/route" {
+        let authority = headers.get("host").ok_or(())?;
+        if headers.get("x-forwarded-host") != Some(authority) {
+            return Err(());
+        }
         let name = if let Some((name, port)) = authority.split_once(':') {
             if port.is_empty()
                 || !port.bytes().all(|b| b.is_ascii_digit())
-                || port.parse::<u16>().is_err()
+                || !port.parse::<u16>().is_ok_and(|p| p != 0)
             {
                 return Err(());
             }
@@ -165,17 +189,45 @@ fn parse_request_full(bytes: &[u8], mode: RequestMode) -> Result<ParsedRequest, 
             authority
         };
         (name, true)
-    } else if let Some(name) = first[1].strip_prefix("/lookup?hostname=") {
+    } else if let Some(name) = path.strip_prefix("/lookup?hostname=") {
         (name, false)
     } else {
         return Err(());
     };
+    let target = publication::normalize_hostname(name).map_err(|_| ())?;
+    if target == "localhost" {
+        return Err(());
+    }
     Ok(ParsedRequest {
-        target: publication::normalize_hostname(name).map_err(|_| ())?,
+        target,
         route,
         keep_alive,
     })
 }
+fn local_routes(candidate: &Candidate, direct: bool) -> Result<aliases::Aliases, CandidateError> {
+    if direct {
+        super::direct_project::routes::local_routes(candidate)
+    } else {
+        publication::local_routes(candidate)
+    }
+}
+
+/// Bind a potential browser fallback to this exact run. This check alone
+/// does not prove that the listener, application or certificate is ready.
+pub fn owns_alias(
+    candidate: &Candidate,
+    direct: bool,
+    name: &str,
+    service: &str,
+    run: &str,
+) -> bool {
+    local_routes(candidate, direct).is_ok_and(|routes| {
+        routes
+            .source(name)
+            .is_some_and(|source| source.service == service && source.run == run)
+    })
+}
+
 fn answer(
     candidate: &Candidate,
     bytes: &[u8],
@@ -183,17 +235,62 @@ fn answer(
     cache: &mut publication::PublicationLookupCache,
 ) -> (Vec<u8>, bool) {
     let direct = budget.as_ref().is_some_and(|b| b.direct(candidate));
-    let mut lookup = |name: &str| {
+    let managed = budget.is_some();
+    let mut published = |host: &str| {
         if direct {
-            super::direct_project::routes::lookup(candidate, name)
+            super::direct_project::routes::lookup(candidate, host)
         } else {
-            publication::lookup_hostname_cached(candidate, name, cache)
+            publication::lookup_hostname_cached(candidate, host, cache)
         }
+    };
+    if managed && bytes.starts_with(b"GET /projects ") {
+        let Some(port) = index::port(bytes) else {
+            return (response(403, b"{}", None, false), false);
+        };
+        // This is a single-threaded authority. Bound discovery work so a
+        // large registry cannot monopolize ordinary routing requests.
+        let deadline = Instant::now() + REQUEST_TIMEOUT / 2;
+        let page = local_routes(candidate, direct).ok().and_then(|routes| {
+            let page = index::page(port, routes.names(), |name| {
+                (Instant::now() < deadline).then(|| match routes.source(name) {
+                    Some(source) => published(&source.host).is_ok_and(|v| v["run"] == source.run),
+                    None => published(name).is_ok(),
+                })
+            })?;
+            (routes == local_routes(candidate, direct).ok()?).then_some(page)
+        });
+        return (
+            page.unwrap_or_else(|| response(503, b"{}", None, false)),
+            false,
+        );
+    }
+    // Resolve the optional name through its actual publication and check
+    // the mapping again after the socket and process observations.
+    let mut lookup = |name: &str| {
+        if managed
+            && name.ends_with(".localhost")
+            && let Some(source) = local_routes(candidate, direct)?.source(name)
+        {
+            let mut found = published(&source.host)?;
+            if found["run"] != source.run
+                || local_routes(candidate, direct)?.source(name) != Some(source)
+            {
+                return Err(error());
+            }
+            found["hostname"] = name.into();
+            return Ok(found);
+        }
+        published(name)
     };
     if let Some(budget) = budget
         && let Ok(req) = parse_request_full(bytes, RequestMode::Certificate)
     {
         let admitted = (|| -> Result<(), CandidateError> {
+            // The index belongs to the loopback frontend, never an app.
+            // Its certificate consumes the same durable budget as any site.
+            if req.target == "localhost" {
+                return budget.admit(&req.target);
+            }
             let before = lookup(&req.target)?;
             budget.admit(&req.target)?;
             let after = lookup(&req.target)?;
@@ -970,10 +1067,13 @@ mod tests {
             parse(b"GET /lookup?hostname=API.Demo.Hack. HTTP/1.1\r\nHost: local\r\n\r\n").unwrap(),
             ("api.demo.hack".into(), false)
         );
-        assert_eq!(parse(b"GET /route HTTP/1.1\r\nHost: local\r\nX-Forwarded-Host: api.demo.hack:443\r\n\r\n").unwrap(),("api.demo.hack".into(),true));
+        assert_eq!(parse(b"GET /route HTTP/1.1\r\nHost: api.demo.hack:443\r\nX-Forwarded-Host: api.demo.hack:443\r\n\r\n").unwrap(),("api.demo.hack".into(),true));
+        assert_eq!(parse(b"GET /route HTTP/1.1\r\nHost: api.demo.localhost:18443\r\nX-Forwarded-Host: api.demo.localhost:18443\r\n\r\n").unwrap(),("api.demo.localhost".into(),true));
         for request in [
             "POST /route HTTP/1.1\r\nHost: a\r\n\r\n",
             "GET /route HTTP/1.1\r\nHost: a\r\n\r\n",
+            "GET /route HTTP/1.1\r\nHost: evil.example\r\nX-Forwarded-Host: api.demo.localhost\r\n\r\n",
+            "GET /route HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Host: localhost\r\n\r\n",
             "GET /lookup?hostname=a/b HTTP/1.1\r\nHost: a\r\n\r\n",
             "GET /lookup?hostname=a HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n",
             "GET /lookup?hostname=a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",

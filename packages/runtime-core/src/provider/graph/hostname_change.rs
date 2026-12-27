@@ -240,10 +240,12 @@ pub(super) mod tests {
             ..previous.clone()
         };
         let old_route = project::RoutingPlan {
+            project_host: None,
             hostnames: vec!["web.hack".into()],
             port: 3000,
         };
         let new_route = project::RoutingPlan {
+            project_host: None,
             hostnames: vec!["web.hack".into(), "web.v5.hack.gy".into()],
             port: 3000,
         };

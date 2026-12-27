@@ -9,7 +9,10 @@ import { defaultProjectSlugFromPath } from "./project.ts";
 import { exec } from "./shell.ts";
 
 type ComposeProjectNameOptions = {
-  readonly project: Pick<ProjectContext, "composeFile" | "projectRoot">;
+  readonly project: Pick<
+    ProjectContext,
+    "composeFile" | "projectRoot" | "selectedRoot"
+  >;
   readonly cfg?: Pick<ProjectConfig, "name">;
   /** Already parsed Compose name; null skips a file read when no name exists. */
   readonly composeName?: string | null;
@@ -34,7 +37,9 @@ export async function resolveComposeProjectName(
     return composeName;
   }
 
-  const derived = defaultProjectSlugFromPath(opts.project.projectRoot);
+  const derived = defaultProjectSlugFromPath(
+    opts.project.selectedRoot ?? opts.project.projectRoot
+  );
   const cfgName = (opts.cfg?.name ?? derived).trim();
   return cfgName.length > 0 ? cfgName : derived;
 }

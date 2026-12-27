@@ -259,20 +259,22 @@ written by v5 `hack init`, vs `.hack/docker-compose.yml` written by
 **Native is an Apple Silicon macOS preview.** Powered by Hack's bundled
 **Hack VMM** (`hack-vmm` with `libkrun`), it runs prepared projects in a Linux
 VM without Docker Desktop or OrbStack. It ships today through the separate
-`hack-next` v5 candidate channel (`v5.0.0-next.38`), which installs under
-`~/.hack-next` without editing `PATH`. On native, it uses its own receipt-owned
-homes and leaves stable `hack` and `~/.hack` alone. Invoking
-`"$HOME/.hack-next/bin/hack-next"` on Apple Silicon selects **native unless
-overridden** (pass `HACK_RUNTIME_BACKEND=compose` to run the candidate on
-Compose, which shares `~/.hack` with stable — stop stable `hackd` first; on
-Linux, `hack-next` uses Compose only). The future stable v5 default on Apple
-Silicon remains conditional on qualification. Native `hack up`
-returns once containers start while routes warm (pass `hack up --wait` to wait
-for readiness; on Compose `--wait` requires `-d`). Native and Compose keep
-separate retained data — `hack down`
-keeps volumes on both engines, and neither migrates the other's volumes. See
-[Try native on Apple Silicon](https://hack.foo/docs/v5/native/start) and
-[native support and limits](docs/native/limits.md). We make no unverified speed
+`hack-next` v5 candidate channel (`v5.0.0-next.39`), which installs under
+`~/.hack-next` without editing `PATH`. The .39 manager and bundle check the
+project before choosing an engine. Eligible new native projects run in
+their own Direct VM without a Docker daemon in the guest. Existing pool
+projects stay in the pool. Existing Compose data keeps a project on
+Compose by default. Compose shares `~/.hack` with stable, so stop stable
+`hackd` first. Linux candidates use Compose. Stable v5 defaults remain
+under review.
+
+Check the engine in your checkout with
+`"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`.
+Native `hack up` returns while routes warm. Pass `hack up --wait` to check
+readiness. On Compose, `--wait` requires `-d`. Stopping a project preserves
+its volumes. Choosing a different engine does not move those volumes.
+See [Try native on Apple Silicon](https://hack.foo/docs/v5/native/start)
+and [native support and limits](docs/native/limits.md). We make no unverified speed
 or resource claims for native until reproducible public-build benchmarks exist.
 
 To back up a stopped Compose project's named volumes, use `hack data export`;
@@ -291,13 +293,12 @@ CLI or a language runtime; Docker and Compose do not supply those. It gets the
 project's key as the environment variable `HACK_ENV_SECRET_KEY`, from its own
 secret settings. Hack adds no isolation there: it runs inside whatever machine
 you give it. [Another machine or a cloud agent sandbox](https://hack.foo/docs/v5/guides/cloud-environments)
-covers Linux hosts, Dev Containers, and hosted agent sandboxes. v5 publishes a plain
-Hack + Docker CLI + Compose v2 image (`ghcr.io/hack-dance/hack:next` /
-`hackdance/hack:next`, moving to `:latest` at v5.0.0), a Dev Container Feature
-(`ghcr.io/hack-dance/hack/features/hack:1`), and a slim image for settings and
-host commands without Docker (`ghcr.io/hack-dance/hack:next-slim` /
-`hackdance/hack:next-slim`, `:slim` at v5.0.0; see
-[managed environments](docs/guides/codex-managed-environments.md)).
+covers Linux hosts, Dev Containers, and hosted agent sandboxes. On Docker Hub,
+`hackdance/hack:next` includes Hack, the Docker CLI and Compose v2.
+`hackdance/hack:next-slim` runs settings and host commands without Docker in
+[managed environments](docs/guides/codex-managed-environments.md). If you have
+access to the [Dev Container Feature](https://hack.foo/docs/v5/guides/cloud-dev-containers),
+you can add Hack to an existing base image.
 
 ## What Hack is not
 

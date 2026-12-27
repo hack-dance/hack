@@ -3,12 +3,14 @@ import { dirname, isAbsolute, join } from "node:path";
 import { isMap, isScalar, parseDocument } from "yaml";
 import { resolveGlobalHackDir } from "./config-paths.ts";
 import { readDockerDaemonIdentity } from "./docker-helper-environment.ts";
+import type { AdmittedDockerDaemon } from "./docker-launch-identity.ts";
 import { getString, isRecord } from "./guards.ts";
 import {
   ensurePrivateDirectory,
   readReplaceablePrivateFile,
   replacePrivateFileAtomic,
 } from "./private-file.ts";
+import type { ProjectContext } from "./project.ts";
 import { withProjectsRegistryLock } from "./projects-registry-lock.ts";
 import {
   COMPOSE_DIRECTORY,
@@ -329,6 +331,70 @@ export async function readComposeContainerIds(opts: {
     ]),
     CONTAINER_ID
   );
+}
+
+/** Share the same checkout history and daemon checks for up and full restart. */
+export function createComposeResourceRecorder(opts: {
+  readonly project: ProjectContext;
+  readonly projectName: string;
+  readonly composeProject: string;
+  readonly branch: string | null;
+  readonly env: Readonly<Record<string, string>>;
+  readonly capture: () => Promise<{
+    readonly launchId: string;
+    readonly daemon: AdmittedDockerDaemon;
+  }>;
+}) {
+  const { project, composeProject, env } = opts;
+  let checkouts: readonly CheckoutWitness[] | undefined;
+  let priorContainers: { daemon: string; ids: readonly string[] } | undefined;
+  const recordLaunchCheckout = async () => {
+    if (checkouts) {
+      return;
+    }
+    try {
+      checkouts = await recordResourceCheckout(
+        composeProject,
+        project.projectRoot
+      );
+      const { daemon } = await opts.capture();
+      if (daemon.kind === "verified") {
+        const ids = await readComposeContainerIds({
+          projectDir: project.projectDir,
+          composeProject,
+          env,
+        });
+        if (ids) {
+          priorContainers = { daemon: daemon.id, ids };
+        }
+      }
+    } catch {
+      // Missing evidence must keep cleanup unavailable without blocking startup.
+    }
+  };
+  const recordResourceReceipts = async () => {
+    try {
+      const { daemon, launchId } = await opts.capture();
+      if (checkouts && daemon.kind === "verified") {
+        await recordComposeResourceReceipts({
+          projectDir: project.projectDir,
+          composeFile: project.composeFile,
+          checkout: project.projectRoot,
+          project: opts.projectName,
+          composeProject,
+          branch: opts.branch,
+          launch: launchId,
+          daemon: daemon.id,
+          checkouts,
+          priorContainers,
+          env,
+        });
+      }
+    } catch {
+      // Only exact receipts permit cleanup. Their absence cannot fail a launch.
+    }
+  };
+  return { recordLaunchCheckout, recordResourceReceipts };
 }
 
 /** An exact resource receipt is published only from a successful, admitted Compose launch. */

@@ -101,7 +101,7 @@ import { parseShard, type ShardSelection, selectShard } from "./shard.ts";
  *   bun tests/e2e/run.ts                    # tier 1 (local) scenarios
  *   HACK_E2E_DOCKER=1 bun tests/e2e/run.ts  # + tier 2 (docker) scenarios
  *   bun tests/e2e/run.ts --only=init,doctor # subset by name
- *   bun tests/e2e/run.ts --shard=2/4        # one deterministic CI shard of
+ *   bun tests/e2e/run.ts --shard=2/6        # one deterministic CI shard of
  *                                           # the default set (not with --only)
  *   # Host-ingress scenarios require explicit --only plus their prerequisites.
  *   bun tests/e2e/run.ts --list             # list scenarios and exit

@@ -293,8 +293,8 @@ For these projects, the launcher checks `HACK_NATIVE_ADMISSION_REUSE_SECONDS`,
 The worker verifies the same settings before booting. Only `runtime up`
 receives them. Set reuse to `0` for a new host sample on every pool start.
 The setting accepts one to six decimal digits in the range 0 to 600. A
-Direct VM does not use pool samples. Explicit watcher modes and skip rules
-still require the pool's source sharing support.
+Direct VM does not use pool samples. It applies explicit watcher modes and
+skip rules to its own boot, so they do not select the pool.
 
 The guest page cache reclaim experiment is off by default. Set
 `HACK_NATIVE_POST_START_RECLAIM=1` to opt in for Native runtime and graph
@@ -2336,10 +2336,25 @@ missing journal, changed volume identity and an interrupted stop. It
 checks that the service reader cannot start a workload or delete data.
 
 The [startup comparison](../../tests/e2e/rust-cli-native-start.sh) alternates
-between both executables on the same receipts. It checks overlay selection,
+between both executables on the same receipts. Use a cached Linux image
+with `/bin/ps` and `timeout`, such as Ubuntu 24.04. The ownership check
+reads process identity with `ps`. The test checks overlay selection,
 prerequisites, repeat startup, restart, one-off cleanup, cancellation
-and recovery with a simulated Docker
-client. It also uses a pseudo-terminal to check Ctrl-C and verifies startup
+and recovery with a simulated Docker client. A stalled readiness read discards
+the entire observation. Both CLIs start a fresh scan within the original
+deadline. Only two consecutive container inspection stalls allow a third
+scan. The comparison checks that cancellation, a changed owner and a failed
+read cannot repeat the start. An exhausted read leaves the start pending
+for `down --recover`. On SIGTERM during the read, Rust exits 143. The
+reference reports an uncertain start and exits 1. Both leave the operation
+pending and refuse another start until recovery.
+
+A restart that sees only the previous generation stays pending. A deadline
+between polls reports `E_STARTUP_INCOMPLETE`. A deadline during inspection
+reports `E_RECOVERY_REQUIRED` with a readiness probe timeout. Both paths
+retain the previous generation and require recovery before another start.
+
+The test also uses a pseudo-terminal to check Ctrl-C and verifies startup
 and environment errors on an invalid project. Build cases check cache reuse,
 forced rebuild, a changed or foreign tag and interrupted execution.
 The same test compares mount access, aliases, literal dollar signs,
@@ -3126,6 +3141,14 @@ A Native graph needs a valid run mapping and checkout receipt. Unattributed
 volumes remain visible. The CLI reports unknown activity for a lifecycle
 supervisor without a live observation. It never removes a Native object
 from this listing.
+
+When you select a Compose checkout through a symlink, Hack keeps the
+selected name for default project and host names. It reads the configuration
+and generated overrides from the physical checkout. Both `up` and a full
+`restart` use that directory in the launch receipt. Moving or retargeting
+the link does not detach the checkout or grant permission to remove its data.
+Keep the registry in a private directory at a physical path when setting
+`HACK_HOME`.
 
 Run `hack resources remove volume:<name> --dry-run` to review the volume
 and its launch paths. A volume must have no container references. Every

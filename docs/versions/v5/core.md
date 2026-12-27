@@ -45,6 +45,19 @@ New projects get `https://<project>.hack.local` with per-service subdomains such
 custom domains keep working. Use `hack open` to find an instance's URL rather than
 guessing a port or hostname.
 
+With native HTTPS, a routed service can also use
+`https://<service>.<project>.localhost:18443`. A branch adds its name before the
+project, as in `https://web.preview.shop.localhost:18443`. Use the configured
+HTTPS port if it differs. Open `https://localhost:18443/` to see the active
+local routes on that listener.
+
+When the resolver has no answer for a managed dev name, `hack open` can use the
+running service's published localhost address. Explicit hostnames, `--prefer dev`
+and OAuth aliases keep their selected origin. Cookies scoped to a managed
+dev domain do not follow you to localhost. Use the registered callback
+address for sign-in.
+The fallback uses the existing native HTTPS certificate authority.
+
 ## Backends
 
 A **backend** runs the containers. Published stable Hack (`v4.3.1`) uses the
@@ -52,14 +65,13 @@ Compose backend, and existing Compose users can keep Compose and their existing
 data. The examples in these docs use Compose with shared local routing unless a
 page names the native preview.
 
-The separate `v5.0.0-next.38` `hack-next` candidate channel
-(`"$HOME/.hack-next/bin/hack-next"`) bundles **Hack VMM** (`hack-vmm` with
-`libkrun`) on Apple Silicon macOS and selects native unless overridden
-(`HACK_RUNTIME_BACKEND=compose`, which shares `~/.hack` with stable — stop
-stable `hackd` first), while using Compose on Linux. The .38 launcher sets
-`HACK_RUNTIME_BACKEND`, so it overrides `runtime.engine`. Newer candidates can
-use project settings when both the manager and bundle support
-[project selection](install.md). Do not set `runtime.engine` with stable v4.3.1.
+The separate `v5.0.0-next.39` candidate (`"$HOME/.hack-next/bin/hack-next"`)
+bundles **Hack VMM** (`hack-vmm` with `libkrun`). On Apple Silicon, the
+manager and bundle support [project selection](install.md). They prefer
+native for eligible new projects and preserve existing Compose data.
+Compose shares `~/.hack` with stable. Stop stable `hackd` before using
+the candidate on Compose. Linux uses Compose only. Stable v4.3.1 cannot
+set `runtime.engine`.
 
 The project format and the engine are separate choices. Standard v5 builds
 with [automatic selection](install.md#check-the-selected-engine) can use

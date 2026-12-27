@@ -73,7 +73,7 @@ hack="$HOME/.hack-next/bin/hack-next"
 if ! "$hack" --version >/dev/null 2>&1; then
   tmp=$(mktemp -d)
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.39/hack-next-install.sh \
     --output "$tmp/hack-next-install.sh"
   sh "$tmp/hack-next-install.sh"
   rm -rf "$tmp"
@@ -120,16 +120,18 @@ files above. Builds use the files from the default branch.
 
 ## Alternative: start from the Hack runtime image
 
-`ghcr.io/hack-dance/hack:next` (`:latest` once v5.0.0 ships) is a plain Debian
-image that already includes `hack`, `hack-lifecycle-supervisor`,
-`hack-config-compiler`, the Docker CLI, Compose v2, `git`, `curl` and `tmux`,
-with no custom entrypoint. Start the Dockerfile `FROM` it and add the Docker
-Engine setup above, or copy the binaries into your own Dockerfile:
+Use `hackdance/hack:next` from Docker Hub as the base image and add the
+Docker Engine setup above. This Debian image includes the Hack executables,
+Docker CLI, Compose v2, `git`, `curl` and `tmux`. It has no custom entrypoint.
+
+If you use another base, copy all four Hack executables into the same directory.
+Some commands still call `hack-cli-compat`, even when `hack --version` works
+without it. Install the Docker CLI and Compose v2 separately in this case.
 
 ```dockerfile
-FROM ghcr.io/hack-dance/hack:next AS hack
+FROM hackdance/hack:next AS hack
 FROM ubuntu:24.04
-COPY --from=hack /usr/local/bin/hack /usr/local/bin/hack-lifecycle-supervisor /usr/local/bin/hack-config-compiler /usr/local/bin/
+COPY --from=hack /usr/local/bin/hack /usr/local/bin/hack-cli-compat /usr/local/bin/hack-lifecycle-supervisor /usr/local/bin/hack-config-compiler /usr/local/bin/
 ```
 
 An image ships `hack` itself (no `hack-next` channel), so the image-layer

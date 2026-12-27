@@ -8,9 +8,9 @@ scripts that call `hack`.
 
 > **Before stable v5 is published:** `hack update` targets stable releases only
 > and stays on v4.3.x until stable v5 ships. To test v5 today, use the separate
-> opt-in `hack-next` channel (managed with
-> `hack-next --manager upgrade --version <newer prerelease>`, not `hack update`).
-> Neither published v4.3.1 nor `5.0.0-next.38` includes `hack update --repair`.
+> opt-in `hack-next` channel. If you use .38, [replace the manager](native/install.md#rollback-recovery-and-replacing-the-manager)
+> before upgrading to .39. `hack update --repair` is for a standalone v5
+> installation. Use the channel manager for prereleases.
 
 Still need v4? The [v4 docs](/docs/v4) stay available.
 
@@ -73,7 +73,7 @@ hack daemon stop
 ## 2. Upgrade the CLI
 
 Once stable v5 is available, use the same install method you used for v4.
-A stable update does not select the .38 candidate. See [Install](install.md)
+A stable update leaves the .39 candidate separate. See [Install](install.md)
 to try that prerelease separately.
 
 ```sh
@@ -105,9 +105,9 @@ The published v4.3.0 and v4.3.1 updaters copy `hack`, `assets/`, and `binaries/`
 only; they do not install v5's companion binaries (`hack-config-compiler` and
 `hack-lifecycle-supervisor`) beside `hack` or set `0700` on `assets/native/`.
 
-Only **after** `hack --version` confirms v5 is installed (published v4.3.1 and
-`5.0.0-next.38` do not have `--repair`), if `hack update --check` or
-`hack upgrade check` reports missing helpers, run:
+Check `hack --version` and the install method first. Only use the following
+command on a standalone stable v5 installation when `hack update --check`
+or `hack upgrade check` reports missing helpers.
 
 ```sh
 hack update --repair

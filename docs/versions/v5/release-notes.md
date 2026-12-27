@@ -3,13 +3,16 @@
 Hack 5 keeps the v4 project model. Your `.hack/` folder, your encrypted env
 values, branch instances and lifecycle processes carry over. Published stable
 `v4.3.1` uses Docker Compose, and existing Compose users can keep Compose and
-their existing data in v5. The separate `v5.0.0-next.38` `hack-next` candidate
-(`"$HOME/.hack-next/bin/hack-next"`) bundles Hack VMM (`hack-vmm` with `libkrun`)
-and selects native on Apple Silicon macOS unless overridden
-(`HACK_RUNTIME_BACKEND=compose`, which shares `~/.hack` — stop stable `hackd`
-first), while using Compose on Linux. The following standard v5
-selection rules are under qualification. Neither published version above
-changes its behavior.
+their existing data in v5. The separate `v5.0.0-next.39` preview ships
+the Rust CLI with its bundled compatibility executable. On Apple Silicon,
+eligible new native projects run in their own Direct VM. Existing pool
+projects keep their data in the shared pool. Existing Compose projects
+with retained data use Compose by default. Stop stable `hackd` before
+using the same `~/.hack` home on Compose. Linux candidates use Compose.
+The stable v5 release is still being qualified.
+
+If you use the .38 manager, [replace it with the verified .39 manager](native/install.md#rollback-recovery-and-replacing-the-manager)
+before upgrading. The old manager cannot install `hack-cli-compat`.
 
 In short:
 
@@ -61,6 +64,18 @@ for `exec` and `run`. If an image starts in a home directory the user cannot
 enter, choose an accessible path with `working_dir` in Compose or
 `working_directory` in your existing native project file.
 See [Direct VM limits](native/limits.md#direct-vm-projects).
+
+If a starter with a shared folder will not start, check that the service
+user can enter the mounted directory and read the project files. A mount
+can hide the working directory in the image. Keep private files out of
+the share.
+
+In `5.0.0-next.39`, a file watcher inside a Direct VM can miss a save on
+the Mac. If your development server keeps running old code, restart the
+project with the same launcher you used to start it. For example, run
+`"$HOME/.hack-next/bin/hack-next" restart` in the checkout if you installed
+the preview in its default location. This restarts every service in the
+project.
 
 ### Other upgrade changes
 

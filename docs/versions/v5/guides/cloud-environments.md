@@ -14,13 +14,17 @@ Docker Compose v2.
 
 ## Until 5.0 is stable: the pages install the v5 prerelease
 
-These pages install the v5 prerelease (`5.0.0-next.38`) with its own installer,
-`hack-next-install.sh`. It needs `curl` and no sudo, installs the command
-`hack-next` under `~/.hack-next`, and does not change PATH or your shell
-profile. Every command on these pages is therefore `hack-next`, run as
-`"$HOME/.hack-next/bin/hack-next"` or after
-`export PATH="$HOME/.hack-next/bin:$PATH"`. Error messages and other pages say
-`hack`: it is the same CLI.
+A fresh install uses the v5 prerelease (`5.0.0-next.39`). The installer
+requires `curl`, runs without sudo and leaves your shell profile alone. Run
+`"$HOME/.hack-next/bin/hack-next" --version` to check the default installation.
+You can also run `export PATH="$HOME/.hack-next/bin:$PATH"` for this shell.
+The [Codex example](cloud-codex.md) keeps `hack-next` beside the checkout and
+checks the exact version. Where another page says `hack`, use `hack-next`.
+
+On a cached machine, the other setup scripts reuse a working launcher.
+Changing the download URL alone leaves the previous version selected. To
+upgrade a .38 channel, first [verify and replace its manager](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#rollback-recovery-and-replacing-the-manager),
+then upgrade and check `--version` before starting the project.
 
 Do not use the stable installer (`releases/latest`) here yet. It installs Hack
 4.3.1, which has no Linux arm64 archive and ignores `proxy.bind_address`: the
@@ -76,13 +80,15 @@ repository too, and have the environment's form only call them.
 
 ## Container images and Dev Container Feature
 
-v5 publishes multi-arch (`linux/amd64`, `linux/arm64`) OCI artifacts from
-releases:
+Docker Hub serves both `linux/amd64` and `linux/arm64` images. Use the Docker Hub
+tags below for anonymous pulls. The GitHub Container Registry mirror and the
+Dev Container Feature may require package access. If a Feature pull fails, use
+the [dev container setup scripts](cloud-dev-containers.md#files-to-commit).
 
 | Artifact | Prerelease tag (`next`) | Stable tag (v5.0.0+) | What is inside |
 | --- | --- | --- | --- |
-| Runtime image | `ghcr.io/hack-dance/hack:next` (and `hackdance/hack:next`) | `:latest` and `:<version>` | Plain Debian image with `hack`, `hack-lifecycle-supervisor`, `hack-config-compiler`, Docker CLI, Compose v2, `git`, `curl`, `tmux`. No daemon or gateway entrypoint. |
-| Slim image | `ghcr.io/hack-dance/hack:next-slim` (and `hackdance/hack:next-slim`) | `:slim` and `:<version>-slim` | `hack` + Bun for env and host commands without Docker (`HACK_EXECUTION_MODE=codex`). |
+| Runtime image | `hackdance/hack:next` | `:latest` and `:<version>` | Plain Debian image with `hack`, `hack-cli-compat`, `hack-lifecycle-supervisor`, `hack-config-compiler`, Docker CLI, Compose v2, `git`, `curl`, `tmux`. No daemon or gateway entrypoint. |
+| Slim image | `hackdance/hack:next-slim` | `:slim` and `:<version>-slim` | `hack` + Bun for env and host commands without Docker (`HACK_EXECUTION_MODE=codex`). |
 | Dev Container Feature | `ghcr.io/hack-dance/hack/features/hack:1` (`"version": "next"`) | `"version": "latest"` or `"5.x"` | Checksum-verified `hack` install for glibc Linux (`x86_64`, `arm64`) dev containers. |
 
 Until `v5.0.0` ships on `main`, `:latest` still points to the legacy v4 remote

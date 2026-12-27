@@ -82,7 +82,7 @@ jobs:
         with:
           fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/next' && '0' || '2' }}
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - name: Classify changed paths
@@ -351,7 +351,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -503,7 +503,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - uses: actions/setup-java@v4
@@ -772,7 +772,7 @@ jobs:
         if: ${{ needs.changes.outputs.docs_site == 'true' }}
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: ${{ needs.changes.outputs.docs_site == 'true' }}
         with:
           bun-version: "1.4.4"
@@ -847,7 +847,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - name: Setup Docker Buildx
@@ -899,7 +899,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -927,7 +927,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -951,14 +951,14 @@ jobs:
 
   docker-e2e-shard:
     # One deterministic slice of the default e2e set per runner (tests/e2e/shard.ts).
-    name: docker-e2e shard ${{ matrix.shard }}/4
+    name: docker-e2e shard ${{ matrix.shard }}/6
     needs: changes
     if: ${{ needs.changes.outputs.docker_suite == 'true' && needs.changes.outputs.draft != 'true' }}
     strategy:
       # Let every shard finish so one failure still reports the other scenarios.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     runs-on: ubuntu-24.04
     # The serial job measured 85-125 min on the shared Blacksmith engine. Each shard
     # keeps that whole budget, so it bounds a hung engine, not a slow pass.
@@ -969,7 +969,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - name: Install tmux
@@ -1009,7 +1009,7 @@ jobs:
         run: |
           bun run build
           bun run build:config-compiler
-      # The one-off compiler checks run once, on the last shard, off the longest shard's path.
+      # Keep the one-off compiler checks on shard 4 alongside the supervisor checks.
       - name: Verify literal argv through real compiler and Compose normalization
         if: matrix.shard == 4
         run: HACK_TEST_COMPOSE_CONFIG=1 bun test tests/native-compose-renderer-config.test.ts --test-name-pattern '^legacy dollar-pair argv matches real compiler plan and Compose normalization$'
@@ -1039,7 +1039,7 @@ jobs:
           HACK_E2E_PROCESS_POLICY_REFUSAL_CAPSULE: "1"
           HACK_E2E_CAPSULE_DIR: ${{ runner.temp }}/process-policy-capsules
           HACK_E2E_CLI_BIN: ${{ github.workspace }}/dist/hack
-          HACK_E2E_SHARD: ${{ matrix.shard }}/4
+          HACK_E2E_SHARD: ${{ matrix.shard }}/6
         run: |
           HACK_E2E_DOCKER_HOST="${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}"
           HACK_E2E_NETWORK_SOURCE_REVISION="$(git rev-parse HEAD)"
@@ -1155,7 +1155,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - name: Cache Bun downloads
@@ -1238,6 +1238,7 @@ jobs:
         # Per-file seconds only; refresh scripts/test-shard-durations.json with
         # `bun scripts/test-shard.ts update-durations`.
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: test-shard-durations-${{ matrix.shard }}
@@ -1275,7 +1276,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - name: Check Desktop Doctor classifications
@@ -1486,7 +1487,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - name: Require native regression tools

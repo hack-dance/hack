@@ -131,8 +131,14 @@ test("mise, asdf and CI agree with the packageManager pin", async () => {
 
   const workflows = join(root, ".github/workflows");
   let literalPins = 0;
+  const installers = new Set<string>();
   for (const name of await readdir(workflows)) {
     const text = await Bun.file(join(workflows, name)).text();
+    for (const match of text.matchAll(
+      /^\s*(?:- )?uses:\s*["']?oven-sh\/setup-bun@([^\s"']+)/gm
+    )) {
+      installers.add(match[1] ?? "");
+    }
     for (const match of text.matchAll(/bun-version:\s*"?([^"\s]+)"?/g)) {
       if (match[1]?.startsWith("${{")) {
         continue;
@@ -142,6 +148,10 @@ test("mise, asdf and CI agree with the packageManager pin", async () => {
     }
   }
   expect(literalPins).toBeGreaterThan(0);
+  // Share the release pipeline's installer. Version 1 fetches through a
+  // redirect that can time out before the workflow can classify changes.
+  expect(installers.size).toBe(1);
+  expect([...installers][0]).toMatch(/^[a-f0-9]{40}$/);
 });
 
 test("local test, check and typecheck entry points run the Bun guard", async () => {

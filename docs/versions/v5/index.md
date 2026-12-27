@@ -64,16 +64,14 @@ each page distinguishes the compatibility audit from its original execution note
 
 An opt-in preview for Apple Silicon Macs powered by bundled **Hack VMM**
 (`hack-vmm` with `libkrun`). Published stable (`v4.3.1`) uses Docker Compose.
-The separate `v5.0.0-next.38` `hack-next` command
-(`"$HOME/.hack-next/bin/hack-next"`, installed under `~/.hack-next` without
-editing `PATH`) selects **native on Apple Silicon macOS unless overridden**
-with its receipt-owned homes (pass `HACK_RUNTIME_BACKEND=compose` to run the
-candidate on Compose, sharing `~/.hack` with stable — stop stable `hackd`
-first; on Linux, `hack-next` uses Compose only). Standard v5 builds with
-[automatic selection](install.md#check-the-selected-engine) can default to
-native on an eligible Apple Silicon Mac. Projects with Compose data stay on
-Compose. We make no speed, memory or
-battery claim for native.
+The separate `v5.0.0-next.39` candidate installs under `~/.hack-next`
+without editing `PATH`. On Apple Silicon the .39 manager and bundle
+[select the engine](native/install.md#project-selection-in-newer-builds) per project.
+Eligible new projects use native and projects with retained Compose data
+stay on Compose by default. To choose Compose for one command, prefix
+it with `HACK_RUNTIME_BACKEND=compose`. Stop stable `hackd` before using
+the same `~/.hack` home. Linux candidates use Compose only. We make no
+speed, memory or battery claim for native.
 
 - [Try native on Apple Silicon](native/start.md): enable, prepare, start, wait for readiness (`--wait`), recover and return to Compose.
 - [Overview](native/overview.md): what Hack VMM is, config format vs engine choice, and why to try it.

@@ -126,7 +126,7 @@ impl Check<'_> {
         if !admits_settings(root, &self.name, home) {
             add(
                 "native_settings",
-                "A native machine or environment setting is not valid or needs the shared pool, such as hot reload, allowed hosts, host dependencies or cloud credentials.",
+                "A native setting is invalid or requires the shared pool. Check allowed hosts, host dependencies and cloud credentials.",
             );
         }
         found
@@ -224,6 +224,14 @@ pub(in crate::doctor::machine) fn review(
             }
         }
         always.extend(check.host_features(home));
+    } else if let Err(reason) = crate::native::boot::PoolBoot::read() {
+        // Invalid boot settings can stop the file review before it starts.
+        // Report the parser's fixed guidance without echoing the value.
+        always.push(Refusal {
+            code: "native_settings_invalid",
+            service: None,
+            message: reason.into(),
+        });
     }
     let codes = always.iter().map(|item| item.code).collect::<BTreeSet<_>>();
     let (known, other): (Vec<_>, Vec<_>) =

@@ -13,10 +13,9 @@ in the full table for the Compose capabilities that remain unavailable on native
 
 ## Direct VM projects
 
-On the `next` branch, a complete Apple Silicon build checks new native
-projects with a Compose file for Direct VM support before starting the
-shared pool. The published .38 preview uses the pool. Existing pool data
-stays in the pool. Choosing an engine does not move data.
+On Apple Silicon, .39 checks eligible new native projects for Direct VM
+support before starting the shared pool. Projects with pool data keep the
+pool. Choosing an engine does not move data.
 
 A Direct VM runs one project without a Docker daemon in the guest. Hack
 imports each distinct Linux arm64 image as one read-only disk.
@@ -129,6 +128,26 @@ services, within the original start timeout. A timeout or interruption
 can still leave data partly initialized. Hack preserves the volume and
 does not repair it. If the database cannot reopen it after you fix the
 startup error, follow the database's recovery instructions.
+
+### Hot reload in a Direct VM
+
+When you save a file on the Mac, Hack notifies file watchers inside the
+services that share its folder. This covers read-only shares and both ways
+editors save: writing in place, or writing a new file and renaming it.
+Named volumes send no notifications, because only the guest writes them.
+
+Direct VMs skip the same folders as the shared pool. The list and the rules
+for `.hack/hot-reload-ignore` are in the
+[full limits table](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md).
+Rules are relative to the project folder, even when a service shares only a
+subfolder such as `../src`. The files themselves are always shared.
+
+`HACK_NATIVE_HOT_RELOAD=off` turns notifications off, and
+`HACK_NATIVE_HOT_RELOAD_SKIP` adds rules for one start. Neither setting moves
+a new project to the shared pool. The pool's limit of 100,000 files does not
+apply to a Direct VM. A Direct VM reads the rules and settings when it boots.
+`hack restart` keeps the VM running, so use `hack down` and `hack up` to apply
+a change. Do the same once for a VM started by an older build of Hack.
 
 ## Other limits
 
@@ -246,4 +265,7 @@ off when state is steady and reset immediately on observed changes:
   memory-return loop continues watching for quiet periods (60 s idle watch,
   90 s quiet window) and can compact and return free guest memory repeatedly
   while the pool stays idle.
+- **Direct VM memory release.** A Direct VM returns memory that the guest frees
+  to the Mac by default, as the shared pool does. To turn this off for one start,
+  run `SMOLVM_BALLOON_RECLAIM=0 hack up`. The setting applies until that VM stops.
 

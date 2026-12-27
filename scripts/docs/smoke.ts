@@ -347,7 +347,32 @@ if (
 ) {
   throw new Error("Unknown search version not rejected");
 }
-await read("/sitemap.xml");
+// Check the published HTML for the three pages linked from the footer.
+const sitemap = await read("/sitemap.xml");
+const homepage = await read("/");
+for (const [route, heading, detail] of [
+  ["/support", "Support", "github.com/hack-dance/hack/security/policy"],
+  ["/privacy", "Privacy", "hack update --check --json --observe"],
+  ["/terms", "Terms", "github.com/hack-dance/hack/blob/main/LICENSE"],
+] as const) {
+  const html = await read(route);
+  if (
+    !(
+      html.includes(`>${heading}</h1>`) &&
+      html.includes(detail) &&
+      html.includes("Hack Dance LLC") &&
+      html.includes(`href="https://hack.foo${route}"`)
+    )
+  ) {
+    throw new Error(`Site page incomplete: ${route}`);
+  }
+  if (!sitemap.includes(`<loc>https://hack.foo${route}</loc>`)) {
+    throw new Error(`Site page missing from the sitemap: ${route}`);
+  }
+  if (!homepage.includes(`href="${route}"`)) {
+    throw new Error(`Homepage footer does not link: ${route}`);
+  }
+}
 await read("/robots.txt");
 await read("/llms.txt");
 await read("/llms-full.txt");

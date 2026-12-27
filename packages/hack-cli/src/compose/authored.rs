@@ -4,6 +4,7 @@
 mod endpoint;
 mod engine;
 pub(crate) mod hooks;
+mod readiness;
 mod routes;
 mod start;
 mod stop;
@@ -92,6 +93,7 @@ enum Error {
     State,
     Probe,
     ProbeTimeout,
+    ReadTimeout(Option<Box<readiness::Timeout>>),
     Budget,
     Service,
 }
@@ -199,6 +201,11 @@ impl Error {
                 "Native Compose ownership could not be inspected; values omitted.",
                 None,
             ),
+            Self::ReadTimeout(_) => (
+                "E_RECOVERY_REQUIRED",
+                "Docker readiness inspection timed out. Check hack ps --json. Use hack down --recover to stop owned resources before retrying.",
+                None,
+            ),
             Self::ProbeTimeout => (
                 "E_COMPOSE_FAILED",
                 "Native Compose ownership inspection timed out; values omitted.",
@@ -246,7 +253,7 @@ impl Error {
             ),
         }
     }
-    fn show(&self, cmd: &Invocation) -> io::Result<ExitCode> {
+    fn show(&self, cmd: &Invocation, signal: &AtomicUsize) -> io::Result<ExitCode> {
         if let Self::Source(message) = self {
             return output::failure(cmd.flag("json"), "E_ENV_SOURCE_UNAVAILABLE", message);
         }
@@ -277,6 +284,27 @@ impl Error {
                 "{message} --remove-data removed nothing: data is removed only after a confirmed stop."
             );
             message = &amended;
+        }
+        if let Self::ReadTimeout(timeout) = self {
+            let mut refusal = timeout
+                .as_ref()
+                .map_or_else(|| json!({}), |facts| json!(facts));
+            refusal["stage"] = json!("compose-readiness");
+            refusal["reason"] = json!("probe-timeout");
+            if !cmd.flag("json") {
+                readiness::diagnostic(
+                    io::stderr(),
+                    signal,
+                    format!("ERROR: {code}: {message} {refusal}\n").into_bytes(),
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            return output::with_detail(
+                true,
+                code,
+                message,
+                json!({"native_compose_effect_refusal":refusal}),
+            );
         }
         let boundary = match self {
             Self::StartUncertain(stage, reason) => Some((*stage, *reason)),
@@ -400,7 +428,7 @@ pub(crate) fn run(
     if let Some(code) = interrupted_exit(signal) {
         return Ok(code);
     }
-    result.unwrap_or_else(|error| error.show(cmd))
+    result.unwrap_or_else(|error| error.show(cmd, signal))
 }
 
 fn status(cmd: &Invocation, g: &Generation, rows: &[inventory::Container]) -> io::Result<ExitCode> {

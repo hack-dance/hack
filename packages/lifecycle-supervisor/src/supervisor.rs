@@ -688,13 +688,29 @@ fn guard_lost(state: &State) -> Result<bool> {
     Ok(os::inspect(state.guard_pid)?.is_none_or(|p| p.zombie))
 }
 
-// None transfers to orphan recovery. A census error cannot bypass that transfer
-// when the guard disappears during the census or its witness recheck.
+// None transfers to orphan recovery. Only admitted targets reach this poll.
 fn guarded_live(state: &State) -> Result<Option<bool>> {
-    if guard_lost(state)? {
+    poll_guard(state, os::inspect(state.guard_pid)?, || {
+        os::recorded_live(state, false)
+    })
+}
+
+fn poll_guard(
+    state: &State,
+    guard: Option<os::Identity>,
+    census: impl FnOnce() -> Result<bool>,
+) -> Result<Option<bool>> {
+    let Some(guard) = guard.filter(|p| !p.zombie) else {
         return Ok(None);
+    };
+    // The matching guard itself proves this session is still live. A transient
+    // failure to inspect an unrelated process must not end the wait for it.
+    if os::same(state, &guard).is_ok() {
+        return Ok(Some(true));
     }
-    match os::recorded_live(state, false) {
+    // A different incarnation cannot speak for this session. Keep the full
+    // witness check and handle guard loss during that check.
+    match census() {
         Ok(live) => Ok(Some(live)),
         Err(_) if guard_lost(state)? => Ok(None),
         Err(error) => Err(error),
@@ -971,6 +987,53 @@ mod tests {
         let (recovery, admission) = super::stop_capture(true, || Ok(42)).unwrap();
         assert!(recovery.is_none());
         assert_eq!(admission, Some(42));
+    }
+
+    #[test]
+    fn stop_waits_for_the_admitted_guard_without_scanning_unrelated_processes() {
+        use super::{State, os, poll_guard};
+
+        let state = State {
+            version: 1,
+            name: "worker".into(),
+            display_name: None,
+            owner_token: "synthetic".into(),
+            guard_pid: 44,
+            process_group_id: 44,
+            guard_start_time: 100,
+            boot_id: os::boot().unwrap(),
+            uid: 501,
+            command_pid: None,
+            command_start_time: None,
+            phase: "running".into(),
+            exit_code: None,
+            signal: None,
+        };
+        let mut guard = os::Identity {
+            pid: 44,
+            group: 44,
+            session: 44,
+            start: 100,
+            uid: 501,
+            zombie: false,
+        };
+        let denied = || panic!("unexpected process census");
+        assert_eq!(
+            poll_guard(&state, Some(guard.clone()), denied).unwrap(),
+            Some(true)
+        );
+        assert_eq!(poll_guard(&state, None, denied).unwrap(), None);
+        guard.zombie = true;
+        assert_eq!(
+            poll_guard(&state, Some(guard.clone()), denied).unwrap(),
+            None
+        );
+        guard.zombie = false;
+        guard.start += 1;
+        assert_eq!(
+            poll_guard(&state, Some(guard), || Ok(false)).unwrap(),
+            Some(false)
+        );
     }
 
     #[test]

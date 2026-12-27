@@ -892,6 +892,9 @@ if test -f "$HOME/fail";then exit 12;fi"#,
 
 fn attached(f: &Fixture) -> Command {
     let mut cmd = f.cmd();
+    // Model the normal Docker relay independently of the test root's length.
+    // The plugin fallback case overrides TMPDIR with its own long path.
+    cmd.env("TMPDIR", "/tmp");
     cmd.env("HACK_HOME", f.path.join("state")).args([
         "--no-interactive",
         "up",
@@ -1165,6 +1168,9 @@ compose)"#
                 ),
         );
         let mut cmd = f.cmd();
+        // The mock traps the first interrupt and keeps working until the next.
+        // Keep the signal on the launcher so it doesn't interrupt its sleeps.
+        cmd.env("TMPDIR", "/tmp");
         cmd.env("HACK_HOME", f.path.join("state")).args([
             "--no-interactive",
             "up",
@@ -1284,6 +1290,50 @@ fn attached_compose_owns_slow_shutdown_and_receives_a_second_interrupt() {
         assert!(!f.path.join("replayed").exists());
         assert_eq!(trace(&f).matches(" up --no-deps web").count(), 1);
     }
+}
+
+#[test]
+fn attached_compose_reaches_the_plugin_when_its_signal_socket_cannot_fit() {
+    let f = change_fixture();
+    let tmp = f.path.join("long".repeat(25));
+    fs::create_dir(&tmp).unwrap();
+    fs::write(
+        f.path.join("expected-tmp"),
+        tmp.as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    f.script(
+        "plugin",
+        r#"
+        trap 'touch "$HOME/plugin-signal"; exit 0' INT TERM
+        echo 'plugin listening' >&2
+        i=0
+        while test "$i" -lt 50; do
+            sleep .04 || :
+            i=$((i+1))
+        done
+    "#,
+    );
+    f.script(
+        "docker",
+        &START_CLIENT.replace(
+            "test -f .internal/compose.env.override.yml.lock || exit 82",
+            r#"test "$TMPDIR" = "$(cat "$HOME/expected-tmp")" || exit 81
+               trap 'touch "$HOME/launcher-signal"' INT TERM
+               "$HOME/plugin" || :
+               exit 0"#,
+        ),
+    );
+    let mut tty = pty::Pty::spawn(attached(&f).env("TMPDIR", &tmp));
+    tty.until(|p| p.sent("plugin listening"));
+    tty.send(b"\x03");
+    tty.expect_exit(130);
+    assert!(f.path.join("launcher-signal").exists());
+    assert_eq!(
+        f.path.join("plugin-signal").exists(),
+        cfg!(target_os = "macos")
+    );
+    assert_eq!(trace(&f).matches(" up --no-deps web").count(), 1);
 }
 
 #[test]

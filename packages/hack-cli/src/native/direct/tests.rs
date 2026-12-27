@@ -629,6 +629,7 @@ fn https_only_acknowledges_the_complete_reviewed_route_set() {
     let mut store = Store::open(&p, &h, None, true).unwrap();
     let run = running(&mut store);
     let route = |host: &str| RoutingPlan {
+        project_host: None,
         hostnames: vec![host.into()],
         port: 81,
     };
@@ -691,6 +692,7 @@ fn opening_a_site_uses_observed_publications_for_only_the_selected_service() {
         dev: "web.hack.test".into(),
         upstream: None,
         notice: None,
+        local: None,
     };
     let status: status::Status = serde_json::from_value(view()).unwrap();
     status.check(&run).unwrap();

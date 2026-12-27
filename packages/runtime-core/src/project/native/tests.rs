@@ -1149,6 +1149,7 @@ fn one_project_hostname_route_lowers_to_the_compose_routing_shape() {
         Some(RouteIntent {
             service: "web".into(),
             routing: crate::project::RoutingPlan {
+                project_host: None,
                 hostnames: vec!["fixture.hack.local".into()],
                 port: 80,
             },
@@ -1308,6 +1309,7 @@ fn a_branch_instance_routes_on_its_own_branch_qualified_hosts() {
         Some(RouteIntent {
             service: "web".into(),
             routing: crate::project::RoutingPlan {
+                project_host: None,
                 hostnames: vec!["feature-one.fixture.hack.local".into()],
                 port: 80,
             },

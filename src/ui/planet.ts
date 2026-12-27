@@ -383,7 +383,6 @@ type ChafaPanel = {
   readonly width: number;
   readonly height: number;
   readonly offsetCol: number;
-  readonly startRow: number;
 };
 
 type ChafaChrome = {
@@ -443,7 +442,6 @@ function buildChafaLayout(opts: {
         width: panelWidth,
         height: contentRows,
         offsetCol: 1 + 1 + contentCols + gap,
-        startRow: 1 + headerHeight + 1,
       };
     }
   }
@@ -523,76 +521,6 @@ function renderBorderedLine(opts: {
   }
 
   return `${borderOpen}│${contentOpen}${padded}${borderOpen}│${close}`;
-}
-
-function _renderChafaChrome(
-  layout: ChafaLayout,
-  theme: PlanetTheme,
-  tick: number
-): void {
-  const chrome = buildChromeLines({ layout, theme, tick });
-
-  process.stdout.write("\x1b[s");
-  writeAt({ row: 1, col: 1, text: chrome.topLine });
-  writeAt({ row: 2, col: 1, text: chrome.titleLine });
-  writeAt({ row: layout.rows - 1, col: 1, text: chrome.tickerLine });
-  writeAt({ row: layout.rows, col: 1, text: chrome.bottomLine });
-
-  const { leftEdge, rightEdge } = chrome;
-  for (let row = 2; row <= layout.rows - 1; row += 1) {
-    writeAt({ row, col: 1, text: leftEdge });
-    writeAt({ row, col: layout.cols, text: rightEdge });
-  }
-
-  process.stdout.write("\x1b[u");
-}
-
-function renderTickerLine(
-  layout: ChafaLayout,
-  theme: PlanetTheme,
-  tick: number
-): void {
-  const tickerLine = buildChromeLines({ layout, theme, tick }).tickerLine;
-
-  process.stdout.write("\x1b[s");
-  writeAt({ row: layout.rows - 1, col: 1, text: tickerLine });
-  process.stdout.write("\x1b[u");
-}
-
-function _startPanelTicker(opts: { readonly layout: ChafaLayout }): {
-  readonly dispose: () => void;
-} {
-  const panel = opts.layout.panel;
-  const seed = Math.floor(Math.random() * 100_000);
-  let tick = 0;
-  const theme = buildPlanetTheme();
-
-  const timer = setInterval(() => {
-    renderTickerLine(opts.layout, theme, tick);
-
-    if (panel) {
-      const frame = renderPanelFrame({
-        tick,
-        seed,
-        panel,
-        theme,
-      });
-      writePanelFrame(panel, frame);
-    }
-
-    tick += 1;
-  }, 450);
-
-  return {
-    dispose: () => clearInterval(timer),
-  };
-}
-
-function writePanelFrame(panel: ChafaPanel, lines: readonly string[]): void {
-  for (let i = 0; i < lines.length; i += 1) {
-    const row = panel.startRow + i;
-    process.stdout.write(`\x1b[${row};${panel.offsetCol}H${lines[i]}`);
-  }
 }
 
 function renderPanelFrame(opts: {

@@ -38,6 +38,66 @@ pub(super) fn entry(path: &Path, dir: &Directory) -> Option<Option<Record>> {
     Some(Some(file))
 }
 
+// The compatibility supervisor creates its identity exclusively, then
+// writes it. A reader can see the private, still-empty inode between those
+// operations. Only wait for that very file, never for a replacement.
+pub(super) fn identity(path: &Path, dir: &Directory) -> Option<Option<Record>> {
+    identity_with(path, dir, |ms| {
+        std::thread::sleep(std::time::Duration::from_millis(ms))
+    })
+}
+
+fn identity_with(
+    path: &Path,
+    dir: &Directory,
+    mut wait: impl FnMut(u64),
+) -> Option<Option<Record>> {
+    dir.check()?;
+    let named = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    if !named.is_file() || named.nlink() != 1 || named.mode() & 0o777 != 0o600 {
+        return None;
+    }
+    if named.len() != 0 {
+        return named_identity(path, dir, &named);
+    }
+    let name = path.file_name()?.to_str()?;
+    let held = open(dir, name, libc::O_RDONLY).ok()?;
+    let leaf = CString::new(name).ok()?;
+    for delay in [0, 1, 2, 4, 8, 16] {
+        if delay > 0 {
+            wait(delay);
+        }
+        dir.check()?;
+        let now = held.metadata().ok()?;
+        if !registry_lock::same(&named, &now)
+            || now.nlink() != 1
+            || now.uid() != named.uid()
+            || now.mode() & 0o777 != 0o600
+            || !dir.names(&leaf, &now)
+        {
+            return None;
+        }
+        if now.len() != 0 {
+            return named_identity(path, dir, &now);
+        }
+    }
+    None
+}
+
+fn named_identity(
+    path: &Path,
+    dir: &Directory,
+    named: &std::fs::Metadata,
+) -> Option<Option<Record>> {
+    let record = entry(path, dir)??;
+    let received = record.observed();
+    (registry_lock::same(named, received) && named.uid() == received.uid()).then_some(Some(record))
+}
+
 impl Journal {
     pub(super) fn named(&self) -> io::Result<()> {
         self.store
@@ -139,6 +199,88 @@ impl Journal {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn compatibility_identity_can_finish_on_the_same_private_inode() {
+        let (_base, _, path) = crate::saved::direct::tests::fixture();
+        let dir = Directory::hold(&path, true).unwrap();
+        let target = path.join("child.json");
+        assert!(
+            identity_with(&target, &dir, |_| panic!())
+                .unwrap()
+                .is_none()
+        );
+        let file = dir
+            .file(c"child.json", libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL)
+            .unwrap();
+        let mut millis = 0;
+        assert!(identity_with(&target, &dir, |ms| millis += ms).is_none());
+        assert_eq!(millis, 31);
+        let valid = br#"{"pid":123,"birth":"fixture","processGroupId":123}"#;
+        let record = identity_with(&target, &dir, |_| {
+            file.write_all_at(valid, 0).unwrap();
+        })
+        .unwrap()
+        .unwrap();
+        let child: crate::background::inspect::Identity =
+            serde_json::from_slice(record.contents()).unwrap();
+        assert_eq!(
+            (child.pid, child.process_group_id, child.birth.as_str()),
+            (123, 123, "fixture")
+        );
+        assert!(registry_lock::same(
+            &file.metadata().unwrap(),
+            record.observed()
+        ));
+        assert!(
+            identity_with(&target, &dir, |_| panic!())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_ready_identity_cannot_be_replaced_between_observation_and_read() {
+        let (_base, _, path) = crate::saved::direct::tests::fixture();
+        let dir = Directory::hold(&path, true).unwrap();
+        let target = path.join("child.json");
+        dir.create_record(c"child.json", b"first", || Ok(()))
+            .unwrap();
+        let named = target.symlink_metadata().unwrap();
+        fs::rename(&target, path.join("original")).unwrap();
+        assert!(named_identity(&target, &dir, &named).is_none());
+        dir.create_record(c"child.json", b"other", || Ok(()))
+            .unwrap();
+        assert!(named_identity(&target, &dir, &named).is_none());
+    }
+
+    #[test]
+    fn identity_wait_refuses_a_substitute_an_extra_link_or_a_mode_change() {
+        use std::os::unix::fs::PermissionsExt;
+        for action in ["rename", "link", "mode"] {
+            let (_base, _, path) = crate::saved::direct::tests::fixture();
+            let dir = Directory::hold(&path, true).unwrap();
+            let target = path.join("owner.json");
+            let file = dir
+                .file(c"owner.json", libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL)
+                .unwrap();
+            let result = identity_with(&target, &dir, |_| {
+                match action {
+                    "rename" => {
+                        fs::rename(&target, path.join("original")).unwrap();
+                        dir.create_record(c"owner.json", b"other", || Ok(()))
+                            .unwrap();
+                    }
+                    "link" => fs::hard_link(&target, path.join("other")).unwrap(),
+                    _ => file
+                        .set_permissions(fs::Permissions::from_mode(0o644))
+                        .unwrap(),
+                }
+                file.write_all_at(b"ready", 0).unwrap();
+            });
+            assert!(result.is_none(), "{action}");
+        }
+    }
 
     #[test]
     fn journal_creation_never_replaces_a_winner_or_accepts_a_second_name() {

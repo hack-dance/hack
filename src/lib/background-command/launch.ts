@@ -354,6 +354,7 @@ export function requestIdentity(opts: {
  * when the key is new. Different inputs or an expired result throw.
  */
 export async function answerExistingRequest(opts: {
+  readonly instanceId: string;
   readonly request: BackgroundRequest;
   readonly projectRoot: string;
   readonly identity: Record<string, unknown>;
@@ -362,6 +363,7 @@ export async function answerExistingRequest(opts: {
     return null;
   }
   const existing = await lookupRequest({
+    instanceId: opts.instanceId,
     projectRoot: opts.projectRoot,
     requestKey: opts.request.requestKey,
     fingerprintInputs: opts.identity,

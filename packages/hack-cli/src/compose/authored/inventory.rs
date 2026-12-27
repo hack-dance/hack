@@ -1,7 +1,7 @@
 //! Inspect only the projected Docker fields. Reconcile each inventory by ID,
 //! then require the same topology and selected names after a second scan.
 mod settlement;
-use super::{Error, Result, engine::Engine};
+use super::{Error, Result, engine::Engine, readiness};
 use crate::{compose::client::PROTOCOL, process::Task, saved::compose::Generation};
 use serde::Deserialize;
 use serde_json::Value;
@@ -74,7 +74,7 @@ type Endpoints = BTreeMap<String, Endpoint>;
 
 type Index = BTreeMap<String, Entry>;
 
-fn digest(s: &str) -> bool {
+pub(super) fn digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
@@ -93,6 +93,7 @@ pub(super) struct Scan<'a, G = &'a Generation> {
     engine: &'a Engine<'a, G>,
     deadline: Instant,
     remaining: usize,
+    readiness: Option<readiness::Read>,
 }
 
 impl<'a, G> Scan<'a, G> {
@@ -101,14 +102,20 @@ impl<'a, G> Scan<'a, G> {
             engine,
             deadline,
             remaining: 8 * 1024 * 1024,
+            readiness: None,
         }
     }
     pub(super) fn capture(&mut self, args: &[&str]) -> Result<Option<Vec<u8>>> {
         let mut cmd = self.engine.command(args)?;
-        let limit = self
+        let started = Instant::now();
+        let remaining = self
             .deadline
-            .checked_duration_since(Instant::now())
+            .checked_duration_since(started)
+            .filter(|limit| !limit.is_zero())
             .ok_or(Error::ProbeTimeout)?;
+        let limit = self
+            .readiness
+            .map_or(remaining, |read| read.limit(args, remaining));
         let result = Task::capture_bounded(
             &mut cmd,
             &[],
@@ -118,7 +125,16 @@ impl<'a, G> Scan<'a, G> {
             16384,
         )
         .map_err(|e| match e.kind() {
-            io::ErrorKind::TimedOut => Error::ProbeTimeout,
+            io::ErrorKind::TimedOut => {
+                if let Some(read) = self.readiness {
+                    self.engine
+                        .check()
+                        .err()
+                        .unwrap_or_else(|| read.timeout(args, started))
+                } else {
+                    Error::ProbeTimeout
+                }
+            }
             io::ErrorKind::InvalidData => Error::Budget,
             _ => Error::Probe,
         })?;
@@ -519,7 +535,7 @@ fn endpoints(o: &Observation) -> BTreeMap<&str, (&str, bool, bool, &Endpoints)> 
 }
 
 pub(super) fn read(engine: &Engine, purpose: Purpose, deadline: Instant) -> Result<Observation> {
-    read_pair(engine, purpose, deadline, &BTreeSet::new())?.settled()
+    read_pair(engine, purpose, deadline, &BTreeSet::new(), None)?.settled()
 }
 
 // Only startup polling may supply retrying services. A gap in either scan
@@ -529,11 +545,13 @@ pub(super) fn read_pair(
     purpose: Purpose,
     deadline: Instant,
     retrying: &BTreeSet<String>,
+    readiness: Option<readiness::Read>,
 ) -> Result<Inspection> {
     let mut scan = Scan::new(
         engine,
         deadline.min(Instant::now() + Duration::from_secs(60)),
     );
+    scan.readiness = readiness;
     let containers = scan.list(Kind::Container)?;
     let first = scan.containers(&containers)?;
     // A volume can be replaced under its original name. Compare both

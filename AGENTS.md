@@ -95,6 +95,8 @@ or unresolved concern. Do not skip a required gate or weaken an assertion to get
   compiled-bundle CLI checks from CI's macOS "Config compiler" job.
 - CLI interface changes: regenerate `docs/reference/cli.md` with
   `bun run docs:cli-reference`.
+- For CLI output, signal, timeout, cache or lock changes, see the
+  [focused examples](tests/README.md).
 - Consumer agent guidance changes: regenerate the affected repository examples and plugin
   bundle (`bun run generate:agent-plugins`); verify consumer renderers stay aligned.
   Do not refresh the contributor's global configuration as a side effect.
@@ -115,6 +117,10 @@ or unresolved concern. Do not skip a required gate or weaken an assertion to get
   Verify calls reach the fake; a provider label alone cannot prove a Docker fake answered if another engine returns the same label.
 - In benchmark tests that launch the source CLI, use `privateCliEnv` and set timeouts even in generated fixtures.
   Run `bun test tests/sync-spawn-bound.test.ts tests/cli-spawn-env-isolation.test.ts` with focused checks.
+- Exit 143 can indicate SIGTERM. If it coincides with Bun's default five-second test
+  deadline, time each CLI launch separately from the operation and check which CI
+  pool and shard ran it. When startup explains the delay, document the reason
+  and adjust only that test's timeout.
 
 For release-critical lifecycle or concurrency changes, use the TLA+ guide and
 maintain [the model coverage map](docs/reference/v5-model-coverage.md): invariant,

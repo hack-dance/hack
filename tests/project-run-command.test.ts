@@ -1,5 +1,13 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { YAML } from "bun";
@@ -21,6 +29,14 @@ const runCalls: Array<{
   readonly noDeps: boolean | undefined;
 }> = [];
 const psJsonByComposeProject = new Map<string, string>();
+function runningServicesFor(file: string | undefined): string {
+  const services = file ? psJsonByComposeProject.get(file) : undefined;
+  if (services === undefined) {
+    throw new Error("Unexpected Compose file in the service probe");
+  }
+  return services;
+}
+
 const warnCalls: string[] = [];
 const tempDirs = new Set<string>();
 const originalHackHome = process.env.HACK_HOME;
@@ -35,7 +51,7 @@ const runtimeBackendMock = await registerScopedModuleMock({
       down: async () => 0,
       psJson: async (opts: { readonly composeFiles: readonly string[] }) => ({
         exitCode: 0,
-        stdout: psJsonByComposeProject.get(opts.composeFiles[0] ?? "") ?? "",
+        stdout: runningServicesFor(opts.composeFiles[0]),
         stderr: "",
       }),
       ps: async () => 0,
@@ -311,6 +327,19 @@ test("run does not warn about sibling service scopes in modern env configs", asy
   expectNoEnvScopeWarnings();
 });
 
+test("run finds the running service through a checkout symlink", async () => {
+  const projectRoot = await createProject({ runningServices: ["api"] });
+  const alias = resolve(projectRoot, "..", "linked-repo");
+  await symlink(projectRoot, alias, "dir");
+
+  expect(await runPrintenv({ projectRoot: alias })).toBe(0);
+  expect(runCalls).toHaveLength(1);
+  expect(runCalls[0]?.noDeps).toBe(true);
+  expect(runCalls[0]?.composeFiles[0]).toBe(
+    resolve(await realpath(projectRoot), ".hack", PROJECT_COMPOSE_FILENAME)
+  );
+});
+
 const runDependencyScenarios = [
   {
     name: "skips dependency startup when the local base stack is already up",
@@ -527,7 +556,7 @@ async function createProject(input?: {
         State: "running",
       })
     ) ?? [];
-  psJsonByComposeProject.set(composeFile, psLines.join("\n"));
+  psJsonByComposeProject.set(await realpath(composeFile), psLines.join("\n"));
   await writeFile(
     resolve(projectDir, "hack.env.default.yaml"),
     input?.defaultYaml ??

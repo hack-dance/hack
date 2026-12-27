@@ -183,7 +183,8 @@
     "tests/native-compose-adoption-generation-topology.test.ts": "Runs `config adopt` against a fake engine and a fake config compiler through the shared adoption-generation fixture, which resolves its temp root before use; no platform branch and no platform-gated case (HACK-3043).",
     "tests/native-compose-adoption-generation.test.ts": "Runs `config adopt` against a fake engine and a fake config compiler through the shared adoption-generation fixture, which resolves its temp root before use; no platform branch and no platform-gated case (HACK-3043).",
     "tests/native-compose-storage-activation-command.test.ts": "Its only platform read is the Linux-only /proc zombie check inside captureCompletedJobFixtureCommand, which returns false off Linux and gates no case; the storage engine is a fake and the fixture resolves its temp root before use (HACK-3043).",
-    "tests/native-refusal-cli.test.ts": "A stub runtime scripts every reply; the file checks the CLI's printed refusal lines, macOS admission text included, without querying the host, and resolves its temp root before use (HACK-3005, HACK-3043)."
+    "tests/native-refusal-cli.test.ts": "A stub runtime scripts every reply; the file checks the CLI's printed refusal lines, macOS admission text included, without querying the host, and resolves its temp root before use (HACK-3005, HACK-3043).",
+    "tests/runtime-image-oci.test.ts": "The release assembles Linux images with Skopeo and jq. The test only runs on Linux with both tools installed."
   },
   "macos_unreviewed": [
     "tests/aes-gcm-v1-context-binding.test.ts",

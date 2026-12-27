@@ -30,7 +30,7 @@ import {
   HackCliError,
   okResult,
 } from "../lib/cli-result.ts";
-import { readGlobalConfig } from "../lib/config.ts";
+import { getPathValue, readGlobalConfig } from "../lib/config.ts";
 import { resolveGlobalConfigPath } from "../lib/config-paths.ts";
 import {
   DEFAULT_DOMAIN_CONFIG_KEY,
@@ -975,23 +975,6 @@ function resolveGlobalOnlyKey(opts: {
     }
   }
   return null;
-}
-
-function getPathValue(opts: {
-  readonly target: Record<string, unknown>;
-  readonly path: readonly string[];
-}): unknown {
-  let current: unknown = opts.target;
-  for (const key of opts.path) {
-    if (!isRecord(current)) {
-      return undefined;
-    }
-    current = current[key];
-    if (current === undefined) {
-      return undefined;
-    }
-  }
-  return current;
 }
 
 function setPathValue(opts: {

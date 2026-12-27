@@ -239,7 +239,11 @@ export function nativeHotReloadEnvironment(
   args: readonly string[],
   env: Readonly<Record<string, string | undefined>> = process.env
 ): Record<string, string> {
-  if (!(args[0] === "runtime" && args[1] === "up")) {
+  // The two requests that boot a VM: the shared pool and a Direct project.
+  const boots =
+    (args[0] === "runtime" && args[1] === "up") ||
+    (args[0] === "direct-vmm" && args[1] === "project" && args[2] === "up");
+  if (!boots) {
     return {};
   }
   const result: Record<string, string> = {};

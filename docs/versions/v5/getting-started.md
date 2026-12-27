@@ -19,7 +19,7 @@ hack_v5_compose() {
 hack_v5_compose --version
 ```
 
-Check for `5.0.0-next.38`. The helper applies the override to each command
+Check for `5.0.0-next.39`. The helper applies the override to each command
 without changing your shell's default engine. In the text, `hack` refers to
 that same CLI. For a standard v5 build, replace the helper above with
 the following definition to keep every command in this tutorial on Compose,

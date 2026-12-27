@@ -319,12 +319,19 @@ impl Enrollment {
         Ok(path)
     }
 
+    /// `watched` is the project directory when guest watchers should see host edits. Only
+    /// binds are watched, read-only ones too: the host can still edit those. The guest is
+    /// the only writer of a named volume.
     pub fn shares(
         &mut self,
         shares: &[Share],
         services: &[CompiledStackService],
         create: bool,
+        watched: Option<&Path>,
     ) -> Result<Vec<ShareMountSpec>, CandidateError> {
+        let watched = watched
+            .map(|root| root.to_str().ok_or_else(invalid))
+            .transpose()?;
         let mut result = Vec::new();
         for (index, share) in shares.iter().enumerate() {
             let guest_path = format!("/mnt/shares/h{index}");
@@ -342,6 +349,10 @@ impl Enrollment {
                 guest_path,
                 host_path: path.to_str().ok_or_else(invalid)?.to_owned(),
                 read_only: share.readonly,
+                hot_reload_root: match &share.source {
+                    Source::Bind(_) => watched.map(str::to_owned),
+                    Source::Volume(_) => None,
+                },
             });
         }
         Ok(result)

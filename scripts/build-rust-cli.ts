@@ -3,6 +3,18 @@ import { chmod, copyFile, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { verifyConfigCompilerBuildPath } from "./build-config-compiler.ts";
 
+// Cold Apple Silicon and Intel builds have exceeded 15 and 30 minutes,
+// respectively, on the hosted release runners.
+export function rustCliBuildTimeoutMs(
+  platform: NodeJS.Platform,
+  arch: string
+): number {
+  if (platform === "darwin") {
+    return arch === "x64" ? 2_700_000 : 1_800_000;
+  }
+  return 900_000;
+}
+
 /** Keep Cargo's linked build output separate from the executable that an
  * installer may sign, chmod or replace while an older CLI is still running. */
 export async function buildRustCli({
@@ -35,11 +47,8 @@ export async function buildRustCli({
   ]) {
     await verifyConfigCompilerBuildPath({ path });
   }
-  // Hosted Intel Macs need more than 15 minutes for a cold release build.
-  const timeout =
-    process.platform === "darwin" && process.arch === "x64"
-      ? 1_800_000
-      : 900_000;
+  const timeout = rustCliBuildTimeoutMs(process.platform, process.arch);
+  const started = performance.now();
   const child = Bun.spawn(
     [
       "cargo",
@@ -67,8 +76,13 @@ export async function buildRustCli({
       timeout,
     }
   );
-  if ((await child.exited) !== 0) {
-    throw new Error("Rust CLI build failed.");
+  const code = await child.exited;
+  if (code !== 0) {
+    const seconds = Math.round((performance.now() - started) / 1000);
+    const status = child.signalCode ?? `exit ${code}`;
+    throw new Error(
+      `Rust CLI build failed after ${seconds}s (${status}, limit ${timeout / 1000}s).`
+    );
   }
   await verifyConfigCompilerBuildPath({
     path: binary,

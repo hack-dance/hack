@@ -88,6 +88,7 @@ async function fixture(build?: {
     fail: "",
     changed: false,
     exit: false,
+    downReply: {} as { killTimeouts?: unknown; completed?: readonly string[] },
   };
   const invoke: typeof invokeNativeRuntime = async (request) => {
     const [engine, kind, action] = request.args;
@@ -194,6 +195,7 @@ async function fixture(build?: {
           ? [{ service: "web", hostname: "web.hack", port: 8200, target: 80 }]
           : [],
       graceful: true,
+      ...(action === "down" ? state.downReply : {}),
     };
   };
   const controller = new AbortController();
@@ -486,6 +488,45 @@ test("a failed direct boot rolls back without forgetting ownership or switching 
     startNativeProject({ ...opts, targets: ["web"] })
   ).rejects.toThrow();
   expect(calls).toHaveLength(5);
+});
+
+const timeout = { service: "web", waitMs: 725 };
+test.each([
+  { kind: "confirmed", reply: { killTimeouts: [timeout] } },
+  { kind: "absent", reply: {} },
+  { kind: "empty", reply: { killTimeouts: [] } },
+  { kind: "invalid", reply: { killTimeouts: [{ ...timeout, waitMs: 0 }] } },
+  {
+    kind: "over budget",
+    reply: { killTimeouts: [{ ...timeout, waitMs: 45_001 }] },
+  },
+  {
+    kind: "completed",
+    reply: { completed: ["web"], killTimeouts: [timeout] },
+  },
+  { kind: "duplicate", reply: { killTimeouts: [timeout, timeout] } },
+  { kind: "foreign", reply: { killTimeouts: [{ ...timeout, service: "db" }] } },
+])("Direct down handles $kind timeout evidence once", async (scenario) => {
+  const { base, state, boot, controller, calls } = await fixture();
+  state.downReply = scenario.reply;
+  const { done } = await boot();
+  try {
+    const result = await nativeProjectDown(base);
+    expect(result.status).toBe("stopped");
+    if (scenario.kind === "confirmed") {
+      expect(result).toMatchObject({ killTimeouts: [timeout] });
+    } else {
+      expect(result).not.toHaveProperty("killTimeouts");
+    }
+    expect(await done).toBe(0);
+    const idle = await nativeProjectDown(base);
+    expect(idle.status).toBe("not_started");
+    expect(idle).not.toHaveProperty("killTimeouts");
+    expect(calls.filter((action) => action === "down")).toHaveLength(1);
+  } finally {
+    controller.abort();
+    await done.catch(() => undefined);
+  }
 });
 
 test("a changed direct boot blocks observation and shutdown, and an exited service is degraded", async () => {

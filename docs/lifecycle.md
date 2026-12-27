@@ -55,18 +55,26 @@ that may still run and `error.detail.unremoved` names owned services whose conta
 are created, exited or dead. Down also fails if a container of another checkout with the same
 Compose project still runs (`error.detail.foreign`, never stopped from here), or if
 the containers could not be listed (`error.detail.unknown`).
-When any service does not exit on `SIGTERM` (or its configured `stop_signal`)
-and waits out its stop grace period before `SIGKILL`, `hack down` reports a
-`kill timeout` warning naming each such service and its wait time (and
-`hack down --json` includes `killTimeouts: [{ service, waitMs }]`, omitted when
-empty). To avoid waiting out
-the 10-second default grace period on every `hack down`, either fix the
-service's signal handling—handle `SIGTERM`, use the `exec` command form instead
-of a shell wrapper that traps or ignores signals, or enable `init: true` so PID 1
-forwards `SIGTERM`—or set a shorter grace period (`stop_grace_period` per
-service in Compose, `shutdown.grace` in native project files,
-`compose.downTimeoutSeconds` in `.hack/hack.config.json`, or
-`hack down --timeout <seconds>`).
+
+When the runtime confirms a service was still running after its grace period
+and sent `SIGKILL`, `hack down` names it in a `kill timeout` warning.
+`hack down --json` includes `killTimeouts: [{ service, waitMs }]` only for
+confirmed timeouts. A timeout warning alone does not mean shutdown failed.
+
+Docker Compose normally waits 10 seconds. Set `compose.downTimeoutSeconds` in
+`.hack/hack.config.json` or use `hack down --timeout <seconds>` for one Compose
+run. Direct VMM defaults to 3 seconds per service and reserves part of the
+remaining shutdown budget for cleanup. It takes the measured wait from a
+guest that supports stop reports. A slow cleanup, exit code 137, an immediate
+forced stop or an older guest alone cannot produce a Direct timeout warning.
+If the connected guest no longer matches the recorded identity, Hack refuses
+to stop the replacement and retains the record for inspection.
+
+To avoid waiting, handle `SIGTERM` or the configured stop signal. Use the
+`exec` form or enable `init: true` so PID 1 forwards signals. To adjust the
+service grace period, set `stop_grace_period` in Compose or `shutdown.grace`
+in a native project file.
+
 Commands that finish their TERM handler sooner do not wait out the grace period.
 A second Ctrl-C skips the remaining command grace and requests the single SIGKILL;
 identity/ownership checks and post-KILL confirmation still run. An in-flight

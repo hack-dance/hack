@@ -424,10 +424,7 @@ pub(super) fn run(
         if stop && vacant {
             return state::vacant(&client, existing.as_ref(), |_| {
                 activity.publish(cmd, &client, &definition)?;
-                Some(Outcome::Stopped(state::Stopped {
-                    run: None,
-                    graceful: None,
-                }))
+                Some(Outcome::Stopped(state::Stopped::default()))
             });
         }
         if let Some(empty) = &initial_restart {

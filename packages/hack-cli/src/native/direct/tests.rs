@@ -580,13 +580,24 @@ fn reservation_and_launch_use_one_private_review_and_never_retry_uncertain_repli
         .unwrap();
     assert_eq!(stopped.graceful, Some(false));
     assert_eq!(stopped.run.as_ref(), Some(&run.run));
-    assert!(
-        down(&client, &mut store, &Default::default())
-            .unwrap()
-            .ok()
-            .unwrap()
-            .run
-            .is_none()
+    // An unconfirmed VM exit is not a service timeout.
+    assert_eq!(
+        stopped.summary(false, 0.25),
+        "✓ services  stopped · data retained · 0.3s"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&stopped.summary(true, 0.25)).unwrap(),
+        json!({"backend":"native","status":"stopped","run":run.run,"dataPreserved":true})
+    );
+    let again = down(&client, &mut store, &Default::default())
+        .unwrap()
+        .ok()
+        .unwrap();
+    assert!(again.run.is_none());
+    assert_eq!(again.summary(false, 1.0), "✓ nothing changed  1.0s");
+    assert_eq!(
+        serde_json::from_str::<Value>(&again.summary(true, 1.0)).unwrap(),
+        json!({"backend":"native","status":"not_started","dataPreserved":true})
     );
     assert_eq!(store.run().unwrap().direct.phase, Phase::Idle);
     assert_eq!(store.run().unwrap().owner, run.owner);

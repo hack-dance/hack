@@ -207,6 +207,11 @@ impl Status {
                 .all(|r| remaining.remove(&(&r.service, &r.hostname, r.target)))
     }
 
+    pub(super) fn stoppable_service(&self, name: &str) -> bool {
+        self.services.iter().any(|service| service == name)
+            && !self.completed.iter().any(|service| service == name)
+    }
+
     fn container(&self, name: &str) -> Option<&Container> {
         self.containers.iter().find(|c| c.id == name)
     }

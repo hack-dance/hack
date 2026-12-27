@@ -606,6 +606,11 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
                 grace_ms: 1_000,
                 signal: ContainerStopSignal::Int,
             },
+            Request::ContainerStopReport {
+                id: "denied-web".into(),
+                grace_ms: 1_000,
+                signal: ContainerStopSignal::Int,
+            },
             Request::ContainerStopKeepStateWithSignal {
                 id: "denied-web".into(),
                 grace_ms: 1_000,
@@ -679,7 +684,8 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
             | CAP_CONTAINER_LOGS
             | CAP_CONTAINER_CONFIG
             | CAP_CONTAINER_HEALTH_TIMING
-            | hack_vm_protocol::CAP_CONTAINER_ATTACH,
+            | hack_vm_protocol::CAP_CONTAINER_ATTACH
+            | hack_vm_protocol::CAP_CONTAINER_STOP_REPORT,
         ALL_CAPABILITIES
     );
 
@@ -716,6 +722,57 @@ fn local_invalid_socket_mode_and_traversal_rejected_before_reaching_agent() {
     session.shutdown(false).unwrap();
     drop(client_stream);
     server_thread.join().unwrap();
+}
+
+#[test]
+fn negotiated_stop_forwards_exactly_one_signal_and_the_guest_measurement() {
+    #[derive(Default)]
+    struct StopProbe(Mutex<Vec<(String, u32, ContainerStopSignal)>>);
+
+    impl ContainerOps for StopProbe {
+        fn run_container(&self, _: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+            unreachable!()
+        }
+        fn stop_container_report(
+            &self,
+            id: &str,
+            grace_ms: u32,
+            signal: ContainerStopSignal,
+        ) -> io::Result<(ContainerStopOutcome, Option<u64>)> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((id.to_owned(), grace_ms, signal));
+            Ok((
+                ContainerStopOutcome {
+                    exit_code: 137,
+                    stop_us: 502_000,
+                },
+                Some(452),
+            ))
+        }
+    }
+    let runtime = Arc::new(StopProbe::default());
+    let agent = Agent::from_proc(TestEnv::new("stop-report"))
+        .unwrap()
+        .with_containers(runtime.clone());
+    let (host, guest) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || serve_connection(guest, &agent));
+    let mut session = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+    let receipt = session
+        .container_stop_report("db", 450, ContainerStopSignal::Int)
+        .unwrap();
+    assert_eq!(receipt.stopped.id, "db");
+    assert_eq!(receipt.stopped.exit_code, 137);
+    assert_eq!(receipt.stopped.stop_us, 502_000);
+    assert_eq!(receipt.kill_timeout_ms, Some(452));
+    drop(session);
+    drop(host);
+    server.join().unwrap();
+    assert_eq!(
+        *runtime.0.lock().unwrap(),
+        [("db".to_owned(), 450, ContainerStopSignal::Int)]
+    );
 }
 
 #[test]

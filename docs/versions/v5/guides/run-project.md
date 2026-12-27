@@ -194,6 +194,18 @@ Use ordinary shutdown after review. Inspect reported failures rather than issuin
 broad cleanup commands. `hack projects prune --project <name>` scopes stale
 registry and container cleanup to one project family.
 
+A `kill timeout` warning means a service used its grace period and the
+runtime forced it to stop. Check `killTimeouts` in `hack down --json` for
+the service names and the time each waited in milliseconds. Hack omits
+the field when it has no confirmed timeout. It never estimates a Direct VM
+timeout from the total duration of `hack down`. Direct guests in .39 and
+earlier do not report this detail.
+
+Direct VMM normally allows 3 seconds per service, subject to the time left
+for shutdown. Docker Compose normally allows 10 seconds. Set
+`shutdown.grace` in a native project or `stop_grace_period` in a Compose
+file. The `--timeout` override only applies to Compose.
+
 If the first start of a native-format project on Compose was interrupted,
 check the original Docker engine and run `hack ps --json` for the same
 project and branch. Even an empty service list can leave private file helpers.
@@ -238,6 +250,12 @@ the cause and wait for the previous run to stop before you repeat
 `E_STARTUP_INCOMPLETE`. See
 [Check readiness and retry a failed start](../native/start.md#check-readiness-and-retry-a-failed-start)
 for when Hack can wait for cleanup.
+
+If a Compose command contains a regular expression such as `/ready$/`,
+write it as `/ready$$/` on .39. Otherwise the native engine can refuse
+startup before the VM boots. Builds from `next` accept both spellings in a
+command argument and pass `/ready$/` to the service. Keep using `$$`
+inside an interpolation default such as `${PATTERN:-/ready$$/}`.
 
 On the native engine, a project with a Compose file can start selected
 services and their dependencies with `up`, for example

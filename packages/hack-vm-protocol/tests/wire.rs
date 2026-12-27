@@ -540,6 +540,7 @@ fn v2_control_plane_roundtrip_and_required_capabilities() {
             | CAP_CONTAINER_CONFIG
             | CAP_CONTAINER_HEALTH_TIMING
             | CAP_CONTAINER_ATTACH
+            | CAP_CONTAINER_STOP_REPORT
     );
 
     let requests = [
@@ -1733,6 +1734,29 @@ fn container_wait_and_start_gen_wire_roundtrip_and_refusals() {
         ),
         Err(Error::Invalid)
     );
+}
+
+#[test]
+fn negotiated_stop_report_roundtrips_with_and_without_escalation() {
+    assert_eq!(CAP_CONTAINER_STOP_REPORT, 1 << 17);
+    let request = Request::ContainerStopReport {
+        id: "postgres".into(),
+        grace_ms: 5000,
+        signal: ContainerStopSignal::Int,
+    };
+    assert_eq!(
+        request.required_capability(),
+        CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL | CAP_CONTAINER_STOP_REPORT
+    );
+    check(request);
+    for kill_timeout_ms in [None, Some(5_002)] {
+        check(Response::ContainerStopReported {
+            id: "postgres".into(),
+            exit_code: 137,
+            stop_us: 5_010_000,
+            kill_timeout_ms,
+        });
+    }
 }
 
 #[test]

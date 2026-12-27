@@ -1102,6 +1102,18 @@ impl Agent {
                     signal,
                 );
             }
+            ContainerStopReport {
+                id,
+                grace_ms,
+                signal,
+            } => {
+                return container::handle_container_stop_report(
+                    self.containers.as_ref(),
+                    id.clone(),
+                    *grace_ms,
+                    *signal,
+                );
+            }
             ContainerStopKeepState { .. } => {
                 let Request::ContainerStopKeepState { id, grace_ms } = req else {
                     unreachable!()

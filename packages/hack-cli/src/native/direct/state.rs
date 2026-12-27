@@ -193,9 +193,73 @@ pub(super) fn vacant<T>(
     (before == state()?).then_some(result)
 }
 
+#[derive(serde::Deserialize)]
+struct DownReply {
+    #[serde(flatten)]
+    status: Status,
+    #[serde(default, rename = "killTimeouts")]
+    kill_timeouts: serde_json::Value,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct KillTimeout {
+    pub service: String,
+    pub wait_ms: u64,
+}
+
+#[derive(Default)]
 pub(super) struct Stopped {
     pub run: Option<String>,
     pub graceful: Option<bool>,
+    pub kill_timeouts: Vec<KillTimeout>,
+}
+
+impl DownReply {
+    // Both inventories have already passed Status::check. Keep runtime order,
+    // but discard every observation for a repeated service, even if one of
+    // its waits is malformed. Only names from the bounded plan enter the map.
+    fn waits(&self, before: &Status) -> Vec<KillTimeout> {
+        let mut waits = indexmap::IndexMap::new();
+        for row in self.kill_timeouts.as_array().into_iter().flatten() {
+            let Some(service) = row["service"].as_str() else {
+                continue;
+            };
+            if !self.status.stoppable_service(service) || !before.stoppable_service(service) {
+                continue;
+            }
+            let wait = row["waitMs"]
+                .as_u64()
+                .filter(|ms| (1..=super::DOWN_TIMEOUT_MS).contains(ms));
+            waits
+                .entry(service)
+                .and_modify(|ms| *ms = None)
+                .or_insert(wait);
+        }
+        waits
+            .into_iter()
+            .filter_map(|(service, wait)| {
+                wait.map(|wait_ms| KillTimeout {
+                    service: service.to_owned(),
+                    wait_ms,
+                })
+            })
+            .collect()
+    }
+
+    fn confirmed(&self, run: &Run, before: &Status) -> Option<Stopped> {
+        self.status.check(run)?;
+        if self.status.phase != "idle" {
+            return None;
+        }
+        // Advisory details from this down only. Older runtimes omit them,
+        // and malformed timing data cannot invalidate a confirmed stop.
+        Some(Stopped {
+            run: Some(run.run.clone()),
+            graceful: self.status.graceful,
+            kill_timeouts: self.waits(before),
+        })
+    }
 }
 
 pub(super) fn stop_guest(
@@ -226,22 +290,15 @@ pub(super) fn stop_guest(
             token.check()?;
         }
     }
-    client.status(store, run)?;
-    let result: Status =
+    let before = client.status(store, run)?;
+    let result: DownReply =
         client.request_checked(store, run, "down", Details::default(), Some(lock), || {
             if let Some(owner) = owner {
                 owner.check()?;
             }
             lock.check()
         })?;
-    result.check(run)?;
-    if result.phase != "idle" {
-        return None;
-    }
-    Some(Stopped {
-        run: Some(run.run.clone()),
-        graceful: result.graceful,
-    })
+    result.confirmed(run, &before)
 }
 
 pub(super) fn publish_idle(store: &mut Store, lock: &Operation, run: &Run) -> Option<()> {
@@ -303,10 +360,7 @@ pub(super) fn down(
             }
             client.check(store)?;
             lock.release()?;
-            return Some(Ok(Stopped {
-                run: None,
-                graceful: None,
-            }));
+            return Some(Ok(Stopped::default()));
         }
         Phase::Starting => None,
         Phase::Running => Some(Lifetime::capture(store, &run)?),
@@ -386,4 +440,77 @@ pub(super) fn down(
     client.check(store)?;
     lock.release()?;
     Some(Ok(stopped))
+}
+
+#[test]
+fn only_confirmed_stops_report_ordered_positive_service_waits() {
+    use crate::saved::direct::tests::{fixture, sample};
+    use serde_json::{Value, json};
+    let (_root, project, home) = fixture();
+    let run = sample(&Store::open(&project, &home, None, true).unwrap());
+    let mut response = json!({"phase":"idle","boot":null,"plan":null,"running":false,"ready":false,
+        "services":["web","api","migrate","after"],"completed":["migrate"],
+        "containers":[],"forwards":[],"routes":[]});
+    let before: Status = serde_json::from_value(json!({
+        "phase":"running","boot":"30000000-0000-4000-8000-000000000001","plan":run.plan_id,
+        "running":true,"ready":false,"services":["web","api","migrate","before"],
+        "completed":["migrate"],"containers":[],"forwards":[],"routes":[]
+    }))
+    .unwrap();
+    before.check(&run).unwrap();
+    let confirm = |value: &Value| {
+        serde_json::from_value::<DownReply>(value.clone())
+            .unwrap()
+            .confirmed(&run, &before)
+    };
+    for invalid in [
+        json!([]),
+        json!([{"service":"web","waitMs":0}]),
+        json!([{"service":"bad\nname","waitMs":1}]),
+        json!([{"service":"web","waitMs":"1000"}]),
+        json!([{"service":"web","waitMs":45_001}]),
+        json!([{"service":"web","waitMs":1},{"service":"web","waitMs":2}]),
+        json!([{"service":"migrate","waitMs":100}]),
+        json!([{"service":"unknown","waitMs":100}]),
+        json!([{"service":"before","waitMs":1},{"service":"after","waitMs":1}]),
+    ] {
+        response["killTimeouts"] = invalid;
+        let stopped = confirm(&response).unwrap();
+        assert!(!stopped.summary(true, 0.0).contains("killTimeouts"));
+        assert!(!stopped.summary(false, 0.0).contains("kill timeout"));
+    }
+    let waits = json!([{"service":"web","waitMs":250},{"service":"api","waitMs":2000}]);
+    response["killTimeouts"] = waits.clone();
+    let stopped = confirm(&response).unwrap();
+    let output: Value = serde_json::from_str(&stopped.summary(true, 1.0)).unwrap();
+    assert_eq!(output["killTimeouts"], waits);
+    let text = stopped.summary(false, 1.0);
+    assert_eq!(text.lines().count(), 3);
+    assert!(text.contains("\n! kill timeout  web (0.3s), api (2.0s) did not exit on its stop signal\nHandle SIGTERM / stop_signal"));
+    assert_eq!(text.matches("Handle SIGTERM").count(), 1);
+
+    // Drop the ambiguous service without losing unrelated valid evidence.
+    response["killTimeouts"] = json!([
+        {"service":"web","waitMs":1},{"service":"web","waitMs":"bad"},
+        {"service":"api","waitMs":45_000},{"service":"migrate","waitMs":1}
+    ]);
+    let stopped = confirm(&response).unwrap();
+    let output: Value = serde_json::from_str(&stopped.summary(true, 45.0)).unwrap();
+    assert_eq!(
+        output["killTimeouts"],
+        json!([{"service":"api","waitMs":45_000}])
+    );
+    response["killTimeouts"] = json!([{"service":"web","waitMs":1}]);
+    let stopped = confirm(&response).unwrap();
+    let output: Value = serde_json::from_str(&stopped.summary(true, 1.0)).unwrap();
+    assert_eq!(output["killTimeouts"], response["killTimeouts"]);
+    let mut empty = response.clone();
+    empty["services"] = json!([]);
+    empty["completed"] = json!([]);
+    assert!(confirm(&empty).unwrap().kill_timeouts.is_empty());
+    response["phase"] = json!("stopping");
+    assert!(confirm(&response).is_none());
+    response["phase"] = json!("idle");
+    response["running"] = json!(true);
+    assert!(confirm(&response).is_none());
 }

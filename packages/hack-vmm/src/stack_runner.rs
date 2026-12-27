@@ -57,9 +57,10 @@ use crate::{
 use hack_vm_protocol::{
     CAP_BOOTSTRAP, CAP_CONTAINER, CAP_CONTAINER_CONFIG, CAP_CONTAINER_HEALTH_TIMING,
     CAP_CONTAINER_INIT, CAP_CONTAINER_LOGS, CAP_CONTAINER_MOUNTS, CAP_CONTAINER_PERSIST,
-    CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT, CAP_CONTAINER_WAIT_READY, CAP_MEMORY, CAP_POWER,
-    CAP_SOCKETS, ContainerBindMount, ContainerStopSignal, MAX_CONTAINER_HOSTS,
-    MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_MOUNTS, MAX_CONTAINER_OUTPUT_BYTES,
+    CAP_CONTAINER_STOP_REPORT, CAP_CONTAINER_STOP_SIGNAL, CAP_CONTAINER_WAIT,
+    CAP_CONTAINER_WAIT_READY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS, ContainerBindMount,
+    ContainerStopSignal, MAX_CONTAINER_HOSTS, MAX_CONTAINER_LOG_TAIL_LINES, MAX_CONTAINER_MOUNTS,
+    MAX_CONTAINER_OUTPUT_BYTES,
     client::{
         ContainerExecSpec, ContainerHealthProbeOutcome, ContainerHealthProbeSpec,
         ContainerStartSpec, ContainerWaitOutcome, ContainerWaitReadyOutcome,
@@ -1085,6 +1086,15 @@ pub struct StackRestartReport {
     pub elapsed_ms: f64,
 }
 
+/// Guest-observed escalation during this stop. The service comes from the
+/// admitted stop target, never from guest diagnostics or a previous run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StackKillTimeout {
+    pub service: String,
+    pub wait_ms: u64,
+}
+
 /// Structured output returned by `hack-vmm stack down --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackDownReport {
@@ -1093,6 +1103,12 @@ pub struct StackDownReport {
     pub was_running: bool,
     pub graceful: bool,
     pub containers_stopped: Vec<String>,
+    #[serde(
+        default,
+        rename = "killTimeouts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub kill_timeouts: Vec<StackKillTimeout>,
     pub forwards_stopped: Vec<u32>,
     pub worker_pid: Option<u32>,
     pub proxy_pid: Option<u32>,
@@ -4401,13 +4417,51 @@ impl<T, F: FnOnce() -> T> Drop for DagWorkerGuard<T, F> {
     }
 }
 
-/// Structured outcome summary from reverse-DAG teardown in `stack_down_locked`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct DagDownOutcome {
-    stopped_count: usize,
+/// Structured outcome summary from service teardown in `stack_down_locked`.
+#[derive(Debug, Default)]
+struct DownOutcome {
+    containers_stopped: Vec<String>,
+    kill_timeouts: Vec<StackKillTimeout>,
     spawn_fallbacks: usize,
     identity_mismatch: bool,
     timed_out: bool,
+}
+
+#[derive(Clone, Copy)]
+struct StopReceipt {
+    kill_timeout_ms: Option<u64>,
+}
+
+impl StopReceipt {
+    fn reported(wait: Option<u64>, grace_ms: u32, budget: Duration) -> Self {
+        // An invalid advisory does not invalidate a confirmed stop.
+        let kill_timeout_ms = wait.filter(|&wait_ms| {
+            grace_ms != 0
+                && wait_ms >= u64::from(grace_ms)
+                && Duration::from_millis(wait_ms) <= budget
+        });
+        Self { kill_timeout_ms }
+    }
+}
+
+impl DownOutcome {
+    fn record(&mut self, id: &str, receipt: StopReceipt) {
+        self.containers_stopped.push(id.to_owned());
+        if let Some(wait_ms) = receipt.kill_timeout_ms
+            && validate_service_id(id).is_ok()
+        {
+            self.kill_timeouts.push(StackKillTimeout {
+                service: id.to_owned(),
+                wait_ms,
+            });
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownPurpose {
+    Project,
+    Recovery,
 }
 
 /// Start one service container, activate its declared TCP forwards when requested, and
@@ -5328,8 +5382,8 @@ fn run_dag_stop_down(
     stop_signals: &BTreeMap<String, ContainerStopSignal>,
     total_timeout: Duration,
     per_rpc_timeout: Duration,
-    containers_stopped: &mut Vec<String>,
-) -> DagDownOutcome {
+    purpose: DownPurpose,
+) -> DownOutcome {
     run_dag_stop_down_with_keepalive(
         session,
         agent_sock,
@@ -5339,7 +5393,7 @@ fn run_dag_stop_down(
         total_timeout,
         per_rpc_timeout,
         Duration::from_secs(1),
-        containers_stopped,
+        purpose,
     )
 }
 
@@ -5353,11 +5407,11 @@ fn run_dag_stop_down_with_keepalive(
     total_timeout: Duration,
     per_rpc_timeout: Duration,
     keepalive_interval: Duration,
-    containers_stopped: &mut Vec<String>,
-) -> DagDownOutcome {
+    purpose: DownPurpose,
+) -> DownOutcome {
     let n = target_indices.len();
     if n == 0 {
-        return DagDownOutcome::default();
+        return DownOutcome::default();
     }
     let resolve_sig = |idx: usize| -> ContainerStopSignal {
         let svc = &manifest.services[idx];
@@ -5368,7 +5422,7 @@ fn run_dag_stop_down_with_keepalive(
             .unwrap_or(ContainerStopSignal::Term)
     };
     let deadline = Instant::now() + total_timeout;
-    let mut outcome = DagDownOutcome::default();
+    let mut outcome = DownOutcome::default();
 
     if targets_form_chain(&manifest.services, target_indices) {
         for &idx in target_indices.iter().rev() {
@@ -5383,14 +5437,14 @@ fn run_dag_stop_down_with_keepalive(
             let step_timeout = rem.min(per_rpc_timeout);
             let id = manifest.services[idx].id.as_str();
             session.set_timeout(step_timeout);
-            if stop_container_for_down(
+            if let Some(receipt) = purpose.stop(
                 session,
                 id,
                 resolve_sig(idx),
                 manifest.services[idx].stop_grace(step_timeout),
+                step_timeout,
             ) {
-                containers_stopped.push(id.to_owned());
-                outcome.stopped_count += 1;
+                outcome.record(id, receipt);
             }
         }
         return outcome;
@@ -5401,7 +5455,7 @@ fn run_dag_stop_down_with_keepalive(
         .rev()
         .filter(|&pos| dag.remaining_dependents[pos] == 0)
         .collect();
-    let mut stopped_flags = vec![false; n];
+    let mut receipts = vec![None; n];
     let mut completion_seen = vec![false; n];
     let expected_boot = session.boot.clone();
     let expected_incarnation = session.incarnation.clone();
@@ -5410,7 +5464,7 @@ fn run_dag_stop_down_with_keepalive(
 
     #[derive(Clone, Copy)]
     enum DownStep {
-        Stopped,
+        Stopped(StopReceipt),
         Failed,
         IdentityMismatch,
     }
@@ -5466,16 +5520,15 @@ fn run_dag_stop_down_with_keepalive(
                                                 .filter(|d| !d.is_zero())
                                             {
                                                 ps.set_timeout(rpc_rem);
-                                                if stop_container_for_down(
-                                                    &mut ps,
-                                                    id,
-                                                    sig,
-                                                    manifest.services[idx].stop_grace(rpc_rem),
-                                                ) {
-                                                    DownStep::Stopped
-                                                } else {
-                                                    DownStep::Failed
-                                                }
+                                                purpose
+                                                    .stop(
+                                                        &mut ps,
+                                                        id,
+                                                        sig,
+                                                        manifest.services[idx].stop_grace(rpc_rem),
+                                                        rpc_rem,
+                                                    )
+                                                    .map_or(DownStep::Failed, DownStep::Stopped)
                                             } else {
                                                 DownStep::Failed
                                             }
@@ -5515,8 +5568,8 @@ fn run_dag_stop_down_with_keepalive(
                         in_flight = in_flight.saturating_sub(1);
                     }
                     match step {
-                        DownStep::Stopped => {
-                            stopped_flags[pos] = true;
+                        DownStep::Stopped(receipt) => {
+                            receipts[pos] = Some(receipt);
                             for &dep in &dag.dependencies[pos] {
                                 dag.remaining_dependents[dep] -= 1;
                                 if dag.remaining_dependents[dep] == 0 {
@@ -5550,8 +5603,8 @@ fn run_dag_stop_down_with_keepalive(
                                     in_flight = in_flight.saturating_sub(1);
                                 }
                                 match step {
-                                    DownStep::Stopped => {
-                                        stopped_flags[rpos] = true;
+                                    DownStep::Stopped(receipt) => {
+                                        receipts[rpos] = Some(receipt);
                                         for &dep in &dag.dependencies[rpos] {
                                             dag.remaining_dependents[dep] -= 1;
                                             if dag.remaining_dependents[dep] == 0 {
@@ -5618,8 +5671,8 @@ fn run_dag_stop_down_with_keepalive(
                 completion_seen[rpos] = true;
             }
             match step {
-                DownStep::Stopped => {
-                    stopped_flags[rpos] = true;
+                DownStep::Stopped(receipt) => {
+                    receipts[rpos] = Some(receipt);
                     for &dep in &dag.dependencies[rpos] {
                         dag.remaining_dependents[dep] -= 1;
                         if dag.remaining_dependents[dep] == 0 {
@@ -5658,13 +5711,14 @@ fn run_dag_stop_down_with_keepalive(
             let idx = target_indices[pos];
             let id = manifest.services[idx].id.as_str();
             session.set_timeout(step_timeout);
-            if stop_container_for_down(
+            if let Some(receipt) = purpose.stop(
                 session,
                 id,
                 resolve_sig(idx),
                 manifest.services[idx].stop_grace(step_timeout),
+                step_timeout,
             ) {
-                stopped_flags[pos] = true;
+                receipts[pos] = Some(receipt);
             }
             for &dep in &dag.dependencies[pos] {
                 dag.remaining_dependents[dep] -= 1;
@@ -5676,9 +5730,8 @@ fn run_dag_stop_down_with_keepalive(
     }
 
     for pos in (0..n).rev() {
-        if stopped_flags[pos] {
-            containers_stopped.push(manifest.services[target_indices[pos]].id.clone());
-            outcome.stopped_count += 1;
+        if let Some(receipt) = receipts[pos] {
+            outcome.record(&manifest.services[target_indices[pos]].id, receipt);
         }
     }
     outcome
@@ -6288,7 +6341,7 @@ pub fn stack_up(options: &StackUpOptions) -> Result<StackUpReport, VmmError> {
         // was SIGKILLed before finalizing) or stale dead-worker state while holding
         // `.stack.lock`.
         let recovery_timeout = options.timeout.min(Duration::from_secs(3));
-        let _ = stack_down_locked(&options.state_dir, recovery_timeout)?;
+        let _ = stack_down_locked(&options.state_dir, recovery_timeout, DownPurpose::Recovery)?;
     }
 
     let mut staged_agent = manifest.agent.is_some();
@@ -7307,10 +7360,15 @@ fn stop_services_for_down(
     session: &mut Session<'_>,
     plan: &DownStopPlan,
     timeout: Duration,
-) -> Vec<String> {
+    purpose: DownPurpose,
+) -> DownOutcome {
     let deadline = Instant::now() + timeout;
-    let mut stopped = Vec::new();
+    let mut outcome = DownOutcome::default();
+    let mut attempted = BTreeSet::new();
     for id in plan.order.iter().rev() {
+        if !attempted.insert(id) {
+            continue;
+        }
         let remaining = plan.rpc_timeout(deadline.saturating_duration_since(Instant::now()));
         if remaining.as_millis() == 0 {
             break;
@@ -7329,11 +7387,40 @@ fn stop_services_for_down(
             .get(id.as_str())
             .copied()
             .unwrap_or(ContainerStopSignal::Term);
-        if stop_container_for_down(session, id, sig, grace_ms) {
-            stopped.push(id.clone());
+        if let Some(receipt) = purpose.stop(session, id, sig, grace_ms, remaining) {
+            outcome.record(id, receipt);
         }
     }
-    stopped
+    outcome
+}
+
+impl DownPurpose {
+    /// Choose exactly one request before dispatch. A failed reply can mean
+    /// the stop already took effect, so never fall back after sending it.
+    fn stop(
+        self,
+        session: &mut Session<'_>,
+        id: &str,
+        signal: ContainerStopSignal,
+        grace_ms: u32,
+        budget: Duration,
+    ) -> Option<StopReceipt> {
+        if self == Self::Project
+            && session.has_capability(
+                CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL | CAP_CONTAINER_STOP_REPORT,
+            )
+        {
+            let report = session.container_stop_report(id, grace_ms, signal).ok()?;
+            return Some(StopReceipt::reported(
+                report.kill_timeout_ms,
+                grace_ms,
+                budget,
+            ));
+        }
+        stop_container_for_down(session, id, signal, grace_ms).then_some(StopReceipt {
+            kill_timeout_ms: None,
+        })
+    }
 }
 
 fn stop_container_for_down(
@@ -7687,13 +7774,14 @@ pub fn stack_down(options: &StackDownOptions) -> Result<StackDownReport, VmmErro
             was_running: false,
             graceful: true,
             containers_stopped: Vec::new(),
+            kill_timeouts: Vec::new(),
             forwards_stopped: Vec::new(),
             worker_pid: None,
             proxy_pid: None,
         });
     }
     let _lock = DirectoryLock::acquire(&options.state_dir, ".stack.lock")?;
-    stack_down_locked(&options.state_dir, options.timeout)
+    stack_down_locked(&options.state_dir, options.timeout, DownPurpose::Project)
 }
 
 fn confirm_recorded_exit(
@@ -7724,6 +7812,13 @@ fn confirm_recorded_exit(
     }
 }
 
+fn down_guest_changed() -> VmmError {
+    VmmError::supervisor(
+        "stack_down",
+        "the live guest identity changed. Ownership state was retained",
+    )
+}
+
 /// Ensure a teardown primary session is still idle/usable before issuing follow-up forward
 /// cleanup and guest shutdown. If an earlier RPC retired or closed `session`, reconnect to
 /// `agent_sock` and adopt the replacement only when `(boot, incarnation)` matches.
@@ -7731,26 +7826,30 @@ fn recover_down_session_if_needed(
     session: &mut Session<'static>,
     agent_sock: &Path,
     rpc_timeout: Duration,
-) -> bool {
+) -> Result<bool, VmmError> {
     if session.is_idle() {
         session.set_timeout(rpc_timeout);
-        return true;
+        return Ok(true);
     }
     let Ok(stream) = connect_ready_agent(agent_sock, rpc_timeout) else {
-        return false;
+        return Ok(false);
     };
     let Ok(mut fresh) = Session::ready_owned(stream, rpc_timeout) else {
-        return false;
+        return Ok(false);
     };
     if fresh.boot != session.boot || fresh.incarnation != session.incarnation {
-        return false;
+        return Err(down_guest_changed());
     }
     fresh.set_timeout(rpc_timeout);
     *session = fresh;
-    true
+    Ok(true)
 }
 
-fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownReport, VmmError> {
+fn stack_down_locked(
+    state_dir: &Path,
+    timeout: Duration,
+    purpose: DownPurpose,
+) -> Result<StackDownReport, VmmError> {
     let Some(mut state) = load_stack_state_opt(state_dir)? else {
         sockets::clean(state_dir, &[], true)?;
         return Ok(StackDownReport {
@@ -7759,6 +7858,7 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
             was_running: false,
             graceful: true,
             containers_stopped: Vec::new(),
+            kill_timeouts: Vec::new(),
             forwards_stopped: Vec::new(),
             worker_pid: None,
             proxy_pid: None,
@@ -7770,25 +7870,24 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     let (worker_alive, proxy_alive) = state.live_processes()?;
 
     let rpc_timeout = timeout.min(Duration::from_secs(5));
-    let can_connect = sockets::available(state_dir)?;
-    let connect = || {
-        if !can_connect {
-            return None;
-        }
-        let stream = connect_ready_agent(&state.agent_sock, rpc_timeout).ok()?;
-        Session::ready_owned(stream, rpc_timeout).ok()
-    };
-    // Identify the guest of an unbound record before the proxy is touched, and use
-    // that same session below. A guest that never answers gets no request at all.
-    let identified = if worker_alive && state.is_unbound() {
-        let session = connect();
-        if let Some(session) = &session {
-            state.check_guest(session)?;
-        }
-        Some(session)
+    // Check the actual stop session before signalling the proxy, even for a
+    // timed worker. No reply still permits host recovery. A different guest
+    // must never receive a legacy stop, a forward close or a shutdown.
+    let identified = if worker_alive && sockets::available(state_dir)? {
+        connect_ready_agent(&state.agent_sock, rpc_timeout)
+            .ok()
+            .and_then(|stream| Session::ready_owned(stream, rpc_timeout).ok())
     } else {
         None
     };
+    if let Some(session) = &identified {
+        state.check_guest(session)?;
+        if (!state.boot_uuid.is_empty() && session.boot != state.boot_uuid)
+            || (!state.incarnation_uuid.is_empty() && session.incarnation != state.incarnation_uuid)
+        {
+            return Err(down_guest_changed());
+        }
+    }
 
     // Start verified host port-proxy shutdown on a helper thread so proxy exit can overlap with
     // guest container teardown. Joined via RAII guard before state cleanup or any error return,
@@ -7831,19 +7930,25 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
         ProxyStopJoinGuard(None)
     };
 
-    let mut containers_stopped = Vec::new();
+    let mut down = DownOutcome::default();
     let mut forwards_stopped = Vec::new();
     let mut shutdown_requested = false;
 
-    if worker_alive && let Some(mut session) = identified.unwrap_or_else(connect) {
+    if let Some(mut session) = identified {
         if session.has_capability(CAP_CONTAINER) {
             let plan = resolve_down_stop_plan(state_dir, &state);
             // Stop services in reverse dependency order concurrently without coarse wave
             // barriers when the digest-verified admitted manifest covers every recorded
             // service; strict chains stay on the primary session, and missing/unverified
             // manifests fall back to sequential reverse-order stops.
-            if let Some((manifest, target_indices)) = plan.dag() {
-                let _down_outcome = run_dag_stop_down(
+            // Only a complete, checked identity can carry a timeout report.
+            let purpose = if state.is_provisional() || state.incarnation_uuid.is_empty() {
+                DownPurpose::Recovery
+            } else {
+                purpose
+            };
+            down = if let Some((manifest, target_indices)) = plan.dag() {
+                run_dag_stop_down(
                     &mut session,
                     &state.agent_sock,
                     manifest,
@@ -7851,13 +7956,16 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
                     &plan.signals,
                     timeout,
                     plan.rpc_timeout(timeout),
-                    &mut containers_stopped,
-                );
+                    purpose,
+                )
             } else {
-                containers_stopped.extend(stop_services_for_down(&mut session, &plan, timeout));
-            }
+                stop_services_for_down(&mut session, &plan, timeout, purpose)
+            };
         }
-        if recover_down_session_if_needed(&mut session, &state.agent_sock, rpc_timeout) {
+        if down.identity_mismatch {
+            return Err(down_guest_changed());
+        }
+        if recover_down_session_if_needed(&mut session, &state.agent_sock, rpc_timeout)? {
             if session.has_capability(CAP_SOCKETS) {
                 for fwd in &state.forwards {
                     if session.tcp_forward_stop(fwd.vsock_port).is_ok() {
@@ -7944,12 +8052,15 @@ fn stack_down_locked(state_dir: &Path, timeout: Duration) -> Result<StackDownRep
     // redundant APFS `fsync` via `write_atomic_json_file_if_changed` when forwards match.
     sockets::clean(state_dir, &fwd_socks, true)?;
 
+    down.kill_timeouts
+        .sort_unstable_by(|a, b| a.service.cmp(&b.service));
     Ok(StackDownReport {
         name: Some(state.name),
         stopped: true,
         was_running: worker_alive || proxy_alive,
         graceful,
-        containers_stopped,
+        containers_stopped: down.containers_stopped,
+        kill_timeouts: down.kill_timeouts,
         forwards_stopped,
         worker_pid: worker_alive.then_some(state.worker_pid),
         proxy_pid: proxy_alive.then_some(state.proxy_pid).flatten(),
@@ -11767,7 +11878,6 @@ mod tests {
     }
 
     /// A guest agent on the stack's socket, stopped and joined with its test.
-    #[cfg(target_os = "linux")]
     struct Guest(Arc<Agent>, Option<thread::JoinHandle<()>>);
 
     #[cfg(target_os = "linux")]
@@ -11800,13 +11910,62 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     impl Drop for Guest {
         fn drop(&mut self) {
             self.0.trigger_shutdown();
             let joined = self.1.take().unwrap().join();
             assert!(joined.is_ok() || thread::panicking());
         }
+    }
+
+    #[test]
+    fn a_bound_down_refuses_a_replacement_guest_before_proxy_teardown() {
+        let dir = short_temp_dir("hvmm-down-identity");
+        let path = dir.join("stack-state.json");
+        let sleeper = || Owned(Command::new("/bin/sleep").arg("60").spawn().unwrap());
+        let (worker, proxy) = (sleeper(), sleeper());
+        let (first, second) = (worker.id(), proxy.id());
+        let mut record = unbound_record(&dir, first, Some(second));
+        record["host_boot_id"] = serde_json::json!(host_boot_id().unwrap());
+        record["service_order"] = serde_json::json!(["db"]);
+        let listener = UnixListener::bind(dir.join("agent.sock")).unwrap();
+        let containers = Arc::new(MockContainers::default());
+        let agent = Arc::new(
+            Agent::new(
+                record["boot_uuid"].as_str().unwrap().to_owned(),
+                record["incarnation_uuid"].as_str().unwrap().to_owned(),
+                "6.18.60".to_owned(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(containers.clone()),
+        );
+        let server = Arc::clone(&agent);
+        let guest = Guest(
+            agent,
+            Some(thread::spawn(move || {
+                serve_listener(listener, server).unwrap()
+            })),
+        );
+        for field in ["boot_uuid", "incarnation_uuid"] {
+            let mut replaced = record.clone();
+            replaced[field] = serde_json::json!("00000000-0000-4000-8000-0000000006ff");
+            write_atomic_json_file(&path, &replaced, 0o600).unwrap();
+            let before = fs::read(&path).unwrap();
+            let error = stack_down(&StackDownOptions {
+                state_dir: dir.clone(),
+                timeout: Duration::from_secs(3),
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("live guest identity changed"));
+            assert!(containers.stopped_order.lock().unwrap().is_empty());
+            assert!(!guest.0.is_shutting_down());
+            assert_eq!(fs::read(&path).unwrap(), before);
+            for (pid, token) in [first, second] {
+                assert!(verify_process_alive(pid, token));
+            }
+        }
+        drop(guest);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// The socket's guest must be the recorded one before any request can stop it,
@@ -13190,8 +13349,14 @@ mod tests {
             let mut prov_sess = Session::ready(&prov_stream, Duration::from_secs(2)).unwrap();
             let plan = resolve_down_stop_plan(&admitted_dir, &provisional_state);
             assert_eq!(plan.dag().unwrap().1.len(), 2);
-            let stopped = stop_services_for_down(&mut prov_sess, &plan, Duration::from_secs(1));
-            assert_eq!(stopped, vec!["web", "postgres"]);
+            let stopped = stop_services_for_down(
+                &mut prov_sess,
+                &plan,
+                Duration::from_secs(1),
+                DownPurpose::Recovery,
+            );
+            assert_eq!(stopped.containers_stopped, vec!["web", "postgres"]);
+            assert!(stopped.kill_timeouts.is_empty());
             assert_eq!(
                 *containers.stops.lock().unwrap(),
                 vec![
@@ -15644,7 +15809,6 @@ mod tests {
         // 2. Best-effort `run_dag_stop_down`: after `web` stops (worker 0) and worker 2 fails
         //    spawn, must drain worker 1 cleanly and finish stopping all remaining services on
         //    the primary `session`.
-        let mut down_stopped = Vec::new();
         let stop_signals = BTreeMap::new();
         let down_outcome = with_injected_dag_spawn_fail_at(2, || {
             run_dag_stop_down(
@@ -15655,13 +15819,15 @@ mod tests {
                 &stop_signals,
                 Duration::from_secs(5),
                 Duration::from_secs(5),
-                &mut down_stopped,
+                DownPurpose::Recovery,
             )
         });
         assert_eq!(down_outcome.spawn_fallbacks, 1);
         assert!(!down_outcome.identity_mismatch);
         assert!(!down_outcome.timed_out);
-        assert_eq!(down_outcome.stopped_count, 4);
+        let down_stopped = down_outcome.containers_stopped;
+        assert_eq!(down_stopped.len(), 4);
+        assert!(down_outcome.kill_timeouts.is_empty());
         assert!(
             down_stopped.contains(&"web".to_owned())
                 && down_stopped.contains(&"worker".to_owned())
@@ -15952,7 +16118,6 @@ mod tests {
         assert!(mock_a.stops.lock().unwrap().is_empty());
         assert!(mock_b.stops.lock().unwrap().is_empty());
 
-        let mut down_stopped = Vec::new();
         let stop_signals = BTreeMap::new();
         let down_outcome = run_dag_stop_down(
             &mut session_a,
@@ -15962,11 +16127,11 @@ mod tests {
             &stop_signals,
             Duration::from_secs(5),
             Duration::from_secs(5),
-            &mut down_stopped,
+            DownPurpose::Recovery,
         );
         assert!(down_outcome.identity_mismatch);
-        assert_eq!(down_outcome.stopped_count, 0);
-        assert!(down_stopped.is_empty());
+        assert!(down_outcome.containers_stopped.is_empty());
+        assert!(down_outcome.kill_timeouts.is_empty());
         assert!(mock_a.stops.lock().unwrap().is_empty());
         assert!(mock_b.stops.lock().unwrap().is_empty());
 
@@ -15995,7 +16160,6 @@ mod tests {
         drop(peers);
 
         // Strict chain on `run_dag_stop_down` must reuse primary `session_a` without dialing `sock_b`.
-        let mut chain_down_stopped = Vec::new();
         let chain_outcome = run_dag_stop_down(
             &mut session_a,
             &sock_b,
@@ -16004,11 +16168,10 @@ mod tests {
             &stop_signals,
             Duration::from_secs(5),
             Duration::from_secs(5),
-            &mut chain_down_stopped,
+            DownPurpose::Recovery,
         );
         assert!(!chain_outcome.identity_mismatch);
-        assert_eq!(chain_outcome.stopped_count, 2);
-        assert_eq!(chain_down_stopped, ["web", "db"]);
+        assert_eq!(chain_outcome.containers_stopped, ["web", "db"]);
         assert_eq!(*mock_a.stops.lock().unwrap(), ["web", "db"]);
         assert!(mock_b.stops.lock().unwrap().is_empty());
 
@@ -16023,6 +16186,234 @@ mod tests {
         server_a.join().unwrap();
         server_b.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn down_routes_guest_reports_by_service_across_peers_and_primary() {
+        use ContainerStopSignal::{Int, Quit, Term};
+
+        #[derive(Default)]
+        struct Stops(Mutex<Vec<(String, u32, ContainerStopSignal)>>);
+        impl ContainerOps for Stops {
+            fn run_container(&self, _: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+                unreachable!()
+            }
+            fn stop_container_report(
+                &self,
+                id: &str,
+                grace_ms: u32,
+                signal: ContainerStopSignal,
+            ) -> io::Result<(ContainerStopOutcome, Option<u64>)> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((id.to_owned(), grace_ms, signal));
+                let wait = match id {
+                    "api" => Some(137),
+                    "worker" => Some(298),
+                    "db" => None,
+                    "early" => Some(1), // less than the requested grace, so discard only the wait
+                    _ => return Err(io::Error::from(io::ErrorKind::NotFound)),
+                };
+                // A long cleanup alone must not imply the guest escalated.
+                Ok((
+                    ContainerStopOutcome {
+                        exit_code: if wait.is_some() { 137 } else { 0 },
+                        stop_us: 450_000,
+                    },
+                    wait,
+                ))
+            }
+        }
+
+        let dir = short_temp_dir("hvm-down-report");
+        let sock = dir.join("agent.sock");
+        let stops = Arc::new(Stops::default());
+        let agent = Arc::new(
+            Agent::new(
+                "00000000-0000-4000-8000-000000005011".into(),
+                "00000000-0000-4000-8000-000000005012".into(),
+                "6.18.60".into(),
+                Arc::new(FakeSystem::new(&dir)),
+            )
+            .with_containers(stops.clone()),
+        );
+        let listener = UnixListener::bind(&sock).unwrap();
+        let peer = agent.clone();
+        let server = thread::spawn(move || serve_listener(listener, peer).unwrap());
+        let budget = Duration::from_secs(10);
+        let stream = connect_ready_agent(&sock, budget).unwrap();
+        let mut session = Session::ready(&stream, budget).unwrap();
+
+        let mut manifest = sample_manifest();
+        manifest.services[0].stop_grace_ms = Some(125);
+        manifest.services[1].stop_grace_ms = Some(250);
+        let mut worker = manifest.services[0].clone();
+        worker.id = "worker".into();
+        worker.ports.clear();
+        worker.stop_grace_ms = Some(275);
+        worker.stop_signal = Some("SIGQUIT".into());
+        manifest.services.push(worker);
+        let signals = BTreeMap::from([("api".to_owned(), Int)]);
+        let mut run = |indices: &[usize]| {
+            run_dag_stop_down(
+                &mut session,
+                &sock,
+                &manifest,
+                indices,
+                &signals,
+                budget,
+                budget,
+                DownPurpose::Project,
+            )
+        };
+        let calls = || std::mem::take(&mut *stops.0.lock().unwrap());
+        let api = ("api".to_owned(), 125, Int);
+        let db = ("db".to_owned(), 250, Term);
+        let api_wait = StackKillTimeout {
+            service: "api".into(),
+            wait_ms: 137,
+        };
+
+        // Both dependents use peer sessions. Completion order cannot swap the waits.
+        assert!(!targets_form_chain(&manifest.services, &[1, 0, 2]));
+        let parallel = run(&[1, 0, 2]);
+        assert_eq!(parallel.spawn_fallbacks, 0);
+        assert_eq!(parallel.containers_stopped, ["worker", "api", "db"]);
+        assert_eq!(
+            parallel.kill_timeouts,
+            [
+                StackKillTimeout {
+                    service: "worker".into(),
+                    wait_ms: 298
+                },
+                api_wait.clone(),
+            ]
+        );
+        let mut observed = calls();
+        assert_eq!(observed.pop(), Some(db.clone()));
+        observed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(observed, [api.clone(), ("worker".to_owned(), 275, Quit)]);
+
+        // A strict chain stays on the primary. A later clean stop has no stale wait.
+        assert!(targets_form_chain(&manifest.services, &[1, 0]));
+        let chain = run(&[1, 0]);
+        assert_eq!(chain.containers_stopped, ["api", "db"]);
+        assert_eq!(
+            chain.kill_timeouts.as_slice(),
+            std::slice::from_ref(&api_wait)
+        );
+        assert_eq!(calls(), [api.clone(), db.clone()]);
+        let clean = run(&[1]);
+        assert_eq!(clean.containers_stopped, ["db"]);
+        assert!(clean.kill_timeouts.is_empty());
+        assert_eq!(calls(), [db]);
+
+        // Incomplete manifest coverage selects the sequential fallback. A duplicate
+        // record and a failed request must not result in a second attempt.
+        let plan = DownStopPlan {
+            order: vec![
+                "gone".into(),
+                "api".into(),
+                "gone".into(),
+                "early".into(),
+                "api".into(),
+            ],
+            manifest: Some(manifest),
+            signals,
+        };
+        assert!(plan.dag().is_none());
+        let fallback = stop_services_for_down(&mut session, &plan, budget, DownPurpose::Project);
+        assert_eq!(fallback.containers_stopped, ["api", "early"]);
+        assert_eq!(fallback.kill_timeouts, [api_wait]);
+        assert_eq!(
+            calls(),
+            [
+                api,
+                ("early".to_owned(), DEFAULT_CONTAINER_STOP_GRACE_MS, Term),
+                ("gone".to_owned(), DEFAULT_CONTAINER_STOP_GRACE_MS, Term)
+            ]
+        );
+
+        drop(session);
+        drop(stream);
+        agent.trigger_shutdown();
+        server.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn down_omits_invalid_waits_without_losing_confirmed_stops() {
+        let mut down = DownOutcome::default();
+        for (id, grace, wait) in [
+            ("api", 100, Some(109)),
+            ("db", 100, None),
+            ("zero", 0, Some(1)),
+            ("early", 100, Some(99)),
+            ("overflow", 100, Some(u64::MAX)),
+            ("bad name", 100, Some(100)),
+        ] {
+            down.record(
+                id,
+                StopReceipt::reported(wait, grace, Duration::from_secs(1)),
+            );
+        }
+        assert_eq!(down.containers_stopped.len(), 6);
+        assert_eq!(
+            serde_json::to_value(&down.kill_timeouts).unwrap(),
+            serde_json::json!([{"service":"api", "waitMs":109}])
+        );
+    }
+
+    #[test]
+    fn down_selects_one_rpc_before_dispatch_even_if_reply_fails() {
+        use hack_vm_protocol::{MAX_FRAME, Request, Response, VERSION, read_frame, write_frame};
+        let signal = CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL;
+        let report = signal | CAP_CONTAINER_STOP_REPORT;
+        for (purpose, caps, expected) in [
+            (DownPurpose::Project, report, report),
+            (DownPurpose::Project, signal, signal),
+            (
+                DownPurpose::Project,
+                CAP_CONTAINER | CAP_CONTAINER_STOP_REPORT,
+                CAP_CONTAINER,
+            ),
+            (DownPurpose::Recovery, report, signal),
+        ] {
+            let (client, mut guest) = UnixStream::pair().unwrap();
+            let limit = Duration::from_secs(2);
+            guest.set_read_timeout(Some(limit)).unwrap();
+            let peer = thread::spawn(move || {
+                assert!(matches!(
+                    read_frame::<Request>(&mut guest).unwrap().message,
+                    Request::Hello { .. }
+                ));
+                let welcome = Response::Welcome {
+                    version: VERSION,
+                    max_frame: MAX_FRAME as u32,
+                    capabilities: caps,
+                    max_jobs: 16,
+                    output_retention: 65_536,
+                    boot: "00000000-0000-4000-8000-000000005001".to_owned(),
+                    incarnation: "00000000-0000-4000-8000-000000005002".to_owned(),
+                };
+                write_frame(&mut guest, 0, true, &welcome).unwrap();
+                let frame = read_frame::<Request>(&mut guest).unwrap();
+                assert_eq!(frame.message.required_capability(), expected);
+                write_frame(&mut guest, frame.channel, true, &Response::Invalid {}).unwrap();
+                // A failed request is not permission to issue any other stop.
+                assert_eq!(guest.read(&mut [0; 1]).unwrap(), 0);
+            });
+            let mut session = Session::negotiate(&client, limit).unwrap();
+            assert!(
+                purpose
+                    .stop(&mut session, "api", ContainerStopSignal::Int, 125, limit)
+                    .is_none()
+            );
+            drop(session);
+            drop(client);
+            peer.join().unwrap();
+        }
     }
 
     #[test]
@@ -16145,7 +16536,6 @@ mod tests {
         // Two stops still exceed one RPC budget. Leave 400 ms per call
         // for the test runner to schedule both sides of the real socket.
         let started = Instant::now();
-        let mut stopped = Vec::new();
         let outcome = run_dag_stop_down(
             &mut session,
             &sock,
@@ -16154,12 +16544,11 @@ mod tests {
             &stop_signals,
             Duration::from_secs(5),
             RPC,
-            &mut stopped,
+            DownPurpose::Recovery,
         );
         assert!(started.elapsed() > RPC);
         assert!(!outcome.timed_out);
-        assert_eq!(outcome.stopped_count, 3);
-        assert_eq!(stopped, ["web", "api", "db"]);
+        assert_eq!(outcome.containers_stopped, ["web", "api", "db"]);
         assert_eq!(
             *mock.stops.lock().unwrap(),
             vec![
@@ -16387,7 +16776,6 @@ mod tests {
             );
         });
         let mut primary = Session::ready(&p_host, Duration::from_secs(2)).unwrap();
-        let mut stopped = Vec::new();
         let outcome = run_dag_stop_down_with_keepalive(
             &mut primary,
             &sock,
@@ -16397,9 +16785,9 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(2),
             Duration::from_millis(50),
-            &mut stopped,
+            DownPurpose::Recovery,
         );
-        assert_eq!(outcome.stopped_count, 3);
+        assert_eq!(outcome.containers_stopped.len(), 3);
         assert!(!outcome.timed_out);
         assert!(
             facts_seen.load(Ordering::SeqCst) >= 3,
@@ -16442,7 +16830,6 @@ mod tests {
             );
         });
         let mut ctrl_primary = Session::ready(&c_host, Duration::from_secs(2)).unwrap();
-        let mut ctrl_stopped = Vec::new();
         let ctrl_outcome = run_dag_stop_down_with_keepalive(
             &mut ctrl_primary,
             &sock,
@@ -16452,9 +16839,9 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(2),
             Duration::from_secs(60),
-            &mut ctrl_stopped,
+            DownPurpose::Recovery,
         );
-        assert_eq!(ctrl_outcome.stopped_count, 3);
+        assert_eq!(ctrl_outcome.containers_stopped.len(), 3);
         ctrl_primary.set_timeout(Duration::from_secs(2));
         assert!(
             ctrl_primary.shutdown(true).is_err(),
@@ -16486,7 +16873,6 @@ mod tests {
         });
         let mut low_primary = Session::ready_owned(low_host, Duration::from_secs(2)).unwrap();
         let facts_before = low_facts.load(Ordering::SeqCst);
-        let mut low_stopped = Vec::new();
         let _ = run_dag_stop_down_with_keepalive(
             &mut low_primary,
             &sock,
@@ -16496,7 +16882,7 @@ mod tests {
             Duration::from_millis(120),
             Duration::from_secs(2),
             Duration::from_millis(20),
-            &mut low_stopped,
+            DownPurpose::Recovery,
         );
         assert_eq!(
             low_facts.load(Ordering::SeqCst),
@@ -16554,11 +16940,12 @@ mod tests {
             let _ = serve_listener(foreign_listener, foreign_agent);
         });
         assert!(
-            !recover_down_session_if_needed(&mut retired, &foreign_sock, Duration::from_secs(2)),
+            recover_down_session_if_needed(&mut retired, &foreign_sock, Duration::from_secs(2))
+                .is_err(),
             "recovery must refuse a foreign (boot, incarnation) agent"
         );
         assert!(
-            recover_down_session_if_needed(&mut retired, &sock, Duration::from_secs(2)),
+            recover_down_session_if_needed(&mut retired, &sock, Duration::from_secs(2)).unwrap(),
             "recovery must reconnect against matching (boot, incarnation) agent"
         );
         retired

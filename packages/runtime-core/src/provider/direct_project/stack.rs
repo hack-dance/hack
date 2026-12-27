@@ -9,7 +9,11 @@ use crate::provider::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    time::Duration,
+};
 
 #[derive(Serialize, Deserialize)]
 struct Container {
@@ -309,6 +313,82 @@ fn confirms_stop(
             })
 }
 
+/// Detach the optional advisory before checking the exact stop acknowledgement.
+/// Never pass through arbitrary guest fields, or reconstruct a wait from exit
+/// status, elapsed time, or a previous attempt. The caller only publishes the
+/// result after the fresh empty status and durable idle transition.
+fn take_kill_timeouts(
+    result: &mut Value,
+    before: &Status,
+    services: &[String],
+    completed: &[String],
+    timeout_ms: u64,
+) -> Vec<Value> {
+    let Some(Value::Array(entries)) = result
+        .as_object_mut()
+        .and_then(|o| o.remove("killTimeouts"))
+    else {
+        return Vec::new();
+    };
+    let Some(stopped) = result["containers_stopped"].as_array() else {
+        return Vec::new();
+    };
+    // A Direct project admits at most 32 services. Bound the cross-checks
+    // even when a malformed subprocess reply repeats one identifier.
+    if entries.len() > 32
+        || stopped.len() > 32
+        || services.len() > 32
+        || !before.running
+        || before.boot_uuid.as_deref().is_none_or(str::is_empty)
+        || before.name.is_none()
+        || result["name"].as_str() != before.name.as_deref()
+        || result["was_running"] != true
+        || !before
+            .worker_pid
+            .is_some_and(|pid| pid > 0 && result["worker_pid"] == pid)
+    {
+        return Vec::new();
+    }
+
+    let mut waits = BTreeMap::new();
+    for entry in &entries {
+        let Some(service) = entry["service"].as_str() else {
+            continue;
+        };
+        if !(1..=64).contains(&service.len())
+            || !service
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || services.iter().filter(|id| id.as_str() == service).count() != 1
+            || completed.iter().any(|id| id == service)
+            || stopped
+                .iter()
+                .filter(|id| id.as_str() == Some(service))
+                .count()
+                != 1
+            || (before.agent_ready
+                && !before
+                    .containers
+                    .iter()
+                    .any(|c| c.id == service && matches!(c.state.as_str(), "running" | "frozen")))
+        {
+            continue;
+        }
+        let wait = entry["waitMs"]
+            .as_u64()
+            .filter(|ms| (1..=timeout_ms).contains(ms));
+        // Ambiguous receipts never win by position in the reply.
+        waits
+            .entry(service)
+            .and_modify(|v| *v = None)
+            .or_insert(wait);
+    }
+    waits
+        .into_iter()
+        .filter_map(|(service, wait)| wait.map(|ms| json!({"service":service, "waitMs":ms})))
+        .collect()
+}
+
 pub(super) fn stop(
     candidate: &Candidate,
     runtime: &DirectVmmRuntime,
@@ -323,10 +403,17 @@ pub(super) fn stop(
     project.owner.phase = Phase::Stopping;
     project.save()?;
     super::routes::withdraw(candidate, &project)?;
-    let result = runtime
+    let mut result = runtime
         .down(candidate, &project.id, timeout_ms)
         .map_err(closed)?;
     let after = status(candidate, runtime, &project)?;
+    let kill_timeouts = take_kill_timeouts(
+        &mut result,
+        &before,
+        &project.owner.services,
+        &project.owner.completed,
+        timeout_ms,
+    );
     if !confirms_stop(
         &project.id,
         phase,
@@ -342,6 +429,9 @@ pub(super) fn stop(
     project.save()?;
     let mut answer = report(&project, after)?;
     answer["graceful"] = result["graceful"].clone();
+    if !kill_timeouts.is_empty() {
+        answer["killTimeouts"] = Value::Array(kill_timeouts);
+    }
     Ok(answer)
 }
 
@@ -451,6 +541,104 @@ mod tests {
     }
 
     #[test]
+    fn down_advisories_are_bound_to_this_worker_and_stopped_services() {
+        use hack_vmm::stack_runner::{StackDownReport, StackKillTimeout};
+
+        let mut before: Status = serde_json::from_value(json!({
+            "name":"project", "state_dir":"/state", "worker_pid":7, "running":true,
+            "proxy_running":false, "agent_ready":true, "boot_uuid":"boot", "forwards":[],
+            "containers":[]
+        }))
+        .unwrap();
+        let services: Vec<_> = [
+            "web",
+            "db",
+            "job",
+            "exited",
+            "not_stopped",
+            "bad name",
+            "dup",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let completed = ["job".to_owned()];
+        for id in &services {
+            before.containers.push(Container {
+                id: id.clone(),
+                pid: 1,
+                state: match id.as_str() {
+                    "exited" => "exited",
+                    "db" => "frozen",
+                    _ => "running",
+                }
+                .to_owned(),
+                exit_code: 0,
+                memory_current_bytes: 0,
+            });
+        }
+        let reply = serde_json::to_value(StackDownReport {
+            name: Some("project".to_owned()),
+            worker_pid: Some(7),
+            proxy_pid: None,
+            stopped: true,
+            graceful: true,
+            was_running: true,
+            forwards_stopped: vec![],
+            containers_stopped: services
+                .iter()
+                .filter(|s| s.as_str() != "not_stopped")
+                .cloned()
+                .chain(["other".to_owned()])
+                .collect(),
+            kill_timeouts: services
+                .iter()
+                .cloned()
+                .chain(["other".to_owned(), "dup".to_owned()])
+                .map(|service| StackKillTimeout {
+                    service,
+                    wait_ms: 153,
+                })
+                .collect(),
+        })
+        .unwrap();
+        let read =
+            |result: &mut Value| take_kill_timeouts(result, &before, &services, &completed, 200);
+        let mut result = reply.clone();
+        assert_eq!(
+            read(&mut result),
+            vec![
+                json!({"service":"db","waitMs":153}),
+                json!({"service":"web","waitMs":153}),
+            ]
+        );
+        assert!(read(&mut result).is_empty());
+        for (key, bad) in [
+            ("name", json!("other")),
+            ("worker_pid", json!(8)),
+            ("was_running", json!(false)),
+            ("containers_stopped", json!(["web", "web"])),
+            ("killTimeouts", json!("invalid")),
+        ] {
+            let mut result = reply.clone();
+            result[key] = bad;
+            assert!(read(&mut result).is_empty());
+        }
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(201),
+            json!(1.5),
+            json!("125"),
+            json!(null),
+        ] {
+            let mut result = reply.clone();
+            result["killTimeouts"] = json!([{"service":"web","waitMs":bad}]);
+            assert!(read(&mut result).is_empty());
+        }
+    }
+
+    #[test]
     fn cancelled_launch_may_retire_between_observation_and_locked_down() {
         let state_dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "direct-stop-{}-{}",
@@ -486,6 +674,11 @@ mod tests {
         ) -> bool {
             confirms_stop("project", phase, boot, before, result, after)
         }
+        assert!(down.get("killTimeouts").is_none());
+        let mut stale = down.clone();
+        stale["killTimeouts"] = json!([{"service":"db", "waitMs":10}]);
+        assert!(take_kill_timeouts(&mut stale, &after, &["db".into()], &[], 100).is_empty());
+        assert_eq!(stale, down);
         for phase in [Phase::Starting, Phase::Stopping] {
             assert!(check(phase, None, &starting, &down, &after));
             assert!(!check(phase, Some("boot"), &starting, &down, &after));

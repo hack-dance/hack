@@ -138,6 +138,29 @@ fn settled(f: &Fixture) {
 }
 
 #[test]
+fn candidate_global_up_does_not_start_a_daemon_in_the_compose_home() {
+    let f = setup();
+    let home = f.path.join("global");
+    f.script("hack-v5", "touch \"$HOME/attempted\"; exit 1");
+    let out = f
+        .cmd()
+        .env("HACK_HOME", &home)
+        .env("HACK_HOST_PROBES_DISABLE", "0")
+        .env("HACK_RUNTIME_BACKEND", "compose")
+        .env("HACK_CANDIDATE_ENTRYPOINT", "hack-next")
+        .env_remove("HACK_DAEMON_AUTOSTART_DISABLE")
+        .args(["global", "up", "--no-interactive", "--no-logging", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Skipping hackd start"));
+    assert!(!f.path.join("attempted").exists());
+    assert!(!home.join("daemon").exists());
+    assert_eq!(ops(&f).matches(" up -d --remove-orphans").count(), 1);
+    settled(&f);
+}
+
+#[test]
 fn startup_checks_network_ownership_readiness_and_per_home_shutdown() {
     let f = setup();
     for file in ["previous", "detached"] {

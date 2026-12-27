@@ -84,7 +84,8 @@ cat > "request-$5"
 case "$5" in
 check) echo '{"eligible":true}' ;;
 enroll) echo '{"enrolled":true}' ;;
-up) cat boot ;;
+up|ps) cat boot ;;
+down) cat stopped ;;
 exec) test -e interrupt && { echo '{'; exit 0; }; echo '{"service":"web","exit_code":0,"stdout_bytes":[],"stderr_bytes":[],"truncated":false}' ;;
 *) exit 5 ;;
 esac"#,
@@ -249,6 +250,38 @@ esac"#,
     assert_eq!(
         fs::read_to_string(h.join("calls")).unwrap(),
         "check\nenroll\nup\nexec\nexec\nexec\n"
+    );
+
+    let waits = json!([{"service":"web","waitMs":1250}]);
+    let idle = json!({"phase":"idle","boot":null,"plan":null,"running":false,"ready":false,
+        "services":["web"],"completed":[],"containers":[],"forwards":[],"routes":[],
+        "graceful":true,"killTimeouts":waits});
+    fs::write(h.join("stopped"), idle.to_string()).unwrap();
+    owner.complete().unwrap();
+    let stopped = state::down(&client, &mut store, &Default::default())
+        .unwrap()
+        .ok()
+        .unwrap();
+    let sent: Value = serde_json::from_slice(&fs::read(h.join("request-down")).unwrap()).unwrap();
+    assert_eq!(sent["timeout_ms"], 45_000);
+    assert_eq!(stopped.graceful, Some(true));
+    assert_eq!(
+        serde_json::from_str::<Value>(&stopped.summary(true, 8.0)).unwrap(),
+        json!({"backend":"native","status":"stopped","run":run.run,"dataPreserved":true,"killTimeouts":waits})
+    );
+    assert!(
+        stopped
+            .summary(false, 8.0)
+            .contains("! kill timeout  web (1.3s) did not exit on its stop signal")
+    );
+    let again = state::down(&client, &mut store, &Default::default())
+        .unwrap()
+        .ok()
+        .unwrap();
+    assert!(again.kill_timeouts.is_empty());
+    assert_eq!(
+        fs::read_to_string(h.join("calls")).unwrap(),
+        "check\nenroll\nup\nexec\nexec\nexec\nps\ndown\n"
     );
 }
 

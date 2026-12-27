@@ -527,6 +527,18 @@ pub trait ContainerOps: Send + Sync {
         }
     }
 
+    /// Stop once, optionally reporting the measured wait before a confirmed escalation.
+    /// Older runtimes cannot prove escalation from an exit status or cleanup duration.
+    fn stop_container_report(
+        &self,
+        id: &str,
+        grace_ms: u32,
+        signal: ContainerStopSignal,
+    ) -> io::Result<(ContainerStopOutcome, Option<u64>)> {
+        self.stop_container_with_signal(id, grace_ms, signal)
+            .map(|outcome| (outcome, None))
+    }
+
     /// Gracefully stop (`SIGTERM` then `SIGKILL`), reap, and unmount a persistent container
     /// while retaining its writable overlay upper layer for the next [`Self::start_container`]
     /// of the same container ID (`CAP_CONTAINER | CAP_CONTAINER_PERSIST`).
@@ -1203,6 +1215,27 @@ pub fn handle_container_stop_with_signal(
             id,
             exit_code: outcome.exit_code.clamp(-128, 255),
             stop_us: outcome.stop_us,
+        },
+        Err(err) => map_container_error(err),
+    }
+}
+
+/// Handle `Request::ContainerStopReport` via an injectable [`ContainerOps`] runtime boundary.
+pub fn handle_container_stop_report(
+    ops: &dyn ContainerOps,
+    id: String,
+    grace_ms: u32,
+    signal: ContainerStopSignal,
+) -> Response {
+    if !is_valid_container_id(&id) || grace_ms > MAX_CONTAINER_GRACE_MS {
+        return Response::Invalid {};
+    }
+    match ops.stop_container_report(&id, grace_ms, signal) {
+        Ok((outcome, kill_timeout_ms)) => Response::ContainerStopReported {
+            id,
+            exit_code: outcome.exit_code.clamp(-128, 255),
+            stop_us: outcome.stop_us,
+            kill_timeout_ms,
         },
         Err(err) => map_container_error(err),
     }
@@ -6249,8 +6282,36 @@ mod linux_runtime {
     /// Terminate and reap a persistent container's processes using its pinned `pidfd`s and cgroup.
     /// Defaults to `SIGTERM`; see [`terminate_persistent_container_with_signal`].
     #[cfg(test)]
-    pub(super) fn terminate_persistent_container(ctr: &mut PersistentContainer, grace_ms: u32) {
-        terminate_persistent_container_with_signal(ctr, grace_ms, super::ContainerStopSignal::Term);
+    pub(super) fn terminate_persistent_container(
+        ctr: &mut PersistentContainer,
+        grace_ms: u32,
+    ) -> Option<u64> {
+        terminate_persistent_container_with_signal(ctr, grace_ms, super::ContainerStopSignal::Term)
+    }
+
+    // A slow monitor can outlive an already exited PID 1. Only a non-ready
+    // pinned pidfd proves PID 1 was still running when the grace window ended.
+    fn pidfd_still_running(pidfd: &OwnedFd) -> bool {
+        let mut fd = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd, with its descriptor borrowed for this call.
+        (unsafe { libc::poll(&mut fd, 1, 0) }) == 0
+    }
+
+    fn kill_pinned_container(ctr: &PersistentContainer) -> bool {
+        // Always attempt both, even if the cgroup write succeeded.
+        let group = ctr
+            .cgroup_dir
+            .as_ref()
+            .is_some_and(|cg| fs::write(cg.join("cgroup.kill"), b"1\n").is_ok());
+        let pid1 = ctr
+            .container_pidfd
+            .as_ref()
+            .is_some_and(|fd| pidfd_send_signal(fd, libc::SIGKILL).is_ok());
+        group || pid1
     }
 
     /// Terminate and reap a persistent container's processes using its pinned `pidfd`s and cgroup.
@@ -6265,19 +6326,15 @@ mod linux_runtime {
         ctr: &mut PersistentContainer,
         grace_ms: u32,
         stop_signal: super::ContainerStopSignal,
-    ) {
+    ) -> Option<u64> {
+        let mut kill_timeout_ms = None;
         ctr.refresh_exit_status();
 
         if matches!(ctr.exit_state, MonitorExitState::Unknown) {
             // Lost monitor reaper ownership: never signal or waitpid `monitor_pid` (it may have
             // been recycled), but still clean up pinned cgroup / container_pidfd if present.
-            if let Some(ref cg) = ctr.cgroup_dir {
-                let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
-            }
-            if let Some(ref pidfd) = ctr.container_pidfd {
-                let _ = pidfd_send_signal(pidfd, libc::SIGKILL);
-            }
-            return;
+            kill_pinned_container(ctr);
+            return None;
         }
 
         if ctr.exit_state.is_running() {
@@ -6290,13 +6347,16 @@ mod linux_runtime {
                 ctr.frozen = false;
             }
 
+            let mut signaled_at = None;
             if grace_ms > 0 {
                 // Deliver the configured OCI stop signal strictly to container PID 1 via its
                 // pinned pidfd so PID 1 coordinates graceful child teardown; stubborn descendants
                 // are escalated via `cgroup.kill` after `grace_ms`.
                 let libc_sig = container_stop_signal_to_libc(stop_signal);
-                if let Some(ref pidfd) = ctr.container_pidfd {
-                    let _ = pidfd_send_signal(pidfd, libc_sig);
+                if let Some(ref pidfd) = ctr.container_pidfd
+                    && pidfd_send_signal(pidfd, libc_sig).is_ok()
+                {
+                    signaled_at = Some(Instant::now());
                 }
 
                 let deadline = Instant::now() + Duration::from_millis(u64::from(grace_ms));
@@ -6304,21 +6364,21 @@ mod linux_runtime {
             }
 
             if matches!(ctr.exit_state, MonitorExitState::Unknown) {
-                if let Some(ref cg) = ctr.cgroup_dir {
-                    let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
-                }
-                if let Some(ref pidfd) = ctr.container_pidfd {
-                    let _ = pidfd_send_signal(pidfd, libc::SIGKILL);
-                }
-                return;
+                kill_pinned_container(ctr);
+                return None;
             }
 
             if ctr.exit_state.is_running() {
-                if let Some(ref cg) = ctr.cgroup_dir {
-                    let _ = fs::write(cg.join("cgroup.kill"), b"1\n");
-                }
-                if let Some(ref pidfd) = ctr.container_pidfd {
-                    let _ = pidfd_send_signal(pidfd, libc::SIGKILL);
+                let waited = signaled_at
+                    .filter(|_| {
+                        ctr.container_pidfd
+                            .as_ref()
+                            .is_some_and(pidfd_still_running)
+                    })
+                    .and_then(|start| u64::try_from(start.elapsed().as_millis()).ok())
+                    .filter(|&ms| ms >= u64::from(grace_ms));
+                if kill_pinned_container(ctr) {
+                    kill_timeout_ms = waited;
                 }
                 // SAFETY: `ctr.monitor_pid` is our unreaped child; killing it also kills
                 // container PID 1 via PR_SET_PDEATHSIG and tears down its PID namespace.
@@ -6347,6 +6407,7 @@ mod linux_runtime {
                 }
             }
         }
+        kill_timeout_ms
     }
 
     impl OsContainerRuntime {
@@ -6387,9 +6448,10 @@ mod linux_runtime {
             grace_ms: u32,
             keep_state: bool,
             stop_signal: super::ContainerStopSignal,
-        ) -> io::Result<ContainerStopOutcome> {
+        ) -> io::Result<(ContainerStopOutcome, Option<u64>)> {
             let stop_start = Instant::now();
-            terminate_persistent_container_with_signal(&mut ctr, grace_ms, stop_signal);
+            let kill_timeout_ms =
+                terminate_persistent_container_with_signal(&mut ctr, grace_ms, stop_signal);
 
             // Drop pinned /proc and pidfd handles before mount cleanup.
             drop(ctr.proc_dir_fd);
@@ -6456,10 +6518,13 @@ mod linux_runtime {
                 unregister_live_mounts(&self.ns_mount_lock, &[], Some(&ctr.rw_dir));
             }
             let stop_us = stop_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            Ok(ContainerStopOutcome {
-                exit_code: ctr.exit_state.ps_exit_code(),
-                stop_us,
-            })
+            Ok((
+                ContainerStopOutcome {
+                    exit_code: ctr.exit_state.ps_exit_code(),
+                    stop_us,
+                },
+                kill_timeout_ms,
+            ))
         }
 
         fn set_cgroup_frozen(
@@ -8672,6 +8737,16 @@ mod linux_runtime {
             grace_ms: u32,
             signal: super::ContainerStopSignal,
         ) -> io::Result<ContainerStopOutcome> {
+            self.stop_container_report(id, grace_ms, signal)
+                .map(|(outcome, _)| outcome)
+        }
+
+        fn stop_container_report(
+            &self,
+            id: &str,
+            grace_ms: u32,
+            signal: super::ContainerStopSignal,
+        ) -> io::Result<(ContainerStopOutcome, Option<u64>)> {
             let (ctr, had_stopping_slot, stale_preserved_rw, quarantined_rw) = {
                 let mut state = self
                     .state
@@ -8722,10 +8797,13 @@ mod linux_runtime {
             };
             let Some(ctr) = ctr else {
                 if cleared_quarantine {
-                    return Ok(ContainerStopOutcome {
-                        exit_code: 0,
-                        stop_us: 0,
-                    });
+                    return Ok((
+                        ContainerStopOutcome {
+                            exit_code: 0,
+                            stop_us: 0,
+                        },
+                        None,
+                    ));
                 }
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             };
@@ -8787,6 +8865,7 @@ mod linux_runtime {
                 }
             };
             self.finish_stop_container(id, ctr, true, grace_ms, true, signal)
+                .map(|(outcome, _)| outcome)
         }
 
         fn close_admission(&self) {
@@ -10694,6 +10773,13 @@ mod tests {
         use std::time::{Duration, Instant};
 
         fn spawn_monitor_and_pid1(ignore_sigterm: bool) -> (libc::pid_t, libc::pid_t) {
+            spawn_test_pair(ignore_sigterm, false)
+        }
+
+        fn spawn_test_pair(
+            ignore_sigterm: bool,
+            delay_monitor: bool,
+        ) -> (libc::pid_t, libc::pid_t) {
             let mut pid_fds = [0 as libc::c_int; 2];
             assert_eq!(
                 unsafe { libc::pipe2(pid_fds.as_mut_ptr(), libc::O_CLOEXEC) },
@@ -10758,6 +10844,12 @@ mod tests {
                         }
                         break;
                     }
+                    if delay_monitor {
+                        // Deliberately keep the monitor alive after it reaps PID 1.
+                        loop {
+                            libc::pause();
+                        }
+                    }
                     let code = if libc::WIFEXITED(st) {
                         libc::WEXITSTATUS(st)
                     } else if libc::WIFSIGNALED(st) {
@@ -10807,7 +10899,10 @@ mod tests {
             Some(child1_pidfd),
         );
         let started = Instant::now();
-        linux_runtime::terminate_persistent_container(&mut ctr1, 2_000);
+        assert_eq!(
+            linux_runtime::terminate_persistent_container(&mut ctr1, 2_000),
+            None
+        );
         assert_eq!(ctr1.exit_code_for_test(), Some(128 + libc::SIGTERM));
         assert!(
             started.elapsed() < Duration::from_millis(500),
@@ -10822,6 +10917,19 @@ mod tests {
             Some(libc::ECHILD)
         );
 
+        // A stuck monitor may itself be killed after a timely PID 1 exit.
+        // Its 137 status is not evidence of a service timeout.
+        let (monitor, child) = spawn_test_pair(false, true);
+        let mut delayed = linux_runtime::PersistentContainer::new_for_test(
+            monitor,
+            Some(linux_runtime::pidfd_open_cloexec(monitor).unwrap()),
+            child,
+            Some(linux_runtime::pidfd_open_cloexec(child).unwrap()),
+        );
+        let timeout = linux_runtime::terminate_persistent_container(&mut delayed, 500);
+        assert_eq!(delayed.exit_code_for_test(), Some(128 + libc::SIGKILL));
+        assert_eq!(timeout, None);
+
         // Case 2: Child ignoring SIGTERM waits out full grace_ms then escalates to SIGKILL (137).
         let (mon2, child2) = spawn_monitor_and_pid1(true);
         let mon2_pidfd =
@@ -10835,7 +10943,9 @@ mod tests {
             Some(child2_pidfd),
         );
         let started2 = Instant::now();
-        linux_runtime::terminate_persistent_container(&mut ctr2, 35);
+        assert!(
+            linux_runtime::terminate_persistent_container(&mut ctr2, 35).is_some_and(|ms| ms >= 35)
+        );
         assert!(
             started2.elapsed() >= Duration::from_millis(35),
             "must honor full 35ms grace window before SIGKILL escalation: {:?}",
@@ -10854,7 +10964,10 @@ mod tests {
             Some(child3_pidfd),
         );
         let started3 = Instant::now();
-        linux_runtime::terminate_persistent_container(&mut ctr3, 2_000);
+        assert_eq!(
+            linux_runtime::terminate_persistent_container(&mut ctr3, 2_000),
+            None
+        );
         assert_eq!(ctr3.exit_code_for_test(), Some(128 + libc::SIGTERM));
         assert!(
             started3.elapsed() < Duration::from_millis(500),
@@ -10885,7 +10998,10 @@ mod tests {
             started4.elapsed()
         );
         assert_eq!(ctr4.exit_code_for_test(), None);
-        linux_runtime::terminate_persistent_container(&mut ctr4, 0);
+        assert_eq!(
+            linux_runtime::terminate_persistent_container(&mut ctr4, 0),
+            None
+        );
         assert_eq!(ctr4.exit_code_for_test(), Some(128 + libc::SIGKILL));
 
         // Case 5: Short-lived container exit with a supplied `monitor_pidfd` blocks in
@@ -11610,6 +11726,17 @@ mod tests {
             ]
         );
 
+        assert_eq!(
+            handle_container_stop_report(&mock, "pg".into(), 100, ContainerStopSignal::Term),
+            Response::ContainerStopReported {
+                id: "pg".into(),
+                exit_code: 0,
+                stop_us: 42,
+                kill_timeout_ms: None,
+            }
+        );
+        assert_eq!(mock.calls.lock().unwrap().len(), 3);
+
         // Default ContainerOps trait delegates Term to stop_container* and rejects non-Term
         // with Unsupported (mapped to Invalid) rather than silently sending SIGTERM.
         struct LegacyMock;
@@ -11796,10 +11923,13 @@ mod tests {
             Some(child1_pidfd),
         );
         let t1 = Instant::now();
-        linux_runtime::terminate_persistent_container_with_signal(
-            &mut ctr1,
-            2_000,
-            ContainerStopSignal::Int,
+        assert_eq!(
+            linux_runtime::terminate_persistent_container_with_signal(
+                &mut ctr1,
+                2_000,
+                ContainerStopSignal::Int,
+            ),
+            None
         );
         assert_eq!(ctr1.exit_code_for_test(), Some(0));
         assert!(
@@ -11825,10 +11955,13 @@ mod tests {
             Some(child2_pidfd),
         );
         let t2 = Instant::now();
-        linux_runtime::terminate_persistent_container_with_signal(
-            &mut ctr2,
-            2_000,
-            ContainerStopSignal::Usr1,
+        assert_eq!(
+            linux_runtime::terminate_persistent_container_with_signal(
+                &mut ctr2,
+                2_000,
+                ContainerStopSignal::Usr1,
+            ),
+            None
         );
         assert_eq!(ctr2.exit_code_for_test(), Some(42));
         assert!(t2.elapsed() < Duration::from_millis(500));
@@ -11844,10 +11977,13 @@ mod tests {
             Some(child3_pidfd),
         );
         let t3 = Instant::now();
-        linux_runtime::terminate_persistent_container_with_signal(
-            &mut ctr3,
-            35,
-            ContainerStopSignal::Int,
+        assert!(
+            linux_runtime::terminate_persistent_container_with_signal(
+                &mut ctr3,
+                35,
+                ContainerStopSignal::Int,
+            )
+            .is_some_and(|ms| ms >= 35)
         );
         assert_eq!(ctr3.exit_code_for_test(), Some(137));
         assert!(t3.elapsed() >= Duration::from_millis(30));

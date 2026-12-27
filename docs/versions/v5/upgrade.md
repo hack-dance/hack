@@ -166,7 +166,24 @@ Retry the same update or repair command after fixing the path.
   backup holding `assets/` while the live assets directory is absent. Legacy or
   skipped backups stay on disk for manual inspection.
 
-If you use the daemon, start it and check which version answers.
+### Check the daemon after upgrading
+
+The preview and stable installations can use different daemon directories.
+On `5.0.0-next.39`, automatic Native startup can report that it could
+not verify the daemon. With that version, use `HACK_DAEMON_AUTOSTART_DISABLE=1`
+when running `global up` on Compose to avoid starting a daemon there.
+
+In later previews on Apple Silicon, `hack-next daemon start` in automatic Native mode
+uses the channel’s own directory. Check `socket_path` in
+`hack-next daemon status --json` before comparing it with a stable daemon.
+
+With `HACK_RUNTIME_BACKEND=compose`, the preview uses your Compose directory.
+It skips automatic daemon startup during `global up`. If v4 is still running
+there, the preview refuses to replace it. Stop it with the v4 executable
+before explicitly starting the preview daemon in that directory. To roll
+back, stop the preview daemon with the same engine selected, then start v4.
+
+For a standard v5 installation, start the daemon and check which version answers.
 
 ```sh
 hack daemon start --json

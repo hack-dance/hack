@@ -38,6 +38,8 @@ use crate::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::{io, path::Path, process::ExitCode, sync::atomic::AtomicUsize, time::Duration};
 
+const DOWN_TIMEOUT_MS: u64 = 45_000;
+
 const REFUSED: &str = "The direct VM did not confirm the selected project or boot. Check hack ps and the original native home before retrying.";
 
 /// The runtime reports the step, not the cause, so suggest and never assert one.
@@ -139,7 +141,11 @@ impl Client<'_> {
                 action,
                 details,
                 flags: &[],
-                timeout_ms: if action == "down" { 45_000 } else { 30_000 },
+                timeout_ms: if action == "down" {
+                    DOWN_TIMEOUT_MS
+                } else {
+                    30_000
+                },
                 held,
             },
             confirm,

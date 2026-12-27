@@ -21,6 +21,16 @@ test("unset references select defaults and drop alternatives, as native executio
   expect(resolved("${A:-a$$b}")).toBe("a$b");
 });
 
+test("a regex end anchor stays literal without hiding later references", () => {
+  expect(resolved("/ready$/")).toBe("/ready$/");
+  expect(resolved("/ready$$/")).toBe("/ready$/");
+  expect(resolved("/ready$/${FLAGS:-i}")).toBe("/ready$/i");
+  expect(resolved("/ready$/$REQUIRED")).toBeNull();
+  expect(resolved("/ready$/${FLAGS:-i}", ["FLAGS"])).toBeNull();
+  expect(resolved("${A:-/nested$/}")).toBeNull();
+  expect(resolved("$(date)")).toBeNull();
+});
+
 test("text native execution would refuse, or cannot know yet, is unknown", () => {
   for (const text of [
     "${REQUIRED}",

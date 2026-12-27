@@ -64,7 +64,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - name: Validate immutable plan
@@ -111,7 +111,7 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.source_revision }}
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -425,7 +425,7 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.source_revision }}
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - uses: actions/download-artifact@v4
@@ -457,7 +457,7 @@ jobs:
           ref: next
           fetch-depth: 0
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - name: Check the live docs branch and release tag

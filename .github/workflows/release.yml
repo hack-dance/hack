@@ -91,7 +91,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - name: Resolve version
@@ -161,7 +161,7 @@ jobs:
           ref: ${{ needs.plan-stable.outputs.revision }}
           persist-credentials: false
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - name: Install dependencies
@@ -258,7 +258,7 @@ jobs:
         with:
           ref: ${{ needs.plan-stable.outputs.revision }}
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - uses: actions/download-artifact@v4
@@ -286,7 +286,7 @@ jobs:
         with:
           ref: ${{ needs.plan-stable.outputs.revision }}
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - uses: actions/download-artifact@v4
@@ -345,7 +345,7 @@ jobs:
           ref: main
           path: homebrew-tap
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
       - name: Render formula

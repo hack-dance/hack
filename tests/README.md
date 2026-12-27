@@ -29,6 +29,14 @@ stay the same.
 - Report how many platform-specific cases ran. Isolate concurrent builds that
   share a checkout or output directory before attributing a failure to the patch.
 
+## Check a cancelled CI run
+
+If both `test` and `docker-e2e` fail, check **Change scope** first. A timeout
+during Bun setup can leave both jobs without any shards to run. Compare the
+first failed step with the test logs before retrying. All workflows use the
+same revision of `oven-sh/setup-bun` to download the requested version from
+GitHub Releases. Keep that revision consistent when updating the action.
+
 ## Reproduce a shutdown race
 
 For shutdown races, run the same reproducer on the failing SHA, the current base and

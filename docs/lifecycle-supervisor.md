@@ -207,8 +207,12 @@ command line `/proc/self/exe guard` and the short name `exe`, not
 the supervisor binary.
 
 `status` takes only the bounded stop-lock wait above. `stop` handles each target
-separately. A live guard that stays frozen exhausts its ten-second wait and its
-target contributes an `unknown` outcome while the other targets finish.
+separately. Once a stop is admitted, a live guard matching the recorded PID,
+birth, user, group, session and boot proves its session is still running. The
+waiter can keep waiting even if it cannot inspect an unrelated process.
+Admission, signalling and confirmation of absence still require their normal
+identity checks. A live guard that stays frozen exhausts its ten-second wait
+and its target contributes an `unknown` outcome while the other targets finish.
 
 All descriptors the supervisor opens are close-on-exec. The command receives only
 its intended standard descriptors: null stdin, piped stdout and stderr. On macOS,

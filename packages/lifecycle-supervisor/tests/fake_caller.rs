@@ -1128,10 +1128,14 @@ fn stop_confirms_kill_after_guard_is_delayed_past_old_budget() {
     // Keep the guard unscheduled past the old request budget, then give it
     // time to escalate and publish confirmed absence within the new budget.
     thread::sleep(Duration::from_millis(7_250));
+    let early_exit = stop.try_wait().unwrap();
     assert!(identity(guard.pid).as_ref() == Some(&guard));
     assert_eq!(unsafe { libc::kill(guard.pid, libc::SIGCONT) }, 0);
-
     let receipt = receive(stop.stdout.as_mut().unwrap());
+    assert!(
+        early_exit.is_none(),
+        "stop exited while the guard was paused: {receipt}"
+    );
     assert!(wait(&mut stop, TIMEOUT).success(), "{receipt}");
     assert_eq!(receipt["outcome"], "stopped", "{receipt}");
     assert_eq!(receipt["liveProcessNames"], json!([]), "{receipt}");

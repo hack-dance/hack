@@ -42,9 +42,15 @@ fn exercise(mode: &str) {
     let base = h.parent().unwrap();
     let exe = base.join("test-cli");
     let current = std::env::current_exe().unwrap();
-    if fs::hard_link(&current, &exe).is_err() {
-        copy_binary(&current, &exe);
-    }
+    // Adding or removing a hard link changes the test runner's ctime and
+    // link count while other tests are checking its executable identity.
+    copy_binary(&current, &exe);
+    let identity = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.metadata().unwrap();
+        (meta.dev(), meta.ino())
+    };
+    assert_ne!(identity(&current), identity(&exe));
     let mux = base.join("tmux");
     if mode == "adoption" {
         fs::write(&mux,"#!/bin/sh\ntest \"$2\" = list-sessions || exit 9\necho 'no server running on test' >&2\nexit 1\n").unwrap();

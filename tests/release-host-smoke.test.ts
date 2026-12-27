@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { rustCliBuildJobs } from "../scripts/build-rust-cli.ts";
 import { COMPILER_HOSTS } from "../scripts/ci-change-scope.ts";
 
 /**
@@ -108,6 +109,23 @@ test("CI and the release build use the same pins, build and installed-archive ac
   expect(uploaded).toBeGreaterThan(supervisorAccepted);
   // The CI smoke cannot publish: its token is read-only.
   expect(ci.permissions).toEqual({ contents: "read" });
+});
+
+test("CI builds the Rust CLI on every core and other builds keep two jobs", async () => {
+  expect(rustCliBuildJobs({})).toBe("2");
+  expect(rustCliBuildJobs({ CARGO_BUILD_JOBS: "" })).toBe("2");
+  expect(rustCliBuildJobs({ CARGO_BUILD_JOBS: "default" })).toBe("default");
+  const workflow = Bun.YAML.parse(
+    await Bun.file(".github/workflows/ci.yml").text()
+  ) as { env?: Record<string, string> };
+  expect(workflow.env?.CARGO_BUILD_JOBS).toBe("default");
+  const { steps } = await job("ci.yml", "config-compiler");
+  // An explicit --jobs would silently override the workflow setting.
+  expect(runs(steps)).not.toContain("--jobs");
+  // The contracts still test the shipped release profile.
+  expect(runs(steps)).toContain(
+    "cargo test --locked --release --manifest-path packages/hack-cli/Cargo.toml"
+  );
 });
 
 test("jobs install Zig before compiling the CLI and its guest helpers", async () => {

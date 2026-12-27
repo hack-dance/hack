@@ -3,6 +3,14 @@ import { chmod, copyFile, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { verifyConfigCompilerBuildPath } from "./build-config-compiler.ts";
 
+/** Local builds leave cores free. CI sets Cargo's own variable to use them all.
+ * The job count changes build time only: the executable is byte-identical. */
+export function rustCliBuildJobs(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): string {
+  return env.CARGO_BUILD_JOBS || "2";
+}
+
 /** Keep Cargo's linked build output separate from the executable that an
  * installer may sign, chmod or replace while an older CLI is still running. */
 export async function buildRustCli({
@@ -48,7 +56,7 @@ export async function buildRustCli({
       "--release",
       "--locked",
       "--jobs",
-      "2",
+      rustCliBuildJobs(),
       "--manifest-path",
       "packages/hack-cli/Cargo.toml",
       "--target-dir",

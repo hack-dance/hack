@@ -22,6 +22,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # A new push to a pull request replaces its running rehearsal. Every dispatch
+  # has its own group, so a requested package always finishes.
+  group: release-rehearsal-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     name: Stable package (${{ matrix.target }})
@@ -79,15 +85,48 @@ jobs:
           tar -tzf "$archive" > package-files.txt
           shasum -a 256 "$archive" hack-*install.sh > package-sha256.txt
           git rev-parse HEAD > source-revision.txt
-      - uses: actions/upload-artifact@v4
+      - name: Retain requested packages
+        # Passing pull requests only need the inventory. A retry gets its own
+        # name even if a failed attempt already uploaded diagnostics.
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
         with:
-          name: stable-package-${{ matrix.target }}
+          name: stable-package-${{ matrix.target }}-attempt-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
           path: |
             dist/release/hack-*.tar.gz
             dist/release/hack-*install.sh
+      - name: Retain the package inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-package-inventory-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
             dist/release/package-files.txt
             dist/release/package-sha256.txt
             dist/release/source-revision.txt
+      - name: Checksum available diagnostic files
+        if: ${{ failure() && !cancelled() }}
+        shell: bash
+        run: |
+          [[ -d dist/release ]] || exit 0
+          cd dist/release
+          shopt -s nullglob
+          files=(hack-*.tar.gz hack-*install.sh)
+          (( ${#files[@]} )) || exit 0
+          shasum -a 256 "${files[@]}" > diagnostic-sha256.txt
+      - name: Retain failed package diagnostics
+        if: ${{ failure() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: stable-package-diagnostic-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+          path: |
+            dist/release/hack-*.tar.gz
+            dist/release/hack-*install.sh
+            dist/release/diagnostic-sha256.txt

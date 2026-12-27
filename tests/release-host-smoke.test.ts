@@ -165,7 +165,7 @@ test("jobs install Zig before compiling the CLI and its guest helpers", async ()
   }
 });
 
-test("the rehearsal qualifies all publishing hosts and retains packages without release access", async () => {
+test("the rehearsal qualifies all publishing hosts and keeps evidence without release access", async () => {
   const workflow = Bun.YAML.parse(
     await Bun.file(".github/workflows/release-rehearsal.yml").text()
   ) as {
@@ -234,9 +234,38 @@ test("the rehearsal qualifies all publishing hosts and retains packages without 
     "bun scripts/check-release-lifecycle-supervisor.ts dist/release"
   );
   expect(commands).not.toContain("gh release");
-  const upload = rehearsal.steps.at(-1);
-  expect(upload?.uses).toBe("actions/upload-artifact@v4");
-  expect(upload?.with?.path).toContain("dist/release/package-files.txt");
-  expect(upload?.with?.path).toContain("dist/release/package-sha256.txt");
-  expect(upload?.with?.path).toContain("dist/release/source-revision.txt");
+  const [packages, inventory, diagnostics, failed] = rehearsal.steps.slice(-4);
+  // A PR retry can succeed without uploading another archive. Keep its
+  // inventory separate from any earlier attempt's diagnostic files.
+  const attempt = "${{ matrix.target }}-attempt-${{ github.run_attempt }}";
+  for (const upload of [packages, inventory, failed]) {
+    expect(upload?.uses).toBe("actions/upload-artifact@v4");
+    expect(upload?.with?.overwrite).toBeUndefined();
+  }
+  expect(packages?.if).toBe("github.event_name == 'workflow_dispatch'");
+  expect(packages?.with?.name).toBe(`stable-package-${attempt}`);
+  expect(packages?.with?.["if-no-files-found"]).toBe("error");
+  expect(packages?.with?.["retention-days"]).toBe(7);
+  expect(packages?.with?.path).toBe(
+    "dist/release/hack-*.tar.gz\ndist/release/hack-*install.sh\n"
+  );
+  expect(inventory?.with?.name).toBe(`stable-package-inventory-${attempt}`);
+  expect(inventory?.with?.["retention-days"]).toBe(7);
+  expect(diagnostics?.if).toBe("${{ failure() && !cancelled() }}");
+  expect(diagnostics?.run).toContain("shasum -a 256");
+  expect(failed?.if).toBe(diagnostics?.if);
+  expect(failed?.with?.name).toBe(`stable-package-diagnostic-${attempt}`);
+  expect(failed?.with?.["retention-days"]).toBe(3);
+  expect(failed?.with?.path).toBe(
+    `${packages?.with?.path}dist/release/diagnostic-sha256.txt\n`
+  );
+  expect(inventory?.if).toBeUndefined();
+  expect(inventory?.with?.path).toBe(
+    [
+      "dist/release/package-files.txt",
+      "dist/release/package-sha256.txt",
+      "dist/release/source-revision.txt",
+      "",
+    ].join("\n")
+  );
 });

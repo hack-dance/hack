@@ -545,7 +545,8 @@ jobs:
         run: |
           python3 -m unittest discover -s .ai/skills/hack-repo-tla/tests
           bun test tests/tla-result.test.ts
-          bun run test:models
+          # One TLC process per hosted core. Most checks are JVM startup.
+          bun run test:models --jobs=4
       - name: Check prepared-base benchmark harness controls
         run: python3 -m unittest discover -s tests/python -p test_prepared_base_benchmark.py
       - name: Check native Compose overhead harness controls

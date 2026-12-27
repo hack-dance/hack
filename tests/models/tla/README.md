@@ -97,15 +97,22 @@ https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
 
 `JAVA_BIN` may select an explicit Java executable. The runner does not install tools
 or change global Java settings. CI's Runtime state models job supplies Java and the
-pinned artifact. Each check has a 120-second timeout, 512 MiB Java heap, two workers
-and bounded output. Every gate owns a private directory for TLC metadata, copied
+pinned artifact. Each check has a 120-second timeout, 512 MiB Java heap and bounded
+output. Positive checks use two TLC workers. Negative controls use one, so each reports
+the same counterexample on every run, however busy the host is. Every gate owns a
+private directory for TLC metadata, copied
 models, and Java standard-module extraction (`java.io.tmpdir`). The runner waits
 for Java to exit before removing that directory after success, failure, SIGINT,
 or SIGTERM. Concurrent worktrees therefore do not share unpacked standard modules.
 No credentials or running VM are needed.
 
+Checks run one at a time by default. `bun run test:models --jobs=4` runs up to four at
+once, each with its own `java.io.tmpdir`, and is what CI uses. The first failure stops
+the others. Allow about 1 GiB of memory per job.
+
 Run `bun run test:models:concurrent <other-worktree>` to check failure and
-signal cleanup, then run three pairs of complete gates. The other checkout must
+signal cleanup with one job and with four, then run three pairs of complete gates with
+four jobs each. The other checkout must
 contain the same runner revision; omit it to run both gates in this checkout.
 The check verifies separate Java temp roots, marker isolation, and removal of
 each run's scratch. It uses the same Java and pinned jar as `test:models`.

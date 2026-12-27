@@ -48,6 +48,11 @@ pub(super) fn detached(
     }
     let exe = super::candidate::executable().ok_or(FAILED)?;
     let mut cmd = process::tool(exe.to_str().ok_or(FAILED)?);
+    // Both the tool boundary and hack-v5 clear the pending selection. Give
+    // the foreground child the same concrete homes the parent will probe.
+    if settings::pending_candidate() {
+        crate::native::lifecycle_child(&mut cmd).ok_or(CHANGED)?;
+    }
     if let Some(path) = service_path {
         if !replacement::unchanged(&exe, path, signal) {
             return Err(

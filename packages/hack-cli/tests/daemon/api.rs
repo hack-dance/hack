@@ -278,6 +278,61 @@ impl Drop for Stop<'_> {
     }
 }
 
+#[test]
+fn detached_candidate_keeps_the_channel_home_across_restart() {
+    let f = isolated();
+    let caller = Home::new();
+    let channel = Home::new();
+    let native = channel.0.join("native runtime");
+    fs::create_dir(&native).unwrap();
+    let _stop = Stop(&channel, &f, &f.binary);
+    // The bundle launcher clears the pending selection before starting the CLI.
+    // Refuse to launch in the caller's home even if the handoff regresses.
+    f.script(
+        "hack-v5",
+        r#"test "$HACK_HOME" = "$EXPECTED_CLI"
+test "$HACK_NATIVE_HOME" = "$EXPECTED_NATIVE"
+test "$HACK_RUNTIME_BACKEND" = native
+test -z "${HACK_GLOBAL_CONFIG_PATH+x}"
+unset HACK_CANDIDATE_DEFAULT HACK_CANDIDATE_CLI_HOME HACK_CANDIDATE_NATIVE_HOME
+exec "$HOME/hack" "$@""#,
+    );
+    let run = |action: &str| {
+        let out = caller
+            .command(&f, &f.binary, &[action, "--json"])
+            .env("HACK_CANDIDATE_ENTRYPOINT", "hack-next")
+            .env("HACK_CANDIDATE_DEFAULT", "native")
+            .env("HACK_CANDIDATE_CLI_HOME", &channel.0)
+            .env("HACK_CANDIDATE_NATIVE_HOME", &native)
+            .env("HACK_NATIVE_BINARY", f.path.join("hack-native"))
+            .env("HACK_GLOBAL_CONFIG_PATH", caller.0.join("config.json"))
+            .env("HACK_DAEMON_DISABLE_DOCKER_EVENTS", "1")
+            .env("HACK_LAUNCHD_DISABLE", "1")
+            .env("HACK_SYSTEMD_DISABLE", "1")
+            .env("EXPECTED_CLI", &channel.0)
+            .env("EXPECTED_NATIVE", &native)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{action}: {out:?}");
+        assert!(!caller.dir().exists() && !native.join("daemon").exists());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let start = |action: &str| {
+        let pid = run(action)["data"]["daemon"]["pid"].as_u64().unwrap();
+        let live = run("status");
+        assert_eq!(live["pid"], pid);
+        assert_eq!(live["socket_path"], channel.socket().to_str().unwrap());
+        assert_eq!(live["api_compatible"], true);
+        pid
+    };
+    let first = start("start");
+    assert_eq!(start("start"), first);
+    assert_ne!(start("restart"), first);
+    assert_eq!(run("stop")["data"]["action"], "stopped");
+    assert!(!channel.socket().exists() && !channel.dir().join("hackd.pid").exists());
+    detached(&f);
+}
+
 fn tty_listing(f: &Fixture, h: &Home, exe: &Path, args: &[&str]) {
     let mut cmd = f.command_at(exe);
     cmd.current_dir(&h.0)

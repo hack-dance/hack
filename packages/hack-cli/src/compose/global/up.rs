@@ -191,6 +191,11 @@ impl Runner<'_> {
     fn daemon(&self) -> Result<(), Problem> {
         if settings::var("HACK_DAEMON_AUTOSTART_DISABLE").is_some_and(|s| s.trim() == "1") {
             self.log("INFO","Skipping hackd start: hackd autostart is disabled by HACK_DAEMON_AUTOSTART_DISABLE=1.");
+        } else if settings::var("HACK_CANDIDATE_ENTRYPOINT").is_none_or(|s| !s.is_empty()) {
+            self.log(
+                "INFO",
+                "Skipping hackd start: hackd autostart is disabled for a candidate run.",
+            );
         } else if self.plan.daemon {
             self.log("STEP", "Ensuring hackd is running…");
             let exe = std::env::current_exe()

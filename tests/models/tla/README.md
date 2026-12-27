@@ -111,7 +111,8 @@ once, each with its own `java.io.tmpdir`, and is what CI uses. The first failure
 the others. Allow about 1 GiB of memory per job.
 
 Run `bun run test:models:concurrent <other-worktree>` to check failure and
-signal cleanup, then run three pairs of complete gates. The other checkout must
+signal cleanup with one job and with four, then run three pairs of complete gates with
+four jobs each. The other checkout must
 contain the same runner revision; omit it to run both gates in this checkout.
 The check verifies separate Java temp roots, marker isolation, and removal of
 each run's scratch. It uses the same Java and pinned jar as `test:models`.

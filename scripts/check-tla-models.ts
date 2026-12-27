@@ -130,7 +130,8 @@ async function checkControl(opts: {
       // on every run. Two workers can report another one on a busy host.
       String(("workers" in control && control.workers) || (negative ? 1 : 2)),
       "-metadir",
-      resolve(scratch, model.name, name),
+      // Apart from the copied source: a control may itself be named "source".
+      resolve(scratch, model.name, "meta", name),
       "-config",
       resolve(directory, runtimeModelControlConfig(name)),
       resolve(directory, `${module}.tla`),

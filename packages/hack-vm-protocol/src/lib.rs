@@ -57,6 +57,8 @@ pub const CAP_CONTAINER_CONFIG: u64 = 1 << 14;
 pub const CAP_CONTAINER_HEALTH_TIMING: u64 = 1 << 15;
 /// Dedicated, duplex exec and one-off channels bound to a running service.
 pub const CAP_CONTAINER_ATTACH: u64 = 1 << 16;
+/// Optional guest measurement of grace expiry and forced shutdown during destructive stop.
+pub const CAP_CONTAINER_STOP_REPORT: u64 = 1 << 17;
 /// Maximum number of per-container directory bind mounts per container start request.
 pub const MAX_CONTAINER_MOUNTS: usize = 32;
 /// Maximum number of container `/etc/hosts` loopback aliases per container start request.
@@ -84,7 +86,8 @@ pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
     | CAP_CONTAINER_LOGS
     | CAP_CONTAINER_CONFIG
     | CAP_CONTAINER_HEALTH_TIMING
-    | CAP_CONTAINER_ATTACH;
+    | CAP_CONTAINER_ATTACH
+    | CAP_CONTAINER_STOP_REPORT;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -671,6 +674,9 @@ macro_rules! field_doc {
     (stop_us) => {
         "Elapsed microseconds spent stopping and cleaning up the container."
     };
+    (kill_timeout_ms) => {
+        "Milliseconds spent waiting for PID 1 before a confirmed escalation, if any."
+    };
     (guest_port) => {
         "Guest loopback TCP port (1..=65535)."
     };
@@ -884,7 +890,9 @@ messages!(Request,1;
     /// `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
     45=>ContainerHealthProbe{id:ContainerId,generation:ContainerGeneration,argv:Arguments,env:ContainerEnv,workdir:ContainerExecWorkdir,timeout_ms:ContainerTimeoutMs},
     /// Reserve this connection for one command. No workload starts yet.
-    46=>ContainerAttach{id:ContainerId,pid:U32,one_off:Flag}
+    46=>ContainerAttach{id:ContainerId,pid:U32,one_off:Flag},
+    /// Stop with an explicit guest escalation report (v2, negotiated separately).
+    47=>ContainerStopReport{id:ContainerId,grace_ms:ContainerGraceMs,signal:ContainerStopSignalCode}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -965,7 +973,9 @@ messages!(Response,2;
     /// exposure (v2, `CAP_CONTAINER | CAP_CONTAINER_WAIT | CAP_CONTAINER_HEALTH_TIMING`).
     38=>ContainerHealthProbeResult{id:ContainerId,generation:ContainerGeneration,exit_code:ContainerExitCode,timed_out:Flag,container_exited:Flag,exec_us:U64},
     /// The next frame must launch exactly once against this generation.
-    39=>ContainerAttached{id:ContainerId,pid:U32,generation:ContainerGeneration}
+    39=>ContainerAttached{id:ContainerId,pid:U32,generation:ContainerGeneration},
+    /// Grace wait excludes cleanup. Absent unless the guest observed and escalated a timeout.
+    40=>ContainerStopReported{id:ContainerId,exit_code:ContainerExitCode,stop_us:U64,kill_timeout_ms:OptU64}
 );
 
 // After ContainerAttached the connection carries only these messages, each
@@ -1040,6 +1050,9 @@ impl Request {
                 CAP_CONTAINER | CAP_CONTAINER_WAIT
             }
             Self::ContainerStopWithSignal { .. } => CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL,
+            Self::ContainerStopReport { .. } => {
+                CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL | CAP_CONTAINER_STOP_REPORT
+            }
             Self::ContainerStopKeepStateWithSignal { .. } => {
                 CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL
             }

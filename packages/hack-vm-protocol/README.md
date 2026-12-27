@@ -44,6 +44,22 @@ Welcome.
 | `1 << 4` | `CAP_POWER` | Clean shutdown (`Shutdown`) and post-thaw clock sync (`SyncClock`) |
 | `1 << 5` | `CAP_FS_NOTIFY` | Host filesystem event notifications to guest invalidation |
 
+### Direct container stop reports
+
+For a project stop, peers that negotiated `CAP_CONTAINER`,
+`CAP_CONTAINER_STOP_SIGNAL` and `CAP_CONTAINER_STOP_REPORT` (bit 17)
+can use request 47 (`ContainerStopReport`). It carries the container ID,
+grace in milliseconds and configured signal. Response 40
+(`ContainerStopReported`) carries the same ID, exit code, total stop time
+in microseconds and an optional u64 `kill_timeout_ms`. The wait ends before
+forced cleanup. It is present only when the guest sent the configured
+signal, waited through positive grace, observed PID 1 still running
+and escalated the stop.
+
+Choose the existing stop request for older guests before sending. A lost
+reply must never cause another stop. Existing stop opcodes and keep-state
+restart replies retain their previous encoding.
+
 ## Requests
 
 | Opcode | Message | Fields in wire order |

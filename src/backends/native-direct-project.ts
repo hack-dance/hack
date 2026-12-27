@@ -129,6 +129,12 @@ const status = z.object({
     )
     .max(256),
   graceful: z.boolean().optional(),
+  // A bad advisory must never turn a confirmed stop into a failed request.
+  killTimeouts: z
+    .array(z.object({ service: name, waitMs: z.int().positive() }))
+    .max(32)
+    .catch([])
+    .optional(),
 });
 
 export type DirectStatus = z.infer<typeof status>;

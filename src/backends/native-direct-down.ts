@@ -36,6 +36,8 @@ function stoppedMapping(run: NativeProjectRun): NativeProjectRun {
   return { ...run, direct: { phase: "idle", boot: null } };
 }
 
+const DIRECT_DOWN_TIMEOUT_MS = 45_000;
+
 /** The native home retires the VM before the checkout acknowledges the stop.
  * A lost acknowledgement is retryable against this same enrollment only. */
 async function stopDirectVm(
@@ -44,7 +46,10 @@ async function stopDirectVm(
   verify: () => Promise<void>
 ) {
   await verify();
-  const result = await directStatus(ctx, "down", { run, timeoutMs: 45_000 });
+  const result = await directStatus(ctx, "down", {
+    run,
+    timeoutMs: DIRECT_DOWN_TIMEOUT_MS,
+  });
   await verify();
   return result;
 }
@@ -158,7 +163,7 @@ async function stopRunning(
           graphStopped: false,
         })
       : undefined;
-  await directStatus(opts, "ps", { run });
+  const before = await directStatus(opts, "ps", { run });
   await current(run);
   await opts.before?.(run);
   if (journal && configured) {
@@ -211,12 +216,26 @@ async function stopRunning(
       "The direct VM stopped without confirming a graceful exit. Its data directories were retained."
     );
   }
+  const { killTimeouts } = stopped;
+  const remaining = new Set(stopped.services);
+  const confirmed =
+    live &&
+    before.running &&
+    killTimeouts?.length &&
+    killTimeouts.every(
+      ({ service, waitMs }) =>
+        waitMs <= DIRECT_DOWN_TIMEOUT_MS &&
+        before.services.includes(service) &&
+        !before.completed.includes(service) &&
+        !stopped.completed.includes(service) &&
+        remaining.delete(service)
+    );
   return {
     backend: "native",
     status: "stopped",
     run: run.run,
     dataPreserved: true,
-    killTimeouts: undefined,
+    ...(confirmed ? { killTimeouts } : {}),
   } as const;
 }
 

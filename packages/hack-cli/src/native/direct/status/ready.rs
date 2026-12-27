@@ -127,23 +127,43 @@ impl LifecycleReport<'_> {
                 "The direct VM stopped without confirming a graceful exit. Its data directories were retained.",
             );
         }
-        if self.cmd.flag("json") {
-            let value = match &stopped.run {
+        output::text(&stopped.summary(self.cmd.flag("json"), self.since.elapsed().as_secs_f64()))?;
+        self.timeline(timings);
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+impl Stopped {
+    pub(in crate::native::direct) fn summary(&self, json: bool, elapsed: f64) -> String {
+        if json {
+            let mut value = match &self.run {
                 Some(run) => {
                     json!({"backend":"native","status":"stopped","run":run,"dataPreserved":true})
                 }
                 None => json!({"backend":"native","status":"not_started","dataPreserved":true}),
             };
-            output::text(&value.to_string())?;
-        } else {
-            let duration = output::duration(self.since.elapsed().as_secs_f64());
-            if stopped.run.is_none() {
-                output::text(&format!("✓ nothing changed  {duration}"))?;
-            } else {
-                output::text(&format!("✓ services  stopped · data retained · {duration}"))?;
+            if !self.kill_timeouts.is_empty() {
+                value["killTimeouts"] = json!(self.kill_timeouts);
             }
+            return value.to_string();
         }
-        self.timeline(timings);
-        Ok(ExitCode::SUCCESS)
+        let duration = output::duration(elapsed);
+        if self.run.is_none() {
+            return format!("✓ nothing changed  {duration}");
+        }
+        let mut text = format!("✓ services  stopped · data retained · {duration}");
+        if !self.kill_timeouts.is_empty() {
+            let summary = self
+                .kill_timeouts
+                .iter()
+                .map(|row| {
+                    let delay = output::duration(row.wait_ms as f64 / 1000.0);
+                    format!("{} ({delay})", row.service)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!("\n! kill timeout  {summary} did not exit on its stop signal\nHandle SIGTERM / stop_signal (or use init: true / exec form) or set a shorter stop_grace_period / shutdown.grace."));
+        }
+        text
     }
 }

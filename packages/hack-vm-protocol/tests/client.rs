@@ -1366,6 +1366,77 @@ fn container_start_gen_and_wait_session_gating_and_reply_validation() {
 }
 
 #[test]
+fn stop_report_checks_the_target_and_requires_a_plausible_guest_measurement() {
+    use hack_vm_protocol::{
+        CAP_CONTAINER, CAP_CONTAINER_STOP_REPORT, CAP_CONTAINER_STOP_SIGNAL, ContainerStopSignal,
+    };
+    let (host, mut guest) = UnixStream::pair().unwrap();
+    let cases = [
+        (2_000, Some(2_001), Some(2_001)),
+        (2_000, None, None),
+        (0, Some(1), None),
+        (2_000, Some(1_999), None),
+        (2_000, Some(2_501), None),
+    ];
+    let server = thread::spawn(move || {
+        welcome_with_caps(
+            &mut guest,
+            2,
+            CAP_CONTAINER | CAP_CONTAINER_STOP_SIGNAL | CAP_CONTAINER_STOP_REPORT,
+        );
+        for (grace_ms, kill_timeout_ms, _) in cases {
+            let frame = read_frame::<Request>(&mut guest).unwrap();
+            assert_eq!(
+                frame.message,
+                Request::ContainerStopReport {
+                    id: "pg".into(),
+                    grace_ms,
+                    signal: ContainerStopSignal::Int,
+                }
+            );
+            write_frame(
+                &mut guest,
+                frame.channel,
+                true,
+                &Response::ContainerStopReported {
+                    id: "pg".into(),
+                    exit_code: 137,
+                    stop_us: 2_500_000,
+                    kill_timeout_ms,
+                },
+            )
+            .unwrap();
+        }
+        let frame = read_frame::<Request>(&mut guest).unwrap();
+        write_frame(
+            &mut guest,
+            frame.channel,
+            true,
+            &Response::ContainerStopReported {
+                id: "other".into(),
+                exit_code: 137,
+                stop_us: 2_500_000,
+                kill_timeout_ms: Some(2_002),
+            },
+        )
+        .unwrap();
+    });
+    let mut session = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+    for (grace_ms, _, expected) in cases {
+        let result = session
+            .container_stop_report("pg", grace_ms, ContainerStopSignal::Int)
+            .unwrap();
+        assert_eq!(result.stopped.exit_code, 137);
+        assert_eq!(result.kill_timeout_ms, expected);
+    }
+    assert_eq!(
+        session.container_stop_report("pg", 2_000, ContainerStopSignal::Int),
+        Err(Error::Invalid)
+    );
+    server.join().unwrap();
+}
+
+#[test]
 fn container_stop_with_signal_session_gating_and_reply_validation() {
     use hack_vm_protocol::{
         CAP_CONTAINER, CAP_CONTAINER_PERSIST, CAP_CONTAINER_STOP_SIGNAL, ContainerStopSignal,
@@ -1434,6 +1505,10 @@ fn container_stop_with_signal_session_gating_and_reply_validation() {
             .unwrap();
         });
         let mut s = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            s.container_stop_report("pg", 2_000, ContainerStopSignal::Int),
+            Err(Error::Invalid)
+        );
         assert_eq!(
             s.container_stop_keep_state_with_signal("pg", 1_000, ContainerStopSignal::Int),
             Err(Error::Invalid)

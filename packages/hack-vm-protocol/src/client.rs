@@ -469,6 +469,15 @@ pub struct ContainerStopped {
     /// Microseconds spent stopping and cleaning up the container.
     pub stop_us: u64,
 }
+/// Guest observation returned by [`Session::container_stop_report`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerStopReport {
+    /// The same stop outcome as a legacy destructive stop.
+    pub stopped: ContainerStopped,
+    /// Time spent waiting for a graceful exit before escalation, excluding cleanup.
+    /// None means there is no confirmed timeout.
+    pub kill_timeout_ms: Option<u64>,
+}
 
 /// Outcome returned by `Session::container_stop_keep_state` (`CAP_CONTAINER | CAP_CONTAINER_PERSIST`).
 ///
@@ -1573,6 +1582,40 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Stop once and request the guest's explicit report of a forced shutdown.
+    /// An error may follow a successful stop. Never retry with a legacy request.
+    pub fn container_stop_report(
+        &mut self,
+        id: impl Into<String>,
+        grace_ms: u32,
+        signal: crate::ContainerStopSignal,
+    ) -> Result<ContainerStopReport, Error> {
+        let req_id = id.into();
+        match self.execute(&Request::ContainerStopReport {
+            id: req_id.clone(),
+            grace_ms,
+            signal,
+        })? {
+            Response::ContainerStopReported {
+                id,
+                exit_code,
+                stop_us,
+                kill_timeout_ms,
+            } if id == req_id => Ok(ContainerStopReport {
+                stopped: ContainerStopped {
+                    id,
+                    exit_code,
+                    stop_us,
+                },
+                // A bad optional measurement must not invalidate a completed stop.
+                kill_timeout_ms: kill_timeout_ms.filter(|&ms| {
+                    grace_ms > 0 && ms >= u64::from(grace_ms) && ms <= stop_us / 1_000
+                }),
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// Gracefully stop a persistent container using an allowlisted OCI stop signal while retaining
     /// its writable overlay upper layer for the next [`Self::container_start`] of the same ID
     /// (`CAP_CONTAINER | CAP_CONTAINER_PERSIST | CAP_CONTAINER_STOP_SIGNAL`).
@@ -1691,6 +1734,7 @@ impl GuestClient for Session<'_> {
             | Request::ContainerLogs { .. }
             | Request::ContainerWait { .. }
             | Request::ContainerStopWithSignal { .. }
+            | Request::ContainerStopReport { .. }
             | Request::ContainerStopKeepStateWithSignal { .. }
             | Request::ContainerWaitReady { .. }
             | Request::ContainerHealthProbe { .. }

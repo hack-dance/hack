@@ -282,6 +282,22 @@ fn hostnames_without_an_upstream_are_inert_and_partial_route_labels_still_refuse
 }
 
 #[test]
+fn compose_preserves_regex_end_anchors_and_checks_later_references() {
+    let fixture = Fixture::new(
+        "services:\n  web:\n    image: alpine:3.21\n    command: [echo, '/ready$/', '/ready$$/', '/ready$/$FLAGS']\n",
+    );
+    assert_eq!(
+        fixture.compile(&[]).err().as_deref(),
+        Some("execution_environment_missing")
+    );
+    let compiled = fixture.compile(&[("FLAGS", "i")]).unwrap();
+    assert_eq!(
+        compiled.services["web"].command.as_ref().unwrap(),
+        &["echo", "/ready$/", "/ready$/", "/ready$/i"]
+    );
+}
+
+#[test]
 fn nested_defaults_resolve_like_compose_within_depth_and_operator_bounds() {
     let case = |expression: &str, supplied: &[(&str, &str)]| {
         let fixture = Fixture::new(&format!(
@@ -326,6 +342,7 @@ fn nested_defaults_resolve_like_compose_within_depth_and_operator_bounds() {
     for refused in [
         "${A:-${B:-${C:-${D:-${E:-x}}}}}",
         "${A:-$B}",
+        "${A:-/nested$/}",
         "${A:-$(date)}",
         "${A:-${B:?required}}",
         "${A:-{x}",
@@ -399,6 +416,7 @@ fn references_to_managed_service_inputs_refuse_instead_of_using_defaults() {
         ("command", "[echo, '${OTHER:-${TOKEN:-}}']"),
         ("command", "[echo, '${OTHER:+${TOKEN}}']"),
         ("command", "[echo, '$TOKEN']"),
+        ("command", "[echo, '/ready$/${TOKEN:-fallback}']"),
         ("environment", "{TOKEN: null, LABEL: '${TOKEN:-fallback}'}"),
         ("user", "'${TOKEN:-1000}'"),
     ] {

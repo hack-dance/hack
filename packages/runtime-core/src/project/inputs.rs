@@ -299,10 +299,12 @@ impl Resolver<'_> {
             self.charge(&rest[..index])?;
             result.push_str(&rest[..index]);
             rest = &rest[index + 1..];
-            if let Some(tail) = rest.strip_prefix('$') {
+            // A slash cannot start a variable. Keep the end anchor in /pattern$/,
+            // consuming a second dollar only for Compose's explicit $$ escape.
+            if rest.starts_with(['$', '/']) {
                 self.charge("$")?;
                 result.push('$');
-                rest = tail;
+                rest = rest.strip_prefix('$').unwrap_or(rest);
                 continue;
             }
             let value = if let Some(braced) = rest.strip_prefix('{') {
@@ -843,6 +845,26 @@ fn compile_inner(
 mod preflight_tests {
     use super::preview_compose_text;
     #[test]
+    fn literal_end_anchors_charge_each_output_byte_once() {
+        for text in ["$/", "$$/"] {
+            let values = Default::default();
+            let mut resolver = super::Resolver {
+                unbound_project: false,
+                values: &values,
+                managed: Default::default(),
+                remaining: 2,
+            };
+            assert_eq!(resolver.resolve(text).unwrap(), "$/");
+            assert_eq!(resolver.remaining, 0);
+            resolver.remaining = 1;
+            assert_eq!(
+                resolver.resolve(text).unwrap_err().code,
+                "execution_input_budget"
+            );
+        }
+    }
+
+    #[test]
     fn only_static_compose_values_are_known_before_selection() {
         for (text, expected) in [
             ("$UNSET", None),
@@ -854,6 +876,11 @@ mod preflight_tests {
             ),
             ("${PREFIX:-${INNER:-host}}.test", Some("host.test")),
             ("$$HOST", Some("$HOST")),
+            ("/ready$/", Some("/ready$/")),
+            ("/ready$$/", Some("/ready$/")),
+            ("/ready$/$MISSING", None),
+            ("trailing$", None),
+            ("$(date)", None),
             ("${EMPTY:+${BROKEN!}}", None),
         ] {
             assert_eq!(preview_compose_text(text).as_deref(), expected);

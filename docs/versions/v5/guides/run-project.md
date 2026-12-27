@@ -251,6 +251,12 @@ the cause and wait for the previous run to stop before you repeat
 [Check readiness and retry a failed start](../native/start.md#check-readiness-and-retry-a-failed-start)
 for when Hack can wait for cleanup.
 
+If a Compose command contains a regular expression such as `/ready$/`,
+write it as `/ready$$/` on .39. Otherwise the native engine can refuse
+startup before the VM boots. Builds from `next` accept both spellings in a
+command argument and pass `/ready$/` to the service. Keep using `$$`
+inside an interpolation default such as `${PATTERN:-/ready$$/}`.
+
 On the native engine, a project with a Compose file can start selected
 services and their dependencies with `up`, for example
 `"$HOME/.hack-next/bin/hack-next" up web`. A native-format project starts

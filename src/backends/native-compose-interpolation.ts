@@ -11,7 +11,8 @@ import { COMPOSE_PROJECT_NAME_VARIABLE } from "./native-compose-project-name.ts"
  * unset: `${NAME:-word}` selects `word`, `${NAME:+word}` selects nothing, and
  * `$NAME` or `${NAME}` refuses at execution.
  *
- * This mirrors that grammar exactly: `$$` escapes, braced `:-` and `:+`
+ * This mirrors that grammar exactly: `$$` escapes, literal top-level
+ * `$/` (as in a regular expression), braced `:-` and `:+`
  * operators whose words hold literal text, `$$` and nested braced expressions
  * (at most four levels), and unbraced references. It returns null whenever
  * native execution would refuse the text or the value is not knowable yet: a
@@ -114,6 +115,10 @@ function resolve(text: string, managed: ReadonlySet<string>): string {
       const end = bracedEnd(body);
       result += expression(body.slice(0, end), 1, true, managed);
       rest = body.slice(end + 1);
+      continue;
+    }
+    if (rest.startsWith("/")) {
+      result += "$";
       continue;
     }
     // An unbraced reference is always required, and no supplied value exists.

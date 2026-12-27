@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  isReplayFailureJob,
   parseGitSources,
   recentMergedPullRequests,
   replayAnnotations,
@@ -332,6 +333,22 @@ test("dedicated native job replay uses the same input and host gates", () => {
       changed: ["src/lib/value.ts"],
     })
   ).toBe(true);
+});
+
+test("a failed CLI build smoke counts as evidence and stays admitted", () => {
+  const name = "CLI build smoke";
+  expect(replayJobAdmitted({ name, changed: ["src/lib/value.ts"] })).toBe(true);
+  const failedAt = (step: string, job = name) =>
+    isReplayFailureJob({
+      name: job,
+      conclusion: "failure",
+      steps: [{ name: step, conclusion: "failure" }],
+    });
+  expect(failedAt("Build CLI")).toBe(true);
+  expect(failedAt("Build release smoke (no tests)")).toBe(true);
+  expect(failedAt("Setup Bun")).toBe(false);
+  // Elsewhere a build step is setup, not the job's evidence.
+  expect(failedAt("Build CLI", "docker-e2e shard 1/4")).toBe(false);
 });
 
 test("merged history follows merge time and pages past recently edited older PRs", () => {

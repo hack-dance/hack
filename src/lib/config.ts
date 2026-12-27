@@ -340,7 +340,12 @@ function finalizeKeyPath(state: KeyPathParserState): void {
   }
 }
 
-function getPathValue(opts: {
+/**
+ * Reads the value at a parsed key path.
+ *
+ * @returns The value, or undefined when a key is missing or a parent is not an object
+ */
+export function getPathValue(opts: {
   readonly target: Record<string, unknown>;
   readonly path: readonly string[];
 }): unknown {

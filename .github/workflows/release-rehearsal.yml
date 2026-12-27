@@ -106,6 +106,7 @@ jobs:
           name: stable-package-inventory-${{ matrix.target }}
           if-no-files-found: error
           retention-days: 7
+          overwrite: true
           path: |
             dist/release/package-files.txt
             dist/release/package-sha256.txt

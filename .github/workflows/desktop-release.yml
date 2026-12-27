@@ -74,7 +74,8 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           # Only `assemble` reads this, and it keeps every file in hack-desktop-*.
-          retention-days: 1
+          # Three days leave time to rerun a failed `assemble`.
+          retention-days: 3
 
   macos-build:
     runs-on: ${{ matrix.os }}
@@ -189,7 +190,8 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           # Only `assemble` reads this, and it keeps every file in hack-desktop-*.
-          retention-days: 1
+          # Three days leave time to rerun a failed `assemble`.
+          retention-days: 3
 
   assemble:
     needs: [linux, macos-sign]

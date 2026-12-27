@@ -13,10 +13,9 @@ in the full table for the Compose capabilities that remain unavailable on native
 
 ## Direct VM projects
 
-On the `next` branch, a complete Apple Silicon build checks new native
-projects with a Compose file for Direct VM support before starting the
-shared pool. The published .38 preview uses the pool. Existing pool data
-stays in the pool. Choosing an engine does not move data.
+On Apple Silicon, .39 checks eligible new native projects for Direct VM
+support before starting the shared pool. Projects with pool data keep the
+pool. Choosing an engine does not move data.
 
 A Direct VM runs one project without a Docker daemon in the guest. Hack
 imports each distinct Linux arm64 image as one read-only disk.

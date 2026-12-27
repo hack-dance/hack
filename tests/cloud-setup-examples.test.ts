@@ -19,7 +19,7 @@ const REPO_ROOT = join(import.meta.dir, "..");
 const GUIDES = join(REPO_ROOT, "docs/versions/v5/guides");
 const EXAMPLES = join(REPO_ROOT, "examples/cloud");
 /** The prerelease the pages install; change it with the pages and scripts. */
-const PINNED = "5.0.0-next.38";
+const PINNED = "5.0.0-next.39";
 
 async function cloudPages(): Promise<string[]> {
   return (await readdir(GUIDES))
@@ -90,4 +90,24 @@ test("the setup scripts parse and pin the v5 prerelease, never latest", async ()
       expect(version, page).toBe(PINNED);
     }
   }
+});
+
+test("the Cursor Dockerfile copies every Hack executable from the runtime image", async () => {
+  const runtime = await Bun.file(
+    join(REPO_ROOT, "docker/runtime/Dockerfile")
+  ).text();
+  const binaries = runtime
+    .split("\n")
+    .filter((line) => line.startsWith("COPY --from="))
+    .map((line) => line.split(/\s+/).at(-1) ?? "")
+    .filter((path) => path.startsWith("/usr/local/bin/hack"));
+  expect(binaries).toContain("/usr/local/bin/hack");
+
+  const guide = await Bun.file(join(GUIDES, "cloud-cursor.md")).text();
+  const copy = guide
+    .split("\n")
+    .find((line) => line.startsWith("COPY --from=hack "))
+    ?.split(/\s+/);
+  expect(copy?.at(-1)).toBe("/usr/local/bin/");
+  expect(copy?.slice(2, -1).sort()).toEqual(binaries.sort());
 });

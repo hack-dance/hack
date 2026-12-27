@@ -86,7 +86,9 @@ flowchart TD
 - **A session for one overlay or service** comes from `--env` and `--service`.
   Its name is stable, so starting it twice gives you the same session.
 
-A new session starts in the repository root, not in `.hack/`.
+A new session starts in the repository root. If the selected project or its
+env changes while Hack checks the session list, Hack can stop before creating
+the workspace. Check the project with `hack projects` and retry.
 
 ### Env
 
@@ -145,7 +147,10 @@ prints plain text on `capture` and `tail`, and one JSON object on `panes`.
 `--json` asks for the default and cannot be combined with `--pretty`. `--target`
 picks a pane on `capture` and `tail`.
 
-`hack session list` prints a table. It has no `--json`.
+`hack session list` prints a table. It has no `--json`. Use the full workspace
+name from the table. Hack selects an exact session when it chooses a pane.
+An explicit `--target` uses tmux's own pane syntax. Closing a pipe also ends
+an idle `tail`, so a pager can exit without waiting for another line.
 
 ### Stop
 

@@ -3,8 +3,8 @@
 These are the full release notes, by area. The short version is
 [What's new in 5.0](../versions/v5/release-notes.md).
 
-**Compose is the default backend on every platform.** A v4 project keeps its
-Compose file, volumes and checkout. Before upgrading, review the changes to env
+**These notes describe v5.** Published stable v4.3.1 uses Compose. A v4 project
+can keep its Compose file, volumes and checkout. Before upgrading, review the changes to env
 values, interactive sessions and command arguments below, then follow
 [Upgrade from v4](../versions/v5/upgrade.md).
 
@@ -31,9 +31,10 @@ declared sign-in prerequisites before startup. See [the CLI reference](../refere
 
 ### Run branch instances from linked worktrees
 
-With automatic branch selection enabled, an attached linked worktree starts
-its own instance and hostname. A detached worktree needs an explicit branch
-name. Compose-backed projects on native follow the same selection. See
+With a Compose file and automatic branch selection enabled, an attached
+linked worktree starts its own instance on either backend. A detached
+worktree needs an explicit branch name. For a native-format project on
+the native backend, pass `--branch <name>` to start a branch instance. See
 [branch instances](../cli.md#branch-instances-and-linked-worktrees).
 
 ### Inspect and manage services and resources
@@ -55,15 +56,26 @@ tmux. See [shared host lifecycle](../reference/shared-host-lifecycle.md).
 
 ### Try native on Apple Silicon macOS
 
-Native is an opt-in preview included in the standard Apple Silicon macOS install
-and also available through the separate `hack-next` channel. Compose stays the
-default on every platform; enable native with `hack config set runtime.engine native`
-(or `--global`), or per command with `HACK_RUNTIME_BACKEND=native`. On macOS
-arm64, `hack-next` selects native by default unless you set
-`HACK_RUNTIME_BACKEND=compose`. Native runs supported services inside a Linux VM
+Use the [v5 candidate](candidate-install.md) to try Hack VMM. On Apple Silicon,
+`"$HOME/.hack-next/bin/hack-next"` selects native and its private homes
+unless you set `HACK_RUNTIME_BACKEND=compose`. Compose shares the stable Hack home
+by default. Stop stable `hackd` before using the candidate on Compose. Linux
+candidates support Compose only. The future stable v5 default on Apple Silicon
+is still under review. Native runs supported services inside a Linux VM
 without Docker Desktop. See
 [Turn on the native engine (preview)](../versions/v5/install.md#turn-on-the-native-engine-preview)
 and [Try native on Apple Silicon](../versions/v5/native/start.md).
+
+### Check the service's working directory before upgrading
+
+Direct VM now enters the working directory as the service user. A service
+that started in an earlier preview can fail if that user cannot traverse a
+parent directory. This also applies to `exec` and `run`. For example, some
+Bun images start under a home directory only the Bun account can enter.
+If your checkout is mounted at `/app`, set `working_dir: /app` in Compose
+or `"working_directory": "/app"` in your existing native project file
+(`.hack/hack.config.json` with `schema_version` or `.hack/hack.project.json`).
+Check that the service user can enter the directory and read the files it needs.
 
 ### Start services and wait for readiness
 

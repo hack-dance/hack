@@ -3,12 +3,13 @@
 Stable v4.3.1 uses Compose only. The Apple Silicon v5 preview includes
 [Hack VMM](../versions/v5/install.md#turn-on-the-native-engine-preview).
 The separate `hack-next` channel is for testing one prerelease build beside
-stable. On Apple Silicon the .38 launcher selects native unless you set
-`HACK_RUNTIME_BACKEND=compose`. When both the manager and the bundle support
-[project selection](candidate-install.md#project-selection-in-newer-builds),
-explicit engine choices take precedence. Without a setting, a new native-format
-project uses native and existing Compose data keeps the project on Compose. Linux
-candidates run Compose.
+stable. On Apple Silicon, the .39 manager and bundle support
+[project selection](candidate-install.md#project-selection-in-newer-builds).
+Explicit engine settings take precedence. Without a setting, new native-format
+projects use native and existing Compose data keeps a project on Compose.
+Linux candidates use Compose only. The .38 manager needs a
+[verified replacement](candidate-install.md#rollback-recovery-and-replacing-the-manager)
+before it can install .39.
 
 Installing a candidate leaves your stable `hack` in place. Installation
 does not start a VM, migrate project data or install DNS or certificate trust.

@@ -8,10 +8,13 @@ The [Rust supervisor contract](./lifecycle-supervisor.md) describes the experime
 `lifecycle.runner: "supervisor"` opt-in. Omission keeps the current mux runner.
 
 With the Compose backend, the first Ctrl-C during foreground `hack up` asks
-Compose to stop the project containers. Hack waits for Compose to finish stopping
-them and drains its logs before exiting with code 130. A second Ctrl-C is forwarded
-to Compose so it can force shutdown. Lifecycle process cleanup runs after Compose
-settles. Detached `hack up -d` is unchanged; use `hack down` to stop that instance.
+Compose to stop the project containers. Hack drains the logs and checks for
+services still running after Compose exits. If the same launch still owns the
+project, Hack stops the remaining containers by ID and checks again before
+exiting with code 130. A targeted `hack up web` only stops `web`. A second Ctrl-C
+requests a forced stop. If Hack cannot confirm shutdown, it warns you to check
+`hack ps`. Lifecycle process cleanup runs after Compose settles.
+Use `hack down` to stop a detached `hack up -d` instance.
 Repeated interrupts during lifecycle cleanup wait for that cleanup to finish.
 An interrupted foreground start reports cancellation rather than a Compose startup
 failure. `hack up --json` uses detached startup.
@@ -49,6 +52,18 @@ that may still run and `error.detail.unremoved` names owned services whose conta
 are created, exited or dead. Down also fails if a container of another checkout with the same
 Compose project still runs (`error.detail.foreign`, never stopped from here), or if
 the containers could not be listed (`error.detail.unknown`).
+When any service does not exit on `SIGTERM` (or its configured `stop_signal`)
+and waits out its stop grace period before `SIGKILL`, `hack down` reports a
+`kill timeout` warning naming each such service and its wait time (and
+`hack down --json` includes `killTimeouts: [{ service, waitMs }]`, omitted when
+empty). To avoid waiting out
+the 10-second default grace period on every `hack down`, either fix the
+service's signal handling—handle `SIGTERM`, use the `exec` command form instead
+of a shell wrapper that traps or ignores signals, or enable `init: true` so PID 1
+forwards `SIGTERM`—or set a shorter grace period (`stop_grace_period` per
+service in Compose, `shutdown.grace` in native project files,
+`compose.downTimeoutSeconds` in `.hack/hack.config.json`, or
+`hack down --timeout <seconds>`).
 Commands that finish their TERM handler sooner do not wait out the grace period.
 A second Ctrl-C skips the remaining command grace and requests the single SIGKILL;
 identity/ownership checks and post-KILL confirmation still run. An in-flight
@@ -500,8 +515,8 @@ Behavior:
 
 Lifecycle output appears in these views:
 
-- `hack logs` includes lifecycle hook/process output alongside compose logs.
-- `hack logs <service>` supports lifecycle service names, including persistent process names.
+- `hack logs` includes lifecycle hook and process output alongside Compose logs.
+- `hack logs <name> --follow` can wait for the first output of a persistent process. A request for that process alone reads the project log without starting Docker.
 - `hack projects --details` includes a `Startup & lifecycle` section with hooks + persistent processes.
 - Runtime inventories include persistent lifecycle processes as synthetic services.
 - The macOS project detail view includes a `Startup & Lifecycle` section in the main project overview.

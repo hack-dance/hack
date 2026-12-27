@@ -2,21 +2,22 @@
 
 This page sets up a project that already runs on the Compose backend so that it
 also runs on native, without editing its Compose file where native can avoid it.
-Stop the project on Compose first, then run setup through the `v5.0.0-next.38`
-Apple Silicon candidate launcher (`"$HOME/.hack-next/bin/hack-next"`, which
-selects native unless overridden with `HACK_RUNTIME_BACKEND=compose`; do not run
-`hack config set runtime.engine native` with stable `v4.3.1`). Existing Compose
-users can keep Compose and their existing data; on v5 builds where
-`runtime.engine` selects the backend, choose native or Compose per project
-explicitly. See [Try native](start.md) for runtime setup.
+Use a disposable checkout with test data. Stop the Compose project with
+the CLI that started it. Stopping preserves its volumes, so automatic
+selection can still choose Compose. Check the selected engine before
+testing native.
 
 ```sh
-hack down
+"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json
 "$HOME/.hack-next/bin/hack-next" native setup
 ```
 
-Native is a preview. Keep a copy of any data you care about; native does not move
-Compose volumes.
+For this test, the project commands below explicitly select native. The
+native home has its own volumes. No Compose data is copied. Keep the selector
+on later commands for this checkout. If both engines hold state, an unqualified
+command can refuse to run. If Hack cannot
+verify ownership, check the checkout and Docker context before continuing.
+See [Try native](start.md) for runtime setup.
 
 For Postgres, use a TCP health check such as `pg_isready -h 127.0.0.1`. A
 Unix-socket check can pass against the temporary server that initializes a fresh
@@ -26,7 +27,7 @@ on a start that creates its data volume and uses the fast defaults with retained
 ## 1. List the blockers
 
 ```sh
-"$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project
+HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project
 ```
 
 Add `--profile` if the project uses profiles. Preflight starts nothing. Work
@@ -112,7 +113,7 @@ the project on the same engine with its named volumes intact.
 
 ### Shared pool builds
 
-The .38 preview and existing pool projects use the pool's
+Existing pool projects use the pool's
 [image builder](setup.md#the-image-builder). If it is missing, run
 `hack native setup --accept-downloads`. The pool supports `context`,
 `dockerfile`, `target` and literal `args`. The Dockerfile, ignore file,
@@ -230,8 +231,8 @@ once the first `up` has created it.
 Finish steps 2 to 4 first: the routes and hostnames are read at `up`.
 
 ```sh
-"$HOME/.hack-next/bin/hack-next" up --detach --path /absolute/project
-"$HOME/.hack-next/bin/hack-next" ps --path /absolute/project
+HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" up --detach --path /absolute/project
+HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" ps --path /absolute/project
 ```
 
 A project that builds images builds them on this `up`. With HTTPS selected,
@@ -239,7 +240,7 @@ this first `up` creates the native CA. While the project runs, let Doctor instal
 and check one route:
 
 ```sh
-"$HOME/.hack-next/bin/hack-next" doctor --fix --browser-url https://web.my-app.v5.example:18443
+HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" doctor --fix --browser-url https://web.my-app.v5.example:18443
 ```
 
 Doctor installs only the verified live root, after your confirmation and the macOS
@@ -250,7 +251,7 @@ running VM does not prove the app works. Stop it
 when you are done:
 
 ```sh
-"$HOME/.hack-next/bin/hack-next" down --path /absolute/project
+HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" down --path /absolute/project
 ```
 
 To go back, run the project with `HACK_RUNTIME_BACKEND=compose`, as described in

@@ -12,7 +12,7 @@ Three words come up on every page:
 - An **instance** is one running copy of a project: its containers, its
   addresses, its logs.
 - A **branch instance** is a second instance of the same project, named after a
-  branch. `hack up` in a linked git worktree starts one, named after its branch.
+  branch. Start one with `hack up --branch review`.
 
 Developers and agents use the local CLI to run projects on their own machine.
 Nothing is hosted.
@@ -95,9 +95,16 @@ start with the project instead of relying on an extra terminal tab.
 
 ## Work on more than one branch
 
-In a linked git worktree, `hack up` defaults to a branch instance named after the
-git branch. The secret key is inherited from the primary checkout through the
-shared git directory. A detached worktree needs an explicit `--branch <name>` unless you set `worktree.auto_branch=false` to select the base instance.
+With a Compose file, `hack up` in a linked worktree uses the checked-out
+branch by default. A detached worktree needs `--branch <name>` unless you
+set `worktree.auto_branch=false` to select the base instance.
+
+For a native-format project on the native backend, use `hack up --branch <name>`
+even in a linked worktree. Without `--branch`, Hack selects the base instance
+and refuses a route that resolves to the worktree branch.
+
+The worktree inherits the primary checkout's secret key through the shared
+Git directory.
 The worktree also reads the primary checkout's local env overlays live, below its
 own local overrides; see [Environment and secrets](env.md#merge-rules).
 See [Worktrees and watchers](guides/development-runtime-safety.md) for shared files,
@@ -116,12 +123,10 @@ Use the [CLI overview](cli.md) to choose a command and the
 
 ## Backends
 
-The Compose backend is the default on every platform and runs the examples on this
-page. The native backend is an opt-in preview included in the standard Apple
-Silicon macOS install (and also available through the `hack-next` prerelease
-channel). Enable it per project or globally with `hack config set runtime.engine
-native`, or per command with `HACK_RUNTIME_BACKEND=native`. Native runs prepared
-projects without Docker Desktop or OrbStack. See
+The examples here run on Compose, the backend in stable v4.3.1. On Apple
+Silicon, the v5 candidate launcher `hack-next` runs supported projects in
+Hack VMM unless you set `HACK_RUNTIME_BACKEND=compose`. The Linux candidate
+uses Compose only. You can keep using Compose and its data. See
 [Turn on the native engine (preview)](versions/v5/install.md#turn-on-the-native-engine-preview)
 and [the native backend overview](native/README.md). Coming from v4? See
 [Upgrade to v5](versions/v5/upgrade.md).

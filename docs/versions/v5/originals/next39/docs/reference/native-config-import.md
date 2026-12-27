@@ -22,6 +22,40 @@ stays on the Compose backend in v5. Native `up` refuses those features before an
 [Compose projects that stay on the Compose backend](../guides/native-candidate.md#compose-projects-that-stay-on-the-compose-backend).
 That check uses the same basic build mapping as this preview.
 
+## Preview a generated Compose project
+
+Run these checks from the project root. They leave both input files intact.
+
+```sh
+hack config validate
+hack config import --dry-run
+hack config import --dry-run --json
+```
+
+Validation can pass while the preview exits 1. For the single-service
+checkout that `hack init --compose --manual --auto` generates, the preview
+can preserve the matching project name, literal Caddy host, upstream port,
+internal TLS, open preference and checkout mount. It checks the standard
+`hack-dev` and default network attachments. The Compose renderer attaches
+the route to the same external ingress network. Custom labels, other hosts,
+extra network options and different short binds still require review.
+
+| Refusal | What to keep |
+| --- | --- |
+| `native_application_pending` on `/internal` or `/logs` | The original DNS, TLS and log settings. Native config can store these values but does not yet apply them all. |
+| `isolated_ingress_unsupported` | The native starter's `x-hack-isolated` declaration. A shared external network would change which workloads can reach the service. |
+| `http_probe_contract_unsupported` | The `x-hack-http` probe, including its startup grace period. A route responding once cannot replace this health check. |
+
+If a refusal matters to the app, keep using the existing pair. Do not remove
+checks, make a private bridge shared or change a writable mount to read-only
+to make the preview pass. For a new project without existing resources, try
+`hack init` in a separate clean checkout and compare behavior before switching.
+For an existing Compose instance, use
+`HACK_RUNTIME_BACKEND=compose hack config adopt --dry-run` to check the
+[separate adoption requirements](native-compose-adoption.md). Desktop's
+**Convert** action depends on the adoption preview. Import alone never
+enables conversion, changes the engine or moves volumes.
+
 ## Supported subset
 
 | Legacy input | Native mapping |
@@ -195,8 +229,12 @@ preserved. Absolute paths, checkout escapes, interpolation, propagation,
 consistency and SELinux options refuse. Explicit Git and managed-state source
 subdirectories also refuse; an existing whole-checkout bind remains possible.
 
-Short bind syntax has different missing-path behavior: Compose may create a host
-directory. It therefore remains refused by general conversion preview. The
+Short bind syntax can create a missing directory in Compose. The one preview
+exception is the [single routed checkout](#preview-a-generated-compose-project)
+with exactly `..:/app` and working directory `/app`. The parent of the
+selected `.hack` folder already exists. Its mount maps to `.` at `/app`
+with read-write access. This grants no source share and does not qualify the
+mount for execution on a different engine. Other short binds stay refused. The
 separate [retained directory owner](native-compose-adoption.md#retained-directory-binds)
 can qualify a short bind only after verifying that the exact authored directory
 already exists and is mounted by the original container with identical access.

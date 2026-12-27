@@ -2,16 +2,13 @@
 
 The native backend is a second way for Hack to run your project. It is a
 preview for Apple Silicon macOS using **Hack VMM** (`hack-vmm` with `libkrun`).
-Published stable Hack (`v4.3.1`) uses Docker Compose only. Today, the native
-preview ships through the separate `hack-next` v5 candidate channel
-(`v5.0.0-next.38`, invoked via `"$HOME/.hack-next/bin/hack-next"`): on Apple
-Silicon macOS it selects **native unless overridden** with its receipt-owned
-homes (set `HACK_RUNTIME_BACKEND=compose` to run the candidate on Compose,
-which shares `~/.hack` with stable — stop stable `hackd` first); on Linux,
-`hack-next` uses Compose only and refuses native. Standard v5 builds with
-[automatic selection](../install.md#check-the-selected-engine) prefer native
-on eligible Apple Silicon Macs and preserve existing Compose data. These
-builds are still being qualified.
+Stable Hack (`v4.3.1`) uses Docker Compose. The separate `v5.0.0-next.39`
+candidate installs as `"$HOME/.hack-next/bin/hack-next"`. On Apple Silicon,
+it [selects an engine per project](install.md#project-selection-in-newer-builds).
+By default, eligible new projects use native and existing Compose projects
+with retained data use Compose. Native uses private homes. Compose shares
+`~/.hack` with stable, so stop stable `hackd` first. Linux candidates run
+Compose only. On Intel Macs, use stable Hack.
 
 Native setup, live log following, and full real-VM acceptance remain **under verification**;
 start with disposable projects and synthetic data. See
@@ -19,16 +16,15 @@ start with disposable projects and synthetic data. See
 
 ## What it is
 
-Hack needs something to run your services in. Today that is Docker Compose, which
-needs a Docker app running on your machine.
+A [Direct VM](limits.md#direct-vm-projects) runs one project without a
+Docker daemon in the guest. Hack uses this path for eligible new native
+projects. An existing pool project keeps its shared VM and its Docker
+Engine. Both paths run Linux containers, and neither copies volumes
+from another engine.
 
-With the native backend, Hack runs admitted project workloads as containers in a
-lightweight Linux VM that Hack manages. You do not need Docker Desktop or OrbStack
-on the Mac. The VM runs its own pinned Docker Engine; it does not use your host's
-Docker app. Preparing that VM runtime is still a separate step.
-
-It is not a different container format. Your images and your Compose file are the
-same. Projects on native share the VM's resources.
+A new native-format project can start without a host Docker installation.
+For a project with a Compose file, Hack can need access to Docker to
+check for retained containers and volumes before choosing an engine.
 
 Your project stays the same. The `.hack/` folder, the commands (`hack up`,
 `hack down`, `hack logs`), and your env and secrets work on both backends.
@@ -38,11 +34,10 @@ Project file format (native-format `.hack/hack.config.json` with
 
 ## What it is not
 
-- **Separate channel and engine choice.** On the current `v5.0.0-next.38`
-  candidate, invoking `"$HOME/.hack-next/bin/hack-next"` selects native on
-  Apple Silicon unless overridden (`HACK_RUNTIME_BACKEND=compose`). Standard
-  v5 builds respect `runtime.engine` at project and machine level.
-  Do not set it with stable v4.3.1.
+- **Separate channel and engine choice.** `HACK_RUNTIME_BACKEND` overrides the
+  project’s `runtime.engine`, which overrides the global setting. To select
+  Compose for one command, prefix it with `HACK_RUNTIME_BACKEND=compose`.
+  Stable v4.3.1 cannot set `runtime.engine`.
 - **Not for every platform.** It runs on Apple Silicon macOS only. Intel Macs,
   Linux and Windows use Compose.
 - **Not a full replacement for Compose yet.** It supports a limited set of commands
@@ -54,16 +49,16 @@ Project file format (native-format `.hack/hack.config.json` with
 - **Not a sandbox.** It is a way to run a Compose file without a Docker app. It
   refuses some risky container settings (see below), but it is not a security
   boundary: do not rely on it to contain a project or a coding agent.
-- **Shared resources.** Several projects can use the same VM. For a project
-  with a Compose file, `up` can restart an idle pool to add an approved folder.
+- **Shared resources.** A Direct VM runs one project. A pool can host several.
+  For a project with a Compose file, `up` can restart an idle pool to add an approved folder.
   If other projects use the pool, stop them first. A native-format start keeps
   the folders of an existing VM. See [project shares and limits](limits.md#other-limits).
 
 ## Control and traffic
 
-For the Compose-file native frontend, the compiler prepares the workload plan and
-the VM's container runtime runs the containers; published TCP traffic takes a
-separate loopback path into the VM.
+This diagram shows the shared pool. The compiler prepares the workload plan.
+The pool runs the containers, and published TCP traffic reaches them over
+a separate loopback connection.
 
 ```mermaid
 ---
@@ -102,7 +97,7 @@ lists the pinned engine, guest packages, image builder, and Caddy archives with
 their hashes and sources before downloading anything; see
 [prepare the native runtime](setup.md).
 
-Native commands automatically reuse a short-lived resident
+Shared pool commands can reuse a short-lived resident
 `hack-runtime-service` helper per native home (starting on demand during
 `hack up`, `hack ps`, `hack exec`, and `hack down`, verifying build identity on
 each request, and exiting after 15 seconds idle). Stopping the helper does not
@@ -115,7 +110,7 @@ continuing.
 
 What you get today:
 
-- **No Docker Desktop install or licence.** Hack brings what it needs.
+- **No Docker Desktop requirement for new native-format projects.** Hack supplies the runtime.
 - **Ports stay on your machine.** A Compose port bound to every network interface
   (`0.0.0.0`) is narrowed to your own machine, so a dev service is not open to the
   network you are on.

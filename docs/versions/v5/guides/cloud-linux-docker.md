@@ -42,7 +42,7 @@ hack="$HOME/.hack-next/bin/hack-next"
 if ! "$hack" --version >/dev/null 2>&1; then
   tmp=$(mktemp -d)
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.39/hack-next-install.sh \
     --output "$tmp/hack-next-install.sh"
   sh "$tmp/hack-next-install.sh"
   rm -rf "$tmp"
@@ -75,7 +75,7 @@ does not change PATH:
 
 ```sh
 curl --fail --location --proto '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.39/hack-next-install.sh \
   --output hack-next-install.sh
 sh hack-next-install.sh
 export PATH="$HOME/.hack-next/bin:$PATH"

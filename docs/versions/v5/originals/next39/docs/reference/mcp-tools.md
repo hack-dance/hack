@@ -59,6 +59,13 @@ With none, the session's working directory selects the project.
 - With no selection, the working directory must contain a hack project or lie
   inside a registered one.
 
+For `hack.project.status`, `hack.project.up` and both log tools, a native-format
+project works from the server's working directory even before registration.
+Omit all three selectors in that case. To select it from another directory,
+check `hack.projects.list` first. A name selects the exact registered root.
+If the project there is gone, Hack refuses to select an enclosing project.
+If two project formats coexist at the root, reconcile them before retrying.
+
 `hack.project.doctor` passes a named project to the CLI as `--path=<repo root>`,
 because `hack doctor` has no `--project` option.
 
@@ -144,8 +151,13 @@ A cut never splits a code point.
 A refusal happens before any child process exists. Its `error.reason` is one of
 `invalid_arguments`, `conflicting_project_selection`, `invalid_project_name`,
 `ambiguous_project`, `project_not_found`, `path_not_found`,
-`path_not_registered`, `no_project_context` and `init_path_required`. The code is
-`E_USAGE` or `E_PROJECT_NOT_FOUND`. The message is fixed text. It never repeats
+`path_not_registered`, `no_project_context`, `project_input_conflict`,
+`project_inspection_failed` and `init_path_required`. The code is
+`E_USAGE` for invalid arguments or conflicts and `E_PROJECT_NOT_FOUND` for
+missing projects or paths. `project_inspection_failed` uses `E_CONFIG_INVALID`
+when Hack cannot read the project inputs or registry or resolve an interrupted
+adoption. Check access to the files before trying to register the project again.
+The message is fixed text. It never repeats
 caller input or registry values. For `invalid_arguments`, the message names the
 rejected input fields, using only the tool's own schema keys.
 

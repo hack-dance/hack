@@ -1,12 +1,13 @@
 # The hack-next prerelease channel
 
-Stable v5 `hack` uses the Compose backend by default. The native backend is an
-opt-in preview on Apple Silicon macOS. The standard stable Apple Silicon install
-includes it, chosen with the `runtime.engine` setting; see
-[turn on the native engine](../versions/v5/install.md#turn-on-the-native-engine-preview).
+Stable v4.3.1 uses Compose only. The Apple Silicon v5 preview includes
+[Hack VMM](../versions/v5/install.md#turn-on-the-native-engine-preview).
 The separate `hack-next` channel is for testing one prerelease build beside
-stable. That channel selects native by default on Apple Silicon;
-`HACK_RUNTIME_BACKEND=compose` runs the same project on Compose. Linux
+stable. On Apple Silicon the .38 launcher selects native unless you set
+`HACK_RUNTIME_BACKEND=compose`. When both the manager and the bundle support
+[project selection](candidate-install.md#project-selection-in-newer-builds),
+explicit engine choices take precedence. Without a setting, a new native-format
+project uses native and existing Compose data keeps the project on Compose. Linux
 candidates run Compose.
 
 Installing a candidate leaves your stable `hack` in place. Installation
@@ -36,8 +37,16 @@ platform in the `prerelease.json` inside it.
 - `linux-x86_64`: the Compose prerelease archive for Linux on x86_64 with glibc.
 - `linux-arm64`: the Compose prerelease archive for Linux on arm64 with glibc.
 
-A Linux archive holds the CLI, the launcher, the config compiler and its schemas,
-the lifecycle supervisor, the install guide, checksums and provenance. It has no
+Starting with `5.0.0-next.39`, the Rust executables target glibc 2.34 on
+both architectures. The release workflow starts the CLI, lifecycle supervisor
+and config compiler on Ubuntu 22.04. Building the CLI requires Zig 0.15.2 for
+the embedded guest helpers. Installed CLIs do not require Zig.
+
+The .39 Linux archives include the Rust CLI (`hack-cli`), the bundled Bun
+compatibility executable (`hack-cli-compat`), the launcher, the config compiler
+and its schemas, the lifecycle supervisor, the install guide, checksums and
+provenance. The companion handles commands the Rust CLI still delegates.
+You do not need to install Bun. A Linux archive has no
 native executor, guest relay, storage witness, provider pins or MCP bundle, and
 its executables are not code signed. On Linux `hack-next` runs Compose by default;
 `HACK_RUNTIME_BACKEND=native` refuses, and `hack-next native setup` reports
@@ -248,9 +257,18 @@ its manifest and schemas (`0600`), and the config compiler (`0755`). The witness
 manifest must match the witness bytes and the planned source revision.
 
 Verify the archive checksum and every bundled file before running the prerelease.
-The macOS executable signatures are ad-hoc code-integrity checks. They do not
-establish a publisher identity or Apple notarization. The pinned official GitHub
-release is the distribution source.
+For the .39 Apple Silicon archive, the release workflow signs the Rust CLI,
+Bun companion, native executor, config compiler, lifecycle supervisor, VMM,
+image store and both libkrun libraries with Developer ID. It requires Apple to
+accept the notarization submission for all nine files before packaging.
+
+The standalone macOS manager has an ad-hoc signature. The manager checks
+the integrity of bundle signatures but does not authenticate the publisher.
+Use the installer from the pinned official GitHub release. It verifies the
+manager digest before running it.
+For release qualification, `scripts/check-installed-prerelease-vmm.ts` compares
+the installed files with the archive and checks the Developer ID signatures
+and the Apple submission result retained by the same build.
 
 ## Prepare and publish
 
@@ -304,6 +322,13 @@ that run to review the archive, provenance and checksum. The reusable candidate
 workflow resolves from the same commit as its caller; no new default-branch
 workflow registration is needed for this entry point.
 
+When the previous published version is `5.0.0-next.38`, its manager rejects
+the new `hack-cli-compat` executable. The release owner can accept the
+[manager replacement step](candidate-install.md#rollback-recovery-and-replacing-the-manager)
+by adding `-f accept_compat_manager_step=true` to the dispatch. The option
+defaults to false. Use the same choice for preparation and publication.
+The generated notes explain how to verify the replacement for each platform.
+
 A local versioned build uses the same native bundle builder and requires a clean,
 committed source checkout:
 
@@ -315,11 +340,12 @@ mise exec -- scripts/build-native-candidate.sh /absolute/new/candidate-bundle \
 This builds software and provenance only; it does not reserve the version number,
 create a tag, or publish a release.
 
-On Linux x86_64 or arm64, the Compose bundle builds the same way with the pinned
-Bun and Rust and a clean, committed checkout:
+On Linux x86_64 or arm64, use the pinned Bun, Rust and Zig 0.15.2 in a clean,
+committed checkout. The wrapper links against the release glibc version even
+when your host has a newer one.
 
 ```sh
-scripts/build-compose-candidate.sh /absolute/new/compose-bundle \
+bash scripts/setup-linux-release.sh scripts/build-compose-candidate.sh /absolute/new/compose-bundle \
   --version=5.0.0-next.1
 ```
 
@@ -330,19 +356,28 @@ without `sudo`, and runs `scripts/linux-first-run-check.ts` through the installe
 `hack-next`. The macOS job then verifies both architectures' files, lists them in
 `SHA256SUMS-linux` and renders the one installer.
 
+On Linux and macOS, the release check starts `hackd` twice through `hack-v5`
+in separate temporary homes. The first run sets the `hack-next` marker that
+the channel manager supplies. The second uses the launcher's default marker.
+Both runs verify that the process uses the bundle's `hack-cli` and that the
+CLI and daemon report the release version. A `hack-cli-compat` process fails
+this check even if it reports the same version.
+
 Before anything is published, the build job also checks that an existing channel
 can take the new prerelease. It installs the previous published prerelease into a fresh
 root with that release's own standalone manager, then upgrades it to the new prerelease
 with the documented `hack-next --manager upgrade` command, which runs the retained
-older manager. If that fails, the job fails. Release assets can be replaced after
+older manager. By default, a failed upgrade fails the job. Release assets can be replaced after
 publication, so the gate runs the previous release only when its manager digest is
 a reviewed predecessor in `scripts/installer/channel.ts` and both its manager and
 archive digests are pinned for that release in `scripts/check-prerelease-upgrade.ts`.
 Add them for each release when it publishes. The managers run without the workflow token, and the job fails if the
-packaged candidate changed while the gate ran. It also reports whether the documented
-`upgrade-manager` step would work. A release can pass on that step only with
-`HACK_PRERELEASE_ACCEPT_MANAGER_STEP=1` and release notes that tell existing users to
-run it.
+packaged candidate changed while the gate ran. After a refusal, the job tries
+`upgrade-manager` and repeats the upgrade. The dispatch option sets
+`HACK_PRERELEASE_ACCEPT_MANAGER_STEP=1` only for these upgrade checks. It
+accepts only the exact next.38 diagnostic naming `hack-cli-compat` on that
+platform. A failed manager replacement, a failed second attempt or any other
+original error still fails the release.
 
 The Linux jobs run the same gate for their platform, with pins in
 `PUBLISHED_LINUX_RELEASES` in the same file. Those reviewed pins, not a release's
@@ -379,6 +414,11 @@ before scheduling review, then checks the head, checks, human approval and tag
 absence again before publication. Only the first attempt of a workflow run can
 publish. If publication fails after creating a tag, preserve it for inspection
 and use a new version; do not force-push or overwrite it.
+
+After publication, the read-only `site-pin` job compares the v5 docs on `next`
+with the published tag and commit. If it reports a stale pin, update the
+[site manifest and installer examples](../../site/prerelease-pinning.md).
+The release is already public. Do not publish it again.
 
 The verifier reads classic check requirements from the branch's protection
 summary and combines them with effective ruleset requirements. These reads use
@@ -443,17 +483,30 @@ The installer removes its stage; a later install under the exclusive manager loc
 also reclaims abandoned stages with the expected private ownership and name.
 Unsafe entries refuse before reclamation.
 
-An upgrade retains the previous bundle and home. Selection changes require the
-owning candidate CLI to confirm quiescence. A running runtime, timeout, malformed
-receipt or uncertain ownership blocks the switch. Stop owned applications through
-their ordinary commands before retrying; a failed probe is not evidence of an idle
-runtime.
+An upgrade retains the previous bundle and home. With the manager shipped in
+`5.0.0-next.38`, let candidate commands finish and stop affected native projects
+and their runtime before upgrading. [Managers with online upgrades](candidate-install.md#managers-with-online-upgrades)
+can install a bundle and switch new launches while existing commands keep
+running on their original versions. Check `hack-next --manager status` for
+the selected version and running processes.
 
-Rollback selects a retained, verified candidate installation. With shared-home support, each upgrade keeps the
-selected installation’s original native and CLI homes. Selecting a version
-that already had its own home returns to that home. Returning to stable selects the existing stable executable
-and its original Docker state. Preserve candidate data for a later retry rather
-than trying to make another executable read the prerelease's receipts.
+With the .39 manager and a matching Rust bundle, `hack-next up` runs in
+the launcher's process. A single Ctrl-C asks Compose to stop gracefully.
+A second Ctrl-C can force shutdown. Wait for the command to exit and check
+`hack-next ps` before starting the project again. Older managers can forward
+a terminal interrupt twice. Upgrade the manager as well as the bundle.
+
+Even with online upgrades, `select`, `rollback`, `stable` and `uninstall --apply`
+require launchers to exit and affected native runtimes to be idle. If a check
+times out or ownership is uncertain, keep the current selection and inspect
+the reported problem before retrying.
+
+Rollback selects a retained, verified candidate installation. With shared-home
+support, each upgrade keeps the original native and CLI homes on macOS. Keep
+the version directory that owns them. An older version with its own home uses
+that home again. Rollback cannot undo data changes. The `stable` operation
+deselects the prerelease and keeps all its bundles and homes. Run your
+existing stable `hack` directly.
 
 ### Uninstall without deleting candidate data
 
@@ -491,10 +544,11 @@ it beside `libexec/hack`. Source installs prepare it with
 `bun run build:lifecycle-supervisor` (Rust 1.97.1, locked dependencies).
 The slim runtime image includes the same sibling executable.
 
-Stable archives build it for macOS arm64/x86_64 and Linux arm64/x86_64. The macOS
-prerelease bundle's supervisor is ad-hoc signed and covered by the bundle
-checksums. The Compose-only Linux prerelease bundles carry it unsigned, covered by
-the bundle checksums. Retained managers accept older bundles without this helper. Packaging does not change the lifecycle runner default.
+Stable archives build it for macOS arm64/x86_64 and Linux arm64/x86_64. The
+.39 Apple Silicon prerelease includes the supervisor in the signed and notarized
+set. The Compose-only Linux prereleases carry it unsigned. Bundle checksums
+cover the supervisor on both platforms. Retained managers accept older bundles
+without this helper. Packaging leaves the lifecycle runner default unchanged.
 
 Self-upgrades stage the helper before publishing the CLI, retain its previous
 bytes and SHA-256 in the backup, and restore it if publication fails.

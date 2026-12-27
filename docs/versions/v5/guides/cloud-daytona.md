@@ -49,7 +49,7 @@ hack="$HOME/.hack-next/bin/hack-next"
 if ! "$hack" --version >/dev/null 2>&1; then
   tmp=$(mktemp -d)
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.39/hack-next-install.sh \
     --output "$tmp/hack-next-install.sh"
   sh "$tmp/hack-next-install.sh"
   rm -rf "$tmp"
@@ -73,8 +73,8 @@ echo "hack: https://$host answers (HTTP $code)"
 
 ## Alternative: start from the Hack runtime image
 
-The snapshot Dockerfile can start `FROM ghcr.io/hack-dance/hack:next`
-(`:latest` once v5.0.0 ships), which already includes `hack`,
+Start the snapshot Dockerfile with `FROM hackdance/hack:next` (`:latest` once
+v5.0.0 ships). This image includes `hack`, `hack-cli-compat`,
 `hack-lifecycle-supervisor`, `hack-config-compiler`, the Docker CLI, Compose
 v2, `git`, `curl` and `tmux`, with no custom entrypoint. Install Docker Engine
 (`dockerd`) on top, for example with Daytona's documented

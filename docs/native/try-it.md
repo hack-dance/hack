@@ -10,9 +10,9 @@ Linux developers can separately exercise the owned v5.1 KVM runtime using the
 installed native CLI workflow described here.
 
 Published stable Hack (`v4.3.1`, installed as `hack`) runs Docker Compose only.
-Nothing here changes your stable Hack: `hack`, `~/.hack`, and your Compose/Docker
-volumes keep working the whole time. The native preview ships today through the
-opt-in `hack-next` v5 candidate channel (`v5.0.0-next.38`).
+The candidate installer leaves stable `hack` in place. Before running the
+candidate on Compose, stop stable `hackd`. The native preview uses the
+opt-in `hack-next` v5 candidate channel (`v5.0.0-next.39`).
 
 ## 1. Install the candidate
 
@@ -22,7 +22,7 @@ it, then run it:
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.38/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.39/hack-next-install.sh \
   --output hack-next-install.sh
 less hack-next-install.sh
 sh hack-next-install.sh
@@ -50,7 +50,7 @@ A `hack-next` install keeps each version in its own folder. The paths below
 support the manual alternatives. Set `V` to your installed version:
 
 ```sh
-V=5.0.0-next.38   # the version you installed; `hack-next --manager status` shows it
+V=5.0.0-next.39   # the version you installed; `hack-next --manager status` shows it
 NATIVE="$HOME/.hack-next/versions/$V/bundle/hack-native"
 NATIVE_HOME=$("$HOME/.hack-next/bin/hack-next" --manager status | jq -r '.native_home // empty')
 # Older managers keep private homes per version.
@@ -139,14 +139,12 @@ The following preflight checks a project that uses a Compose file.
 "$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project
 ```
 
-Published stable Hack (`v4.3.1`) uses Docker Compose. On Apple Silicon macOS,
-the separate `hack-next` candidate command (`"$HOME/.hack-next/bin/hack-next"`)
-selects **native (`hack-vmm`) unless overridden** with its receipt-owned homes;
-pass `HACK_RUNTIME_BACKEND=compose` to run the same candidate on Compose
-(shares `~/.hack` with stable — stop stable `hackd` first). On Linux,
-`hack-next` uses Compose only. Existing Compose users can keep Compose and
-their existing data, and the future stable v5 default on Apple Silicon stays
-conditional on qualification. Project file format (native-format
+Stable Hack (`v4.3.1`) uses Docker Compose. With the .39 manager and
+bundle, run `"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`
+in the checkout. On Apple Silicon, eligible new projects use native by
+default. Existing Compose data keeps the project on Compose. Stop stable
+`hackd` before using the candidate on Compose because they share `~/.hack`.
+Linux candidates use Compose only. Project file format (native-format
 `.hack/hack.config.json` with `schema_version` vs Compose
 `.hack/docker-compose.yml`) and `runtime.engine` (`compose` vs `native`) are
 separate choices; do not run `hack config set runtime.engine native` with

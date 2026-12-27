@@ -3,22 +3,20 @@
 The native backend is a second way for Hack to run your project. It is an opt-in
 preview for Apple Silicon Macs powered by bundled **Hack VMM** (`hack-vmm` with
 `libkrun`). Published stable `hack` (`v4.3.1`) uses Docker Compose only. The
-separate `hack-next` v5 candidate channel (`v5.0.0-next.38`) selects native on
-Apple Silicon macOS.
+separate `hack-next` v5 candidate channel (`v5.0.0-next.39`) uses native for
+eligible new projects on Apple Silicon. By default, retained Compose
+data keeps that project on Compose.
 
 ## What it is
 
-Hack needs something to run your services in. Today that is Docker Compose, which
-needs a Docker app running on your machine.
+On Apple Silicon, Hack can run a project in a Linux VM launched by
+**Hack VMM** (`hack-vmm` with `libkrun` and `libkrunfw`). Eligible new native
+projects get a Direct VM with no Docker daemon in the guest. An existing
+pool project keeps the pool's Docker Engine and its own data. A project
+with a Compose file can require access to the host Docker daemon to check
+for existing data before startup.
 
-With the native backend, Hack runs admitted project workloads as containers in a
-Linux virtual machine launched by Hack's own bundled **Hack VMM** (`hack-vmm`
-with `libkrun`/`libkrunfw`). You do not need Docker Desktop or OrbStack on the
-Mac. The pool runs its pinned Docker Engine inside the VM; it does not use your
-host's Docker app. Preparing that runtime home is still a separate step.
-
-It is not a different container format. Your images and your Compose file are the
-same. Several projects can share one VM. For a project with a Compose file,
+Several projects can share a pool. For a project with a Compose file,
 `up` can restart an idle pool to add an approved project folder. A native-format
 start keeps the folders of an existing VM. See [project shares](limits.md#other-limits).
 
@@ -30,9 +28,9 @@ Project file format (native-format `.hack/hack.config.json` with
 
 ## What it is not
 
-- **Backend selection.** Stable v4.3.1 uses Compose. On Apple Silicon,
-  `hack-next` selects native. Set `HACK_RUNTIME_BACKEND=compose` to run project
-  commands through that launcher on Compose.
+- **Backend selection.** On Apple Silicon, `hack-next` honors explicit choices,
+  then checks for existing data. Stop stable `hackd` before using the
+  candidate on Compose. Both use the same `~/.hack` home by default.
 - **Not in stable Hack.** It ships only through the separate `hack-next` channel.
   The stable release archives and the Homebrew formula do not contain it.
 - **Not for every platform.** It runs on Apple Silicon macOS only. Intel Macs,
@@ -47,7 +45,7 @@ Project file format (native-format `.hack/hack.config.json` with
 
 ## Control and traffic
 
-For the Compose-file native frontend, the compiler prepares the workload plan and
+For a Compose file on the shared pool, the compiler prepares the workload plan and
 the provider manages containers; published TCP traffic takes a separate loopback
 publisher and application-bridge path into the VM pool.
 
@@ -107,8 +105,8 @@ What you get today:
   fingerprint of its exact contents.
 - **Crashes are handled in the open.** Hack detects a crashed run and cleans it up
   with an explicit command. `hack down` keeps your data.
-- **Safe to try.** `hack-next` installs beside stable Hack with its own files. It
-  does not edit your PATH, your stable `hack`, or `~/.hack`.
+- **Separate installation.** Installing `hack-next` leaves your `PATH` and
+  stable `hack` in place. Its native home is separate from the Compose home.
 
 What you give up today:
 

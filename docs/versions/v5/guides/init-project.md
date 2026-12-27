@@ -85,8 +85,8 @@ To check an existing pair, run `hack config import --dry-run` from its root.
 It previews field mappings and leaves both files in place. Even a generated
 starter can have settings the new format cannot apply. Keep the originals
 when the preview flags network isolation, health checks, internal DNS or
-logging. The [checkout conversion guide](https://github.com/hack-dance/hack/blob/next/docs/reference/native-config-import.md#preview-a-generated-compose-project)
-describes the current development build. Older releases may refuse more
+logging. The [checkout conversion guide](https://github.com/hack-dance/hack/blob/v5.0.0-next.39/docs/reference/native-config-import.md#preview-a-generated-compose-project)
+describes .39. Older releases may refuse more
 fields. To check whether existing containers and volumes can be kept, run
 `HACK_RUNTIME_BACKEND=compose hack config adopt --dry-run` separately.
 Adoption can keep an existing route that import cannot recreate. In the JSON

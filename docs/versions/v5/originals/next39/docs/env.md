@@ -125,12 +125,21 @@ overlay values before considering removal; committing an automatic index removal
   `git rev-parse --git-common-dir`, so one block covers every linked
   worktree). Env commands that write `.hack/.env` (`hack env set` without an
   env config, `hack env materialize`) do the same. That file is local to your
-  clone and never committed. The update
-  is best-effort: if git is unavailable, or `info/` or `info/exclude` is a
-  symlink or not writable, Hack leaves it alone and the command still runs.
+  clone and never committed. If an empty Git template left out `info/`,
+  Hack creates it in the common Git directory when saving the exclusions.
+  The update is best effort. Hack leaves an unwritable directory or file
+  alone and skips repairs through symlinks.
   "Not writable" follows the `.hack/.gitignore` rule above: an `info/exclude`
   with no write permission bit is left alone even for root or when an ACL
   grants write.
+- A legacy `hack env set` refuses to write a dotenv file that Git does
+  not ignore. `hack env materialize` can still create `.hack/.env` and
+  `.hack/.env.state.json` with mode `0600` when the local exclusion update
+  fails. Without another ignore rule, Git offers both files for commit.
+  In a checkout with read-only Git metadata,
+  run `git check-ignore .hack/.env .hack/.env.state.json` from the project
+  root before exporting values. If either path is missing from the output,
+  repair the project's ignore rules first.
 - never commit `.hack/.internal/`: it holds machine-local generated state that
   runtime commands rewrite. If it is tracked, `hack doctor --fix` untracks it.
 - the entries live inside a marked, hack-managed block; anything you add
@@ -545,13 +554,16 @@ Hack refuses to write through a symlink at that path. Other generated Compose ov
 under `.hack/.internal/` and `.hack/.branch/` and `.hack/.env.state.json` are likewise
 written atomically with mode `0600`. A value reaches the container literally, `$` included.
 
-The file always declares every service in the Compose graph, whichever command wrote
-it: a targeted `hack up <service>`, `hack restart <service>`, `hack run` or `hack exec`
-rewrites the entries for all services, not only its targets, and passes the values for
-all of them. A Compose command that later recreates another service from this file,
-such as a dependency of a targeted `up`, still declares that service's managed
-variables. A service removed from the Compose file loses its entry the next time the
-file is written.
+A targeted `hack up <service>`, `hack restart <service>` or `hack run` prepares
+references for every service with managed variables. This lets Compose start a
+dependency with its own values. A service removed from the Compose file loses
+its entry the next time Hack writes the override. After the last managed entry
+is removed, Hack keeps an empty override at the same path for existing containers
+that refer to it. A new command omits that empty file.
+
+`hack exec` reuses the override from the running copy and leaves it unchanged.
+If it still names a service that the project has removed, `hack exec` omits
+the file.
 
 Only the `docker compose` invocations that read the override (`up`, `run`, `exec`,
 `ps` and the dependency cache initialization) receive the `HACK_ENV_*` values. The other
@@ -772,7 +784,7 @@ into a host command, and `--target` on env and host commands chooses the `host` 
 | `hack env get` | `--env`, `--service` | Per invocation; prints exactly one plaintext value to stdout. | Not needed. | Reads files; refuses native project inputs. |
 | `hack env protect` | `--env`, `--service` | Per invocation; lists plaintext names or encrypts chosen keys in their original scopes and layers. Omitted `--env` covers all overlays. | Runtime values stay the same. | Requires YAML layers; mutates this checkout only. |
 | `hack env explain` | `--env`, `--service`, `--target` | Per invocation; reports source, precedence and delivery without the value. | Not needed. | Reads files; no runtime required. |
-| `hack env apply` | `--env`, `--service` | Runs `hack restart <service>` with the same `--env`, recreating one service. | This is the refresh path for one service. | `--service` is required. |
+| `hack env apply` | `--env`, `--service` | Runs `hack restart [service]` with the same `--branch` and `--env`. | After edits, `hack ps`, `hack status`, and `hack doctor` report stale env and print the refresh command. | Omit `--service` to refresh the whole instance. For a linked worktree with `worktree.auto_branch=false`, select its base with `--path` and omit `--branch`. |
 | `hack env add` | `--env`, `--service` | Selects the file written (`hack.env.<name>.yaml`, or the base file for `base`/`default`/`none`; `--local` writes the local variant). | Running workloads keep old values until `hack env apply` or `hack restart`. | Mutates only env files. |
 | `hack env set` | `--env`, `--service` | Alias for `hack env add`, except that it refuses a dangling layer link. | Same as `hack env add`. | Mutates only env files. |
 | `hack env hydrate` | `--env`, `--service` | Selects the local file written, as for `hack env add --local`; imports every entry in one commit. | Same as `hack env add`. | Mutates only the machine-local env file; refuses a git-tracked one. |
@@ -791,6 +803,25 @@ into a host command, and `--target` on env and host commands chooses the `host` 
 | `hack project task inspect` | `--env` | Per invocation, read-only; as for `hack project task list`, for one recipe. | Not needed. | Selection only; runs nothing, so no runtime is required. |
 | `hack session start` | `--env`, `--service` | When the workspace is created; the name gains `.env-<name>` (`.env-base` for base spellings), and `--up` runs `hack up -d` with the same selection. | Start a new workspace or pass `--env` to `hack session exec`. | Injects into the workspace shell, not into containers. |
 | `hack session exec` | `--env`, `--service` | Per command; omitted reuses the selection encoded in the workspace name. | Each command resolves again. | Injects into the workspace command, not into containers. |
+
+### Check a running Compose environment with `hack ps`
+
+Run `hack ps` for the same checkout and branch you started. Hack compares
+each running service's current environment with the fingerprint from its
+last start. It uses the saved overlay, even if the project default has
+changed. A comment edit or a reverted change produces no warning when
+all running services still match.
+
+In `hack ps --json`, look for `env.stale` and `env.applyCommand`. When the
+reason is `fingerprint_changed`, `staleServices` names the services that
+differ. If just one of several running services changed, the command
+targets that service. Replicas count as one service.
+
+When Hack cannot compare every running service and finds no confirmed
+difference, newer source files can still trigger a `sources_modified`
+warning. Check `modifiedSources` before applying the environment to the
+whole instance. The report omits variable names and values. If the listing
+has no running services or no matching startup record, it omits `env`.
 
 ### Stale env warning on `hack exec`
 
@@ -815,7 +846,27 @@ the same selection again: for a Compose-file (image) project, the env for the ru
 recorded env name; for an authored project, the managed values for the recorded
 `--env` and `--profile` selection. When they differ, it prints one fixed warning to
 stderr that names the service and suggests `hack restart`, since native restart is
-whole-project. An image-project exec receives freshly resolved values itself, so its
+whole-project. For authored projects the digest includes each selected source
+key once, even if multiple `env_ref` destinations use it. The command receives
+the destination names.
+
+When worktree inheritance is enabled, an authored project at the root of a
+linked worktree can inherit local layers from the primary checkout. A project
+in a subdirectory uses its own layers. For example, for a project in
+`apps/web`, local files in the primary checkout's root and its `apps/web`
+directory do not count. Without a matching startup selection, `hack exec`
+and `hack run` can proceed only when there are no applicable layers. Adding
+a layer before dispatch invalidates that decision.
+
+When a nested project has no matching startup selection and its checkout
+uses a separate Git directory, the Rust CLI checks that `core.worktree`
+in `config` or an enabled `config.worktree` points back to the checkout. If
+it cannot verify the return path, or the checkout is a linked worktree of
+a submodule, it defers to the compatibility command before sending anything.
+A change to either config file while the command is waiting can stop the
+launch. Retry after the checkout is stable.
+
+An image-project exec receives freshly resolved values itself, so its
 warning says the running service still uses the env it started with. A restart drops
 the record once the previous run stops, so a failed restart produces no warning. A
 record from another run, a missing record, or any resolution failure produces no
@@ -1299,6 +1350,15 @@ hack env hydrate --secret --file .secrets.env
 hack env hydrate --secret --file secrets.json --format json --env qa --service api
 ```
 
+The Rust CLI can import a pipe or a regular file into a canonical layer
+in either format. It checks that the current key opens all existing
+ciphertext, including entries about to change. Use `--secret` when an
+imported name already has an encrypted value. If the key or layer changes
+while input is arriving, verify both before starting another import.
+The CLI never retries a consumed stream. An identical import preserves
+the file's timestamp and permissions. Use `hack env fix-perms` to tighten
+an existing layer's permissions.
+
 Input comes only from piped stdin or `--file`, never from arguments, and is at most
 1 MiB. The default `env` format is strict, one entry per line:
 
@@ -1385,10 +1445,17 @@ seconds if necessary. Hack returns 130 for SIGINT and 143 for SIGTERM. Interacti
 commands use a supervisor in their own foreground group on the same terminal,
 preserving stdin, separate output streams, and Ctrl-Z/foreground resume. Piped
 stdin also retains the controlling terminal, so commands can open `/dev/tty`
-for native authentication prompts. The
-supervisor holds group ownership until cancellation cleanup finishes. SIGKILL cannot be forwarded; supervisors must terminate the
-whole owned process tree when force-killing a wrapper. Commands have no implicit
-time limit, and normal completion preserves the command's exit status.
+for native authentication prompts.
+
+Ctrl-Z gives the shell its original terminal settings. Run `fg` to resume
+with the program's settings. When a job is cancelled, Hack restores the
+shell's settings. A normal return preserves the program's changes and exit
+status. Commands have no implicit time limit.
+
+If the wrapper dies before confirming completion, the terminal group leader
+tries to stop its own group. SIGKILL cannot be forwarded. A process that
+started a separate session can outlive that group, so external supervisors
+should manage the whole process tree when force-killing a wrapper.
 
 When you want to inspect an injected value, avoid `hack host exec -- echo $VAR`. Your current
 shell expands `$VAR` before Hack starts the child process, so the command often sees an empty
@@ -1402,7 +1469,10 @@ hack host exec -- sh -lc 'printf "%s\n" "$APPLE_TEAM_ID"'
 hack host exec --shell 'echo $APPLE_TEAM_ID'
 ```
 
-Open a host shell with injected env:
+Open a login shell at the project root with the selected environment.
+Hack uses the caller's `SHELL` or falls back to `/bin/sh`. A project value
+for `SHELL` changes the variable inside the session. The caller still
+chooses the executable.
 
 ```bash
 hack host shell
@@ -1506,9 +1576,10 @@ Linked worktree behavior:
 - when a repo uses linked git worktrees, Hack prefers a shared key under the git common dir
 - sibling worktrees can decrypt the same committed secrets without manually copying gitignored files
 - if a checkout-local `.hack.secret.key` exists, it still wins for that checkout
-- `hack up` in a linked worktree auto-selects a branch instance (`worktree.auto_branch`); that
-  selection determines which instance's resolved env is the one actually injected, so keep the
-  key readable from every checkout that runs `hack up`
+- With a Compose file, `hack up` in a linked worktree uses the checked-out branch
+  by default (`worktree.auto_branch`). For a native-format project on the native
+  backend, pass `--branch <name>` to select a branch instance. Hack injects
+  the selected instance's environment. Keep its key readable from each checkout.
 
 Linked worktrees also read the primary checkout's eligible local YAML overrides
 (`hack.env.local.yaml`, or its legacy-compatible local-default path, and the selected
@@ -1534,8 +1605,44 @@ Full read order for decrypting secrets (first match wins):
 
 1. checkout-local `.hack.secret.key`
 2. shared key under the git common dir
-3. the primary checkout's key, inherited automatically for a linked worktree that has neither of the above
+3. the primary checkout's key for a linked worktree or a nested project
 4. `HACK_ENV_SECRET_KEY`
+
+For example, a Compose project at `apps/site` checks the key in
+`apps/site` first. If it needs a repository key, Hack checks the Git
+common directory and then the root of the primary checkout. A nested
+project reads only its own YAML layers.
+
+For both Compose and native projects, `hack env` and `hack host` use the
+selected checkout's Git index to interpret `apps/site/.hack/hack.env.local.yaml`.
+If Git tracks it, the file is the named `local` overlay. Select it with
+`--env local`. The default environment reads private overrides from
+`hack.env.default.local.yaml` instead. If the file is untracked, it holds
+private overrides for the default environment.
+
+Native service compilation checks Git tracking only at a checkout root.
+In a nested native project, include `environment: local` in a tracked
+`hack.env.local.yaml` so the service compiler also treats it as a named
+overlay.
+
+When a Git hook runs `hack env list` or `hack env get`, Hack looks up the
+key in the selected checkout. Git paths exported by the hook cannot
+redirect the lookup to another repository. This also applies to a nested
+Compose or native project. An explicit `--key-file` or `--key-env` still
+takes precedence for reads, even if that source is unavailable.
+
+When encrypting values, the CLI checks an explicit key against the one
+a normal read would use. A conflicting key stops the edit before a write.
+If a nested project needs to adopt the primary checkout's key, the
+compatibility writer handles that step before encrypting the layer.
+The encrypted-layer checks in `hack upgrade check` and `hack doctor` use the
+selected checkout's key lookup, just like `hack env get`.
+
+For `hack env exec`, `hack host exec` and their shell commands, a nested
+native project reads its own environment layers and can use the repository
+key. If another Git checkout takes over the project or the tracking status
+of `hack.env.local.yaml` changes while a provider responds, Hack stops before
+launching the child. It does not repeat the provider request.
 
 Write-path guarantees in a linked worktree (first secret added from any checkout):
 
@@ -1998,6 +2105,15 @@ itself, when the Compose file substitutes `${KEY}` from it or a service lists it
 refuses when it would change what a service receives, for example when a service does not
 list `.env` in `env_file`.
 
+In a terminal, `hack env unset KEY` asks before removing a legacy value. Check the
+file and environment in the prompt. Answer **No** or press Ctrl-C to keep the entry.
+Pressing Enter accepts removal. `--no-interactive` accepts the same default.
+
+In a linked checkout, a legacy edit targets that checkout's `.hack/.env` or the
+overlay selected by `--env`. A local YAML layer inherited from the primary checkout
+selects the YAML commands instead. If a layer appears while the Rust writer waits
+for input, it stops. Inspect the checkout before repeating the command.
+
 With `HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK=1` and the keychain as the secret store, a
 legacy `hack env unset KEY` still removes the key from `.hack/.env` and reports that the
 secret store was not checked. When Hack reads that variable from the keychain in this
@@ -2110,8 +2226,8 @@ If you are writing new docs or new project setup flows, document the YAML overla
 executable basename, project, process identities, owned process group, intended
 lifetime, elapsed time, exit/cancellation/timeout outcome, and final child CPU/RSS
 accounting. Arguments, shell strings, environment values and command output are
-not recorded. Completed records expire after seven days during later executions;
-interrupted records remain available for review. A diagnostic storage failure
+not recorded. Later executions expire records seven days after completion or
+after Hack first confirmed the interruption. A diagnostic storage failure
 warns on stderr and preserves command execution and exit status.
 
 ```sh
@@ -2131,10 +2247,19 @@ mux session; it cannot be combined with a timeout. Persistent commands still
 respond to explicit cancellation. Use lifecycle processes or `hack session` for
 managed persistent workspaces.
 
+For a command without a terminal, Hack starts a separate process group.
+An interrupt or termination request goes to that group. A second request
+forces the group to stop. If the leader exits during cancellation, Hack
+also signals the remaining group members before collecting its exit status.
+A slow diagnostics read cannot keep the command timeout active after exit.
+
 `hack host ps` also inspects existing lifecycle sessions using their stored mux
-ownership evidence. It is read-only: missing wrappers and unverified groups are
-reported for review and never killed. A PID must match its recorded start time
-before live command metrics are attributed to it. Lifecycle definition freshness
+ownership evidence. It never stops a process. When a process listing confirms
+that both the wrapper and its child are gone, Hack updates a saved running
+record to `interrupted` and freezes its elapsed time. If a process listing is
+unavailable, the record stays unchanged. Missing measurements for a PID
+leave its identity uncertain without discarding other rows. A PID must match its recorded start
+time before Hack attributes live metrics to it. Lifecycle definition freshness
 is not revalidated by this resource snapshot. Commands started before tracking was
 available cannot be retroactively assigned ownership.
 
@@ -2168,8 +2293,12 @@ Declare sign-in requirements in `.hack/hack.config.json`. A remote target's
 `requires` array names those requirements. Hack checks the default target's
 requirements before starting the whole project with `hack up`. Use
 `hack up --use db=TARGET` to choose a target for one start, or save a checkout
-preference with `hack use db=TARGET` while the project is stopped. For projects
-with remotes, scoped `up`, `restart`, and `run` refuse until they can preserve
+preference with `hack use db=TARGET` while the project is stopped. When a Git
+hook invokes `hack use`, Hack checks the selected project's Compose instance
+even if the hook exports `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE`.
+A running instance keeps its current selection.
+
+For projects with remotes, scoped `up`, `restart`, and `run` refuse until they can preserve
 remote bindings. Use `hack down` followed by whole-project `hack up` to restart.
 For Compose interpolation supplied only by a remote binding, use a default such
 as `${DB_HOST:-}` so commands like `hack down` can read the Compose file without

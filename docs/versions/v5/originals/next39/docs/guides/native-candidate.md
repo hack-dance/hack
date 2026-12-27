@@ -6,7 +6,7 @@ The [overview](../native/README.md) and
 [known limits](../native/limits.md) explain its scope. The
 [reference map](../native/reference.md) lists this page's sections by topic.
 
-Stable v5 runs projects on the Compose backend through `hack`. The native backend
+Stable v4.3.1 runs projects through Compose. The native backend
 is an opt-in beta for Apple Silicon macOS only, delivered by the separate
 `hack-next` channel; see
 [Turn on the native engine (preview)](https://hack.foo/docs/v5/install#turn-on-the-native-engine-preview).
@@ -125,15 +125,23 @@ candidate version provenance. The entrypoint alone does not identify a release.
 `hack-v5` passes arguments, exit codes and signals through `exec`; it never replaces
 the installed `hack`.
 
-Native `up` accepts an explicit branch or the branch inferred from a linked Git
-worktree when its exact source root can be shared with a fresh or matching pool.
-The runtime checks source compatibility before startup hooks; `restart` repeats
-this check before stopping the existing graph. A running VM's mounts never change, so
-a root that a running pool does not already share needs a restart of the pool. When
-nothing uses the pool live, `up` restarts it for the root and prints one line saying
-so. Otherwise it refuses: stop the projects that use the pool (`down` in
-each) and run `up` again. Projects and worktrees the pool was started with can run together; see
-[one pool, several project roots](#explicit-writable-development-source).
+A Direct VM keeps its stack state and lifecycle lock in the Native home.
+If the control socket path would exceed 103 bytes, Hack puts the stack's Unix
+sockets and their individual locks in a private directory under `/private/tmp`
+on macOS or `/tmp` on Linux. The directory belongs to the current user and is
+unique to the stack. Keep the same Native home for startup, status and shutdown.
+
+For a project with a Compose file, native `up` accepts an explicit branch or
+infers the checked-out branch in a linked Git worktree with automatic branch
+selection enabled. For a native-format project, use `--branch <name>` to
+select a branch instance. Otherwise the command selects the base instance.
+
+For a project with a Compose file, the runtime checks source sharing before
+startup hooks. `restart` repeats this check before stopping the existing graph.
+If the VM needs another approved project folder, `up` restarts an idle pool
+and prints a notice. If other projects use the pool, run `down` in each and
+retry. A native-format start keeps the shares of an existing VM.
+See [one pool, several project roots](#explicit-writable-development-source).
 
 Unfiltered writable source sharing still requires `HACK_NATIVE_SHARED_SOURCE=1`.
 An exact repository at `$HOME/.codex/worktrees/<id>/<repo>` is allowed only when
@@ -247,7 +255,7 @@ Environment-file findings may name their source path.
 The runtime review half needs a native runtime, so run the preflight from the
 `hack-next` launcher for the full list. Without native selection only the CLI's
 checks run and the review is reported as `skipped`. The review needs no running
-VM. A selected runtime also receives a read-only setup inspection. Incomplete or
+VM. A runtime that uses the shared pool also receives a read-only setup inspection. Incomplete or
 unavailable setup is a `native_runtime_setup` blocker; run the `native setup`
 command its fix prints (it names the launcher you used) before retrying. While setup is
 `not_set_up` or `partial_resumable`, the runtime review still runs and its
@@ -335,6 +343,12 @@ preflight. Raw runtime stderr and startup output are not configuration findings.
     document is not reviewed, because its findings would mislead.
     `native_setup_incomplete` when native setup is not ready and the review
     could not run before it; the text then lists what was not checked.
+    A Linux development bundle that supports only Direct VMs reports
+    `direct_review_unavailable`. There is no shared pool to inspect, so
+    `runtime_setup.state` stays `unavailable` and its code is
+    `direct_setup_not_required`. The CLI checks the project without preparing
+    a runtime home. Even if those checks exit successfully, `ready` stays
+    false. `hack up` checks whether the project can run before starting a VM.
   - `unavailable`: the selected runtime did not return a review. `code`, when
     present, is the runtime's own failure code. This says nothing about the
     project.
@@ -1756,10 +1770,17 @@ pending recovery or an open session is left running and the upgrade refuses with
 Until the upgrade, starts in that home refuse with `provider_pin_changed` and name the setup
 command.
 
+**The prepared engine tree omits `ctr`.** The pinned Docker engine archive ships containerd's
+`ctr` debugging client, which nothing in Hack runs. Preparation, repair and in-place upgrade
+remove it right after extraction and record the digest of the pruned tree, saving about
+20 MiB per home. The retained archive is unchanged, so repair stays reproducible, and a home
+prepared before this change keeps its recorded tree: repair re-creates exactly what that
+record names.
+
 **Other provider pin changes need a fresh candidate home.** A home's guest rootfs copy,
 disks and VM state are created by the VM provider release it was prepared with. When
-an executor pins a different release, every start and `runtime prepare` in that home
-refuses with `provider_pin_changed` and names both versions. Nothing in the home is
+an executor pins an incompatible release, starting a project in that home fails
+with `provider_pin_changed` and names both versions. Nothing in the home is
 changed: its volumes and prepared tree stay in place, and a build that pins the
 recorded release still runs it. `runtime probe` and `runtime repair-provider-tree`
 refuse the same way, and so does `runtime down` while the old provider runs, so stop a
@@ -1803,6 +1824,9 @@ Preparation keeps each archive it extracted (`providers/vmm-installing/release.t
 and `providers/docker-installing/release.tgz`). If something outside Hack changes a
 prepared tree, for example a cleanup or backup tool that prunes empty directories,
 every start refuses with `artifact_digest_mismatch` and the message names the repair.
+Hack checks directory listings even when it can reuse a cached digest. An added
+file, including a hidden file, can change the tree without changing its directory's
+timestamps.
 A stopped runtime's `runtime status` and `runtime down` still work, because they run
 nothing from the tree, so an installer quiescence check is not blocked. To repair the
 tree, stop the runtime and run:
@@ -2031,8 +2055,9 @@ diagnostic: one entry for each failed predicate (`host`, `memory`,
 `memory_pressure`, `load`, `disk`, `thermal` or `swap`) with the observed and
 required byte counts for memory and disk. `runtime probe --profile development
 --json` prints the same list under `refusal`. The CLI writes its message from
-these entries ("Free disk is 55.7 GiB; the first native start needs 58 GiB free
-..."), and `hack doctor` reports them as `native start capacity`.
+these entries ("Free disk is 55.7 GiB. The first pool start needs 58 GiB free
+..."). The `native start capacity` check in `hack doctor` reports these
+requirements for the shared pool only. Direct VMs skip that pool disk check.
 
 For live Development effects, the host headroom floor is 2 GiB under normal
 pressure and 4 GiB under warning, plus measured provider footprint above the
@@ -2813,9 +2838,12 @@ unfiltered mode for a checkout whose local files must remain hidden from its ser
 Only the exact canonical project root is accepted; home/credential directories,
 aliased roots, and changes to a running pool's mount intent are refused.
 
-Projects and linked worktrees the development pool was started with can run
-together in one native home. The first root is the
-pool's primary share. Native `up` in another root adds that root itself when the
+Projects and linked worktrees can run together in one native home. The first
+root is the pool's primary share. For a native-format project, `up` keeps the
+shares of an existing VM. When creating a VM, it adds the project folder only
+if a service or job mounts source and the machine grants access.
+
+For a project with a Compose file, `up` in another root adds that root when the
 pool is **stopped**, before any lifecycle hook runs, with the same unfiltered-source
 consent the first root gave; the share is mounted at the next boot. The explicit
 form is `runtime project-share add --project-share /absolute/other-project --unfiltered-source --json`.
@@ -2948,8 +2976,9 @@ line naming the native backend as a beta for Apple Silicon macOS, delivered by t
 When a native start needs a provider or image-cache lock already in use,
 it can wait up to five seconds for the other operation to finish. If the wait
 expires, startup reports the holder it observed and asks you to run
-`hack up` again. A running pool still needs to already share the project's
-root because its mounts stay fixed until it stops.
+`hack up` again. The VM's mounts stay fixed while it runs. If a Compose-file
+project needs another folder, `up` can [restart an idle pool](#explicit-writable-development-source)
+to add it.
 
 Explicit `HACK_RUNTIME_BACKEND=native` with absolute `HACK_NATIVE_BINARY` and
 `HACK_NATIVE_HOME` selects native observations for normal `hack ps`, for
@@ -3274,15 +3303,17 @@ journal.
 Without that grant, `up` and `restart` refuse with `E_PERMISSION` before any stop or
 runtime request; set it and run the command again.
 
-This path does not support selected services, `--target`, or the Compose features
-listed in
+For a project with a Compose file, `hack up` accepts service names and starts
+the selected services and their dependencies. `hack restart` applies to the
+whole project. Service names on `restart` and `--target` on either command
+give `E_USAGE`. The native engine refuses the features listed in
 [Compose projects that stay on the Compose backend](#compose-projects-that-stay-on-the-compose-backend),
-such as external networks. `--target` and service names each refuse with a one-line
-`E_USAGE` message that names the option and the supported form. `hack up --detach`
+such as external networks. `hack up --detach`
 and `hack up --json` start the same owners in a background session, as described
-under native `hack up -d` above. `hack restart --detach` still refuses with
-`E_USAGE`: run `hack restart` in the foreground in its own terminal and use
-`hack ps` and `hack logs` from another. Routed services and host dependencies require the
+under native `hack up -d` above. `hack restart --detach` gives `E_USAGE`.
+Run `hack restart` to keep the previous foreground or background mode, or
+`hack restart --json` for a detached restart with one JSON result.
+Routed services and host dependencies require the
 explicit native selections described below. Unsupported Compose or environment input
 (for example an unsafe environment file or private interpolation in a public field) and
 unreviewed route labels refuse with `E_NATIVE_PROJECT_UNSUPPORTED`. The input

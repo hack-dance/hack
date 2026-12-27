@@ -56,20 +56,28 @@ direct-container DNS alternative preserves browser fallback; doctor still warns 
 individual failed bindings. An unavailable runtime CA remains a doctor warning rather than
 proof that a listener is foreign.
 
-`hack open` also says when DNS for the selected host looks wrong. The URL is still printed
-or opened, because it is the right URL; text output adds one warning, and `--json` keeps
-`url` and adds `dns` and a `hint`:
+`hack open`, `hack up`, and `hack status` separate whether a project route is serving
+from whether its hostname resolves locally. For a project route, `hack open --json` keeps
+`url` and adds `serving` (`true`, `false`, or `"unknown"` when the runtime could not be
+observed) and `dns`:
 
-- `"dns": "unresolved"`: the system resolver definitely has no address for the host.
-- `"dns": "unconfigured"` (macOS): the lookup did not answer in time and the host is under
-  a suffix Hack installs DNS for, but this Mac has no resolver file for that suffix, so
-  the URL may not open.
+- `"dns": "resolves"`: the host resolves to loopback (or, on Compose, the proxy address).
+- `"dns": "unconfigured"`: the system resolver confirmed no address for the host.
+- `"dns": "wrong_address"`: the host resolves to an unexpected address (`resolved_addresses`
+  lists the returned addresses).
+- `"dns": "unknown"`: the lookup failed or timed out. A lookup that fails or times out is
+  never reported as `unconfigured`, and no repair command is suggested.
 
-Either is the usual sign of a machine set up by an earlier version that only resolves the
-older suffix: run `hack global install`, or give the project a host under a suffix that
-already resolves with `hack config set dev_host <name>.<suffix>`. A lookup that fails or
-times out is never reported as unresolved. The macOS `unconfigured` hint applies only
-to Hack-managed suffixes; an unknown result for another host is left alone.
+When `dns` is `"unconfigured"` or `"wrong_address"`, output adds `dns_fix_command`
+(`hack global install` on Compose, `hack doctor --fix` for built-in native domains, or
+`hack global dns activate --domain <suffix>` for custom native domains), a `hint`, and—when
+the backing service is confirmed serving and publishes a loopback TCP binding matching the
+route's upstream port—a working `loopback_url` (preserving the published loopback bind
+address). When a project route is positively observed as stopped (`serving: false`),
+`hack open` warns without launching a browser; when serving is `true` or `"unknown"`, or
+for explicit external URLs outside the project, the URL is still printed or opened.
+In headless environments without a URL opener, `hack open` still writes only the URL to
+stdout and sends route notes to stderr.
 
 Saved native origins retain their own routing behavior: opening them does not invoke
 the Compose proxy's system resolver, Docker inspections or CA-pinned TLS probe.
@@ -180,9 +188,28 @@ registry and inspect ownership before removing abandoned files. This concurrency
 guarantee applies to cooperating v5 writers. Do not run an older Hack version
 against the same registry at the same time.
 
-Run `hack help` for the full command list, or `hack help --all` to include hidden unsupported
-experimental commands. Every command and flag on this page is also in the generated
-[CLI reference](reference/cli.md).
+Run `hack help` or `hack --help` for the command list. Add `--all` to either
+form to include hidden, unsupported experimental commands. Both forms print
+the same plain text in terminals and pipes. The generated
+[CLI reference](reference/cli.md) lists every command and flag on this page.
+
+To format an existing stream, pipe it into `hack log-pipe`. For example,
+`docker compose logs --no-color | hack log-pipe` keeps the service name
+beside each message. Use `--format plain` if a vertical bar belongs to the
+message. `--stream stderr` marks every line as an error and writes it to stderr.
+
+### Watch a project in a terminal
+
+Run `hack tui` in the project or use `hack tui --path <checkout>`. Use Tab to
+switch panes, the arrow keys to select a service or scroll, and `/` to search
+the logs. Press `f` to resume following the latest lines, `s` to change the
+service filter, and `g` to refresh. Press `?` for the full key list.
+
+The service selection filters the logs. The `u`, `d`, and `r` keys start,
+stop, and restart the **project**. The dashboard waits for a successful
+status check before enabling actions. It runs one action at a time.
+Press `q` to leave. For a pipe or a script, use `hack ps --json` and
+`hack logs` instead.
 
 Hosted auth/account/org/team, built-in GitHub and Linear workflows, and Hack Tickets are outside the
 CLI surface. Use native `git` and `gh` for repository collaboration.
@@ -200,6 +227,14 @@ hidden from default `hack --help` (see `hack help --all`) and print a warning wh
 
 ## Agent/scripted ergonomics
 
+For a Compose checkout, `hack project owner show --json` returns local
+ownership metadata. Use [`hack project target --json`](reference/ax-target-result-contract.md)
+to identify the checkout and instance without starting a runtime. Pass
+the returned `generation.id` as `--expect-generation` on a later inspection
+to detect configuration changes. The [task catalog](reference/ax-task-catalog.md)
+checks its own digest separately. Its list and inspect commands run no tasks
+and omit the arguments of refused recipes.
+
 - `--json` on `hack up`/`down`/`restart`/`doctor` emits a `{ok, data | error: {code, message}}`
   envelope with stable `E_*` error codes. `--json` on `hack up` implies `--detach`.
 - A `--path` (or working directory) without a `.hack/` project reports `E_PROJECT_NOT_FOUND`
@@ -210,10 +245,7 @@ hidden from default `hack --help` (see `hack help --all`) and print a warning wh
   example `hack ps -p <dir> --json` and `hack branch list -p <dir>`. Under `--json` it is one
   error envelope. In text mode `up` shows a project blocker with the next command. Other commands print
   a closed error message, `E_PROJECT_NOT_FOUND: <message>`,
-  and no stack trace. The logger decides how it looks: the console logger (`HACK_LOGGER=console`)
-  prints one line, `ERROR: E_PROJECT_NOT_FOUND: ...`, on stderr; gum prints one line with a styled
-  `ERROR` level on stderr; and clack prints two lines on stdout, its `│` guide line and then the
-  message after a `■` marker. `project target` and
+  and no stack trace. Warnings and errors go to stderr. `project target` and
   `project task` use their own message, and `target` adds a
   `detail`. These commands report something else:
   - `tui` without a terminal refuses for that reason first.
@@ -344,6 +376,19 @@ that Hack also defines: `hack run web bun --version` runs `bun --version` in the
 rather than printing Hack's version, and a child `--json` does not switch Hack's own error output
 to JSON. A `--` before the child command is optional and is not passed on; a later `--` (as in
 `hack run web npm test -- --watch`) reaches the child unchanged.
+
+With a foreground terminal on Apple Silicon, native `hack exec` attaches
+to the running service. Use `--no-interactive` or `HACK_NO_INTERACTIVE=1`
+for a finite command. A pipe on stdin or stdout also selects finite exec.
+If the terminal session ends without a confirmed result, Hack checks for a
+receipt for that invocation and never repeats the command. A missing
+receipt cannot tell you whether the command ran. Inspect the service before
+retrying a command that changes data.
+
+On a Direct VM, `hack exec` and `hack run` exit with 127 if the program is missing, 126 if
+permission to run it is denied and 125 if the working directory cannot be used. It must
+exist, and the service's user must be able to enter it. They print the system error without
+the command or any path. The command did not run.
 
 ### Option parsing
 
@@ -625,10 +670,15 @@ scoped `up` retain a separate ten-minute initializer deadline.
 `--branch <name>` on `hack up/down/restart/ps/logs/open/run/exec` targets a separate branch
 instance (compose project `<name>--<branch>`, hostnames prefixed with the branch).
 
-In a linked git worktree, these commands default the branch instance to the sanitized current git
-branch when no `--branch` is passed (`worktree.auto_branch`), so two checkouts never fight over the
-same hostnames. A one-line notice is printed to stderr when the default kicks in, so captured
-stdout stays clean.
+For a native-format project on the native backend, pass `--branch <name>`
+even in a linked worktree. Without it, `hack up` selects the base instance
+and refuses a route that resolves to the worktree branch.
+
+With a Compose file, these commands use the linked worktree's current Git
+branch by default (`worktree.auto_branch`). Hack converts the name to a
+hostname-safe label. By default, `up` and `restart` print the selected
+instance on stdout. With `--json` or the `plain` or `console` logger,
+they send the notice to stderr. This keeps JSON output on stdout.
 
 Before `up` or `restart`, Hack also checks for a non-terminal instance previously started from the
 same worktree. If the worktree's current branch would auto-target a different Compose project, Hack
@@ -642,16 +692,18 @@ containers all count as ownership evidence. If the checkout owns multiple runtim
 fails and lists them; pass `--branch <name>` to select one. Exact checkout paths and Compose project
 families are required, so Hack never retargets to a sibling checkout.
 
-A detached linked worktree has no branch name to derive, so these commands fail instead of silently
-targeting the base instance. Pass `--branch <name>` to select an isolated instance, or set
-`worktree.auto_branch` to `false` only when intentionally opting into the base instance.
+In a detached linked worktree with a Compose file, `hack ps` lists the base
+and branch instances. Commands that need one target, such as `hack up`,
+require `--branch <name>` unless you set `worktree.auto_branch` to `false`
+in `.hack/hack.config.json` to select the base instance. An explicit branch
+always takes precedence.
 
-Opt out:
-
-- pass `--branch <name>` explicitly (always wins), or
-- set `worktree.auto_branch` to `false` in `.hack/hack.config.json` to target the base instance.
-
-The primary checkout is unchanged: no `--branch` means the base instance.
+The primary checkout uses the base instance when you omit `--branch`.
+When a Git hook runs Hack, branch selection and `hack project target --json` use
+the selected project's checkout. Setting `GIT_DIR`, `GIT_COMMON_DIR` or
+`GIT_WORK_TREE` in the hook cannot make a linked checkout eligible for
+`hack up --always` or `hack autostart add`. Run those commands from the
+primary checkout.
 
 ### Local configuration in linked worktrees
 

@@ -5,16 +5,14 @@ Start here: [1. Install](../install.md) · [2. First project](../getting-started
 
 Native is a preview for Apple Silicon Macs using bundled **Hack VMM**
 (`hack-vmm` with `libkrun`). Published stable Hack (`v4.3.1`) uses Docker
-Compose only. Today, the native preview ships through the separate `hack-next`
-v5 candidate channel (`v5.0.0-next.38`), installed under `~/.hack-next` without
-editing `PATH`. On Apple Silicon macOS, invoking
-`"$HOME/.hack-next/bin/hack-next"` (abbreviated `hack-next` in prose below)
-selects **native unless overridden** with its receipt-owned homes — pass
-`HACK_RUNTIME_BACKEND=compose` to run the same candidate on Compose (shares
-`~/.hack` with stable; stop stable `hackd` first). On Linux, `hack-next` uses
-Compose only. Standard v5 builds with [automatic selection](../install.md#check-the-selected-engine)
-can choose native on an eligible Apple Silicon Mac. A project with Compose
-data stays on Compose unless you explicitly choose another engine.
+Compose only. The `v5.0.0-next.39` preview installs under `~/.hack-next`
+without editing `PATH`. Run `"$HOME/.hack-next/bin/hack-next"` (called
+`hack-next` below). On Apple Silicon, [automatic selection](install.md#project-selection-in-newer-builds)
+prefers native for eligible new projects. Existing Compose data stays
+with Compose. Native uses private homes. Compose shares `~/.hack` with
+stable, so stop stable `hackd` before testing Compose. Linux candidates
+run Compose only.
+
 Use a disposable project with synthetic data. Native does not
 move Compose/Docker volumes or support every Compose feature. Project config
 format (`.hack/hack.config.json` vs `.hack/docker-compose.yml`) and
@@ -42,20 +40,24 @@ stateDiagram-v2
 
 ## Prepare the runtime
 
-Install the `v5.0.0-next.38` candidate first ([Install a Hack prerelease](install.md)).
-Because `hack-next-install.sh` does not edit `PATH`, invoke the candidate
-launcher directly as `"$HOME/.hack-next/bin/hack-next"` (prose shorthand
-`hack-next` below refers to this path). On Apple Silicon macOS, that launcher
-selects the native engine unless overridden (`HACK_RUNTIME_BACKEND=compose`)
-with its receipt-owned homes, so you do not need to edit `runtime.engine` (and
-must not write `runtime.engine` using stable `v4.3.1`).
+[Install .39](install.md) and check the engine from the checkout.
+
+```sh
+"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json
+```
+
+If the project uses Compose, follow [Run an existing Compose project on native](existing-compose-project.md)
+for a separate test. If Hack cannot verify ownership, check the branch,
+project path and Docker context before trying again.
 
 For a standard v5 build, check `hack config get runtime.engine --json`
 in the checkout first. If it selects native, use that build’s `hack` for
 setup and for every project command. A candidate home and a standard
 runtime home hold separate data.
 
-Prepare the bundled Hack VMM runtime once for this candidate home:
+The shared pool and local image builds require setup. An eligible Direct
+VM project with prebuilt images can skip pool setup. To prepare the
+bundled Hack VMM runtime for this candidate home, run
 
 ```sh
 "$HOME/.hack-next/bin/hack-next" native setup
@@ -67,9 +69,8 @@ Setup shows file sizes, download hosts, hashes and locations, then asks once for
 consent. Check the list for the [pinned build tools](setup.md#the-image-builder).
 A matching release can add missing tools to an existing home with
 `native setup --accept-downloads`.
-A matching install is checked and reused. For the .38 preview, noninteractive
-`up` refuses until setup is complete; interactive `up` can offer setup with the
-same consent and continue after success. For offline inputs or an interrupted
+A matching install is checked and reused. When setup is required, a noninteractive
+start needs prior consent. An interactive start can offer setup. For offline inputs or an interrupted
 download, use [setup and recovery details](setup.md).
 
 `hack-next` keeps its receipt-owned home and refuses a differing
@@ -84,10 +85,11 @@ Check which project file you have. For a native-format file with
 [the native-format commands](authored-commands.md). Validation alone cannot
 confirm runtime setup or start the VM.
 
-The preflight below is for a project with a Compose file. Run setup first.
+The preflight below is for a project with a Compose file. Complete setup
+before running the pool preflight.
 `hack upgrade check` reviews configuration but cannot establish runtime readiness.
 
-On `next`, an Apple Silicon build with the matching Direct VM components
+On Apple Silicon, the .39 candidate
 can start a new, eligible Compose project without preparing the shared pool.
 Grant source access first. A writable share lets services change files in
 your checkout, including ignored files. Review the [sharing settings](setup.md#https-routes-and-source-sharing)
@@ -466,10 +468,9 @@ project has no HTTP route, so it has no address to open." and exits 1. A route
 the native engine does not serve yet, or a machine without native HTTPS, is
 refused with the reason `hack up` gives.
 
-On `5.0.0-next.38`, use `"$HOME/.hack-next/bin/hack-next" up` to start a
-native-format project for the first time or after a clean stop. On the
-`next` branch, `restart` can also start it in either case, with the same
-checks and machine settings as `up`. Hack asks before downloading runtime files. With `--json`, Hack
+In .39, `up` and `restart` can both start a native-format project for the
+first time or after a clean stop. They use the same checks and machine
+settings. If you still use .38, run `up` for those starts. Hack asks before downloading runtime files. With `--json`, Hack
 runs the project in the background and prints one result. If setup still needs
 your consent, run `hack native setup` first. When the new start reports a
 failure, the JSON result includes the reason. If the background process exits
@@ -495,7 +496,7 @@ run records. A lost reply leaves the outcome unconfirmed. Hack never repeats
 a stop request automatically. A saved lease, incomplete startup or unfinished
 recovery still goes through the full stop or recovery checks.
 
-On the `next` branch, if `up` or `restart` stops a running startup process
+In .39, if `up` or `restart` stops a running startup process
 because its deadline expires before Hack confirms readiness, the JSON error can include
 `error.detail.cause.code: "native_startup_timeout"`. A specific runtime or
 route error takes priority. Check `hack ps` and the reported startup outcome.
@@ -558,16 +559,14 @@ budget, `--wait` fails and names the port.
 If a service fails after `up` returns, Hack stops the run and retains the data.
 `ps` names the service and the cause. `ps --json` lists it in `failed`.
 
-On `5.0.0-next.38`, an immediate retry can return `E_STARTUP_INCOMPLETE`
-while the previous start is still stopping. Fix the service error, check
-`"$HOME/.hack-next/bin/hack-next" ps` in the same project and branch,
-and retry `"$HOME/.hack-next/bin/hack-next" up -d` after the previous run stops.
+In .39, you can retry a whole Compose project on native during cleanup.
+After detecting a failure, `up -d` waits up to 35 seconds for the previous
+run to stop. A successful retry reports the previous failure once. If Hack
+cannot confirm the stop, check `ps` and retry in a few seconds.
 
-On the `next` development branch, you can retry a whole Compose project
-on native during cleanup. Once `up -d` detects the failure, it waits up to
-35 seconds for the previous run to stop. A successful retry reports the
-previous failure once. If Hack cannot confirm the stop, check `ps` and
-retry in a few seconds.
+On .38, an immediate retry can return `E_STARTUP_INCOMPLETE`. Fix the
+service error and check `"$HOME/.hack-next/bin/hack-next" ps` in the same
+project and branch. Wait for the previous run to stop before retrying.
 
 The detached summary shows the HTTPS route URL while it warms. With no HTTPS route, it shows a published loopback address if available.
 It prefers a confirmed port when available. While ports are warming, it shows where the first reviewed port will listen.
@@ -637,7 +636,7 @@ If a native-authored project's recovery was interrupted and its pool stopped,
 is empty. Run the printed `down --recover` command to resume the selected
 project and branch. Reading status leaves the pool stopped.
 
-On the `next` branch, if startup stops during a storage check, Hack can release
+In .39, if startup stops during a storage check, Hack can release
 the pending record when it can verify that the command never started or a read finished, and
 that the same run still owns the storage. If Hack cannot confirm the result,
 or a write still needs verification, it keeps the record to prevent a second
@@ -742,26 +741,24 @@ you stop it with plain `hack down` or stop the pool VM via the native executor's
 
 ## Back to Compose
 
-After `"$HOME/.hack-next/bin/hack-next" down --path /absolute/project` confirms
-the native project has stopped, return to Compose with your stable `hack`
-install (`hack up --detach --path /absolute/project`), or run the same candidate
-on Compose with `HACK_RUNTIME_BACKEND=compose`:
+Stop the native project with the same launcher, checkout and branch you
+used to start it. Name the engine explicitly. If both engines have data,
+Hack can refuse automatic selection.
 
 ```sh
-"$HOME/.hack-next/bin/hack-next" down --path /absolute/project
-# Return on stable Hack:
-hack up --detach --path /absolute/project
-# Or test Compose with the candidate (shares ~/.hack; stop stable hackd first):
+HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" down --path /absolute/project
+```
+
+Wait for a confirmed stop. To resume an existing stable v4 Compose project,
+use its stable CLI. To test the candidate on Compose instead,
+[stop stable hackd](install.md#stop-stable-hackd-before-a-compose-run)
+first. The candidate and stable Compose commands share `~/.hack` by default.
+
+```sh
 HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --detach --path /absolute/project
 ```
 
-Candidate Compose mode uses your ordinary `~/.hack` home rather than the
-private native home, so stop stable `hackd` before running `hack-next` on
-Compose (see [stop stable hackd before a Compose run](install.md#stop-stable-hackd-before-a-compose-run)).
-The .38 launcher sets `HACK_RUNTIME_BACKEND`, so it ignores `runtime.engine`.
-With a newer manager and bundle that support [project selection](../install.md),
-check the active engine in the checkout with
-`"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`.
+Keep the explicit selector on later commands for that project.
 On a standard v5 build, choose Compose explicitly with
 `hack config set --path /absolute/project runtime.engine compose` and
 `hack up --detach --path /absolute/project`.

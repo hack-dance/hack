@@ -367,6 +367,7 @@ export const CI_JOBS = [
   "test shard 8/8",
   "test",
   "linux-process-lifetime",
+  "CLI build smoke",
 ] as const;
 
 /** Candidate release qualification also requires every compiler architecture. */

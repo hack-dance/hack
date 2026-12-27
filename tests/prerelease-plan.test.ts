@@ -128,6 +128,7 @@ const jobNames = [
   "test shard 8/8",
   "test",
   "linux-process-lifetime",
+  "CLI build smoke",
 ];
 const jobs = jobNames.map((name, id) => ({
   check_run_url: `https://api.github.com/repos/fixture/repository/check-runs/${1000 + id}`,

@@ -1162,7 +1162,7 @@ jobs:
         uses: ./.github/actions/ci-dependency-cache
       - name: Install dependencies
         run: bun install --frozen-lockfile
-      # The one-off checks and builds run once, on shard 8 (Linux when pooled).
+      # The one-off checks run once, on shard 8 (Linux when pooled).
       - name: Report selected macOS files deferred to the integration run
         if: matrix.shard == 8 && needs.changes.outputs.defer_macos == 'true'
         env:
@@ -1246,13 +1246,44 @@ jobs:
             ${{ runner.temp }}/test-shard-symlink-durations.json
           if-no-files-found: ignore
           retention-days: 7
+
+  build-smoke:
+    # The compiled CLI and the release archive build once on Linux, in their own
+    # job so they do not extend a test shard. `test` and the prerelease gate
+    # require it whenever the change scope selects it.
+    name: CLI build smoke
+    needs: changes
+    if: ${{ needs.changes.outputs.build_smoke == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: "1.4.4"
+      - name: Cache Bun downloads
+        uses: ./.github/actions/ci-dependency-cache
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Restore compiled CLI and compiler dependencies
+        # The Linux Config compiler job saves this cache; this job only reads it.
+        uses: ./.github/actions/ci-dependency-cache
+        with:
+          mode: rust
+          kind: compiler-cli
+          save: manual
+          target: |
+            .hack-local/config-compiler-target
+            .hack-local/cli-target
       - run: bash scripts/setup-cli-zig.sh
-        if: matrix.shard == 8 && needs.changes.outputs.build_smoke == 'true'
       - name: Build CLI
-        if: matrix.shard == 8 && needs.changes.outputs.build_smoke == 'true'
         run: bun run build
       - name: Build release smoke (no tests)
-        if: matrix.shard == 8 && needs.changes.outputs.build_smoke == 'true'
         run: bun run build:release --skip-tests --no-clean --out=dist/release-ci
 
   test-focus:
@@ -1381,7 +1412,7 @@ jobs:
     # This dependency waits for Docker on any event that selects the shards.
     # The result gates this required check on PRs; integration and release
     # events continue to account for Docker via their workflow results.
-    needs: [changes, test-shard, test-focus, linux-process-lifetime, config-compiler, guest-protocol, resource-e2e, docker-e2e]
+    needs: [changes, test-shard, test-focus, linux-process-lifetime, config-compiler, guest-protocol, resource-e2e, docker-e2e, build-smoke]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1406,6 +1437,8 @@ jobs:
           DOCKER_RESULT: ${{ needs.docker-e2e.result }}
           RESOURCE_ENABLED: ${{ needs.changes.outputs.resource_e2e }}
           RESOURCE_RESULT: ${{ needs.resource-e2e.result }}
+          BUILD_ENABLED: ${{ needs.changes.outputs.build_smoke }}
+          BUILD_RESULT: ${{ needs.build-smoke.result }}
         run: |
           if [ "$PR_DRAFT" = "true" ]; then
             echo "skipped: draft — full pull-request evidence is required before merge"
@@ -1434,6 +1467,10 @@ jobs:
           case "$RESOURCE_ENABLED:$RESOURCE_RESULT" in
             true:success|false:skipped) ;;
             *) echo "Resource cleanup evidence did not match its plan"; exit 1 ;;
+          esac
+          case "$BUILD_ENABLED:$BUILD_RESULT" in
+            true:success|false:skipped) ;;
+            *) echo "CLI build smoke evidence did not match its plan (enabled: $BUILD_ENABLED, result: $BUILD_RESULT)" >&2; exit 1 ;;
           esac
           case "$LIFETIME_ENABLED:$LIFETIME_RESULT" in
             true:success|false:skipped) ;;

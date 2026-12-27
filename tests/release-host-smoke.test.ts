@@ -113,7 +113,7 @@ test("CI and the release build use the same pins, build and installed-archive ac
 test("jobs install Zig before compiling the CLI and its guest helpers", async () => {
   for (const [workflow, name] of [
     ["ci.yml", "config-compiler"],
-    ["ci.yml", "test-shard"],
+    ["ci.yml", "build-smoke"],
     ["ci.yml", "docker-e2e-shard"],
     ["ci.yml", "compose-upgrade-trial"],
     ["ci.yml", "resource-e2e"],

@@ -34,6 +34,78 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+export function portableMultiserviceCompose(opts: {
+  readonly name: string;
+  readonly bunImage: string;
+  readonly postgresImage: string;
+}) {
+  const { name, bunImage, postgresImage } = opts;
+  const labels = { [OWNER]: name };
+  return {
+    name,
+    services: {
+      app: {
+        image: bunImage,
+        pull_policy: "never",
+        labels,
+        // Compose must pass SQL interpolation to Bun without expanding it.
+        command: ["bun", "-e", APP.replaceAll("$", () => "$$")],
+        environment: {
+          PORTABLE_OWNER: name,
+          // Cloud-injected proxies must not route private service requests.
+          NO_PROXY: INTERNAL_SERVICE_NO_PROXY,
+          no_proxy: INTERNAL_SERVICE_NO_PROXY,
+        },
+        depends_on: { db: { condition: "service_healthy" } },
+        healthcheck: {
+          test: [
+            "CMD",
+            "bun",
+            "-e",
+            'const r = await fetch("http://127.0.0.1:3000/"); process.exit(r.status === 200 ? 0 : 1)',
+          ],
+          interval: "1s",
+          timeout: "5s",
+          retries: 30,
+        },
+      },
+      db: {
+        image: postgresImage,
+        pull_policy: "never",
+        labels,
+        environment: {
+          POSTGRES_DB: "portable",
+          POSTGRES_HOST_AUTH_METHOD: "trust",
+          NO_PROXY: INTERNAL_SERVICE_NO_PROXY,
+          no_proxy: INTERNAL_SERVICE_NO_PROXY,
+        },
+        volumes: ["data:/var/lib/postgresql/data"],
+        healthcheck: {
+          // The init server accepts Unix sockets only. The app needs TCP for
+          // its first SQL statement, before it starts serving HTTP.
+          test: [
+            "CMD",
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "5432",
+            "-U",
+            "postgres",
+            "-d",
+            "portable",
+          ],
+          interval: "1s",
+          timeout: "5s",
+          retries: 30,
+        },
+      },
+    },
+    volumes: { data: { labels } },
+    networks: { default: { internal: true, labels } },
+  };
+}
+
 /** No ingress, published ports, package installation, or credential dependencies. */
 export const portableMultiserviceScenario: Scenario = {
   name: "portable-multiservice",
@@ -77,7 +149,6 @@ export const portableMultiserviceScenario: Scenario = {
     });
     const name = fixture.name;
     const canary = `${name}-canary`;
-    const labels = { [OWNER]: name };
     await Bun.write(
       join(fixture.hackDir, "hack.config.json"),
       JSON.stringify({
@@ -92,56 +163,9 @@ export const portableMultiserviceScenario: Scenario = {
     );
     await Bun.write(
       join(fixture.hackDir, "docker-compose.yml"),
-      JSON.stringify({
-        name,
-        services: {
-          app: {
-            image: bunImage,
-            pull_policy: "never",
-            labels,
-            // Compose must pass SQL interpolation to Bun without expanding it.
-            command: ["bun", "-e", APP.replaceAll("$", () => "$$")],
-            environment: {
-              PORTABLE_OWNER: name,
-              // Cloud-injected proxies must not route private service requests.
-              NO_PROXY: INTERNAL_SERVICE_NO_PROXY,
-              no_proxy: INTERNAL_SERVICE_NO_PROXY,
-            },
-            depends_on: { db: { condition: "service_healthy" } },
-            healthcheck: {
-              test: [
-                "CMD",
-                "bun",
-                "-e",
-                'const r = await fetch("http://127.0.0.1:3000/"); process.exit(r.status === 200 ? 0 : 1)',
-              ],
-              interval: "1s",
-              timeout: "5s",
-              retries: 30,
-            },
-          },
-          db: {
-            image: postgresImage,
-            pull_policy: "never",
-            labels,
-            environment: {
-              POSTGRES_DB: "portable",
-              POSTGRES_HOST_AUTH_METHOD: "trust",
-              NO_PROXY: INTERNAL_SERVICE_NO_PROXY,
-              no_proxy: INTERNAL_SERVICE_NO_PROXY,
-            },
-            volumes: ["data:/var/lib/postgresql/data"],
-            healthcheck: {
-              test: ["CMD", "pg_isready", "-U", "postgres", "-d", "portable"],
-              interval: "1s",
-              timeout: "5s",
-              retries: 30,
-            },
-          },
-        },
-        volumes: { data: { labels } },
-        networks: { default: { internal: true, labels } },
-      })
+      JSON.stringify(
+        portableMultiserviceCompose({ name, bunImage, postgresImage })
+      )
     );
     const cli = async (args: readonly string[]) => {
       const result = await ctx.cli({

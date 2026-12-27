@@ -13,7 +13,7 @@ bun run test:e2e:local:docker       # tier 1 + tier 2 (docker + real global infr
 
 bun tests/e2e/run.ts --list         # list scenarios
 bun tests/e2e/run.ts --only=init    # run a subset by name
-bun tests/e2e/run.ts --shard=2/4    # run one deterministic CI shard of the default set
+bun tests/e2e/run.ts --shard=2/6    # run one deterministic CI shard of the default set
 HACK_E2E_KEEP=1 bun tests/e2e/run.ts --only=doctor   # keep temp dirs for debugging
 HACK_E2E_REQUIRE_TMUX=1 bun tests/e2e/run.ts --only=lifecycle-session-recovery
 ```
@@ -49,25 +49,26 @@ share the symlinked TMPDIR tests. Pull requests run the selected shards
 alongside the `test focus` checks. The aggregate also checks whether
 the compiler, guest, process lifetime and resource jobs ran as planned.
 
-`docker-e2e` is a fan-in job. The scenarios run on four parallel
-`docker-e2e shard i/4` runners, each with `bun tests/e2e/run.ts --shard=i/4`.
+`docker-e2e` is a fan-in job. The scenarios run on six parallel
+`docker-e2e shard i/6` runners, each with `bun tests/e2e/run.ts --shard=i/6`.
 `tests/e2e/shard.ts` splits the default scenario set deterministically: it puts
 each scenario in the lightest shard, longest first, using the checked-in
 duration hints. Every scenario runs in exactly one shard, and
 `tests/e2e-shard.test.ts` proves that for the current list. The custom-network
 qualification runs as three parts (`native-config-networks-lifecycle`,
 `-policy`, `-ingress`), each with its own three-checkout startup and cleanup, so
-the parts land on separate shards; `native-config-compose` and `-routing` share
-the fourth. Shard 4 also runs `lifecycle-host-process` and
+the parts land on separate shards. With the current hints, `native-config-compose`
+runs on shard 4 and `native-config-routing` on shard 5.
+Shard 4 also runs `lifecycle-host-process` and
 `lifecycle-session-recovery` a second time with the supervisor. The recovery
 test isolates the CLI and its configuration and compatibility helpers, leaving
 out only the supervisor. It checks the supervisor error, absence of ownership
 and a successful `down` before exercising recovery with the complete install. The
-`docker-e2e` aggregate requires all four shards when the suite is selected.
+`docker-e2e` aggregate requires all six shards when the suite is selected.
 An out-of-scope skip is valid on a ready pull request or a scoped push
 to `next`. The prerelease check requires each shard by name. To reproduce
 one shard locally, run
-`bun tests/e2e/run.ts --list --shard=i/4`, then rerun its names with `--only`.
+`bun tests/e2e/run.ts --list --shard=i/6`, then rerun its names with `--only`.
 `--shard` and `--only` cannot be combined.
 
 When a shard fails, the process-policy scenario keeps its fixture roots and
@@ -215,7 +216,10 @@ platform identity, not cross-architecture package compatibility.
 Hack CLI in slim mode. It needs Docker with Compose and locally cached
 `oven/bun:1.4.4-slim` and `postgres:17.6-alpine`; image tags are resolved to immutable
 IDs before startup, and the scenario never pulls. Missing prerequisites fail.
-It uses a private internal Compose network, no published ports or `hack-dev`, and
+The app runs SQL before serving HTTP. Its database dependency checks TCP on
+`127.0.0.1:5432` inside the database container so the temporary socket-only
+PostgreSQL server cannot signal readiness during initialization.
+The fixture uses a private internal Compose network, no published ports or `hack-dev`, and
 explicitly disables Hack internal DNS/TLS. No credentials or global setup are needed.
 
 ```sh

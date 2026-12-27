@@ -8,6 +8,7 @@ pub(in crate::compose::lifecycle) struct Attached {
     task: Task,
     launch: Launch,
     forced: bool,
+    signal_group: bool,
 }
 
 struct Launch {
@@ -23,6 +24,39 @@ enum Outcome<'a> {
     Interrupted { force: &'a AtomicUsize },
 }
 
+// Docker CLI 29 relays a non-TTY interrupt by closing its plugin socket.
+// Linux uses an abstract address. Darwin silently skips the relay if the
+// pathname cannot fit in sun_path. Leave TMPDIR intact for interpolation.
+fn needs_group_signal(command: &Command) -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let tmp = command
+        .get_envs()
+        .find(|(key, _)| *key == "TMPDIR")
+        .map(|(_, value)| value.map(ToOwned::to_owned))
+        .unwrap_or_else(|| std::env::var_os("TMPDIR"));
+    tmp.is_some_and(|dir| plugin_socket_too_long(std::path::Path::new(&dir)))
+}
+
+fn plugin_socket_too_long(dir: &std::path::Path) -> bool {
+    use std::path::Component;
+    // Match Go filepath.Join without resolving symlinks or a relative base.
+    let mut path = PathBuf::new();
+    for part in dir.components() {
+        match part {
+            Component::CurDir => (),
+            Component::ParentDir if path.file_name().is_some() => {
+                path.pop();
+            }
+            Component::ParentDir if path.has_root() => (),
+            _ => path.push(part),
+        }
+    }
+    // docker_cli_ followed by 16 random bytes in hexadecimal, plus NUL.
+    path.join("docker_cli_").as_os_str().len() + 32 > 103
+}
+
 impl Start {
     pub(super) fn attach(
         mut self,
@@ -34,7 +68,7 @@ impl Start {
             plain(scope.selection)?;
             scope.initial()
         };
-        let (task, revision, receipts) = self
+        let (task, revision, receipts, signal_group) = self
             .files
             .with_references(scope.selection, scope.signal, valid, |files, lock| {
                 let plan = Plan {
@@ -53,7 +87,11 @@ impl Start {
                 } else {
                     args.extend(files.targets().iter().map(String::as_str));
                 }
-                let mut command = compose_program(scope, files, &plan.paths, &args)?.into_session();
+                let configured = configured_compose(scope, files, &plan.paths, &args)?;
+                let signal_group = needs_group_signal(&configured);
+                let mut command = Program::prepare(&configured)
+                    .ok_or_else(conflict)?
+                    .into_session();
                 plan.warn_build()?;
                 plan.owned()?;
                 plan.bootstrap()?;
@@ -67,12 +105,13 @@ impl Start {
                 plan.verify()?;
                 let task = revision.spawn(&mut command, Kind::Attached, || plan.unchanged())?;
                 scope.hooks.helpers.keep();
-                Ok::<_, Error>((task, revision, receipts))
+                Ok::<_, Error>((task, revision, receipts, signal_group))
             })
             .ok_or_else(conflict)??;
         Ok(Box::new(Attached {
             task,
             forced: false,
+            signal_group,
             launch: Launch {
                 revision,
                 receipts,
@@ -121,6 +160,15 @@ impl Launch {
 }
 
 impl Attached {
+    fn signal_compose(&self, signal: i32) {
+        // Choose exactly one route. Sending to both can force a graceful stop.
+        if self.signal_group {
+            self.task.signal_owned_group(signal);
+        } else {
+            self.task.signal_leader(signal);
+        }
+    }
+
     // The CLI owns the terminal. Take each pending signal once so another
     // Ctrl-C can reach Compose while it is waiting for services to stop.
     fn forward(&mut self, signal: &AtomicUsize, first: &mut Option<usize>) {
@@ -129,7 +177,7 @@ impl Attached {
             let notify = first.is_none();
             self.forced |= !notify;
             first.get_or_insert(seen);
-            self.task.signal_leader(if seen as i32 == libc::SIGINT {
+            self.signal_compose(if seen as i32 == libc::SIGINT {
                 libc::SIGINT
             } else {
                 libc::SIGTERM
@@ -203,7 +251,7 @@ impl Attached {
             // Do not deliver a second stop if a terminal signal got here first.
             self.forward(request.signal, &mut first);
             if first.is_none() {
-                self.task.signal_leader(libc::SIGTERM);
+                self.signal_compose(libc::SIGTERM);
             }
             while let Ok(None) = self.task.poll_stream(|_, _| Ok(())) {
                 self.forward(request.signal, &mut first);
@@ -403,4 +451,23 @@ impl Plan<'_> {
             .filter(|_| ids.is_empty())
             .ok_or_else(conflict)
     }
+}
+
+#[test]
+fn docker_plugin_socket_limit_counts_cleaned_bytes() {
+    use std::path::Path;
+    for (size, overflow) in [(59, false), (60, true)] {
+        let dir = format!("/{}é", "x".repeat(size - 3));
+        for suffix in ["", "/", "//./", "/skip/.."] {
+            assert_eq!(
+                plugin_socket_too_long(Path::new(&format!("{dir}{suffix}"))),
+                overflow
+            );
+        }
+    }
+    assert!(!plugin_socket_too_long(Path::new(&format!(
+        "/{}/../tmp",
+        "x".repeat(80)
+    ))));
+    assert!(plugin_socket_too_long(Path::new(&"../".repeat(22))));
 }

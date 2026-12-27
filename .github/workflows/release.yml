@@ -7,16 +7,16 @@ on:
         description: 'Release tag (e.g., v0.1.0)'
         required: false
       channel:
-        description: Stable on main, prerelease on next, desktop-dry-run on either protected branch, stable-dry-run builds and signs without publishing
+        description: Stable on main, prerelease on next, prerelease-images for an already published preview, or a dry run
         type: choice
-        options: [stable, prerelease, desktop-dry-run, stable-dry-run]
+        options: [stable, prerelease, prerelease-images, desktop-dry-run, stable-dry-run]
         default: stable
       prerelease_version:
-        description: 'Candidate version, or version to package for desktop-dry-run'
+        description: 'Candidate version, published preview for image recovery, or version to package for desktop-dry-run'
         type: string
         required: false
       source_revision:
-        description: 'Full approved next commit SHA for the candidate'
+        description: 'Full approved next commit SHA for the candidate or published preview'
         type: string
         required: false
       publish_prerelease:
@@ -60,6 +60,73 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  # Recover only the published preview's container images. Never execute a
+  # supplied checkout until the public tag and release metadata agree.
+  check-image-recovery:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'prerelease-images' && github.ref_protected && github.ref == 'refs/heads/next' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      deployments: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Match the latest published preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_VERSION: ${{ inputs.prerelease_version }}
+          IMAGE_REVISION: ${{ inputs.source_revision }}
+          SHOULD_PUSH: ${{ inputs.publish_prerelease }}
+        run: bun scripts/check-published-image.ts plan
+
+  approve-image-recovery:
+    needs: check-image-recovery
+    if: ${{ inputs.publish_prerelease }}
+    runs-on: ubuntu-24.04
+    environment: v5-prerelease
+    permissions:
+      contents: read
+      deployments: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Confirm the recorded prerelease environment decision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_VERSION: ${{ inputs.prerelease_version }}
+          IMAGE_REVISION: ${{ inputs.source_revision }}
+        run: bun scripts/check-published-image.ts publish
+
+  recover-images:
+    needs: [check-image-recovery, approve-image-recovery]
+    if: >-
+      ${{ !cancelled() && needs.check-image-recovery.result == 'success' &&
+          (!inputs.publish_prerelease || needs.approve-image-recovery.result == 'success') }}
+    uses: ./.github/workflows/publish-runtime-images.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      channel: prerelease
+      version: ${{ inputs.prerelease_version }}
+      revision: ${{ inputs.source_revision }}
+      push: ${{ inputs.publish_prerelease }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ inputs.publish_prerelease && secrets.DOCKERHUB_USERNAME || '' }}
+      DOCKERHUB_TOKEN: ${{ inputs.publish_prerelease && secrets.DOCKERHUB_TOKEN || '' }}
 
   desktop-dry-run:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'desktop-dry-run' && github.ref_protected && (github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main') }}

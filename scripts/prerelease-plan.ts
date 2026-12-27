@@ -352,10 +352,12 @@ export const CI_JOBS = [
   "Candidate core (macos-latest)",
   "secret-scan",
   "runtime-images",
-  "docker-e2e shard 1/4",
-  "docker-e2e shard 2/4",
-  "docker-e2e shard 3/4",
-  "docker-e2e shard 4/4",
+  "docker-e2e shard 1/6",
+  "docker-e2e shard 2/6",
+  "docker-e2e shard 3/6",
+  "docker-e2e shard 4/6",
+  "docker-e2e shard 5/6",
+  "docker-e2e shard 6/6",
   "docker-e2e",
   "test shard 1/8",
   "test shard 2/8",
@@ -865,7 +867,7 @@ function vmmPayload(entries: readonly string[]) {
   return present;
 }
 
-function renderReleaseMetadata(
+export function renderReleaseMetadata(
   metadata: ReturnType<typeof prereleaseMetadata>
 ) {
   return `${JSON.stringify(metadata, null, 2)}\n`;

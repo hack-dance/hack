@@ -309,12 +309,12 @@ pub(super) fn selected_name<'a>(scope: &'a Scope) -> Option<&'a str> {
     .then_some(scope.project)
 }
 
-fn compose_program(
+fn configured_compose(
     scope: &Scope,
     files: &Startup,
     paths: &[PathBuf],
     args: &[&str],
-) -> Result<Program, Error> {
+) -> Result<Command, Error> {
     let mut cmd =
         scope
             .selection
@@ -331,7 +331,16 @@ fn compose_program(
                 .ok_or_else(conflict)?,
         );
     }
-    Program::prepare(&cmd).ok_or_else(conflict)
+    Ok(cmd)
+}
+
+fn compose_program(
+    scope: &Scope,
+    files: &Startup,
+    paths: &[PathBuf],
+    args: &[&str],
+) -> Result<Program, Error> {
+    Program::prepare(&configured_compose(scope, files, paths, args)?).ok_or_else(conflict)
 }
 
 fn compose(

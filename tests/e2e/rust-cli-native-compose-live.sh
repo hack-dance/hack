@@ -333,6 +333,32 @@ DOC
     test ! -e .hack/hack.env.qa.local.yaml
   fi
   run_cli update rust env set --local --env qa --service web --value-stdin ORIGIN <<<amber
+  # Saved exec keeps the running environment without a drift warning.
+  # A new container would use different inputs, so both clients must refuse it.
+  since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+  for side in rust ref; do
+    run_cli "saved-$side" "$side" exec web -- /bin/sh -ec \
+      'test "$FRONT" = violet; test -z "${ORIGIN+x}"; echo saved-env-ok'
+    printf 'saved-env-ok\n' | cmp - "$base/$step.out"
+    test ! -s "$base/$step.err"
+    code=0
+    run_cli "changed-$side" "$side" run --profile dev --env qa web -- /bin/true || code=$?
+    test "$code" = 1
+    test ! -s "$base/$step.out"
+    grep -Fq 'inputs differ from the saved run generation' "$base/$step.err"
+    unchanged
+  done
+  cmp "$base/changed-rust.err" "$base/changed-ref.err"
+  step=changed-events
+  docker_local events --since "$since" --until "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" \
+    --filter type=container --filter "label=com.docker.compose.project=$scope" \
+    --format '{{.Action}}' |
+    awk '
+      /^exec_create(:|$)/ && /saved-env-ok/ { execs++ }
+      /^create$/ { creates++ }
+      END { exit !(execs == 2 && creates == 0) }
+    '
+
   run_cli restart "$reader" restart --env qa --profile dev --json
   jq -e '.ok and .data.status == "ready"' "$base/restart.out" >/dev/null
   second=$(observed)

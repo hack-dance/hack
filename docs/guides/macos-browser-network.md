@@ -105,11 +105,13 @@ does not move the proxy, its routes or its certificates.
 For Compose, compare the active Docker context and the selected CLI's
 [read-only status](../reference/global-status-observe.md). Check any
 `DOCKER_CONTEXT` or `DOCKER_HOST` override in the calling shell. Keep the
-current context while investigating.
+current context while investigating. A Native preview can have a separate
+Hack home without the shared proxy's Compose file. Select Compose for this
+check to read the proxy's own configuration.
 
 ```bash
 docker context show
-hack global status --json --observe
+HACK_RUNTIME_BACKEND=compose hack global status --json --observe
 dscacheutil -q host -a name admin.my-project.hack.local
 ```
 

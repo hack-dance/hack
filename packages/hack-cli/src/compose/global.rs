@@ -179,7 +179,12 @@ pub(crate) fn run(cmd: &Invocation, exe: &Path) -> Option<io::Result<ExitCode>> 
         }
         let home = settings::absolute(&settings::home()?)?;
         let signals = QuitSignals::listen().ok()?;
-        return Some(observe::run(cmd, home, &signals.status));
+        let hint = if native {
+            "Native selected. To inspect the shared stack, repeat this check with HACK_RUNTIME_BACKEND=compose"
+        } else {
+            "run: hack global install"
+        };
+        return Some(observe::run(cmd, home, hint, &signals.status));
     }
     if cmd.path == "global authorize" {
         if cfg!(target_os = "macos") || !cmd.only(&["no-interactive"]) {

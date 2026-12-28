@@ -422,6 +422,59 @@ fn observe(f: &Fixture, path: &std::path::Path, scenario: &str) -> serde_json::V
 }
 
 #[test]
+fn observe_on_a_native_preview_keeps_homes_separate_and_suggests_a_read_only_check() {
+    let f = observe_fixture();
+    let preview = f.path.join("preview");
+    fs::create_dir(&preview).unwrap();
+    fs::write(
+        preview.join("hack.config.json"),
+        r#"{"default_domain":"not a domain","logging":{"enabled":true}}"#,
+    )
+    .unwrap();
+    let result = cmd(&f, "status")
+        .env("HACK_CANDIDATE_ENTRYPOINT", "hack-next")
+        .env("HACK_CANDIDATE_DEFAULT", "native")
+        .env("HACK_CANDIDATE_CLI_HOME", &preview)
+        .env("HACK_CANDIDATE_NATIVE_HOME", f.path.join("runtime"))
+        .env("HACK_NATIVE_BINARY", f.path.join("hack-native"))
+        .env("SCENARIO", "valid")
+        .args(["--json", "--observe"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let data = &report["data"];
+    assert_eq!(data["summary"]["ok"], false);
+    assert_eq!(data["proxy_network"]["readable"], false);
+    assert_eq!(data["caddy"]["error"], data["proxy_network"]["error"]);
+    for service in ["caddy", "logging"] {
+        let file = preview.join(service).join("docker-compose.yml");
+        let message = data[service]["error"].as_str().unwrap();
+        assert!(message.contains(file.to_str().unwrap()));
+        assert!(!message.contains("global install"), "{message}");
+        assert!(message.contains("Native"));
+        assert!(message.contains("HACK_RUNTIME_BACKEND=compose"));
+        assert!(!file.exists());
+    }
+    let calls = fs::read_to_string(f.path.join("status.calls")).unwrap();
+    assert!(!calls.lines().any(|line| line.starts_with("compose ")));
+    assert!(!f.path.join("replayed").exists());
+    assert!(!f.path.join("unwanted").exists());
+
+    let compose = observe(&f, &f.binary, "valid");
+    assert_eq!(compose["caddy"]["ok"], true);
+    assert_eq!(compose["proxy_network"]["ok"], true);
+    fs::remove_file(f.path.join("global/caddy/docker-compose.yml")).unwrap();
+    let missing = observe(&f, &f.binary, "valid");
+    assert!(
+        missing["caddy"]["error"]
+            .as_str()
+            .unwrap()
+            .ends_with("(run: hack global install)")
+    );
+}
+
+#[test]
 fn observe_never_boots_or_upgrades_unknown_evidence_to_healthy() {
     let f = observe_fixture();
     let read = |scenario| observe(&f, &f.binary, scenario);

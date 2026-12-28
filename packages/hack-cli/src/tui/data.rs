@@ -33,6 +33,7 @@ pub struct Service {
     pub state: String,
     pub health: String,
     pub session: Option<Attachment>,
+    pub log_instance: Option<String>,
     pub targetable: bool,
 }
 impl Service {
@@ -121,6 +122,8 @@ struct Row {
     health: Option<String>,
     #[serde(default, alias = "Labels")]
     labels: Value,
+    #[serde(default)]
+    container: Value,
     #[serde(rename = "dashboardShell")]
     shell: Option<String>,
 }
@@ -177,6 +180,7 @@ impl Rows {
                 state: s.status,
                 health: s.health,
                 labels: Value::Null,
+                container: Value::Null,
                 shell: None,
             })
             .collect();
@@ -292,6 +296,13 @@ impl Snapshot {
                 targetable: (backend == Backend::Compose || adoption.is_some())
                     && crate::compose::service_name(&row.service)
                     && label(&row.labels, "hack.lifecycle.process") != Some("true"),
+                // The container can still produce logs when a different
+                // dependency is degraded and shell attachment is disabled.
+                log_instance: row
+                    .container
+                    .as_str()
+                    .filter(|id| direct.is_some() && super::child::valid_key(id))
+                    .map(str::to_owned),
                 name: row.service,
                 state: safe(&row.state),
                 health: safe(row.health.as_deref().unwrap_or_default()),
@@ -309,8 +320,9 @@ impl Snapshot {
             }
             b.targetable &= a.targetable;
             if backend == Backend::Native {
-                // Ambiguous replicas cannot identify a shell.
+                // Ambiguous replicas cannot identify a single instance.
                 b.session = None;
+                b.log_instance = None;
             }
             true
         });

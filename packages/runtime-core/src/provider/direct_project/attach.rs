@@ -2,8 +2,8 @@
 //! Retain the operation lease only through submission, never for a shell's
 //! lifetime. A separate down or restart can then terminate the connection.
 use super::{
-    Candidate, CandidateError, DirectVmmRuntime, Enrollment, Phase, Request, changed, invalid,
-    stack,
+    Access, Candidate, CandidateError, DirectVmmRuntime, Enrollment, Phase, Request, changed,
+    invalid, stack,
 };
 use crate::provider::direct_vmm::project_stack_dir;
 use std::path::{Path, PathBuf};
@@ -51,7 +51,7 @@ pub fn admit(candidate: &Candidate, req: &Request) -> Result<Admission, Candidat
     if req.authored.is_some() {
         return Err(invalid());
     }
-    let project = Enrollment::open(candidate, &req.scope, false)?;
+    let project = Enrollment::open(candidate, &req.scope, Access::Existing)?;
     if project.owner.phase != Phase::Running
         || project.owner.run.as_ref() != Some(&req.scope.run)
         || project.owner.boot.as_ref() != Some(&boot)

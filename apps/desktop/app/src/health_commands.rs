@@ -4,13 +4,12 @@ use std::time::{Duration, Instant};
 
 #[cfg(hack_terminal)]
 use crate::command_control::CommandCompletion;
-use gpui_kit::{AnyElement, ClipboardItem, Context, Window};
 #[cfg(hack_terminal)]
-use gpui_kit::{AnyWindowHandle, AppContext as _};
-#[cfg(hack_terminal)]
-use hack_desktop_core::machine_gate::Holder;
+use gpui_kit::AnyWindowHandle;
+use gpui_kit::{AnyElement, AppContext as _, ClipboardItem, Context, Window};
 use hack_desktop_core::{
     doctor::{DoctorRun, Finish},
+    machine_gate::Holder,
     setup::Report,
     terminal::{CommandAvailability, CommandControl},
 };
@@ -161,10 +160,73 @@ impl HackApp {
     }
 
     fn launch_health_repair(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(queue) = &self.health.queue else {
+        let Some(queue) = &mut self.health.queue else {
             return;
         };
         let command = queue.command();
+        // Banners, Doctor and Fix all can all hold a restart from an older
+        // observation. Recheck the pinned install and every alternate before
+        // handing the exact checked command to the PTY.
+        if queue.current().restarts_daemon() {
+            let Some(ticket) = self.machine.try_begin(Holder::Command) else {
+                self.health.queue = None;
+                self.health.recent_failure = Some("Another action is running. Check again.".into());
+                cx.notify();
+                return;
+            };
+            queue.checking = true;
+            let window = window.window_handle();
+            let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
+            cx.spawn(async move |this, cx| {
+                let fresh = cx.background_executor().spawn(async move {
+                    source.setup_for(hack_desktop_core::setup::CheckScope::Daemon)
+                }).await;
+                let opened = cx.update_window(window, |_, window, cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        if !app.machine.finish(ticket) {
+                            return;
+                        }
+                        let Some(queue) = &mut app.health.queue else {
+                            return;
+                        };
+                        queue.checking = false;
+                        let failure = if queue.stopping {
+                            "Repairs stopped."
+                        } else if !restart_still_offered(&command, &fresh) {
+                            "Couldn’t confirm the same hackd restart. Check the selected CLI and its daemon again."
+                        } else {
+                            app.run_health_command(command, window, cx);
+                            return;
+                        };
+                        app.health.queue = None;
+                        app.health.recent_failure = Some(failure.into());
+                        app.refresh_now_async(cx);
+                        cx.notify();
+                    });
+                });
+                // The app can outlive its window. A late result must not
+                // leave it busy or clear a newer installation's queue.
+                if opened.is_err() {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.machine.finish(ticket) {
+                            app.health.queue = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            }).detach();
+            cx.notify();
+            return;
+        }
+        self.run_health_command(command, window, cx);
+    }
+
+    fn run_health_command(
+        &mut self,
+        command: CommandControl,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !shared::run(self, command, window, cx) {
             self.health.queue = None;
             self.health.recent_failure = Some("The terminal couldn’t start this repair.".into());
@@ -326,6 +388,15 @@ impl HackApp {
         self.refresh_now_async(cx);
         cx.notify();
     }
+}
+
+pub(crate) fn restart_still_offered(command: &CommandControl, report: &Report) -> bool {
+    use crate::health_model::{machine_repair, setup_card};
+    setup_card(report, "daemon")
+        .and_then(|card| machine_repair(card, report))
+        .is_some_and(|fresh| {
+            fresh.restarts_daemon() && fresh.control.availability == command.availability
+        })
 }
 
 #[cfg(hack_terminal)]
@@ -605,6 +676,32 @@ mod tests {
             }))]
         }
 
+        fn setup_for(&self, scope: hack_desktop_core::setup::CheckScope) -> Report {
+            assert_eq!(scope, hack_desktop_core::setup::CheckScope::Daemon);
+            fs::write(self.home.join("owner-checked"), "").unwrap();
+            let mut fresh = self.setup();
+            let unknown = self.home.join("alias-unreadable").exists();
+            fresh.cards.push(Card {
+                id: "daemon".into(),
+                title: "hackd".into(),
+                status: if unknown {
+                    Status::Unknown
+                } else {
+                    Status::NeedsAttention
+                },
+                detail: String::new(),
+                remedy: if unknown {
+                    Remedy::None
+                } else if self.home.join("alias-changed").exists() {
+                    Remedy::Doc("https://example.invalid/shared-home".into())
+                } else {
+                    Remedy::Copy("hack daemon restart".into())
+                },
+                checks: Vec::new(),
+            });
+            fresh
+        }
+
         fn setup(&self) -> Report {
             let checked = |id: &str, command: &str| {
                 let passed = self.home.join(id).exists();
@@ -628,7 +725,7 @@ mod tests {
                     checks: Vec::new(),
                 }
             };
-            Report {
+            let mut report = Report {
                 cli_version: Some("5.0.0".into()),
                 backend: Some("compose".into()),
                 cli_program: Some(self.home.join("hack").to_string_lossy().into_owned()),
@@ -652,7 +749,11 @@ mod tests {
                     checked("trust", "trust"),
                 ],
                 project_registry_read: false,
+            };
+            if self.home.join("daemon").exists() {
+                report.cards.push(checked("daemon", "restart"));
             }
+            report
         }
     }
 
@@ -666,15 +767,26 @@ mod tests {
             "changed",
             "stopped",
             "row-stopped",
+            "alias-changed",
+            "alias-unreadable",
+            "alias-cancelled",
+            "alias-owned",
         ] {
             let home =
                 std::env::temp_dir().join(format!("hack-repair-{}-{case}", std::process::id()));
             fs::create_dir(&home).unwrap();
             let source = Arc::new(RepairSource { home: home.clone() });
+            let restart_case = case.starts_with("alias-");
             let script = home.join("hack");
             fs::write(
                 &script,
                 r#"#!/bin/sh
+if [ "$1 $2" = 'daemon restart' ]; then
+  echo restart >> "$HOME/order"
+  [ -f "$HOME/owner-checked" ] || exit 13
+  : > "$HOME/daemon"
+  exit 0
+fi
 [ "$1" = global ] || exit 11
 printf '%s\n' "$2" >> "$HOME/order"
 case "$2" in
@@ -716,6 +828,23 @@ esac
                                 let mut app = HackApp::new(source.clone(), false, window, cx);
                                 app.show_doctor_now();
                                 app.live = true;
+                                if restart_case {
+                                    let restart = crate::health_model::daemon_repair(
+                                        hack_desktop_core::source::DaemonRecovery::Restart,
+                                        &source.setup(),
+                                    );
+                                    assert!(restart.runnable());
+                                    app.start_health_repairs(
+                                        vec![restart],
+                                        case == "alias-changed",
+                                        window,
+                                        cx,
+                                    );
+                                    if case == "alias-cancelled" {
+                                        app.stop_health_repair(window, cx);
+                                    }
+                                    return app;
+                                }
                                 let mut repairs = crate::doctor_view::repairs(&app);
                                 assert_eq!(repairs.len(), 2);
                                 let all = case != "row-stopped";
@@ -751,10 +880,36 @@ esac
                 }
                 assert!(Instant::now() < deadline, "repair fixture did not settle");
             }
-            let order = fs::read_to_string(home.join("order")).unwrap();
             cx.update(|cx| {
                 let app = app.read(cx);
                 assert!(!app.machine.busy());
+                if restart_case {
+                    assert!(home.join("owner-checked").exists());
+                    if case == "alias-owned" {
+                        assert_eq!(fs::read_to_string(home.join("order")).unwrap(), "restart\n");
+                        assert!(home.join("checked-daemon").exists());
+                        assert_eq!(app.health.confirmed.len(), 1);
+                        assert!(app.health.recent_failure.is_none());
+                        return;
+                    }
+                    assert!(!home.join("order").exists(), "restart reached the terminal");
+                    if case == "alias-cancelled" {
+                        assert_eq!(
+                            app.health.recent_failure.as_deref(),
+                            Some("Repairs stopped.")
+                        );
+                        return;
+                    }
+                    assert!(
+                        app.health
+                            .recent_failure
+                            .as_deref()
+                            .unwrap()
+                            .contains("hackd restart")
+                    );
+                    return;
+                }
+                let order = fs::read_to_string(home.join("order")).unwrap();
                 if case == "repaired" || case == "skipped" {
                     let expected = if case == "repaired" {
                         "install\ntrust\n"

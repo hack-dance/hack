@@ -117,6 +117,16 @@ pub fn hackd_card(status: Option<&DaemonStatus>, evidence: &HackdEvidence<'_>) -
         match (reported, reported_cli) {
             (Some(v), Some(c)) if v != c && s.api_compatible != Some(true) => {
                 match UpdateSide::for_versions(v, c) {
+                    UpdateSide::Owner => (
+                        Tone::Attention,
+                        match evidence.shared_with {
+                            Some(other) => format!(
+                                "hackd {v} shares this home with {other}. Use that installation or give this preview a separate home."
+                            ),
+                            None => crate::source::mismatch_text(v, c),
+                        },
+                        None,
+                    ),
                     UpdateSide::Daemon => (
                         Tone::Attention,
                         format!("hackd {v} is older than this CLI ({c}): restart hackd"),
@@ -530,6 +540,26 @@ mod tests {
             Some("5.0.0"),
         );
         assert_eq!((card.title.as_str(), card.action), ("hackd running", None));
+    }
+
+    #[test]
+    fn preview_requires_the_owner_to_stop_an_incompatible_daemon() {
+        let incompatible = status(
+            r#"{"status":"incompatible","running":true,"api_compatible":false,"next_step":"hack daemon restart"}"#,
+        );
+        let card = hackd_card(
+            Some(&incompatible),
+            Some(&api("5.0.0-next.40")),
+            Some("5.0.0-next.41"),
+        );
+        assert_eq!((card.tone, card.action), (Tone::Attention, None));
+        assert!(card.title.contains("installation that started it"));
+        assert!(
+            !card
+                .details
+                .iter()
+                .any(|line| line.contains("daemon restart"))
+        );
     }
 
     #[test]

@@ -139,6 +139,14 @@ jobs:
         run: |
           cargo nextest run --locked -p hack-desktop-term --features screenshots \
             --build-jobs 2 --config-file ../../.config/nextest.toml --profile ci --no-fail-fast
+      - name: Verify Doctor and Fix all in the embedded terminal
+        env:
+          HACK_DAEMON_AUTOSTART_DISABLE: "1"
+          HACK_HOME: ${{ runner.temp }}/desktop-repair-hack
+        run: |
+          cargo nextest run --locked -p hack-desktop --bin hack-desktop --features screenshots \
+            --build-jobs 2 --config-file ../../.config/nextest.toml --profile ci \
+            -E 'test(health_commands::tests::)'
       - name: Menu bar helper tests and build (macOS)
         working-directory: apps/desktop/menubar
         env:

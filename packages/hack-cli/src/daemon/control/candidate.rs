@@ -9,7 +9,7 @@ use std::{
     env, io, os::unix::fs::MetadataExt, path::PathBuf, process::ExitCode, sync::atomic::AtomicUsize,
 };
 
-pub(super) fn active() -> bool {
+pub(in crate::daemon) fn active() -> bool {
     settings::var("HACK_CANDIDATE_ENTRYPOINT")
         .is_none_or(|entry| !settings::trim(&entry).is_empty())
 }

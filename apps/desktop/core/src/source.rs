@@ -1,5 +1,7 @@
 //! Where the app's data comes from: the live CLI and daemon, or fixtures.
 
+pub mod compose_inventory;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -68,6 +70,8 @@ impl Snapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateSide {
+    /// A preview cannot stop a different version of hackd.
+    Owner,
     /// hackd is older (or not comparable): restart it from this CLI.
     Daemon,
     /// hackd is newer than this CLI: update the CLI (`hack update`).
@@ -77,10 +81,16 @@ pub enum UpdateSide {
 
 impl UpdateSide {
     /// The side to update for a daemon at `daemon` and a CLI at `cli`.
-    /// Versions that do not parse as semver fall back to restarting hackd.
+    /// Published next builds refuse to replace an incompatible daemon, even
+    /// if two launchers resolve to exactly the same preview binary.
     #[must_use]
     pub fn for_versions(daemon: &str, cli: &str) -> Self {
-        if compare_versions(daemon, cli) == Some(std::cmp::Ordering::Greater) {
+        let version = cli.trim().strip_prefix('v').unwrap_or(cli.trim());
+        if semver::Version::parse(version)
+            .is_ok_and(|v| v.major >= 5 && v.pre.as_str().starts_with("next."))
+        {
+            Self::Owner
+        } else if compare_versions(daemon, cli) == Some(std::cmp::Ordering::Greater) {
             Self::Cli
         } else {
             Self::Daemon
@@ -88,9 +98,14 @@ impl UpdateSide {
     }
 }
 
-/// One sentence naming the mismatch and its remedy.
+/// Name the mismatch and its remedy.
 #[must_use]
 pub fn mismatch_text(daemon: &str, cli: &str) -> String {
+    if UpdateSide::for_versions(daemon, cli) == UpdateSide::Owner {
+        return format!(
+            "Preview {cli} can’t replace hackd {daemon}. Stop hackd with the installation that started it. Then check again and start hackd with this preview."
+        );
+    }
     match compare_versions(daemon, cli) {
         Some(std::cmp::Ordering::Greater) => {
             format!(
@@ -746,6 +761,12 @@ pub trait Source: Send + Sync {
     /// As [`Self::snapshot`].
     fn listing(&self) -> Result<Snapshot, SourceError> {
         self.snapshot()
+    }
+
+    /// Explicit, read-only Compose snapshot. None means the observation failed
+    /// or isn't available for this source, never an empty registry.
+    fn compose_inventory(&self) -> Option<compose_inventory::Inventory> {
+        None
     }
 
     /// One native project's `hack ps --json`, run in `repo_root` with the
@@ -1824,6 +1845,8 @@ pub struct LiveSource {
 pub struct CliCache {
     compat: std::sync::Mutex<std::collections::HashMap<(String, String), bool>>,
     hackd: std::sync::Mutex<Option<FoundHackd>>,
+    /// For polling only. Setup and Restart always ask the launchers again.
+    sharing: std::sync::Mutex<Option<SharingHint>>,
     /// Bumped on every CLI switch. A read records it when it starts and
     /// writes nothing back if it changed: answers from the previous CLI
     /// never land in the new one's cache.
@@ -1833,15 +1856,7 @@ pub struct CliCache {
     /// `hack version --json` per executable, for [`CLI_VERSION_TTL`]: every
     /// start of a launcher such as `hack-next` re-verifies its bundle.
     versions: std::sync::Mutex<std::collections::HashMap<PathBuf, (String, std::time::Instant)>>,
-    /// The hackd socket each other install's CLI reported, per executable,
-    /// and when: a found socket is reused for [`OTHER_SOCKET_TTL`], a failed
-    /// lookup retried after [`HACKD_LOOKUP_RETRY`].
-    other_sockets:
-        std::sync::Mutex<std::collections::HashMap<PathBuf, (Option<PathBuf>, std::time::Instant)>>,
 }
-
-/// How long another install's reported hackd socket is reused.
-const OTHER_SOCKET_TTL: Duration = Duration::from_secs(60);
 
 /// How long a CLI's reported version is reused before asking again.
 const CLI_VERSION_TTL: Duration = Duration::from_secs(30);
@@ -1854,6 +1869,17 @@ struct FoundHackd {
     cli_version: Option<String>,
     client: Option<DaemonClient>,
     reported_off: bool,
+    asked: std::time::Instant,
+}
+
+#[derive(Debug)]
+struct SharingHint {
+    generation: u64,
+    program: PathBuf,
+    socket: PathBuf,
+    cli: String,
+    daemon: String,
+    other: Option<String>,
     asked: std::time::Instant,
 }
 
@@ -1891,9 +1917,6 @@ impl CliCache {
         }
         if let Ok(mut h) = hackd {
             *h = None;
-        }
-        if let Ok(mut o) = self.other_sockets.lock() {
-            o.clear();
         }
     }
 }
@@ -2258,7 +2281,9 @@ impl LiveSource {
         // A mismatch with a hackd that another install's CLI also uses:
         // name it, and never offer to restart it.
         let shared_with = match (&daemon, daemon_compatible, &client) {
-            (Some(_), Some(false), Some(c)) => self.install_sharing(&runner, c.socket()),
+            (Some(d), Some(false), Some(c)) => {
+                self.sharing_hint(&runner, c.socket(), &cli_version, &d.version, generation)
+            }
             _ => None,
         };
         let mut projects = from_daemon.ok_or_else(|| SourceError::DaemonUnavailable {
@@ -2273,10 +2298,7 @@ impl LiveSource {
                 ),
                 (None, _) => "hackd is not running. Start hackd to read project status.".into(),
                 (Some(d), None) if daemon_compatible != Some(true) => {
-                    format!(
-                        "{} to read project status.",
-                        mismatch_text(&d.version, &cli_version)
-                    )
+                    mismatch_text(&d.version, &cli_version)
                 }
                 (Some(_), None) => {
                     "hackd could not provide project status. Check again or restart hackd.".into()
@@ -2399,56 +2421,104 @@ impl LiveSource {
         Ok(version)
     }
 
-    /// Another discovered install whose CLI reports `socket` as its hackd,
-    /// as "name version (channel)". Each other CLI is asked once.
-    pub(crate) fn install_sharing(&self, runner: &CliRunner, socket: &Path) -> Option<String> {
-        let ours = runner.program_path()?;
-        let choice = self.cli_choice()?;
+    /// Avoid repeatedly starting signed launchers during a version mismatch.
+    /// The result only determines which hint to display in the project list.
+    fn sharing_hint(
+        &self,
+        runner: &CliRunner,
+        socket: &Path,
+        cli: &str,
+        daemon: &str,
+        generation: u64,
+    ) -> Option<String> {
+        let program = runner.program_path()?;
+        if let Ok(cache) = self.cache.sharing.lock()
+            && let Some(hint) = cache.as_ref()
+            && hint.generation == generation
+            && hint.program == program
+            && hint.socket == socket
+            && hint.cli == cli
+            && hint.daemon == daemon
+            && hint.asked.elapsed() < CLI_VERSION_TTL
+        {
+            return hint.other.clone();
+        }
+        // A failed alternate must not hide either version or stall every
+        // poll. Setup and Restart still explain precisely which CLI failed.
+        let other = self.install_sharing(runner, socket).ok().flatten();
+        if let Ok(mut cache) = self.cache.sharing.lock()
+            && generation == self.cache.generation()
+        {
+            *cache = Some(SharingHint {
+                generation,
+                program,
+                socket: socket.into(),
+                cli: cli.into(),
+                daemon: daemon.into(),
+                other: other.clone(),
+                asked: std::time::Instant::now(),
+            });
+        }
+        other
+    }
+
+    /// Setup and recovery need fresh ownership evidence. An unreadable
+    /// alternate is not proof that the selected CLI owns this daemon alone.
+    pub(crate) fn install_sharing(
+        &self,
+        runner: &CliRunner,
+        socket: &Path,
+    ) -> Result<Option<String>, String> {
+        let Some(choice) = self.cli_choice().filter(|c| c.installs.len() > 1) else {
+            return Ok(None);
+        };
+        let ours = runner
+            .program_path()
+            .ok_or("Cannot identify the selected CLI.")?;
+        let mut unknown = None;
+        let identity = |cli: &CliRunner| {
+            checked_daemon_runner(cli)
+                .ok()?
+                .version_selection(Duration::from_secs(5))
+                .ok()
+        };
+        let selected = std::cell::OnceCell::new();
         for other in choice
             .installs
             .iter()
             .filter(|i| !i.same_launcher_as(&ours))
         {
-            let other_runner = runner.with_program(&other.path);
-            let known = self
-                .cache
-                .other_sockets
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&other.path).cloned())
-                .filter(|(s, at)| {
-                    let ttl = if s.is_some() {
-                        OTHER_SOCKET_TTL
-                    } else {
-                        HACKD_LOOKUP_RETRY
-                    };
-                    at.elapsed() < ttl
-                });
-            let reported = match known {
-                Some((s, _)) => s,
-                None => {
-                    let s = self
-                        .ask_cli_for_hackd(&other_runner)
-                        .map(|(d, _)| d.socket().to_path_buf());
-                    if let Ok(mut m) = self.cache.other_sockets.lock() {
-                        m.insert(other.path.clone(), (s.clone(), std::time::Instant::now()));
-                    }
-                    s
-                }
+            let alternate = runner.with_program(&other.path);
+            let Some((peer, _)) = self.ask_cli_for_hackd(&alternate) else {
+                unknown.get_or_insert(&other.path);
+                continue;
             };
-            if reported.as_deref() == Some(socket) {
-                let version = self
-                    .cli_version(&other_runner)
-                    .map(|v| format!(" {v}"))
-                    .unwrap_or_default();
-                return Some(format!(
-                    "{}{version} ({})",
-                    other.name,
-                    other.channel.label()
-                ));
+            if peer.socket() != socket {
+                continue;
             }
+            let candidate = identity(&alternate);
+            if let Some(found) = &candidate
+                && let Some(current) = selected.get_or_init(|| identity(runner))
+                && current.same_install(found)
+            {
+                continue;
+            }
+            let version = candidate
+                .map(|i| format!(" {}", i.version))
+                .unwrap_or_default();
+            return Ok(Some(format!(
+                "{}{version} ({})",
+                other.name,
+                other.channel.label()
+            )));
         }
-        None
+        if let Some(path) = unknown {
+            return Err(format!(
+                "Could not check whether {} shares this hackd. Check that launcher before restarting.",
+                path.display()
+            ));
+        }
+        Ok(None)
     }
 
     /// The cached hackd stopped answering: ask the CLI again, after the
@@ -2466,6 +2536,13 @@ impl LiveSource {
     fn ask_cli_for_hackd(&self, runner: &CliRunner) -> Option<(DaemonClient, bool)> {
         let runner = checked_daemon_runner(runner).ok()?;
         let report = read_daemon_status(&runner, Self::DAEMON_STATUS).ok()?;
+        Self::reported_daemon(&runner, &report)
+    }
+
+    fn reported_daemon(
+        runner: &CliRunner,
+        report: &serde_json::Value,
+    ) -> Option<(DaemonClient, bool)> {
         if !report.is_object() {
             return None;
         }
@@ -2482,7 +2559,7 @@ impl LiveSource {
             )?,
         };
         socket.is_absolute().then(|| {
-            let off = crate::setup::daemon_running(&report) == Some(false);
+            let off = crate::setup::daemon_running(report) == Some(false);
             (DaemonClient::new(socket, Duration::from_secs(3)), off)
         })
     }
@@ -2909,6 +2986,36 @@ impl Source for LiveSource {
         // restarted by this install and no other.
         let runner = checked_daemon_runner(&self.runner.fixed())
             .map_err(|e| format!("Could not {} hackd: {e}", action.command()))?;
+        // A direct runner has no install discovery and runs just the requested
+        // command. With discovery, recheck a shared socket or a preview that
+        // could have changed versions since the action was drawn.
+        if action == DaemonRecovery::Restart
+            && self.cli_choice().is_some_and(|choice| {
+                choice.installs.len() > 1
+                    || choice
+                        .selected
+                        .is_some_and(|i| i.channel == crate::cli_choice::Channel::Prerelease)
+            })
+        {
+            let report = read_daemon_status(&runner, Self::DAEMON_STATUS)?;
+            let (daemon, _) = Self::reported_daemon(&runner, &report).ok_or(
+                "Could not verify which hackd the selected CLI would restart. Check again.",
+            )?;
+            if let Some(other) = self.install_sharing(&runner, daemon.socket())? {
+                return Err(format!(
+                    "Cannot restart hackd because {other} shares this home. Check again."
+                ));
+            }
+            // The channel or daemon may have changed since the action was drawn.
+            if let (Some(version), Some(cli)) =
+                (report["version"].as_str(), report["cli_version"].as_str())
+                && version != cli
+                && report["api_compatible"].as_bool() != Some(true)
+                && UpdateSide::for_versions(version, cli) != UpdateSide::Daemon
+            {
+                return Err(mismatch_text(version, cli));
+            }
+        }
         let (stdout, stderr, code) = runner
             .run_raw(
                 &["daemon", action.command(), "--no-interactive"],
@@ -2961,10 +3068,11 @@ impl Source for LiveSource {
     }
 
     fn pinned(&self) -> Option<std::sync::Arc<dyn Source>> {
-        Some(std::sync::Arc::new(LiveSource::new(
-            self.runner.fixed(),
-            self.daemon.clone(),
-        )))
+        let mut source = LiveSource::new(self.runner.fixed(), self.daemon.clone());
+        // Pin the selected program, retaining the other discovered launchers
+        // so recovery can check their current owner before acting.
+        source.cache.choice = std::sync::Mutex::new(self.cli_choice());
+        Some(std::sync::Arc::new(source))
     }
 
     /// Switch every read and action to `path` (one of the installs found),
@@ -2995,6 +3103,10 @@ impl Source for LiveSource {
 
     fn listing(&self) -> Result<Snapshot, SourceError> {
         self.read_listing(&self.runner.fixed(), &mut Vec::new())
+    }
+
+    fn compose_inventory(&self) -> Option<compose_inventory::Inventory> {
+        compose_inventory::read(self.runner_for(false))
     }
 
     fn native_ps(&self, repo_root: &Path) -> Option<crate::models::NativePs> {
@@ -4591,6 +4703,29 @@ esac
                 browser_url: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn inventory_observes_compose_once_outside_the_checkout() {
+        let hack = fake_hack(
+            "inventory",
+            r#"[ "$HACK_NO_INTERACTIVE" = 1 ] || exit 2
+[ "$HACK_RUNTIME_BACKEND" = compose ] || exit 3
+[ "$HACK_DAEMON_AUTOSTART_DISABLE" = 1 ] || exit 4
+[ "$PWD" = / ] || exit 5
+[ "$*" = 'projects --observe --runtime --all --summary --json' ] || exit 6
+echo read >> "$HOME/calls"
+echo '{"ok":true,"data":{"schema":"hack.projects.observe.v1","observe":true,"runtime_requested":true,"runtime_ok":true,"projects":[]}}'"#,
+        );
+        let runner = fixture_runner(&hack).with_env("HACK_RUNTIME_BACKEND", "native");
+        let source = LiveSource::new(runner, None);
+        let pinned = source.pinned().unwrap();
+        let result = pinned.compose_inventory();
+        let root = hack.parent().unwrap();
+        let calls = std::fs::read_to_string(root.join("calls"));
+        let _ = std::fs::remove_dir_all(root);
+        assert!(result.unwrap().rows.is_empty());
+        assert_eq!(calls.unwrap(), "read\n");
     }
 
     #[test]
@@ -6956,7 +7091,11 @@ exit 1
         }
         assert_eq!(
             UpdateSide::for_versions("4.3.0", "5.0.0-next.18"),
-            UpdateSide::Daemon
+            UpdateSide::Owner
+        );
+        assert_eq!(
+            UpdateSide::for_versions("5.0.0-next.42", "v5.0.0-next.41+build.2"),
+            UpdateSide::Owner
         );
         assert_eq!(UpdateSide::for_versions("5.1.0", "5.0.0"), UpdateSide::Cli);
         assert_eq!(UpdateSide::for_versions("dev", "5.0.0"), UpdateSide::Daemon);
@@ -7150,6 +7289,144 @@ exit 1
         server.join().unwrap();
         std::fs::remove_dir_all(parent).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forwarding_launcher_preserves_stable_restart_but_cannot_replace_an_older_preview() {
+        check_forwarding_launcher("5.1.0", "5.0.0", false);
+        check_forwarding_launcher("5.0.0-next.41", "5.0.0-next.40", true);
+    }
+
+    fn check_forwarding_launcher(cli: &str, running: &str, preview: bool) {
+        use crate::cli_choice::{Channel, Choice, Install};
+        let (daemon, server) =
+            fake_daemon_bodies(vec![status_body(running); if preview { 2 } else { 8 }]);
+        let dir = private_temp_dir("preview-upgrade");
+        let next = dir.join("hack-next");
+        let alias = dir.join("hack");
+        let version = serde_json::json!({"ok":true, "data":{
+            "schema":"hack.version.v1", "version":cli,
+            "binary_path":next, "backend":"native"
+        }});
+        let calls = dir.join("restarts");
+        let status = serde_json::json!({
+            "running":true, "api_compatible":false, "socket_path":daemon.socket(),
+            "cli_version":cli, "version":running, "status":"incompatible"
+        });
+        crate::test_support::script(
+            &next,
+            format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = 'daemon restart' ]; then echo called >> '{}'; exit; fi\ncase \"$1\" in\nversion) echo '{version}' ;;\ndaemon) echo '{status}' ;;\ndoctor) echo --browser-url ;;\n*) exit 2 ;;\nesac\n",
+                calls.display()
+            ),
+        );
+        let probes = dir.join("hack.probes");
+        crate::test_support::script(
+            &alias,
+            "#!/bin/sh\necho probe >> \"$0.probes\"\nexec \"$0-next\" \"$@\"\n",
+        );
+        let src = LiveSource::new(
+            fixture_runner(&next).with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1"),
+            None,
+        );
+        let installs = [&next, &alias].map(|path| Install {
+            name: path.file_name().unwrap().to_str().unwrap().into(),
+            channel: if preview {
+                Channel::Prerelease
+            } else {
+                Channel::Stable
+            },
+            path: path.clone(),
+        });
+        *src.cache.choice.lock().unwrap() = Some(Choice::pick(installs.into(), Some(&next)));
+        let pinned = src.pinned().unwrap();
+        let can_restart = || {
+            let mut model = crate::viewmodel::AppModel::new();
+            let err = src.snapshot().expect_err("a mismatched hackd");
+            model.apply(crate::viewmodel::Event::Refreshed(Err(err)));
+            let report = src.read_setup_for(crate::setup::CheckScope::Daemon);
+            let card = report.cards.iter().find(|c| c.id == "daemon").unwrap();
+            if preview {
+                assert!(
+                    card.detail.contains("installation that started it"),
+                    "{card:?}"
+                );
+                assert!(matches!(&card.remedy, crate::setup::Remedy::Doc(_)));
+            }
+            (
+                model.daemon_recovery(),
+                matches!(&card.remedy, crate::setup::Remedy::Copy(cmd) if cmd.contains("restart")),
+            )
+        };
+        if preview {
+            assert_eq!(can_restart(), (None, false));
+            let err = pinned.recover_daemon(DaemonRecovery::Restart).unwrap_err();
+            assert!(err.contains("installation that started it"), "{err}");
+            *src.cache.choice.lock().unwrap() = Some(Choice::pick(
+                vec![Install {
+                    name: "hack-next".into(),
+                    path: next.clone(),
+                    channel: Channel::Prerelease,
+                }],
+                Some(&next),
+            ));
+            let err = src
+                .pinned()
+                .unwrap()
+                .recover_daemon(DaemonRecovery::Restart)
+                .unwrap_err();
+            assert!(err.contains("installation that started it"), "{err}");
+            assert!(!calls.exists(), "restart reached the preview");
+            server.join().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        assert_eq!(can_restart(), (Some(DaemonRecovery::Restart), true));
+        let before_poll = std::fs::read_to_string(&probes).unwrap();
+        src.snapshot().expect_err("still mismatched");
+        assert_eq!(std::fs::read_to_string(&probes).unwrap(), before_poll);
+        pinned.recover_daemon(DaemonRecovery::Restart).unwrap();
+        assert_ne!(std::fs::read_to_string(&probes).unwrap(), before_poll);
+
+        // A failed read must not authorize a restart or a copyable restart command.
+        crate::test_support::script(&alias, "#!/bin/sh\necho failed >> \"$0.probes\"\nexit 1\n");
+        src.cache.clear_learned();
+        let err = src
+            .snapshot()
+            .expect_err("a mismatched daemon and a broken alias");
+        assert!(
+            matches!(
+                err,
+                SourceError::DaemonUnavailable { cli: ref selected, daemon: Some(ref version), shared_with: None, .. }
+                    if selected == cli && version == running
+            ),
+            "{err:?}"
+        );
+        let failed = std::fs::read_to_string(&probes).unwrap();
+        assert!(failed.ends_with("failed\n"));
+        src.snapshot().expect_err("still mismatched");
+        assert_eq!(std::fs::read_to_string(&probes).unwrap(), failed);
+        let error = pinned.recover_daemon(DaemonRecovery::Restart).unwrap_err();
+        assert!(error.contains(alias.to_str().unwrap()), "{error}");
+        let setup = src.read_setup_for(crate::setup::CheckScope::Daemon);
+        let card = setup.cards.iter().find(|c| c.id == "daemon").unwrap();
+        assert!(matches!(card.remedy, crate::setup::Remedy::None));
+        assert!(card.detail.contains(alias.to_str().unwrap()));
+
+        // An alias can switch owners after the app rendered the button.
+        let (old, old_dir) = cli_at("other-owner", "hack", running, daemon.socket());
+        crate::test_support::script(
+            &alias,
+            format!("#!/bin/sh\nexec '{}' \"$@\"\n", old.display()),
+        );
+        assert!(pinned.recover_daemon(DaemonRecovery::Restart).is_err());
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "called\n");
+        src.cache.clear_learned();
+        assert_eq!(can_restart(), (None, false));
+        server.join().unwrap();
+        for path in [dir, old_dir] {
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]
@@ -7369,6 +7646,7 @@ exit 1
                 Some(DaemonRecovery::Restart),
             ),
             ("5.0.0", "5.1.0", UpdateSide::Cli, None),
+            ("5.0.0-next.41", "5.0.0-next.40", UpdateSide::Owner, None),
         ] {
             let (src, server, dir) = compat_source(
                 "compat-false",
@@ -7392,6 +7670,10 @@ exit 1
             assert_eq!(m.daemon_recovery(), recovery);
             let text = banners[0].text();
             match side {
+                UpdateSide::Owner => assert!(
+                    text.contains("installation that started it") && !text.contains("restart"),
+                    "{text}"
+                ),
                 UpdateSide::Daemon => assert!(
                     text.contains("older") && text.contains("restart hackd"),
                     "{text}"

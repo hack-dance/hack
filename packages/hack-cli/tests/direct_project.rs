@@ -147,7 +147,10 @@ services:
       - >-
         Bun.serve({hostname:"0.0.0.0",port:3000,fetch(){
         console.log("tick-event");console.error("tick-error");return new Response("ok")}});
-        console.log("probe-online")
+        const instance = crypto.randomUUID().slice(0,8);
+        let tick = 0;
+        function pulse() { console.log("pulse-"+instance+"-"+(++tick)+"!"); }
+        console.log("probe-online");pulse();setInterval(pulse,1500)
 "#,
             )
             .unwrap();
@@ -914,10 +917,45 @@ impl Drop for Project {
     }
 }
 
-fn screen(p: &Pty, words: &str) -> bool {
+fn contents(p: &Pty) -> String {
     let mut parser = vt100::Parser::new(26, 102, 0);
     parser.process(&p.bytes);
-    parser.screen().contents().contains(words)
+    parser.screen().contents()
+}
+
+fn screen(p: &Pty, words: &str) -> bool {
+    contents(p).contains(words)
+}
+
+fn pulse(p: &Pty, ignore: Option<&str>) -> Option<(String, u64)> {
+    contents(p)
+        .split("pulse-")
+        .skip(1)
+        .filter_map(|line| {
+            let (id, rest) = line.split_once('-')?;
+            if Some(id) == ignore || id.len() != 8 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let (tick, _) = rest.split_once('!')?;
+            Some((id.to_owned(), tick.parse().ok()?))
+        })
+        .max_by_key(|(_, tick)| *tick)
+}
+
+fn wait_for_live_logs(p: &mut Pty, ignore: Option<&str>) -> String {
+    p.until_within(Duration::from_secs(35), "service log instance", |p| {
+        screen(p, "1/1 running") && pulse(p, ignore).is_some()
+    });
+    let (id, first) = pulse(p, ignore).unwrap();
+    p.until_within(
+        Duration::from_secs(35),
+        "new logs after the initial tail",
+        |p| {
+            screen(p, "1/1 running")
+                && pulse(p, ignore).is_some_and(|(now, tick)| now == id && tick > first)
+        },
+    );
+    id
 }
 
 #[test]
@@ -1003,7 +1041,7 @@ fn installed_direct_follow_dashboard_and_foreground_interrupt() {
     assert_eq!(site["url"], "https://lab.hack.local");
     assert_eq!(site["serving"], true);
     let mut dashboard = project.terminal(&["tui"]);
-    dashboard.until(|p| screen(p, "probe-online"));
+    let original = wait_for_live_logs(&mut dashboard, None);
     #[cfg(direct_stream)]
     {
         dashboard.send(b"i");
@@ -1015,14 +1053,22 @@ fn installed_direct_follow_dashboard_and_foreground_interrupt() {
             p.sent("dashboard-shell-ok")
         });
         dashboard.until_within(Duration::from_secs(30), "dashboard return", |p| {
-            screen(p, "probe-online")
+            p.bytes
+                .windows(b"\x1b[?1049h".len())
+                .filter(|w| *w == b"\x1b[?1049h")
+                .count()
+                == 2
         });
+        assert_eq!(wait_for_live_logs(&mut dashboard, None), original);
     }
     dashboard.send(b"r");
     dashboard.until_within(Duration::from_secs(35), "dashboard restart", |p| {
         screen(p, "restart finished")
     });
-    dashboard.until(|p| screen(p, "probe-online"));
+    // Old log lines stay on screen. Only the restarted process can publish
+    // an instance marker that was absent from the original stream.
+    let restarted = wait_for_live_logs(&mut dashboard, Some(&original));
+    assert_ne!(restarted, original);
     dashboard.send(b"q");
     dashboard.expect_exit(0);
     assert!(dashboard.sent("\x1b[?1049h") && dashboard.sent("\x1b[?1049l"));

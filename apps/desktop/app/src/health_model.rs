@@ -65,6 +65,12 @@ impl Repair {
     pub fn runnable(&self) -> bool {
         matches!(self.control.availability, CommandAvailability::Ready(_))
     }
+
+    pub fn restarts_daemon(&self) -> bool {
+        matches!(&self.target, RepairTarget::Setup(id) if id == "daemon")
+            && matches!(&self.control.availability, CommandAvailability::Ready(spec)
+                if matches!(spec.args.as_slice(), [.., command, verb] if command == "daemon" && verb == "restart"))
+    }
 }
 
 pub fn daemon_repair(action: DaemonRecovery, report: &setup::Report) -> Repair {
@@ -451,6 +457,32 @@ mod tests {
         queue.stopping = true;
         assert!(!queue.advance(&CommandExit::Code(0), true));
         assert_eq!(queue.index, 0);
+    }
+
+    #[test]
+    fn the_terminal_needs_the_same_fresh_restart_in_the_same_context() {
+        use crate::health_commands::restart_still_offered;
+        let mut checked = report();
+        let mut restart = daemon_repair(DaemonRecovery::Restart, &checked);
+        restart.control.label = "Restart".into();
+        assert!(restart.restarts_daemon());
+        assert!(!daemon_repair(DaemonRecovery::Start, &checked).restarts_daemon());
+        assert!(!cli_update_repair(&checked).unwrap().restarts_daemon());
+        assert!(!restart_still_offered(&restart.control, &checked));
+        checked.cards.push(setup::Card {
+            id: "daemon".into(),
+            title: "hackd".into(),
+            status: Status::NeedsAttention,
+            detail: String::new(),
+            remedy: Remedy::Copy("hack daemon restart".into()),
+            checks: Vec::new(),
+        });
+        assert!(restart_still_offered(&restart.control, &checked));
+        let mut changed = checked.clone();
+        changed.cli_program = Some("/usr/local/bin/hack".into());
+        assert!(!restart_still_offered(&restart.control, &changed));
+        checked.cards.last_mut().unwrap().status = Status::Unknown;
+        assert!(!restart_still_offered(&restart.control, &checked));
     }
 
     #[test]

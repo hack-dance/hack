@@ -570,7 +570,7 @@ impl AppModel {
                 ..
             }) => match UpdateSide::for_versions(d, cli) {
                 UpdateSide::Daemon => Some(DaemonRecovery::Restart),
-                UpdateSide::Cli => None,
+                UpdateSide::Cli | UpdateSide::Owner => None,
             },
             Some(SourceError::DaemonUnavailable { .. }) => Some(DaemonRecovery::Restart),
             _ => None,

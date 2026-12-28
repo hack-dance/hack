@@ -82,7 +82,7 @@ impl LiveSource {
             runner.version_selection(Duration::from_secs(5).min(left()))
         };
         // Only a confirmed compatible CLI may read any subsequent checks.
-        let (cli, reported_backend) = match cli {
+        let identity = match cli {
             Ok(identity) => identity,
             Err(error) => {
                 let mut report = setup::derive(
@@ -98,7 +98,8 @@ impl LiveSource {
                 return report;
             }
         };
-        let backend = reported_backend.or_else(|| {
+        let cli = identity.version.clone();
+        let backend = identity.backend.clone().or_else(|| {
             context
                 .as_ref()
                 .ok()?
@@ -292,9 +293,25 @@ impl LiveSource {
         // replace that install's daemon. Same rule as the project list.
         if let (Some(running), Some(client)) = (&socket, &client)
             && running.version != cli
-            && let Some(other) = self.install_sharing(&runner, client.socket())
         {
-            setup::mark_shared_home(&mut report, &running.version, &cli, &other);
+            match self.install_sharing(&runner, client.socket()) {
+                Ok(Some(other)) => {
+                    setup::mark_shared_home(&mut report, &running.version, &cli, &other)
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    for card in &mut report.cards {
+                        if matches!(
+                            card.id.as_str(),
+                            "daemon" | "install-shared-home" | "install-daemon-version"
+                        ) {
+                            card.status = setup::Status::Unknown;
+                            card.detail.clone_from(&reason);
+                            card.remedy = setup::Remedy::None;
+                        }
+                    }
+                }
+            }
         }
         // Copy commands run the checked CLI with its checked context, never
         // whichever `hack` the user's terminal finds first.

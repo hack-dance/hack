@@ -395,6 +395,7 @@ fn check(runs: &[DoctorRun], project: Option<&str>, id: &str) -> (Status, String
 /// home.
 pub const SHARED_HOME_DOC: &str =
     "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/install.md";
+pub const PREVIEW_DAEMON_DOC: &str = "https://github.com/hack-dance/hack/blob/next/docs/versions/v5/guides/desktop-app.md#upgrade-the-preview-daemon";
 
 /// Another install's CLI (`other`) shares this home and its hackd, which
 /// runs another version than the app's CLI: the hackd card names it and
@@ -489,6 +490,14 @@ pub(crate) fn add_install_checks(
             return;
         }
     };
+    // A preview cannot run a Doctor repair that replaces the other version.
+    let handoff = report
+        .cards
+        .iter()
+        .find(|c| {
+            c.id == "daemon" && matches!(&c.remedy, Remedy::Doc(doc) if doc == PREVIEW_DAEMON_DOC)
+        })
+        .cloned();
     let cards = [
         (
             "install-path",
@@ -528,6 +537,16 @@ pub(crate) fn add_install_checks(
     ]
     .into_iter()
     .map(|(id, title, command)| {
+        if id == "install-daemon-version"
+            && let Some(owner) = &handoff
+        {
+            return card(
+                id,
+                title,
+                (owner.status, owner.detail.clone()),
+                owner.remedy.clone(),
+            );
+        }
         let mut matches = checks.iter().filter(|check| check.id == id);
         let found = matches.next();
         let state = if matches.next().is_none() {
@@ -667,6 +686,11 @@ pub(crate) fn derive_for_backend(
                 )
             } else {
                 match crate::source::UpdateSide::for_versions(v, c) {
+                    crate::source::UpdateSide::Owner => (
+                        Status::NeedsAttention,
+                        crate::source::mismatch_text(v, c),
+                        Remedy::Doc(PREVIEW_DAEMON_DOC.into()),
+                    ),
                     // Never restart hackd from an older CLI: that downgrades it.
                     crate::source::UpdateSide::Cli => (
                         Status::NeedsAttention,
@@ -1173,6 +1197,39 @@ mod routing_tests {
                 .status,
             Status::Unknown
         );
+    }
+
+    #[test]
+    fn preview_setup_explains_which_cli_can_stop_the_daemon() {
+        let status = serde_json::json!({
+            "status":"incompatible", "running":true, "api_compatible":false,
+            "next_step":"hack daemon restart"
+        });
+        let mut report = derive(
+            Ok("5.0.0-next.41"),
+            None,
+            Some("5.0.0-next.40"),
+            Some(&status),
+            &[],
+            Platform::Mac,
+        );
+        add_install_checks(
+            &mut report,
+            Ok(DoctorReport {
+                checks: vec![DoctorCheck {
+                    id: "install-daemon-version".into(),
+                    status: "warn".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        for id in ["daemon", "install-daemon-version"] {
+            let card = report.cards.iter().find(|c| c.id == id).unwrap();
+            assert_eq!(card.status, Status::NeedsAttention);
+            assert!(card.detail.contains("installation that started it"));
+            assert_eq!(card.remedy, Remedy::Doc(PREVIEW_DAEMON_DOC.into()));
+        }
     }
 
     #[test]

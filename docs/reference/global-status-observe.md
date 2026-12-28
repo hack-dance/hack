@@ -8,6 +8,13 @@ and accepts in non-interactive runs), so pollers use this mode instead.
 
 `--observe` needs `--json`; without it the command exits 2.
 
+The command reads the selected Hack home. A Native preview can report a
+missing Compose file in its private home while the shared proxy is running.
+Use `HACK_RUNTIME_BACKEND=compose hack global status --json --observe` to
+check that proxy with your regular Hack home and current Docker context.
+The check respects an explicit `HACK_HOME` and selects Compose only for
+this command.
+
 On macOS, `host_dns` checks the resolver files and the local DNS answer.
 It does not verify that the Mac can reach the proxy at that address, that
 the proxy serves the right certificate or that the browser can open the

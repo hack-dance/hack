@@ -127,14 +127,14 @@ impl Client<'_> {
         });
         json!({"ok":running==0,"error":reason,"enabled":false,"services":[]})
     }
-    fn logging(&self) -> Value {
+    fn logging(&self, missing_hint: &str) -> Value {
         match logging_enabled(&self.stack.home) {
             Some(false) => self.logging_off(READ_LIMIT),
-            Some(true) => self.stack_status("logging").0,
+            Some(true) => self.stack_status("logging", missing_hint).0,
             None => missing(UNREADABLE),
         }
     }
-    fn stack_status(&self, dir: &str) -> (Value, Value) {
+    fn stack_status(&self, dir: &str, missing_hint: &str) -> (Value, Value) {
         let file = self.stack.home.join(dir).join("docker-compose.yml");
         let file_text = match settings::read_regular(&file, 2 * 1024 * 1024) {
             Ok(b) => b,
@@ -145,7 +145,7 @@ impl Client<'_> {
                 ) {
                     (
                         json!(false),
-                        format!("Missing {} (run: hack global install)", file.display()),
+                        format!("Missing {} ({missing_hint})", file.display()),
                     )
                 } else {
                     (json!(UNKNOWN), format!("Could not read {}", file.display()))
@@ -247,7 +247,12 @@ fn probe_docker(
     }
 }
 
-pub(super) fn run(cmd: &Invocation, home: PathBuf, signal: &AtomicUsize) -> io::Result<ExitCode> {
+pub(super) fn run(
+    cmd: &Invocation,
+    home: PathBuf,
+    missing_hint: &str,
+    signal: &AtomicUsize,
+) -> io::Result<ExitCode> {
     if !cmd.flag("json") {
         output::diagnostic(
             "ERROR: --observe prints JSON only: run hack global status --json --observe",
@@ -272,9 +277,9 @@ pub(super) fn run(cmd: &Invocation, home: PathBuf, signal: &AtomicUsize) -> io::
     let (caddy, logging, networks, proxy, host) = thread::scope(|scope| {
         let dns = scope.spawn(|| dns::inspect(client.as_ref(), signal));
         let (caddy, logging, networks, proxy) = if let Some(client) = &client {
-            let logs = scope.spawn(|| client.logging());
+            let logs = scope.spawn(|| client.logging(missing_hint));
             let networks = scope.spawn(|| client.networks());
-            let (caddy, proxy) = client.stack_status("caddy");
+            let (caddy, proxy) = client.stack_status("caddy", missing_hint);
             (
                 caddy,
                 logs.join().unwrap_or_else(|_| missing(UNREADABLE)),

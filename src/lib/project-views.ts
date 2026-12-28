@@ -399,6 +399,7 @@ export async function buildProjectViews(
     inspected &&
     root &&
     !project &&
+    !global &&
     canonicalPath(inspected) === canonicalPath(root)
       ? scoped
       : selectRuntimeEngine({ environment, project, global });

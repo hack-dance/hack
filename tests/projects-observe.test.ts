@@ -96,6 +96,7 @@ if (process.env.MIXED === "1") {
   rows.push({ ID: "fixture-replica", State: "exited", Status: "Exited (1)", Names: "fixture-web-2" });
 }
 if (args[0] === "ps") {
+  if (process.env.EMPTY_INVENTORY === "1") process.exit(0);
   if (process.env.OFFLINE === "1") process.exit(1);
   const Labels = Object.entries(labels).map(([key, value]) => key + "=" + value).join(",");
   for (const row of rows) console.log(JSON.stringify({ ...row, Labels }));
@@ -519,6 +520,10 @@ test("a cached missing project directory under a live root avoids another engine
 
 test("a cached Compose row gets the provider label from one read of the engine", async () => {
   const registered = JSON.parse(await readFile(registry, "utf8")).projects;
+  await writeFile(
+    join(root, "native-app", ".hack", "hack.project.json"),
+    JSON.stringify({ runtime: { engine: "native" } })
+  );
   const daemonDir = join(state, "daemon");
   await mkdir(daemonDir);
   const server = Bun.serve({
@@ -554,6 +559,281 @@ test("a cached Compose row gets the provider label from one read of the engine",
     await server.stop(true);
   }
 });
+
+test("an unpinned listing resolves each registered checkout before using the daemon", async () => {
+  cwd = root;
+  const app = await project("dashboard");
+  const second = await project("reports", true);
+  await writeFile(
+    registry,
+    JSON.stringify({ version: 1, projects: [app, second] })
+  );
+  const daemonDir = join(state, GLOBAL_DAEMON_DIR_NAME);
+  await mkdir(daemonDir);
+  let beforeReply: (() => Promise<void>) | undefined;
+  const server = Bun.serve({
+    unix: join(daemonDir, "hackd.sock"),
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/status") {
+        return Response.json({ version: DAEMON_CLI_VERSION });
+      }
+      const name = url.searchParams.get("filter");
+      await beforeReply?.();
+      return Response.json({
+        detail_level: "summary",
+        generated_at: "cached",
+        projects: [app, second]
+          .filter((p) => !name || p.name === name)
+          .map((p) => ({
+            project_id: p.id,
+            name: p.name,
+            repo_root: p.repoRoot,
+            status: "running",
+            engine: "compose",
+            backend: "compose",
+            engine_source: "environment",
+            engine_reason: "old",
+          })),
+      });
+    },
+  });
+  try {
+    const query = async (name?: string, standard = false) => {
+      const result = await run(
+        [
+          "--summary",
+          "--json",
+          "--timings",
+          ...(name ? ["--project", name] : []),
+        ],
+        { EMPTY_INVENTORY: "1" },
+        { standard }
+      );
+      const doc = JSON.parse(result.stdout);
+      expect(result.code, doc.error?.code ?? result.stderr).toBe(0);
+      return {
+        cached: doc.generated_at === "cached",
+        source: JSON.parse(result.stderr).source,
+        rows: doc.projects.map((row: Record<string, unknown>) => [
+          row.name,
+          row.engine,
+          row.engine_source,
+          row.engine_reason ?? null,
+        ]),
+      };
+    };
+    expect(await query(app.name)).toEqual({
+      cached: true,
+      source: "daemon",
+      rows: [["dashboard", "compose", "default", null]],
+    });
+    await writeFile(
+      join(state, "hack.config.json"),
+      JSON.stringify({ runtime: { engine: "native" } })
+    );
+    expect(await query(app.name)).toEqual({
+      cached: false,
+      source: "direct",
+      rows: [["dashboard", "native", "global", null]],
+    });
+    await writeFile(
+      join(app.projectDir, "hack.config.json"),
+      JSON.stringify({ name: app.name, runtime: { engine: "compose" } })
+    );
+    expect(await query()).toEqual({
+      cached: false,
+      source: "direct",
+      rows: [
+        ["dashboard", "compose", "project", null],
+        ["reports", "native", "global", null],
+      ],
+    });
+    await writeFile(
+      join(second.projectDir, "hack.project.json"),
+      JSON.stringify({ runtime: { engine: "compose" } })
+    );
+    expect(await query()).toEqual({
+      cached: true,
+      source: "daemon",
+      rows: [
+        ["dashboard", "compose", "project", null],
+        ["reports", "compose", "project", null],
+      ],
+    });
+    await writeFile(
+      join(app.projectDir, "hack.config.json"),
+      JSON.stringify({ name: app.name, runtime: { engine: "native" } })
+    );
+    expect(await query(app.name)).toEqual({
+      cached: false,
+      source: "direct",
+      rows: [["dashboard", "native", "project", null]],
+    });
+    const system = join(state, "hack.config.json");
+    const local = join(app.projectDir, "hack.config.json");
+    const native = JSON.stringify({ runtime: { engine: "native" } });
+    const compose = JSON.stringify({ runtime: { engine: "compose" } });
+    await writeFile(system, "{}");
+    await writeFile(
+      join(second.projectDir, "hack.project.json"),
+      JSON.stringify({ schema_version: 1, name: second.name, services: {} })
+    );
+    beforeReply = () => writeFile(system, native);
+    expect(await query(second.name, true)).toEqual({
+      cached: false,
+      source: "direct",
+      rows: [["reports", "native", "global", null]],
+    });
+    await writeFile(system, compose);
+    await writeFile(local, JSON.stringify({ name: app.name }));
+    expect(await query(app.name, true)).toEqual({
+      cached: false,
+      source: "direct",
+      rows: [["dashboard", "native", "global", null]],
+    });
+    await writeFile(system, compose);
+    await writeFile(local, compose);
+    beforeReply = () => writeFile(local, native);
+    const changed = {
+      cached: false,
+      source: "direct",
+      rows: [["dashboard", "native", "project", null]],
+    };
+    expect(await query(app.name, true)).toEqual(changed);
+    beforeReply = undefined;
+    // Configuration still applies to a registered checkout without a model.
+    await rm(join(app.projectDir, "docker-compose.yml"));
+    expect(await query(app.name)).toEqual(changed);
+    expect((await dockerCalls()).filter(([cmd]) => cmd === "ps")).toHaveLength(
+      7
+    );
+  } finally {
+    await server.stop(true);
+  }
+}, 30_000);
+
+test("an engine pin applies to each registered summary, including preview launches", async () => {
+  cwd = root;
+  const app = await project("dashboard");
+  await writeFile(registry, JSON.stringify({ version: 1, projects: [app] }));
+  const daemonDir = join(state, GLOBAL_DAEMON_DIR_NAME);
+  await mkdir(daemonDir);
+  const filters: (string | null)[] = [];
+  let engine = "compose";
+  const server = Bun.serve({
+    unix: join(daemonDir, "hackd.sock"),
+    fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/status") {
+        return Response.json({ version: DAEMON_CLI_VERSION });
+      }
+      filters.push(url.searchParams.get("filter"));
+      return Response.json({
+        detail_level: "summary",
+        generated_at: "cached",
+        projects: [
+          {
+            project_id: app.id,
+            name: app.name,
+            repo_root: app.repoRoot,
+            status: "running",
+            engine,
+            engine_source: "default",
+            engine_reason: "bundle_missing",
+            backend: engine,
+          },
+        ],
+      });
+    },
+  });
+  try {
+    const query = async (env: Record<string, string>, named: boolean) => {
+      const args = ["--summary", "--json", "--timings"];
+      if (named) {
+        args.push("--project", app.name);
+      }
+      const result = await run(args, { EMPTY_INVENTORY: "1", ...env });
+      expect(result.code, result.stderr).toBe(0);
+      const data = JSON.parse(result.stdout);
+      const row = data.projects.find(
+        (item: { project_id: string }) => item.project_id === app.id
+      );
+      expect(row.engine_source).toBe("environment");
+      expect(row.engine_reason).toBeUndefined();
+      return {
+        cached: data.generated_at === "cached",
+        source: JSON.parse(result.stderr).source,
+        engine: row.engine,
+      };
+    };
+    const compose = { HACK_RUNTIME_BACKEND: "compose" };
+    const native = { HACK_RUNTIME_BACKEND: "native" };
+    const preview = {
+      HACK_CANDIDATE_ENTRYPOINT: "hack-v5",
+      HACK_CANDIDATE_DEFAULT: "native",
+      HACK_NATIVE_BINARY: join(bin, "absent"),
+    };
+    expect(await query(compose, true)).toEqual({
+      cached: true,
+      source: "daemon",
+      engine: "compose",
+    });
+    expect((await dockerCalls()).map(([cmd]) => cmd).sort()).toEqual([
+      "context",
+      "info",
+    ]);
+    const fresh = { cached: false, source: "direct", engine: "native" };
+    expect(await query(native, true)).toEqual(fresh);
+    expect(await query(preview, false)).toEqual(fresh);
+    engine = "native";
+    expect(await query(native, false)).toEqual({
+      cached: true,
+      source: "daemon",
+      engine: "native",
+    });
+    expect(await query(compose, false)).toEqual({
+      cached: false,
+      source: "direct",
+      engine: "compose",
+    });
+    // With an explicit project setting, a named preview does not inherit
+    // the machine's engine or select the caller's working directory.
+    await writeFile(
+      join(app.projectDir, "hack.config.json"),
+      JSON.stringify({ name: app.name, runtime: { engine: "compose" } })
+    );
+    await writeFile(
+      join(state, "hack.config.json"),
+      JSON.stringify({ runtime: { engine: "native" } })
+    );
+    expect(await query(preview, true)).toEqual({
+      cached: false,
+      source: "direct",
+      engine: "compose",
+    });
+    engine = "compose";
+    expect(await query(preview, true)).toEqual({
+      cached: true,
+      source: "daemon",
+      engine: "compose",
+    });
+    expect(filters).toEqual([
+      app.name,
+      app.name,
+      null,
+      null,
+      null,
+      app.name,
+      app.name,
+    ]);
+    expect((await dockerCalls()).filter(([cmd]) => cmd === "ps")).toHaveLength(
+      4
+    );
+  } finally {
+    await server.stop(true);
+  }
+}, 30_000);
 
 test("a named standard listing rejects another engine's daemon observation", async () => {
   cwd = root;
@@ -596,12 +876,30 @@ test("a named standard listing rejects another engine's daemon observation", asy
   });
   try {
     const args = ["--project", app.name, "--json"];
-    // Neither a machine default nor a matching named pin invalidates this row.
+    // A machine default does not override a registered project's setting.
+    const input = join(app.projectDir, "hack.project.json");
+    await writeFile(
+      input,
+      JSON.stringify({
+        schema_version: 1,
+        name: app.name,
+        services: {},
+        runtime: { engine: "native" },
+      })
+    );
     const all = await run(["--json"], {}, { standard: true });
     expect(all.code, all.stderr).toBe(0);
     expect(JSON.parse(all.stdout).projects).toMatchObject([
-      { engine: "native", services: [{ name: "daemon-only" }] },
+      {
+        engine: "native",
+        engine_source: "project",
+        services: [{ name: "daemon-only" }],
+      },
     ]);
+    await writeFile(
+      input,
+      JSON.stringify({ schema_version: 1, name: app.name, services: {} })
+    );
     const pinned = await run(
       args,
       { HACK_RUNTIME_BACKEND: "native" },

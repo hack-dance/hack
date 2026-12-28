@@ -12,7 +12,8 @@ environments with or without Docker, use two tiers:
 Until 5.0 is stable, the Install script installs the v5 prerelease as
 `hack-next`; see
 [the hub page](cloud-environments.md#until-50-is-stable-the-pages-install-the-v5-prerelease).
-The v4 slim installer (`hack-codex-install.sh`) has no v5 prerelease release.
+If the workspace already has a channel, [check its version before setup](#republishing-can-invalidate-the-install).
+The v4 slim installer (`hack-codex-install.sh`) does not install v5.
 
 ## The environment
 
@@ -60,7 +61,7 @@ set -eu
 export HACK_NO_INTERACTIVE=1
 repo=$(pwd -P)
 tools="$(dirname "$repo")/.$(basename "$repo")-tools"
-hack_version=5.0.0-next.40
+hack_version=5.0.0-next.41
 hack="$tools/hack-next/bin/hack-next"
 mkdir -p "$tools"
 
@@ -71,10 +72,10 @@ else
   # The installer is checked against the release's INSTALLER-SHA256SUMS; it
   # then checks the manager it downloads and the bundle against their digests.
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.40/hack-next-install.sh \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.41/hack-next-install.sh \
     --output "$tmp/hack-next-install.sh"
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.40/INSTALLER-SHA256SUMS \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.41/INSTALLER-SHA256SUMS \
     --output "$tmp/INSTALLER-SHA256SUMS"
   (cd "$tmp" && grep ' hack-next-install.sh$' INSTALLER-SHA256SUMS | sha256sum --check --quiet)
   sh "$tmp/hack-next-install.sh" --root "$tools/hack-next"
@@ -107,7 +108,7 @@ allows, rather than from `bun.sh`, which it does not.
 If an environment accepts a custom base image, use
 `hackdance/hack:next-slim` from Docker Hub (`:slim` at v5.0.0) to avoid
 running the installer on every setup. See
-[Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
+[Managed environments](codex-managed-environments.md).
 
 - **Start skill:** keep the startup instructions in the repository's
   `AGENTS.md`, and make the form's Start skill one line: "Follow the Cloud
@@ -217,9 +218,24 @@ reinstall it. Preserve the old directory. Republish from a fresh workspace so
 the Install script creates a new channel. Reusing the rejected directory
 will fail again. Do not edit the receipt.
 
+The setup script skips a matching installation. Running the installer over
+a working older channel does not select the new version. If the launcher
+reports .39 or .40, let active Hack commands finish. From the checkout
+with network access, use the existing manager before running setup again.
+
+```sh
+repo=$(pwd -P)
+hack="$(dirname "$repo")/.$(basename "$repo")-tools/hack-next/bin/hack-next"
+"$hack" --manager upgrade --version 5.0.0-next.41 &&
+  "$hack" --version
+```
+
+Check for `hack v5.0.0-next.41` before publishing the environment. If the
+upgrade fails, keep the existing channel intact and use a fresh workspace.
+
 If the existing channel still works but reports .38, the setup script cannot
-replace its manager by reinstalling .40. Use a fresh workspace or follow the
-[manager replacement instructions](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#rollback-recovery-and-replacing-the-manager)
+replace its manager by reinstalling .41. Use a fresh workspace or follow the
+[manager replacement instructions](../native/install.md#rollback-recovery-and-replacing-the-manager)
 with the channel path above. Verify `hack-next --version` before publishing
 the environment.
 

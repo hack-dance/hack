@@ -1,8 +1,7 @@
 # Desktop app (preview)
 
-The Hack desktop app is a window over the `hack` CLI. It shows every project on
-your machine, its state and its services, and it gives you buttons for the
-commands you run most.
+Hack Desktop shows projects and services from the daemon used by your
+selected CLI. You can check their status and run common commands.
 
 It is an **unsupported preview**, and you do not need it to use Hack.
 It runs on macOS 15 or newer, or Linux with Wayland or X11 and Vulkan.
@@ -39,7 +38,7 @@ only on these rows.
 
 | Where | What you see | CLI behind it |
 | --- | --- | --- |
-| Project list | Every registered project and its branch instances, grouped by state. Search with Cmd-K (Ctrl-K on Linux). Projects whose folder is gone, and worktrees that were removed, move to a collapsed **Archived** group; **Remove all** there runs `hack projects prune`, which lists what it removes and asks first. | `hackd` (`/v1/projects`); `hack ps --json` for native projects |
+| Project list | Projects registered with the selected daemon and their branch instances, grouped by state. Search with Cmd-K (Ctrl-K on Linux). Projects whose folder is gone, and worktrees that were removed, move to a collapsed **Archived** group; **Remove all** there runs `hack projects prune`, which lists what it removes and asks first. | `hackd` (`/v1/projects`); `hack ps --json` for native projects |
 | Project header | Start, Stop, Restart and Open, with live phases for local Compose lifecycle actions. Native projects can start when the project is stopped or the native runtime is off. Failed actions show the CLI code, diagnostic and any recovery guidance. | `hack up`, `down`, `restart`, `open`; Compose progress uses `--json --progress` |
 | Native startup timing | After Start, shows elapsed startup time and the observed container-start and service-readiness milestones. If the CLI reports a warm-up, the header says **Warming…** and the sidebar says **warming…**. A running service that still needs to pass its health check shows **warming**. A route may take a little longer to answer. | Native `hack up --json`, `data.timings` and `hack ps --json` |
 | Resources | Registered project containers and observed attachments, plus allocated and logical host file totals for the selected native home. Partial scans are labeled. | `hackd`; `hack ps --json`; `hack native disk-usage --json` |
@@ -80,9 +79,9 @@ starts fresh each time you open the app or switch CLI installations.
 ## How it finds the CLI
 
 Desktop looks for `hack` and `hack-next` on its `PATH`. It also checks
-`~/.hack/bin/hack` and `~/.hack-next/bin/hack-next`. Desktop builds after
-`5.0.0-next.40` also check both names under `~/.local/bin`. Finder can omit
-that directory from `PATH`.
+`~/.hack/bin/hack` and `~/.hack-next/bin/hack-next`. In `5.0.0-next.41`,
+Desktop checks both names under `~/.local/bin` even when Finder omits that
+directory from `PATH`.
 
 If a Mac launch from Finder shows **CLI mismatch** but your terminal runs
 Hack 5, compare the path in Setup with the launcher you use in the terminal.
@@ -109,10 +108,27 @@ its channel, `stable` or `prerelease`. It offers a switch when another
 compatible install was confirmed. If no CLI was found, use **Set up Hack** in
 the main pane to check your install.
 
-The app then asks that CLI where its `hackd` is (`hack daemon status --json`)
-and reads that one. This matters with the prerelease channel: `hack-next` keeps its own
-`hackd` and its own project list, apart from stable. If the app shows no
-projects, check which CLI the status bar names.
+### If the sidebar is empty
+
+Check the CLI and channel in the status bar, then use **Check again** on
+the **hackd** page. Desktop asks the selected CLI for its daemon with
+`hack daemon status --json`. A green indicator means that daemon answered.
+It can have an empty project list even while Compose services are running.
+
+On Apple Silicon the Native preview has its own home. Compose normally
+uses the shared Hack home. To compare the two lists without starting
+projects, run these commands with your preview launcher.
+
+```sh
+preview="$HOME/.hack-next/bin/hack-next"
+HACK_RUNTIME_BACKEND=native "$preview" projects --observe --all --json
+HACK_RUNTIME_BACKEND=compose "$preview" projects --observe --all --json
+```
+
+Use your install path if you chose a custom root. These commands read saved
+entries. Add `--runtime` to the Compose command to check live status against
+the current Docker engine. Switching between installed CLIs in Desktop
+does not import projects. Keep the original project home and its data.
 
 Your choice is saved in the app's settings file
 (`~/Library/Application Support/dance.hack.desktop/settings.json` on macOS,

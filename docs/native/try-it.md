@@ -12,7 +12,7 @@ installed native CLI workflow described here.
 Published stable Hack (`v4.3.1`, installed as `hack`) runs Docker Compose only.
 The candidate installer leaves stable `hack` in place. Before running the
 candidate on Compose, stop stable `hackd`. The native preview uses the
-opt-in `hack-next` v5 candidate channel (`v5.0.0-next.40`).
+opt-in `hack-next` v5 candidate channel (`v5.0.0-next.41`).
 
 ## 1. Install the candidate
 
@@ -22,7 +22,7 @@ it, then run it:
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.40/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.41/hack-next-install.sh \
   --output hack-next-install.sh
 less hack-next-install.sh
 sh hack-next-install.sh
@@ -51,7 +51,7 @@ A `hack-next` install keeps each version in its own folder. The paths below
 support the manual alternatives. Set `V` to your installed version:
 
 ```sh
-V=5.0.0-next.40   # the version you installed; `hack-next --manager status` shows it
+V=5.0.0-next.41   # the version you installed; `hack-next --manager status` shows it
 NATIVE="$HOME/.hack-next/versions/$V/bundle/hack-native"
 NATIVE_HOME=$("$HOME/.hack-next/bin/hack-next" --manager status | jq -r '.native_home // empty')
 # Older managers keep private homes per version.
@@ -143,7 +143,7 @@ owns existing resources. It leaves the project's engine and data unchanged.
 HACK_RUNTIME_BACKEND=native "$HOME/.hack-next/bin/hack-next" doctor --native-preflight --path /absolute/project --json
 ```
 
-Stable Hack (`v4.3.1`) uses Docker Compose. With the .40 manager and
+Stable Hack (`v4.3.1`) uses Docker Compose. With the .41 manager and
 bundle, run `"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`
 in the checkout. On Apple Silicon, eligible new projects use native by
 default. Existing Compose data keeps the project on Compose. Stop stable

@@ -22,7 +22,7 @@ agent policy, hooks, rules or skills as a side effect.
 ```
 
 Keep published stable (`v4.3.1`, installed as `hack`, Docker Compose only)
-distinct from the current v5 candidate (`v5.0.0-next.40`, installed separately
+distinct from the current v5 candidate (`v5.0.0-next.41`, installed separately
 as `hack-next`, which bundles Hack VMM on Apple Silicon macOS). Project file
 format (native-format `.hack/hack.config.json` vs `.hack/docker-compose.yml`)
 and runtime engine (`compose` vs `native`) are separate choices; `hack down`

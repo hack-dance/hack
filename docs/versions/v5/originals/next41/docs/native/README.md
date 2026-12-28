@@ -3,7 +3,7 @@
 The native backend is a second way for Hack to run your project. It is an opt-in
 preview for Apple Silicon Macs powered by bundled **Hack VMM** (`hack-vmm` with
 `libkrun`). Published stable `hack` (`v4.3.1`) uses Docker Compose only. The
-separate `hack-next` v5 candidate channel (`v5.0.0-next.39`) uses native for
+separate `hack-next` v5 candidate channel (`v5.0.0-next.40`) uses native for
 eligible new projects on Apple Silicon. By default, retained Compose
 data keeps that project on Compose.
 
@@ -115,8 +115,8 @@ What you give up today:
   is still pending.
 - UDP ports.
 - Automatic restart for services that publish a port.
-- Setup-free first use. Run `hack native setup` once per installed version;
-  interactive `hack up` can offer it.
+- Setup-free pool use and local image builds. Run `hack native setup` for
+  these workloads. Interactive `hack up` can offer it.
 
 Use Compose if you need any of these.
 
@@ -129,8 +129,9 @@ and synthetic data.
 Stay on Compose if you need every Compose feature, you work on Linux or an Intel
 Mac, or the project holds data you cannot lose.
 
-A native trial requires a supported Mac, supported workload features and a
-separately prepared runtime.
+Check the workload on a supported Mac. For eligible Direct VM projects with
+prebuilt images, the runtime can be ready without shared pool setup. Check
+source access and HTTPS routing separately.
 
 ```mermaid
 ---

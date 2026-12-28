@@ -13,7 +13,7 @@ in the full table for the Compose capabilities that remain unavailable on native
 
 ## Direct VM projects
 
-On Apple Silicon, .40 checks eligible new native projects for Direct VM
+On Apple Silicon, .41 checks eligible new native projects for Direct VM
 support before starting the shared pool. Projects with pool data keep the
 pool. Choosing an engine does not move data.
 
@@ -214,14 +214,14 @@ share mounts, container starts, forwards, waves, and readiness checks for the
 operation. Direct VM projects use this stack runner. The shared pool has
 its own readiness checks.
 
-On `next`, a direct stack started with `hack-vmm stack up --manifest -`
+In preview .41, a direct stack started with `hack-vmm stack up --manifest -`
 reads its configuration from stdin. Hack keeps the shutdown order and
 stop signals on disk and leaves service environments out of that record.
 Use `stack restart --manifest-stdin` to supply the configuration again.
 A change to a command, mount or disk requires a new start. File-based
 stacks can still restart from their saved manifest.
 
-On `next`, if a service behind a direct stack port rejects an upload early,
+In preview .41, if a service behind a direct stack port rejects an upload early,
 the proxy forwards the response before it closes the connection. It can
 discard remaining upload data for up to one second after the response.
 For example, an HTTP 413 means the service rejected the upload even if the

@@ -3,7 +3,7 @@
 Hack 5 keeps the v4 project model. Your `.hack/` folder, your encrypted env
 values, branch instances and lifecycle processes carry over. Published stable
 `v4.3.1` uses Docker Compose, and existing Compose users can keep Compose and
-their existing data in v5. The separate `v5.0.0-next.40` preview ships
+their existing data in v5. The separate `v5.0.0-next.41` preview ships
 the Rust CLI with its bundled compatibility executable. On Apple Silicon,
 eligible new native projects run in their own Direct VM. Existing pool
 projects keep their data in the shared pool. Existing Compose projects
@@ -11,8 +11,20 @@ with retained data use Compose by default. Stop stable `hackd` before
 using the same `~/.hack` home on Compose. Linux candidates use Compose.
 The stable v5 release is still being qualified.
 
-If you use the .38 manager, [replace it with the verified .40 manager](native/install.md#rollback-recovery-and-replacing-the-manager)
+If you use the .38 manager, [replace it with the verified .41 manager](native/install.md#rollback-recovery-and-replacing-the-manager)
 before upgrading. The old manager cannot install `hack-cli-compat`.
+
+### Changes in preview .41
+
+- Desktop on macOS and Linux checks `~/.local/bin` for `hack` and `hack-next`,
+  even when you open the app from Finder or a desktop menu.
+  A compatible saved choice still takes priority.
+  After a successful daemon check, Desktop clears an earlier start warning.
+- If a cached project row came from a different engine, `hack projects --json`
+  reads the list again. Each daemon still uses its own project list.
+- On macOS, routing diagnostics distinguish a successful DNS lookup from
+  a working HTTPS connection. Check the [browser network guide](guides/macos-browser-network.md)
+  when a local hostname resolves but the page does not load.
 
 ### Changes in preview .40
 

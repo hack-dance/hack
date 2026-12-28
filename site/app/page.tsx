@@ -651,14 +651,11 @@ export default function Home() {
                 <code>hack tools plan</code>.
               </p>
               <p className="vs-note">
-                Published stable {stable ?? "v4"} uses Docker Compose. Opting
-                into the separate {nextTag} <code>hack-next</code> command (
-                <code>"$HOME/.hack-next/bin/hack-next"</code>) selects Hack VMM
-                native on Apple Silicon unless overridden (
-                <code>HACK_RUNTIME_BACKEND=compose</code>) and uses Compose on
-                Linux. Existing Compose users can keep Compose and their data;
-                the future stable v5 default on Apple Silicon remains
-                conditional on qualification. Same config either way.
+                Published stable {stable ?? "v4"} uses Docker Compose. The{" "}
+                {nextTag} preview selects an engine per project on Apple
+                Silicon. Check the selection in your project with{" "}
+                <code>hack-next config get runtime.engine --json</code>. Linux
+                previews use Compose. On an Intel Mac, use stable v4.3.1.
               </p>
             </div>
           </div>
@@ -744,30 +741,28 @@ export default function Home() {
               <Fig number="12">hack vmm (apple silicon preview)</Fig>
               <h2>Hack VMM on Apple Silicon. Opt-in preview.</h2>
               <p>
-                Published stable ({stable ?? "v4"}) uses Docker Compose.
-                Choosing the separate {nextTag} candidate command (
-                <code>"$HOME/.hack-next/bin/hack-next"</code>, abbreviated{" "}
-                <code>hack-next</code> below; the installer does not edit{" "}
-                <code>PATH</code>) bundles <b>Hack VMM</b> (
-                <code>hack-vmm</code> with <code>libkrun</code>) and selects{" "}
-                <b>native on Apple Silicon macOS unless overridden</b> with its
-                own receipt-owned homes — pass{" "}
-                <code>HACK_RUNTIME_BACKEND=compose</code> to run the candidate
-                on Compose (shares <code>~/.hack</code>; stop stable{" "}
-                <code>hackd</code> first). On Linux, <code>hack-next</code> uses
-                Compose only. Existing Compose users can keep Compose and their
-                existing data; the future stable v5 default on Apple Silicon
-                stays conditional on qualification.
+                The {nextTag} preview bundles <b>Hack VMM</b> (
+                <code>hack-vmm</code> with <code>libkrun</code>) on Apple
+                Silicon. With the matching manager and bundle, new native-format
+                projects use Hack VMM by default. Existing Compose data keeps
+                the project on Compose. Hack leaves the data in place. The
+                stable v5 default remains conditional on qualification.
+              </p>
+              <p>
+                Run <code>"$HOME/.hack-next/bin/hack-next"</code> directly. The
+                installer leaves <code>PATH</code> untouched. To request Compose
+                for one command, set <code>HACK_RUNTIME_BACKEND=compose</code>.
+                Stop stable <code>hackd</code> first if both installations share{" "}
+                <code>~/.hack</code>.
               </p>
               <ul className="plus">
                 <li>
-                  <b>Config format vs engine choice.</b> Native-format{" "}
-                  <code>.hack/hack.config.json</code> (
-                  <code>schema_version: 1</code>) and legacy{" "}
-                  <code>.hack/docker-compose.yml</code> are file formats;{" "}
-                  <code>runtime.engine</code> (<code>compose</code> or{" "}
-                  <code>native</code>) is a separate setting (ignored under{" "}
-                  <code>hack-next</code> and not supported by v4.3.1).
+                  <b>Choose the engine independently of the file format.</b> For
+                  project commands on Apple Silicon,{" "}
+                  <code>HACK_RUNTIME_BACKEND</code> takes priority over the
+                  project’s <code>runtime.engine</code> setting, then the global
+                  setting. Choose <code>compose</code> or <code>native</code>.
+                  Stable v4.3.1 uses Compose.
                 </li>
                 <li>
                   <b>

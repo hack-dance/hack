@@ -5,7 +5,7 @@ Start here: [1. Install](../install.md) · [2. First project](../getting-started
 
 Native is a preview for Apple Silicon Macs using bundled **Hack VMM**
 (`hack-vmm` with `libkrun`). Published stable Hack (`v4.3.1`) uses Docker
-Compose only. The `v5.0.0-next.40` preview installs under `~/.hack-next`
+Compose only. The `v5.0.0-next.41` preview installs under `~/.hack-next`
 without editing `PATH`. Run `"$HOME/.hack-next/bin/hack-next"` (called
 `hack-next` below). On Apple Silicon, [automatic selection](install.md#project-selection-in-newer-builds)
 prefers native for eligible new projects. Existing Compose data stays
@@ -40,7 +40,7 @@ stateDiagram-v2
 
 ## Prepare the runtime
 
-[Install .40](install.md) and check the engine from the checkout.
+[Install .41](install.md) and check the engine from the checkout.
 
 ```sh
 "$HOME/.hack-next/bin/hack-next" config get runtime.engine --json
@@ -89,7 +89,7 @@ The preflight below is for a project with a Compose file. Complete setup
 before running the pool preflight.
 `hack upgrade check` reviews configuration but cannot establish runtime readiness.
 
-On Apple Silicon, the .40 candidate
+On Apple Silicon, the .41 candidate
 can start a new, eligible Compose project without preparing the shared pool.
 Grant source access first. A writable share lets services change files in
 your checkout, including ignored files. Review the [sharing settings](setup.md#https-routes-and-source-sharing)
@@ -283,7 +283,7 @@ reached then and the image is already in the VM, the start uses that image.
 `hack up --refresh-images` asks now, and `hack up --offline` asks nothing and
 refuses an image that is not in the VM. `HACK_NATIVE_IMAGE_TAG_TTL_SECONDS`
 changes the 24 hours (`0` asks on every start; see
-[mutable image tags](https://github.com/hack-dance/hack/blob/next/docs/guides/native-candidate.md#mutable-image-tags)).
+[mutable image tags](full-reference.md#mutable-image-tags)).
 A `name@sha256:` reference cannot move, so it is not asked about again once it
 is in the VM.
 
@@ -468,7 +468,7 @@ project has no HTTP route, so it has no address to open." and exits 1. A route
 the native engine does not serve yet, or a machine without native HTTPS, is
 refused with the reason `hack up` gives.
 
-In .40, `up` and `restart` can both start a native-format project for the
+In .41, `up` and `restart` can both start a native-format project for the
 first time or after a clean stop. They use the same checks and machine
 settings. If you still use .38, run `up` for those starts. Hack asks before downloading runtime files. With `--json`, Hack
 runs the project in the background and prints one result. If setup still needs
@@ -496,7 +496,7 @@ run records. A lost reply leaves the outcome unconfirmed. Hack never repeats
 a stop request automatically. A saved lease, incomplete startup or unfinished
 recovery still goes through the full stop or recovery checks.
 
-In .40, if `up` or `restart` stops a running startup process
+In .41, if `up` or `restart` stops a running startup process
 because its deadline expires before Hack confirms readiness, the JSON error can include
 `error.detail.cause.code: "native_startup_timeout"`. A specific runtime or
 route error takes priority. Check `hack ps` and the reported startup outcome.
@@ -559,7 +559,7 @@ budget, `--wait` fails and names the port.
 If a service fails after `up` returns, Hack stops the run and retains the data.
 `ps` names the service and the cause. `ps --json` lists it in `failed`.
 
-In .40, you can retry a whole Compose project on native during cleanup.
+In .41, you can retry a whole Compose project on native during cleanup.
 After detecting a failure, `up -d` waits up to 35 seconds for the previous
 run to stop. A successful retry reports the previous failure once. If Hack
 cannot confirm the stop, check `ps` and retry in a few seconds.
@@ -636,14 +636,14 @@ If a native-authored project's recovery was interrupted and its pool stopped,
 is empty. Run the printed `down --recover` command to resume the selected
 project and branch. Reading status leaves the pool stopped.
 
-In .40, if startup stops during a storage check, Hack can release
+In .41, if startup stops during a storage check, Hack can release
 the pending record when it can verify that the command never started or a read finished, and
 that the same run still owns the storage. If Hack cannot confirm the result,
 or a write still needs verification, it keeps the record to prevent a second
 write. Keep the original project and native home. Do not delete pending
 records or edit the storage files.
 
-On `next`, a native-format project can reuse persistent storage after a normal
+In preview .41, a native-format project can reuse persistent storage after a normal
 VM shutdown. Run `hack down` before stopping the VM. Start the project again
 with `hack up` from the same checkout, branch and native home. Hack checks the
 original disk, the volume and its private marker, and confirms that earlier
@@ -658,7 +658,7 @@ while the owner is still running or stopping, wait for it to exit and run
 `down --recover` again. If it still refuses after the owner exited, the run
 cannot be recovered in this boot. A start that failed or never finished, or an
 owner that died during its own stop, keeps its data in this home, and the
-[explicit dead-owner cleanup](https://github.com/hack-dance/hack/blob/next/docs/guides/native-candidate.md#explicit-cleanup-after-a-dead-foreground-owner)
+[explicit dead-owner cleanup](full-reference.md#explicit-cleanup-after-a-dead-foreground-owner)
 recovers it across a pool stop. That cleanup does not cover an owner that died
 while restoring or restarting a retained run; keep the home and its receipts.
 After a recovery that completed, `hack ps` reports `not_started` until
@@ -678,7 +678,7 @@ contain the new cleanup observation field.
 With a manager that supports shared homes, stop the project and pool, then
 upgrade normally. The new bundle uses the original home, volumes and run
 mapping. On macOS, `hack-next --manager status` reports `native_home`.
-[Upgrade the manager](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#upgrade-roll-back-and-return-to-stable) before switching
+[Upgrade the manager](install.md#rollback-recovery-and-replacing-the-manager) before switching
 bundles if your manager still creates a home per release.
 
 When switching between independently installed homes, the project may still

@@ -149,7 +149,7 @@ All events have type start/log/error/end, ts:string (ISO), session:string. Pane 
 
 ## Native support limits
 
-Stable v4.3.1 runs Compose only. The .40 manager and bundle support
+Stable v4.3.1 runs Compose only. The .41 manager and bundle support
 [project selection](../native/install.md#project-selection-in-newer-builds) on Apple
 Silicon. Explicit settings take precedence. Existing Compose data stays
 on Compose by default. Check the selection in your checkout with

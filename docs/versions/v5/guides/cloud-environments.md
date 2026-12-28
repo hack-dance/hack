@@ -14,7 +14,7 @@ Docker Compose v2.
 
 ## Until 5.0 is stable: the pages install the v5 prerelease
 
-A fresh install uses the v5 prerelease (`5.0.0-next.40`). The installer
+A fresh install uses the v5 prerelease (`5.0.0-next.41`). The installer
 requires `curl`, runs without sudo and leaves your shell profile alone. Run
 `"$HOME/.hack-next/bin/hack-next" --version` to check the default installation.
 You can also run `export PATH="$HOME/.hack-next/bin:$PATH"` for this shell.
@@ -23,7 +23,7 @@ checks the exact version. Where another page says `hack`, use `hack-next`.
 
 On a cached machine, the other setup scripts reuse a working launcher.
 Changing the download URL alone leaves the previous version selected. To
-upgrade a .38 channel, first [verify and replace its manager](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#rollback-recovery-and-replacing-the-manager),
+upgrade a .38 channel, first [verify and replace its manager](../native/install.md#rollback-recovery-and-replacing-the-manager),
 then upgrade and check `--version` before starting the project.
 
 Do not use the stable installer (`releases/latest`) here yet. It installs Hack
@@ -162,7 +162,7 @@ guide as a starting point.
   proxy is up.
 
 For env-only use without containers (resolving values, running host commands),
-see [Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
+see [Managed environments](codex-managed-environments.md).
 Deploying an app to a hosting service is a different workflow: Hack does not
 translate project configuration into a deployment.
 
@@ -189,9 +189,12 @@ last rendered that file. When the file cannot be read, the hint shows
 `<address>` instead of guessing. It is offered only for the proxy's own ports
 (80 and 443).
 
-For `https`, run `hack global trust` once and load the host trust env file it
-prints (`~/.hack/caddy/pki/caddy-host-trust-env.sh`). That part needs no sudo;
-the system trust store steps it lists do. Where no program can open a URL
+For HTTPS, read the [Linux trust guide](linux-certificate-trust.md)
+before running `hack-next global trust`. Hack checks the certificate against
+the proxy on the system Docker engine. Even a noninteractive run can update
+your user NSS databases. It prints any steps that require root.
+
+Where no program can open a URL
 (no `xdg-open`, as on most servers and sandboxes), `hack open` prints only the
 URL on stdout, its notes on stderr, and exits 0. `hack doctor` reports a missing Bun as a warning for the
 compiled CLI, which does not need it.

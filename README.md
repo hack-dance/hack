@@ -259,8 +259,8 @@ written by v5 `hack init`, vs `.hack/docker-compose.yml` written by
 **Native is an Apple Silicon macOS preview.** Powered by Hack's bundled
 **Hack VMM** (`hack-vmm` with `libkrun`), it runs prepared projects in a Linux
 VM without Docker Desktop or OrbStack. It ships today through the separate
-`hack-next` v5 candidate channel (`v5.0.0-next.40`), which installs under
-`~/.hack-next` without editing `PATH`. The .40 manager and bundle check the
+`hack-next` v5 candidate channel (`v5.0.0-next.41`), which installs under
+`~/.hack-next` without editing `PATH`. The .41 manager and bundle check the
 project before choosing an engine. Eligible new native projects run in
 their own Direct VM without a Docker daemon in the guest. Existing pool
 projects stay in the pool. Existing Compose data keeps a project on

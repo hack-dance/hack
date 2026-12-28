@@ -52,14 +52,14 @@ function extractCssVar(block: string, name: string): string {
   return match[1];
 }
 
-test("homepage distinguishes stable v4.3.1 from candidate v5.0.0-next.40 and omits unverified claims", async () => {
+test("homepage distinguishes stable v4.3.1 from candidate v5.0.0-next.41 and omits unverified claims", async () => {
   const { default: Home } = await import("../app/page");
   const html = renderToStaticMarkup(createElement(Home));
   const visibleText = html.replace(htmlTags, "");
 
   // Stable and candidate paths stay distinct and current.
   expect(html).toContain("releases/tag/v4.3.1");
-  expect(html).toContain("releases/tag/v5.0.0-next.40");
+  expect(html).toContain("releases/tag/v5.0.0-next.41");
   expect(visibleText).toContain("brew install hack-dance/tap/hack");
   expect(html).not.toContain("hack-next-install.sh");
   expect(html).not.toContain("v5.0.0-next.36");
@@ -73,6 +73,21 @@ test("homepage distinguishes stable v4.3.1 from candidate v5.0.0-next.40 and omi
   expect(visibleText).toContain("&quot;$HOME/.hack-next/bin/hack-next&quot;");
   expect(visibleText).toContain("HACK_RUNTIME_BACKEND=compose");
   expect(visibleText).toContain(
+    "selects an engine per project on Apple Silicon"
+  );
+  expect(visibleText).toContain(
+    "new native-format projects use Hack VMM by default"
+  );
+  expect(visibleText).toContain(
+    "Existing Compose data keeps the project on Compose"
+  );
+  expect(visibleText).toContain("hack-next config get runtime.engine --json");
+  expect(visibleText).toContain("HACK_RUNTIME_BACKEND takes priority");
+  expect(visibleText).toContain(
+    "Linux previews use Compose. On an Intel Mac, use stable v4.3.1."
+  );
+  expect(visibleText).not.toContain("ignored under hack-next");
+  expect(visibleText).not.toContain(
     "native on Apple Silicon macOS unless overridden"
   );
   expect(visibleText).toContain("conditional on qualification");

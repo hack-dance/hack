@@ -779,7 +779,7 @@ into a host command, and `--target` on env and host commands chooses the `host` 
 | `hack down` | `--env`, `--service`, `--target` | At teardown, for Compose interpolation and `COMPOSE_PROFILES`, and for lifecycle down hooks when stopping the whole copy. Omitted reuses the running stack's recorded selection, including base, or uses the configured default. Down also enables every profile the stack's last `up` activated. | None; nothing is delivered to containers. | With `--service`, only that service stops on the local Compose backend. The native runtime backend refuses `--env`. |
 | `hack restart` | `--env`, `--target` | When services are recreated; omitted reuses the selection recorded for the running stack (base included), else the configured default, and an explicit `--env` (including `base`) wins. | This is the refresh path for the whole stack or the named services. | Authored native projects receive the same selection before dispatch. |
 | `hack run` | `--env` | Per invocation, for the new one-off container; omitted reuses the selection recorded for the running stack, else the configured default, so the run can use the running dependencies. | Each run resolves again. | The native backend accepts only the running selection: an `--env` that differs, or an empty one, is refused; restart with the selection first. An authored `.hack/hack.project.json` project (experimental, a bounded subset) on the Compose backend does not yet reuse the recorded selection: omitted `--env` resolves the configured default, so pass the running overlay explicitly. |
-| `hack exec` | `--env` | Omitted uses the env recorded for the running stack (base included), else the configured default; an explicit `--env` is checked against it. The command runs with the env the container was created with. Compose exec and native-runtime exec (Compose-file and authored native projects) warn on stderr when the service's resolved env changed since it started. | `hack restart <service>` (or `hack restart --env <name>`); native projects restart as a whole with `hack restart` | Compose refuses an explicit `--env` that differs from the env recorded for the running stack, naming the running env and the two ways out (omit `--env`, or restart with the requested env); the native runtime backend refuses `--env` and always uses the running selection. |
+| `hack exec` | `--env` | On Compose, exec uses the running container’s environment. Native image projects resolve fresh values for exec. See [when Hack warns about changes](#stale-env-warning-on-hack-exec). | Use `hack restart <service>` for a Compose-file service on Compose. Restart the whole project for the native runtime or an authored project. | Compose-file projects on Compose check an explicit `--env` against the running selection and refuse a mismatch. Omit `--env` for exec on the native runtime or in an authored project on Compose. Both reject it. |
 | `hack env list` | `--env`, `--service` | Per invocation, read-only metadata; values require `--show-values` in a terminal. | Not needed. | Reads files; no runtime required. |
 | `hack env get` | `--env`, `--service` | Per invocation; prints exactly one plaintext value to stdout. | Not needed. | Reads files; refuses native project inputs. |
 | `hack env protect` | `--env`, `--service` | Per invocation; lists plaintext names or encrypts chosen keys in their original scopes and layers. Omitted `--env` covers all overlays. | Runtime values stay the same. | Requires YAML layers; mutates this checkout only. |
@@ -825,11 +825,21 @@ has no running services or no matching startup record, it omits `env`.
 
 ### Stale env warning on `hack exec`
 
-`hack up` and `hack restart` record, for each Compose service they create, a keyed
-digest of the env set delivered to it. The digest lives in Hack-managed runtime state
-(`.hack/.internal/runtime-state.json`) and holds no key name or value. `hack exec`
-resolves the same env set again and, when the digest differs, prints one fixed warning
-to stderr that names the service and suggests `hack restart <service>`. The command
+For a project defined in `.hack/hack.project.json` and running on **Compose**,
+`hack exec` uses the [saved generation](reference/native-compose-commands.md).
+It skips the comparison below, so an edit can leave the running value out of
+date without a warning. A one-off `hack run` refuses inputs that differ from
+the saved generation. To apply the edit, restart the whole project with the
+intended profile and overlay, for example `hack restart --profile dev --env qa`.
+
+A project switched with [`hack config adopt`](reference/native-compose-adoption.md)
+also skips the check. The command runs in the retained containers.
+
+For Compose-file projects on Compose, `hack up` and `hack restart` record a keyed
+digest of the environment delivered to each service they create. The digest
+lives in `.hack/.internal/runtime-state.json` and holds no key name or value.
+`hack exec` resolves the same environment again. If the digest differs, it prints
+a warning to stderr that names the service and suggests `hack restart <service>`. The command
 still runs with the env the container was created with, and stdout stays the target
 command's output. The warning never prints a key or value.
 
@@ -873,13 +883,6 @@ record from another run, a missing record, or any resolution failure produces no
 warning. An authored-project check is bounded: after five seconds without a result
 it is skipped and the command's output and exit code follow as usual. Ctrl-C during
 the check ends the command with exit code 130 without waiting for it.
-
-Two exec paths do not run this check yet: an authored `.hack/hack.project.json`
-project on the Compose backend (see
-[native configuration with Compose](reference/native-compose-commands.md)), and an
-existing Compose project switched with
-[`hack config adopt`](reference/native-compose-adoption.md), whose exec runs in the
-retained containers.
 
 MCP tools accept no env selector. They run the CLI without `--env`, so each row's
 omitted-`--env` behavior applies.

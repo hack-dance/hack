@@ -3,13 +3,13 @@
 Stable v4.3.1 uses Compose only. The Apple Silicon v5 preview includes
 [Hack VMM](../versions/v5/install.md#turn-on-the-native-engine-preview).
 The separate `hack-next` channel is for testing one prerelease build beside
-stable. On Apple Silicon, the .39 manager and bundle support
+stable. On Apple Silicon, the .40 manager and bundle support
 [project selection](candidate-install.md#project-selection-in-newer-builds).
 Explicit engine settings take precedence. Without a setting, new native-format
 projects use native and existing Compose data keeps a project on Compose.
 Linux candidates use Compose only. The .38 manager needs a
 [verified replacement](candidate-install.md#rollback-recovery-and-replacing-the-manager)
-before it can install .39.
+before it can install .40.
 
 Installing a candidate leaves your stable `hack` in place. Installation
 does not start a VM, migrate project data or install DNS or certificate trust.
@@ -43,7 +43,7 @@ both architectures. The release workflow starts the CLI, lifecycle supervisor
 and config compiler on Ubuntu 22.04. Building the CLI requires Zig 0.15.2 for
 the embedded guest helpers. Installed CLIs do not require Zig.
 
-The .39 Linux archives include the Rust CLI (`hack-cli`), the bundled Bun
+The .40 Linux archives include the Rust CLI (`hack-cli`), the bundled Bun
 compatibility executable (`hack-cli-compat`), the launcher, the config compiler
 and its schemas, the lifecycle supervisor, the install guide, checksums and
 provenance. The companion handles commands the Rust CLI still delegates.
@@ -258,7 +258,7 @@ its manifest and schemas (`0600`), and the config compiler (`0755`). The witness
 manifest must match the witness bytes and the planned source revision.
 
 Verify the archive checksum and every bundled file before running the prerelease.
-For the .39 Apple Silicon archive, the release workflow signs the Rust CLI,
+For the .40 Apple Silicon archive, the release workflow signs the Rust CLI,
 Bun companion, native executor, config compiler, lifecycle supervisor, VMM,
 image store and both libkrun libraries with Developer ID. It requires Apple to
 accept the notarization submission for all nine files before packaging.
@@ -442,14 +442,14 @@ VM tests remain on a separately qualified native host.
 If a runtime image job fails after the CLI ships, check the published
 preview tag, its commit and the current Docker Hub and GHCR tags. Leave
 the CLI release and its assets in place. From protected `next`, ask the
-Release workflow to build just the images. For example, for preview .39
+Release workflow to build just the images. For example, for preview .40
 the following command runs without publishing.
 
 ```sh
 gh workflow run release.yml --ref next \
   -f channel=prerelease-images \
-  -f prerelease_version=5.0.0-next.39 \
-  -f source_revision=e98db4077924976096452b637573dc5fc2f523ee \
+  -f prerelease_version=5.0.0-next.40 \
+  -f source_revision=22c8216249fc12f21c478290555f8f81acb9d50b \
   -f publish_prerelease=false
 ```
 
@@ -537,7 +537,7 @@ can install a bundle and switch new launches while existing commands keep
 running on their original versions. Check `hack-next --manager status` for
 the selected version and running processes.
 
-With the .39 manager and a matching Rust bundle, `hack-next up` runs in
+With the .40 manager and a matching Rust bundle, `hack-next up` runs in
 the launcher's process. A single Ctrl-C asks Compose to stop gracefully.
 A second Ctrl-C can force shutdown. Wait for the command to exit and check
 `hack-next ps` before starting the project again. Older managers can forward
@@ -592,7 +592,7 @@ it beside `libexec/hack`. Source installs prepare it with
 The slim runtime image includes the same sibling executable.
 
 Stable archives build it for macOS arm64/x86_64 and Linux arm64/x86_64. The
-.39 Apple Silicon prerelease includes the supervisor in the signed and notarized
+.40 Apple Silicon prerelease includes the supervisor in the signed and notarized
 set. The Compose-only Linux prereleases carry it unsigned. Bundle checksums
 cover the supervisor on both platforms. Retained managers accept older bundles
 without this helper. Packaging leaves the lifecycle runner default unchanged.

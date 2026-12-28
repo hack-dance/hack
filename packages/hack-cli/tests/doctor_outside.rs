@@ -113,6 +113,45 @@ fn json_report(out: &Output) -> Value {
 }
 
 #[test]
+fn an_explicit_global_config_selects_the_registry_even_before_setup() {
+    let f = fixture();
+    let home = f.path.join("user/unused");
+    let config = f.path.join("user/settings/config.json");
+    let registry = config.with_file_name("projects.json");
+    fs::create_dir(config.parent().unwrap()).unwrap();
+    let stale = f.path.join("gone");
+    let body = json!({"version":1,"projects":[{
+        "id":"gone","name":"gone","repoRoot":stale,
+        "projectDir":stale.join(".hack"),"projectDirName":".hack",
+        "createdAt":"2026-01-01T00:00:00.000Z"
+    }]})
+    .to_string();
+    fs::write(&registry, &body).unwrap();
+    // The registry lookup follows the same path as projects, including
+    // a parent component that comes after a directory symlink.
+    let nested = f.path.join("user/settings/nested");
+    fs::create_dir(&nested).unwrap();
+    symlink(&nested, f.path.join("user/link")).unwrap();
+    for config in [config, f.path.join("user/link/../config.json")] {
+        let mut cmd = command(&f, &["--json"]);
+        cmd.env("HACK_HOME", &home)
+            .env("HACK_GLOBAL_CONFIG_PATH", &config);
+        let report = json_report(&audited(&f, &mut cmd, 0));
+        let warning = row(&report, "project registry");
+        assert_eq!(warning["status"], "warn", "{warning}");
+        assert!(
+            warning["detail"]
+                .as_str()
+                .unwrap()
+                .contains("1 stale project entry.")
+        );
+        assert_eq!(fs::read_to_string(&registry).unwrap(), body);
+        assert!(!config.exists());
+    }
+    assert!(!home.exists());
+}
+
+#[test]
 fn an_unused_home_gets_every_check_without_the_companion() {
     let f = fixture();
     let data = json_report(&audited(&f, &mut command(&f, &["--json"]), 0));

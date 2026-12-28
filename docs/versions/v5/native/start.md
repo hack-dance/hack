@@ -5,7 +5,7 @@ Start here: [1. Install](../install.md) · [2. First project](../getting-started
 
 Native is a preview for Apple Silicon Macs using bundled **Hack VMM**
 (`hack-vmm` with `libkrun`). Published stable Hack (`v4.3.1`) uses Docker
-Compose only. The `v5.0.0-next.39` preview installs under `~/.hack-next`
+Compose only. The `v5.0.0-next.40` preview installs under `~/.hack-next`
 without editing `PATH`. Run `"$HOME/.hack-next/bin/hack-next"` (called
 `hack-next` below). On Apple Silicon, [automatic selection](install.md#project-selection-in-newer-builds)
 prefers native for eligible new projects. Existing Compose data stays
@@ -40,7 +40,7 @@ stateDiagram-v2
 
 ## Prepare the runtime
 
-[Install .39](install.md) and check the engine from the checkout.
+[Install .40](install.md) and check the engine from the checkout.
 
 ```sh
 "$HOME/.hack-next/bin/hack-next" config get runtime.engine --json
@@ -89,7 +89,7 @@ The preflight below is for a project with a Compose file. Complete setup
 before running the pool preflight.
 `hack upgrade check` reviews configuration but cannot establish runtime readiness.
 
-On Apple Silicon, the .39 candidate
+On Apple Silicon, the .40 candidate
 can start a new, eligible Compose project without preparing the shared pool.
 Grant source access first. A writable share lets services change files in
 your checkout, including ignored files. Review the [sharing settings](setup.md#https-routes-and-source-sharing)
@@ -468,7 +468,7 @@ project has no HTTP route, so it has no address to open." and exits 1. A route
 the native engine does not serve yet, or a machine without native HTTPS, is
 refused with the reason `hack up` gives.
 
-In .39, `up` and `restart` can both start a native-format project for the
+In .40, `up` and `restart` can both start a native-format project for the
 first time or after a clean stop. They use the same checks and machine
 settings. If you still use .38, run `up` for those starts. Hack asks before downloading runtime files. With `--json`, Hack
 runs the project in the background and prints one result. If setup still needs
@@ -496,7 +496,7 @@ run records. A lost reply leaves the outcome unconfirmed. Hack never repeats
 a stop request automatically. A saved lease, incomplete startup or unfinished
 recovery still goes through the full stop or recovery checks.
 
-In .39, if `up` or `restart` stops a running startup process
+In .40, if `up` or `restart` stops a running startup process
 because its deadline expires before Hack confirms readiness, the JSON error can include
 `error.detail.cause.code: "native_startup_timeout"`. A specific runtime or
 route error takes priority. Check `hack ps` and the reported startup outcome.
@@ -559,7 +559,7 @@ budget, `--wait` fails and names the port.
 If a service fails after `up` returns, Hack stops the run and retains the data.
 `ps` names the service and the cause. `ps --json` lists it in `failed`.
 
-In .39, you can retry a whole Compose project on native during cleanup.
+In .40, you can retry a whole Compose project on native during cleanup.
 After detecting a failure, `up -d` waits up to 35 seconds for the previous
 run to stop. A successful retry reports the previous failure once. If Hack
 cannot confirm the stop, check `ps` and retry in a few seconds.
@@ -636,7 +636,7 @@ If a native-authored project's recovery was interrupted and its pool stopped,
 is empty. Run the printed `down --recover` command to resume the selected
 project and branch. Reading status leaves the pool stopped.
 
-In .39, if startup stops during a storage check, Hack can release
+In .40, if startup stops during a storage check, Hack can release
 the pending record when it can verify that the command never started or a read finished, and
 that the same run still owns the storage. If Hack cannot confirm the result,
 or a write still needs verification, it keeps the record to prevent a second

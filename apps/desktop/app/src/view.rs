@@ -22,7 +22,8 @@ use gpui_kit::{
     Render, Styled, Task, Window, div, prelude::*, px,
 };
 use hack_desktop_core::doctor::{DoctorPane, TargetKey, should_auto_refresh};
-use hack_desktop_core::machine_gate::{Holder, MachineGate};
+use hack_desktop_core::machine_gate::{Holder, MachineGate, Ticket};
+use hack_desktop_core::models::DaemonStatus;
 use hack_desktop_core::source::{
     ActionOutcome, DaemonRecovery, DoctorTarget, NATIVE_PS_PARALLEL, Snapshot, Source, SourceError,
 };
@@ -138,6 +139,34 @@ fn bind_terminal_keys(cx: &mut App) {
     ]);
 }
 
+/// Only a failed Start can be superseded by observing a running daemon.
+/// A healthy status alone cannot confirm a Restart.
+struct RecoveryError {
+    message: String,
+    start: Option<Ticket>,
+}
+
+impl RecoveryError {
+    fn action(action: DaemonRecovery, ticket: Ticket, message: String) -> Self {
+        Self {
+            message,
+            start: (action == DaemonRecovery::Start).then_some(ticket),
+        }
+    }
+
+    fn resolved_by(&self, status: &DaemonStatus) -> bool {
+        self.start.is_some()
+            && status.status == "running"
+            // running tracks the PID. A matching API may have no PID file.
+            && status.api_ok
+            && !status.stale
+            && status.api_reachable != Some(false)
+            && status.api_compatible != Some(false)
+            && status.version.as_ref().is_some_and(|v| !v.is_empty())
+            && status.version == status.cli_version
+    }
+}
+
 pub struct HackApp {
     pub(crate) model: AppModel,
     pub(crate) source: Arc<dyn Source>,
@@ -221,10 +250,11 @@ pub struct HackApp {
     /// One machine action at a time: Setup's actions and Start / Restart
     /// hackd here share it.
     pub(crate) machine: MachineGate,
-    recovery_error: Option<String>,
+    recovery_error: Option<RecoveryError>,
+    pub(crate) cli_choice_error: Option<String>,
     /// `hack daemon status --json` for the hackd pane, read when the pane
     /// opens, on Check again and after Start / Restart hackd.
-    pub(crate) hackd_status: Option<hack_desktop_core::models::DaemonStatus>,
+    pub(crate) hackd_status: Option<DaemonStatus>,
     /// A read finished (its result may be `None`: not readable).
     pub(crate) hackd_read: bool,
     pub(crate) hackd_loading: bool,
@@ -362,6 +392,7 @@ impl HackApp {
             panels: Default::default(),
             machine: MachineGate::default(),
             recovery_error: None,
+            cli_choice_error: None,
             hackd_status: None,
             hackd_read: false,
             hackd_loading: false,
@@ -1131,9 +1162,26 @@ impl HackApp {
         cx.notify();
     }
 
-    /// The last Start / Restart hackd failure, if any.
+    /// The remaining daemon recovery failure, if any.
     pub(crate) fn recovery_error(&self) -> Option<&str> {
-        self.recovery_error.as_deref()
+        self.recovery_error
+            .as_ref()
+            .map(|error| error.message.as_str())
+    }
+
+    fn failed_start(&self) -> Option<Ticket> {
+        self.recovery_error.as_ref()?.start
+    }
+
+    fn set_hackd_status(&mut self, status: Option<DaemonStatus>) {
+        if let (Some(error), Some(report)) = (&self.recovery_error, &status)
+            && error.resolved_by(report)
+        {
+            self.recovery_error = None;
+        }
+        self.hackd_status = status;
+        self.hackd_read = true;
+        self.hackd_evidence_seen = self.hackd_evidence_key();
     }
 
     /// Open the hackd pane and read hackd's status.
@@ -1147,9 +1195,7 @@ impl HackApp {
     /// Fixtures and screenshots: the hackd pane with its status read.
     pub fn show_hackd_now(&mut self) {
         self.pane = Pane::Hackd;
-        self.hackd_status = self.source.daemon_status();
-        self.hackd_read = true;
-        self.hackd_evidence_seen = self.hackd_evidence_key();
+        self.set_hackd_status(self.source.daemon_status());
     }
 
     /// Read `hack daemon status --json` off the UI thread with the CLI
@@ -1169,6 +1215,8 @@ impl HackApp {
         // What the project reads said when this read started: an answer
         // that lands after they changed may describe the hackd before.
         let started = self.hackd_evidence_key();
+        // A read already in flight when Start failed cannot settle that attempt.
+        let failed_start = self.failed_start();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let status = cx
@@ -1180,7 +1228,7 @@ impl HackApp {
                     return;
                 }
                 this.hackd_loading = false;
-                if this.hackd_evidence_key() != started {
+                if this.hackd_evidence_key() != started || this.failed_start() != failed_start {
                     if this.pane == Pane::Hackd {
                         this.load_hackd(cx);
                     } else {
@@ -1190,9 +1238,7 @@ impl HackApp {
                     cx.notify();
                     return;
                 }
-                this.hackd_status = status;
-                this.hackd_read = true;
-                this.hackd_evidence_seen = started;
+                this.set_hackd_status(status);
                 cx.notify();
             });
         })
@@ -1225,7 +1271,9 @@ impl HackApp {
                     return;
                 }
                 this.machine.finish(ticket);
-                this.recovery_error = result.err();
+                this.recovery_error = result
+                    .err()
+                    .map(|message| RecoveryError::action(action, ticket, message));
                 // The card shows what hackd says now, not the button's exit.
                 if this.pane == Pane::Hackd {
                     this.load_hackd(cx);
@@ -1425,12 +1473,10 @@ impl HackApp {
         cx: &mut Context<Self>,
     ) {
         let before = self.source.cli_choice().and_then(|c| c.selected);
-        let result = self.source.use_cli(path);
+        // Saving can fail even if the switch applies. Retrying the same
+        // selection can succeed without changing the active CLI.
+        self.cli_choice_error = self.source.use_cli(path).err();
         let after = self.source.cli_choice().and_then(|c| c.selected);
-        if let Err(why) = result {
-            // Saving the choice can fail after the switch itself applied.
-            self.recovery_error = Some(why);
-        }
         if before != after {
             self.clear_selected_service();
             self.model.source_changed();
@@ -2632,28 +2678,34 @@ fn doctor_mark(pane: &DoctorPane, list: &ListView) -> DoctorMark {
     }
 }
 
-/// Routing and DNS from a completed Doctor run: the worst finding in its
-/// Routing and DNS or Certificates areas; green when the machine was
-/// checked and none was found; `None` when the machine was not checked.
+/// Keep Doctor's grouping, but count native route and trust checks just
+/// as the snapshot does. A completed machine run alone cannot prove DNS.
 fn routing_from_doctor(v: &hack_desktop_core::doctor::DoctorView) -> Option<Status> {
     use hack_desktop_core::doctor::{Area, Severity};
+    use hack_desktop_ui::window::is_routing_check;
     let rank = |s: Status| match s {
         Status::Failed => 3,
         Status::Degraded => 2,
         _ => 1,
     };
     let worst = v
-        .groups
-        .iter()
-        .filter(|(area, _)| matches!(area, Area::RoutingDns | Area::Certificates))
-        .flat_map(|(_, cards)| cards)
+        .cards()
+        .filter(|c| {
+            matches!(c.area, Area::RoutingDns | Area::Certificates) || is_routing_check(&c.id)
+        })
         .map(|c| match c.severity {
             Severity::Error => Status::Failed,
             Severity::Warn => Status::Degraded,
             Severity::CouldNotCheck => Status::Unknown,
         })
         .max_by_key(|s| rank(*s));
-    worst.or_else(|| v.machine_checked.then_some(Status::Running))
+    worst.or_else(|| {
+        let passed = v
+            .passed_checks
+            .iter()
+            .any(|(id, project)| project.is_none() && is_routing_check(id));
+        (v.machine_checked && passed).then_some(Status::Running)
+    })
 }
 
 #[cfg(test)]
@@ -2662,6 +2714,56 @@ mod tests {
     use hack_desktop_core::doctor::aggregate;
     use hack_desktop_core::fixtures::Fixture;
     use hack_desktop_core::source::FixtureSource;
+
+    #[test]
+    fn a_fresh_healthy_report_resolves_only_a_failed_start() {
+        let mut gate = MachineGate::default();
+        let ticket = gate.try_begin(Holder::Recovery).unwrap();
+        let start = RecoveryError::action(DaemonRecovery::Start, ticket, "failed".into());
+        let good = hack_desktop_core::fixtures::daemon_status(Fixture::Hackd).unwrap();
+        assert!(start.resolved_by(&good));
+        for status in [
+            DaemonStatus {
+                status: "starting".into(),
+                ..good.clone()
+            },
+            DaemonStatus {
+                api_ok: false,
+                ..good.clone()
+            },
+            DaemonStatus {
+                stale: true,
+                ..good.clone()
+            },
+            DaemonStatus {
+                api_reachable: Some(false),
+                ..good.clone()
+            },
+            DaemonStatus {
+                api_compatible: Some(false),
+                ..good.clone()
+            },
+            DaemonStatus {
+                version: Some("4.3.1".into()),
+                ..good.clone()
+            },
+            DaemonStatus {
+                version: None,
+                cli_version: None,
+                ..good.clone()
+            },
+        ] {
+            assert!(!start.resolved_by(&status));
+        }
+        let restart = RecoveryError::action(DaemonRecovery::Restart, ticket, "failed".into());
+        assert!(!restart.resolved_by(&good));
+        let without_pid = DaemonStatus {
+            running: false,
+            pid: None,
+            ..good
+        };
+        assert!(start.resolved_by(&without_pid));
+    }
 
     fn loaded(f: Fixture) -> DoctorPane {
         let source = FixtureSource(f);
@@ -2797,6 +2899,60 @@ mod tests {
     }
 
     #[test]
+    fn routing_requires_evidence_and_includes_native_doctor_findings() {
+        use hack_desktop_core::doctor::DoctorRun;
+        use hack_desktop_core::models::{DoctorCheck, DoctorReport};
+        let status = |rows: &[(&str, &str)]| {
+            let checks = rows
+                .iter()
+                .map(|&(id, status)| DoctorCheck {
+                    id: id.into(),
+                    status: status.into(),
+                    detail: "Test observation".into(),
+                    native_pool: None,
+                    fix: None,
+                })
+                .collect();
+            let run = DoctorRun::machine(Ok(DoctorReport {
+                checks,
+                ..Default::default()
+            }));
+            routing_from_doctor(&aggregate(&[run]))
+        };
+
+        for id in [
+            "native hack.local route",
+            "native root trust",
+            "native https owner",
+        ] {
+            assert_eq!(
+                status(&[("resolver:hack", "ok"), (id, "warn")]),
+                Some(Status::Degraded),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            status(&[
+                ("native hack.local route", "warn"),
+                ("native root trust", "error")
+            ]),
+            Some(Status::Failed)
+        );
+        assert_eq!(status(&[("native runtime setup", "ok")]), None);
+        assert_eq!(
+            status(&[("native root trust", "unknown")]),
+            Some(Status::Unknown)
+        );
+        assert_eq!(
+            status(&[
+                ("native hack.local route", "ok"),
+                ("native disk usage", "warn")
+            ]),
+            Some(Status::Running)
+        );
+    }
+
+    #[test]
     fn routing_follows_the_completed_doctor_run() {
         let DoctorStateView::Loaded(v) = &loaded(Fixture::Doctor).result else {
             panic!("doctor fixture loads");
@@ -2913,12 +3069,11 @@ mod machine_status_render_tests {
                 let generation = a.setup.begin();
                 let before = a.setup.report.clone();
                 let mut after = before.clone();
-                after
-                    .cards
-                    .iter_mut()
-                    .find(|card| card.id == "routing")
-                    .unwrap()
-                    .status = Status::Passed;
+                for card in &mut after.cards {
+                    if matches!(card.id.as_str(), "routing" | "trust") {
+                        card.status = Status::Passed;
+                    }
+                }
                 a.setup_checked(generation, after, cx);
                 a.setup_checked(stale_setup, before, cx);
                 assert_eq!(
@@ -2988,9 +3143,9 @@ mod machine_status_render_tests {
 
 /// The live refresh path in a window: list first, then each native `ps`.
 #[cfg(all(test, feature = "screenshots"))]
-mod native_fill_tests {
+mod window_tests {
     use super::*;
-    use gpui_kit::{HeadlessAppContext, WindowOptions};
+    use gpui_kit::{AnyWindowHandle, HeadlessAppContext, WindowOptions};
     use hack_desktop_core::fixtures::{self, Fixture};
     use hack_desktop_core::models::{LogEntry, NativePs};
     use hack_desktop_core::source::{FixtureSource, LogFeed};
@@ -3021,6 +3176,18 @@ mod native_fill_tests {
     }
 
     impl Source for Listing {
+        fn use_cli(&self, path: &Path) -> Result<(), String> {
+            assert_eq!(path, Path::new("/tools/hack-next"));
+            let mut calls = self.calls.lock().unwrap();
+            let retry = calls.iter().any(|s| s == "save");
+            calls.push("save".into());
+            if retry {
+                Ok(())
+            } else {
+                Err("could not save".into())
+            }
+        }
+
         fn snapshot(&self) -> Result<Snapshot, SourceError> {
             self.log("snapshot");
             self.snapshot_with(false)
@@ -3072,11 +3239,7 @@ mod native_fill_tests {
         }
     }
 
-    #[test]
-    fn a_refresh_lists_first_and_then_reads_each_native_project() {
-        let source = Arc::new(Listing {
-            calls: Mutex::new(Vec::new()),
-        });
+    fn window(source: Arc<dyn Source>) -> (HeadlessAppContext, AnyWindowHandle, Entity<HackApp>) {
         let mut cx = HeadlessAppContext::with_platform(
             Arc::new(gpui_kit::NoopTextSystem::new()),
             Arc::new(hack_desktop_ui::icons::Assets),
@@ -3088,13 +3251,137 @@ mod native_fill_tests {
             show: false,
             ..WindowOptions::default()
         };
-        let (_, app) = cx
+        let (handle, app) = cx
             .update(|cx| {
                 gpui_kit::open_window(options, cx, |window, cx| {
                     cx.new(|cx| HackApp::new(source.clone(), false, window, cx))
                 })
             })
             .unwrap();
+        (cx, handle, app)
+    }
+
+    #[test]
+    fn a_newer_setup_report_keeps_trust_warnings_in_the_routing_dot() {
+        use hack_desktop_core::setup::{self, Status as Check};
+        let (mut cx, _, app) = window(Arc::new(FixtureSource(Fixture::Running)));
+        let mut dots = Vec::new();
+        cx.update(|cx| {
+            app.update(cx, |a, _| {
+                a.model
+                    .apply(Event::Refreshed(fixtures::snapshot(Fixture::Running)));
+                let targets = a.doctor_target_keys().unwrap();
+                let read = a.doctor.begin(Some(&targets));
+                a.doctor.finish(
+                    read,
+                    &fixtures::doctor_runs(Fixture::DoctorClean),
+                    Some(&targets),
+                    Instant::now(),
+                );
+                a.show_project();
+                dots.push(a.routing_status());
+
+                let mut report = setup::fixture(fixtures::snapshot(Fixture::Running), &[]);
+                let mut trust = report
+                    .cards
+                    .iter()
+                    .find(|c| c.id == "trust")
+                    .unwrap()
+                    .clone();
+                for card in &mut report.cards {
+                    card.status = Check::Passed;
+                }
+                for id in ["trust", "trust:storefront"] {
+                    trust.id = id.into();
+                    trust.status = Check::NeedsAttention;
+                    let mut warning = report.clone();
+                    warning.cards.retain(|c| c.id != id);
+                    warning.cards.push(trust.clone());
+                    let generation = a.setup.begin();
+                    a.setup.finish(generation, warning);
+                    dots.push(a.routing_status());
+
+                    let generation = a.setup.begin();
+                    a.setup.finish(generation, report.clone());
+                    dots.push(a.routing_status());
+                }
+            });
+        });
+        use Status::{Degraded, Running};
+        assert_eq!(dots, [Running, Degraded, Running, Degraded, Running]);
+    }
+
+    #[test]
+    fn a_retry_can_save_the_same_cli_without_resetting_the_daemon_error() {
+        let (mut cx, handle, app) = window(Arc::new(Listing {
+            calls: Mutex::default(),
+        }));
+        cx.update_window(handle, |_, window, cx| {
+            app.update(cx, |a, cx| {
+                let path = Path::new("/tools/hack-next");
+                let ticket = a.machine.try_begin(Holder::Recovery).unwrap();
+                assert!(a.machine.finish(ticket));
+                a.recovery_error = Some(RecoveryError::action(
+                    DaemonRecovery::Restart,
+                    ticket,
+                    "restart failed".into(),
+                ));
+                a.use_cli(path, window, cx);
+                assert_eq!(a.cli_choice_error.as_deref(), Some("could not save"));
+                a.use_cli(path, window, cx);
+                assert_eq!(a.cli_choice_error, None);
+                assert_eq!(a.recovery_error(), Some("restart failed"));
+            });
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_check_started_before_a_failed_start_cannot_clear_it() {
+        let (mut cx, _, app) = window(Arc::new(FixtureSource(Fixture::Hackd)));
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.live = true;
+                a.open_hackd(cx);
+                assert!(a.hackd_loading);
+                // Before the healthy reply lands, Start fails. Its status check
+                // must read again, this time from the stopped fixture.
+                let ticket = a.machine.try_begin(Holder::Recovery).unwrap();
+                assert!(a.machine.finish(ticket));
+                a.recovery_error = Some(RecoveryError::action(
+                    DaemonRecovery::Start,
+                    ticket,
+                    "failed".into(),
+                ));
+                a.cli_choice_error = Some("not saved".into());
+                a.source = Arc::new(FixtureSource(Fixture::HackdOff));
+                a.load_hackd(cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                assert_eq!(a.hackd_status.as_ref().unwrap().status, "stopped");
+                assert_eq!(a.recovery_error(), Some("failed"));
+                a.source = Arc::new(FixtureSource(Fixture::Hackd));
+                a.load_hackd(cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let a = app.read(cx);
+            assert_eq!(a.hackd_status.as_ref().unwrap().status, "running");
+            assert_eq!(a.recovery_error(), None);
+            assert_eq!(a.cli_choice_error.as_deref(), Some("not saved"));
+        });
+    }
+
+    #[test]
+    fn a_refresh_lists_first_and_then_reads_each_native_project() {
+        let source = Arc::new(Listing {
+            calls: Mutex::new(Vec::new()),
+        });
+        let (mut cx, _, app) = window(source.clone());
         source.calls.lock().unwrap().clear();
         cx.update(|cx| app.update(cx, |a, cx| a.refresh_now_async(cx)));
         cx.run_until_parked();

@@ -1,6 +1,8 @@
 //! A real entry point and disposable user home. The executable standing
 //! in for the runtime accepts only the read-only requests below.
 mod common;
+#[path = "common/compiler.rs"]
+mod compiler;
 use common::Fixture;
 use serde_json::{Value, json};
 use std::{
@@ -217,6 +219,8 @@ fn authored(f: &Fixture) {
 fn authored_project_reports_validation_key_and_source_without_launching() {
     let f = fixture();
     authored(&f);
+    // Versioned CLI builds also check the sibling compiler protocol.
+    compiler::protocol(&f);
     let data = report(&f, base(&f).arg("--json"), 0);
     assert_eq!(check(&data, "native config")["status"], "ok");
     assert_eq!(
@@ -608,6 +612,50 @@ fn stale_registry(f: &Fixture) {
         json!({"version":1,"projects":rows}).to_string(),
     )
     .unwrap();
+}
+
+#[test]
+fn preview_doctor_checks_the_registry_used_by_projects() {
+    let f = fixture();
+    stale_registry(&f);
+    let caller = f.path.join("state/projects.json");
+    let before = fs::read(&caller).unwrap();
+    let preview = f.path.join("preview");
+    fs::create_dir(&preview).unwrap();
+    let selected = preview.join("projects.json");
+    let inspect = |machine| {
+        let mut cmd = base(&f);
+        cmd.current_dir(&f.path)
+            .env("HACK_CANDIDATE_ENTRYPOINT", "hack-next")
+            .env("HACK_CANDIDATE_DEFAULT", "native")
+            .env("HACK_CANDIDATE_CLI_HOME", &preview)
+            .env("HACK_CANDIDATE_NATIVE_HOME", f.path.join("runtime"));
+        if machine {
+            cmd.arg("--machine");
+        }
+        let data = report(&f, cmd.arg("--json"), 0);
+        check(&data, "project registry").clone()
+    };
+    for machine in [false, true] {
+        assert_eq!(inspect(machine)["status"], "ok");
+    }
+    assert!(!selected.exists());
+    let mut saved: Value = serde_json::from_slice(&before).unwrap();
+    saved["projects"].as_array_mut().unwrap().pop();
+    let body = saved.to_string();
+    fs::write(&selected, &body).unwrap();
+    for machine in [false, true] {
+        let warning = inspect(machine);
+        assert_eq!(warning["status"], "warn");
+        assert!(
+            warning["detail"]
+                .as_str()
+                .unwrap()
+                .contains("1 stale project entry.")
+        );
+    }
+    assert_eq!(fs::read_to_string(&selected).unwrap(), body);
+    assert_eq!(fs::read(&caller).unwrap(), before);
 }
 
 #[test]

@@ -23,7 +23,11 @@ pub(crate) fn routing_evidence(report: &hack_desktop_core::setup::Report) -> Opt
     report
         .cards
         .iter()
-        .filter(|card| card.id == "routing" || card.id.starts_with("dns:"))
+        .filter(|card| {
+            matches!(card.id.as_str(), "routing" | "trust")
+                || card.id.starts_with("dns:")
+                || card.id.starts_with("trust:")
+        })
         .map(|card| card.status)
         .max_by_key(|status| match status {
             Status::Passed => 0,

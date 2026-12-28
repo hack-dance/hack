@@ -64,8 +64,8 @@ each page distinguishes the compatibility audit from its original execution note
 
 An opt-in preview for Apple Silicon Macs powered by bundled **Hack VMM**
 (`hack-vmm` with `libkrun`). Published stable (`v4.3.1`) uses Docker Compose.
-The separate `v5.0.0-next.39` candidate installs under `~/.hack-next`
-without editing `PATH`. On Apple Silicon the .39 manager and bundle
+The separate `v5.0.0-next.40` candidate installs under `~/.hack-next`
+without editing `PATH`. On Apple Silicon the .40 manager and bundle
 [select the engine](native/install.md#project-selection-in-newer-builds) per project.
 Eligible new projects use native and projects with retained Compose data
 stay on Compose by default. To choose Compose for one command, prefix

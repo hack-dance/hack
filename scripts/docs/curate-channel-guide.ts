@@ -1,50 +1,58 @@
-/**
- * Keep the .39 snapshots byte-exact. The release branch still described
- * .38 as the newest installer when these pages were captured. Preserve
- * the .38 upgrade and recovery instructions for existing installations.
- */
-export function curateChannelGuide(slug: string, source: string): string {
+/** Update examples in generated views. The .40 source still pointed at .39. */
+export function curateChannelGuide(
+  slug: string,
+  source: string,
+  revision: string
+): string {
   switch (slug) {
     case "guides/prereleases":
-      return source.replace(
-        "stable. On Apple Silicon the .38 launcher selects native unless you set\n`HACK_RUNTIME_BACKEND=compose`. When both the manager and the bundle support\n[project selection](candidate-install.md#project-selection-in-newer-builds),\nexplicit engine choices take precedence. Without a setting, a new native-format\nproject uses native and existing Compose data keeps the project on Compose. Linux\ncandidates run Compose.",
-        "stable. On Apple Silicon, the .39 manager and bundle support\n[project selection](candidate-install.md#project-selection-in-newer-builds).\nExplicit engine settings take precedence. Without a setting, new native-format\nprojects use native and existing Compose data keeps a project on Compose.\nLinux candidates use Compose only. The .38 manager needs a\n[verified replacement](candidate-install.md#rollback-recovery-and-replacing-the-manager)\nbefore it can install .39."
-      );
+      return source
+        .replaceAll("the .39 manager", "the .40 manager")
+        .replace("install .39.", "install .40.")
+        .replace("The .39 Linux archives", "The .40 Linux archives")
+        .replaceAll(".39 Apple Silicon", ".40 Apple Silicon")
+        .replace("for preview .39", "for preview .40")
+        .replace(
+          "prerelease_version=5.0.0-next.39",
+          "prerelease_version=5.0.0-next.40"
+        )
+        .replace(
+          "source_revision=e98db4077924976096452b637573dc5fc2f523ee",
+          `source_revision=${revision}`
+        );
     case "native/install":
       return source
+        .replaceAll("5.0.0-next.39", "5.0.0-next.40")
+        .replace("With both the .39 manager", "With both the .40 manager")
         .replace(
-          "the development manager (install receipt v3)",
-          "the .39 manager (install receipt v3)"
+          "the .39 manager (install receipt v3)",
+          "the .39 or .40 manager (install receipt v3)"
         )
-        .replace(
-          "The development\nmanager verifies a fresh copy",
-          "The .39\nmanager verifies a fresh copy"
-        )
-        .replace(
-          "## Use the published 5.0.0-next.38 launcher",
-          "## Check the selected launcher"
-        )
-        .replace(
-          "On Apple Silicon macOS, `hack-next` selects native by default for all CLI\ncommands, including `doctor` and `config`. It sets `HACK_NATIVE_BINARY` and\nuses the recorded `native-home` and `cli-home` for `HACK_NATIVE_HOME` and\n`HACK_HOME`. It clears `HACK_GLOBAL_CONFIG_PATH` and refuses a conflicting\n`HACK_NATIVE_HOME`. To run the same candidate on Compose,\n[stop stable hackd](#stop-stable-hackd-before-a-compose-run) and set\n`HACK_RUNTIME_BACKEND=compose`. Compose uses your regular Hack home. The\nmacOS launcher also accepts `HACK_RUNTIME_BACKEND=native`. On supported Linux,\n`hack-next` uses Compose and refuses explicit native selection. Explicit native project\nadaptation, dependency, routing and source-sharing settings still reach the CLI, as",
-          "With both the .39 manager and bundle, Apple Silicon uses\n[project selection](#project-selection-in-newer-builds). The .38 bundle\nkeeps its previous native default unless overridden. When using native,\nthe launcher sets `HACK_NATIVE_BINARY`, selects the recorded `native-home`\nand `cli-home` and rejects a conflicting `HACK_NATIVE_HOME`.\n[Stop stable hackd](#stop-stable-hackd-before-a-compose-run) before running\nthe candidate on Compose. Compose uses your regular Hack home.\nOn Linux, `hack-next` uses Compose and refuses explicit native selection.\nNative adaptation, dependency, routing and source-sharing settings still reach the CLI, as"
-        )
-        .replace(
-          "If the target release includes `hack-cli-compat`, managers from",
-          "The .39 bundle includes `hack-cli-compat`. Managers from"
-        )
-        .replace(
-          "the reviewed manager upgrade procedure above when a fixed manager ships.",
-          "the verified .39 manager upgrade procedure above."
-        );
+        .replace("The .39 bundle includes", "Bundles starting with .39 include")
+        .replace("The .39\nmanager", "The .40\nmanager")
+        .replace("the verified .39 manager", "the verified .40 manager");
     case "native/try-it":
       return source
+        .replaceAll("5.0.0-next.39", "5.0.0-next.40")
+        .replace("With the .39 manager", "With the .40 manager")
         .replace(
-          "Nothing here changes your stable Hack: `hack`, `~/.hack`, and your Compose/Docker\nvolumes keep working the whole time. The native preview ships today through the\nopt-in `hack-next` v5 candidate channel (`v5.0.0-next.38`).",
-          "The candidate installer leaves stable `hack` in place. Before running the\ncandidate on Compose, stop stable `hackd`. The native preview uses the\nopt-in `hack-next` v5 candidate channel (`v5.0.0-next.39`)."
+          "The native backend needs its virtual machine software set up in its selected\nhome. Use the same frontend for setup and project commands:",
+          "The shared pool and local image builds need setup. An eligible Direct VM\nproject with prebuilt images can skip pool setup. Review source access and\nHTTPS routing before you start. For setup, use the same launcher as the project."
         )
         .replace(
-          'Published stable Hack (`v4.3.1`) uses Docker Compose. On Apple Silicon macOS,\nthe separate `hack-next` candidate command (`"$HOME/.hack-next/bin/hack-next"`)\nselects **native (`hack-vmm`) unless overridden** with its receipt-owned homes;\npass `HACK_RUNTIME_BACKEND=compose` to run the same candidate on Compose\n(shares `~/.hack` with stable — stop stable `hackd` first). On Linux,\n`hack-next` uses Compose only. Existing Compose users can keep Compose and\ntheir existing data, and the future stable v5 default on Apple Silicon stays\nconditional on qualification. Project file format (native-format',
-          'Stable Hack (`v4.3.1`) uses Docker Compose. With the .39 manager and\nbundle, run `"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`\nin the checkout. On Apple Silicon, eligible new projects use native by\ndefault. Existing Compose data keeps the project on Compose. Stop stable\n`hackd` before using the candidate on Compose because they share `~/.hack`.\nLinux candidates use Compose only. Project file format (native-format'
+          "Noninteractive `up` refuses until setup is complete. Interactive `up` can offer\nsetup, ask for download consent, and continue after success. See the",
+          "When setup is required, noninteractive `up` refuses until you complete it.\nInteractive `up` can ask for download consent and continue after setup. See the"
+        );
+    case "native/overview":
+      return source
+        .replace("v5.0.0-next.39", "v5.0.0-next.40")
+        .replace(
+          "- Setup-free first use. Run `hack native setup` once per installed version;\n  interactive `hack up` can offer it.",
+          "- Setup-free pool use and local image builds. Run `hack native setup` for\n  these workloads. Interactive `hack up` can offer it."
+        )
+        .replace(
+          "A native trial requires a supported Mac, supported workload features and a\nseparately prepared runtime.",
+          "Check the workload on a supported Mac. For eligible Direct VM projects with\nprebuilt images, the runtime can be ready without shared pool setup. Check\nsource access and HTTPS routing separately."
         );
     default:
       return source;

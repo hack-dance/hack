@@ -9,7 +9,7 @@ machine. Docker optional." Both live in `site/lib/home.ts`, which the home page
 and the site metadata share.
 
 The home page (`site/app/page.tsx`) keeps published stable (`v4.3.1`) and the
-current v5 candidate (`v5.0.0-next.39`) distinct. Its install block shows the
+current v5 candidate (`v5.0.0-next.40`) distinct. Its install block shows the
 stable Homebrew command and links to the v5 install, native preview, and upgrade
 guides. Every performance and resource figure is recorded in
 `site/lib/home-numbers.ts` with whether it has been measured. No unmeasured

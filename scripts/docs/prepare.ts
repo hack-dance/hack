@@ -410,11 +410,11 @@ function channelGuideSource(
   if (
     version !== "v5" ||
     entry.editorial ||
-    versions[version].label !== "v5 (next.39)"
+    versions[version].label !== "v5 (next.40)"
   ) {
     return raw;
   }
-  return curateChannelGuide(entry.slug, raw);
+  return curateChannelGuide(entry.slug, raw, versions[version].revision);
 }
 
 async function stageVersion(

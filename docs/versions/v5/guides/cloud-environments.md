@@ -14,7 +14,7 @@ Docker Compose v2.
 
 ## Until 5.0 is stable: the pages install the v5 prerelease
 
-A fresh install uses the v5 prerelease (`5.0.0-next.39`). The installer
+A fresh install uses the v5 prerelease (`5.0.0-next.40`). The installer
 requires `curl`, runs without sudo and leaves your shell profile alone. Run
 `"$HOME/.hack-next/bin/hack-next" --version` to check the default installation.
 You can also run `export PATH="$HOME/.hack-next/bin:$PATH"` for this shell.

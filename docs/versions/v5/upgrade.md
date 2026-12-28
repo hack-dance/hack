@@ -9,7 +9,7 @@ scripts that call `hack`.
 > **Before stable v5 is published:** `hack update` targets stable releases only
 > and stays on v4.3.x until stable v5 ships. To test v5 today, use the separate
 > opt-in `hack-next` channel. If you use .38, [replace the manager](native/install.md#rollback-recovery-and-replacing-the-manager)
-> before upgrading to .39. `hack update --repair` is for a standalone v5
+> before upgrading to .40. `hack update --repair` is for a standalone v5
 > installation. Use the channel manager for prereleases.
 
 Still need v4? The [v4 docs](/docs/v4) stay available.
@@ -73,7 +73,7 @@ hack daemon stop
 ## 2. Upgrade the CLI
 
 Once stable v5 is available, use the same install method you used for v4.
-A stable update leaves the .39 candidate separate. See [Install](install.md)
+A stable update leaves the .40 candidate separate. See [Install](install.md)
 to try that prerelease separately.
 
 ```sh
@@ -173,7 +173,7 @@ On `5.0.0-next.39`, automatic Native startup can report that it could
 not verify the daemon. With that version, use `HACK_DAEMON_AUTOSTART_DISABLE=1`
 when running `global up` on Compose to avoid starting a daemon there.
 
-In later previews on Apple Silicon, `hack-next daemon start` in automatic Native mode
+In .40 on Apple Silicon, `hack-next daemon start` in automatic Native mode
 uses the channel’s own directory. Check `socket_path` in
 `hack-next daemon status --json` before comparing it with a stable daemon.
 

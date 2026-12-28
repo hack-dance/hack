@@ -210,6 +210,15 @@ pub fn observed(app: &HackApp, list: &ListView) -> Vec<Notice> {
             .iter()
             .filter_map(|banner| diagnostic(app, list, banner)),
     );
+    if let Some(error) = &app.cli_choice_error {
+        notices.push(Notice::new(
+            Kind::CouldNotCheck,
+            Mark::Error,
+            "Couldn’t select or save the Hack CLI",
+            error,
+            Action::Setup,
+        ));
+    }
     if let Some(error) = app.recovery_error() {
         notices.push(Notice::new(
             Kind::CouldNotCheck,

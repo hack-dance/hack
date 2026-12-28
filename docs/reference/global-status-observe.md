@@ -8,6 +8,11 @@ and accepts in non-interactive runs), so pollers use this mode instead.
 
 `--observe` needs `--json`; without it the command exits 2.
 
+On macOS, `host_dns` checks the resolver files and the local DNS answer.
+It does not verify that the Mac can reach the proxy at that address, that
+the proxy serves the right certificate or that the browser can open the
+project. See [Check the engine and the route](../guides/macos-browser-network.md#check-the-engine-and-the-route).
+
 ## What it runs
 
 Only these read-only probes. Each has its own deadline; a probe that misses it is

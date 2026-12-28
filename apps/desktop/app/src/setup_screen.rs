@@ -543,6 +543,17 @@ fn screen(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> AnyE
                                 .line_height(px(20.))
                                 .child(summary.clone()),
                         )
+                        .when(step == Step::Cli, |view| {
+                            view.children(app.cli_choice_error.as_ref().map(|error| {
+                                div()
+                                    .id("setup-cli-choice-error")
+                                    .role(gpui_kit::Role::Label)
+                                    .aria_label(error.clone())
+                                    .type_step(text::BODY)
+                                    .text_color(p.states.failed.fg)
+                                    .child(error.clone())
+                            }))
+                        })
                         .children(note.as_ref().map(|text| {
                             div()
                                 .id("setup-step-note")

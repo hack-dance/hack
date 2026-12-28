@@ -18,7 +18,7 @@ exact release tag over HTTPS, review it, then run it:
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.39/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.40/hack-next-install.sh \
   --output hack-next-install.sh
 less hack-next-install.sh
 sh hack-next-install.sh
@@ -41,7 +41,7 @@ Linux, it uses your regular Hack home by default.
 
 ### After a macOS restart
 
-New macOS channels created by the .39 manager (install receipt v3)
+New macOS channels created by the .39 or .40 manager (install receipt v3)
 record the volume UUID for the root and both private homes. A device number
 change alone needs no repair. Run `"$HOME/.hack-next/bin/hack-next" --manager status`.
 The manager still checks the directory identities, ownership, permissions,
@@ -64,7 +64,7 @@ Use the full path so your shell runs the selected candidate.
 "$HOME/.hack-next/bin/hack-next" --manager status
 ```
 
-With both the .39 manager and bundle, Apple Silicon uses
+With both the .40 manager and bundle, Apple Silicon uses
 [project selection](#project-selection-in-newer-builds). The .38 bundle
 keeps its previous native default unless overridden. When using native,
 the launcher sets `HACK_NATIVE_BINARY`, selects the recorded `native-home`
@@ -419,7 +419,7 @@ runtime before changing versions. Use `select` for a version you already
 installed. If the manager refuses a busy channel, keep the original home.
 Online upgrades require a newer manager than the one shipped in .38.
 
-The .39 bundle includes `hack-cli-compat`. Managers from
+Bundles starting with .39 include `hack-cli-compat`. Managers from
 `5.0.0-next.38` and earlier cannot install that file. First
 [replace the manager](#rollback-recovery-and-replacing-the-manager) using the
 download from the target release. Then run `upgrade` again. A fresh channel
@@ -531,7 +531,7 @@ release's checksums, then run the downloaded file against your channel root.
 | Linux x86_64 | `hack-next-manager-linux-x86_64` | `SHA256SUMS-linux` |
 | Linux arm64 | `hack-next-manager-linux-arm64` | `SHA256SUMS-linux` |
 
-The example names `v5.0.0-next.39`. Set `V` to the **target** release without
+The example names `v5.0.0-next.40`. Set `V` to the **target** release without
 the leading `v` before running either example. Both downloads and the upgrade
 use that setting. For a bundle with `hack-cli-compat`, use the newer manager
 from the release containing that file. The next.38 manager cannot add support
@@ -543,7 +543,7 @@ On Apple Silicon macOS, verify the checksum and signature before running the
 downloaded manager.
 
 ```sh
-V=5.0.0-next.39 &&
+V=5.0.0-next.40 &&
 release="https://github.com/hack-dance/hack/releases/download/v$V" &&
 dir=$(mktemp -d) && cd "$dir" &&
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
@@ -564,7 +564,7 @@ On Linux, choose the manager for your architecture and verify it against the
 Linux checksums.
 
 ```sh
-V=5.0.0-next.39 &&
+V=5.0.0-next.40 &&
 release="https://github.com/hack-dance/hack/releases/download/v$V" &&
 case "$(uname -m)" in
   x86_64) manager=hack-next-manager-linux-x86_64 ;;
@@ -600,13 +600,13 @@ if durability is reported as unknown, inspect the on-disk status before retrying
 
 If the manager stopped after publishing a version but before recording it,
 check `"$HOME/.hack-next/bin/hack-next" --manager status`. Retry the same
-`install` or `upgrade` with the same version and archive. The .39
+`install` or `upgrade` with the same version and archive. The .40
 manager verifies a fresh copy against the retained bundle, signatures and
 original home identity. A match lets it finish without replacing the bundle
 or homes. It refuses a different archive, a different home owner or an
 unregistered independent home that already contains data. Older managers,
 including next.38, can refuse the retry. Keep the directory intact and use
-the verified .39 manager upgrade procedure above.
+the verified .40 manager upgrade procedure above.
 
 Retained bundles and homes are preserved. Old or foreign roots refuse; do not delete or rewrite a
 root to bypass ownership checks. If you previously exported native selectors in

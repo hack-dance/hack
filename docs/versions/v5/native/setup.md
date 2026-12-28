@@ -1,7 +1,7 @@
 # Prepare the native runtime
 
 The native backend is an Apple Silicon preview using bundled **Hack VMM**
-(`hack-vmm`). Published stable (`v4.3.1`) uses Docker Compose. The .39 candidate
+(`hack-vmm`). Published stable (`v4.3.1`) uses Docker Compose. The .40 candidate
 (`"$HOME/.hack-next/bin/hack-next"`) checks the project on Apple Silicon.
 Existing Compose data keeps that project on Compose by default. You can
 select Compose explicitly with `HACK_RUNTIME_BACKEND=compose`. Stop stable

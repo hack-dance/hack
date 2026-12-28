@@ -7,7 +7,9 @@
 //! that is: it discovers both kinds and prefers a supported version. A
 //! compatible saved choice wins, then stable, then the prerelease.
 //!
-//! Only installs no other user can change are offered.
+//! A graphical login can omit the user's `~/.local/bin` from PATH. Both
+//! launcher names are also checked there, under the same ownership and
+//! interpreter checks. Only installs no other user can change are offered.
 
 use std::path::{Path, PathBuf};
 
@@ -39,6 +41,31 @@ pub struct Install {
     pub channel: Channel,
     /// Absolute path, as found (a launcher, not what it resolves to).
     pub path: PathBuf,
+}
+
+impl Install {
+    /// Directory links can give one manager two visible paths. A link to
+    /// the executable alone may instead select another root via its argv[0].
+    pub(crate) fn same_launcher_as(&self, other: &Path) -> bool {
+        let directory = |path: &Path| path.parent().and_then(|p| p.canonicalize().ok());
+        self.path == other
+            || (self.path.file_name() == other.file_name()
+                && matches!((directory(&self.path), directory(other)), (Some(a), Some(b)) if a == b))
+    }
+
+    /// A launcher named `hack` may forward to a preview. Keep its real
+    /// command name and path even when the version identifies a prerelease.
+    fn observe_version(&mut self, version: &str) {
+        if self.name == "hack"
+            && let Ok(v) = semver::Version::parse(version)
+        {
+            self.channel = if v.pre.is_empty() {
+                Channel::Stable
+            } else {
+                Channel::Prerelease
+            };
+        }
+    }
 }
 
 /// The installs found and the one the app runs.
@@ -88,26 +115,29 @@ impl Choice {
         if self.installs.len() < 2 {
             return self;
         }
-        let mut compatible = Vec::new();
+        self.compatible.clear();
         let mut mismatch = None;
-        for install in self.selected.iter().chain(self.others()) {
-            if let Some(found) = version(install) {
-                if crate::setup::supported_cli(&found) {
-                    compatible.push(install.path.clone());
-                } else {
-                    mismatch.get_or_insert(install);
-                }
+        for install in &mut self.installs {
+            let Some(found) = version(install) else {
+                continue;
+            };
+            if crate::setup::supported_cli(&found) {
+                install.observe_version(&found);
+                self.compatible.push(install.path.clone());
+            } else if mismatch.is_none() || self.selected.as_ref() == Some(install) {
+                mismatch = Some(install.clone());
             }
         }
-        if let Some(install) = self
+        let compatible = self
             .installs
             .iter()
-            .find(|install| Some(&install.path) == compatible.first())
+            .filter(|i| self.compatible.contains(&i.path));
+        if let Some(install) = preferred(compatible, self.saved.as_deref())
+            .cloned()
             .or(mismatch)
         {
-            self.selected = Some(install.clone());
+            self.selected = Some(install);
         }
-        self.compatible = compatible;
         self
     }
 
@@ -115,17 +145,24 @@ impl Choice {
     /// else stable, else the first prerelease.
     #[must_use]
     pub fn pick(installs: Vec<Install>, saved: Option<&Path>) -> Self {
-        let selected = saved
-            .and_then(|s| installs.iter().find(|i| i.path == s))
-            .or_else(|| installs.iter().find(|i| i.channel == Channel::Stable))
-            .or_else(|| installs.first())
-            .cloned();
+        let selected = preferred(installs.iter(), saved).cloned();
         Self {
             installs,
             selected,
             rejected: Vec::new(),
             compatible: Vec::new(),
             saved: saved.map(Path::to_owned),
+        }
+    }
+
+    /// Refresh the channel when the normal version read completes. This
+    /// also covers one launcher (no comparison at startup) and upgrades
+    /// in place. Never change the user's selected path on a status read.
+    pub(crate) fn observe_version(&mut self, path: &Path, version: &str) {
+        for install in self.selected.iter_mut().chain(&mut self.installs) {
+            if install.path == path {
+                install.observe_version(version);
+            }
         }
     }
 
@@ -143,9 +180,17 @@ impl Choice {
             .filter(move |i| Some(*i) != self.selected.as_ref())
     }
 
-    /// Alternatives with a confirmed, compatible version.
+    /// Start after the current install so a single switch button can
+    /// reach every confirmed compatible choice, even with three or more.
     pub fn compatible_alternatives(&self) -> impl Iterator<Item = &Install> {
-        self.others().filter(|i| self.compatible.contains(&i.path))
+        let at = self
+            .installs
+            .iter()
+            .position(|i| Some(i) == self.selected.as_ref());
+        let (before, after) = self.installs.split_at(at.unwrap_or(0));
+        after.iter().chain(before).filter(move |i| {
+            Some(*i) != self.selected.as_ref() && self.compatible.contains(&i.path)
+        })
     }
 
     /// Select `path` (one of the installs) and save it as the choice.
@@ -168,59 +213,74 @@ impl Choice {
     }
 }
 
-/// Every install found, stable first, each once (by canonical path), and
+/// For equal ranks keep discovery order, including PATH precedence.
+fn preferred<'a>(
+    installs: impl Iterator<Item = &'a Install>,
+    saved: Option<&Path>,
+) -> Option<&'a Install> {
+    installs.min_by_key(|i| {
+        (
+            Some(i.path.as_path()) != saved,
+            i.channel != Channel::Stable,
+        )
+    })
+}
+
+/// Every install found in search order, each launcher path once, and
 /// the files `is_trusted` refused.
 pub fn discover(
     path_env: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
     is_trusted: impl Fn(&Path) -> bool,
 ) -> (Vec<Install>, Vec<PathBuf>) {
-    let mut candidates: Vec<(String, Channel, PathBuf)> = Vec::new();
-    for (name, channel) in [
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut rejected = Vec::new();
+    let mut consider = |dir: &Path, name: &str, channel| {
+        // Never split HOME into multiple search directories. Keep distinct
+        // aliases: the channel launcher locates its manager relative to $0.
+        let Some(path) = std::env::join_paths([dir])
+            .ok()
+            .and_then(|one| crate::runner::resolve_on_path(name, Some(&one)))
+        else {
+            return;
+        };
+        if !seen.insert(path.clone()) {
+            return;
+        }
+        if is_trusted(&path) {
+            out.push(Install {
+                name: name.into(),
+                channel,
+                path,
+            });
+        } else {
+            rejected.push(path);
+        }
+    };
+    let names = [
         ("hack", Channel::Stable),
         ("hack-next", Channel::Prerelease),
-    ] {
-        for dir in path_env
-            .into_iter()
-            .flat_map(std::env::split_paths)
-            .filter(|p| p.is_absolute())
-        {
-            if let Some(path) = crate::runner::resolve_on_path(name, Some(dir.as_os_str())) {
-                candidates.push((name.into(), channel, path));
-            }
-        }
-        if name == "hack"
-            && let Some(home) = home.filter(|h| h.is_absolute())
-            && let Some(path) =
-                crate::runner::resolve_on_path(name, Some(home.join(".hack/bin").as_os_str()))
-        {
-            candidates.push((name.into(), channel, path));
+    ];
+    for dir in path_env
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|p| p.is_absolute())
+    {
+        for (name, channel) in names {
+            consider(&dir, name, channel);
         }
     }
     if let Some(home) = home.filter(|h| h.is_absolute()) {
-        let p = home.join(".hack-next/bin/hack-next");
-        if p.is_file() {
-            candidates.push(("hack-next".into(), Channel::Prerelease, p));
+        consider(&home.join(".hack/bin"), "hack", Channel::Stable);
+        consider(
+            &home.join(".hack-next/bin"),
+            "hack-next",
+            Channel::Prerelease,
+        );
+        for (name, channel) in names {
+            consider(&home.join(".local/bin"), name, channel);
         }
-    }
-    let mut seen: Vec<PathBuf> = Vec::new();
-    let mut out = Vec::new();
-    let mut rejected = Vec::new();
-    for (name, channel, path) in candidates {
-        let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if seen.contains(&real) {
-            continue;
-        }
-        if !is_trusted(&path) {
-            rejected.push(path);
-            continue;
-        }
-        seen.push(real);
-        out.push(Install {
-            name,
-            channel,
-            path,
-        });
     }
     (out, rejected)
 }
@@ -343,6 +403,168 @@ mod tests {
         let gone = Choice::pick(found, Some(Path::new("/nowhere/hack-next")));
         assert_eq!(gone.selected.unwrap().channel, Channel::Stable);
         std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn finder_finds_the_local_launcher_when_the_standard_installs_do_not_work() {
+        let home = tree("finder home");
+        let old = home.join(".hack/bin/hack");
+        let local = home.join(".local/bin/hack");
+        let broken = home.join(".hack-next/bin/hack-next");
+        for file in [&old, &local, &broken] {
+            exe(file);
+        }
+        let path = home.join("system/bin");
+        let (found, rejected) = discover(Some(path.as_os_str()), Some(&home), |_| true);
+        assert!(rejected.is_empty());
+        let choice = Choice::pick(found, Some(&old)).prefer_supported(|i| {
+            if i.path == old {
+                Some("4.2.1".into())
+            } else if i.path == local {
+                Some("5.0.0-next.40".into())
+            } else {
+                None
+            }
+        });
+        let selected = choice.selected.as_ref().unwrap();
+        assert_eq!(selected.path, local);
+        assert_eq!(selected.name, "hack");
+        assert_eq!(selected.channel, Channel::Prerelease);
+        assert!(choice.saved_selection().is_none());
+        assert_eq!(choice.compatible_alternatives().count(), 0);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn local_install_uses_the_same_trust_and_deduplication_as_path() {
+        let home = tree("local");
+        let local = home.join(".local/bin");
+        let alias = local.join("hack");
+        let preview = local.join("hack-next");
+        exe(&alias);
+        exe(&preview);
+        let (found, refused) = discover(None, Some(&home), |p| p != alias);
+        assert_eq!(refused.as_slice(), std::slice::from_ref(&alias));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, preview);
+        assert_eq!(found[0].channel, Channel::Prerelease);
+
+        let (found, _) = discover(Some(local.as_os_str()), Some(&home), |_| true);
+        assert_eq!(found.len(), 2);
+        std::fs::set_permissions(&alias, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(discover(None, Some(&home), |_| true).0.len(), 1);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn an_explicit_preview_precedes_a_local_alias_of_the_same_channel() {
+        let home = tree("two-previews");
+        let custom = home.join("custom root/bin/hack-next");
+        let local = home.join(".local/bin/hack");
+        exe(&custom);
+        exe(&local);
+        let (installs, _) = discover(custom.parent().map(Path::as_os_str), Some(&home), |_| true);
+        let choose = |saved| {
+            Choice::pick(installs.clone(), saved).prefer_supported(|_| Some("5.0.0-next.40".into()))
+        };
+        assert_eq!(choose(None).selected.unwrap().path, custom);
+        assert_eq!(choose(Some(&local)).selected.unwrap().path, local);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_preview_named_hack_yields_to_stable_unless_selected() {
+        let home = tree("preview-alias");
+        let preview = home.join(".local/bin/hack");
+        let stable = home.join(".hack/bin/hack");
+        exe(&preview);
+        exe(&stable);
+        let choose = |saved: Option<&Path>| {
+            let (found, _) = discover(preview.parent().map(Path::as_os_str), Some(&home), |_| true);
+            Choice::pick(found, saved).prefer_supported(|i| {
+                Some(
+                    if i.path == preview {
+                        "5.0.0-next.40"
+                    } else {
+                        "5.0.0"
+                    }
+                    .into(),
+                )
+            })
+        };
+        let default = choose(None);
+        assert_eq!(default.selected.as_ref().unwrap().path, stable);
+        assert_eq!(
+            default.compatible_alternatives().next().unwrap().channel,
+            Channel::Prerelease
+        );
+        let explicit = choose(Some(&preview));
+        assert_eq!(explicit.saved_selection(), Some(preview.as_path()));
+        assert_eq!(explicit.selected.unwrap().channel, Channel::Prerelease);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_broken_alias_cannot_hide_a_working_saved_launcher() {
+        let home = tree("aliases");
+        let real = home.join(".hack-next/bin/hack-next");
+        let alias = home.join("bin/hack-next");
+        exe(&real);
+        std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let (found, _) = discover(alias.parent().map(Path::as_os_str), Some(&home), |_| true);
+        let choose = |saved| {
+            Choice::pick(found.clone(), saved)
+                .prefer_supported(|i| (i.path == real).then(|| "5.0.0-next.40".to_owned()))
+        };
+        let chosen = choose(None).selected.unwrap();
+        assert_eq!(chosen.path, real);
+        assert!(!chosen.same_launcher_as(&alias));
+        assert_eq!(choose(Some(&real)).saved_selection(), Some(real.as_path()));
+        assert_eq!(choose(Some(&alias)).selected.unwrap().path, real);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn one_launcher_tracks_version_changes_without_an_extra_startup_probe() {
+        let home = tree("single");
+        let path = home.join(".local/bin/hack");
+        exe(&path);
+        let (found, _) = discover(None, Some(&home), |_| true);
+        let mut choice = Choice::pick(found, None).prefer_supported(|_| panic!("unexpected probe"));
+        for (version, expected) in [
+            ("5.0.0-next.40", Channel::Prerelease),
+            ("5.0.0", Channel::Stable),
+        ] {
+            choice.observe_version(&path, version);
+            assert_eq!(choice.selected.as_ref().unwrap().channel, expected);
+            assert_eq!(choice.others().count(), 0);
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn switching_cycles_through_all_compatible_installs() {
+        let home = tree("cycle");
+        for rel in [
+            ".hack/bin/hack",
+            ".hack-next/bin/hack-next",
+            ".local/bin/hack",
+        ] {
+            exe(&home.join(rel));
+        }
+        let (found, _) = discover(None, Some(&home), |_| true);
+        let mut choice = Choice::pick(found, None).prefer_supported(|_| Some("5.0.0".into()));
+        for rel in [
+            ".hack-next/bin/hack-next",
+            ".local/bin/hack",
+            ".hack/bin/hack",
+        ] {
+            let next = choice.compatible_alternatives().next().unwrap().clone();
+            assert_eq!(next.path, home.join(rel));
+            choice.selected = Some(next);
+        }
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

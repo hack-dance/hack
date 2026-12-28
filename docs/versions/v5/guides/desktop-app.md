@@ -79,11 +79,27 @@ starts fresh each time you open the app or switch CLI installations.
 
 ## How it finds the CLI
 
-The app looks for two installs:
+Desktop looks for `hack` and `hack-next` on its `PATH`. It also checks
+`~/.hack/bin/hack` and `~/.hack-next/bin/hack-next`. Desktop builds after
+`5.0.0-next.40` also check both names under `~/.local/bin`. Finder can omit
+that directory from `PATH`.
 
-- stable `hack` on your `PATH`;
-- the `hack-next` [prerelease](../../guides/candidate-install.md)
-  channel, on your `PATH` or at `~/.hack-next/bin/hack-next`.
+If a Mac launch from Finder shows **CLI mismatch** but your terminal runs
+Hack 5, compare the path in Setup with the launcher you use in the terminal.
+For a [prerelease](../../guides/candidate-install.md) in a custom root, quit
+Desktop with **Command-Q**. Replace the example root and app path below
+with yours and launch the app with the preview on its search path.
+
+```sh
+preview="$HOME/my-preview/bin"
+"$preview/hack-next" --version &&
+  open --env "PATH=$preview:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    "$HOME/Applications/Hack Desktop.app"
+```
+
+Check the version and channel in the status bar. The search path applies only
+to this launch. A compatible saved choice still takes priority. Use the
+switch in the status bar to cycle through the compatible installs.
 
 It offers only an install that no other user on the machine can change. Among
 compatible Hack 5 installs, it prefers the one you chose last time, then stable,

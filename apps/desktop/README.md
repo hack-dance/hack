@@ -107,11 +107,16 @@ update unless you press its Run or Fix all button.
 
 ## Which CLI and which hackd
 
-The app finds stable `hack` on `PATH` and the `hack-next` native preview
-launcher (on `PATH` or `~/.hack-next/bin/hack-next`). It offers only installs
-no other user can change. Among compatible Hack 5 installs it prefers the
-saved choice, then stable, then `hack-next`. When every readable CLI is
+The app looks for `hack` and `hack-next` on `PATH`, then checks
+`~/.hack/bin/hack`, `~/.hack-next/bin/hack-next` and both names under
+`~/.local/bin`. This lets Finder find a user launcher even when it starts
+Desktop without your shell's search path. The same ownership and interpreter
+checks apply everywhere. Among compatible Hack 5 installs the app prefers
+your saved choice, then stable, then prerelease. A `hack` launcher reporting a
+preview version counts as a prerelease. When every readable CLI is
 incompatible, Setup names the installed version and blocks the other steps.
+Keep the launcher path intact. A channel script finds its manager relative to
+its own invocation path, so symlinking just the script can break it.
 The choice is saved in `~/Library/Application Support/dance.hack.desktop/settings.json`
 on macOS and `$XDG_CONFIG_HOME/hack-desktop/settings.json` elsewhere. No
 environment variable selects the CLI.

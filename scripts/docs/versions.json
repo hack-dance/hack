@@ -9309,8 +9309,8 @@
       {
         "slug": "native/setup",
         "title": "Prepare the native runtime",
-        "sourceRevision": "4e61a7a5055ec788423adeb6fc059c33289cd7b7",
-        "sourceLabel": "v5 (next.38)",
+        "sourceRevision": "9741d95ad89b8b364ad282d29f845211018fbbb5",
+        "sourceLabel": "v5 (next.41)",
         "sourceFile": "docs/native/try-it.md"
       },
       {

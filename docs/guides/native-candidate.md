@@ -54,9 +54,9 @@ The byte manifest is not proof of kernel ABI, durable storage or application acc
 The first supported qualification corpus is explicit UID/GID0 Bun with SQLite; arbitrary
 owner changes and stock PostgreSQL handoff remain refused pending separate qualification.
 For versioned candidate packages, channel rules and publishing gates are described
-in the [prerelease guide](https://github.com/hack-dance/hack/blob/next/docs/guides/prereleases.md),
+in the [prerelease guide](prereleases.md),
 and the separate `hack-next` installation path is described in the
-[candidate installer guide](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md).
+[candidate installer guide](candidate-install.md).
 The build re-signs the compiled frontend, config compiler, and MCP backend with local ad-hoc signatures and
 strictly verifies all macOS executables before generating checksums. This checks
 code integrity; an ad-hoc signature does not establish a publisher identity or
@@ -471,7 +471,7 @@ HACK_RUNTIME_BACKEND=compose hack up
 ```
 
 The bundle's `hack-v5` entrypoint and the `hack-next` launcher accept the same
-selection; see [Test both backends](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#test-both-backends).
+selection; see [Test both backends](candidate-install.md#test-both-backends).
 
 Other labels keep their native behavior. Routing (`caddy*`) and dependency cache
 (`hack.dependencies.*`) labels are reviewed as before. Other ordinary labels, such
@@ -914,7 +914,7 @@ not readable by older bundles; clean up with the owning bundle.
 ## Manual candidate upgrade and rollback
 
 Manual candidate bundles are selected by their full path. The separate
-[prerelease installer](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md) manages verified versioned selections
+[prerelease installer](candidate-install.md) manages verified versioned selections
 with independent homes; it does not migrate runtime data. `hack-v5 update` refuses before discovering an
 installed binary or contacting a release server; install a separately reviewed,
 complete bundle to update the native runtime.

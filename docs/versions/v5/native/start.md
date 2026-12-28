@@ -283,7 +283,7 @@ reached then and the image is already in the VM, the start uses that image.
 `hack up --refresh-images` asks now, and `hack up --offline` asks nothing and
 refuses an image that is not in the VM. `HACK_NATIVE_IMAGE_TAG_TTL_SECONDS`
 changes the 24 hours (`0` asks on every start; see
-[mutable image tags](https://github.com/hack-dance/hack/blob/next/docs/guides/native-candidate.md#mutable-image-tags)).
+[mutable image tags](full-reference.md#mutable-image-tags)).
 A `name@sha256:` reference cannot move, so it is not asked about again once it
 is in the VM.
 
@@ -643,7 +643,7 @@ or a write still needs verification, it keeps the record to prevent a second
 write. Keep the original project and native home. Do not delete pending
 records or edit the storage files.
 
-On `next`, a native-format project can reuse persistent storage after a normal
+In preview .41, a native-format project can reuse persistent storage after a normal
 VM shutdown. Run `hack down` before stopping the VM. Start the project again
 with `hack up` from the same checkout, branch and native home. Hack checks the
 original disk, the volume and its private marker, and confirms that earlier
@@ -658,7 +658,7 @@ while the owner is still running or stopping, wait for it to exit and run
 `down --recover` again. If it still refuses after the owner exited, the run
 cannot be recovered in this boot. A start that failed or never finished, or an
 owner that died during its own stop, keeps its data in this home, and the
-[explicit dead-owner cleanup](https://github.com/hack-dance/hack/blob/next/docs/guides/native-candidate.md#explicit-cleanup-after-a-dead-foreground-owner)
+[explicit dead-owner cleanup](full-reference.md#explicit-cleanup-after-a-dead-foreground-owner)
 recovers it across a pool stop. That cleanup does not cover an owner that died
 while restoring or restarting a retained run; keep the home and its receipts.
 After a recovery that completed, `hack ps` reports `not_started` until

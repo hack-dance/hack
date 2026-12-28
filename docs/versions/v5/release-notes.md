@@ -16,8 +16,9 @@ before upgrading. The old manager cannot install `hack-cli-compat`.
 
 ### Changes in preview .41
 
-- Desktop on macOS checks `~/.local/bin` for both launcher names when you
-  open it from Finder. A compatible saved choice still takes priority.
+- Desktop on macOS and Linux checks `~/.local/bin` for `hack` and `hack-next`,
+  even when you open the app from Finder or a desktop menu.
+  A compatible saved choice still takes priority.
   After a successful daemon check, Desktop clears an earlier start warning.
 - If a cached project row came from a different engine, `hack projects --json`
   reads the list again. Each daemon still uses its own project list.

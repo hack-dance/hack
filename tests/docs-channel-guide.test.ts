@@ -42,10 +42,13 @@ test("native recovery stays on the versioned installation guide", async () => {
   const raw = await Bun.file(guide.snapshot).text();
   const reference = curateChannelGuide(guide.slug, raw, revision);
   const install = await Bun.file("docs/versions/v5/install.md").text();
+  const source = await Bun.file("docs/guides/native-candidate.md").text();
+  expect(source).toContain("(candidate-install.md#test-both-backends)");
+  expect(source).toContain("(prereleases.md)");
   expect(install).toContain("(native/install.md#after-a-macos-restart)");
   expect(reference).toContain("(candidate-install.md#test-both-backends)");
   expect(reference).toContain("(prereleases.md)");
-  for (const page of [install, reference]) {
+  for (const page of [install, reference, source]) {
     expect(page).not.toContain("/blob/next/docs/guides/candidate-install.md");
   }
 });

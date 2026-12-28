@@ -55,7 +55,7 @@ It prepares the first three in staging and publishes them together, then adds
 the image builder and Caddy, and ends with the development-profile probe.
 For the shared pool, noninteractive `up` refuses until setup is complete.
 Interactive `up` can offer the same consent and continue after success.
-On `next`, [Direct VM projects](limits.md#direct-vm-projects) can skip
+In preview .41, [Direct VM projects](limits.md#direct-vm-projects) can skip
 pool preparation. They still need source access and the configured HTTPS
 frontend for routes. If a native-format project is already running in a
 Direct VM, `hack up -d` and `hack up --json` can verify it without

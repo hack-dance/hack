@@ -162,7 +162,7 @@ guide as a starting point.
   proxy is up.
 
 For env-only use without containers (resolving values, running host commands),
-see [Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
+see [Managed environments](codex-managed-environments.md).
 Deploying an app to a hosting service is a different workflow: Hack does not
 translate project configuration into a deployment.
 

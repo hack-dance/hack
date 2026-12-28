@@ -108,7 +108,7 @@ allows, rather than from `bun.sh`, which it does not.
 If an environment accepts a custom base image, use
 `hackdance/hack:next-slim` from Docker Hub (`:slim` at v5.0.0) to avoid
 running the installer on every setup. See
-[Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
+[Managed environments](codex-managed-environments.md).
 
 - **Start skill:** keep the startup instructions in the repository's
   `AGENTS.md`, and make the form's Start skill one line: "Follow the Cloud

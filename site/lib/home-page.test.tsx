@@ -73,6 +73,21 @@ test("homepage distinguishes stable v4.3.1 from candidate v5.0.0-next.41 and omi
   expect(visibleText).toContain("&quot;$HOME/.hack-next/bin/hack-next&quot;");
   expect(visibleText).toContain("HACK_RUNTIME_BACKEND=compose");
   expect(visibleText).toContain(
+    "selects an engine per project on Apple Silicon"
+  );
+  expect(visibleText).toContain(
+    "new native-format projects use Hack VMM by default"
+  );
+  expect(visibleText).toContain(
+    "Existing Compose data keeps the project on Compose"
+  );
+  expect(visibleText).toContain("hack-next config get runtime.engine --json");
+  expect(visibleText).toContain("HACK_RUNTIME_BACKEND takes priority");
+  expect(visibleText).toContain(
+    "Linux previews use Compose. On an Intel Mac, use stable v4.3.1."
+  );
+  expect(visibleText).not.toContain("ignored under hack-next");
+  expect(visibleText).not.toContain(
     "native on Apple Silicon macOS unless overridden"
   );
   expect(visibleText).toContain("conditional on qualification");

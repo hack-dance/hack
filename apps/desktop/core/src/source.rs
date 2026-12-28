@@ -2386,10 +2386,15 @@ impl LiveSource {
             return Ok(version.clone());
         }
         let version = runner.version(Duration::from_secs(5))?;
-        if let Some(p) = program
-            && let Ok(mut v) = self.cache.versions.lock()
-        {
-            v.insert(p, (version.clone(), std::time::Instant::now()));
+        if let Some(p) = program {
+            if let Ok(mut choice) = self.cache.choice.lock()
+                && let Some(choice) = choice.as_mut()
+            {
+                choice.observe_version(&p, &version);
+            }
+            if let Ok(mut v) = self.cache.versions.lock() {
+                v.insert(p, (version.clone(), std::time::Instant::now()));
+            }
         }
         Ok(version)
     }
@@ -2399,7 +2404,11 @@ impl LiveSource {
     pub(crate) fn install_sharing(&self, runner: &CliRunner, socket: &Path) -> Option<String> {
         let ours = runner.program_path()?;
         let choice = self.cli_choice()?;
-        for other in choice.installs.iter().filter(|i| i.path != ours) {
+        for other in choice
+            .installs
+            .iter()
+            .filter(|i| !i.same_launcher_as(&ours))
+        {
             let other_runner = runner.with_program(&other.path);
             let known = self
                 .cache
@@ -7107,6 +7116,40 @@ exit 1
             .unwrap();
         let _ = std::fs::remove_file(dir.join("version-calls"));
         (hack, dir)
+    }
+
+    #[test]
+    fn an_alias_of_the_same_bin_directory_is_not_a_second_daemon_owner() {
+        use crate::cli_choice::{Channel, Choice, Install};
+        let (daemon, server) = fake_daemon_bodies(vec![status_body("4.2.1")]);
+        let (next, dir) = cli_at("alias-next", "hack-next", "5.0.0", daemon.socket());
+        let parent = private_temp_dir("alias-bin");
+        let alias = parent.join("bin");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let src = LiveSource::new(
+            fixture_runner(&next).with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1"),
+            None,
+        );
+        let installs = [next.clone(), alias.join("hack-next")].map(|path| Install {
+            name: "hack-next".into(),
+            channel: Channel::Prerelease,
+            path,
+        });
+        *src.cache.choice.lock().unwrap() = Some(Choice::pick(installs.into(), Some(&next)));
+        let err = src.snapshot().expect_err("a mismatched hackd");
+        assert!(
+            matches!(
+                err,
+                SourceError::DaemonUnavailable {
+                    shared_with: None,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        server.join().unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

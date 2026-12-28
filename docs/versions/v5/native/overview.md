@@ -2,7 +2,7 @@
 
 The native backend is a second way for Hack to run your project. It is a
 preview for Apple Silicon macOS using **Hack VMM** (`hack-vmm` with `libkrun`).
-Stable Hack (`v4.3.1`) uses Docker Compose. The separate `v5.0.0-next.40`
+Stable Hack (`v4.3.1`) uses Docker Compose. The separate `v5.0.0-next.41`
 candidate installs as `"$HOME/.hack-next/bin/hack-next"`. On Apple Silicon,
 it [selects an engine per project](install.md#project-selection-in-newer-builds).
 By default, eligible new projects use native and existing Compose projects

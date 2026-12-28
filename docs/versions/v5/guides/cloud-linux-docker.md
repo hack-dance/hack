@@ -42,7 +42,7 @@ hack="$HOME/.hack-next/bin/hack-next"
 if ! "$hack" --version >/dev/null 2>&1; then
   tmp=$(mktemp -d)
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.40/hack-next-install.sh \
+    https://github.com/hack-dance/hack/releases/download/v5.0.0-next.41/hack-next-install.sh \
     --output "$tmp/hack-next-install.sh"
   sh "$tmp/hack-next-install.sh"
   rm -rf "$tmp"
@@ -75,7 +75,7 @@ does not change PATH:
 
 ```sh
 curl --fail --location --proto '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.40/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.41/hack-next-install.sh \
   --output hack-next-install.sh
 sh hack-next-install.sh
 export PATH="$HOME/.hack-next/bin:$PATH"
@@ -167,14 +167,14 @@ contents to other machines as `HACK_ENV_SECRET_KEY`.
   systemd-resolved, which most containers and sandboxes do not run. The app
   still runs, and Hack's proxy answers on this machine's ports 80 and 443. Use
   `curl --resolve` as above. `hack-next open` prints the same hint and the URL.
-- **HTTPS trust.** To drop `-k`, run `hack-next global trust --no-interactive`
-  once and load the file it prints: `. ~/.hack/caddy/pki/caddy-host-trust-env.sh`.
-  That covers curl, Node, Python and git without sudo; the system trust store
-  steps it lists need root. This works when Docker is the system engine (a
-  root-owned `/var/run/docker.sock` and a `docker` client in a system
-  directory). With rootless Docker or Docker Desktop for Linux, Hack cannot
-  confirm which certificate authority the running proxy uses and refuses to
-  trust it automatically; keep `-k` for local checks there.
+- **HTTPS trust.** Read [Linux certificate trust](linux-certificate-trust.md)
+  before running `hack-next global trust --no-interactive`. Hack verifies
+  the root against the running proxy through the system Docker client and
+  socket. This check ignores your Docker context. It refuses automatic trust
+  with rootless Docker or Docker Desktop for Linux. After verification, Hack
+  can update your NSS databases and prepare a trust bundle without prompting.
+  Load the printed environment file for tools such as curl and Node. System
+  trust still needs the printed root steps.
 - **Secrets.** Hack decrypts with `HACK_ENV_SECRET_KEY` at `up` time. It writes
   neither the key nor decrypted values to disk (the generated Compose override
   holds only `${NAME}` references). The containers' environment does hold the

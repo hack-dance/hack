@@ -65,7 +65,7 @@ Compose backend, and existing Compose users can keep Compose and their existing
 data. The examples in these docs use Compose with shared local routing unless a
 page names the native preview.
 
-The separate `v5.0.0-next.40` candidate (`"$HOME/.hack-next/bin/hack-next"`)
+The separate `v5.0.0-next.41` candidate (`"$HOME/.hack-next/bin/hack-next"`)
 bundles **Hack VMM** (`hack-vmm` with `libkrun`). On Apple Silicon, the
 manager and bundle support [project selection](install.md). They prefer
 native for eligible new projects and preserve existing Compose data.

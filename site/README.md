@@ -56,7 +56,7 @@ exports, legacy redirects and unknown-version handling.
   URLs, curates the generated CLI reference to the supported surface, and writes
   per-page raw Markdown files under `/docs/<version>/...md` along with
   `/<version>/llms.txt` and `/<version>/llms-full.txt`.
-- For the next.40 snapshot, `scripts/docs/curate-channel-guide.ts` corrects
+- For the next.41 snapshot, `scripts/docs/curate-channel-guide.ts` corrects
   the installer and image recovery examples before generating those outputs.
   The full text export marks each affected page. Its SHA-256 identifies the
   original snapshot. When moving to a newer prerelease, check the new source
@@ -65,7 +65,7 @@ exports, legacy redirects and unknown-version handling.
 To move v5 to a newer prerelease:
 
 ```bash
-bun run docs:pin -- --version v5 --ref v5.0.0-next.40 --label "v5 (next.40)" --dir next40
+bun run docs:pin -- --version v5 --ref v5.0.0-next.41 --label "v5 (next.41)" --dir next41
 ```
 
 Then update the release tag in `docs/versions/v5/install.md`, re-read the

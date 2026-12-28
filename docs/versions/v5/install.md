@@ -7,7 +7,7 @@ Start here: **1. Install** → [2. First project](getting-started.md).
 - **Stable v4.3.1** uses Docker Compose. Install `hack` below, then follow
   [the v4 guide](/docs/v4). If you already use v4, read
   [Upgrade from v4](upgrade.md) before changing versions.
-- **v5.0.0-next.40** is a separate download. Follow
+- **v5.0.0-next.41** is a separate download. Follow
   [Install the prerelease](native/install.md). On Apple Silicon, the launcher
   checks the project before choosing an engine. New eligible projects use
   Hack VMM. Existing Compose data stays on Compose by default. Linux uses
@@ -39,16 +39,16 @@ missing companion, reinstall the complete bundle for the same channel.
 
 If a candidate install stops before the new version is selected, check
 `"$HOME/.hack-next/bin/hack-next" --manager status` and keep both versions.
-Follow the [candidate recovery steps](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md)
+Follow the [candidate recovery steps](native/install.md)
 for your manager version. Deleting an older version can also remove the
 data a newer version uses.
 
 New macOS installs with a v3 receipt tolerate a changed device number after
 a restart. If an older manager refuses the root, preserve it and follow
-[the macOS recovery steps](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#after-a-macos-restart).
+[the macOS recovery steps](native/install.md#after-a-macos-restart).
 Do not edit the receipts.
 
-On Apple Silicon, the .40 manager and bundle choose an engine per
+On Apple Silicon, the .41 manager and bundle choose an engine per
 project. They check explicit settings and
 existing Compose data first. If only one home registers a name, the command
 can use that checkout for a detached start or restart without copying the
@@ -77,7 +77,7 @@ Choose the download for your system.
 | Release | macOS | Linux |
 | --- | --- | --- |
 | Stable v4.3.1 | Apple Silicon or Intel | x86_64 |
-| v5.0.0-next.40 | Apple Silicon only | glibc x86_64 or arm64, Compose only |
+| v5.0.0-next.41 | Apple Silicon only | glibc x86_64 or arm64, Compose only |
 
 See [Linux host setup](../guides/linux-setup.md) and
 [certificate trust](../guides/linux-certificate-trust.md).
@@ -191,7 +191,7 @@ hack global install
 Continue with [the v4 guide](/docs/v4). This version does not set up
 `.hack.local` for new v5 projects.
 
-**v5.0.0-next.40** uses `.hack.local` for new projects. You can start with
+**v5.0.0-next.41** uses `.hack.local` for new projects. You can start with
 the prerelease alone, including on Linux arm64. On a machine with v4,
 [stop the stable daemon](native/install.md#stop-stable-hackd-before-a-compose-run)
 before using the candidate on Compose. Both use the same Hack home by
@@ -228,7 +228,7 @@ how to install it and how to check it.
 
 Use the same Compose CLI as in [Set up the machine](#set-up-the-machine)
 and review `global install --plan --json` first. The following changes
-apply to .40. They are absent from v4.3.1 and `5.0.0-next.38`.
+apply to .41. They are absent from v4.3.1 and `5.0.0-next.38`.
 
 Hack regenerates the proxy Compose file from your settings. It backs up
 a hand-edited copy first. For other files, Hack asks once about older
@@ -260,7 +260,7 @@ Follow the channel you installed.
   Replacing the manager preserves the device number in the old receipt.
   If your .38 channel still works, let candidate commands finish and stop affected
   native projects and their runtime. [Verify and replace the manager](native/install.md#rollback-recovery-and-replacing-the-manager)
-  with the one from .40, then retry the upgrade. The .38 manager cannot install
+  with the one from .41, then retry the upgrade. The .38 manager cannot install
   the new `hack-cli-compat` file.
   Check `hack-next --manager status` before rollback. Let candidate commands exit
   and stop affected native runtimes first. Keep the version directory that owns
@@ -318,7 +318,7 @@ move your data. Stable v4.3.1 has no Hack VMM and cannot run
 
 ### What the native engine needs
 
-On Apple Silicon, .40 checks eligible new native projects for
+On Apple Silicon, .41 checks eligible new native projects for
 [Direct VM support](native/limits.md#direct-vm-projects) before starting
 the shared pool. A Direct VM runs one project without a Docker daemon in
 the guest. Existing pool projects stay in the pool. The table below applies
@@ -363,6 +363,6 @@ The launcher checks again before starting the pool. This machine check
 does not assess individual Direct VMs.
 
 [Check the selected engine](#check-the-selected-engine) covers standard
-v5 builds only. For the [.40 manager and bundle](native/install.md#project-selection-in-newer-builds),
+v5 builds only. For the [.41 manager and bundle](native/install.md#project-selection-in-newer-builds),
 check the engine in the checkout with
 `"$HOME/.hack-next/bin/hack-next" config get runtime.engine --json`.

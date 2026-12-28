@@ -14,8 +14,10 @@ which says where the files go, what was run and where.
 | `codex/` | OpenAI Codex cloud | `hack-setup.sh` as the Install script, `agents-md-section.md` as a section of `AGENTS.md` |
 | `daytona/` | Daytona | `Dockerfile` for the snapshot, `hack-start.sh` after each start |
 
-A fresh install uses `5.0.0-next.40`. The Codex example keeps `hack-next`
-beside the checkout and checks the exact version. The other installers reuse
+A fresh install uses `5.0.0-next.41`. The Codex example keeps `hack-next`
+beside the checkout and checks the exact version. For an existing .39 or .40
+Codex channel, [upgrade with its manager](../../docs/versions/v5/guides/cloud-codex.md#republishing-can-invalidate-the-install)
+before running setup again. The other installers reuse
 any working `~/.hack-next/bin/hack-next`. Check `--version` before running
 against a cached sandbox. Follow the [upgrade instructions](../../docs/guides/candidate-install.md#rollback-recovery-and-replacing-the-manager)
-to move an existing .38 installation to .40.
+to move an existing .38 installation to .41.
